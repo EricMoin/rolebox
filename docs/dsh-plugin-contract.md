@@ -44,6 +44,64 @@ for the same command. It covers native, discovery and code tools, downstream
 inputs, execution recovery, cancellation, retry, approval and process restart.
 The earlier source contract below records its own historical baseline.
 
+### Web agent presets
+
+The rolebox entry mounts a child Cordis plugin with `inject: ["loader", "agentPresets"]`.
+The parent still requires only `tools`, `sessions` and `subagents`. Hosts that
+provide the two additional services can advertise **Rolebox Workbench** in the
+new-conversation preset picker. The user's existing default stays in effect.
+
+The child enumerates `loader.entries()` for the enabled native agent-preset
+declaration with `config.id === "standard"`. It reads the Loader's
+`entry.disabled` getter, which evaluates `!!js` conditions. The derived
+plugin list preserves profile overrides and defers child expressions until
+mount. An enabled profile declaration with ID `rolebox-workbench` takes
+precedence. A Cordis `internal/status` event triggers a fresh comparison when
+`fiber.entry.options.name` identifies a native preset row.
+
+`agentPresets.register(definition)` takes one argument. The registry reads
+`baseUrl` from the calling Cordis context. Rolebox registers from Standard's
+resolution base so relative imports resolve beside the declaring profile.
+The registry returns an asynchronous, idempotent disposer. Rolebox calls it
+when replacing or withdrawing its definition and on shutdown. The registry
+retains a retired revision while live agents use it.
+
+The registry reserves a preset ID before its plugins finish loading. A native
+Workbench declaration can arrive during that interval, before rolebox receives
+the disposer. Cordis routes the declaration's service read through
+`internal/get(context, name, error, next)`. For this declaration's
+`agentPresets.register` call, rolebox waits for its queued registration and
+releases its own definition before forwarding the call to the registry returned
+by `next()`. The native declaration therefore waits as part of its own startup
+and retains its resolution base for relative plugins. Other declarations and
+service reads proceed through Cordis as usual.
+See the [configuration guide](../skills/rolebox-config/references/configuration.md)
+for changes to the model-facing tools and guidance.
+
+The source check in §9 covers the registry, Loader and Cordis service-read hook.
+It passed on DSH `0.2.1-alpha.3`, `0.2.1-rc.3` and `0.2.3-alpha.2`.
+The runtime contract was exercised on `0.2.3-alpha.2` and the Web picker on
+DSH Desktop `0.2.2-rc.5`.
+The runtime contract test uses the actual Web registry, native
+preset declaration and Cordis Loader from a built public
+[DeepSeek Harness checkout](https://github.com/deepseek-ai/deepseek-harness).
+It starts Workbench before Standard, loads a relative plugin, keeps a conditional
+plugin disabled, observes a profile update and verifies teardown. It also holds
+a derived plugin mid-activation while the Config Editor and HMR recomposition
+paths each apply a native Workbench declaration. Each first save must succeed,
+load a relative plugin beside the nested profile, and keep its registration
+after rolebox unloads. The checkout must have its dependencies installed
+and its packages built. This test runs
+locally without credentials or model calls.
+
+```sh
+DSH_SOURCE_DIR=/path/to/harness-source npm test -- tests/platform/adapters/dsh/workbench-host-contract.test.ts
+```
+
+The locked SDK has no Web preset registry. Without `DSH_SOURCE_DIR` the above
+test is skipped. The ordinary Workbench lifecycle tests still exercise delayed
+service activation with the installed Cordis runtime.
+
 ## Historical source baseline: 0.1.5-rc.1
 
 > Contract gate for "Adapt rolebox to run as a `@deepseek-ai/dsh` cordis plugin".
@@ -76,9 +134,9 @@ The earlier source contract below records its own historical baseline.
 
 ## 0. Contract seams at a glance (source of record: dsh 0.1.5-rc.1)
 
-rolebox consumes dsh structurally (it never imports `@deepseek-ai/*` at runtime)
-and is verified against six seams. Each seam's source of truth, relative to the
-dsh checkout root:
+The original 0.1.5-rc.1 contract grouped the following interfaces into six
+families. The 0.2.x Web preset contract above adds an optional host interface.
+Source paths in the table are relative to the historical checkout.
 
 | Seam | Surface | Source of truth |
 |---|---|---|
@@ -89,9 +147,8 @@ dsh checkout root:
 | 5. Cordis Config / StandardSchema | `Plugin.Base.Config` = `StandardSchemaV1` | `vendor/cordis/src/registry.ts`; `vendor/cordis/src/context.ts`; `vendor/cordis/src/service.ts` |
 | 6. Bundle patch + client envelope/slots | `EntryOptions`; profile boot; slot contracts; client module registry | `vendor/loader/src/config/entry.ts`; `vendor/include/src/index.ts`; `packages/boot/app-boot/src/{profile.ts,index.ts}`; `packages/client/ui-conversation/src/client/contract/slots.ts`; `packages/client/ui-settings/src/client/contract/slots.ts`; `packages/client/modules/src/index.ts`; `packages/client/tsdown.client.ts` |
 
-Conformance of these seams to the checkout is enforced by the read-only drift
-detector `scripts/verify-dsh-contract.ts` (§9). Run against the checkout, it
-reports every seam conforming (or a per-seam diff).
+The read-only drift detector in §9 checks individual members and slot names
+against the current checkout. Its count reflects those checks.
 
 ---
 
@@ -2174,21 +2231,23 @@ Install into a profile: `dsh plugin --profile <name> add <rolebox-package-or-pat
 
 ## 9. Drift detector: `scripts/verify-dsh-contract.ts`
 
-`scripts/verify-dsh-contract.ts` is the **read-only drift detector** for the six
-seams. rolebox consumes dsh across a structural boundary (it never imports
-`@deepseek-ai/*` at runtime), so a dsh rename or removal of a mirrored member
-fails silently until a spawn/route/skill call breaks. This gate re-derives the
-dsh source member sets from a local checkout and compares them with the `Dsh*`
-mirrors, mirroring dsh's own `scripts/verify-cordis-config.ts` pattern.
+`scripts/verify-dsh-contract.ts` reads TypeScript declarations from a local dsh
+checkout and compares them with rolebox's structural interfaces. It reports
+missing or unexpected members for each check. Runtime checks cover activation,
+scoping and lifecycle behavior.
 
 It asserts, per seam:
 
 - tool `ToolDefinition` / `ToolSchema` / `ToolOutputDefinition` members;
 - `SkillProvider` / `SkillCandidate` / `SkillDefinition` members;
-- the `SubagentCapabilities` key set (all five) and `SubagentProvider` members;
+- the `SubagentCapabilities` key set (`agentOptions`, `agentPreset`,
+  `outputSchema`, `depthLimit`) and `SubagentProvider` members;
 - `SessionStore` / `Session` methods;
 - the `SessionEvent` envelope keys (`type`, `seq`, `time`, `data`);
 - the cordis `Plugin.Base.Config` slot (must stay a `StandardSchemaV1`);
+- the Workbench mirror of `AgentPresetRegistry.register`, `EntryTree.entries`,
+  the Loader `Entry` fields it reads (`options`, `disabled`, `ctx`, `parent`),
+  and the Cordis service lookup's four-argument `internal/get` waterfall;
 - the `dsh.bundle.patch` row shape (every row key must be a loader
   `EntryOptions` member);
 - the four client slot keys rolebox contributes into
@@ -2202,6 +2261,13 @@ vendors or clones dsh:
 ```sh
 DSH_SOURCE_DIR=/path/to/harness-source node --import tsx scripts/verify-dsh-contract.ts
 ```
+
+Add `--workbench` to run only the preset host checks. They use
+`packages/preset/agent-preset-registry/src/index.ts`,
+`vendor/loader/src/config/{tree,entry}.ts` and
+`vendor/cordis/src/{events,reflect}.ts` from the checkout. The detector can
+read a release tag without building it. The Web preset runtime test above
+checks registration, disposal and same-ID handoff through the host's reload paths.
 
 - When `DSH_SOURCE_DIR` is **unset** it prints a notice and **exits 0**, so CI
   stays green.

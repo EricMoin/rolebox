@@ -1,0 +1,153 @@
+import { isDeepStrictEqual } from "node:util";
+import { createSubLogger } from "../../../logger.ts";
+
+const presetId = "rolebox-workbench";
+const presetModule = "@deepseek-ai/dsh-agent-preset";
+const guidance = [
+  "Use the tools available to your current role. Handle a small task directly.",
+  "When coordinating bounded work with dependencies, review gates or explicit outcomes, use graph_declare with the role IDs available to you.",
+  "When independent top-level roles need ongoing conversation and shared task ownership, use team_list_roles. With an active top-level role, use team_create for a new team and team_send_event to coordinate its work.",
+  "For a targeted edit to existing text in a local workspace where direct file access is permitted, use hashline_read on the relevant lines. Pass its version and LINE#HASH anchors to hashline_edit. On a version conflict, read again.",
+  "Use the host file tools for images and workspaces that require the host filesystem backend or its observation policy.",
+].join("\n");
+
+export interface WorkbenchRow {
+  id?: string;
+  name: string;
+  config?: unknown;
+  [key: string]: unknown;
+}
+
+function keepDelegationRow(row: WorkbenchRow): boolean {
+  if (row.name === "@deepseek-ai/dsh-tool-subagent-control" ||
+      row.name === "@deepseek-ai/dsh-tool-subagent-control/list-agents") return false;
+  const subagent = row.name === "@deepseek-ai/dsh-tool-subagent";
+  if (!subagent && row.name !== "@deepseek-ai/dsh-tool-workflow") return true;
+  // Profiles can reuse the same DSH plugin to publish a separately named tool.
+  const config = row.config as { toolName?: unknown; __jsExpr?: string } | undefined;
+  if (config?.__jsExpr !== undefined) return true;
+  const name = config?.toolName ?? (subagent ? "subagent" : "workflow");
+  return subagent ? name !== "subagent" && name !== "subagent_fork" : name !== "workflow";
+}
+
+export function buildWorkbenchPreset(source: readonly WorkbenchRow[]) {
+  // The host may assign row IDs. Give its registry an independent tree, with
+  // Cordis expression objects still intact for evaluation in the new scope.
+  const plugins = structuredClone(source);
+  for (const row of plugins) {
+    if (row.id === "delegation" && (row.name === "cordis:group" || row.name === "@deepseek-ai/cordis-plugin-group") &&
+        Array.isArray(row.config)) {
+      row.config = row.config.filter(keepDelegationRow);
+    }
+    if (row.name === "@deepseek-ai/dsh-persona" && row.config && typeof row.config === "object") {
+      const persona = row.config as { complete?: unknown; suffix?: unknown };
+      if (!persona.complete && (persona.suffix == null || typeof persona.suffix === "string")) {
+        persona.suffix = [persona.suffix, guidance].filter(Boolean).join("\n\n");
+      }
+    }
+  }
+  return { id: presetId, name: "Rolebox Workbench", order: 20, plugins,
+    description: "Role graphs, persistent teams and anchored local text edits." };
+}
+
+interface PresetEntry {
+  options: { name: string; config?: { id?: string; plugins?: WorkbenchRow[] } };
+  disabled: boolean;
+  ctx?: { baseUrl?: string };
+  parent: { tree: { ctx: { baseUrl?: string } } };
+}
+
+type Unregister = () => Promise<void>;
+interface Definition {
+  id: string;
+  plugins: readonly WorkbenchRow[];
+  name?: string;
+  description?: string;
+  order?: number;
+}
+interface Registry {
+  register(preset: Definition): Promise<Unregister>;
+}
+interface PresetContext {
+  loader: { entries(): Iterable<PresetEntry> };
+  agentPresets: Registry;
+  extend(properties: { baseUrl?: string }): PresetContext;
+  on(event: "internal/get", handler: (
+    consumer: { fiber: { entry?: PresetEntry } }, name: string, error: Error, next: () => unknown,
+  ) => unknown): unknown;
+  on(event: "internal/status", handler: (fiber: { entry?: PresetEntry }) => void): unknown;
+}
+
+/** A child of the rolebox plugin. Cordis runs it only on preset-capable hosts. */
+export const workbenchPresetPlugin = {
+  name: "rolebox-workbench-preset",
+  inject: ["loader", "agentPresets"],
+  async apply(ctx: PresetContext) {
+    const log = createSubLogger("dsh-workbench");
+    let installed: { baseUrl?: string; plugins: readonly WorkbenchRow[]; unregister: Unregister } | undefined;
+    let stopped = false;
+    let pending = Promise.resolve();
+
+    async function withdraw() {
+      await installed?.unregister();
+      installed = undefined;
+    }
+
+    async function reconcile() {
+      if (stopped) return;
+      const declarations = [...ctx.loader.entries()].filter(entry => entry.options.name === presetModule && !entry.disabled);
+      // An enabled declaration belongs to the profile even if mounting it fails.
+      const custom = declarations.some(entry => entry.options.config?.id === presetId);
+      const standard = declarations.find(entry => entry.options.config?.id === "standard");
+      const source = custom ? undefined : standard?.options.config?.plugins;
+      const baseUrl = standard?.ctx?.baseUrl ?? standard?.parent.tree.ctx.baseUrl;
+      if (installed && installed.baseUrl === baseUrl && isDeepStrictEqual(installed.plugins, source)) return;
+      await withdraw();
+      if (!Array.isArray(source) || stopped) return;
+      const snapshot = structuredClone(source);
+      const preset = buildWorkbenchPreset(snapshot);
+      const owner = baseUrl === undefined ? ctx : ctx.extend({ baseUrl });
+      const unregister = await owner.agentPresets.register(preset);
+      installed = { baseUrl, plugins: snapshot, unregister };
+    }
+
+    function enqueue(action: () => Promise<void>) {
+      const result = pending.then(action);
+      pending = result.catch(error => {
+        log.warn("DSH Workbench preset update failed", { error: String(error) });
+      });
+      return result;
+    }
+
+    // DSH reserves the ID at the start of register(), but returns its disposer
+    // after every child plugin has loaded. A profile save can arrive in between.
+    // Only the overriding declaration waits, using its own scoped registry.
+    ctx.on("internal/get", (consumer, key, _error, next) => {
+      const service = next();
+      if (key !== "agentPresets") return service;
+      const row = consumer.fiber.entry?.options;
+      if (row?.name !== presetModule || row.config?.id !== presetId) return service;
+      return new Proxy(service as Registry, {
+        get(registry, method) {
+          if (method !== "register") return Reflect.get(registry, method);
+          return async (definition: Definition) => {
+            if (definition.id === presetId) await enqueue(withdraw);
+            return registry.register(definition);
+          };
+        },
+      });
+    });
+
+    // Loader rows can activate in either order, and a profile reload can
+    // replace Standard. Never wait for the entire loader from inside its row.
+    ctx.on("internal/status", fiber => {
+      if (fiber.entry?.options.name === presetModule) void enqueue(reconcile);
+    });
+    void enqueue(reconcile);
+    await pending;
+    return async () => {
+      stopped = true;
+      await enqueue(withdraw);
+    };
+  },
+};

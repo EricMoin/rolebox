@@ -174,6 +174,7 @@ import { LoopStore } from "../loop/loop-store.ts";
 import { createLoopTools } from "../loop/loop-tools.ts";
 import { applyProjectConfig } from "../project-config.ts";
 import { createSubLogger } from "../logger.ts";
+import { workbenchPresetPlugin } from "../platform/adapters/dsh/workbench-preset.ts";
 import { watchLogSource } from "../log/index.ts";
 import { roleFunctionsMap } from "../resolver/registry.ts";
 import type { ResolvedRole } from "../types.ts";
@@ -398,6 +399,7 @@ export interface DshPluginContext {
    */
   get(name: string): unknown;
   inject?: DshWorkerExecutorContext["inject"];
+  plugin?(plugin: typeof workbenchPresetPlugin): unknown;
   /** Subscribe to a cordis/dsh event (contract §2.5). */
   on(event: string, listener: (...args: unknown[]) => void): (() => void) | void;
   /** Emit a cordis/dsh event. */
@@ -3025,6 +3027,7 @@ export async function apply(
   disposer.whenDisposed = () => teamShutdown;
   teamReady = true;
   for (const { runtime } of teamRuntimes.values()) runtime.start();
+  ctx.plugin?.(workbenchPresetPlugin);
   return disposer;
 }
 

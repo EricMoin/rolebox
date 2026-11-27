@@ -17,6 +17,8 @@
  *   - `SessionStore` / `Session` methods,
  *   - `SessionEvent` envelope keys,
  *   - the cordis `Plugin.Base.Config` type,
+ *   - the Workbench preset registry, Loader entry enumeration and entry fields,
+ *     and the Cordis service-read waterfall used for preset ownership handoff,
  *   - the `dsh.bundle.patch` row shape,
  *   - the four client slot keys (`conversation.input.right`, `settings.section`,
  *     `conversation.view`, `tool.call.toolview`), the owner share of the keyed
@@ -30,6 +32,7 @@
  *
  * Usage:
  *   DSH_SOURCE_DIR=/path/to/harness-source node --import tsx scripts/verify-dsh-contract.ts
+ * Add `--workbench` to check only the Workbench host contract.
  */
 
 import { existsSync, readFileSync } from "node:fs"
@@ -341,6 +344,7 @@ const MIRROR = {
   client: "src/platform/adapters/dsh/web/ui/client.ts",
   toolViewContract: "src/platform/adapters/dsh/web/ui/tool-view-contract.ts",
   workerExecutor: "src/platform/adapters/dsh/execution/worker-executor.ts",
+  workbench: "src/platform/adapters/dsh/workbench-preset.ts",
 } as const
 
 // dsh-checkout relative paths (source root = $DSH_SOURCE_DIR).
@@ -355,7 +359,11 @@ const DSH = {
   sessionIndex: "packages/core/session/src/index.ts",
   sessionTypes: "packages/core/session/src/types.ts",
   cordisRegistry: "vendor/cordis/src/registry.ts",
+  cordisEvents: "vendor/cordis/src/events.ts",
+  cordisReflect: "vendor/cordis/src/reflect.ts",
   loaderEntry: "vendor/loader/src/config/entry.ts",
+  loaderTree: "vendor/loader/src/config/tree.ts",
+  presetRegistry: "packages/preset/agent-preset-registry/src/index.ts",
   conversationSlots: "packages/client/ui-conversation/src/client/contract/slots.ts",
   settingsSlots: "packages/client/ui-settings/src/client/contract/slots.ts",
   toolSlots: "packages/client/ui-tool/src/client/contract/slots.ts",
@@ -363,6 +371,32 @@ const DSH = {
 } as const
 
 const MEMBER_SEAMS: MembersSeam[] = [
+  {
+    id: "preset.AgentPresetRegistry.register",
+    mirrorFiles: [MIRROR.workbench],
+    mirrorDecl: "Registry",
+    sourceFiles: [DSH.presetRegistry],
+    sourceDecl: "AgentPresetRegistry",
+    mode: "subset",
+    methodsOnly: true,
+  },
+  {
+    id: "preset.Loader.entries",
+    mirrorFiles: [MIRROR.workbench],
+    mirrorDecl: "PresetContext.loader",
+    sourceFiles: [DSH.loaderTree],
+    sourceDecl: "EntryTree",
+    mode: "subset",
+    methodsOnly: true,
+  },
+  {
+    id: "preset.Loader.Entry",
+    mirrorFiles: [MIRROR.workbench],
+    mirrorDecl: "PresetEntry",
+    sourceFiles: [DSH.loaderEntry],
+    sourceDecl: "Entry",
+    mode: "subset",
+  },
   {
     id: "tool.ToolExecutor",
     mirrorFiles: [MIRROR.workerExecutor],
@@ -718,11 +752,43 @@ function dshVersion(dshRoot: string): string {
   }
 }
 
-function run(dshRoot: string): void {
-  for (const seam of MEMBER_SEAMS) checkMembersSeam(seam, dshRoot)
-  checkCordisConfig(dshRoot)
-  checkBundlePatch(dshRoot)
-  checkSlots(dshRoot)
+/** Cordis must pass the reading plugin's context and the original lookup to the hook. */
+function checkPresetServiceRead(dshRoot: string): void {
+  const seam = "preset.Cordis.internal/get"
+  seamCount += 1
+  const source = resolveIndex([DSH.cordisEvents, DSH.cordisReflect], dshRoot, seam)
+  if (!source) return
+  const events = source.index.get("Events")
+  const hook = events && findProperty(events, "internal/get")
+  const parameters = hook && ts.isMethodSignature(hook) ? hook.parameters : []
+  const next = parameters[3]?.type
+  if (parameters.length !== 4 || parameters[0]?.type?.getText() !== "Context" ||
+    parameters[1]?.type?.kind !== ts.SyntaxKind.StringKeyword || parameters[2]?.type?.getText() !== "Error" ||
+    !next || !ts.isFunctionTypeNode(next) || next.parameters.length !== 0) {
+    report(seam, 'Cordis Events must declare "internal/get"(context, service name, error, next)')
+  }
+  const invokesWaterfall = (node: ts.Node): boolean => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "waterfall") {
+      const args = node.arguments
+      if (args.length === 5 && ts.isStringLiteral(args[0]) && args[0].text === "internal/get") return true
+    }
+    return ts.forEachChild(node, child => invokesWaterfall(child) || undefined) ?? false
+  }
+  if (!invokesWaterfall(createSourceFile(resolve(dshRoot, DSH.cordisReflect)))) {
+    report(seam, 'Cordis service reads must dispatch the "internal/get" waterfall')
+  }
+}
+
+function run(dshRoot: string, workbenchOnly: boolean): void {
+  for (const seam of MEMBER_SEAMS) {
+    if (!workbenchOnly || seam.id.startsWith("preset.")) checkMembersSeam(seam, dshRoot)
+  }
+  checkPresetServiceRead(dshRoot)
+  if (!workbenchOnly) {
+    checkCordisConfig(dshRoot)
+    checkBundlePatch(dshRoot)
+    checkSlots(dshRoot)
+  }
 
   const version = dshVersion(dshRoot)
   if (drifts.length > 0) {
@@ -748,5 +814,5 @@ if (import.meta.main) {
     console.error(`verify-dsh-contract: DSH_SOURCE_DIR does not exist: ${dshRoot}`)
     process.exit(1)
   }
-  run(dshRoot)
+  run(dshRoot, process.argv.slice(2).includes("--workbench"))
 }

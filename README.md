@@ -222,6 +222,13 @@ mkdir -p ~/.dsh/rolebox && cd ~/.dsh/rolebox && rolebox init my-agent -y   # $DS
 
 Restart the harness. A non-bundle dsh install instead needs one `- insert:` row naming the profile-relative `./node_modules/rolebox/dist/entries/dsh.js` in the profile's `cordis.patch.yml` — see [examples/dsh/cordis.patch.yml](examples/dsh/cordis.patch.yml). Profile patch semantics, the web role-switch dock, and the `/rolebox` REST surface are documented in [docs/dsh-plugin-contract.md](docs/dsh-plugin-contract.md).
 
+With Standard enabled, the rolebox bundle adds **Rolebox Workbench** to the DSH
+Web new-conversation menu. Both presets can use rolebox graph, team and hashline
+tools. Workbench removes Standard's native subagent and workflow controls and
+adds guidance for choosing rolebox tools. Standard remains the default unless
+you select another preset in DSH settings.
+[Workbench tools and team defaults](skills/rolebox-config/references/configuration.md#rolebox-workbench-in-dsh-web)
+
 DSH exposes all 32 `lsp_*` tools by default. Install the appropriate language
 server on the host's `PATH`; an explicit `enabledNamespaces` allow-list must
 include `lsp`. Start with `lsp_servers`, then call `lsp_diagnostics` on an absolute

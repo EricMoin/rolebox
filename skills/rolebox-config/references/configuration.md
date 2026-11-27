@@ -502,6 +502,48 @@ namespace allow-list to keep them, or use `["*", "!lsp"]` to exclude the family.
 See [LSP runtime setup](runtime.md#lsp) for server installation, session workspace
 scope and verification calls.
 
+### Rolebox Workbench in DSH Web
+
+Install or update the rolebox bundle in the Web profile, then restart DSH.
+Choose **Rolebox Workbench** (`rolebox-workbench`) in a new conversation before
+the first turn. The Web profile offers the preset automatically. Standard is
+the default unless you have selected another preset in DSH settings.
+Rolebox registers graph, team and hashline tools for both presets. Workbench
+derives its composition from the profile's enabled Standard declaration.
+Disabling or removing Standard withdraws the derived Workbench entry. An enabled
+profile declaration named `rolebox-workbench` takes precedence even if it fails
+to mount. Disabling that override restores the derived entry when Standard is
+enabled. Profiles without a preset registry continue to use their host-wide tools.
+
+Workbench omits Standard's native `subagent`, `subagent_fork` and `workflow`
+tool entries from its top-level `delegation` group, together with their prompt instructions
+and the controls for native subagents. Those controls include `send_message`
+and `list_agents`. Depending on the DSH version and profile, the same entries
+can also supply `wait_agent`, `interrupt_agent` and `list_subagent_models`.
+Choose Standard for these tools. Workbench keeps the other Standard entries,
+including file tools, planning, compaction, skills, jobs and the isolated
+`workflow-ptc` service. It also preserves separately named subagent and
+workflow tools. Rolebox appends guidance to a top-level DSH persona with an
+absent or literal text suffix. A missing persona, a complete persona or a
+Cordis expression for the suffix leaves the profile's instructions in control.
+
+Use `graph_declare` for work with dependencies or explicit outcomes. For
+ongoing collaboration, select a top-level role in the composer, discover peers
+with `team_list_roles`, then use `team_create` and `team_send_event`. Team
+tools require a host with durable sessions. Check `enabledNamespaces` and the
+role's tool policy if an expected tool is missing. See [Role teams](orchestration.md#role-teams-dsh).
+
+New team peers start with the host default preset. Set Workbench as the default
+in DSH settings if new peers should use it too. A resumed peer uses its recorded
+preset ID. If that ID no longer resolves, rolebox tries the current default.
+If a resolved preset fails to mount, peer startup fails with the host error.
+
+For a targeted edit to local text, use `hashline_read` and pass its version and
+`LINE#HASH` anchors to `hashline_edit`. Read again after a version conflict.
+Hashline accesses files directly on the host. Use DSH's native file tools for
+images, remote filesystems and workspaces that require its sandbox or file
+observation policy.
+
 ## Model aliases
 
 Place aliases in `<harness-home>/role_config.yaml`:

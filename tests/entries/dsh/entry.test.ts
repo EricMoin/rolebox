@@ -873,9 +873,14 @@ describe("dsh plugin apply()", () => {
   it("resolves roles from a temp rolebox dir, registers tools + agents, reports counts", async () => {
     writeRoleYaml("tester", SIMPLE_ROLE);
     const { ctx, tools, providers, listeners } = createFakeCtx();
+    const mountPlugin = vi.fn();
+    ctx.plugin = mountPlugin;
 
     const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
     const stats: DshPluginStats = disposer.stats;
+    expect(mountPlugin).toHaveBeenCalledWith(expect.objectContaining({
+      name: "rolebox-workbench-preset", inject: ["loader", "agentPresets"], apply: expect.any(Function),
+    }));
 
     // Role discovery/resolution against the temp dir.
     expect(stats.discovered).toBeGreaterThanOrEqual(1);
