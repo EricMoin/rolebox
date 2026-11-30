@@ -46,7 +46,7 @@ import type {
 } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import { createActiveRoleRef } from "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts";
 import type { AgentDefinition } from "../../../../../src/platform/types.ts";
-import type { ResolvedFunction } from "../../../../../src/types.ts";
+import type { ResolvedFunction, ResolvedRole } from "../../../../../src/types.ts";
 
 // ── Fakes (platform-test convention) ────────────────────────────────────────
 
@@ -77,13 +77,13 @@ function makeAgent(id: string, overrides: Partial<AgentDefinition> = {}): AgentD
 }
 
 /** Minimal ResolvedFunction factory for the role function map. */
-function makeFunction(name: string, description: string): ResolvedFunction {
+function makeFunction(name: string, description: string, source: FunctionSource = FunctionSource.RoleLocal): ResolvedFunction {
   return {
     name,
     description,
     content: `content for ${name}`,
     filePath: `/fake/functions/${name}.ts`,
-    source: FunctionSource.RoleLocal,
+    source,
   };
 }
 
@@ -134,15 +134,18 @@ function createFakeRegistry() {
  * a DshSystemPromptAdapter wired to all of it. The roleFunctionsMap is
  * returned so tests can populate the active role's functions.
  */
-function createFixture(agents: AgentDefinition[], isGraphWorker?: (context: DshSystemPromptContext) => boolean) {
+function createFixture(agents: AgentDefinition[], isGraphWorker?: (context: DshSystemPromptContext) => boolean,
+  discoveryRolePrompt?: (roleId: string) => string | undefined) {
   const subagents = createFakeSubagents();
   const registrar = new DshAgentRegistrar({ subagents });
   const roleFunctionsMap = new Map<string, ResolvedFunction[]>();
+  const roles: ResolvedRole[] = [];
   const activeRole = createActiveRoleRef();
   return {
     subagents,
     registrar,
     roleFunctionsMap,
+    roles,
     activeRole,
     async build() {
       await registrar.register(agents);
@@ -152,8 +155,10 @@ function createFixture(agents: AgentDefinition[], isGraphWorker?: (context: DshS
           registrar,
           activeRole,
           roleFunctionsMap,
+          roles: () => roles,
           directory: process.cwd(),
           isGraphWorker,
+          discoveryRolePrompt,
         }),
       };
     },
@@ -316,6 +321,48 @@ describe("DshSystemPromptAdapter section provider", () => {
 
 describe("DshSystemPromptAdapter context provider", () => {
   const CTX: DshSystemPromptContext = { agent: { id: "s1" }, sessionID: "s1" };
+
+  it.each(["standard", "rolebox-workbench"])("renders the compact role and omits only implicit built-in defaults in %s", async preset => {
+    const fixture = createFixture([makeAgent("tester", { systemPrompt: "role and full public catalog" })],
+      undefined, id => id === "tester" ? "role and discovery hint" : undefined);
+    const { activeRole, adapter } = await fixture.build();
+    const role: ResolvedRole = {
+      id: "tester", config: { name: "tester", description: "", prompt: "", functions: [] },
+      prompt: "", functions: [], references: [], skills: [], subagents: [],
+    };
+    fixture.roles.push(role);
+    fixture.roleFunctionsMap.set("tester", ["plan", "execute", "loop"].map(name =>
+      makeFunction(name, name, FunctionSource.BuiltIn)));
+    activeRole.set("s1", "tester");
+    const { registry, sections, contexts } = createFakeRegistry();
+    adapter.register(registry);
+    const agent = { id: "s1", ctx: { get: () => ({ composedPreset: () => preset }) } };
+    expect(sections[0].text({ agent })).toBe("role and discovery hint");
+    expect(contexts[0].text({ agent })).toBe("");
+    expect(sections[0].text(CTX)).toBe("role and full public catalog");
+    expect(contexts[0].text(CTX)).toContain("### plan");
+
+    role.config.functions = ["plan"];
+    role.config.auto_activate = ["execute"];
+    const configured = contexts[0].text({ agent });
+    expect(configured).toContain("content for plan");
+    expect(configured).toContain("content for execute");
+    expect(configured).not.toContain("content for loop");
+    expect(configured).not.toContain("|function_name|");
+
+    role.subagents.push({
+      ...role, config: { name: "Worker", description: "", prompt: "" }, id: "tester--worker",
+      subagents: [], parentId: "tester", inheritedFrom: {},
+    });
+    fixture.roleFunctionsMap.set("tester--worker", [
+      makeFunction("plan", "Project planning"), makeFunction("execute", "Shared execution", FunctionSource.Global),
+      makeFunction("loop", "Repeat steps", FunctionSource.BuiltIn), makeFunction("triage", "Route requests"),
+    ]);
+    activeRole.set("s1", "tester--worker");
+    const child = contexts[0].text({ agent });
+    for (const name of ["plan", "execute", "triage"]) expect(child).toContain(`content for ${name}`);
+    expect(child).not.toContain("content for loop");
+  });
 
   it("returns the available-functions block for the active role's function map", async () => {
     const fixture = createFixture([makeAgent("tester")]);

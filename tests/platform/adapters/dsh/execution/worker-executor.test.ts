@@ -27,7 +27,7 @@ describe("DSH worker executor loading", () => {
       } });
       await fiber.await();
       expect(factory).toBeTypeOf("function");
-      expect(loader.imports).toEqual(["@deepseek-ai/dsh-tool-executor-native", "@deepseek-ai/dsh-tools/pipeline"]);
+      expect(loader.imports).toEqual(["@deepseek-ai/dsh-scope", "@deepseek-ai/dsh-tool-executor-native", "@deepseek-ai/dsh-tools/pipeline"]);
     } finally { await ctx.fiber.dispose(); }
   });
 
@@ -48,7 +48,7 @@ describe("DSH worker executor loading", () => {
     try {
       const factory = await loadDshWorkerExecutorFactory(ctx, "registry");
       expect(factory({})).toHaveProperty("registry");
-      expect(loader.imports).toEqual(["@deepseek-ai/dsh-tools/pipeline"]);
+      expect(loader.imports).toEqual(["@deepseek-ai/dsh-scope", "@deepseek-ai/dsh-tools/pipeline"]);
     } finally { await ctx.fiber.dispose(); }
   });
 

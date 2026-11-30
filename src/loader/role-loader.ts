@@ -18,6 +18,7 @@ import { resolveModel } from "../resolver/model-resolver.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
 import type { RoleConfig, SubAgentConfig, DispatchRoleConfig, GraphRoleConfig, MemoryConfig } from "../types.ts";
 import { parseMemoryConfig } from "../memory/config.ts";
+import { roleToolPreloadField } from "./tool-preload.ts";
 import { RoleMode, ROLE_MODE_VALUES, SUBAGENT_ID_SEPARATOR, INHERITABLE_FIELDS, ROLE_YAML } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type { Logger, ILogObj } from "../logger.ts";
@@ -118,6 +119,7 @@ export function applyInheritance(
       ? { prompt_file: child.prompt_file }
       : {}),
     ...(child.skills !== undefined ? { skills: child.skills } : {}),
+    ...(child.tool_preload !== undefined ? { tool_preload: child.tool_preload } : {}),
     ...(child.opencode_skills !== undefined
       ? { opencode_skills: child.opencode_skills }
       : {}),
@@ -356,6 +358,7 @@ function buildRoleConfig(
     ...(resolved.tools != null && typeof resolved.tools === "object"
       ? { tools: resolved.tools as Record<string, boolean> }
       : {}),
+    ...roleToolPreloadField(resolved.tool_preload, resolved.name as string, message => log.warn(message)),
     ...(typeof resolved.temperature === "number"
       ? { temperature: resolved.temperature }
       : {}),

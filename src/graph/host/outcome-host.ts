@@ -214,6 +214,10 @@ export interface OutcomeHostOptions {
   readonly deliver: HostDispatchDelivery;
   /** Resolve task tools for the compiled worker role in the declaring host invocation. */
   readonly workerTaskToolsOf?: (invocation: HostDispatchInvocation, workerAgent: string) => readonly string[] | undefined;
+  /** A preset can own worker presentation. Returning undefined keeps the node's declared mode. */
+  readonly workerToolPresentationOf?: (
+    invocation: HostDispatchInvocation, workerAgent: string, inheritedTools: readonly string[] | undefined,
+  ) => WorkerToolPresentation | undefined;
   readonly defaultWorkerToolPresentation?: WorkerToolPresentation;
   /** The validator capabilities this host installs (defaults to none). */
   readonly validators?: ValidatorRegistry;
@@ -983,6 +987,7 @@ export class OutcomeHost {
     | undefined;
   private readonly dispatchAdapter: HostOutcomeDispatch;
   private readonly workerTaskToolsOf: OutcomeHostOptions["workerTaskToolsOf"];
+  private readonly presentationPolicy: OutcomeHostOptions["workerToolPresentationOf"];
   private readonly defaultWorkerToolPresentation: WorkerToolPresentation | undefined;
   /** The platform port the boot sweep observes a confirmed execution through. */
   private readonly observeExecution: HostExecutionObservationPort | undefined;
@@ -1074,6 +1079,7 @@ export class OutcomeHost {
     });
     this.workerSessionOf = options.workerSessionOf;
     this.workerTaskToolsOf = options.workerTaskToolsOf;
+    this.presentationPolicy = options.workerToolPresentationOf;
     this.defaultWorkerToolPresentation = options.defaultWorkerToolPresentation;
     this.observeExecution = options.observeExecution;
     this.derivedOutcomeOf = options.derivedOutcomeOf;
@@ -1096,12 +1102,8 @@ export class OutcomeHost {
     this.dispatchAdapter = new HostOutcomeDispatch({
       executions: this.executions,
       deliver: (request, effect, invocation, inputView) => {
-        const inheritedTools = this.inheritedTaskTools(invocation, request.agent);
-        const toolPresentation = request.toolPresentation ?? this.defaultWorkerToolPresentation;
-        options.deliver({ ...request,
-          ...(inheritedTools === undefined ? {} : { inheritedTools }),
-          ...(toolPresentation === undefined ? {} : { toolPresentation }),
-        }, effect, invocation, inputView);
+        const tools = this.hostWorkerTools(invocation, request.agent, request.toolPresentation);
+        options.deliver({ ...request, ...tools }, effect, invocation, inputView);
       },
       invocation: () => this.holder.current(),
       // The graph's own declaring invocation, not the ambient one: this is what
@@ -3108,11 +3110,24 @@ export class OutcomeHost {
     const binding = this.nodeToolGrantOf(principal);
     if (!binding) return BASELINE_WORKER_GRANT;
     const { agent, grant } = binding;
-    if (!this.workerTaskToolsOf) return grant;
+    if (!this.workerTaskToolsOf && !this.presentationPolicy) return grant;
     try {
-      const inheritedTools = this.inheritedTaskTools(this.originOf(principal.graphId), agent);
-      return Object.freeze({ ...grant, inheritedTools });
-    } catch { return Object.freeze({ ...grant, inheritedTools: Object.freeze([]) }); }
+      const origin = this.originOf(principal.graphId);
+      // A lost origin cannot substantiate a preset override or a legacy code broker.
+      if (!origin && this.presentationPolicy) return BASELINE_WORKER_GRANT;
+      const tools = this.hostWorkerTools(origin, agent, grant.toolPresentation);
+      return Object.freeze({ ...grant, ...tools });
+    } catch { return BASELINE_WORKER_GRANT; }
+  }
+
+  private hostWorkerTools(invocation: HostDispatchInvocation | undefined, workerAgent: string, declared?: WorkerToolPresentation) {
+    const inheritedTools = this.inheritedTaskTools(invocation, workerAgent);
+    const preset = invocation && this.presentationPolicy?.(invocation, workerAgent, inheritedTools);
+    const toolPresentation = preset ?? declared ?? this.defaultWorkerToolPresentation;
+    return {
+      ...(inheritedTools === undefined ? {} : { inheritedTools }),
+      ...(toolPresentation === undefined ? {} : { toolPresentation }),
+    };
   }
 
   private inheritedTaskTools(invocation: HostDispatchInvocation | undefined, workerAgent: string): readonly string[] | undefined {

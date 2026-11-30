@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { createSubLogger } from "../../../logger.ts";
+import { workbenchPresetId as presetId } from "./preset-discovery.ts";
 
-const presetId = "rolebox-workbench";
 const presetModule = "@deepseek-ai/dsh-agent-preset";
 const guidance = [
-  "Use the tools available to your current role. Handle a small task directly.",
+  "Rolebox Workbench. Handle small tasks directly when your role permits. To use a tool whose schema is missing, search the session's tool directory and describe its exact name.",
   "If you received a graph node's attempt handoff, carry out that node's task with the task tools available to your assigned role. " +
     "Follow the handoff to submit a declared outcome with graph_submit_outcome. Stop once the host accepts it.",
   "In the coordinating session, use graph_declare with available role IDs for bounded work with dependencies, review gates or explicit outcomes.",

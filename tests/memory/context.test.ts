@@ -162,7 +162,7 @@ describe("buildMemoryContext", () => {
     const discoveryCall = buildMemoryContext({ roleId: "reviewer", tools: ["memory_recall"], presentation: "discover", discoverInvocation: "call" });
     expect(discoveryCall).toContain('graph_worker_tools(action="describe"');
     expect(discoveryCall).toContain('graph_worker_tools(action="call"');
-    expect(discoveryCall).toContain("not direct tool calls");
+    expect(discoveryCall).toContain("Call the native tool when its schema is visible for this step");
     const code = buildMemoryContext({ roleId: "reviewer", tools: ["memory_recall"], presentation: "code" });
     expect(code).toContain('graph_worker_tools(action="describe"');
     expect(code).toContain("graph_worker_code with await tools.call(name, args)");

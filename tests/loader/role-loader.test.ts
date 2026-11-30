@@ -62,6 +62,40 @@ async function writeSubagentYaml(
 }
 
 describe("discoverRoles", () => {
+  it("loads each role's own tool preloads through inline, nested and directory declarations", async () => {
+    await writeRoleYaml("director", [
+      "name: Director", "prompt: Coordinate", "tool_preload: [read, graph_declare, read]",
+      "tools: { write: false }", "subagents:",
+      "  - name: Review", "    prompt: Review", "    subagents:",
+      "      - name: Check", "        prompt: Check", "        tool_preload: []",
+    ].join("\n"));
+    await writeSubagentYaml("director", "design", [
+      "name: Design", "prompt: Design", "tool_preload: [read, write]", "tools: { write: true }",
+    ].join("\n"));
+    const role = (await discoverRoles(tmpDir)).get("director")!;
+    expect(role.tool_preload).toEqual(["read", "graph_declare"]);
+    expect(role.tools).toEqual({ write: false });
+    const review = role.subagents!.find(child => child.name === "Review")!;
+    expect(review).not.toHaveProperty("tool_preload");
+    expect(review.subagents![0].tool_preload).toEqual([]);
+    expect(role.subagents!.find(child => child.name === "Design")).toMatchObject({
+      tool_preload: ["read", "write"], tools: { write: true },
+    });
+  });
+
+  it.each([null, "read", ["read", 3], [""], ["browse_*"], ["read write"], Array(33).fill("read")].map(raw => ({ raw })))(
+    "warns and ignores malformed tool_preload (case $#) without dropping the role or its tools",
+    async ({ raw }) => {
+      await writeRoleYaml("review", JSON.stringify({
+        name: "Review", prompt: "Review", tools: { write: false }, tool_preload: raw,
+      }));
+      const role = (await discoverRoles(tmpDir)).get("review");
+      expect(role?.tools).toEqual({ write: false });
+      expect(role).not.toHaveProperty("tool_preload");
+      expect(capturedLogs.flat().some(message => String(message).includes("tool_preload"))).toBe(true);
+    },
+  );
+
   it("matches inline and file subagents by canonical ID while retaining inline precedence", async () => {
     await writeRoleYaml("reviewer", [
       "name: Reviewer", "description: Reviews changes", "prompt: Review", "subagents:",

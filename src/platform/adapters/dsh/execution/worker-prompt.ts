@@ -23,7 +23,7 @@ export function prepareDshGraphWorkerExecutionPrompt(
   const agent = findGraphWorkerRole(roles, agentId);
   if (!agent) throw new Error(`Graph worker agent is not resolved: ${agentId}`);
   return [
-    buildGraphWorkerToolGrantBlock(declaredTools, presentation),
+    buildGraphWorkerToolGrantBlock(declaredTools, presentation, undefined, "call"),
     "DSH applies the assigned worker role's tool settings within this session's tool catalog. Choose direct calls from the tools listed for this step. If a required command is unavailable, " +
       "use the available tools for the rest of the task and report the unrun check in your outcome.",
     `Worker workspace: ${workspace}. The host's working-directory behavior, permissions and sandbox policy apply.`,

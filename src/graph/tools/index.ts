@@ -210,10 +210,10 @@ function createGraphDeclareTool(
           "The v3 declaration as JSON text or an already-parsed JSON value: " +
           "{ version: 3, name, nodes[], edges[], loop_groups?[] } with the closed " +
           "v3 grammar (nodes declare outcomes; every edge binds one). " +
-          "The host resolves each worker's authorized task tools. Node tool lists cannot change that grant. Graph control and recursive dispatch remain unavailable. Use " +
-          "toolPresentation: { mode: 'native' | 'discover' | 'code', preload?: [exact granted names] }. " +
-          "Presentation controls visibility only and never expands a worker's authorization. " +
-          "Hosts default to native presentation, exposing authorized tool schemas directly. See worker-tools.md for host support.",
+          "The host resolves each worker's authorized task tools. Node tool lists cannot change that grant. Graph control and recursive dispatch remain unavailable. " +
+          "On DSH Standard and Workbench, omit toolPresentation: the preset supplies discovery and the worker role supplies its initial tools. " +
+          "Other presets and hosts can support toolPresentation: { mode: 'native' | 'discover' | 'code', preload?: [exact granted names] }. " +
+          "Presentation controls schema visibility only. See worker-tools.md for host support.",
         ),
       graph_id: z
         .string()

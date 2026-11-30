@@ -20,6 +20,7 @@ import { createSubLogger, formatError } from "../logger.ts";
 import type { Logger, ILogObj } from "../logger.ts";
 import { validateRoleId } from "./role-loader.ts";
 import { parseMemoryConfig } from "../memory/config.ts";
+import { roleToolPreloadField } from "./tool-preload.ts";
 
 let log: Logger<ILogObj> = createSubLogger("role-loader");
 
@@ -127,6 +128,7 @@ function buildSubAgentFields(
     ...(entry.tools != null && typeof entry.tools === "object"
       ? { tools: entry.tools as Record<string, boolean> }
       : {}),
+    ...roleToolPreloadField(entry.tool_preload, entry.name as string, message => log.warn(message)),
     ...(Array.isArray(entry.skills)
       ? { skills: entry.skills as string[] }
       : {}),

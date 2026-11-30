@@ -51,6 +51,12 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
       return rich;
     },
   };
+  class NativeToolExecutor implements DshWorkerToolExecutor {
+    describe(schemas: readonly DshToolDefinition[]) { return { schemas }; }
+    async execute() { return undefined; }
+  }
+  const inheritedExecutor = new NativeToolExecutor();
+  if (executorMode) Object.assign(registry, { selectExecutor: () => inheritedExecutor });
   const boundary = installDshGraphWorkerBoundary({
     workerPrincipalOf: id => confirmed && id === "worker" ? principal : undefined,
     workerDeclaredToolsOf: () => startup.declaredTools,
@@ -61,8 +67,9 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
       return startup;
     },
   }, registry, (event, listener) => { listeners.set(event, listener); return () => { listeners.delete(event); }; },
-  executorMode ? () => ({ executor: { describe: tools => ({ schemas: tools }), execute: async () => undefined },
-    invoke: execution => registry.execute!(execution) }) : undefined);
+  executorMode ? Object.assign(() => ({ executor: inheritedExecutor,
+    invoke: (execution: Parameters<NonNullable<DshGraphWorkerRegistry["execute"]>>[0]) => registry.execute!(execution) }),
+    { parentScopeOf: () => undefined }) : undefined);
   const start = async () => {
     await boundary.start("attempt", async () => { await listeners.get("agent/created")!({ agent }); }, startup);
   };
@@ -94,6 +101,21 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
     confirm: () => { confirmed = true; }, guard: (name: string) => guard({ name, agent }),
     grantReads: () => grantReads, failGrant: () => { grantUnavailable = true; } };
 }
+
+it("stops calling native tools when a Workbench worker's inherited executor changes", async () => {
+  const f = createFixture({ inheritedTools: ["custom_search"], toolPresentation: { mode: "discover" } }, true);
+  Object.assign(f.agent.ctx!, { get: () => ({ composedPreset: () => "rolebox-workbench" }) });
+  try {
+    await f.start();
+    expect(JSON.stringify(await f.call("graph_worker_tools", { action: "list" }))).toContain("custom_search");
+    class CustomExecutor { describe() { return { schemas: [] }; } }
+    Object.assign(f.registry, { selectExecutor: () => new CustomExecutor() });
+    await expect(f.visible()).rejects.toThrow(/tool backend changed/);
+    const result = await f.call("graph_worker_tools", { action: "call", name: "custom_search", arguments: {} });
+    expect(JSON.stringify(result)).toContain("tool backend changed");
+    expect(f.executions).toHaveLength(0);
+  } finally { f.boundary.dispose(); }
+});
 
 describe.each(["presentation switch", "scoped executor"])("dsh worker capability integration with %s", mode => {
   const fixture = (startup: DshWorkerStartupTools) => createFixture(startup, mode === "scoped executor");
@@ -134,6 +156,20 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
     f.register("workflow");
     try {
       await expect(f.start()).rejects.toThrow(/outside the worker's authorized tools: workflow/);
+    } finally { f.boundary.dispose(); }
+  });
+
+  it.each(["standard", "rolebox-workbench"])("keeps %s discovery available when the child scope omits a role preload", async preset => {
+    const f = fixture({ inheritedTools: ["mcp_docs_lookup", "custom_search"],
+      toolPresentation: { mode: "discover", preload: ["mcp_docs_lookup", "custom_search"] } });
+    Object.assign(f.agent.ctx!, { get: () => ({ composedPreset: () => preset }) });
+    f.hidden.add("custom_search");
+    try {
+      await f.start();
+      expect(await f.visible()).toEqual([...DSH_GRAPH_WORKER_TOOLS, "mcp_docs_lookup", "graph_worker_tools"]);
+      expect(JSON.stringify(await f.call("graph_worker_tools", { action: "list" }))).not.toContain("custom_search");
+      f.hidden.add("mcp_docs_lookup");
+      expect(await f.visible()).toEqual([...DSH_GRAPH_WORKER_TOOLS, "graph_worker_tools"]);
     } finally { f.boundary.dispose(); }
   });
 
@@ -282,9 +318,12 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
       const listed = await f.call("graph_worker_tools", { action: "list" });
       expect(JSON.stringify(listed)).toContain("mcp_docs_lookup");
       expect(JSON.stringify(listed)).not.toContain("private_lookup");
+      expect(f.boundary.catalogOf(f.agent)?.map(tool => tool.name)).not.toContain("private_lookup");
+      expect(f.boundary.selectedToolsOf(f.agent)).toEqual([]);
       await f.call("graph_worker_tools", { action: "describe", name: "mcp_docs_lookup" });
       expect(await f.visible()).toContain("mcp_docs_lookup");
       expect(JSON.stringify(await f.call("graph_worker_tools", { action: "call", name: "private_lookup", arguments: {} }))).toContain("not authorized");
+      expect(f.boundary.selectedToolsOf(f.agent)).toEqual(["mcp_docs_lookup"]);
       expect(f.executions).toHaveLength(0);
       const result = await f.call("graph_worker_tools", { action: "call", name: "mcp_docs_lookup", arguments: {} });
       const execution = f.executions[0]!;
@@ -303,6 +342,9 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
     const f = fixture({ declaredTools: ["mcp_docs_*"], toolPresentation: { mode: "code" } });
     try {
       await f.start();
+      await f.call("graph_worker_code", { source: 'return (await tools.describe("mcp_docs_lookup")).name;' });
+      expect(f.boundary.selectedToolsOf(f.agent)).toEqual(["mcp_docs_lookup"]);
+      expect(f.executions).toHaveLength(0);
       const result = await f.call("graph_worker_code", {
         source: 'const result = await tools.call("mcp_docs_lookup", {}); emit(result); return result.value.count;',
       });

@@ -61,6 +61,10 @@ describe("DSH graph worker prompt", () => {
     expect(prompt).not.toContain("disposable per-command");
     expect(prompt).not.toContain("private copies");
     if (mode !== "native") expect(prompt).toContain("list/search authorized host tools");
+    if (mode === "discover") {
+      expect(prompt).toContain("when its schema is visible for this step");
+      expect(prompt).toContain('Otherwise use graph_worker_tools(action="call"');
+    }
     if (mode === "code") expect(prompt).toContain("graph_worker_code to call them from JavaScript");
   });
 

@@ -55,6 +55,7 @@ conversations without a rolebox role do not receive this instruction.
 | `auto_activate`, `locked` | Automatically activate listed functions / prevent their deactivation |
 | `references` | Map of reference names to paths or `{ path, description }` |
 | `permission`, `tools` | Role tool policy, subject to host enforcement |
+| `tool_preload` | Tools to show on the first DSH Standard or Workbench request |
 | `memory` | Summary injection and DSH recall settings |
 | `subagents` | Inline child definitions; directories also work |
 | `dispatch` | Background and synchronous prompt timeouts |
@@ -105,6 +106,34 @@ by the longest matching trailing-star pattern.
 To give a DSH worker a fixed list of task tools, put `"*": false` and the
 allowed names in its `tools` map. The graph grant reads this map.
 
+### Tool discovery in Standard and Workbench
+
+Standard and Workbench read the same `tool_preload` from each role. Choose
+tools the role needs for its first action. For example, a Design worker that
+produces files can start with these tools.
+
+```yaml
+tool_preload: [load_role_skill, load_reference, read, write]
+```
+
+Each role and subagent has its own list. With the field omitted, a selected
+role starts with the available, permitted tools among `load_role_skill`,
+`load_reference` and `read`. Set `tool_preload: []` for discovery alone
+(graph workers also receive `graph_submit_outcome`). A session with no role
+starts with discovery and `read` when available. List up to 32 exact names.
+A malformed list produces a warning and uses the default. Both presets skip
+unavailable or denied tools and resolve a Rolebox name to its registered
+alias after a collision. Other presets and hosts keep their own presentation.
+Reload the role definitions after editing.
+
+Both presets use the role's memory settings and tool permissions to inject saved
+summaries and recall entries even when the corresponding tools are deferred.
+Selecting a memory tool expands the instructions for working with those entries.
+Standard's built-in in-process spawn and fork providers use the no-role
+startup list for children without a Rolebox role. They discover tools from
+the child's own DSH scope. Other subagent providers without a matching
+Rolebox role keep their own tool surface.
+
 ## Subagents
 
 Inline children can share a role's directory:
@@ -138,7 +167,7 @@ An explicit child value replaces the whole field, including a partial `memory`
 block or `tools` map. Set `tools` explicitly on more deeply nested roles that
 need restrictions. DSH allows unmatched task tools. For example,
 `tools: { "*": false, read: true }` limits a worker's task tools to `read`.
-Prompts, skill/function lists, `auto_activate` and `locked` do not inherit.
+Prompts, skill/function lists, `tool_preload`, `auto_activate` and `locked` do not inherit.
 Default built-in functions are resolved separately for each child.
 
 ## Codex role mapping

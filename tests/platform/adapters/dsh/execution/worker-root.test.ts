@@ -19,24 +19,71 @@ function sourceHost() {
   return { host, baseUrl: new URL(".", pathToFileURL(anchor)).href };
 }
 
+it.skipIf(!hasRegistry)("keeps a Workbench child's custom root when its parent can access more tools", async () => {
+  const { host, baseUrl } = sourceHost();
+  const { Context } = await host("cordis");
+  const ctx = new Context();
+  ctx.baseUrl = baseUrl;
+  let stop: (() => void) | undefined;
+  try {
+    await ctx.plugin((await host("cordis-plugin-loader")).default);
+    for (const name of ["dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
+      await ctx.plugin((await ctx.loader.import("@deepseek-ai/" + name)).default);
+    }
+    const { createScope } = await ctx.loader.import("@deepseek-ai/dsh-scope");
+    const { NativeToolRegistry } = await ctx.loader.import("@deepseek-ai/dsh-tools/pipeline");
+    ctx.provide("agentPresets", { composedPreset: () => "rolebox-workbench" });
+    ctx.tools.setRoot(new NativeToolRegistry());
+    for (const name of ["read", "write", "graph_submit_outcome"]) {
+      ctx.tools.register({ name, description: name, parameters: { type: "object", properties: {} },
+        output: { schema: {}, render: () => [] }, execute: async () => name });
+    }
+    const worker = { id: "worker", ctx: undefined as DshWorkerAgent["ctx"] };
+    await ctx.plugin({ inject: ["tools", "agentPresets"], apply(owner: unknown) {
+      const preset = {};
+      const scoped = createScope(owner, preset).ctx;
+      class ReadOnlyRegistry extends NativeToolRegistry {
+        get(name: string, scope?: object) { return name === "write" ? undefined : super.get(name, scope); }
+        getAll(scope?: object) { return super.getAll(scope).filter((tool: { name: string }) => tool.name !== "write"); }
+      }
+      scoped.tools.setRoot(new ReadOnlyRegistry());
+      worker.ctx = createScope(owner, worker, { parent: preset }).ctx;
+    } });
+    const grant = { inheritedTools: ["read", "write"], toolPresentation: { mode: "discover" as const } };
+    const boundary = installDshGraphWorkerBoundary({
+      workerPrincipalOf: () => undefined,
+    }, ctx.tools, (event, listener) => ctx.on(event, listener), await loadDshWorkerExecutorFactory(ctx, "registry"));
+    stop = boundary.dispose;
+    expect(ctx.tools.get("write", { id: "parent" })).toBeDefined();
+    expect(() => boundary.prepare(worker, true, grant)).toThrow(/native DSH tool backend/);
+    expect(ctx.tools.get("write", worker)).toBeUndefined();
+    expect(ctx.tools.getAll(worker).map((tool: { name: string }) => tool.name).sort()).toEqual(["graph_submit_outcome", "read"]);
+  } finally {
+    stop?.();
+    await ctx.fiber.dispose();
+  }
+});
+
 it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
   "shows and executes the parent's authorized tools through a %s worker root", async mode => {
     const { host, baseUrl } = sourceHost();
     const { Context } = await host("cordis");
-    const { createScope } = await host("dsh-scope");
-    const { ToolStep, NativeToolRegistry } = await host("dsh-tools/pipeline");
     const ctx = new Context();
     ctx.baseUrl = baseUrl;
     let stop: (() => void) | undefined;
     try {
-      for (const name of ["cordis-plugin-loader", "dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
-        await ctx.plugin((await host(name)).default);
+      await ctx.plugin((await host("cordis-plugin-loader")).default);
+      for (const name of ["dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
+        await ctx.plugin((await ctx.loader.import("@deepseek-ai/" + name)).default);
       }
+      const { createScope } = await ctx.loader.import("@deepseek-ai/dsh-scope");
+      const { ToolStep, NativeToolRegistry } = await ctx.loader.import("@deepseek-ai/dsh-tools/pipeline");
+      ctx.provide("agentPresets", { composedPreset: () => mode === "discover" ? "standard" : "custom" });
       ctx.tools.setRoot(new NativeToolRegistry());
       const parent = { id: "parent" };
       const worker = { id: "worker", ctx: undefined as DshWorkerAgent["ctx"] };
       let disposeScope!: () => Promise<void>;
-      await ctx.plugin({ inject: ["tools", "systemPrompt"], apply(owner: unknown) {
+      await ctx.plugin({ inject: ["tools", "systemPrompt", "agentPresets"], apply(owner: unknown) {
         const scope = createScope(owner, worker);
         worker.ctx = scope.ctx;
         disposeScope = () => scope.dispose();
@@ -61,11 +108,13 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
             { read_file: allowRead, ungranted: false }),
         };
       };
-      const boundary = installDshGraphWorkerBoundary({
+      const factory = await loadDshWorkerExecutorFactory(ctx, "registry");
+      const install = () => installDshGraphWorkerBoundary({
         workerPrincipalOf: id => id === worker.id
           ? { graphId: "g", attemptId: "a", workerSessionId: id, executionId: id } : undefined,
         workerToolGrantOf: grant,
-      }, ctx.tools, (event, listener) => ctx.on(event, listener), await loadDshWorkerExecutorFactory(ctx, "registry"));
+      }, ctx.tools, (event, listener) => ctx.on(event, listener), factory);
+      const boundary = install();
       stop = boundary.dispose;
       boundary.prepare(worker, true, grant());
       const capture = async () => {
@@ -79,6 +128,9 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
         return batch.results[0].result;
       }
       const first = await capture();
+      const taskCatalog = boundary.catalogOf(worker)?.map(tool => tool.name);
+      expect(taskCatalog).toContain("read_file");
+      expect(taskCatalog).not.toContain("ungranted");
       expect(first.names).not.toContain("graph_status");
       expect(first.names).not.toContain("ungranted");
       expect(first.names).toContain("graph_submit_outcome");
@@ -99,6 +151,7 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
         const args = mode === "code" ? { source: 'return await tools.call("read_file", {})' }
           : { action: "call", name: "read_file", arguments: {} };
         expect(JSON.stringify(await call(broker, args, first.step))).toContain("fixture result");
+        expect(boundary.selectedToolsOf(worker)).toContain("read_file");
         const unguard = ctx.tools.guard(({ name }: { name: string }) => name === "read_file" ? "host policy refusal" : undefined);
         expect(JSON.stringify(await call(broker, args, first.step))).toContain("host policy refusal");
         unguard();
@@ -119,6 +172,15 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
       expect(JSON.stringify(lateCall)).toContain("read_file");
       expect(ran).toBe(1);
       expect((await capture()).names).not.toContain("read_file");
+      expect(boundary.catalogOf(worker)?.map(tool => tool.name)).not.toContain("read_file");
+      if (mode === "discover") {
+        boundary.dispose();
+        expect(() => ctx.tools.getAll(worker)).toThrow(/registry/i);
+        const reloaded = install();
+        stop = reloaded.dispose;
+        reloaded.prepare(worker, true, grant());
+        expect((await capture()).names.sort()).toEqual(["graph_submit_outcome", "graph_worker_tools"]);
+      }
       removeRead();
       await disposeScope();
       const readsAfterDisposal = grantReads;

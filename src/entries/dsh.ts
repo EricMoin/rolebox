@@ -4,6 +4,7 @@ import { loadDshWorkerExecutorFactory, type DshWorkerExecutorContext } from "../
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
 import { dshWorkerTaskToolAllowed, installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
 import { prepareDshGraphWorkerExecutionPrompt, prepareDshGraphWorkerRolePrompt } from "../platform/adapters/dsh/execution/worker-prompt.ts";
+import { installDshRoleToolDiscovery } from "../platform/adapters/dsh/tools/role-tool-discovery.ts";
 import { findGraphWorkerRole } from "../prompt/graph-worker.ts";
 /**
  * dsh (DeepSeek Harness) cordis plugin entry point — `src/dsh-plugin.ts`
@@ -106,15 +107,13 @@ import {
 } from "../platform/adapters/dsh/tools/role-tool-policy.ts";
 import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
 import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
-import { COMPUTER_TOOL_NAMES } from "../loader/computer-grants.ts";
-import { BROWSE_TOOL_NAMES } from "../loader/browse-grants.ts";
 import { createDshComputerContext } from "../platform/adapters/dsh/context/computer-context.ts";
 import { createDshBrowseContext } from "../platform/adapters/dsh/context/browse-context.ts";
 import { BrowseSessionManager } from "../browse/session.ts";
 import { BROWSE_DEFAULT_VIEWPORT } from "../browse/tool-helpers.ts";
 import { resolveDshSessionContext, type DshContextOptions } from "../platform/adapters/dsh/context/session-context.ts";
-import { DshSystemPromptAdapter } from "../platform/adapters/dsh/context/system-prompt.ts";
-import { createDshMemoryContext, DSH_MEMORY_WORKFLOW_TOOLS, type DshMemoryAgent } from "../platform/adapters/dsh/memory/memory-context.ts";
+import { DshSystemPromptAdapter, renderDshRoleFunctions } from "../platform/adapters/dsh/context/system-prompt.ts";
+import { createDshMemoryContext, type DshMemoryAgent } from "../platform/adapters/dsh/memory/memory-context.ts";
 import { createDshSessionFocus } from "../platform/adapters/dsh/session/session-focus.ts";
 import { createDshMemoryRecall } from "../platform/adapters/dsh/memory/memory-recall.ts";
 import { installDshMemoryScout, type DshMemoryScoutLlm } from "../platform/adapters/dsh/memory/memory-scout.ts";
@@ -155,7 +154,6 @@ import {
   ROLE_SNAPSHOT_TOOL_KEYS,
 } from "../platform/tool-assembly.ts";
 import { dshCapabilities } from "../platform/capabilities.ts";
-import { buildAvailableFunctionsBlock } from "../prompt/builder.ts";
 import { ProcessFatalReporter } from "../core/process-fatal-reporter.ts";
 import { OutcomeHost } from "../graph/host/outcome-host.ts";
 import { graphStoreRoot } from "../graph/store/schema.ts";
@@ -177,6 +175,8 @@ import { createLoopTools } from "../loop/loop-tools.ts";
 import { applyProjectConfig } from "../project-config.ts";
 import { createSubLogger } from "../logger.ts";
 import { workbenchPresetPlugin } from "../platform/adapters/dsh/workbench-preset.ts";
+import { createDiscoveryRolePrompt, dshAgentPreset, isDshDiscoveryPreset, roleToolPreload, usesDshRoleToolDiscovery } from "../platform/adapters/dsh/preset-discovery.ts";
+import { loadDshInProcessProviders } from "../platform/adapters/dsh/roles/in-process-providers.ts";
 import { watchLogSource } from "../log/index.ts";
 import { roleFunctionsMap } from "../resolver/registry.ts";
 import type { ResolvedRole } from "../types.ts";
@@ -724,6 +724,7 @@ interface DshAgentPresetRegistryLike {
   resolve(id?: string): Promise<{ id: string }>;
   /** Bind an unpublished Agent to the preset, mounting its scoped composition. */
   mount(agentCtx: unknown, id?: string): Promise<{ id: string }>;
+  presetForSession?(session: NonNullable<ReturnType<DshSessionStoreLike["get"]>>): string | null;
 }
 
 /**
@@ -1527,9 +1528,13 @@ export async function apply(
   // best-effort.
   const activeRoleStore = new ActiveRoleStore(process.cwd());
   const activeRole = createActiveRoleRef(activeRoleStore);
+  const agentRegistry = probeAgentRegistry(ctx);
+  const isInProcessProvider = ctx.tools.setRoot || ctx.tools.setExecutor ? await loadDshInProcessProviders(ctx) : () => false;
   let workerBoundary: ReturnType<typeof installDshGraphWorkerBoundary> | undefined;
-  const contextToolNames = new Map<string, string>();
+  let primaryDiscovery: ReturnType<typeof installDshRoleToolDiscovery> | undefined;
+  const publishedToolNames = new Map<string, string>();
   const canonicalToolNames = new Map<string, string>();
+  const discoveryRolePrompt = createDiscoveryRolePrompt(() => resolvedRoles, canonicalToolNames);
   const contextOptions: DshContextOptions = {
     roles: () => resolvedRoles,
     activeRole: sessionId => activeRole.get(sessionId),
@@ -1542,15 +1547,45 @@ export async function apply(
         return undefined;
       }
     },
-    names: () => contextToolNames,
+    names: () => publishedToolNames,
     tools: agent => {
-      const names = [...contextToolNames.values()];
+      const names = [...publishedToolNames.values()];
+      if (agent && primaryDiscovery && usesDshRoleToolDiscovery({ agent })) {
+        let available: readonly string[] | undefined;
+        if (primaryDiscovery.discoveryNameOf(agent)) available = primaryDiscovery.authorizedToolsOf(agent);
+        else if (workerBoundary?.isWorker(agent)) available = workerBoundary.catalogOf(agent)?.map(tool => tool.name);
+        else available = primaryDiscovery.catalogOf(agent)?.map(tool => tool.name);
+        const authorized = new Set(available);
+        return names.filter(name => authorized.has(name));
+      }
       const catalog = readDshToolCatalog(ctx.tools, agent);
-      return catalog ? names.filter(name => catalog.some(tool => tool.name === name)) : names;
+      if (!catalog) return names;
+      const registered = new Set(catalog.map(tool => tool.name));
+      return names.filter(name => registered.has(name));
     },
     worker: agent => workerBoundary?.isWorker(agent)
       ? { ...workerBoundary.toolGrantOf(agent), agent: workerBoundary.roleOf(agent) }
       : undefined,
+    workerSelectedTools: agent => workerBoundary?.selectedToolsOf(agent) ?? [],
+    isNativeDelegate: (agent, provider) => {
+      const live = "ctx" in agent ? agent : agentRegistry?.get(agent.session?.id ?? agent.id ?? "");
+      return dshAgentPreset({ agent: live }) === "standard" && isInProcessProvider(ctx.subagents.getProvider(provider));
+    },
+    primaryDiscovery: agent => {
+      if (!primaryDiscovery) return;
+      const name = primaryDiscovery.discoveryNameOf(agent);
+      return name ? { name, selected: primaryDiscovery.selectedToolsOf(agent) } : undefined;
+    },
+  };
+  // A Standard fork can carry the parent's saved role selection. Its own
+  // delegation descriptor determines the identity used for this child's tools and prompts.
+  const actingRole = (sessionId: string): string | null => {
+    const agent = agentRegistry?.get(sessionId);
+    if (agent && dshAgentPreset({ agent }) === "standard") {
+      const binding = resolveDshSessionContext(contextOptions, agent);
+      if (binding.provider) return binding.role?.id ?? null;
+    }
+    return activeRole.get(sessionId);
   };
   const memoryContext = createDshMemoryContext(contextOptions);
   const computerContext = createDshComputerContext(contextOptions);
@@ -1581,12 +1616,18 @@ export async function apply(
   // (mirroring src/hooks/system-transform.ts:77-85) — so a spawned agent's
   // effective prompt carries the rolebox context alongside the role prompt.
   const contextProvider: DshSpawnContextProvider = (sessionId, agentId) => {
-    const activeId = agentId ?? activeRole.get(sessionId);
+    const activeId = agentId ?? actingRole(sessionId);
     if (!activeId) return undefined;
-    const functions = roleFunctionsMap.get(activeId);
-    const blocks = [buildAvailableFunctionsBlock(functions ?? []), memoryContext.render({ id: sessionId }, activeId),
-      computerContext({ id: sessionId }, activeId), browseContext({ id: sessionId }, activeId)].filter(Boolean);
-    return blocks.length ? blocks.map(text => ({ type: "text" as const, text })) : undefined;
+    const agent = { id: sessionId };
+    const context = { agent: probeAgentRegistry(ctx)?.get(sessionId) ?? agent };
+    const blocks = [renderDshRoleFunctions(context, activeId, roleFunctionsMap, resolvedRoles)];
+    // In the discovery presets the child renders its own guides. Copying the parent's guide
+    // here would keep it in the child's history even after a role switch.
+    if (!usesDshRoleToolDiscovery(context) || !probeSystemPrompt(ctx)) {
+      blocks.push(memoryContext.render(agent, activeId), computerContext(agent, activeId), browseContext(agent, activeId));
+    }
+    const content = blocks.filter(Boolean);
+    return content.length ? content.map(text => ({ type: "text" as const, text })) : undefined;
   };
   // Provider-route safety path: probe the mounted dsh llm service and hand the
   // registrar a live route list, so a split definition model whose provider has
@@ -1600,7 +1641,7 @@ export async function apply(
     : undefined;
   const registrar = new DshAgentRegistrar({
     subagents: ctx.subagents,
-    activeRole,
+    activeRole: { get: actingRole },
     contextProvider,
     providerRoutes,
     // Host-supplied spawn seam : when the host passes `onSpawn`, registered
@@ -1662,10 +1703,11 @@ export async function apply(
     // `rolebox.activeRole` seeds a NEW session that has no persisted selection —
     // the headless case, where nothing else can pick a top-level role.
     defaultRoleId: config.activeRole,
-    onActiveRoleChanged: () => {
+    onActiveRoleChanged: sessionId => {
       refreshSkillCatalog();
-      // The next DSH model step captures worker tools before prompt assembly.
-      if (ctx.tools.setRoot) ctx.emit("tools/change");
+      const agent = primaryDiscovery && probeAgentRegistry(ctx)?.get(sessionId);
+      if (agent && primaryDiscovery?.discoveryNameOf(agent)) primaryDiscovery.reset(agent);
+      else if (ctx.tools.setRoot) ctx.emit("tools/change");
     },
   });
 
@@ -1707,6 +1749,7 @@ export async function apply(
     tools: ctx.tools,
     contextOf: agent => resolveDshSessionContext(contextOptions, agent),
     canonicalToolNameOf: name => canonicalToolNames.get(name),
+    isDiscoveryTool: (agent, name) => primaryDiscovery?.isDiscoveryTool(agent, name) ?? false,
   });
   const computerUsePolicy = installDshComputerUsePolicy({
     tools: ctx.tools,
@@ -1814,8 +1857,10 @@ export async function apply(
     try {
       const promptAdapter = new DshSystemPromptAdapter({
         registrar,
-        activeRole,
+        activeRole: { get: actingRole },
         roleFunctionsMap,
+        discoveryRolePrompt,
+        roles: () => resolvedRoles,
         directory: dirs.roleboxDir,
         isGraphWorker: context => workerBoundary?.isWorker(context.agent ?? undefined) ?? false,
         computerContext: context => {
@@ -1915,7 +1960,6 @@ export async function apply(
   // WITHOUT waking an idle driver; when the registry is absent the adapter
   // keeps its documented no-op and the graph engine's F6 notifier logs the
   // degraded reminder — never a crash, never gating boot.
-  const agentRegistry = probeAgentRegistry(ctx);
   // The optional host grouping (`ctx.get("workspaceRegistry")`) and
   // agent-composition (`ctx.get("agentPresets")`) seams are resolved PER CALL
   // inside `teamRuntime` below, never once here: a sibling plugin's service may
@@ -1987,17 +2031,39 @@ export async function apply(
   // (workers are not handed its path): see `credential-vault.ts` for what that
   // can and cannot isolate on a same-account platform.
   const graphRuntimes = new Map<string, ReturnType<typeof openGraphRuntime>>();
+  const createExecutor = ctx.tools.setRoot || ctx.tools.setExecutor
+    ? await loadDshWorkerExecutorFactory(ctx, ctx.tools.setRoot ? "registry" : "executor") : undefined;
   workerBoundary = installDshGraphWorkerBoundary(
     createDshGraphWorkerGrantHost(() => [...graphRuntimes.values()].map(runtime => runtime.host)),
     ctx.tools, (event, listener) => ctx.on(event, listener),
-    ctx.tools.setRoot || ctx.tools.setExecutor
-      ? await loadDshWorkerExecutorFactory(ctx, ctx.tools.setRoot ? "registry" : "executor")
-      : undefined,
+    createExecutor,
     (agent, startup) => {
       const { roleId } = resolveDshSessionContext(contextOptions, agent, startup.agent, startup);
       return prepareDshGraphWorkerRolePrompt(resolvedRoles, roleId);
     },
   );
+  primaryDiscovery = installDshRoleToolDiscovery({
+    tools: ctx.tools,
+    subscribe: (event, listener) => ctx.on(event, listener),
+    createExecutor,
+    skipAgent: agent => {
+      const { worker, provider, role, nativeDelegate } = resolveDshSessionContext(contextOptions, agent);
+      return !!worker || (provider !== undefined && !role && !nativeDelegate && ctx.subagents.getProvider(provider) !== undefined);
+    },
+    agentOf: id => agentRegistry?.get(id),
+    canonicalName: name => canonicalToolNames.get(name) ?? name,
+    roleOf: agent => {
+      const { requestedRoleId, role } = resolveDshSessionContext(contextOptions, agent);
+      return { id: requestedRoleId ?? undefined, preload: roleToolPreload(role?.config, publishedToolNames) };
+    },
+    allowed: (roleId, name) => {
+      const role = roleId ? findGraphWorkerRole(resolvedRoles, roleId) : undefined;
+      if (roleId && !role) return false;
+      const canonical = canonicalToolNames.get(name) ?? name;
+      return dshRoleToolRule(role?.config.tools, name, canonical) !== false;
+    },
+    notifyChange: () => ctx.emit("tools/change"),
+  });
   let sessionPersistence: unknown;
   try { sessionPersistence = ctx.get("sessionPersistence"); } catch { /* Optional host service. */ }
   let agentLoop: { createAgent?: unknown; resume?: unknown } | undefined;
@@ -2033,7 +2099,7 @@ export async function apply(
           // the peer's skills would be missing from the shared catalog.
           refreshSkillCatalog();
         },
-        roleOf: sessionId => activeRole.has(sessionId) ? activeRole.get(sessionId) : undefined,
+        roleOf: sessionId => activeRole.has(sessionId) ? actingRole(sessionId) : undefined,
         resolveRole: roleId => resolveTeamRole(roleId),
         readExecutionEvents: id => readDshExecutionEvents(ctx.sessions, sessionPersistence, id),
         // A peer is created through the agent factory, which skips the gateway
@@ -2288,12 +2354,30 @@ export async function apply(
       storeRoot: outcomeStoreRoot,
       deliver: outcomeDelivery.deliver,
       defaultWorkerToolPresentation: { mode: "native" },
+      workerToolPresentationOf: (invocation, workerRoleId, authorized) => {
+        const agent = invocation.sessionId ? agentRegistry?.get(invocation.sessionId) : undefined;
+        if (agent) {
+          if (!usesDshRoleToolDiscovery({ agent })) return undefined;
+        } else {
+          // During recovery the declaring agent may not have resumed yet. Its
+          // recorded preset, when known, is authoritative over the host default.
+          const presets = probeAgentPresets(ctx);
+          if (!presets) return undefined;
+          const session = invocation.sessionId ? ctx.sessions.get(invocation.sessionId) : undefined;
+          const recorded = session && presets.presetForSession?.(session);
+          return isDshDiscoveryPreset(recorded) ? { mode: "discover", preload: [] } : undefined;
+        }
+        const role = findGraphWorkerRole(resolvedRoles, workerRoleId);
+        const preload = roleToolPreload(role?.config, publishedToolNames).filter(name => authorized?.includes(name));
+        return { mode: "discover", preload };
+      },
       workerTaskToolsOf: (invocation, workerRoleId) => {
         const parent = invocation.sessionId ? agentRegistry?.get(invocation.sessionId) : undefined;
         const workerRole = findGraphWorkerRole(resolvedRoles, workerRoleId);
         if (!parent || !workerRole) return [];
         // The preset supplies the catalog. Each graph node supplies its own acting role.
-        const catalog = readDshToolCatalog(ctx.tools, parent);
+        const catalog = usesDshRoleToolDiscovery({ agent: parent }) && primaryDiscovery
+          ? primaryDiscovery.catalogOf(parent) : readDshToolCatalog(ctx.tools, parent);
         return (catalog ?? []).map(tool => tool.name).filter(name => {
           const canonical = canonicalToolNames.get(name) ?? name;
           return dshWorkerTaskToolAllowed(name) && dshRoleToolRule(workerRole.config.tools, name, canonical) !== false;
@@ -2375,7 +2459,7 @@ export async function apply(
     // No manager / dispatch seam is injected, so it can never build a legacy
     // engine; the outcome deps are the host layer above.
     const runtimeTools = graphApplication.createTools(
-      (sessionID) => sessionID ? activeRole.get(sessionID) ?? "" : "",
+      (sessionID) => sessionID ? actingRole(sessionID) ?? "" : "",
       () => notifyRoleboxChanged("graph"),
     );
     // Boot recovery for declared graphs: a graph interrupted by the previous
@@ -2580,7 +2664,14 @@ export async function apply(
       // reports the namespace filter's decisions only.
       if (plan.action === "skip") continue;
       const dispose = ctx.tools.register(plan.definition);
-      roleSnapshotDisposers.push(dispose);
+      const actual = plan.definition.name;
+      canonicalToolNames.set(actual, key);
+      publishedToolNames.set(key, actual);
+      roleSnapshotDisposers.push(() => {
+        dispose();
+        canonicalToolNames.delete(actual);
+        publishedToolNames.delete(key);
+      });
       registered++;
     }
     return registered;
@@ -2647,7 +2738,7 @@ export async function apply(
       const suggestRoute = new DshCopilotSuggestWebRoute(
         createCopilotSuggester({
           roles: resolvedRoles,
-          activeRole: (sessionId) => activeRole.get(sessionId),
+          activeRole: actingRole,
           defaultRoleId: config.activeRole,
           sessionClient: sessionAdapter,
           llm: suggestLlm,
@@ -2747,7 +2838,7 @@ export async function apply(
   const tools = {
     ...buildCanonicalTools({
       resolvedRoles,
-      getEffectiveAgent: sessionID => sessionID ? activeRole.get(sessionID) ?? undefined : undefined,
+      getEffectiveAgent: sessionID => sessionID ? actingRole(sessionID) ?? undefined : undefined,
       outcomeGraphTools: graphTools,
       teamTools,
       directory: process.cwd(),
@@ -2768,6 +2859,7 @@ export async function apply(
   const compiled = factory.compileAll(tools);
 
   const toolDisposers: Array<() => void> = [
+    () => primaryDiscovery?.dispose(),
     () => workerBoundary.dispose(),
     ...(disposeRoleToolGuard ? [disposeRoleToolGuard] : []),
     () => computerUsePolicy.dispose(),
@@ -2823,7 +2915,7 @@ export async function apply(
     if (plan.action === "skip") continue;
     const dispose = ctx.tools.register(plan.definition);
     canonicalToolNames.set(plan.definition.name, key);
-    if ([...DSH_MEMORY_WORKFLOW_TOOLS, ...COMPUTER_TOOL_NAMES, ...BROWSE_TOOL_NAMES].some(name => name === key)) contextToolNames.set(key, plan.definition.name);
+    publishedToolNames.set(key, plan.definition.name);
     toolDisposers.push(dispose);
     registeredTools++;
   }

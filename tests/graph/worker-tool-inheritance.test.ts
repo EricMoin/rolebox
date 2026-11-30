@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OutcomeHost } from "../../src/graph/host/outcome-host.ts";
+import { OutcomeHost, type OutcomeHostOptions } from "../../src/graph/host/outcome-host.ts";
 import { createGraphToolSet } from "../../src/graph/tools/graph-tools.ts";
 import { createOutcomeGraphTools } from "../../src/graph/tools/index.ts";
 import { createValidatorRegistry } from "../../src/graph/outcome/validators.ts";
@@ -12,12 +12,14 @@ import { compileGraph } from "../../src/graph/compiler/compile.ts";
 import { createPersistedCompiledPlan, declaredNodeTools } from "../../src/graph/compiler/plan.ts";
 import { parseGraphDeclarationV3 } from "../../src/graph/compiler/parse-declaration-v3.ts";
 import { inheritedWorkerTaskTools } from "../../src/graph/domain/worker-tools.ts";
+import { GraphStore } from "../../src/graph/store/graph-store.ts";
 import { removeTempTrees } from "./helpers/temp-dirs.ts";
 
 const directories: string[] = [];
 afterEach(() => removeTempTrees(directories));
 
-async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
+async function fixture(roleTools?: (workerAgent: string) => readonly string[],
+  presentationPolicy?: OutcomeHostOptions["workerToolPresentationOf"]) {
   const directory = mkdtempSync(join(tmpdir(), "worker-inheritance-"));
   directories.push(directory);
   const dispatched: OutcomeDispatchRequest[] = [];
@@ -28,6 +30,7 @@ async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
     workspaceDir: directory, storeRoot: join(directory, "store"), declareInvocationIdentity: false,
     validators: createValidatorRegistry([]), workerSessionOf: execution => execution.executionId,
     defaultWorkerToolPresentation: { mode: "native" },
+    workerToolPresentationOf: presentationPolicy,
     workerTaskToolsOf: (invocation, workerAgent) => {
       expect(invocation.sessionId).toBe("parent");
       if (unavailable) throw new Error("Parent authorization unavailable");
@@ -52,6 +55,9 @@ async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
     { id: "narrow", agent: "inspector", prompt: "Inspect", outcomes: [{ id: "done" }], tools: ["docs_read"] },
     { id: "empty", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }], tools: [] },
     { id: "attempt-expand", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }], tools: ["docs_*", "private_lookup", "rb_*", "dispatch"] },
+    ...(presentationPolicy ? [
+      { id: "legacy-code", agent: "inspector", prompt: "Inspect", outcomes: [{ id: "done" }], toolPresentation: { mode: "code" } },
+    ] : []),
   ], edges: [] } }, context("parent"));
   expect((await host.startDeclaredGraph("inheritance", { sessionId: "parent", agent: "parent-role" })).kind).toBe("started");
   const names = ["docs_read", "docs_search", "hashline_read", "hashline_edit", "private_lookup", "graph_control", "rb_graph_control", "dispatch",
@@ -64,6 +70,10 @@ async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
     return host.bindTools(definitions)[name]!.execute({}, context(request.attemptId));
   };
   return { dispatched, call, names,
+    grant: (node: string) => {
+      const request = dispatched.find(request => request.nodeId === node)!;
+      return host.workerToolGrantOf(host.workerPrincipalOf(request.attemptId)!);
+    },
     revoke: () => { inherited = ["docs_read"]; },
     unavailable: () => { unavailable = true; },
     restart: () => { host.close(); host = open(); },
@@ -72,6 +82,36 @@ async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
 }
 
 describe("inherited worker task tools", () => {
+  it.each([true, false])("applies the declaring preset's worker presentation across restart (preset owns presentation: %s)", async ownsPresentation => {
+    const f = await fixture(undefined, (origin, workerAgent, granted) => {
+      expect(origin).toMatchObject({ sessionId: "parent", agent: "parent-role" });
+      if (!ownsPresentation) return undefined;
+      const preload = workerAgent === "inspector" ? ["docs_read"] : ["hashline_edit"];
+      return { mode: "discover", preload: preload.filter(name => granted?.includes(name)) };
+    });
+    try {
+      const expected = {
+        inherit: ownsPresentation ? { mode: "discover", preload: ["hashline_edit"] } : { mode: "native" },
+        "legacy-code": ownsPresentation ? { mode: "discover", preload: ["docs_read"] } : { mode: "code" },
+      };
+      for (const [node, presentation] of Object.entries(expected)) {
+        expect(f.dispatched.find(request => request.nodeId === node)?.toolPresentation).toEqual(presentation);
+        expect(f.grant(node).toolPresentation).toEqual(presentation);
+      }
+      f.restart();
+      for (const [node, presentation] of Object.entries(expected)) {
+        expect(f.grant(node).toolPresentation).toEqual(presentation);
+      }
+      f.revoke();
+      expect(f.grant("inherit").inheritedTools).toEqual(["docs_read"]);
+      if (ownsPresentation) expect(f.grant("inherit").toolPresentation).toEqual({ mode: "discover", preload: [] });
+      const missingOrigin = vi.spyOn(GraphStore.prototype, "readInvocationOrigin").mockReturnValue(undefined);
+      try {
+        expect(f.grant("legacy-code")).toEqual({ inheritedTools: [] });
+      } finally { missingOrigin.mockRestore(); }
+    } finally { f.close(); }
+  });
+
   it("gives the resolver each compiled role at dispatch and for its bound session across restart", async () => {
     const f = await fixture(agent => agent === "worker" ? ["hashline_edit"] : agent === "inspector" ? ["docs_read"] : []);
     try {

@@ -1,5 +1,7 @@
 import { declaredToolsAllow } from "../../graph/host/tool-binding.ts";
 import { executeWorkerCode } from "./code.ts";
+import { pageToolCatalog, uniqueToolCatalog } from "./catalog.ts";
+export { boundedInteger } from "./catalog.ts";
 import type {
   WorkerCodeOptions, WorkerCodeResult, WorkerToolDescriptor, WorkerToolPage,
   WorkerToolQuery, WorkerToolSessionOptions,
@@ -33,34 +35,11 @@ export class WorkerToolSession {
     const registered = await this.#options.registry.list();
     const allowed = await this.#grants();
     this.#options.signal?.throwIfAborted();
-    const byName = new Map<string, WorkerToolDescriptor>();
-    const duplicates = new Set<string>();
-    for (const tool of registered) {
-      if (typeof tool.name !== "string" || !declaredToolsAllow(tool.name, allowed)) continue;
-      if (byName.has(tool.name)) duplicates.add(tool.name);
-      else byName.set(tool.name, tool);
-    }
-    // An ambiguous registry entry cannot safely describe the implementation invoked by name.
-    for (const name of duplicates) byName.delete(name);
-    return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return uniqueToolCatalog(registered.filter(tool => typeof tool.name === "string" && declaredToolsAllow(tool.name, allowed)));
   }
 
   async list(query: WorkerToolQuery = {}): Promise<WorkerToolPage> {
-    const offset = boundedInteger(query.offset ?? 0, 0, Number.MAX_SAFE_INTEGER, "offset");
-    const limit = boundedInteger(query.limit ?? 20, 1, 100, "limit");
-    const terms = (query.query ?? "").trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
-    const tools = (await this.#catalog()).filter(tool => {
-      if (query.source !== undefined && tool.source !== query.source) return false;
-      const text = `${tool.name} ${tool.description} ${tool.source ?? ""}`.toLocaleLowerCase();
-      return terms.every(term => text.includes(term));
-    });
-    const page = tools.slice(offset, offset + limit).map(({ name, description, source }) => ({
-      name, description, ...(source === undefined ? {} : { source }),
-    }));
-    return {
-      tools: page, offset, total: tools.length,
-      ...(offset + page.length < tools.length ? { nextOffset: offset + page.length } : {}),
-    };
+    return pageToolCatalog(await this.#catalog(), query);
   }
 
   async describe(name: string, options: { activate?: boolean } = {}): Promise<WorkerToolDescriptor> {
@@ -69,6 +48,7 @@ export class WorkerToolSession {
     if ((options.activate ?? true) && this.presentation.mode === "discover") {
       await this.#options.activate?.([descriptor]);
     }
+    this.#options.onDescribe?.(name);
     return descriptor;
   }
 
@@ -94,11 +74,6 @@ export class WorkerToolSession {
 
 export function createWorkerToolSession(options: WorkerToolSessionOptions): WorkerToolSession {
   return new WorkerToolSession(options);
-}
-
-export function boundedInteger(value: number, min: number, max: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < min || value > max) throw new RangeError(`${name} must be an integer between ${min} and ${max}`);
-  return value;
 }
 
 function combinedSignal(...signals: (AbortSignal | undefined)[]): AbortSignal {

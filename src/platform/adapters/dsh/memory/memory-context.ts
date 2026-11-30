@@ -4,6 +4,7 @@ import { buildMemoryContext } from "../../../../memory/context.ts";
 import { MemoryStore } from "../../../../memory/store.ts";
 import { MEMORY_TOOL_NAMES, memoryToolEnabled } from "../../../../memory/tool-policy.ts";
 import { workerTaskToolAllowed } from "../../../../graph/host/tool-binding.ts";
+import { showWorkflowOverview } from "../context/workflow-disclosure.ts";
 import type { DshWorkerStartupTools } from "../execution/graph-worker.ts";
 import { createSubLogger } from "../../../../logger.ts";
 
@@ -24,13 +25,18 @@ export function createDshMemoryContext(options: DshMemoryOptions) {
       return { agent: roleId, directory, worktree: directory };
     },
     render(agent: DshMemoryAgent, roleOverride?: string, workerOverride?: DshWorkerStartupTools): string {
-      const { role, roleId, directory, worker } = resolve(agent, roleOverride, workerOverride);
+      const session = resolve(agent, roleOverride, workerOverride);
+      const { role, roleId, directory, worker } = session;
       const registered = new Set(options.tools(agent));
       const names = options.names?.();
       const actual = (name: string) => names?.get(name) ?? name;
       const tools = DSH_MEMORY_WORKFLOW_TOOLS.filter(name => registered.has(actual(name)) && memoryToolEnabled(name, role?.config.tools) &&
         (worker === undefined || workerTaskToolAllowed(actual(name), worker.declaredTools, worker.inheritedTools)));
+      const broker = options.primaryDiscovery?.(agent)?.name ?? (worker?.toolPresentation?.mode === "discover" ? "graph_worker_tools" : undefined);
+      const overview = broker && showWorkflowOverview(options, agent, session, tools.filter(name => name.startsWith("memory_")).map(actual));
       const context = { roleId, config: role?.config.memory, tools, presentation: worker?.toolPresentation?.mode,
+        overview: overview ? `Find memory tools with ${broker} when prior decisions matter. Verify saved information against current evidence.` : undefined,
+        discoveryTool: worker ? undefined : broker,
         discoverInvocation: "call" as const };
       const render = (store?: MemoryStore) => {
         const text = buildMemoryContext({ ...context, store });

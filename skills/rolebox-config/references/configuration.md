@@ -527,6 +527,41 @@ workflow tools. Rolebox appends guidance to a top-level DSH persona with an
 absent or literal text suffix. A missing persona, a complete persona or a
 Cordis expression for the suffix leaves the profile's instructions in control.
 
+In Standard and Workbench, the coordinator's role prompt lists its own private specialists. Look up
+public teammates with `team_list_roles` when needed. Its function list omits the bundled
+`plan`, `execute` and `loop` instructions added implicitly to a role. A resolved
+function keeps its full instructions if the role lists it under `functions`
+or `auto_activate`, or a role-local or global file overrides the bundled copy.
+Other resolved functions also keep their instructions.
+Listing a function in DSH does not activate `|name|`. Graph workers
+receive their assigned role's resolved `auto_activate` function instructions.
+
+Standard and Workbench use on-demand discovery in the main session and in graph workers.
+The main session starts with its role's `tool_preload` and `role_tools`. Use
+`role_tools` to list or search available tools. Describe one by its exact name
+to expose its native schema on the next step. Use the discovery tool shown by
+the host if a profile already uses that name. Switching roles starts a fresh
+selection. A graph worker uses its own role's startup list and discovers tools
+with `graph_worker_tools`. Its catalog comes from the declaring session's full
+preset, even when the coordinator cannot use a tool itself.
+Standard's native delegation tools, including `subagent` and `workflow`, can
+be discovered here when the role and profile permit them. Its built-in
+in-process spawn and fork children also start with discovery and the available
+`read` tool when they have no assigned Rolebox role.
+See [Tool discovery in Standard and Workbench](roles.md#tool-discovery-in-standard-and-workbench).
+
+Main-session discovery needs a scoped DSH tool executor or registry.
+Older hosts without either API keep their existing main-session tool list.
+A profile with a custom tool executor or registry, such as a PTC-only root,
+keeps its own main-session interface. Graph workers in both presets require the native backend to enforce
+the worker's permissions and expose its outcome tool. Start a new conversation
+after changing the profile to another backend.
+
+Browser and desktop tools each start with a short guide when available.
+Using a tool from one family expands that family's guide on the next model
+request in the same session. Preloading or describing an
+authorized tool from that family also expands its guide.
+
 In the coordinating session, use `graph_declare` for work with dependencies
 or explicit outcomes. A dispatched graph worker inherits the preset and
 receives an attempt handoff for its own node. Follow that handoff to submit a

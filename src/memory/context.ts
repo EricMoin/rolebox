@@ -1,5 +1,6 @@
 import { logEvent, withLogScope } from "../log/index.ts";
 import { renderInjectBlock } from "../prompt/blocks.ts";
+import { workerToolInvocationGuidance } from "../prompt/worker-tool-discovery.ts";
 import type { MemoryStore } from "./store.ts";
 import type { MemoryConfig } from "./types.ts";
 
@@ -10,6 +11,8 @@ export interface MemoryContextOptions {
   store?: Pick<MemoryStore, "list">;
   presentation?: "native" | "discover" | "code";
   discoverInvocation?: "native" | "call";
+  overview?: string;
+  discoveryTool?: string;
 }
 
 const MEMORY_TOOLS = ["memory_recall", "memory_read", "memory_list", "memory_write", "memory_update"] as const;
@@ -26,11 +29,11 @@ export function buildMemoryContext(options: MemoryContextOptions): string {
   const canRead = recall || read || list;
   const instructions: string[] = [];
 
-  if (options.presentation === "discover") {
+  if (options.discoveryTool) {
+    instructions.push(`Use ${options.discoveryTool} to describe another memory tool before calling it.`);
+  } else if (options.presentation === "discover") {
     instructions.push("The tool names below are authorized capabilities. First inspect a capability with graph_worker_tools(action=\"describe\", name=...). " +
-      (options.discoverInvocation === "call"
-        ? "Invoke it with graph_worker_tools(action=\"call\", name=..., arguments=...); these names are not direct tool calls."
-        : "Then call its native tool only after describe has exposed the schema."));
+      workerToolInvocationGuidance(options.discoverInvocation));
   } else if (options.presentation === "code") {
     instructions.push("The tool names below are authorized capabilities. First inspect their schemas with graph_worker_tools(action=\"describe\", name=...), then use graph_worker_code with await tools.call(name, args). These names are not direct tool calls.");
   }
@@ -87,7 +90,7 @@ export function buildMemoryContext(options: MemoryContextOptions): string {
     instructions.push(steps.join(" "));
   }
 
-  const guidance = renderInjectBlock({ title: "Memory workflow", instruction: instructions });
+  const guidance = renderInjectBlock({ title: "Memory workflow", instruction: options.overview ?? instructions });
   const config = options.config ?? {};
   const limit = config.max_inject ?? 10;
   if (!canRead || !options.store || config.inject === false || limit <= 0) return guidance;

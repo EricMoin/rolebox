@@ -64,6 +64,8 @@ export interface SubAgentConfig {
   permission?: PermissionConfig;
   /** Map of tool names to enabled/disabled state override */
   tools?: Record<string, boolean>;
+  /** Exact tools this role prefers on its first DSH Standard or Workbench request. */
+  tool_preload?: string[];
   /** Memory injection settings; an explicit block replaces the parent's settings. */
   memory?: MemoryConfig;
   /** Names of rolebox-local skills to load for this sub-agent */
@@ -114,6 +116,8 @@ export interface RoleConfig {
   subagents?: SubAgentConfig[];
   /** Map of tool names to enabled/disabled state */
   tools?: Record<string, boolean>;
+  /** Exact tools this role prefers on its first DSH Standard or Workbench request. */
+  tool_preload?: string[];
   /** Sampling temperature for the LLM (0.0 - 2.0) */
   temperature?: number;
   /** Top-p nucleus sampling parameter (0.0 - 1.0) */

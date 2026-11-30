@@ -13,6 +13,7 @@
 
 import { describe, expect, it } from "vitest";
 import { createDshBrowseContext } from "../../../../../src/platform/adapters/dsh/context/browse-context.ts";
+import { createDshComputerContext } from "../../../../../src/platform/adapters/dsh/context/computer-context.ts";
 import type { DshContextOptions } from "../../../../../src/platform/adapters/dsh/context/session-context.ts";
 import { BROWSE_TOOL_NAMES } from "../../../../../src/loader/browse-grants.ts";
 import { COMPUTER_TOOL_NAMES } from "../../../../../src/loader/computer-grants.ts";
@@ -57,6 +58,73 @@ function fixture() {
 }
 
 describe("DSH browse workflow", () => {
+  const workbench = { get: () => ({ composedPreset: () => "rolebox-workbench" }) };
+
+  it("uses the primary broker's current selection after a role switch, including collision aliases", () => {
+    const f = fixture();
+    const selected: string[] = [];
+    f.options.primaryDiscovery = () => ({ name: "rb_role_tools", selected });
+    const agent = { id: "s", ctx: workbench, session: { events: [{ type: "tool/call", data: { name: "browse_open" } }] } };
+    const overview = f.render(agent);
+    expect(overview).toContain("rb_role_tools");
+    expect(overview).not.toContain("browse_open");
+    selected.push("browse_snapshot");
+    expect(f.render(agent)).toContain("## Browser use workflow");
+    expect(f.render(agent)).toContain("rb_role_tools");
+    selected.length = 0;
+    expect(f.render(agent)).toBe(overview);
+  });
+
+  it("expands only the family used by this Workbench session, including host PTC calls", () => {
+    const f = fixture();
+    f.tools([...BROWSE_TOOL_NAMES, ...COMPUTER_TOOL_NAMES]);
+    const desktop = createDshComputerContext(f.options);
+    const events: { type: string; data: unknown }[] = [
+      { type: "tool/call", data: { name: "browse_open" } },
+      { type: "user/message", data: { text: "browse_open computer_status" } },
+    ];
+    const agent = { id: "s", ctx: workbench, session: { events, inheritedEventCount: 1 } };
+    const overview = f.render(agent);
+    expect(overview).toContain("web pages");
+    expect(overview).not.toContain("browse_open");
+    const desktopOverview = desktop(agent);
+    expect(desktopOverview).toContain("computer_status");
+    expect(desktopOverview).not.toContain("## Computer use workflow");
+    events.push({ type: "tool/call", data: { name: "browse_snapshot" } });
+    expect(f.render(agent)).toContain("## Browser use workflow");
+    expect(desktop(agent)).toBe(desktopOverview);
+    events.push({ type: "tool/ptc-dispatch", data: { name: "computer_status" } });
+    expect(desktop(agent)).toContain("## Computer use workflow");
+    f.tools([]);
+    expect(f.render(agent)).toBe("");
+    expect(desktop(agent)).toBe("");
+  });
+
+  it("expands a worker guide on selection, matching the current grant and registered aliases", () => {
+    const f = fixture();
+    f.options.names = () => new Map([["browse_status", "rb_browse_status"]]);
+    f.options.tools = () => ["rb_browse_status", "browse_open"];
+    f.options.worker = () => ({ agent: "parent--child", inheritedTools: ["rb_browse_status"], toolPresentation: { mode: "discover" } });
+    const events: { type: string; data: unknown }[] = [];
+    const agent = { id: "worker", ctx: workbench, session: { events } };
+    const overview = f.render(agent);
+    expect(overview).toContain('graph_worker_tools(action="search"');
+    events.push({ type: "tool/call", data: { name: "graph_worker_tools", arguments: '{"action":"search","query":"rb_browse_status"}' } },
+      { type: "tool/call", data: { name: "graph_worker_tools", arguments: '{"action":"describe","name":"browse_open"}' } });
+    expect(f.render(agent)).toBe(overview);
+    events.push({ type: "tool/call", data: { name: "graph_worker_tools", arguments: '{"action":"describe","name":"rb_browse_status"}' } });
+    expect(f.render(agent)).toContain("rb_browse_status");
+    expect(f.render(agent)).not.toContain("browse_open");
+    events.length = 0;
+    f.options.workerSelectedTools = () => ["rb_browse_status"];
+    expect(f.render(agent)).toContain("## Browser use workflow");
+    f.options.workerSelectedTools = () => [];
+    f.options.worker = () => ({ agent: "parent--child", toolPresentation: { mode: "discover", preload: ["rb_browse_status"] } });
+    expect(f.render(agent)).toContain("## Browser use workflow");
+    f.child.config.tools = { rb_browse_status: false, browse_open: false };
+    expect(f.render(agent)).toBe("");
+  });
+
   it("teaches the workflow for the registered tools, and nothing when none is registered", () => {
     const f = fixture();
     const base = f.render({});

@@ -23,6 +23,8 @@ export interface WorkerToolSessionOptions {
   presentation: WorkerToolPresentation;
   signal?: AbortSignal;
   activate?: (descriptors: readonly WorkerToolDescriptor[]) => Awaitable<void>;
+  /** Records an authorized selection even when the schema stays inside the broker. */
+  onDescribe?: (name: string) => void;
 }
 
 export interface WorkerToolQuery {

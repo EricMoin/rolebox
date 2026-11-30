@@ -13,9 +13,10 @@
 
 import { buildAvailableFunctionsBlock } from "../../../../prompt/builder.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
-import type { ResolvedFunction } from "../../../../types.ts";
+import type { ResolvedFunction, ResolvedRole } from "../../../../types.ts";
 import type { DshAgentRegistrar } from "../roles/agent-registrar.ts";
 import type { ActiveRoleRef } from "../roles/role-switcher.ts";
+import { usesDshRoleToolDiscovery, discoveryRoleFunctions } from "../preset-discovery.ts";
 
 // ── Structural dsh types (@deepseek-ai/dsh-system-prompt, contract §3.1) ────
 
@@ -87,6 +88,8 @@ export interface DshSystemPromptAdapterOptions {
   focusContext?: (ctx: DshSystemPromptContext) => string;
   /** Graph workers receive their target role through an agent-scoped section. */
   isGraphWorker?: (ctx: DshSystemPromptContext) => boolean;
+  discoveryRolePrompt?: (roleId: string) => string | undefined;
+  roles?: () => readonly ResolvedRole[];
   /** Registry holding all resolved agent definitions (roles + subagents). */
   registrar: DshAgentRegistrar;
   /**
@@ -94,7 +97,7 @@ export interface DshSystemPromptAdapterOptions {
    * `activeRole`). Read at render time so a switch reaches the next model
    * turn.
    */
-  activeRole: ActiveRoleRef;
+  activeRole: Pick<ActiveRoleRef, "get">;
   /** Role id → resolved functions (the module-level `roleFunctionsMap`). */
   roleFunctionsMap: Map<string, ResolvedFunction[]>;
   /** Compatibility field; memory resolves its workspace from the live session. */
@@ -110,10 +113,12 @@ export interface DshSystemPromptAdapterOptions {
  */
 export class DshSystemPromptAdapter {
   private readonly registrar: DshAgentRegistrar;
-  private readonly activeRole: ActiveRoleRef;
+  private readonly activeRole: Pick<ActiveRoleRef, "get">;
   private readonly roleFunctionsMap: Map<string, ResolvedFunction[]>;
   private readonly directory: string;
   private readonly isGraphWorker?: (ctx: DshSystemPromptContext) => boolean;
+  private readonly discoveryRolePrompt?: DshSystemPromptAdapterOptions["discoveryRolePrompt"];
+  private readonly roles?: DshSystemPromptAdapterOptions["roles"];
   private readonly memoryContext?: (ctx: DshSystemPromptContext) => string;
   private readonly recallContext?: (ctx: DshSystemPromptContext) => string;
   private readonly computerContext?: (ctx: DshSystemPromptContext) => string;
@@ -132,6 +137,8 @@ export class DshSystemPromptAdapter {
     this.roleFunctionsMap = options.roleFunctionsMap;
     this.directory = options.directory;
     this.isGraphWorker = options.isGraphWorker;
+    this.discoveryRolePrompt = options.discoveryRolePrompt;
+    this.roles = options.roles;
     this.memoryContext = options.memoryContext;
     this.recallContext = options.recallContext;
     this.computerContext = options.computerContext;
@@ -164,12 +171,18 @@ export class DshSystemPromptAdapter {
       registry.section({
         name: "rolebox:role",
         order: 50,
-        text: (ctx) => this.isGraphWorker?.(ctx) ? "" : resolveActiveRolePrompt(ctx, this.registrar, this.activeRole),
+        text: (ctx) => this.isGraphWorker?.(ctx) ? "" : resolveActiveRolePrompt(ctx, this.registrar, this.activeRole,
+          usesDshRoleToolDiscovery(ctx) ? this.discoveryRolePrompt : undefined),
       }),
       registry.context({
         name: "rolebox:context",
         order: 0,
-        text: (ctx) => this.isGraphWorker?.(ctx) ? "" : buildContextBlock(ctx, this.activeRole, this.roleFunctionsMap),
+        text: (ctx) => {
+          const sessionId = resolveSessionId(ctx);
+          if (!sessionId || this.isGraphWorker?.(ctx)) return "";
+          const roleId = this.activeRole.get(sessionId);
+          return roleId ? renderDshRoleFunctions(ctx, roleId, this.roleFunctionsMap, this.roles?.() ?? []) : "";
+        },
       }),
     );
     if (this.recallContext) {
@@ -268,7 +281,8 @@ function resolveSessionId(ctx: DshSystemPromptContext): string | undefined {
 function resolveActiveRolePrompt(
   ctx: DshSystemPromptContext,
   registrar: DshAgentRegistrar,
-  activeRole: ActiveRoleRef,
+  activeRole: Pick<ActiveRoleRef, "get">,
+  discoveryRolePrompt?: DshSystemPromptAdapterOptions["discoveryRolePrompt"],
 ): string {
   if (!ctx.agent?.id) return "";
   const sessionId = resolveSessionId(ctx);
@@ -278,28 +292,18 @@ function resolveActiveRolePrompt(
   const definition = registrar
     .getRegisteredAgents()
     .find((a) => a.id === activeId);
-  return definition?.systemPrompt ?? "";
+  return definition ? discoveryRolePrompt?.(activeId) ?? definition.systemPrompt : "";
 }
 
-/**
- * Resolve the active role's available-functions block for a provider
- * context — the session-level analog of the spawn-time contextProvider in
- * `src/dsh-plugin.ts:386-393`.
- *
- * Returns `''` when no role is active for the session or the role has no
- * resolved functions (the block builder itself returns `''` for an empty
- * list, so `renderPrompt` drops the contribution either way).
- */
-function buildContextBlock(
-  ctx: DshSystemPromptContext,
-  activeRole: ActiveRoleRef,
-  roleFunctionsMap: Map<string, ResolvedFunction[]>,
+/** Both spawn and per-turn context render the functions selected for this role and preset. */
+export function renderDshRoleFunctions(
+  context: { agent?: unknown },
+  roleId: string,
+  roleFunctionsMap: ReadonlyMap<string, ResolvedFunction[]>,
+  roles: readonly ResolvedRole[],
 ): string {
-  const sessionId = resolveSessionId(ctx);
-  if (!sessionId) return "";
-  const activeId = activeRole.get(sessionId);
-  if (!activeId) return "";
-  const functions = roleFunctionsMap.get(activeId);
-  if (!functions || functions.length === 0) return "";
-  return buildAvailableFunctionsBlock(functions);
+  const functions = roleFunctionsMap.get(roleId);
+  if (!functions?.length) return "";
+  if (!usesDshRoleToolDiscovery(context)) return buildAvailableFunctionsBlock(functions);
+  return buildAvailableFunctionsBlock(discoveryRoleFunctions(roles, roleId, functions), "Function instructions configured for this role.");
 }

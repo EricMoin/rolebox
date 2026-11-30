@@ -15,12 +15,64 @@ export interface DshWorkerRoot {
   getAll(scope?: DshWorkerAgent): readonly DshToolDefinition[];
 }
 
-export type DshWorkerExecutorFactory = (agent: DshWorkerAgent) => {
+type NativeToolBackend = {
   invoke(execution: DshWorkerToolExecution): Promise<unknown>;
 } & ({ executor: DshWorkerToolExecutor } | {
   registry: DshWorkerRoot;
   captureStep(step: object): void;
 });
+
+type ScopeParent = (agent: DshWorkerAgent) => DshWorkerAgent | undefined;
+export type DshWorkerExecutorFactory = ((agent: DshWorkerAgent) => NativeToolBackend) & { parentScopeOf?: ScopeParent };
+
+export interface DshHostToolSelections extends DshGraphWorkerRegistry {
+  selectRoot?(agent?: DshWorkerAgent): DshWorkerRoot;
+  selectExecutor?(agent?: DshWorkerAgent): DshWorkerToolExecutor;
+}
+
+/** Inspect the host's model-facing projection, including custom executor and PTC entries. */
+export function readDshEffectiveToolCatalog(tools: DshHostToolSelections, agent: DshWorkerAgent, toolSet?: unknown) {
+  if (tools.getAll) return tools.getAll(agent);
+  if (tools.selectExecutor && tools.definitions) return tools.selectExecutor(agent).describe(tools.definitions(agent, toolSet)).schemas;
+  // An executor host without a projection reader cannot safely expose its raw bindings.
+  return tools.setExecutor || agent.ctx?.tools?.setExecutor ? [] : tools.schemas?.(agent);
+}
+
+/** Only the host's unmodified, inherited native backend can take a scoped presentation. */
+export function inspectDshToolBackend(tools: DshHostToolSelections, agent: DshWorkerAgent, native: NativeToolBackend,
+  parentScopeOf?: ScopeParent, replacing = false): { canProject: boolean; inheritedRoot?: Pick<DshWorkerRoot, "get" | "getAll">; inheritedExecutor?: () => DshWorkerToolExecutor } {
+  if (!parentScopeOf) return { canProject: false };
+  const parent = parentScopeOf(agent);
+  const root = "registry" in native;
+  const select = (scope?: DshWorkerAgent) => root ? tools.selectRoot?.(scope) : tools.selectExecutor?.(scope);
+  const inherited = select(parent);
+  const nativePrototype = Object.getPrototypeOf(root ? native.registry : native.executor);
+  const methods = root ? ["get", "getAll"] : ["describe", "execute"];
+  const isNative = (candidate: unknown) => !!candidate && Object.getPrototypeOf(candidate) === nativePrototype &&
+    methods.every(name => !Object.hasOwn(candidate, name));
+  if (!isNative(inherited)) return { canProject: false };
+  try {
+    if (select(agent) !== inherited) return { canProject: false };
+  } catch (error) {
+    // Both supported hosts retain a tombstone when our previous projection unloads.
+    const code = (error as { code?: string }).code;
+    if (!replacing || (code !== "TOOL_REGISTRY_UNAVAILABLE" && code !== "TOOL_EXECUTOR_UNAVAILABLE")) throw error;
+  }
+  const current = () => {
+    const selected = select(parentScopeOf(agent));
+    if (!isNative(selected)) {
+      throw new Error("The inherited DSH tool backend changed. Start a new session to use its tool presentation.");
+    }
+    return selected;
+  };
+  if (!root) return { canProject: true, inheritedExecutor: () => current() as DshWorkerToolExecutor };
+  // Using the preset's original root keeps its direct registrations, inclusions
+  // and per-Agent resolution. Resolve it again so withdrawals stay effective.
+  return { canProject: true, inheritedRoot: {
+    get: (name, scope) => (current() as DshWorkerRoot).get(name, scope),
+    getAll: scope => (current() as DshWorkerRoot).getAll(scope),
+  } };
+}
 
 interface PipelineOutcome { kind: "post-result" | "final-result"; result: unknown }
 interface WorkerPipeline {
@@ -41,6 +93,7 @@ export async function loadDshWorkerExecutorFactory(context: DshWorkerExecutorCon
   let factory: DshWorkerExecutorFactory | undefined;
   await context.inject(["loader"], async injected => {
     const loader = injected.get("loader") as { import(name: string): Promise<unknown> };
+    const scope = await loader.import("@deepseek-ai/dsh-scope").catch(() => undefined) as { scopeParentOf?: ScopeParent } | undefined;
     type Source = { get(name: string, scope?: DshWorkerAgent, step?: object): DshToolDefinition | undefined };
     type Pipeline = new (context: unknown, source?: Source) => WorkerPipeline;
     const run = (pipeline: WorkerPipeline) => async (execution: DshWorkerToolExecution) => {
@@ -69,6 +122,7 @@ export async function loadDshWorkerExecutorFactory(context: DshWorkerExecutorCon
           bindings.set(step, new Map(registry.getAll(agent).map(tool => [tool.name, tool])));
         } };
       };
+      factory.parentScopeOf = scope?.scopeParentOf;
       return;
     }
     const [native, pipeline] = await Promise.all([
@@ -80,6 +134,7 @@ export async function loadDshWorkerExecutorFactory(context: DshWorkerExecutorCon
       const invocation = new pipeline.ToolExecutionPipeline(agent.ctx);
       return { executor, invoke: run(invocation) };
     };
+    factory.parentScopeOf = scope?.scopeParentOf;
   });
   if (!factory) throw new Error("The dsh plugin loader did not activate for graph worker executors");
   return factory;

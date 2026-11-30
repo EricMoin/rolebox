@@ -22,9 +22,13 @@ export interface DshContextOptions {
   activeRole(sessionId: string): string | null | undefined;
   session(sessionId: string): DshContextAgent["session"];
   workspace?(session: NonNullable<DshContextAgent["session"]>): string | undefined;
+  /** Registered workflow tools available to this session, including deferred tools. */
   tools(agent?: DshContextAgent): readonly string[];
   names?(): ReadonlyMap<string, string>;
   worker?(agent: DshContextAgent): DshWorkerStartupTools | undefined;
+  workerSelectedTools?(agent: DshContextAgent): readonly string[];
+  isNativeDelegate?(agent: DshContextAgent, provider: string): boolean;
+  primaryDiscovery?(agent: DshContextAgent): { name: string; selected: readonly string[] } | undefined;
 }
 
 export function resolveDshSessionContext(options: DshContextOptions, agent: DshContextAgent, roleOverride?: string, workerOverride?: DshWorkerStartupTools) {
@@ -36,8 +40,9 @@ export function resolveDshSessionContext(options: DshContextOptions, agent: DshC
   const descriptor = ownEvents?.find(event => event.type === "subagent/descriptor")?.data;
   const provider = descriptor && typeof descriptor === "object" && "provider" in descriptor && typeof descriptor.provider === "string"
     ? descriptor.provider : undefined;
-  const id = roleOverride ?? (worker ? worker.agent ?? provider : provider ?? options.activeRole(sessionId));
-  const role = id ? findGraphWorkerRole(options.roles(), id) : undefined;
+  const requested = roleOverride ?? (worker ? worker.agent ?? provider : provider ?? options.activeRole(sessionId));
+  const role = requested ? findGraphWorkerRole(options.roles(), requested) : undefined;
+  const nativeDelegate = !roleOverride && !worker && !role && !!provider && options.isNativeDelegate?.(agent, provider) === true;
   let directory = session?.id ? options.workspace?.(session) : undefined;
   if (directory === undefined) {
     const change = events.slice().reverse().find(event => event.type === "working-directory/change");
@@ -46,5 +51,5 @@ export function resolveDshSessionContext(options: DshContextOptions, agent: DshC
       ? data && typeof data === "object" && "cwd" in data && typeof data.cwd === "string" ? data.cwd : undefined
       : session?.header?.cwd;
   }
-  return { requestedRoleId: id, role, roleId: role?.id ?? "", directory, worker };
+  return { requestedRoleId: nativeDelegate ? null : requested, role, roleId: role?.id ?? "", provider, nativeDelegate, directory, worker, ownEvents };
 }

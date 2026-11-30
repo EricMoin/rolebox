@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { resolveSkills } from "./skill-resolver.ts";
 import { resolveAllReferences } from "./reference-resolver.ts";
 import { resolveFunctions } from "../function/file-resolver.ts";
-import { buildAgentPrompt } from "../prompt/builder.ts";
+import { buildAgentPrompt, buildPrimaryRolePrompt } from "../prompt/builder.ts";
 import { collectOpenRoles, type OpenRoleEntry } from "./open-roles.ts";
 import { subagentDir, globalFunctionsPath } from "../utils/paths.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
@@ -240,15 +240,7 @@ export async function resolveAllRoles(
 
   const openRegistry = collectOpenRoles(resolved);
   for (const role of resolved) {
-    role.prompt = buildAgentPrompt(role.config, role.skills, {
-      subagents: role.subagents.map((subagent) => ({
-        id: subagent.id,
-        name: subagent.config.name,
-        description: subagent.config.description,
-      })),
-      references: role.references,
-      canDelegate: role.config.tools?.graph_declare !== false,
-      canTeam: true,
+    role.prompt = buildPrimaryRolePrompt(role, {
       publicAgents: resolvePublicAgents(role.config, openRegistry, role.id),
     });
   }

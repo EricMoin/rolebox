@@ -59,6 +59,11 @@ The parent still requires only `tools`, `sessions` and `subagents`. Hosts that
 provide the two additional services can advertise **Rolebox Workbench** in the
 new-conversation preset picker. The user's existing default stays in effect.
 
+On a native DSH tool backend, both Standard and Workbench show `role_tools`
+and the active role's initial tools in the main session. Rolebox graph nodes
+get `graph_worker_tools`, their outcome tool and their own role's initial
+tools. See [Tool discovery in Standard and Workbench](../skills/rolebox-config/references/roles.md#tool-discovery-in-standard-and-workbench).
+
 The child enumerates `loader.entries()` for the enabled native agent-preset
 declaration with `config.id === "standard"`. It reads the Loader's
 `entry.disabled` getter, which evaluates `!!js` conditions. The derived

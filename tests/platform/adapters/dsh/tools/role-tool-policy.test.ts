@@ -31,6 +31,7 @@ describe("DSH role tool rules", () => {
         }
       },
       canonicalToolNameOf: name => names.get(name),
+      isDiscoveryTool: (agent, name) => agent.session?.id === "director" && name === "rb_role_tools",
     });
     const call = (name: string, id = "director") => evaluate({ name, agent: { session: { id } } });
     expect(call("bash")).toContain("director");
@@ -39,6 +40,8 @@ describe("DSH role tool rules", () => {
     expect(call("rb_format")).toContain("rb_format");
     expect(call("rb_check")).toContain("rb_check");
     expect(call("rb_memory_read")).toContain("rb_memory_read");
+    expect(call("role_tools")).toContain("role_tools");
+    expect(call("rb_role_tools")).toBeUndefined();
     for (const id of ["attempt", "child", "base"]) expect(call("format", id)).toBeUndefined();
     expect(evaluate({ name: "format" })).toBeUndefined();
     for (const name of ["browse_click", "computer_screenshot", "memory_read"]) expect(call(name)).toBeUndefined();

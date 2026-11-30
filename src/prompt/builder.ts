@@ -1,5 +1,5 @@
 import { dirname, extname, resolve } from "node:path";
-import type { MemorySummary, ResolvedFunction, ResolvedReference, ResolvedSkill } from "../types.ts";
+import type { MemorySummary, ResolvedFunction, ResolvedReference, ResolvedRole, ResolvedSkill } from "../types.ts";
 import type { FnState } from "../function/runtime-state.ts";
 import { createSubLogger } from "../logger.ts";
 import { injectCode, renderInjectBlock } from "./blocks.ts";
@@ -59,7 +59,21 @@ export interface AgentPromptOptions {
   references?: ResolvedReference[];
   canDelegate?: boolean;
   canTeam?: boolean;
+  compactDelegation?: { graphTool?: string; teamTool?: string };
   resourceTool?: "files";
+}
+
+export function buildPrimaryRolePrompt(
+  role: ResolvedRole,
+  options: Pick<AgentPromptOptions, "publicAgents" | "canDelegate" | "canTeam" | "compactDelegation">,
+): string {
+  return buildAgentPrompt(role.config, role.skills, {
+    references: role.references,
+    subagents: role.subagents.map(({ id, config }) => ({ id, name: config.name, description: config.description })),
+    canDelegate: role.config.tools?.graph_declare !== false,
+    canTeam: true,
+    ...options,
+  });
 }
 
 export function buildAgentPrompt(
@@ -84,12 +98,20 @@ export function buildAgentPrompt(
     parts.push(buildSkillBlock(skills, resourceTool));
   }
 
-  const subagentBlock = buildSubagentBlock(options.canDelegate === false ? [] : subagents ?? []);
+  const compact = options.compactDelegation;
+  const canDelegate = options.canDelegate !== false && (!compact || !!compact.graphTool);
+  const subagentBlock = buildSubagentBlock(canDelegate ? subagents ?? [] : [], compact?.graphTool);
   if (subagentBlock) {
     parts.push(subagentBlock);
   }
 
-  const publicAgentsBlock = buildPublicAgentsBlock((options.canTeam ?? options.canDelegate) === false ? [] : publicAgents ?? []);
+  const canTeam = (options.canTeam ?? options.canDelegate) !== false;
+  const publicAgentsBlock = compact
+    ? (canTeam && compact.teamTool ? renderInjectBlock({
+      title: "Available public agents",
+      instruction: `Discover top-level teammates with ${compact.teamTool} when their expertise is needed.`,
+    }) : "")
+    : buildPublicAgentsBlock(canTeam ? publicAgents ?? [] : []);
   if (publicAgentsBlock) {
     parts.push(publicAgentsBlock);
   }
@@ -240,6 +262,7 @@ const SUBAGENT_INSTRUCTIONS = "You can delegate tasks to these sub-agents throug
 
 export function buildSubagentBlock(
   subagents: Array<{ id: string; name: string; description: string }>,
+  discoveryTool?: string,
 ): string {
   if (subagents.length === 0) return "";
   // The display `name` stays in the type but is not rendered: the id-first
@@ -247,7 +270,9 @@ export function buildSubagentBlock(
   // `<location>` path.
   return renderInjectBlock({
     title: "Available sub-agents",
-    instruction: SUBAGENT_INSTRUCTIONS,
+    instruction: discoveryTool
+      ? `Use ${discoveryTool} to assign these specialists and declare their outcomes. End your turn after declaring the graph.`
+      : SUBAGENT_INSTRUCTIONS,
     items: subagents.map((a) => ({ label: a.id, value: a.description })),
   });
 }
@@ -305,11 +330,14 @@ export function buildActiveArtifactBlock(name: string, content: string): string 
   return renderInjectBlock({ title: `Active artifact: ${name}`, body: content });
 }
 
-export function buildAvailableFunctionsBlock(functions: ResolvedFunction[]): string {
+export function buildAvailableFunctionsBlock(
+  functions: ResolvedFunction[],
+  instruction = "These functions are available for activation. Use |function_name| or |function_name:params| syntax to activate them.",
+): string {
   if (functions.length === 0) return "";
   return renderInjectBlock({
     title: "Available functions",
-    instruction: "These functions are available for activation. Use |function_name| or |function_name:params| syntax to activate them.",
+    instruction,
     sections: functions.map((fn) => {
       const paramsStr = fn.params
         ? Object.entries(fn.params).map(([k, v]) => `${k}=${v}`).join(", ")

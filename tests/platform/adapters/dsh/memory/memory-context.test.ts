@@ -40,7 +40,7 @@ describe("DSH memory prompt and execution integration", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function fixture(prefix = "", workspace?: DshMemoryOptions["workspace"]) {
+  function fixture(prefix = "", workspace?: DshMemoryOptions["workspace"], primaryDiscovery?: DshMemoryOptions["primaryDiscovery"]) {
     const first = role("role-a");
     const second = role("role-b");
     const parent = role("parent");
@@ -55,7 +55,7 @@ describe("DSH memory prompt and execution integration", () => {
     let boundary: ReturnType<typeof installDshGraphWorkerBoundary>;
     const memory = createDshMemoryContext({
       roles: () => roles, activeRole: sessionId => active.get(sessionId), session: id => sessions.get(id),
-      workspace,
+      workspace, primaryDiscovery,
       tools: () => Object.keys(registered), names: () => names,
       worker: agent => boundary?.isWorker(agent)
         ? { ...boundary.toolGrantOf(agent), agent: boundary.roleOf(agent) } : undefined,
@@ -130,6 +130,27 @@ describe("DSH memory prompt and execution integration", () => {
     expect(provider.text({ agent })).toContain("Durable finding");
     const rows = JSON.parse(await f.call("memory_list", { format: "json" }, agent));
     expect(rows[0]).toMatchObject({ role_id: "role-a", source_sessions: ["session-a"] });
+  });
+
+  it("preserves authorized summaries while memory schemas and their guide are deferred", async () => {
+    const selected: string[] = ["read"];
+    const f = fixture("rb_", undefined, () => ({ name: "rb_role_tools", selected }));
+    const agent = f.agent();
+    Object.assign(agent.ctx, { get: () => ({ composedPreset: () => "rolebox-workbench" }) });
+    f.active.set(agent.id, "role-a");
+    await f.call("memory_write", { title: "Verified decision", content: "Use the agreed layout" }, agent);
+    f.first.config.tools = { memory_write: false };
+    const overview = f.memory.render(agent);
+    expect(overview).toContain("rb_role_tools");
+    expect(overview).toContain("Verified decision");
+    expect(overview).not.toContain("rb_memory_read");
+    selected.push("rb_memory_read");
+    const guide = f.memory.render(agent);
+    expect(guide).toContain("rb_memory_read");
+    expect(guide).not.toContain("rb_memory_write");
+    expect(guide).toContain("Verified decision");
+    f.first.config.tools = { "memory_*": false };
+    expect(f.memory.render(agent)).toBe("");
   });
 
   it("applies role switches consistently to tools and rendered summaries", async () => {

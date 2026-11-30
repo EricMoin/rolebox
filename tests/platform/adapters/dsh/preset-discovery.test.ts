@@ -1,0 +1,57 @@
+import { describe, expect, it } from "vitest";
+import { createDiscoveryRolePrompt, usesDshRoleToolDiscovery, roleToolPreload } from "../../../../src/platform/adapters/dsh/preset-discovery.ts";
+import type { ResolvedRole } from "../../../../src/types.ts";
+
+function role(id: string): ResolvedRole {
+  return { id, config: { name: id, description: "Designs the artifact.", prompt: "## Available public agents\n\nKeep this role-authored text." },
+    prompt: "", skills: [], references: [], functions: [], subagents: [] };
+}
+
+describe("DSH preset discovery", () => {
+  it("uses the role's own preload list and registered aliases, including an empty list", () => {
+    const config = role("designer").config;
+    const aliases = new Map([["load_reference", "rb_load_reference"]]);
+    expect(roleToolPreload(undefined, aliases)).toEqual(["read"]);
+    expect(roleToolPreload(config, aliases)).toEqual(["load_role_skill", "rb_load_reference", "read"]);
+    expect(roleToolPreload({ ...config, tool_preload: [] }, aliases)).toEqual([]);
+    expect(roleToolPreload({ ...config, tool_preload: ["write", "load_reference"] }, aliases)).toEqual(["write", "rb_load_reference"]);
+  });
+
+  it("uses each live agent's binding, including recomposition", () => {
+    const bindings = new Map<object, string>();
+    const registry = { composedPreset: (scope: object) => bindings.get(scope) };
+    const agent = () => ({ ctx: { get: (name: string) => name === "agentPresets" ? registry : undefined } });
+    const parent = agent();
+    const worker = agent();
+    bindings.set(parent.ctx, "rolebox-workbench");
+    bindings.set(worker.ctx, "rolebox-workbench");
+    expect(usesDshRoleToolDiscovery({ agent: parent })).toBe(true);
+    bindings.set(parent.ctx, "standard");
+    expect(usesDshRoleToolDiscovery({ agent: parent })).toBe(true);
+    bindings.set(parent.ctx, "custom");
+    expect(usesDshRoleToolDiscovery({ agent: parent })).toBe(false);
+    expect(usesDshRoleToolDiscovery({ agent: worker })).toBe(true);
+    expect(usesDshRoleToolDiscovery({ agent: { id: "headless" } })).toBe(false);
+  });
+
+  it("preserves role-authored instructions, lists private IDs and discovers public peers through the registered name", () => {
+    const director = role("director");
+    director.subagents.push({ ...role("director--design"), parentId: director.id, inheritedFrom: {} });
+    const roles = [director, role("other-role")];
+    const names = new Map([["graph_declare", "graph_declare"], ["rolebox_team_list_roles", "team_list_roles"]]);
+    const render = createDiscoveryRolePrompt(() => roles, names);
+    const first = render("director");
+    expect(first).toContain(director.config.prompt);
+    expect(first).toContain("director--design");
+    expect(first).toContain("Designs the artifact.");
+    expect(first).toContain("rolebox_team_list_roles");
+    expect(first).not.toContain("other-role");
+    expect(first).not.toContain("graph_audit");
+    expect(render("director--design")).toBeUndefined();
+
+    roles[0] = { ...director, config: { ...director.config, prompt: "Revised brief.", tools: { "team_*": false, graph_declare: false } } };
+    const afterReload = render("director");
+    expect(afterReload).toContain("Revised brief.");
+    expect(afterReload).not.toMatch(/director--design|team_list_roles/);
+  });
+});

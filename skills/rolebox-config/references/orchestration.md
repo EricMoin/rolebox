@@ -162,7 +162,29 @@ gate. Use the node role's `tools` policy to deny `lsp_format_document`,
 denials also cover `rb_` aliases. See [LSP runtime setup](runtime.md#lsp) for an
 example and workspace lifetime behavior.
 
-Optional `toolPresentation` selects `native` (default), `discover`, or `code`,
+On DSH Standard and Workbench, omit `toolPresentation` from the graph. Name
+each node's `agent`, task, outcomes and dependencies. Both presets apply `discover` using
+the role bound to that node, including for declarations that carry an older
+explicit presentation. Set `tool_preload` in the worker's `role.yaml` for tools
+it needs immediately.
+
+Graph workers in these presets require a native tool executor or registry. If the child
+uses a custom backend, Rolebox reports the incompatibility at startup.
+
+For example, a Design node with the following role setting starts with four
+task tools, `graph_worker_tools` and `graph_submit_outcome`. It can write the
+requested artifact immediately and search for a renderer when it needs one.
+
+```yaml
+tool_preload: [load_role_skill, load_reference, read, write]
+```
+
+Use `graph_worker_tools` with `action: "describe"` on a registered name to
+expose its schema on the next request. Its `call` action runs the named tool
+through the host's normal permission and execution pipeline.
+
+For other DSH presets and hosts that support presentation settings,
+optional `toolPresentation` selects `native` (default), `discover`, or `code`,
 with up to 32 exact tool names under `preload`. This changes schema visibility,
 not authorization. DSH supports discovery and code invocation. Pi and OpenCode 2
 support native discovery but reject code invocation; OpenCode 1 rejects explicit
@@ -170,6 +192,9 @@ presentation configuration. Codex supports native presentation only and refuses
 `discover` and `code`.
 Worker instructions should use available native tools and the dedicated outcome
 submission instead of inventing shell or file wrapper APIs.
+
+For those explicit node-level settings, preload names must exist in the
+profile and be granted to the worker. A missing or denied name prevents startup.
 
 ### Codex execution
 

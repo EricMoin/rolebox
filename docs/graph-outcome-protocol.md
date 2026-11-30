@@ -973,7 +973,7 @@ What a worker actually gets depends on the host:
 | Host | Worker-facing tools |
 | --- | --- |
 | pi | Native worker tools and `graph_submit_outcome`, with the latter delivered through a loopback channel to its owning host process |
-| dsh | `graph_submit_outcome` and native tools in the declaring session's catalog permitted by the node role. Discovery and code presentation are optional. |
+| dsh | Standard and Workbench expose `graph_submit_outcome`, `graph_worker_tools` and the worker role's available `tool_preload` tools. Workers discover other permitted tools from the declaring session's preset. |
 
 Worker grants, discovery and code invocation are described in [Worker tools](worker-tools.md).
 

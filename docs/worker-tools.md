@@ -1,7 +1,11 @@
 # Worker tools
 
-Graph workers expose native schemas for their authorized task tools by default.
+DSH Standard and Workbench expose authorized tools on demand in both the coordinator
+and graph workers. Set `tool_preload` in each role's YAML for its frequent
+tools. Other presets and hosts expose native worker schemas by default.
 Choose the available task tools that fit the operation.
+DSH profiles with a custom tool executor or registry keep their own main
+session interface. Standard and Workbench graph workers require the native backend.
 Use the host's native command and file tools for shell commands, edits, builds
 and tests. Their normal permissions, approval checks and session environment apply. Use `load_role_skill` for role
 skills and `load_reference({ name })` for full reference documents.
@@ -89,7 +93,10 @@ unreadable worker binding likewise provides no inherited task tools.
 and the worker's authorization before use. It only affects visibility in an
 explicitly selected discovery or code presentation.
 
-Omitting presentation uses `native`, so a worker can immediately call any
+DSH Standard and Workbench use `discover` and the target role's `tool_preload` for every
+graph node, even when its declaration contains an explicit mode. Omit
+`toolPresentation` when authoring a graph for either preset. Elsewhere, omitting
+presentation uses `native`, so a worker can immediately call any
 available authorized tool without first discovering or describing it. Select
 `discover` or `code` explicitly for workloads that benefit from a smaller initial
 schema set. Code invocation is available only on hosts that support it.

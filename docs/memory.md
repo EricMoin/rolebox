@@ -56,10 +56,14 @@ Keep memories concise and reusable. Do not store transient task progress, raw tr
 ## DSH graph workers
 
 DSH graph workers use the memory tools in the declaring session's catalog
-permitted by the role bound to their node. They expose their
-native schemas by default. Node `tools` lists no longer restrict access. Memory
+permitted by the role bound to their node. Standard and Workbench expose
+schemas on demand. Memory
 operations still follow the role's memory configuration, visibility rules and
 host permissions. Use role or host policy when memory writes must be disabled.
+
+Both presets show a short memory hint until the session selects a memory tool.
+The role's memory settings and tool permissions govern which saved summaries
+and turn-recall entries can appear, including before that first selection.
 
 For DSH nodes using `toolPresentation.mode: "discover"`, the workflow directs the worker to describe a capability with `graph_worker_tools` and invoke it through that tool's `call` action. In `code` mode, it describes schemas first and invokes capabilities through `graph_worker_code`. The guidance names only memory capabilities the worker is authorized to use.
 

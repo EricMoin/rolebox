@@ -71,6 +71,13 @@ describe("browse workflow instructions", () => {
     expect(partial).not.toContain("browse_console");
     expect(partial).not.toContain("browse_close");
   });
+
+  it.each(ALL_TOOLS)("advertises only the granted name when restricted to %s", name => {
+    const partial = buildBrowseContext({ tools: [name] });
+    for (const other of ALL_TOOLS) {
+      if (other !== name) expect(partial).not.toContain(other);
+    }
+  });
 });
 
 describe("presentation wording", () => {
@@ -94,7 +101,7 @@ describe("presentation wording", () => {
       discoverInvocation: "call",
     });
     expect(block).toContain('graph_worker_tools(action="call", name=..., arguments=...)');
-    expect(block).toContain("these names are not direct tool calls");
+    expect(block).toContain("Call the native tool when its schema is visible for this step");
   });
 
   it("describes the code bridge for code mode", () => {

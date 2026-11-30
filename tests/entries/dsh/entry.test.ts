@@ -81,6 +81,7 @@ import type {
   DshSubagentStartRequest,
 } from "../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type { DshSubagentDispatchRuntime } from "../../../src/platform/adapters/dsh/execution/dispatch.ts";
+import type { DshWorkerToolExecutor } from "../../../src/platform/adapters/dsh/execution/worker-executor.ts";
 import type { DshSessionStoreLike } from "../../../src/platform/adapters/dsh/session/session.ts";
 import type {
   DshSystemPromptContextEntry,
@@ -625,16 +626,17 @@ async function applyTracked(
   return tracked;
 }
 
-/** Seed one workspace-scoped memory entry into `<workspace>/.rolebox/memory.db`. */
+/** Seed a shared memory, or an entry private to a role. */
 function seedWorkspaceMemory(
   workspace: string,
   entry: { title: string; content: string },
+  roleId?: string,
 ): void {
   const store = MemoryStore.open(workspace);
   try {
     store.write({
-      scope: "workspace",
-      role_id: "shared",
+      scope: roleId ? "role" : "workspace",
+      role_id: roleId ?? "shared",
       category: "fact",
       title: entry.title,
       content: entry.content,
@@ -1071,13 +1073,134 @@ describe("dsh plugin apply()", () => {
     }
   });
 
-  it.each(["schemas", "getAll"] as const)("applies each worker's role to the declaring agent's scoped %s catalog", async catalog => {
+  it.each(["standard", "rolebox-workbench"])("uses each child's provider identity for tools, permissions and memory in %s", async preset => {
+    writeRoleYaml("tester", SIMPLE_ROLE + "\ntool_preload: [read]\ntools: { write: false }");
+    const routes: DshWebRouteLike[] = [];
+    const agents = new Map<string, FakeAgentLike>();
+    const { ctx, workerGuards, sections, contexts } = createFakeCtx({
+      systemPrompt: true,
+      agents: { get: id => agents.get(id) },
+      webServer: { register(route) { routes.push(route); return () => {}; } },
+    });
+    const get = ctx.get.bind(ctx);
+    class NativeToolExecutor {
+      describe(schemas: DshToolDefinition[]) { return { schemas }; }
+      async execute() { return undefined; }
+    }
+    class LocalProvider implements DshSubagentProvider {
+      capabilities = { depthLimit: true, outputSchema: true, agentOptions: true, agentPreset: true };
+      constructor(readonly name: string, readonly inheritsParentContext: boolean) {}
+      async prepareContinuable() { return {}; }
+    }
+    class Spawn extends LocalProvider {}
+    class Fork extends LocalProvider {}
+    const loader = { import: async (name: string) => {
+      if (name === "@deepseek-ai/dsh-subagent-fork-in-process" || name === "@deepseek-ai/dsh-subagent-spawn-in-process") {
+        const fork = name.endsWith("-fork-in-process");
+        return { apply(owner: Pick<typeof ctx, "subagents">, config: { providerName: string }) {
+          owner.subagents.registerProvider(fork ? new Fork(config.providerName, true) : new Spawn(config.providerName, false));
+        } };
+      }
+      return { NativeToolExecutor, ToolExecutionPipeline: class {}, scopeParentOf: () => undefined };
+    } };
+    ctx.get = name => name === "loader" ? loader : get(name);
+    ctx.inject = (_, load) => load(ctx);
+    ctx.tools.setExecutor = () => () => {};
+    const read: DshToolDefinition = { name: "read", description: "Read", parameters: {},
+      output: { schema: {}, render: () => [] }, execute: async () => "read" };
+    const inheritedExecutor = new NativeToolExecutor();
+    const catalogs = new Map<object, DshToolDefinition[]>();
+    Object.assign(ctx.tools, { selectExecutor: () => inheritedExecutor, definitions: (agent: object) => catalogs.get(agent) ?? [read] });
+    ctx.tools.schemas = () => [read];
+    function child(id: string, ownProvider?: string, names: string[] = ["read"]) {
+      let executor: DshWorkerToolExecutor | undefined;
+      const scoped: DshToolDefinition[] = [];
+      const available = names.map(name => ({ ...read, name }));
+      const agent = { id, session: { id, header: { cwd: tmpDir }, inheritedEventCount: 1, events: ["reviewer", ...(ownProvider ? [ownProvider] : [])]
+        .map(provider => ({ type: "subagent/descriptor", data: { provider } })) }, ctx: {
+        get: () => ({ composedPreset: () => preset }),
+        tools: {
+          setExecutor(value: DshWorkerToolExecutor) { executor = value; return () => {}; },
+          register(tool: DshToolDefinition) { scoped.push(tool); return () => {}; },
+        },
+      } };
+      catalogs.set(agent, available);
+      agents.set(id, agent);
+      ctx.emit("session/event", agent.session, { type: "turn/start" });
+      return {
+        scoped, agent,
+        visible: () => (executor?.describe([...available, ...scoped]).schemas ?? available).map(tool => tool.name),
+        denies: (name: string) => workerGuards.some(guard => !!guard({ name, agent })),
+      };
+    }
+    const cwd = process.cwd();
+    let installed: DshPluginDisposer | undefined;
+    vi.stubEnv("DSH_HOME", tmpDataDir);
+    process.chdir(tmpDir);
+    try {
+      new ActiveRoleStore(tmpDir).saveSync(new Map(["spawn", "fork"].map(id =>
+        [id, { sessionId: id, roleId: "tester", updatedAt: Date.now() }])));
+      installed = await applyTracked(ctx, { roleboxDir: tmpDir, activeRole: "tester" });
+      ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "reviewer" });
+      const external = child("host-child", "reviewer");
+      expect(external.scoped).toEqual([]);
+      expect(external.visible()).toEqual(["read"]);
+      expect(external.denies("read")).toBe(false);
+      expect(child("inherited-descriptor-only").visible()).toContain("role_tools");
+      const owned = child("role-child", "tester");
+      expect(owned.visible()).toEqual(["read", "role_tools"]);
+      expect(owned.denies("write")).toBe(true);
+
+      // The real backend names are configurable; a third party can use "spawn" too.
+      ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "spawn" });
+      expect(child("external-spawn", "spawn", ["read", "write"]).visible()).toEqual(["read", "write"]);
+      ctx.subagents.registerProvider(new Spawn("isolated", false));
+      ctx.subagents.registerProvider(new Fork("inherited", true));
+      seedWorkspaceMemory(tmpDir, { title: "Shared finding", content: "Visible to this workspace" });
+      seedWorkspaceMemory(tmpDir, { title: "Coordinator finding", content: "Private to the coordinator" }, "tester");
+      for (const [id, provider] of [["spawn", "isolated"], ["fork", "inherited"]]) {
+        const delegate = child(id, provider, ["read", "write", "memory_read"]);
+        if (preset === "standard") {
+          expect(delegate.visible()).toEqual(["read", "role_tools"]);
+          expect(delegate.denies("write")).toBe(false);
+          const broker = delegate.scoped.find(tool => tool.name === "role_tools")!;
+          await broker.execute({ action: "describe", name: "write" }, {
+            agent: delegate.agent, callId: "delegate-write", signal: new AbortController().signal, deferContext() {}, concludeTurn() {},
+          });
+          expect(delegate.visible()).toContain("write");
+          expect(sections.find(section => section.name === "rolebox:role")!.text({ agent: delegate.agent })).toBe("");
+          const memory = contexts.find(context => context.name === "rolebox:memory")!.text({ agent: delegate.agent });
+          expect(memory).toContain("Find memory tools");
+          expect(memory).toContain("Shared finding");
+          expect(memory).not.toContain("Coordinator finding");
+        } else {
+          expect(delegate.visible()).toEqual(["read", "write", "memory_read"]);
+        }
+      }
+      rmSync(join(tmpDir, "tester", "role.yaml"));
+      expect((await invoke(routes.find(route => route.path === "/rolebox")!.handler, "POST", "/rolebox/reload")).status).toBe(200);
+      expect(owned.visible()).toEqual(["role_tools"]);
+      expect(owned.denies("read")).toBe(true);
+    } finally {
+      installed?.();
+      process.chdir(cwd);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    { catalog: "getAll", preset: "custom" },
+    { catalog: "schemas", preset: "custom" },
+    { catalog: "schemas", preset: "standard" },
+    { catalog: "schemas", preset: "rolebox-workbench" },
+  ])("applies each worker's role with $catalog in $preset", async ({ catalog, preset }) => {
     writeRoleYaml("tester", SIMPLE_ROLE + "\ntools: { web_search: false }");
     writeRoleYaml("tester/subagents/shooter", "name: Shooter\ndescription: Runs searches\nprompt: Search\ntools: { WebSearch: true, missing_tool: true }");
     writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review");
 
     const INVOKING_SESSION = "declared-tools-session";
-    const parent = { id: INVOKING_SESSION, inject: () => undefined };
+    const presetService = { get: () => ({ composedPreset: () => preset }) };
+    const parent = { id: INVOKING_SESSION, ctx: { ...presetService, tools: {} }, inject: () => undefined };
     const fixture = createFakeCtx({ agents: { get: () => parent } });
     if (catalog === "getAll") {
       delete fixture.ctx.tools.schemas;
@@ -1095,18 +1218,22 @@ describe("dsh plugin apply()", () => {
     // worker's start scope.
     const requests: DshSubagentStartRequest[] = [];
     const scopedSections: DshSystemPromptSection[][] = [];
+    const scopedTools: string[][] = [];
     const workers: Array<{ id: string; session: { id: string; events: never[] } }> = [];
     runtime.startActivation = async (spec) => {
       requests.push({ ...spec.request, label: spec.label, signal: spec.signal });
       const id = "worker-" + requests.length;
       const sections: DshSystemPromptSection[] = [];
       scopedSections.push(sections);
+      const registered: string[] = [];
+      scopedTools.push(registered);
       const worker = {
         id,
         session: { id, events: [] },
         ctx: {
+          ...presetService,
           systemPrompt: { section: (section: DshSystemPromptSection) => { sections.push(section); return () => {}; } },
-          tools: { presentAs: () => () => {}, register: (_definition: DshToolDefinition) => () => {} },
+          tools: { presentAs: () => () => {}, register: (tool: DshToolDefinition) => { registered.push(tool.name); return () => {}; } },
         },
       };
       workers.push(worker);
@@ -1158,7 +1285,8 @@ describe("dsh plugin apply()", () => {
                 tools: ["computer_*"],
                 outcomes: [{ id: "done" }],
               },
-              { id: "plain", agent: "tester--plain", prompt: "plain", tools: ["web_search"], outcomes: [{ id: "done" }] },
+              { id: "plain", agent: "tester--plain", prompt: "plain", tools: ["web_search"],
+                toolPresentation: { mode: "native" }, outcomes: [{ id: "done" }] },
             ],
             edges: [],
           },
@@ -1222,7 +1350,9 @@ describe("dsh plugin apply()", () => {
       );
       // Their handoffs still describe different node assignments.
       expect(promptText(shooter)).not.toBe(promptText(plain));
-      expect(promptText(plain)).not.toContain("graph_worker_tools");
+      const discovery = preset !== "custom";
+      expect(promptText(plain).includes("graph_worker_tools")).toBe(discovery);
+      expect(scopedTools.map(names => names.includes("graph_worker_tools"))).toEqual([discovery, discovery]);
       for (const [index, sections] of scopedSections.entries()) {
         expect(sections.map(section => section.name)).toEqual(["rolebox:role"]);
         expect(sections[0].interpolate).toBe(false);

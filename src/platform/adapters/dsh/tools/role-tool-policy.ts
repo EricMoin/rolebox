@@ -83,12 +83,15 @@ interface PrimaryRoleGuardOptions {
     worker?: unknown;
   };
   canonicalToolNameOf?(name: string): string | undefined;
+  isDiscoveryTool?(agent: NonNullable<DshToolGuardExecution["agent"]>, name: string): boolean;
 }
 
 /** Enforce the active top-level role on its own calls. A graph attempt has a separate grant. */
 export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() => void) | undefined {
   return options.tools.guard?.(execution => {
     if (!execution.agent || !dshGuardSessionId(execution)) return;
+    // The scoped discovery tool can describe only the current role's authorized tools.
+    if (options.isDiscoveryTool?.(execution.agent, execution.name)) return;
     const name = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
     const hasFamilyPolicy = isComputerToolName(name) || isBrowseToolName(name) || MEMORY_TOOL_NAMES.some(tool => tool === name);
     if (hasFamilyPolicy && name === execution.name) return;
