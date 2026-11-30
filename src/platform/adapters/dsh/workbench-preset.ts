@@ -5,8 +5,11 @@ const presetId = "rolebox-workbench";
 const presetModule = "@deepseek-ai/dsh-agent-preset";
 const guidance = [
   "Use the tools available to your current role. Handle a small task directly.",
-  "When coordinating bounded work with dependencies, review gates or explicit outcomes, use graph_declare with the role IDs available to you.",
-  "When independent top-level roles need ongoing conversation and shared task ownership, use team_list_roles. With an active top-level role, use team_create for a new team and team_send_event to coordinate its work.",
+  "If you received a graph node's attempt handoff, carry out that node's task with the task tools authorized by the parent. " +
+    "Follow the handoff to submit a declared outcome with graph_submit_outcome. Stop once the host accepts it.",
+  "In the coordinating session, use graph_declare with available role IDs for bounded work with dependencies, review gates or explicit outcomes.",
+  "When coordinating ongoing collaboration between top-level roles, use team_list_roles to discover peers. With an active top-level role, use team_create and team_add to form a team. " +
+    "If you are already a team member, publish your results to that team with team_send_event.",
   "For a targeted edit to existing text in a local workspace where direct file access is permitted, use hashline_read on the relevant lines. Pass its version and LINE#HASH anchors to hashline_edit. On a version conflict, read again.",
   "Use the host file tools for images and workspaces that require the host filesystem backend or its observation policy.",
 ].join("\n");

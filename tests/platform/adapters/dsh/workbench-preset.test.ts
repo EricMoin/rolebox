@@ -46,9 +46,14 @@ describe("dsh Workbench preset", () => {
         suffix: expect.stringContaining(persona.config.suffix),
       },
     });
-    for (const tool of ["graph_declare", "team_list_roles", "hashline_read"]) {
-      expect(preset.plugins[0]).toMatchObject({ config: { suffix: expect.stringContaining(tool) } });
-    }
+    const { suffix } = preset.plugins[0].config as typeof persona.config;
+    const worker = suffix.split("\n").find(line => line.includes("attempt handoff"));
+    expect(worker).toContain("task tools authorized by the parent");
+    expect(worker).toMatch(/graph_submit_outcome.*host accepts/);
+    expect(suffix).toMatch(/coordinating session[^\n]*graph_declare/);
+    expect(suffix).toMatch(/team member[^\n]*team_send_event/);
+    expect(suffix).toContain("team_list_roles");
+    expect(suffix).toContain("hashline_read");
     expect(persona).toEqual(original);
   });
 

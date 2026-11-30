@@ -527,11 +527,17 @@ workflow tools. Rolebox appends guidance to a top-level DSH persona with an
 absent or literal text suffix. A missing persona, a complete persona or a
 Cordis expression for the suffix leaves the profile's instructions in control.
 
-Use `graph_declare` for work with dependencies or explicit outcomes. For
-ongoing collaboration, select a top-level role in the composer, discover peers
-with `team_list_roles`, then use `team_create` and `team_send_event`. Team
-tools require a host with durable sessions. Check `enabledNamespaces` and the
-role's tool policy if an expected tool is missing. See [Role teams](orchestration.md#role-teams-dsh).
+In the coordinating session, use `graph_declare` for work with dependencies
+or explicit outcomes. A dispatched graph worker inherits the preset and
+receives an attempt handoff for its own node. Follow that handoff to submit a
+declared outcome with `graph_submit_outcome`. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
+
+For ongoing collaboration, discover peers with `team_list_roles`. Select a
+top-level role in the composer to create a team with `team_create`, then invite
+peers with `team_add`. Members publish results to their existing team with
+`team_send_event`. Team tools require a host with durable sessions. Check
+`enabledNamespaces` and the role's tool policy if an expected tool is missing.
+See [Role teams](orchestration.md#role-teams-dsh).
 
 New team peers start with the host default preset. Set Workbench as the default
 in DSH settings if new peers should use it too. A resumed peer uses its recorded
