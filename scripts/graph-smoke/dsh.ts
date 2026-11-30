@@ -1,7 +1,7 @@
 import { approvalPolicy, controlScenarios, eventually, assertRestored, verifyHostProcessRestart } from "./scenarios.ts";
 import { existsSync, globSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { strict as assert } from "node:assert";
@@ -9,10 +9,13 @@ import { createRequire } from "node:module";
 const hostRequire = createRequire(import.meta.resolve("@deepseek-ai/dsh-agent-loop"));
 const sourcePackages = new Map<string, string>();
 if (process.env.DSH_SOURCE_DIR) {
+  // The process-recovery probe inherits this path after the fixture changes cwd.
+  process.env.DSH_SOURCE_DIR = resolve(process.env.DSH_SOURCE_DIR);
   for (const file of globSync(["packages/*/*/package.json", "vendor/*/package.json"], { cwd: process.env.DSH_SOURCE_DIR })) {
     const path = join(process.env.DSH_SOURCE_DIR, file);
     sourcePackages.set(JSON.parse(readFileSync(path, "utf8")).name, path);
   }
+  assert.ok(sourcePackages.has("@deepseek-ai/dsh-tools"), "DSH_SOURCE_DIR must contain the DSH workspace packages");
 }
 const hostModulePath = (specifier: string) => {
   const source = sourcePackages.get(specifier.split("/").slice(0, 2).join("/"));
@@ -37,15 +40,16 @@ const { default: AgentRegistry } = await hostModule("dsh-agent");
 const { default: AgentLoop } = await hostModule("dsh-agent-loop");
 const { default: SystemPrompt } = await hostModule("dsh-system-prompt");
 const { default: ToolRegistry } = await hostModule("dsh-tools");
-const nativeExecutor = ToolRegistry.prototype.setExecutor ? await hostModule("dsh-tool-executor-native") : undefined;
-const profile = nativeExecutor ? {
+const nativePlugin = ToolRegistry.prototype.setRoot ? "dsh-tool-registry-native"
+  : ToolRegistry.prototype.setExecutor ? "dsh-tool-executor-native" : undefined;
+const profile = nativePlugin ? {
   Loader: (await hostModule("cordis-plugin-loader")).default,
   Registry: (await hostModule("dsh-agent-preset-registry")).default,
   Preset: (await hostModule("dsh-agent-preset")).default,
 } : undefined;
 const { default: LlmService, LlmAdapter } = await hostModule("dsh-llm");
 const { default: SubagentService } = await hostModule("dsh-subagent");
-const spawn = nativeExecutor ? undefined : await hostModule("dsh-subagent-spawn-in-process");
+const spawn = nativePlugin ? undefined : await hostModule("dsh-subagent-spawn-in-process");
 import type * as DshPlugin from "../../src/entries/dsh.ts";
 const rolebox: typeof DshPlugin = await import(new URL(process.env.ROLEBOX_SMOKE_BUILT === "1"
   ? "../../dist/entries/dsh.js" : "../../src/entries/dsh.ts", import.meta.url).href);
@@ -134,6 +138,9 @@ class ScriptedAdapter extends LlmAdapter {
         if (capabilityMode === "code") expected.push("graph_worker_code");
         if (capabilityMode === "discover" && capabilityStep > 0) expected.push("custom_probe");
         assert.deepEqual(names.sort(), expected.sort(), "Worker requests must expose their selected presentation");
+        if (capabilityStep === (capabilityMode === "code" ? 1 : 2)) {
+          assert.ok(last.includes("capability-output"), "Worker must receive the granted tool's result");
+        }
       } else {
         assert.ok(names.includes("bash"), "Worker must inherit the host's native command tool");
         assert.ok(!names.includes("graph_worker_tools"), "Default workers should use native schemas");
@@ -202,27 +209,28 @@ try {
   fibers.push(ctx.plugin(WorkingDirectory, { defaultDirectory: root }));
   fibers.push(ctx.plugin(Sandbox));
   fibers.push(ctx.plugin(SandboxPolicy, { mode: "workspace-write", workspaceRoot: root }));
-  fibers.push(ctx.plugin(ToolRegistry, nativeExecutor ? {} : { mode: "ptc" }));
+  fibers.push(ctx.plugin(ToolRegistry, nativePlugin ? {} : { mode: "ptc" }));
   fibers.push(ctx.plugin(Subprocess));
   fibers.push(ctx.plugin(Bash, { cwd: root }));
   fibers.push(ctx.plugin(ShellEnv, { dshHome: root }));
   fibers.push(ctx.plugin(BashTool, { enableRunInBackground: false, promoteOnTimeout: false }));
-  if (nativeExecutor) {
+  if (nativePlugin) {
     const resolution = join(root, "profile");
     mkdirSync(join(resolution, "node_modules", "@deepseek-ai"), { recursive: true });
     writeFileSync(join(resolution, "package.json"), '{"private":true,"type":"module"}');
-    for (const name of ["dsh-tool-executor-native", "dsh-tools"]) {
+    for (const name of [nativePlugin, "dsh-tools"]) {
       const target = join(resolution, "node_modules", "@deepseek-ai", name);
       if (!existsSync(target)) symlinkSync(dirname(hostModulePath("@deepseek-ai/" + name + "/package.json")), target, process.platform === "win32" ? "junction" : "dir");
     }
     ctx.baseUrl = pathToFileURL(resolution).href + "/";
     fibers.push(ctx.plugin(profile!.Loader));
+    if (ToolRegistry.prototype.setRoot) fibers.push(ctx.plugin(await hostModule(nativePlugin)));
   }
   fibers.push(ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 1 }));
   if (spawn) fibers.push(ctx.plugin(spawn, { providerName: "spawn" }));
   if (profile) {
     fibers.push(ctx.plugin(profile.Registry, { default: "smoke" }));
-    fibers.push(ctx.plugin(profile.Preset, { id: "smoke", plugins: [{ id: "native", name: "@deepseek-ai/dsh-tool-executor-native" }] }));
+    fibers.push(ctx.plugin(profile.Preset, { id: "smoke", plugins: [{ id: "native", name: "@deepseek-ai/" + nativePlugin }] }));
   }
 
   let mountTimer: ReturnType<typeof setTimeout> | undefined;
@@ -238,7 +246,12 @@ try {
   ctx.llm.registerAdapter(["example-provider"], new ScriptedAdapter());
   ctx.on("agent/error", (event: any) => { hostErrors.push(String(event.error?.stack ?? event.error)); });
   mkdirSync(data, { recursive: true });
-  ctx.on("tools/result", (execution: any, result: any) => { if (execution.name === "unsafe_probe" && result.isError) deniedProbes++; if (execution.name.startsWith("graph_") || execution.name === "bash") results.set(execution.agent?.id + ":" + execution.name, result.value); });
+  ctx.on("tools/result", (execution: any, result: any) => {
+    if (execution.name === "unsafe_probe" && result.isError) deniedProbes++;
+    if (execution.name.startsWith("graph_") || execution.name === "bash") {
+      results.set(execution.agent?.id + ":" + execution.name, result.value ?? result.content);
+    }
+  });
   ctx.tools.register({ name: "unsafe_probe", description: "A forbidden worker fixture", parameters: { type: "object", properties: {} },
     output: { schema: {}, render: () => [{ type: "text", text: "unsafe" }] }, execute: async () => { unsafeCalls++; return "unsafe"; } });
   ctx.tools.register({ name: "custom_probe", description: "An explicitly granted worker fixture", parameters: { type: "object", properties: {} },

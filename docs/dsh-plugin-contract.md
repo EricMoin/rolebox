@@ -17,11 +17,17 @@ extension points, so the adapter supports both APIs:
   binding; missing, ambiguous or unreadable matches remain `unknown`.
 - Published rc3 exposes `ctx.tools.presentAs("native")` and includes `tools`
   in the `system-prompt/assemble` waterfall.
-- Newer source hosts expose `ctx.tools.setExecutor`. Their assembly waterfall
+- Hosts with `ctx.tools.setExecutor` use a scoped executor. Their assembly waterfall
   carries text presentation only; provider-owned tool schemas are assembled
   separately. Each graph worker selects the host's native executor and filters
   its `describe` input by the worker's inherited parent authorization. The
   execution guard remains active.
+- DSH `0.2.3-alpha.3` selects a tool registry with `ctx.tools.setRoot`.
+  Rolebox reads the declaring agent's scoped `getAll(parent)` catalog and
+  applies its role policy. The worker's root registry filters the model's
+  tool list before DSH captures the step. The guard checks the live grant
+  again when a tool runs. Earlier hosts supply the parent catalog through
+  `schemas(parent)`.
 - Worker discovery and code subcalls use the host invocation pipeline, keeping
   the original agent, parent token, cancellation and step tool admission.
   Executor modules resolve through the host plugin loader.

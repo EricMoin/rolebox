@@ -113,9 +113,13 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
       }
       expect(f.executions.map(execution => execution.name)).toEqual(inheritedTools);
       for (const name of ["graph_declare", "dispatch", "task", "team_create", "loop_start"]) {
-        expect(f.guard(name)).toContain("Graph workers may only");
+        expect(f.guard(name)).toContain(JSON.stringify(name));
+        expect(f.guard(name)).toContain("belong to the parent");
       }
       expect(f.guard("graph_control")).toContain("Graph workers may only");
+      expect(f.guard("graph_control")).toContain("graph_submit_outcome");
+      expect(f.guard("private_lookup")).toContain("no inherited authorization");
+      expect(f.guard("graph_worker_code")).toContain("does not enable that entry point");
     } finally { f.boundary.dispose(); }
   });
 

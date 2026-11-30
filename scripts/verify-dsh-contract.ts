@@ -352,6 +352,7 @@ const DSH = {
   toolsIndex: "packages/core/tools/src/index.ts",
   toolsContracts: "packages/core/tools/src/contracts.ts",
   toolsExecutor: "packages/core/tools/src/executor.ts",
+  toolsRegistry: "packages/core/tools/src/registry.ts",
   toolsPipeline: "packages/core/tools/src/pipeline.ts",
   llmTypes: "packages/llm/llm/src/types.ts",
   skill: "packages/skill/skill/src/index.ts",
@@ -396,15 +397,6 @@ const MEMBER_SEAMS: MembersSeam[] = [
     sourceFiles: [DSH.loaderEntry],
     sourceDecl: "Entry",
     mode: "subset",
-  },
-  {
-    id: "tool.ToolExecutor",
-    mirrorFiles: [MIRROR.workerExecutor],
-    mirrorDecl: "DshWorkerToolExecutor",
-    sourceFiles: [DSH.toolsExecutor],
-    sourceDecl: "ToolExecutor",
-    mode: "subset",
-    methodsOnly: true,
   },
   {
     id: "tool.ToolExecutionPipeline",
@@ -785,6 +777,16 @@ function run(dshRoot: string, workbenchOnly: boolean): void {
   }
   checkPresetServiceRead(dshRoot)
   if (!workbenchOnly) {
+    const rootRegistry = existsSync(resolve(dshRoot, DSH.toolsRegistry))
+    checkMembersSeam({
+      id: rootRegistry ? "tool.ToolRegistry" : "tool.ToolExecutor",
+      mirrorFiles: [MIRROR.workerExecutor],
+      mirrorDecl: rootRegistry ? "DshWorkerRoot" : "DshWorkerToolExecutor",
+      sourceFiles: [rootRegistry ? DSH.toolsRegistry : DSH.toolsExecutor],
+      sourceDecl: rootRegistry ? "ToolRegistry" : "ToolExecutor",
+      mode: "subset",
+      methodsOnly: true,
+    }, dshRoot)
     checkCordisConfig(dshRoot)
     checkBundlePatch(dshRoot)
     checkSlots(dshRoot)

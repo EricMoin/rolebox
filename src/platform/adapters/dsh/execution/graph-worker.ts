@@ -7,12 +7,12 @@ import {
   type GraphToolName,
   type OutcomeWorkerPrincipal,
 } from "../../../../graph/host/tool-binding.ts";
-import { workerPresentationTools, type WorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
+import { isWorkerTaskTool, workerPresentationTools, type WorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
 import { createWorkerCapabilityTools, createWorkerToolSession } from "../../../worker-tools/index.ts";
 import { DshToolFactory, type DshToolDefinition, type DshToolRunContext } from "../tools/tool-factory.ts";
 import type { DshContentBlock } from "../roles/agent-registrar.ts";
 import { readDshSessionEvents, type DshEventSource } from "../session/session-events.ts";
-import type { DshWorkerExecutorFactory, DshWorkerToolExecution, DshWorkerToolExecutor } from "./worker-executor.ts";
+import type { DshWorkerExecutorFactory, DshWorkerRoot, DshWorkerToolExecution, DshWorkerToolExecutor } from "./worker-executor.ts";
 import type { DshSystemPromptRegistry } from "../context/system-prompt.ts";
 import { installDshOutcomeSubmissionRepair } from "./outcome-submission-repair.ts";
 
@@ -33,9 +33,10 @@ export interface DshWorkerAgent {
     append?(type: "user/message", data: unknown, intent: { surfaceOp: "append" }): unknown;
   };
   readonly ctx?: { readonly systemPrompt?: Pick<DshSystemPromptRegistry, "section">; readonly tools?: {
-    /** Published rc3 uses presentAs; newer source hosts use setExecutor. */
+    /** DSH generations select native tools with presentAs, setExecutor, or setRoot. */
     presentAs?(mode: "native"): () => void;
     setExecutor?(executor: DshWorkerToolExecutor): () => void;
+    setRoot?(root: DshWorkerRoot): () => void;
     register?(definition: DshToolDefinition): () => void;
   } };
 }
@@ -48,8 +49,10 @@ export interface DshWorkerToolSchema {
 
 export interface DshGraphWorkerRegistry {
   setExecutor?(executor: DshWorkerToolExecutor): () => void;
+  setRoot?(root: DshWorkerRoot): () => void;
   guard?(guard: (execution: { readonly name: string; readonly agent?: DshWorkerAgent }) => string | undefined): () => void;
   schemas?(scope?: DshWorkerAgent): readonly DshWorkerToolSchema[];
+  getAll?(scope?: DshWorkerAgent): readonly DshToolDefinition[];
   get?(name: string, scope?: DshWorkerAgent): unknown;
   execute?(execution: {
     name: string;
@@ -59,8 +62,14 @@ export interface DshGraphWorkerRegistry {
     rootCallId?: string;
     parent?: unknown;
     toolSet?: unknown;
+    toolStep?: object;
     signal: AbortSignal;
   }): Promise<unknown>;
+}
+
+/** Read the calling Agent's catalog from its host generation's scoped registry. */
+export function readDshToolCatalog(tools: Pick<DshGraphWorkerRegistry, "schemas" | "getAll">, agent?: DshWorkerAgent) {
+  return tools.schemas?.(agent) ?? tools.getAll?.(agent);
 }
 
 export type DshGraphWorkerGrantHost = Pick<OutcomeHost, "workerPrincipalOf"> &
@@ -95,10 +104,18 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   createExecutor?: DshWorkerExecutorFactory,
   rolePromptOf?: (agent: DshWorkerAgent, startup: DshWorkerStartupTools) => string) {
   const labels = new Map<string, DshWorkerStartupTools>();
-  const prepared = new WeakMap<DshWorkerAgent, { startup: DshWorkerStartupTools; activated: Set<string> }>();
+  interface WorkerState {
+    startup: DshWorkerStartupTools;
+    activated: Set<string>;
+    root?: DshWorkerRoot;
+    refresh?: (grant: DshWorkerStartupTools) => void;
+    captureStep?: (step: object) => void;
+  }
+  const prepared = new WeakMap<DshWorkerAgent, WorkerState>();
   const workerSessions = new Set<string>();
   const starting = new AsyncLocalStorage<{ active: boolean; tools: DshWorkerStartupTools }>();
-  const calls = new AsyncLocalStorage<DshToolRunContext & { token?: unknown }>();
+  type WorkerCall = DshToolRunContext & { token?: unknown; toolStep?: object };
+  const calls = new AsyncLocalStorage<WorkerCall>();
   const disposers: (() => void)[] = [];
   const descriptorStartup = (agent?: DshWorkerAgent): DshWorkerStartupTools | undefined => {
     const descriptor = readDshSessionEvents(agent?.session).findLast(event => event.type === "subagent/descriptor");
@@ -128,14 +145,21 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
     workerTaskToolAllowed(name, grant.declaredTools, grant.inheritedTools);
   const grantedToWorker = (name: string, agent?: DshWorkerAgent): boolean => {
     if (isGraphToolName(name) && DSH_GRAPH_WORKER_GRANT.includes(name)) return true;
-    return grantedBy(name, grantOf(agent));
+    const grant = grantOf(agent);
+    if (agent) prepared.get(agent)?.refresh?.(grant);
+    return grantedBy(name, grant);
   };
-  const guard = tools.guard?.(execution => isWorker(execution.agent) && !grantedToWorker(execution.name, execution.agent)
-    ? "Graph workers may only use parent-authorized task tools and their worker entry points; graph control and recursive dispatch remain unavailable" : undefined);
+  const guard = tools.guard?.(({ name, agent }) => {
+    if (!isWorker(agent) || grantedToWorker(name, agent)) return;
+    const reason = name === "graph_worker_tools" || name === "graph_worker_code"
+      ? "This worker's tool presentation does not enable that entry point."
+      : isWorkerTaskTool(name) ? "This worker has no inherited authorization for that task tool."
+      : "Orchestration tools belong to the parent.";
+    return `Graph workers may only use their granted tools. ${JSON.stringify(name)} was refused. ${reason} Follow the handoff and use graph_submit_outcome to settle this attempt.`;
+  });
   if (guard) disposers.push(guard);
   const catalogOf = (agent: DshWorkerAgent): readonly DshWorkerToolSchema[] | undefined => {
-    if (!tools.schemas) return undefined;
-    try { return tools.schemas(agent); }
+    try { return prepared.get(agent)?.root?.getAll(agent) ?? readDshToolCatalog(tools, agent); }
     catch (error) { throw new Error(`Worker tool catalog is unavailable: ${message(error)}`); }
   };
   const checkAvailability = (agent: DshWorkerAgent, grant: DshWorkerStartupTools): void => {
@@ -159,10 +183,11 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   };
   const prepare = (agent?: DshWorkerAgent, admitted = false, startup: DshWorkerStartupTools = {}) => {
     if (!agent || (!admitted && !isWorker(agent)) || prepared.has(agent)) return;
-    const scoped = agent.ctx?.tools;
+    const owner = agent.ctx;
+    const scoped = owner?.tools;
     if (!scoped) throw new Error("Graph workers require a scoped tool registry");
     // A host may publish the child after the async start scope has already closed.
-    const state = { startup: { ...descriptorStartup(agent), ...startup }, activated: new Set<string>() };
+    const state: WorkerState = { startup: { ...descriptorStartup(agent), ...startup }, activated: new Set<string>() };
     prepared.set(agent, state);
     const sessionId = agent.session?.id ?? agent.id;
     const owned: (() => void)[] = [];
@@ -174,9 +199,34 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         owned.push(registry.section({ name: "rolebox:role", order: 50, interpolate: false, text: () => rolePrompt }));
       }
       let invoke = tools.execute ? (execution: DshWorkerToolExecution) => tools.execute!(execution) : undefined;
-      if (scoped.setExecutor) {
+      if (scoped.setRoot) {
+        const worker = createExecutor?.(agent);
+        if (!worker || !("registry" in worker)) throw new Error("Graph workers require the host native tool registry");
+        const root = worker.registry;
+        state.root = root;
+        invoke = worker.invoke;
+        let grant = grantOf(agent);
+        // DSH forbids a root from reading ctx.tools recursively, including the
+        // parent's registry. Refresh outside root lookups; the guard separately
+        // rechecks the current grant on each actual execution.
+        state.refresh = current => { grant = current; };
+        state.captureStep = worker.captureStep;
+        const visible = (name: string) => visibleToWorker(name, grant, state.activated);
+        owned.push(scoped.setRoot({
+          register: tool => root.register(tool),
+          include: source => root.include(source),
+          get: (name, scope) => visible(name) ? root.get(name, scope) : undefined,
+          getAll: scope => root.getAll(scope).filter(tool => visible(tool.name)),
+        }));
+        const refresh = () => { grant = grantOf(agent); };
+        // A real scoped Cordis listener is also released when the worker ends.
+        if (owner && "on" in owner && typeof owner.on === "function") {
+          owned.push(owner.on("tools/change", refresh));
+        }
+      } else if (scoped.setExecutor) {
         if (!createExecutor) throw new Error("Graph workers require the host native tool executor");
         const worker = createExecutor(agent);
+        if (!("executor" in worker)) throw new Error("Graph workers require the host native tool executor");
         invoke = worker.invoke;
         owned.push(scoped.setExecutor({
           describe: definitions => {
@@ -197,10 +247,10 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         disposers.push(...owned);
         return;
       }
-      if (!scoped.register || !tools.schemas || !invoke) {
+      if (!scoped.register || (!state.root && !tools.schemas) || !invoke) {
         throw new Error("Worker discovery and code presentation require scoped registration, tool schemas and registry execution");
       }
-      const sessionFor = (outer: DshToolRunContext & { token?: unknown }) => createWorkerToolSession({
+      const sessionFor = (outer: WorkerCall) => createWorkerToolSession({
         presentation,
         allowedTools: () => {
           const current = grantOf(agent);
@@ -209,7 +259,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         },
         registry: {
           list: () => catalogOf(agent)!.map(schema => {
-            const definition = tools.get?.(schema.name, agent) as { output?: { schema?: unknown } } | undefined;
+            const definition = (state.root ? state.root.get(schema.name, agent) : tools.get?.(schema.name, agent)) as { output?: { schema?: unknown } } | undefined;
             return { name: schema.name, description: schema.description, inputSchema: schema.parameters,
               ...(definition?.output?.schema === undefined ? {} : { outputSchema: definition.output.schema }),
             };
@@ -218,6 +268,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
             const result = await invoke!({ name, arguments: args, agent,
               callId: `${outer.callId}:worker:${++subcall}`, rootCallId: outer.rootCallId ?? outer.callId,
               ...(outer.token === undefined ? {} : { parent: outer.token }),
+              ...(outer.toolStep === undefined ? {} : { toolStep: outer.toolStep }),
               ...(outer.toolSet === undefined ? {} : { toolSet: outer.toolSet }), signal: context.signal });
             if (result !== null && typeof result === "object") {
               const delivered = result as { additionalContexts?: unknown[]; concludesTurn?: boolean };
@@ -270,11 +321,14 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   if (created) disposers.push(created);
   const assemble = subscribe("system-prompt/assemble", async (...args) => {
     const assembly = await (args[2] as () => Promise<{ tools?: DshWorkerToolSchema[]; contexts?: Array<{ name: string; text: string }> }>)();
-    const agent = (args[1] as { scope?: DshWorkerAgent }).scope;
+    const { scope: agent, toolStep } = args[1] as { scope?: DshWorkerAgent; toolStep?: object };
     if (!isWorker(agent)) return assembly;
     prepare(agent);
     const grant = grantOf(agent);
-    const activated = agent && prepared.get(agent)?.activated;
+    const state = agent && prepared.get(agent);
+    state?.refresh?.(grant);
+    if (toolStep && grant.toolPresentation && grant.toolPresentation.mode !== "native") state?.captureStep?.(toolStep);
+    const activated = state?.activated;
     if (agent) checkAvailability(agent, grant);
     return { ...assembly,
       // Newer hosts keep tool declarations outside the text presentation waterfall.
@@ -284,7 +338,9 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   if (assemble) disposers.push(assemble);
   const stop = subscribe("agent/pre-step", async (...args) => {
     const decision = await (args[1] as () => Promise<unknown>)();
-    prepare((args[0] as { agent?: DshWorkerAgent }).agent);
+    const agent = (args[0] as { agent?: DshWorkerAgent }).agent;
+    prepare(agent);
+    if (agent) prepared.get(agent)?.refresh?.(grantOf(agent));
     return decision;
   });
   if (stop) disposers.push(stop);

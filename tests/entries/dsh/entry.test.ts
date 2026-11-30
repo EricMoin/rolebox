@@ -1071,12 +1071,16 @@ describe("dsh plugin apply()", () => {
     }
   });
 
-  it("hands a node's declared tools to the dispatch delivery: per-node prompt grant (item 1)", async () => {
+  it.each(["schemas", "getAll"] as const)("inherits the parent's scoped %s catalog when dispatching graph workers", async catalog => {
     writeRoleYaml("tester", SIMPLE_ROLE);
 
     const INVOKING_SESSION = "declared-tools-session";
     const parent = { id: "live-parent", inject: () => undefined };
     const fixture = createFakeCtx({ agents: { get: () => parent } });
+    if (catalog === "getAll") {
+      delete fixture.ctx.tools.schemas;
+      fixture.ctx.tools.getAll = scope => scope === parent ? fixture.tools.registeredTools : [];
+    }
     const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
     // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`). The delivery
     // composes execution guidance and the model at the CALL SITE. The

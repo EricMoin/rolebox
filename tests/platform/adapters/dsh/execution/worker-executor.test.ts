@@ -12,7 +12,7 @@ class ExecutorLoader extends Service {
     return name.endsWith("native") ? { NativeToolExecutor: class {
       describe() { return { schemas: [] }; }
       async execute() { return {}; }
-    } } : { ToolExecutionPipeline: class {} };
+    } } : { ToolExecutionPipeline: class {}, NativeToolRegistry: class {} };
   }
 }
 
@@ -39,6 +39,16 @@ describe("DSH worker executor loading", () => {
         await loadDshWorkerExecutorFactory(owner);
       } });
       await expect(fiber.await()).rejects.toThrow("Executor import fixture failed");
+    } finally { await ctx.fiber.dispose(); }
+  });
+
+  it("uses the registry and execution pipeline from the same host module for scoped roots", async () => {
+    const ctx = new Context();
+    const loader = new ExecutorLoader(ctx);
+    try {
+      const factory = await loadDshWorkerExecutorFactory(ctx, "registry");
+      expect(factory({})).toHaveProperty("registry");
+      expect(loader.imports).toEqual(["@deepseek-ai/dsh-tools/pipeline"]);
     } finally { await ctx.fiber.dispose(); }
   });
 

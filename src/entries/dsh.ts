@@ -2,7 +2,7 @@ import { createDshGraphWorkerGrantHost } from "../platform/adapters/dsh/executio
 import { readDshExecutionEvents } from "../platform/adapters/dsh/execution/graph-observation.ts";
 import { loadDshWorkerExecutorFactory, type DshWorkerExecutorContext } from "../platform/adapters/dsh/execution/worker-executor.ts";
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
-import { installDshGraphWorkerBoundary, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
+import { installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
 import { prepareDshGraphWorkerExecutionPrompt, prepareDshGraphWorkerRolePrompt } from "../platform/adapters/dsh/execution/worker-prompt.ts";
 import { inheritedWorkerTaskTools } from "../graph/domain/worker-tools.ts";
 /**
@@ -1543,7 +1543,7 @@ export async function apply(
     names: () => contextToolNames,
     tools: agent => {
       const names = [...contextToolNames.values()];
-      const catalog = ctx.tools.schemas?.(agent);
+      const catalog = readDshToolCatalog(ctx.tools, agent);
       return catalog ? names.filter(name => catalog.some(tool => tool.name === name)) : names;
     },
     worker: agent => workerBoundary?.isWorker(agent)
@@ -1660,7 +1660,11 @@ export async function apply(
     // `rolebox.activeRole` seeds a NEW session that has no persisted selection —
     // the headless case, where nothing else can pick a top-level role.
     defaultRoleId: config.activeRole,
-    onActiveRoleChanged: () => refreshSkillCatalog(),
+    onActiveRoleChanged: () => {
+      refreshSkillCatalog();
+      // The next DSH model step captures worker tools before prompt assembly.
+      if (ctx.tools.setRoot) ctx.emit("tools/change");
+    },
   });
 
   // Resolve the CURRENT agent options for a team candidate role.
@@ -1979,7 +1983,9 @@ export async function apply(
   workerBoundary = installDshGraphWorkerBoundary(
     createDshGraphWorkerGrantHost(() => [...graphRuntimes.values()].map(runtime => runtime.host)),
     ctx.tools, (event, listener) => ctx.on(event, listener),
-    ctx.tools.setExecutor ? await loadDshWorkerExecutorFactory(ctx) : undefined,
+    ctx.tools.setRoot || ctx.tools.setExecutor
+      ? await loadDshWorkerExecutorFactory(ctx, ctx.tools.setRoot ? "registry" : "executor")
+      : undefined,
     (agent, startup) => {
       const { roleId } = resolveDshSessionContext(contextOptions, agent, startup.agent, startup);
       return prepareDshGraphWorkerRolePrompt(resolvedRoles, roleId);
@@ -2277,9 +2283,11 @@ export async function apply(
       defaultWorkerToolPresentation: { mode: "native" },
       workerTaskToolsOf: invocation => {
         const parent = invocation.sessionId ? agentRegistry?.get(invocation.sessionId) : undefined;
-        if (!parent || !ctx.tools.schemas) return [];
+        if (!parent) return [];
+        const catalog = readDshToolCatalog(ctx.tools, parent);
+        if (!catalog) return [];
         const role = resolveDshSessionContext(contextOptions, parent).role;
-        return inheritedWorkerTaskTools(ctx.tools.schemas(parent).map(tool => tool.name), role?.config.tools);
+        return inheritedWorkerTaskTools(catalog.map(tool => tool.name), role?.config.tools);
       },
       // The registry and the credential RECORDS are durable; no credential VALUE
       // is (the vault default), because this host cannot substantiate the
