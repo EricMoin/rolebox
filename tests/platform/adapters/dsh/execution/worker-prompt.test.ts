@@ -45,10 +45,10 @@ describe("DSH graph worker prompt", () => {
   it.each(["native", "discover", "code"] as const)("uses host and rolebox capabilities in %s mode", mode => {
     const f = fixture();
     const prompt = prepareDshGraphWorkerExecutionPrompt(f.roles, f.planner.id, f.workspace, [], { mode });
-    expect(prompt).toContain("inherits the parent's authorized task tools");
+    expect(prompt).toContain("DSH applies the assigned worker role's tool settings");
     expect(prompt).toContain("Worker entry points are graph_submit_outcome");
     expect(prompt).toContain("Graph control tools and recursive agent dispatch remain unavailable");
-    expect(prompt).toContain("Use them directly when exposed");
+    expect(prompt).toContain("Call them directly when exposed");
     expect(prompt).toContain("permissions and sandbox policy apply");
     expect(prompt).toContain("```json");
     expect(prompt).not.toContain("You are the planner.");

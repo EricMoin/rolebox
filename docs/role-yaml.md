@@ -103,7 +103,7 @@ tools:
 
 `recall` controls the DSH per-turn `## Relevant memory` block built from the latest user prompt; `session_focus` controls the DSH session-focus block. Both default to `true`. `recall_mode` selects the turn-recall query tier: `auto` (default) adds the one-shot LLM query scout only when workspace memory has at least 20 entries and the deterministic search finds fewer than two, `always` scouts every new human prompt, and `deterministic` never does.
 
-Setting `inject: false` or `max_inject: 0` turns off automatic summaries while keeping tool-aware memory workflow guidance. Tool permissions still apply; DSH graph workers need an explicit memory tool grant. In ordinary OpenCode and Pi sessions, `functions: [memory]` makes the optional consolidation function available. In DSH, request consolidation directly; its function listing does not activate `|memory|` instructions. See [Persistent memory](memory.md) for tool usage, role visibility, and DSH behavior.
+Setting `inject: false` or `max_inject: 0` turns off automatic summaries while keeping tool-aware memory workflow guidance. Tool permissions still apply; DSH graph workers can use registered memory tools permitted by their node role. In ordinary OpenCode and Pi sessions, `functions: [memory]` makes the optional consolidation function available. In DSH, request consolidation directly; its function listing does not activate `|memory|` instructions. See [Persistent memory](memory.md) for tool usage, role visibility, and DSH behavior.
 
 ## Model references
 

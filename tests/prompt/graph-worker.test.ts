@@ -8,10 +8,10 @@ describe("graph worker tool guidance", () => {
       const presentation = mode === undefined ? undefined : { mode };
       const block = buildGraphWorkerToolGrantBlock(["docs_read", "browse_*"], presentation);
       expect(block).toContain("Worker entry points are graph_submit_outcome");
-      expect(block).toContain("inherits the parent's authorized task tools");
+      expect(block).toContain("task tools authorized for this worker");
       expect(block).not.toContain("hashline_");
       expect(block).not.toContain("docs_read, browse_*");
-      expect(block).toContain("Use them directly when exposed");
+      expect(block).toContain("Call them directly when exposed");
       expect(block).toContain("Graph control tools and recursive agent dispatch remain unavailable");
       expect(block).not.toContain("only tools you may call");
     },
@@ -19,7 +19,7 @@ describe("graph worker tool guidance", () => {
 
   it.each([{ declared: undefined }, { declared: [] }] as const)("states an absent host grant without freezing tool visibility: $declared", ({ declared }) => {
     const block = buildGraphWorkerToolGrantBlock(declared, { mode: "discover" });
-    expect(block).toContain("inherits the parent's authorized task tools");
+    expect(block).toContain("task tools authorized for this worker");
     expect(block).toContain("graph_worker_tools");
     expect(block).toContain("Discovery cannot grant additional permissions");
     expect(block).not.toContain("only tools you may call");

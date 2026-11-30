@@ -131,7 +131,7 @@ import type {
   HostExecutionObservationPort,
 } from "../../../../graph/host/outcome-host.ts";
 import { buildAttemptDeliveryPrompt } from "../../../../graph/host/delivery.ts";
-import { workerTaskToolAllowed } from "../../../../graph/host/tool-binding.ts";
+import { dshWorkerTaskToolAllowed } from "./graph-worker.ts";
 import type { DeliveredInputView } from "../../../../graph/host/input-view.ts";
 import { createSubLogger } from "../../../../logger.ts";
 import { errorText } from "../../../../utils/error-text.ts";
@@ -266,7 +266,7 @@ export interface DshOutcomeDeliveryOptions {
   readonly loggerName?: string;
 }
 
-/** Select registered, parent-authorized task candidates, retaining the worker entry points. */
+/** Select registered, authorized task candidates, retaining the worker entry points. */
 export function resolveDshWorkerToolAllowList(options: {
   readonly baseline: readonly string[];
   readonly declared?: readonly string[] | undefined;
@@ -285,10 +285,9 @@ export function resolveDshWorkerToolAllowList(options: {
   for (const name of options.baseline) {
     if (registered(name)) allow.add(name);
   }
-  const declared = options.declared;
   for (const name of options.candidates) {
     if (allow.has(name)) continue;
-    if (workerTaskToolAllowed(name, declared, options.inherited) && registered(name)) allow.add(name);
+    if (dshWorkerTaskToolAllowed(name, options.inherited) && registered(name)) allow.add(name);
   }
   return Object.freeze([...allow]);
 }

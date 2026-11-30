@@ -151,7 +151,7 @@ export interface NodeDeclarationV3 {
    * never reads "the latest result of some type" at run time.
    */
   inputs?: InputDeclarationV3[];
-  /** @deprecated Retained for declaration compatibility; task tools inherit parent authorization. */
+  /** @deprecated Retained for declaration compatibility. The host determines the worker's task-tool grant. */
   tools?: string[];
   /** How authorized host tools are presented to this worker. */
   toolPresentation?: WorkerToolPresentation;

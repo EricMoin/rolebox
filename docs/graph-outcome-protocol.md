@@ -129,7 +129,7 @@ the failing path, and nothing is persisted.
 | `join` | No | Fan-in strategy: `{ strategy: "all" }`, `{ strategy: "any" }` or `{ strategy: "quorum", quorum: N }` with a positive integer `N`. |
 | `budget` | No | Per-node ceilings: `timeout_ms`, `max_input_tokens`, `max_output_tokens`, `max_cost_usd`. `max_retries` is refused by name. |
 | `inputs` | No | The accepted results this node consumes, each `{ from, outcome, when?: "triggered" }`. Resolved against declared nodes and outcomes at compile time. |
-| `tools` | No | Legacy node metadata accepted for declaration compatibility: it neither restricts, grants nor registers task tools, and the inherited parent authorization never admits graph control tools. |
+| `tools` | No | Legacy node metadata retained for declaration compatibility. Task-tool permissions come from the host and its role policy. Worker grants exclude graph control tools. |
 | `toolPresentation` | No | `{ mode: "native" \| "discover" \| "code", preload?: string[] }`. Controls how inherited authorized tools are shown, without expanding authority. See [Worker tools](worker-tools.md). |
 
 **A join waits for FEEDERS, and a loop continuation edge is not one.** The nodes
@@ -973,12 +973,13 @@ What a worker actually gets depends on the host:
 | Host | Worker-facing tools |
 | --- | --- |
 | pi | Native worker tools and `graph_submit_outcome`, with the latter delivered through a loopback channel to its owning host process |
-| dsh | `graph_submit_outcome` and parent-authorized native tools; discovery and code presentation are optional |
+| dsh | `graph_submit_outcome` and native tools in the declaring session's catalog permitted by the node role. Discovery and code presentation are optional. |
 
 Worker grants, discovery and code invocation are described in [Worker tools](worker-tools.md).
 
-A dsh graph worker receives its target role's prompt, functions and model. The
-declaring session's active role is not applied to that child. Worker prompts omit
+A dsh graph worker receives its target role's prompt, functions, model and tool
+rules. A top-level role's direct child inherits its tool map only when the
+child's `tools` field is absent. Worker prompts omit
 dispatch catalogs and advertise the target role's skills and references through
 the normal rolebox loaders. Resource paths point to the original role bundles,
 so relative supporting files resolve from the loaded resource's directory.
@@ -1027,12 +1028,12 @@ the original host process is gone; it is the pi loopback channel that keeps the
 file, and it carries no credential.
 
 Dsh workers execute commands through the host's native command tool, such as
-`bash`, when authorized by the parent and available in the child session. The
+`bash`, when the node role permits it and the session provides it. The
 host owns the command environment, working-directory behavior, sandbox policy,
 approvals, timeout and cancellation. Rolebox does not install a separate command
 runner or replace the host environment with disposable credential-free directories.
 Skills, references, memory, browser and computer tools use their normal rolebox
-implementations under the same inherited authorization and role policy.
+implementations under the worker's role and host permissions.
 
 Worker execution is scoped to the **invoking session's workspace**. Each dsh
 session's graph application, store and artifact root are

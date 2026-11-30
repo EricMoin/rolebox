@@ -24,6 +24,8 @@ export function prepareDshGraphWorkerExecutionPrompt(
   if (!agent) throw new Error(`Graph worker agent is not resolved: ${agentId}`);
   return [
     buildGraphWorkerToolGrantBlock(declaredTools, presentation),
+    "DSH applies the assigned worker role's tool settings within this session's tool catalog. Choose direct calls from the tools listed for this step. If a required command is unavailable, " +
+      "use the available tools for the rest of the task and report the unrun check in your outcome.",
     `Worker workspace: ${workspace}. The host's working-directory behavior, permissions and sandbox policy apply.`,
     "JSON fallback applies only when completion is explicit or unspecified. If your final turn completes normally without an accepted settlement, " +
       "the host may derive an outcome from exactly one fenced ```json block across that turn's assistant text. Put it at the end of your final message: " +

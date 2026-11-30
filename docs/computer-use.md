@@ -50,8 +50,9 @@ other computer tools. The base agent needs no role selection; an unresolved
 named role is refused until its configuration can be resolved. DSH requires
 its `ctx.tools.guard` seam to enforce explicit role restrictions.
 
-On hosts that forward the family to workers, graph workers inherit the parent's
-authorized computer tools with native schemas shown by default. Node `tools` lists
+On hosts that forward the family, graph workers receive authorized computer
+tools with native schemas shown by default. DSH uses the declaring session's
+catalog and the node role's `tools` rules. Node `tools` lists
 do not restrict access. Use diagnostic and permission tools alongside observation
 and the actions the task requires. Codex managed graph workers instead use native
 Codex task tools plus scoped rolebox resource reads and outcome submission; they do

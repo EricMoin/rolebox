@@ -71,9 +71,9 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
     (agent.session!.events as Array<{ type: string; data: unknown }>).push({ type: "subagent/descriptor", data: { label: "attempt" } });
     await listeners.get("agent/created")!({ agent });
   };
-  const assemble = async () => {
-    const assembly = { ...(!executorMode ? { tools: registry.schemas!(agent) } : {}), sections: [], contexts: [], variables: {} };
-    const result = await listeners.get("system-prompt/assemble")!(assembly, { scope: agent }, async () => assembly) as typeof assembly;
+  const assemble = async <T extends { name: string; text: string }>(sections: T[] = [], scope = agent) => {
+    const assembly = { ...(!executorMode ? { tools: registry.schemas!(scope) } : {}), sections, contexts: [], variables: {} };
+    const result = await listeners.get("system-prompt/assemble")!(assembly, { scope }, async () => assembly) as typeof assembly;
     return result;
   };
   const visible = async () => {
@@ -97,6 +97,75 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
 
 describe.each(["presentation switch", "scoped executor"])("dsh worker capability integration with %s", mode => {
   const fixture = (startup: DshWorkerStartupTools) => createFixture(startup, mode === "scoped executor");
+  it.each(["native", "discover", "code"] as const)("keeps Standard delegation in the parent under %s presentation", async presentation => {
+    const reserved = ["subagent", "subagent_fork", "workflow"];
+    const inheritedTools = [...reserved, "custom_delegate"];
+    const f = fixture({ inheritedTools, toolPresentation: { mode: presentation } });
+    for (const name of inheritedTools) f.register(name);
+    try {
+      await f.start();
+      const visible = await f.visible();
+      for (const name of reserved) {
+        expect(visible).not.toContain(name);
+        expect(f.guard(name)).toContain("belong to the parent");
+        expect(await f.registry.execute!({ name, arguments: {}, agent: { id: "parent" }, callId: name,
+          signal: new AbortController().signal })).toBe(f.rich);
+      }
+      expect(f.guard("custom_delegate")).toBeUndefined();
+      if (presentation === "native") {
+        expect(visible).toContain("custom_delegate");
+      } else {
+        const listed = JSON.stringify(await f.call("graph_worker_tools", { action: "list" }));
+        expect(listed).toContain("custom_delegate");
+        for (const name of reserved) {
+          expect(listed).not.toContain(name);
+          const result = presentation === "discover"
+            ? await f.call("graph_worker_tools", { action: "call", name, arguments: {} })
+            : await f.call("graph_worker_code", { source: `return await tools.call(${JSON.stringify(name)}, {})` });
+          expect(JSON.stringify(result)).toContain("not authorized");
+        }
+      }
+      expect(f.executions.map(call => call.agent?.id)).toEqual(reserved.map(() => "parent"));
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("rejects preloading a registered Standard delegation tool", async () => {
+    const f = fixture({ inheritedTools: ["workflow"], toolPresentation: { mode: "discover", preload: ["workflow"] } });
+    f.register("workflow");
+    try {
+      await expect(f.start()).rejects.toThrow(/outside the worker's authorized tools: workflow/);
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("withdraws only recognized built-in instructions as the worker grant changes", async () => {
+    const grant = { inheritedTools: ["bash", "write", "edit"] };
+    const f = fixture(grant);
+    const bash = { name: "tool:bash", text: "Check the [exit code: N] marker on every bash result; investigate failures before moving on." };
+    const edit = { name: "tool:edit", text: "Read a file before editing it (the default fs-observation-policy requires it), unless you just created or edited it in this session." };
+    const writeBase = "Read an existing file before overwriting it with write (the default fs-observation-policy requires it)";
+    const write = { name: "tool:write", text: writeBase + " and prefer edit for targeted changes." };
+    const input = [bash, edit, write];
+    try {
+      await f.start();
+      f.confirm();
+      expect((await f.assemble(input)).sections).toEqual(input);
+      grant.inheritedTools = ["write"];
+      expect((await f.assemble(input)).sections).toEqual([
+        { ...bash, text: "" }, { ...edit, text: "" }, { ...write, text: writeBase + "." },
+      ]);
+      grant.inheritedTools = [];
+      expect((await f.assemble(input)).sections.every(section => section.text === "")).toBe(true);
+      expect((await f.assemble(input, { id: "unrelated" })).sections).toEqual(input);
+      for (const section of [
+        { ...bash, text: "Shared terminal policy." }, { ...bash, name: "tool:shared" },
+        { ...bash, retire: true }, { ...bash, complete: true }, { ...bash, replacement: "Preset transition." },
+      ]) {
+        expect((await f.assemble([section])).sections[0]).toBe(section);
+      }
+      grant.inheritedTools = ["bash", "write", "edit"];
+      expect((await f.assemble(input)).sections).toEqual(input);
+    } finally { f.boundary.dispose(); }
+  });
   it("uses native command and rolebox tools without discovery despite legacy empty lists", async () => {
     const inheritedTools = ["bash", "hashline_read", "hashline_edit", "load_role_skill", "load_reference",
       "reference_search", "memory_recall", "memory_write", "browse_open", "computer_screenshot"];
@@ -118,16 +187,20 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
       }
       expect(f.guard("graph_control")).toContain("Graph workers may only");
       expect(f.guard("graph_control")).toContain("graph_submit_outcome");
-      expect(f.guard("private_lookup")).toContain("no inherited authorization");
+      expect(f.guard("private_lookup")).toContain("unavailable in the session catalog or disabled for the assigned worker role");
       expect(f.guard("graph_worker_code")).toContain("does not enable that entry point");
     } finally { f.boundary.dispose(); }
   });
 
   it.each(["discover", "code"] as const)("inherits parent capabilities through %s without expanding schemas", async presentation => {
-    const f = fixture({ inheritedTools: ["custom_search", "mcp_docs_lookup"], toolPresentation: { mode: presentation } });
+    const f = fixture({ inheritedTools: ["custom_search", "mcp_docs_lookup", "bash"], toolPresentation: { mode: presentation } });
+    f.register("bash");
     try {
       await f.start();
       expect(await f.visible()).not.toContain("custom_search");
+      const bash = { name: "tool:bash", text: "Check the [exit code: N] marker on every bash result; investigate failures before moving on." };
+      expect(await f.visible()).not.toContain("bash");
+      expect((await f.assemble([bash])).sections[0]).toBe(bash);
       const list = await f.call("graph_worker_tools", { action: "list" });
       expect(JSON.stringify(list)).toContain("custom_search");
       expect(JSON.stringify(list)).not.toContain("private_lookup");

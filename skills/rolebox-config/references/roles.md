@@ -93,6 +93,18 @@ entry does not create a tool or grant OS access. Codex maps supported feature de
 to native-agent settings and enforces attributed-role restrictions on rolebox MCP
 calls; arbitrary native per-tool policies remain unsupported. See the mapping below.
 
+In a DSH session with an active top-level role, an explicit denial in `tools`
+blocks that role's own calls, even if the host still lists the tool. A graph
+node uses the role selected by its `agent`. Host registration, scope, approvals
+and sandbox limits still apply. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
+
+Use DSH's registered names when writing new rules. For common tools DSH also
+recognizes role configuration names such as `Bash`, `Read`, `Write` and `Edit`.
+An exact registered name takes precedence over its alternate spelling, followed
+by the longest matching trailing-star pattern.
+To give a DSH worker a fixed list of task tools, put `"*": false` and the
+allowed names in its `tools` map. The graph grant reads this map.
+
 ## Subagents
 
 Inline children can share a role's directory:
@@ -120,9 +132,12 @@ Child names are compared by that canonical slug: case and whitespace/hyphen
 variants share one identity. Later inline definitions replace earlier ones;
 inline definitions take precedence over directory definitions with the same ID.
 
-Unset `model`, `color`, `variant`, `temperature`, `top_p`, `permission`, `tools`
-and `memory` inherit from the parent. An explicit child value replaces the
-parent value for that field; a partial `memory` block is not a deep merge.
+Direct children of a top-level role inherit omitted `model`, `color`, `variant`,
+`temperature`, `top_p`, `permission`, `tools` and `memory` fields.
+An explicit child value replaces the whole field, including a partial `memory`
+block or `tools` map. Set `tools` explicitly on more deeply nested roles that
+need restrictions. DSH allows unmatched task tools. For example,
+`tools: { "*": false, read: true }` limits a worker's task tools to `read`.
 Prompts, skill/function lists, `auto_activate` and `locked` do not inherit.
 Default built-in functions are resolved separately for each child.
 

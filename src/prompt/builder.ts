@@ -206,7 +206,7 @@ export function buildMemoryBlock(memories: MemorySummary[]): string {
   });
 }
 
-const MEMORY_WORKER_INSTRUCTIONS = "Workers inherit your authorized task tools and receive their native schemas by default. " +
+const MEMORY_WORKER_INSTRUCTIONS = "Workers receive native schemas for their authorized task tools by default. " +
   "When prior decisions or lessons matter, " +
   "use memory_recall and memory_read if available. Use memory_write or memory_update to persist verified, reusable findings.";
 

@@ -55,7 +55,8 @@ Keep memories concise and reusable. Do not store transient task progress, raw tr
 
 ## DSH graph workers
 
-DSH graph workers inherit the parent's authorized memory tools and expose their
+DSH graph workers use the memory tools in the declaring session's catalog
+permitted by the role bound to their node. They expose their
 native schemas by default. Node `tools` lists no longer restrict access. Memory
 operations still follow the role's memory configuration, visibility rules and
 host permissions. Use role or host policy when memory writes must be disabled.
@@ -78,7 +79,7 @@ The next prompt assembly carries a bounded `## Session focus` block with that en
 
 With no entry yet, the block states the create recipe instead: `memory_write` with title `Session focus — <short>` (the session id's first eight characters after `session-`, so the title identifies the session), tags `["session-focus"]`, category `note`, relevance `high`, scope `role` when a role is active and `workspace` otherwise, and the content sections above. After a compaction it is phrased as an urgent instruction to write the entry before continuing; otherwise as a standing convention. An entry whose content is blank is treated as one to fill: the block names its id and the `memory_update` call instead of asking for a duplicate.
 
-Writing and updating are permission-gated, and the block never bypasses them: the create recipe appears only when `memory_write` is authorized by the role's `tools` map and registered in the session, and the update instruction only when `memory_update` is. Displaying the block needs neither `memory_read` nor any write — rolebox reads the store in-process — so a session allowed only to read memory still sees its focus entry. A session without an absolute workspace is skipped. DSH graph workers use the same focus workflow when their inherited tools authorize memory access.
+Writing and updating are permission-gated, and the block never bypasses them: the create recipe appears only when `memory_write` is authorized by the role's `tools` map and registered in the session, and the update instruction only when `memory_update` is. Displaying the block needs neither `memory_read` nor any write — rolebox reads the store in-process — so a session allowed only to read memory still sees its focus entry. A session without an absolute workspace is skipped. DSH graph workers use the same focus workflow when their node role and host permit memory access.
 
 Everything is fail-soft: a store failure, a missing session or an unreadable event log renders no block and never fails the prompt assembly. No memory is written automatically; only the agent writes or updates the entry.
 

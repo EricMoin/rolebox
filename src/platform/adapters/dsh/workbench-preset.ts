@@ -5,7 +5,7 @@ const presetId = "rolebox-workbench";
 const presetModule = "@deepseek-ai/dsh-agent-preset";
 const guidance = [
   "Use the tools available to your current role. Handle a small task directly.",
-  "If you received a graph node's attempt handoff, carry out that node's task with the task tools authorized by the parent. " +
+  "If you received a graph node's attempt handoff, carry out that node's task with the task tools available to your assigned role. " +
     "Follow the handoff to submit a declared outcome with graph_submit_outcome. Stop once the host accepts it.",
   "In the coordinating session, use graph_declare with available role IDs for bounded work with dependencies, review gates or explicit outcomes.",
   "When coordinating ongoing collaboration between top-level roles, use team_list_roles to discover peers. With an active top-level role, use team_create and team_add to form a team. " +

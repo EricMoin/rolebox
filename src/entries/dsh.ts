@@ -2,9 +2,9 @@ import { createDshGraphWorkerGrantHost } from "../platform/adapters/dsh/executio
 import { readDshExecutionEvents } from "../platform/adapters/dsh/execution/graph-observation.ts";
 import { loadDshWorkerExecutorFactory, type DshWorkerExecutorContext } from "../platform/adapters/dsh/execution/worker-executor.ts";
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
-import { installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
+import { dshWorkerTaskToolAllowed, installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
 import { prepareDshGraphWorkerExecutionPrompt, prepareDshGraphWorkerRolePrompt } from "../platform/adapters/dsh/execution/worker-prompt.ts";
-import { inheritedWorkerTaskTools } from "../graph/domain/worker-tools.ts";
+import { findGraphWorkerRole } from "../prompt/graph-worker.ts";
 /**
  * dsh (DeepSeek Harness) cordis plugin entry point — `src/dsh-plugin.ts`
  *
@@ -97,8 +97,10 @@ import { DshHookProvider } from "../platform/adapters/dsh/hooks/hook-provider.ts
 import { DshRoleSwitcher, createActiveRoleRef } from "../platform/adapters/dsh/roles/role-switcher.ts";
 import { ActiveRoleStore } from "../platform/adapters/dsh/roles/active-role-store.ts";
 import {
+  dshRoleToolRule,
   installDshBrowseUsePolicy,
   installDshComputerUsePolicy,
+  installDshRoleToolGuard,
   isBrowseUseRegistrationAllowed,
   isComputerUseRegistrationAllowed,
 } from "../platform/adapters/dsh/tools/role-tool-policy.ts";
@@ -1701,6 +1703,11 @@ export async function apply(
   }
 
   // Apply explicit role restrictions through the host registry guard.
+  const disposeRoleToolGuard = installDshRoleToolGuard({
+    tools: ctx.tools,
+    contextOf: agent => resolveDshSessionContext(contextOptions, agent),
+    canonicalToolNameOf: name => canonicalToolNames.get(name),
+  });
   const computerUsePolicy = installDshComputerUsePolicy({
     tools: ctx.tools,
     enabled: computerUseGate.enabled,
@@ -2281,13 +2288,16 @@ export async function apply(
       storeRoot: outcomeStoreRoot,
       deliver: outcomeDelivery.deliver,
       defaultWorkerToolPresentation: { mode: "native" },
-      workerTaskToolsOf: invocation => {
+      workerTaskToolsOf: (invocation, workerRoleId) => {
         const parent = invocation.sessionId ? agentRegistry?.get(invocation.sessionId) : undefined;
-        if (!parent) return [];
+        const workerRole = findGraphWorkerRole(resolvedRoles, workerRoleId);
+        if (!parent || !workerRole) return [];
+        // The preset supplies the catalog. Each graph node supplies its own acting role.
         const catalog = readDshToolCatalog(ctx.tools, parent);
-        if (!catalog) return [];
-        const role = resolveDshSessionContext(contextOptions, parent).role;
-        return inheritedWorkerTaskTools(catalog.map(tool => tool.name), role?.config.tools);
+        return (catalog ?? []).map(tool => tool.name).filter(name => {
+          const canonical = canonicalToolNames.get(name) ?? name;
+          return dshWorkerTaskToolAllowed(name) && dshRoleToolRule(workerRole.config.tools, name, canonical) !== false;
+        });
       },
       // The registry and the credential RECORDS are durable; no credential VALUE
       // is (the vault default), because this host cannot substantiate the
@@ -2759,6 +2769,7 @@ export async function apply(
 
   const toolDisposers: Array<() => void> = [
     () => workerBoundary.dispose(),
+    ...(disposeRoleToolGuard ? [disposeRoleToolGuard] : []),
     () => computerUsePolicy.dispose(),
     () => browseUsePolicy.dispose(),
     // Close the browser this boot opened. The manager's dispose is async (it

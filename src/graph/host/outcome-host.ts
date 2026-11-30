@@ -133,7 +133,12 @@ interface WorkerReadSnapshot {
   principals?: ReadonlyMap<string, OutcomeWorkerPrincipal>;
   readonly definitions: Map<string, StoredDeclaredGraph | undefined>;
   readonly bindings: Map<string, WorkerGraphBindings>;
-  readonly grants: Map<string, OutcomeWorkerToolGrant>;
+  readonly grants: Map<string, BoundWorkerTools | undefined>;
+}
+
+interface BoundWorkerTools {
+  readonly agent: string;
+  readonly grant: OutcomeWorkerToolGrant;
 }
 
 const BASELINE_WORKER_GRANT: OutcomeWorkerToolGrant = Object.freeze({ inheritedTools: Object.freeze([]) });
@@ -207,8 +212,8 @@ export interface OutcomeHostOptions {
   readonly storeRoot: string;
   /** How the platform starts one attempt. See `dispatch-host.ts`. */
   readonly deliver: HostDispatchDelivery;
-  /** Resolve the parent's authorized task catalog; a failed installed resolver yields no inherited tools. */
-  readonly workerTaskToolsOf?: (invocation: HostDispatchInvocation) => readonly string[] | undefined;
+  /** Resolve task tools for the compiled worker role in the declaring host invocation. */
+  readonly workerTaskToolsOf?: (invocation: HostDispatchInvocation, workerAgent: string) => readonly string[] | undefined;
   readonly defaultWorkerToolPresentation?: WorkerToolPresentation;
   /** The validator capabilities this host installs (defaults to none). */
   readonly validators?: ValidatorRegistry;
@@ -1091,7 +1096,7 @@ export class OutcomeHost {
     this.dispatchAdapter = new HostOutcomeDispatch({
       executions: this.executions,
       deliver: (request, effect, invocation, inputView) => {
-        const inheritedTools = this.inheritedTaskTools(invocation);
+        const inheritedTools = this.inheritedTaskTools(invocation, request.agent);
         const toolPresentation = request.toolPresentation ?? this.defaultWorkerToolPresentation;
         options.deliver({ ...request,
           ...(inheritedTools === undefined ? {} : { inheritedTools }),
@@ -3096,70 +3101,70 @@ export class OutcomeHost {
   }
 
   /**
-   * Resolve worker presentation and parent authorization from verified bindings.
+   * Resolve worker presentation and host authorization from verified bindings.
    * Missing or unreadable bindings and definitions provide no inherited task tools.
    */
   workerToolGrantOf(principal: OutcomeWorkerPrincipal): OutcomeWorkerToolGrant {
-    const grant = this.nodeToolGrantOf(principal);
-    if (grant === BASELINE_WORKER_GRANT) return grant;
+    const binding = this.nodeToolGrantOf(principal);
+    if (!binding) return BASELINE_WORKER_GRANT;
+    const { agent, grant } = binding;
     if (!this.workerTaskToolsOf) return grant;
     try {
-      const inheritedTools = this.inheritedTaskTools(this.originOf(principal.graphId));
+      const inheritedTools = this.inheritedTaskTools(this.originOf(principal.graphId), agent);
       return Object.freeze({ ...grant, inheritedTools });
     } catch { return Object.freeze({ ...grant, inheritedTools: Object.freeze([]) }); }
   }
 
-  private inheritedTaskTools(invocation: HostDispatchInvocation | undefined): readonly string[] | undefined {
+  private inheritedTaskTools(invocation: HostDispatchInvocation | undefined, workerAgent: string): readonly string[] | undefined {
     if (!this.workerTaskToolsOf) return undefined;
     if (!invocation) return Object.freeze([]);
     try {
-      const tools = this.workerTaskToolsOf(invocation);
+      const tools = this.workerTaskToolsOf(invocation, workerAgent);
       return Object.freeze(Array.isArray(tools) && tools.every(name => typeof name === "string" && name.length > 0)
         ? [...new Set(tools)] : []);
     } catch { return Object.freeze([]); }
   }
 
-  private nodeToolGrantOf(principal: OutcomeWorkerPrincipal): OutcomeWorkerToolGrant {
-    if (this.closed) return BASELINE_WORKER_GRANT;
+  private nodeToolGrantOf(principal: OutcomeWorkerPrincipal): BoundWorkerTools | undefined {
+    if (this.closed) return undefined;
     if (this.sharedStore !== undefined) {
       // Memory bindings have no independently observable commit revision.
       try {
         const binding = this.bridges.get(principal.graphId)?.cachedBindingFor(principal);
-        if (binding === undefined) return BASELINE_WORKER_GRANT;
+        if (binding === undefined) return undefined;
         const reading = readStoredDefinition(this.storeRoot, principal.graphId);
         return reading.kind === "ok"
           ? this.toolGrantOf(reading.declared, binding.nodeId)
-          : BASELINE_WORKER_GRANT;
+          : undefined;
       } catch {
-        return BASELINE_WORKER_GRANT;
+        return undefined;
       }
     }
     return this.readWorkerSnapshot((store, snapshot) => {
       const key = JSON.stringify([principal.graphId, principal.attemptId]);
-      const cached = snapshot.grants.get(key);
-      if (cached !== undefined) return cached;
+      if (snapshot.grants.has(key)) return snapshot.grants.get(key);
       const grant = this.readWorkerToolGrant(store, snapshot, principal);
       snapshot.grants.set(key, grant);
       return grant;
-    }) ?? BASELINE_WORKER_GRANT;
+    });
   }
 
   private readWorkerToolGrant(
     store: GraphStore,
     snapshot: WorkerReadSnapshot,
     principal: OutcomeWorkerPrincipal,
-  ): OutcomeWorkerToolGrant {
+  ): BoundWorkerTools | undefined {
     const declared = this.workerDefinitionOf(store, snapshot, principal.graphId);
-    if (declared === undefined) return BASELINE_WORKER_GRANT;
+    if (declared === undefined) return undefined;
     const local = this.bridges.get(principal.graphId)?.cachedBindingFor(principal);
     let nodeId = local?.nodeId;
     if (nodeId === undefined) {
       const effect = dispatchEffectKeyOf(principal.graphId, principal.attemptId);
       const row = store.readExecution(effect);
-      if (row === undefined || row.attemptId !== principal.attemptId) return BASELINE_WORKER_GRANT;
+      if (row === undefined || row.attemptId !== principal.attemptId) return undefined;
       nodeId = this.workerNodeOf(store, snapshot, declared, effect.effectId, principal.attemptId);
     }
-    if (nodeId === undefined) return BASELINE_WORKER_GRANT;
+    if (nodeId === undefined) return undefined;
     return this.toolGrantOf(declared, nodeId);
   }
 
@@ -3171,13 +3176,16 @@ export class OutcomeHost {
     return this.workerToolGrantOf(principal).toolPresentation;
   }
 
-  private toolGrantOf(declared: StoredDeclaredGraph, nodeId: string): OutcomeWorkerToolGrant {
+  private toolGrantOf(declared: StoredDeclaredGraph, nodeId: string): BoundWorkerTools | undefined {
+    const node = declared.plan.nodes.find(node => node.id === nodeId);
+    if (!node) return undefined;
     const declaredTools = declaredNodeTools(declared.plan, nodeId);
     const toolPresentation = declaredNodeToolPresentation(declared.plan, nodeId) ?? this.defaultWorkerToolPresentation;
-    return Object.freeze({
+    const grant = Object.freeze({
       ...(declaredTools === undefined ? {} : { declaredTools }),
       ...(toolPresentation === undefined ? {} : { toolPresentation }),
     });
+    return { agent: node.agent, grant };
   }
 
   private workerDefinitionOf(

@@ -210,9 +210,9 @@ function createGraphDeclareTool(
           "The v3 declaration as JSON text or an already-parsed JSON value: " +
           "{ version: 3, name, nodes[], edges[], loop_groups?[] } with the closed " +
           "v3 grammar (nodes declare outcomes; every edge binds one). " +
-          "Workers inherit the parent's authorized task tools without node-level tool restrictions. Graph control and recursive dispatch remain unavailable. Use " +
+          "The host resolves each worker's authorized task tools. Node tool lists cannot change that grant. Graph control and recursive dispatch remain unavailable. Use " +
           "toolPresentation: { mode: 'native' | 'discover' | 'code', preload?: [exact granted names] }. " +
-          "Presentation controls visibility only and never expands inherited authorization. " +
+          "Presentation controls visibility only and never expands a worker's authorization. " +
           "Hosts default to native presentation, exposing authorized tool schemas directly. See worker-tools.md for host support.",
         ),
       graph_id: z

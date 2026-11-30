@@ -12,16 +12,21 @@ import { loadDshWorkerExecutorFactory } from "../../../../../src/platform/adapte
 const source = process.env.DSH_SOURCE_DIR;
 const hasRegistry = source && existsSync(resolve(source, "packages/core/tool-registry-native/lib/index.js"));
 
+function sourceHost() {
+  const anchor = resolve(source!, "packages/preset/agent-preset-registry/package.json");
+  const resolver = createRequire(anchor);
+  const host = (name: string) => import(pathToFileURL(resolver.resolve(`@deepseek-ai/${name}`)).href);
+  return { host, baseUrl: new URL(".", pathToFileURL(anchor)).href };
+}
+
 it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
   "shows and executes the parent's authorized tools through a %s worker root", async mode => {
-    const anchor = resolve(source!, "packages/preset/agent-preset-registry/package.json");
-    const resolver = createRequire(anchor);
-    const host = (name: string) => import(pathToFileURL(resolver.resolve(`@deepseek-ai/${name}`)).href);
+    const { host, baseUrl } = sourceHost();
     const { Context } = await host("cordis");
     const { createScope } = await host("dsh-scope");
     const { ToolStep, NativeToolRegistry } = await host("dsh-tools/pipeline");
     const ctx = new Context();
-    ctx.baseUrl = new URL(".", pathToFileURL(anchor)).href;
+    ctx.baseUrl = baseUrl;
     let stop: (() => void) | undefined;
     try {
       for (const name of ["cordis-plugin-loader", "dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
@@ -125,3 +130,90 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
     }
   },
 );
+
+it.skipIf(!hasRegistry)("keeps first-party shell and file guidance aligned with the native worker grant", async () => {
+  const { host, baseUrl } = sourceHost();
+  const { Context } = await host("cordis");
+  const { createScope } = await host("dsh-scope");
+  const { ToolStep, NativeToolRegistry } = await host("dsh-tools/pipeline");
+  const ctx = new Context();
+  ctx.baseUrl = baseUrl;
+  let stop: (() => void) | undefined;
+  try {
+    for (const name of ["cordis-plugin-loader", "dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
+      await ctx.plugin((await host(name)).default);
+    }
+    ctx.tools.setRoot(new NativeToolRegistry());
+    // The host plugins contribute their real tool definitions and prompt sections.
+    // No request executes a command or touches a file.
+    for (const name of ["shell", "shellEnv", "fs", "workingDirectory"]) ctx.provide(name, {});
+    const bash = await import(pathToFileURL(resolve(source!, "packages/shell/tool-bash/lib/index.js")).href);
+    const fs = await import(pathToFileURL(resolve(source!, "packages/fs/tool-fs/lib/index.js")).href);
+    await ctx.plugin(bash, { enableRunInBackground: false });
+    await ctx.plugin(fs, { readImage: false, applyPatch: false });
+    const { Session, SessionId } = await host("dsh-session");
+    const session = Session.create(SessionId("worker"));
+    session.append("turn/start", { turn: 1 });
+    session.append("step/start", { turn: 1, step: 1 });
+    const parent = { id: "parent" };
+    const worker = { id: "worker", session, ctx: undefined as DshWorkerAgent["ctx"] };
+    await ctx.plugin({ inject: ["tools", "systemPrompt"], apply(owner: unknown) {
+      worker.ctx = createScope(owner, worker).ctx;
+    } });
+    let allowChanges = false;
+    const grant = () => ({
+      toolPresentation: { mode: "native" as const },
+      inheritedTools: inheritedWorkerTaskTools(readDshToolCatalog(ctx.tools, parent)!.map(tool => tool.name),
+        { bash: allowChanges, write: allowChanges, edit: allowChanges }),
+    });
+    const boundary = installDshGraphWorkerBoundary({
+      workerPrincipalOf: id => id === worker.id
+        ? { graphId: "g", attemptId: "a", workerSessionId: id, executionId: id } : undefined,
+      workerToolGrantOf: grant,
+    }, ctx.tools, (event, listener) => ctx.on(event, listener), await loadDshWorkerExecutorFactory(ctx, "registry"));
+    stop = boundary.dispose;
+    boundary.prepare(worker, true, grant());
+    function assemble(agent: DshWorkerAgent) {
+      const step = ToolStep.capture(ctx.tools, agent);
+      return ctx.systemPrompt.assemble({ scope: agent, toolStep: step, session: agent.session });
+    }
+    async function surface(agent: DshWorkerAgent) {
+      const { tools, sections } = await assemble(agent);
+      return {
+        tools: tools.map((tool: { name: string }) => tool.name).sort(),
+        guidance: sections.filter((section: { name: string; text: string }) => section.name.startsWith("tool:") && section.text)
+          .map((section: { name: string }) => section.name).sort(),
+      };
+    }
+    async function admitWorker() {
+      const notices: string[] = [];
+      const assembly = await assemble(worker);
+      for (const { message, intent } of assembly.systemUpdates(false)) {
+        session.append("system/message", { turn: 1, step: 1, message }, intent);
+        for (const block of message.content) if (block.type === "text") notices.push(block.text);
+      }
+      return notices.join("\n");
+    }
+    const allTools = ["bash", "edit", "read", "write"];
+    const parentSurface = { tools: allTools, guidance: allTools.map(name => "tool:" + name) };
+    expect(await surface(parent)).toEqual(parentSurface);
+    expect(await surface(worker)).toEqual({ tools: ["read"], guidance: ["tool:read"] });
+    const bashGuidance = "Check the [exit code: N] marker on every bash result";
+    expect(await admitWorker()).not.toContain(bashGuidance);
+    allowChanges = true;
+    ctx.emit("tools/change");
+    expect(await surface(worker)).toEqual(parentSurface);
+    expect(await admitWorker()).toContain(bashGuidance);
+    allowChanges = false;
+    ctx.emit("tools/change");
+    expect(await admitWorker()).toContain("The earlier instructions from tool:bash no longer apply.");
+    expect(await admitWorker()).toBe("");
+    allowChanges = true;
+    ctx.emit("tools/change");
+    expect(await admitWorker()).toContain(bashGuidance);
+    expect(await surface(parent)).toEqual(parentSurface);
+  } finally {
+    stop?.();
+    await ctx.fiber.dispose();
+  }
+});

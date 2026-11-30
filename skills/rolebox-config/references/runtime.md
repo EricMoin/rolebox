@@ -632,10 +632,10 @@ Rename returns an edit preview;
 formatting and execute-code-action tools can write files. Use host logs for
 discovery, startup and protocol failures.
 
-DSH graph workers inherit parent-authorized LSP tools, including the file-writing
+DSH graph workers can use registered LSP tools allowed by the node role, including the file-writing
 `lsp_format_document`, `lsp_format_range` and `lsp_execute_code_action` tools.
-There is no additional default LSP write gate. To exclude these from the inherited
-worker catalog, set `tools` on the acting parent role, for example:
+There is no additional default LSP write gate. Set these entries in the node
+role's `tools` map to exclude them:
 
 ```yaml
 tools:
@@ -646,4 +646,4 @@ tools:
 
 These policies also match `rb_` collision aliases by their canonical names.
 Node `tools` lists are legacy metadata and cannot grant a denied tool; native,
-discovery and code presentation use the same inherited authorization.
+discovery and code presentation use the same worker permissions.

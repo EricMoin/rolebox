@@ -92,8 +92,9 @@ That role may snapshot a page and nothing else: the exact `browse_snapshot`
 entry wins over the `browse_*` prefix, and every other browse tool is denied.
 Prefix matching also covers future members of the family.
 
-On hosts that forward the family to workers, graph workers inherit the parent's
-authorized browser tools with native schemas shown by default. Node `tools` lists
+On hosts that forward the family, graph workers receive authorized browser
+tools with native schemas shown by default. DSH uses the declaring session's
+catalog and the node role's `tools` rules. Node `tools` lists
 do not restrict access. Use observation and the actions the step needs, then
 `browse_close` to release the browser. Codex managed graph workers instead use
 native Codex task tools plus scoped rolebox resource reads and outcome submission;

@@ -16,6 +16,13 @@ function registry(names: readonly string[]): (name: string) => boolean {
 }
 
 describe("the per-request worker allow-list", () => {
+  it("reserves Standard's three delegation names even when the role allows the entire catalog", () => {
+    const taskTools = ["send_message", "list_agents", "custom_delegate"];
+    const candidates = ["subagent", "subagent_fork", "workflow", ...taskTools];
+    expect(resolveDshWorkerToolAllowList({ baseline: BASELINE, candidates, declared: candidates,
+      inherited: candidates, isRegistered: registry([...BASELINE, ...candidates]) })).toEqual([...BASELINE, ...taskTools]);
+  });
+
   it("inherits parent-authorized LSP reads and writes, including collision aliases", () => {
     const candidates = ["lsp_hover", "lsp_format_document", "lsp_format_range", "lsp_execute_code_action", "rb_lsp_format_document"];
     const allow = resolveDshWorkerToolAllowList({ baseline: BASELINE, candidates,

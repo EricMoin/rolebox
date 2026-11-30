@@ -1,7 +1,7 @@
 # Worker tools
 
-Graph workers inherit the parent's authorized task tools and expose their native
-schemas by default. Choose the available task tools that fit the operation.
+Graph workers expose native schemas for their authorized task tools by default.
+Choose the available task tools that fit the operation.
 Use the host's native command and file tools for shell commands, edits, builds
 and tests. Their normal permissions, approval checks and session environment apply. Use `load_role_skill` for role
 skills and `load_reference({ name })` for full reference documents.
@@ -20,17 +20,27 @@ sub-agent resources take precedence over their ancestors when names collide.
 
 There is no node-level task-tool restriction. Older declarations may still carry
 `tools` lists, including `tools: []`; those lists are accepted as legacy metadata
-and do not restrict, grant or register tools. Parent permissions, role policy,
+and do not restrict, grant or register tools. Host permissions, role policy,
 host availability and approval checks still apply.
 
 Graph control, team orchestration, recursive dispatch, task retry and session-fork
 tools remain unavailable, including rolebox collision aliases. The worker submits
 its own outcome through its dedicated `graph_submit_outcome` entry point.
 
-On DSH, parent-authorized `lsp_*` tools are task tools, including
+On DSH Standard and Workbench, the declaring session's preset supplies the
+scoped catalog. The resolved role named by the graph node's `agent` supplies
+its `tools` rules. The coordinating role's own calls honor its own rules, even
+if its host schema lists a denied tool. For instance, it can deny itself
+`bash` and dispatch an executor that permits `bash`. The executor still needs
+the tool registered in scope and the host's approval and sandbox permissions.
+A top-level role's direct child inherits its `tools` map when it omits the field.
+An explicit map replaces the whole inherited map. Unmatched tools are allowed.
+See the [coordinator, executor and read-only reviewer example](../skills/rolebox-config/references/orchestration.md#worker-tool-presentation).
+
+On DSH, registered `lsp_*` tools are task tools, including
 `lsp_format_document`, `lsp_format_range` and `lsp_execute_code_action`, which can
 write files directly. There is no separate default LSP write gate. To exclude
-these from workers, set each tool to `false` in the acting parent role's `tools`
+these from workers, set each tool to `false` in the node role's `tools`
 map before dispatch:
 
 ```yaml
@@ -76,7 +86,7 @@ unreadable worker binding likewise provides no inherited task tools.
 | `code` | The baseline, preloaded tools, `graph_worker_tools` and `graph_worker_code` | Inspect schemas and compose authorized calls in JavaScript |
 
 `preload` contains at most 32 exact task-tool names. The host checks availability
-and inherited authorization before use. It only affects visibility in an
+and the worker's authorization before use. It only affects visibility in an
 explicitly selected discovery or code presentation.
 
 Omitting presentation uses `native`, so a worker can immediately call any
@@ -85,10 +95,10 @@ available authorized tool without first discovering or describing it. Select
 schema set. Code invocation is available only on hosts that support it.
 
 Explicit presentation settings are part of the compiled plan revision and are
-restored after a restart. Parent authorization is checked again. Pi and OpenCode
-2 retain `bash` and `graph_submit_outcome` as worker entry points. Dsh keeps
-`graph_submit_outcome` alongside the parent-authorized native tools, including
-`bash` when the host provides it.
+restored after a restart. The host checks authorization again. Pi and OpenCode
+2 retain `bash` and `graph_submit_outcome` as worker entry points. DSH keeps
+`graph_submit_outcome` alongside native tools permitted for the node's role,
+including `bash` when registered and allowed.
 
 ## Discovery and invocation
 
@@ -99,7 +109,7 @@ The broker's call operation is available only when the host exposes invocation
 through its complete execution pipeline. Otherwise, describe the tool and call
 its native entry.
 
-Only registered, parent-authorized task tools appear in the catalog. Listing by source or paging through the catalog provides a fallback when a text search has
+Only registered task tools authorized for the worker appear in the catalog. Listing by source or paging through the catalog provides a fallback when a text search has
 no matches. Calls recheck registration and authorization; discovery never changes
 the grant. Ambiguous duplicate names are omitted rather than routed arbitrarily.
 Source filtering is available when the adapter has source metadata. dsh does
@@ -178,7 +188,7 @@ Transport-specific failures are surfaced instead of reported as successful calls
 Keep task capability coverage separate from tool-presentation quality. A task
 that needs an external integration cannot fairly compare against a baseline
 that lacks that integration. Compare native, discovery and code modes with the
-same parent-authorized catalogs and fixtures, then measure task success, total tokens, elapsed time,
+same authorized catalogs and fixtures, then measure task success, total tokens, elapsed time,
 tool-selection errors and argument retries for each model and workload.
 
 Regression coverage lives under `tests/graph/worker-tool-presentation.test.ts`,

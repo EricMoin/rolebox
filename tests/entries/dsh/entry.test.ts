@@ -1071,15 +1071,20 @@ describe("dsh plugin apply()", () => {
     }
   });
 
-  it.each(["schemas", "getAll"] as const)("inherits the parent's scoped %s catalog when dispatching graph workers", async catalog => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
+  it.each(["schemas", "getAll"] as const)("applies each worker's role to the declaring agent's scoped %s catalog", async catalog => {
+    writeRoleYaml("tester", SIMPLE_ROLE + "\ntools: { web_search: false }");
+    writeRoleYaml("tester/subagents/shooter", "name: Shooter\ndescription: Runs searches\nprompt: Search\ntools: { WebSearch: true, missing_tool: true }");
+    writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review");
 
     const INVOKING_SESSION = "declared-tools-session";
-    const parent = { id: "live-parent", inject: () => undefined };
+    const parent = { id: INVOKING_SESSION, inject: () => undefined };
     const fixture = createFakeCtx({ agents: { get: () => parent } });
     if (catalog === "getAll") {
       delete fixture.ctx.tools.schemas;
       fixture.ctx.tools.getAll = scope => scope === parent ? fixture.tools.registeredTools : [];
+    } else {
+      const schemas = fixture.tools.schemas;
+      fixture.ctx.tools.schemas = scope => scope === parent ? schemas() : [];
     }
     const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
     // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`). The delivery
@@ -1119,9 +1124,10 @@ describe("dsh plugin apply()", () => {
     mkdirSync(workspace);
     let disposer: DshPluginDisposer | undefined;
     try {
-      // THE GATE IS ON, so the family is genuinely REGISTERED in this boot: a
-      // declared `computer_*` grant must intersect with real tool names, which
-      // is the half the r2 evidence never exercised.
+      new ActiveRoleStore(process.cwd()).saveSync(new Map([[INVOKING_SESSION, {
+        sessionId: INVOKING_SESSION, roleId: "tester", updatedAt: Date.now(),
+      }]]));
+      // Register computer tools so both workers can receive the same native schema.
       disposer = await applyTracked(fixture.ctx, {
         roleboxDir: tmpDir,
         computerUse: true,
@@ -1138,10 +1144,7 @@ describe("dsh plugin apply()", () => {
         },
       };
 
-      // ONE graph, TWO entry nodes: `shooter` declares the family wildcard,
-      // `plain` declares nothing. A single start dispatches both, so ONE
-      // delivery must widen the start request and the other must stay the
-      // baseline — the per-attempt property a static option cannot express.
+      // Both nodes use the same preset. Only the shooter overrides its role's tool map.
       const declared = (await byName.get("graph_declare")!.execute(
         {
           declaration: {
@@ -1150,19 +1153,19 @@ describe("dsh plugin apply()", () => {
             nodes: [
               {
                 id: "shooter",
-                agent: "tester",
+                agent: "tester--shooter",
                 prompt: "shoot",
                 tools: ["computer_*"],
                 outcomes: [{ id: "done" }],
               },
-              { id: "plain", agent: "tester", prompt: "plain", outcomes: [{ id: "done" }] },
+              { id: "plain", agent: "tester--plain", prompt: "plain", tools: ["web_search"], outcomes: [{ id: "done" }] },
             ],
             edges: [],
           },
         },
         exec,
       )) as { graph_id: string };
-      expect(declared.graph_id).toBe("declared-tools-graph");
+      expect(declared).toMatchObject({ graph_id: "declared-tools-graph" });
 
       for (let i = 0; i < 50 && requests.length < 2; i++) {
         await new Promise((r) => setTimeout(r, 5));
@@ -1179,6 +1182,9 @@ describe("dsh plugin apply()", () => {
       expect(guard({ name: "computer_screenshot", agent: workers[shooterIndex] })).toBeUndefined();
       expect(guard({ name: "computer_screenshot", agent: workers[plainIndex] })).toBeUndefined();
       expect(guard({ name: "web_search", agent: workers[shooterIndex] })).toBeUndefined();
+      expect(guard({ name: "web_search", agent: workers[plainIndex] })).toContain("was refused");
+      expect(guard({ name: "missing_tool", agent: workers[shooterIndex] })).toContain("was refused");
+      expect(fixture.workerGuards.some(check => check({ name: "web_search", agent: parent })?.includes("disabled"))).toBe(true);
       for (const worker of workers) {
         expect(guard({ name: "hashline_read", agent: worker })).toBeUndefined();
         expect(guard({ name: "hashline_edit", agent: worker })).toBeUndefined();
@@ -1202,21 +1208,19 @@ describe("dsh plugin apply()", () => {
       expect("toolFilter" in shooter).toBe(false);
       expect("toolFilter" in plain).toBe(false);
 
-      // (a) THE DELIVERED PROMPT states the grant: the declared node is told
-      // about its host tools, the undeclared node is told the baseline.
+      // Both workers get the same instructions for using their individual grants.
       expect(promptText(shooter)).toContain(
         "Worker entry points are graph_submit_outcome",
       );
-      expect(promptText(shooter)).toContain("inherits the parent's authorized task tools");
+      expect(promptText(shooter)).toContain("DSH applies the assigned worker role's tool settings");
       expect(promptText(shooter)).not.toContain("restricts inherited host tools");
       // Execution guidance accompanies the plan prompt and the attempt handoff.
       expect(promptText(shooter)).toContain("shoot");
-      expect(promptText(plain)).toContain("inherits the parent's authorized task tools");
+      expect(promptText(plain)).toContain("DSH applies the assigned worker role's tool settings");
       expect(promptText(plain)).toContain(
         "Worker entry points are graph_submit_outcome",
       );
-      // ONE start, TWO nodes: the stated grant is per attempt, which a static
-      // option could not express.
+      // Their handoffs still describe different node assignments.
       expect(promptText(shooter)).not.toBe(promptText(plain));
       expect(promptText(plain)).not.toContain("graph_worker_tools");
       for (const [index, sections] of scopedSections.entries()) {

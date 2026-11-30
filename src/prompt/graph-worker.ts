@@ -30,7 +30,7 @@ export function buildGraphWorkerToolGrantBlock(
     : presentation?.mode === "code"
       ? " Use graph_worker_tools to list/search authorized host tools and inspect their schemas, then graph_worker_code to call them from JavaScript. Discovery cannot grant additional permissions. Submit the outcome separately using graph_submit_outcome."
       : "";
-  return "Task tools: this worker inherits the parent's authorized task tools. Use them directly when exposed. " +
+  return "Use the task tools authorized for this worker. Call them directly when exposed. " +
     "Worker entry points are " + entries + ". Graph control tools and recursive agent dispatch remain unavailable." + guidance;
 }
 

@@ -17,7 +17,7 @@ import { removeTempTrees } from "./helpers/temp-dirs.ts";
 const directories: string[] = [];
 afterEach(() => removeTempTrees(directories));
 
-async function fixture() {
+async function fixture(roleTools?: (workerAgent: string) => readonly string[]) {
   const directory = mkdtempSync(join(tmpdir(), "worker-inheritance-"));
   directories.push(directory);
   const dispatched: OutcomeDispatchRequest[] = [];
@@ -28,10 +28,10 @@ async function fixture() {
     workspaceDir: directory, storeRoot: join(directory, "store"), declareInvocationIdentity: false,
     validators: createValidatorRegistry([]), workerSessionOf: execution => execution.executionId,
     defaultWorkerToolPresentation: { mode: "native" },
-    workerTaskToolsOf: invocation => {
+    workerTaskToolsOf: (invocation, workerAgent) => {
       expect(invocation.sessionId).toBe("parent");
       if (unavailable) throw new Error("Parent authorization unavailable");
-      return inherited;
+      return roleTools?.(workerAgent) ?? inherited;
     },
     deliver: (request, effect) => {
       dispatched.push(request);
@@ -49,7 +49,7 @@ async function fixture() {
   })));
   await tools.graph_declare.execute({ declaration: { version: 3, name: "inheritance", nodes: [
     { id: "inherit", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }] },
-    { id: "narrow", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }], tools: ["docs_read"] },
+    { id: "narrow", agent: "inspector", prompt: "Inspect", outcomes: [{ id: "done" }], tools: ["docs_read"] },
     { id: "empty", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }], tools: [] },
     { id: "attempt-expand", agent: "worker", prompt: "Inspect", outcomes: [{ id: "done" }], tools: ["docs_*", "private_lookup", "rb_*", "dispatch"] },
   ], edges: [] } }, context("parent"));
@@ -72,6 +72,21 @@ async function fixture() {
 }
 
 describe("inherited worker task tools", () => {
+  it("gives the resolver each compiled role at dispatch and for its bound session across restart", async () => {
+    const f = await fixture(agent => agent === "worker" ? ["hashline_edit"] : agent === "inspector" ? ["docs_read"] : []);
+    try {
+      expect(f.dispatched.find(row => row.nodeId === "inherit")?.inheritedTools).toEqual(["hashline_edit"]);
+      expect(f.dispatched.find(row => row.nodeId === "narrow")?.inheritedTools).toEqual(["docs_read"]);
+      for (let pass = 0; pass < 2; pass++) {
+        // Both callers identify themselves as "worker"; the inspector still gets its own grant.
+        expect(await f.call("narrow", "docs_read")).toBe("docs_read ran");
+        expect(JSON.parse(String(await f.call("narrow", "hashline_edit")))).toMatchObject({ refused: true });
+        expect(await f.call("inherit", "hashline_edit")).toBe("hashline_edit ran");
+        if (pass === 0) f.restart();
+      }
+    } finally { f.close(); }
+  });
+
   it("exposes every inherited task tool despite legacy node lists, including empty lists, after restart", async () => {
     const f = await fixture();
     try {

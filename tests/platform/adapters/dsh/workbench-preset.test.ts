@@ -48,7 +48,7 @@ describe("dsh Workbench preset", () => {
     });
     const { suffix } = preset.plugins[0].config as typeof persona.config;
     const worker = suffix.split("\n").find(line => line.includes("attempt handoff"));
-    expect(worker).toContain("task tools authorized by the parent");
+    expect(worker).toContain("task tools available to your assigned role");
     expect(worker).toMatch(/graph_submit_outcome.*host accepts/);
     expect(suffix).toMatch(/coordinating session[^\n]*graph_declare/);
     expect(suffix).toMatch(/team member[^\n]*team_send_event/);

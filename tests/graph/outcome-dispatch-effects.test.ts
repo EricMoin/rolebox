@@ -39,6 +39,8 @@ import {
   buildDeclaredOutcomeGraph,
 } from "../../src/graph/tools/declare-graph.ts";
 import { SqliteAcceptanceLedger } from "../../src/graph/ledger/sqlite-ledger.ts";
+import { GraphStore } from "../../src/graph/store/graph-store.ts";
+import { GRAPH_STORE_TABLES } from "../../src/graph/store/schema.ts";
 import {
   OutcomeGraphRuntime,
   type OutcomeDispatchAdapter,
@@ -179,6 +181,27 @@ function runtimeOver(
 // ── GAP 1: a first dispatch that threw before delivery ──────────────────────
 
 describe("D8 — a first dispatch that threw before delivery", () => {
+  it("refuses a pending effect that names a different worker role on recovery", async () => {
+    const dir = makeTmpDir("effects-worker-role-");
+    const ledger = await SqliteAcceptanceLedger.create(dir);
+    try {
+      const first = scriptedHost({ onCreate: () => { throw new Error("delivery interrupted"); } });
+      expect(() => runtimeOver(dir, ledger, first.host).start(NOW)).toThrow("delivery interrupted");
+      const [effect] = ledger.pendingEffects(planOf().graphId);
+      const store = GraphStore.openFile(dir);
+      try {
+        const payload = { ...(effect!.payload as Record<string, unknown>), agent: "agent.ship" };
+        store.run(`UPDATE ${GRAPH_STORE_TABLES.pendingEffects} SET payload = ? WHERE graph_id = ? AND effect_id = ?`,
+          JSON.stringify(payload), effect!.graphId, effect!.effectId);
+      } finally { store.close(); }
+      const after = scriptedHost({ onLookup: () => ({ kind: "absent" }) });
+      const result = runtimeOver(dir, ledger, after.host).resume(NOW + 1);
+      expect(result).toMatchObject({ kind: "resumed", dispatched: [],
+        refusals: [{ code: "malformed-effect", path: "$.payload.agent" }] });
+      expect(after.creates).toEqual([]);
+    } finally { ledger.close(); }
+  });
+
   it("leaves a durable effect and a recovery REPORTS it instead of silently dispatching nothing", async () => {
     const dir = makeTmpDir("effects-gap1-");
     const ledger = await SqliteAcceptanceLedger.create(dir);

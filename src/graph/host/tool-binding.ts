@@ -164,7 +164,7 @@ export function isGraphToolName(toolName: string): toolName is GraphToolName {
   return GRAPH_TOOL_NAMES.some((name) => name === toolName);
 }
 
-/** Match parent authorization or broker allow-lists without exposing orchestration tools. */
+/** Match host authorization or broker allow-lists without exposing orchestration tools. */
 export function declaredToolsAllow(
   toolName: string,
   declared: readonly string[] | undefined,
@@ -250,7 +250,7 @@ function renderWorkerToolRefusal(
         JSON.stringify(principal.graphId) +
         ". Its worker entry points and resolved task-tool permissions are " +
         granted.join(", ") +
-        ". Task tools must be authorized by the parent; node tools lists do not restrict them. " +
+        ". The host determines the worker's task-tool grant independently of node tool lists. " +
         "recursive dispatch remains unavailable. " +
         "declaring or mutating a graph definition, reading the authoritative store " +
         "and controlling another attempt are the declaring/operating principal's " +

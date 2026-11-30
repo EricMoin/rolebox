@@ -104,9 +104,9 @@ usage limits future dispatch and does not cancel work already running.
 
 ### Worker tool presentation
 
-Workers inherit the parent's authorized task tools. `tools` on a node is legacy
-metadata and does not restrict, grant or register tools. Graph control, team
-orchestration and recursive dispatch remain unavailable to workers.
+Task-tool authorization depends on the host. The
+graph node's `tools` list is legacy metadata. Graph control, team orchestration
+and recursive dispatch remain unavailable to workers.
 
 On DSH the worker inherits the parent's agent preset, including its persona.
 Its attempt handoff identifies the assigned node, permitted outcomes and
@@ -114,9 +114,50 @@ credential. Use that credential only with `graph_submit_outcome` for the
 assigned attempt. Stop once the host accepts the submission. If it rejects
 the outcome or evidence, use the reported reason to correct the submission.
 
-Parent-authorized DSH task tools include `lsp_*` tools. Formatting and
+On DSH Standard and Workbench, the declaring session's preset supplies the
+scoped tool catalog. Each node's `agent` selects the resolved role whose
+`tools` rules apply to that worker. The declaring role's rules govern its own
+calls, including a denied native tool that the host still lists in its schema.
+Host registration, scope, approvals and sandbox limits also apply to workers.
+DSH reserves `subagent`, `subagent_fork` and `workflow` for the parent. If
+your preset renames a delegation tool, set its published name to `false` in
+the worker role's `tools` map to prevent recursive dispatch.
+
+The following `coordinator/role.yaml` assigns command execution and source
+review to two private children.
+
+```yaml
+name: Coordinator
+description: Assigns implementation and review to specialists.
+prompt: Declare a graph with an executor and a reviewer.
+tools:
+  bash: false
+subagents:
+  - name: Executor
+    description: Runs project checks.
+    prompt: Run the assigned checks and report their results.
+    tools: { "*": false, bash: true }
+  - name: Reviewer
+    description: Inspects source files.
+    prompt: Inspect the assigned changes and report findings.
+    tools: { "*": false, read: true, glob: true, grep: true }
+```
+
+A node targeting `coordinator--executor` can run the host's Bash tool. A node
+targeting `coordinator--reviewer` gets only the three listed task tools. Both
+can submit their assigned outcome. A direct child that omits `tools` inherits
+the top-level role's map. An explicit child map replaces the
+whole map. Unmatched task tools are allowed by default, so use `"*": false`
+to limit a worker to named tools. A `bash: false` rule controls Bash alone.
+
+Rolebox suppresses DSH's built-in Bash, write and edit guidance when the
+worker's grant excludes the corresponding tool. For `unknown tool "bash"`,
+check the node's resolved role, its preset catalog and the tools shown in
+that step's model request. Record any check the worker could not run.
+
+DSH task tools include `lsp_*` tools. Formatting and
 `lsp_execute_code_action` can write files and have no separate default LSP write
-gate. Use the acting parent role's `tools` policy to deny `lsp_format_document`,
+gate. Use the node role's `tools` policy to deny `lsp_format_document`,
 `lsp_format_range` and/or `lsp_execute_code_action` before dispatch; canonical
 denials also cover `rb_` aliases. See [LSP runtime setup](runtime.md#lsp) for an
 example and workspace lifetime behavior.

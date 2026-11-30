@@ -7,7 +7,7 @@ import {
   type GraphToolName,
   type OutcomeWorkerPrincipal,
 } from "../../../../graph/host/tool-binding.ts";
-import { isWorkerTaskTool, workerPresentationTools, type WorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
+import { workerPresentationTools, type WorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
 import { createWorkerCapabilityTools, createWorkerToolSession } from "../../../worker-tools/index.ts";
 import { DshToolFactory, type DshToolDefinition, type DshToolRunContext } from "../tools/tool-factory.ts";
 import type { DshContentBlock } from "../roles/agent-registrar.ts";
@@ -21,6 +21,12 @@ export const DSH_GRAPH_WORKER_GRANT: readonly GraphToolName[] = Object.freeze([
 ]);
 
 export const DSH_GRAPH_WORKER_TOOLS: readonly string[] = DSH_GRAPH_WORKER_GRANT;
+
+const standardDelegationTools = new Set(["subagent", "subagent_fork", "workflow"]);
+
+export function dshWorkerTaskToolAllowed(name: string, inherited?: readonly string[]): boolean {
+  return !standardDelegationTools.has(name) && workerTaskToolAllowed(name, undefined, inherited);
+}
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -45,6 +51,45 @@ export interface DshWorkerToolSchema {
   readonly name: string;
   readonly description: string;
   readonly parameters: unknown;
+}
+
+interface WorkerPromptSection {
+  readonly name: string;
+  readonly text: string;
+  readonly complete?: boolean;
+  readonly retire?: boolean;
+  readonly replacement?: string;
+}
+
+// The host exposes the effective text but not the owner of a section. Only
+// adjust known built-in wording, since a preset can reuse any of these names.
+const bashGuidance = "Check the [exit code: N] marker on every bash result; investigate failures before moving on.";
+const editGuidance = [
+  "Read a file before editing it unless you just created or edited it in this session.",
+  "Read a file before editing it (the default fs-observation-policy requires it), unless you just created or edited it in this session.",
+];
+const writeGuidance = [
+  "Read an existing file before overwriting it with write",
+  "Read an existing file before overwriting it with write (the default fs-observation-policy requires it)",
+];
+const preferEdit = " and prefer edit for targeted changes";
+
+function workerGuidance(section: WorkerPromptSection, grant: DshWorkerStartupTools): WorkerPromptSection {
+  if (section.complete || section.retire || section.replacement !== undefined) return section;
+  const allowed = (name: string) => dshWorkerTaskToolAllowed(name, grant.inheritedTools);
+  let text = section.text;
+  if (section.name === "tool:bash" && text === bashGuidance && !allowed("bash")) text = "";
+  if (section.name === "tool:edit" && editGuidance.includes(text) && !allowed("edit")) text = "";
+  if (section.name === "tool:write") {
+    const base = writeGuidance.find(prefix => text === prefix + "." || text === prefix + preferEdit + ".");
+    if (base !== undefined) {
+      if (!allowed("write")) text = "";
+      else if (!allowed("edit")) text = base + ".";
+    }
+  }
+  // Empty text withdraws a previously admitted instruction on incremental
+  // hosts; omitting the section would leave that instruction in force.
+  return text === section.text ? section : { ...section, text };
 }
 
 export interface DshGraphWorkerRegistry {
@@ -142,7 +187,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   const grantedBy = (name: string, grant: DshWorkerStartupTools): boolean =>
     (isGraphToolName(name) && DSH_GRAPH_WORKER_GRANT.includes(name)) ||
     workerPresentationTools(grant.toolPresentation).some(tool => tool === name) ||
-    workerTaskToolAllowed(name, grant.declaredTools, grant.inheritedTools);
+    dshWorkerTaskToolAllowed(name, grant.inheritedTools);
   const grantedToWorker = (name: string, agent?: DshWorkerAgent): boolean => {
     if (isGraphToolName(name) && DSH_GRAPH_WORKER_GRANT.includes(name)) return true;
     const grant = grantOf(agent);
@@ -153,7 +198,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
     if (!isWorker(agent) || grantedToWorker(name, agent)) return;
     const reason = name === "graph_worker_tools" || name === "graph_worker_code"
       ? "This worker's tool presentation does not enable that entry point."
-      : isWorkerTaskTool(name) ? "This worker has no inherited authorization for that task tool."
+      : dshWorkerTaskToolAllowed(name) ? "This task tool is unavailable in the session catalog or disabled for the assigned worker role."
       : "Orchestration tools belong to the parent.";
     return `Graph workers may only use their granted tools. ${JSON.stringify(name)} was refused. ${reason} Follow the handoff and use graph_submit_outcome to settle this attempt.`;
   });
@@ -164,14 +209,12 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   };
   const checkAvailability = (agent: DshWorkerAgent, grant: DshWorkerStartupTools): void => {
     const catalog = catalogOf(agent);
-    if (!catalog) return;
-    const names = new Set(catalog.map(tool => tool.name));
     const exact = grant.toolPresentation?.preload ?? [];
-    const missing = [...new Set(exact.filter(name => !names.has(name)))];
+    const names = catalog && new Set(catalog.map(tool => tool.name));
+    const missing = names ? [...new Set(exact.filter(name => !names.has(name)))] : [];
     if (missing.length) throw new Error(`Worker preload names unavailable host tools: ${missing.join(", ")}`);
-    const deniedPreloads = (grant.toolPresentation?.preload ?? []).filter(name =>
-      !workerTaskToolAllowed(name, grant.declaredTools, grant.inheritedTools));
-    if (deniedPreloads.length) throw new Error(`Worker preload is outside inherited authorization: ${deniedPreloads.join(", ")}`);
+    const deniedPreloads = exact.filter(name => !dshWorkerTaskToolAllowed(name, grant.inheritedTools));
+    if (deniedPreloads.length) throw new Error(`Worker preload is outside the worker's authorized tools: ${deniedPreloads.join(", ")}`);
 
   };
   let subcall = 0;
@@ -254,7 +297,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         presentation,
         allowedTools: () => {
           const current = grantOf(agent);
-          return (catalogOf(agent) ?? []).filter(tool => workerTaskToolAllowed(tool.name, current.declaredTools, current.inheritedTools))
+          return (catalogOf(agent) ?? []).filter(tool => dshWorkerTaskToolAllowed(tool.name, current.inheritedTools))
             .map(tool => tool.name);
         },
         registry: {
@@ -320,7 +363,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   });
   if (created) disposers.push(created);
   const assemble = subscribe("system-prompt/assemble", async (...args) => {
-    const assembly = await (args[2] as () => Promise<{ tools?: DshWorkerToolSchema[]; contexts?: Array<{ name: string; text: string }> }>)();
+    const assembly = await (args[2] as () => Promise<{ tools?: DshWorkerToolSchema[]; sections?: WorkerPromptSection[] }>)();
     const { scope: agent, toolStep } = args[1] as { scope?: DshWorkerAgent; toolStep?: object };
     if (!isWorker(agent)) return assembly;
     prepare(agent);
@@ -331,6 +374,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
     const activated = state?.activated;
     if (agent) checkAvailability(agent, grant);
     return { ...assembly,
+      ...(assembly.sections === undefined ? {} : { sections: assembly.sections.map(section => workerGuidance(section, grant)) }),
       // Newer hosts keep tool declarations outside the text presentation waterfall.
       ...(assembly.tools === undefined ? {} : { tools: assembly.tools.filter(tool => visibleToWorker(tool.name, grant, activated)) }),
     };

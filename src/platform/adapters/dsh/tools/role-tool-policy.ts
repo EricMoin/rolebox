@@ -22,6 +22,7 @@ import {
   isBrowseToolName,
 } from "../../../../loader/browse-grants.ts";
 import { createSubLogger } from "../../../../logger.ts";
+import { MEMORY_TOOL_NAMES } from "../../../../memory/tool-policy.ts";
 
 const computerLog = createSubLogger("dsh-computer-use-policy");
 const browseLog = createSubLogger("dsh-browse-use-policy");
@@ -54,6 +55,51 @@ export interface DshToolGuardRegistry {
   guard?(
     guard: (execution: DshToolGuardExecution) => string | undefined,
   ): (() => void) | undefined;
+}
+
+const nativeToolAliases = new Map(Object.entries({
+  bash: "Bash", read: "Read", write: "Write", edit: "Edit", glob: "Glob", grep: "Grep",
+  apply_patch: "ApplyPatch", read_image: "ReadImage", web_fetch: "WebFetch", web_search: "WebSearch",
+}));
+
+/** An absent rule leaves the decision to the host and other per-tool policies. */
+export function dshRoleToolRule(
+  policy: Readonly<Record<string, boolean>> | undefined, name: string, canonicalName = name,
+): boolean | undefined {
+  if (!policy) return undefined;
+  if (name !== canonicalName && policy[name] === false) return false;
+  if (Object.hasOwn(policy, canonicalName)) return policy[canonicalName];
+  const alias = nativeToolAliases.get(canonicalName);
+  if (alias && Object.hasOwn(policy, alias)) return policy[alias];
+  const pattern = Object.keys(policy).filter(key => key.endsWith("*") && canonicalName.startsWith(key.slice(0, -1)))
+    .sort((a, b) => b.length - a.length)[0];
+  return pattern === undefined ? undefined : policy[pattern];
+}
+
+interface PrimaryRoleGuardOptions {
+  tools: DshToolGuardRegistry;
+  contextOf(agent: NonNullable<DshToolGuardExecution["agent"]>): {
+    role?: { id: string; config: { tools?: Record<string, boolean> }; parentId?: string };
+    worker?: unknown;
+  };
+  canonicalToolNameOf?(name: string): string | undefined;
+}
+
+/** Enforce the active top-level role on its own calls. A graph attempt has a separate grant. */
+export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() => void) | undefined {
+  return options.tools.guard?.(execution => {
+    if (!execution.agent || !dshGuardSessionId(execution)) return;
+    const name = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
+    const hasFamilyPolicy = isComputerToolName(name) || isBrowseToolName(name) || MEMORY_TOOL_NAMES.some(tool => tool === name);
+    if (hasFamilyPolicy && name === execution.name) return;
+    const { role, worker } = options.contextOf(execution.agent);
+    if (!role || worker || role.parentId) return;
+    // Family policies enforce canonical rules. A collision name can also be explicitly disabled.
+    if (hasFamilyPolicy && role.config.tools?.[execution.name] !== false) return;
+    if (dshRoleToolRule(role.config.tools, execution.name, name) === false) {
+      return `Tool ${JSON.stringify(execution.name)} is disabled for the active role ${JSON.stringify(role.id)}.`;
+    }
+  });
 }
 
 /** What one family installer decided, and why. */

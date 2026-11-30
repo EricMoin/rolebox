@@ -81,12 +81,16 @@ const fibers: any[] = [];
 let unsafeCalls = 0;
 let sandboxProbes = 0;
 let deniedProbes = 0;
+let readOnlyBashRefused = false;
+let ownerBashRefusals = 0;
+let ownerBashVisible: boolean | undefined;
 let consumedInputs = 0;
 let capabilityProbes = 0;
 const capabilitySteps = new Map<string, number>();
 const parentNotices: string[] = [];
 const hostErrors: string[] = [];
 const workerRoleText = "Complete the fixture. Preserve {{model}} literally.";
+const readOnlyRoleText = "Inspect the fixture without running commands.";
 const workerFunctionText = "Check the fixture's acceptance evidence.";
 let modelRequests = 0;
 class ScriptedAdapter extends LlmAdapter {
@@ -101,6 +105,7 @@ class ScriptedAdapter extends LlmAdapter {
     const last = JSON.stringify(lastMessage);
     const graphId = texts.match(/graph_id:\s+([^\s]+)/)?.[1];
     const nodeId = texts.match(/node_id:\s+([^\s]+)/)?.[1];
+    const readOnly = graphId === "dsh.explicit" && nodeId === "inspect";
     const credential = texts.match(/credential:\s+([^\s]+)/)?.[1];
     const history = JSON.stringify(options.messages);
     const graphNotice = last.includes("[GRAPH COMPLETE]") || last.includes("[GRAPH BLOCKED]");
@@ -108,7 +113,7 @@ class ScriptedAdapter extends LlmAdapter {
     const capabilityStep = capabilityMode ? capabilitySteps.get(graphId!) ?? 0 : 0;
     if (!graphId && graphNotice) parentNotices.push(last);
     if (graphId) {
-      for (const roleText of [workerRoleText, workerFunctionText]) {
+      for (const roleText of readOnly ? [readOnlyRoleText] : [workerRoleText, workerFunctionText]) {
         assert.equal(systemText.split(roleText).length - 1, 1, "Worker role and active functions must appear once in system messages");
         assert.ok(!userText.includes(roleText), "Worker role and active functions must not be duplicated in dispatch messages");
       }
@@ -130,6 +135,7 @@ class ScriptedAdapter extends LlmAdapter {
       }
       const names = options.tools.map((tool: any) => tool.name);
       assert.ok(names.includes("graph_submit_outcome"));
+      assert.ok(!names.includes("unregistered_probe"), "A role grant must not invent a missing host tool");
       for (const forbidden of ["graph_declare", "graph_control", "graph_status", "graph_audit", "dispatch", "task", "team_create"]) {
         assert.ok(!names.includes(forbidden), `Worker exposed orchestration tool ${forbidden}`);
       }
@@ -142,10 +148,21 @@ class ScriptedAdapter extends LlmAdapter {
           assert.ok(last.includes("capability-output"), "Worker must receive the granted tool's result");
         }
       } else {
-        assert.ok(names.includes("bash"), "Worker must inherit the host's native command tool");
+        assert.equal(names.includes("bash"), !readOnly, "Native Bash must follow the selected worker role");
         assert.ok(!names.includes("graph_worker_tools"), "Default workers should use native schemas");
       }
+      if (readOnly && lastMessage?.role === "tool" && lastMessage.isError === true && last.includes("bash")) {
+        readOnlyBashRefused = true;
+      }
     } else {
+      const offersBash = options.tools.some((tool: any) => tool.name === "bash");
+      ownerBashVisible ??= offersBash;
+      assert.equal(offersBash, ownerBashVisible, "Dispatch must preserve the host's native tools for the coordinator");
+      if (parentAction?.tool === "bash" && lastMessage?.role === "tool") {
+        assert.equal(lastMessage.isError, true, "The coordinator's own Bash denial must apply to direct execution");
+        assert.match(messageText([lastMessage]), /"bash" is disabled for the active role "smoke"/);
+        ownerBashRefusals++;
+      }
       assert.ok(!systemText.includes(workerRoleText), "Worker system sections must not leak to the parent or its peers");
       assert.ok(!systemText.includes(workerFunctionText), "Worker active functions must remain scoped to the worker");
     }
@@ -173,6 +190,11 @@ class ScriptedAdapter extends LlmAdapter {
         } else if (capabilityMode === "code" && capabilityStep === 0) {
           tool = "graph_worker_code"; args = { source: 'const result = await tools.call("custom_probe", {}); emit(result); return result.value;' };
         }
+      } else if (readOnly) {
+        if (!history.includes('"name":"bash"')) {
+          tool = "bash";
+          args = { description: "Check the read-only role boundary", command: "echo unexpected > read-only-command.txt" };
+        }
       } else if (graphId && !history.includes('"name":"bash"')) {
         tool = "bash";
         const manifestPath = nodeId === "review" ? JSON.parse(texts.match(/manifest:\s+([^\n]+)/)?.[1] ?? "null") : undefined;
@@ -199,7 +221,36 @@ try {
   process.chdir(launcher);
   writeFileSync(protectedFile, "host-state", { mode: 0o600 });
   mkdirSync(join(root, "rolebox", "smoke"), { recursive: true });
-  writeFileSync(join(root, "rolebox", "smoke", "role.yaml"), `name: Smoke\ndescription: Host verification\nprompt: Verify the graph.\nmodel: example-provider/deterministic\ntools:\n  unsafe_probe: false\nsubagents:\n  - name: Worker\n    description: Deterministic worker\n    prompt: ${workerRoleText}\n    functions: [worker-check]\n    auto_activate: [worker-check]\n    model: example-provider/deterministic\n    subagents:\n      - name: Private\n        description: Private nested worker\n        prompt: Complete internal work.\n        model: example-provider/deterministic\n`);
+  writeFileSync(join(root, "rolebox", "smoke", "role.yaml"), `name: Smoke
+description: Host verification
+prompt: Verify the graph.
+model: example-provider/deterministic
+tools:
+  bash: false
+  unsafe_probe: false
+subagents:
+  - name: Worker
+    description: Deterministic worker
+    prompt: ${workerRoleText}
+    tools:
+      Bash: true
+      unsafe_probe: false
+      unregistered_probe: true
+    functions: [worker-check]
+    auto_activate: [worker-check]
+    model: example-provider/deterministic
+    subagents:
+      - name: Private
+        description: Private nested worker
+        prompt: Complete internal work.
+        model: example-provider/deterministic
+  - name: Inspector
+    description: Read-only worker
+    prompt: ${readOnlyRoleText}
+    tools:
+      bash: false
+      unsafe_probe: false
+`);
   mkdirSync(join(root, "rolebox", "smoke", "functions"), { recursive: true });
   writeFileSync(join(root, "rolebox", "smoke", "functions", "worker-check.md"),
     `---\nname: worker-check\ndescription: Verify fixture evidence\n---\n${workerFunctionText}\n`);
@@ -297,11 +348,21 @@ try {
   await handle.agent.whenIdle();
   assert.match(String(results.get(handle.agent.id + ":graph_declare")), /not a top-level role or a direct child/);
   assert.equal(queryGraphs(graphStoreRoot(data, root)).graphs.some(graph => graph.graphId === "dsh.private-child"), false);
+  const verifyOwnerBashDenied = async () => {
+    const previous = ownerBashRefusals;
+    parentAction = { tool: "bash", args: { description: "Check the coordinator's role policy", command: "echo unexpected > director-command.txt" } };
+    handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Check direct command permission." }] });
+    await handle.agent.whenIdle();
+    assert.equal(ownerBashRefusals, previous + 1);
+    assert.equal(existsSync(join(root, "director-command.txt")), false);
+  };
+  await verifyOwnerBashDenied();
   parentAction = undefined;
   parentDeclaration = { version: 3, name: "dsh.explicit", nodes: [
     { id: "work", agent: "smoke--worker", prompt: "Produce.", tools: [], outcomes: [{ id: "done" }] },
     { id: "review", agent: "smoke--worker", prompt: "Consume.", inputs: [{ from: "work", outcome: "done" }], tools: [], outcomes: [{ id: "done" }] },
-  ], edges: [{ from: "work", to: "review", outcome: "done" }] };
+    { id: "inspect", agent: "smoke--inspector", prompt: "Check the read-only boundary.", tools: ["bash"], outcomes: [{ id: "done" }] },
+  ], edges: [{ from: "work", to: "review", outcome: "done" }, { from: "work", to: "inspect", outcome: "done" }] };
   handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Execute the graph chain." }] });
   await handle.agent.whenIdle();
   let explicit;
@@ -311,9 +372,11 @@ try {
     if (explicit?.phase === "complete") break;
     await new Promise(resolve => setTimeout(resolve, 50));
   }
-  assert.equal(explicit?.phase, "complete", "Real dsh child execution did not complete");
+  assert.equal(explicit?.phase, "complete", "Real dsh child execution did not complete: " + hostErrors.join("\n"));
   assert.ok(explicit?.current, "Completed graph is missing its current attempt");
-  assert.equal(explicit.current.attempts.length, 2);
+  assert.equal(explicit.current.attempts.length, 3);
+  assert.ok(readOnlyBashRefused, "The read-only sibling must receive a refusal for a direct Bash call");
+  assert.equal(existsSync(join(root, "read-only-command.txt")), false);
   assert.ok(existsSync(join(root, "worker-output.txt")), JSON.stringify(
     [...results.entries()].filter(([key]) => key.endsWith(":bash"))));
   assert.equal(readFileSync(protectedFile, "utf8"), "host-state");
@@ -343,6 +406,8 @@ try {
   await eventually(() => parentNotices.some(text => text.includes("[GRAPH COMPLETE]") && text.includes("dsh.explicit")),
     notified => notified, "Real dsh parent did not process graph completion");
   await handle.agent.whenIdle();
+  await verifyOwnerBashDenied();
+  parentAction = undefined;
   parentDeclaration = { version: 3, name: "dsh.natural", completion_policy: { id: "smoke", revision: "1" },
     nodes: [{ id: "work", agent: "smoke--worker", prompt: "NATURAL_FIXTURE", completion: { mode: "natural", outcome: "done" }, outcomes: [{ id: "done" }] }], edges: [] };
   handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Execute natural completion." }] });
@@ -407,7 +472,7 @@ try {
   await handle.dispose();
   await dispose();
   await verifyHostProcessRestart(import.meta.filename, root, queryGraphs(graphStoreRoot(data, root)).graphs);
-  console.log(JSON.stringify({ host: "dsh", mode: "real-sdk-scripted-provider", entry: process.env.ROLEBOX_SMOKE_BUILT === "1" ? "built" : "source", cordisActivation: "verified", profileLoader: profile ? "real" : "not-required", inheritedPreset: Boolean(profile), activeRole: "verified", nestedChild: "refused", declaration: "persisted", budgetRefusal: true, explicitChain: "complete", downstreamInput: "verified", unconfirmedExecutionRecovery: "verified", workerDiscovery: "verified", workerCode: "verified", natural: "complete", sandbox: "enforced", sessionWorkspace: "verified", nativeFirstRequest: "verified", workerSystemSection: "scoped-once", attemptDelivery: "user-message", systemGit: "verified", ...controls, hostReload: "reattached", naturalAfterReload: "complete", processRecovery: "verified" }));
+  console.log(JSON.stringify({ host: "dsh", mode: "real-sdk-scripted-provider", entry: process.env.ROLEBOX_SMOKE_BUILT === "1" ? "built" : "source", cordisActivation: "verified", profileLoader: profile ? "real" : "not-required", inheritedPreset: Boolean(profile), activeRole: "verified", nestedChild: "refused", declaration: "persisted", budgetRefusal: true, explicitChain: "complete", downstreamInput: "verified", unconfirmedExecutionRecovery: "verified", workerDiscovery: "verified", workerCode: "verified", natural: "complete", sandbox: "enforced", sessionWorkspace: "verified", nativeFirstRequest: "verified", workerRoleBash: "verified", workerSystemSection: "scoped-once", attemptDelivery: "user-message", systemGit: "verified", ...controls, hostReload: "reattached", naturalAfterReload: "complete", processRecovery: "verified" }));
   }
 } catch (error) { console.error(error); throw error; } finally {
   for (const fiber of fibers.reverse()) await fiber.dispose();

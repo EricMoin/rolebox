@@ -530,7 +530,9 @@ Cordis expression for the suffix leaves the profile's instructions in control.
 In the coordinating session, use `graph_declare` for work with dependencies
 or explicit outcomes. A dispatched graph worker inherits the preset and
 receives an attempt handoff for its own node. Follow that handoff to submit a
-declared outcome with `graph_submit_outcome`. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
+declared outcome with `graph_submit_outcome`. Standard and Workbench both use
+the declaring session's scoped catalog and the node role's `tools` rules for
+worker task tools. See [Worker tool presentation](orchestration.md#worker-tool-presentation).
 
 For ongoing collaboration, discover peers with `team_list_roles`. Select a
 top-level role in the composer to create a team with `team_create`, then invite

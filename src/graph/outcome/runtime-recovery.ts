@@ -408,6 +408,15 @@ export class OutcomeDispatchRecovery {
         });
         continue;
       }
+      const node = this.compiledNodeOf(target.nodeId);
+      if (target.agent !== node?.agent) {
+        refusals.push({
+          code: "malformed-effect",
+          path: "$.payload.agent",
+          message: "The dispatch effect's worker role does not match the compiled node.",
+        });
+        continue;
+      }
       // THE INPUT VIEW IS DELIVERED FROM THE PERSISTED STATE, NEVER RE-DERIVED
       // (D6). The binding was decided in the transaction that armed this attempt
       // and the state carries it verbatim, so a restarted process hands the
@@ -420,7 +429,7 @@ export class OutcomeDispatchRecovery {
       // starting it would give the worker a hole where its input should be. The
       // refusal is reported here, before the credential is re-issued, so nothing
       // is prepared for an execution that must not exist.
-      const declaredInputs = this.compiledNodeOf(target.nodeId)?.inputs ?? [];
+      const declaredInputs = node.inputs ?? [];
       if (armed.inputs === undefined && declaredInputs.length > 0) {
         refusals.push({
           code: "dispatch-input-unbound",

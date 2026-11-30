@@ -20,11 +20,13 @@ extension points, so the adapter supports both APIs:
 - Hosts with `ctx.tools.setExecutor` use a scoped executor. Their assembly waterfall
   carries text presentation only; provider-owned tool schemas are assembled
   separately. Each graph worker selects the host's native executor and filters
-  its `describe` input by the worker's inherited parent authorization. The
+  its `describe` input by the resolved node role's task-tool grant. The
   execution guard remains active.
 - DSH `0.2.3-alpha.3` selects a tool registry with `ctx.tools.setRoot`.
   Rolebox reads the declaring agent's scoped `getAll(parent)` catalog and
-  applies its role policy. The worker's root registry filters the model's
+  applies the `tools` map of the role bound to the compiled graph node.
+  The declaring role's execution guard governs its own calls even when a
+  denied tool still appears in its host schema. The worker's root filters the model's
   tool list before DSH captures the step. The guard checks the live grant
   again when a tool runs. Earlier hosts supply the parent catalog through
   `schemas(parent)`.
@@ -2030,8 +2032,8 @@ Each shutdown request has a two-second deadline before process termination,
 independent of ordinary request timeouts; the SIGTERM-to-SIGKILL grace period is
 another two seconds. Draining accepted tool calls can take longer.
 
-Workers inherit parent-authorized LSP tools, including the three file-writing
-formatting/code-action tools. The parent's role `tools` policy can deny them,
+Workers can use registered LSP tools, including the three file-writing
+formatting/code-action tools. The node role's `tools` policy can deny them,
 including collision aliases; there is no separate default LSP write gate. See
 [Worker tools](worker-tools.md) for the policy example.
 

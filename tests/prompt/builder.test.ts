@@ -563,8 +563,7 @@ function makeSubagent(
 describe("buildSubagentBlock", () => {
   it("explains inherited tools and computer recovery dependencies for graph delegation", () => {
     const result = buildSubagentBlock([makeSubagent()]);
-    expect(result).toContain("Workers inherit your authorized task tools");
-    expect(result).toContain("native schemas by default");
+    expect(result).toContain("Workers receive native schemas for their authorized task tools by default");
     expect(result).not.toContain("node's tools array");
     expect(result).toContain("When a task needs desktop observation or interaction");
     expect(result).toContain("specific available computer_* tools");
