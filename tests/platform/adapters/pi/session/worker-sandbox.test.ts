@@ -230,7 +230,7 @@ describe("Pi graph worker boundary", () => {
           expect(workerPrompt).not.toContain("computer_click");
           if (item.name === "discover") {
             expect(workerPrompt).toContain("computer_permissions(request=true)");
-            expect(workerPrompt).toContain("native tool only after describe");
+            expect(workerPrompt).toContain("call the native tool on the next step");
             expect(workerPrompt).not.toContain('action="call"');
           }
         } else {

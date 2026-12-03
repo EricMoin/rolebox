@@ -56,7 +56,10 @@ function createFixture(startup: DshWorkerStartupTools, executorMode: boolean) {
     async execute() { return undefined; }
   }
   const inheritedExecutor = new NativeToolExecutor();
-  if (executorMode) Object.assign(registry, { selectExecutor: () => inheritedExecutor });
+  if (executorMode) Object.assign(registry, {
+    selectExecutor: () => inheritedExecutor,
+    definitions: () => [...definitions.values(), ...local.values()].filter(tool => !hidden.has(tool.name)),
+  });
   const boundary = installDshGraphWorkerBoundary({
     workerPrincipalOf: id => confirmed && id === "worker" ? principal : undefined,
     workerDeclaredToolsOf: () => startup.declaredTools,
@@ -111,7 +114,7 @@ it("stops calling native tools when a Workbench worker's inherited executor chan
     class CustomExecutor { describe() { return { schemas: [] }; } }
     Object.assign(f.registry, { selectExecutor: () => new CustomExecutor() });
     await expect(f.visible()).rejects.toThrow(/tool backend changed/);
-    const result = await f.call("graph_worker_tools", { action: "call", name: "custom_search", arguments: {} });
+    const result = await f.call("graph_worker_tools", { action: "describe", name: "custom_search" });
     expect(JSON.stringify(result)).toContain("tool backend changed");
     expect(f.executions).toHaveLength(0);
   } finally { f.boundary.dispose(); }
@@ -119,6 +122,27 @@ it("stops calling native tools when a Workbench worker's inherited executor chan
 
 describe.each(["presentation switch", "scoped executor"])("dsh worker capability integration with %s", mode => {
   const fixture = (startup: DshWorkerStartupTools) => createFixture(startup, mode === "scoped executor");
+  it.each(["standard", "rolebox-workbench"])("exposes a discovery-only directory and runs native tools on %s", async preset => {
+    const f = fixture({ inheritedTools: ["custom_search", "mcp_docs_lookup"],
+      toolPresentation: { mode: "discover", preload: ["custom_search"] } });
+    Object.assign(f.agent.ctx!, { get: () => ({ composedPreset: () => preset }) });
+    try {
+      await f.start();
+      expect(await f.visible()).toContain("custom_search");
+      expect(await f.visible()).not.toContain("mcp_docs_lookup");
+      const directory = f.local.get("graph_worker_tools")!;
+      expect(directory.parameters.properties?.action.enum).toEqual(["list", "search", "describe"]);
+      expect(directory.parameters.properties).not.toHaveProperty("arguments");
+      const staleCall = await f.call("graph_worker_tools", { action: "call", name: "mcp_docs_lookup" });
+      expect(JSON.stringify(staleCall)).toContain("call its native name directly");
+      expect(f.executions).toHaveLength(0);
+      await f.call("graph_worker_tools", { action: "describe", name: "mcp_docs_lookup" });
+      expect(await f.visible()).toContain("mcp_docs_lookup");
+      await f.registry.execute!({ name: "mcp_docs_lookup", arguments: {}, agent: f.agent, callId: "native",
+        signal: new AbortController().signal });
+      expect(f.executions.map(call => call.name)).toEqual(["mcp_docs_lookup"]);
+    } finally { f.boundary.dispose(); }
+  });
   it.each(["native", "discover", "code"] as const)("keeps Standard delegation in the parent under %s presentation", async presentation => {
     const reserved = ["subagent", "subagent_fork", "workflow"];
     const inheritedTools = [...reserved, "custom_delegate"];

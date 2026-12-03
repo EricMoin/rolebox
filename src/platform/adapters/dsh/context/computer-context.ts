@@ -27,7 +27,7 @@ export function createDshComputerContext(options: DshContextOptions) {
         ? `For desktop tasks, check support and permissions with ${actual("computer_status")} before acting.`
         : "Use the available computer tools when a task requires working with a desktop application.";
     }
-    const guide = buildComputerContext({ tools, presentation: worker?.toolPresentation?.mode, discoverInvocation: "call" })
+    const guide = buildComputerContext({ tools, presentation: worker?.toolPresentation?.mode })
       .replace(/\bcomputer_[a-z_]+\b/g, actual);
     return broker ? `${guide}\nUse ${broker} to describe another desktop tool before calling it.` : guide;
   };

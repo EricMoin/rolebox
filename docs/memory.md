@@ -65,7 +65,11 @@ Both presets show a short memory hint until the session selects a memory tool.
 The role's memory settings and tool permissions govern which saved summaries
 and turn-recall entries can appear, including before that first selection.
 
-For DSH nodes using `toolPresentation.mode: "discover"`, the workflow directs the worker to describe a capability with `graph_worker_tools` and invoke it through that tool's `call` action. In `code` mode, it describes schemas first and invokes capabilities through `graph_worker_code`. The guidance names only memory capabilities the worker is authorized to use.
+In Standard and Workbench, workers call visible memory tools directly. To load
+another authorized memory tool, describe it with `graph_worker_tools` and call
+the native tool on the next step. On other DSH presets, explicit discovery also
+supports the directory's `call` action. In `code` mode, workers can inspect
+schemas and invoke memory tools through `graph_worker_code`.
 
 ## Session focus across compaction (DSH)
 

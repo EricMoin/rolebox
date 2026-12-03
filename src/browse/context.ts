@@ -10,13 +10,12 @@
  */
 
 import { renderInjectBlock } from "../prompt/blocks.ts";
-import { workerToolInvocationGuidance } from "../prompt/worker-tool-discovery.ts";
+import { WORKER_TOOL_DISCOVERY_GUIDANCE } from "../prompt/worker-tool-discovery.ts";
 import { BROWSE_TOOL_NAMES } from "./tools.ts";
 
 export interface BrowseContextOptions {
   tools: readonly string[];
   presentation?: "native" | "discover" | "code";
-  discoverInvocation?: "native" | "call";
 }
 
 const PRESENTATION_CODE =
@@ -39,8 +38,7 @@ export function buildBrowseContext(options: BrowseContextOptions): string {
   ];
 
   if (options.presentation === "discover") {
-    instructions.push('The browse names below are authorized capabilities. First inspect a capability with graph_worker_tools(action="describe", name=...). ' +
-      workerToolInvocationGuidance(options.discoverInvocation));
+    instructions.push(WORKER_TOOL_DISCOVERY_GUIDANCE);
   } else if (options.presentation === "code") {
     instructions.push(PRESENTATION_CODE);
   }

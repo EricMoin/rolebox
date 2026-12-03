@@ -287,7 +287,8 @@ describe("DSH memory prompt and execution integration", () => {
     const rendered = f.memory.render(agent);
     expect(rendered).toContain("memory_recall");
     expect(rendered).toContain("graph_worker_tools");
-    expect(rendered).toContain(mode === "discover" ? 'action="call"' : "graph_worker_code");
+    expect(rendered).toContain(mode === "discover" ? 'action="describe"' : "graph_worker_code");
+    expect(rendered).not.toContain('action="call"');
     expect(rendered).not.toContain("memory_write");
   });
 

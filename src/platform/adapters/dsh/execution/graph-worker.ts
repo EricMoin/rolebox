@@ -257,7 +257,8 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
       }
       let invoke = tools.execute ? (execution: DshWorkerToolExecution) => tools.execute!(execution) : undefined;
       const worker = (scoped.setRoot || scoped.setExecutor) && createExecutor?.(agent);
-      const backend = worker && usesDshRoleToolDiscovery({ agent })
+      const roleDiscovery = usesDshRoleToolDiscovery({ agent });
+      const backend = worker && roleDiscovery
         ? inspectDshToolBackend(tools, agent, worker, createExecutor?.parentScopeOf, Reflect.get(agent, retiredWorkerBackend) === true)
         : undefined;
       if (backend && !backend.canProject) {
@@ -281,7 +282,6 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         // parent's registry. Refresh outside root lookups; the guard separately
         // rechecks the current grant on each actual execution.
         state.refresh = current => { grant = current; };
-        state.captureStep = worker.captureStep;
         const visible = (name: string) => visibleToWorker(name, grant, state.activated);
         ownBackend(scoped.setRoot({
           register: tool => root.register(tool),
@@ -321,6 +321,8 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         disposers.push(...owned);
         return;
       }
+      const discoveryOnly = presentation.mode === "discover" && roleDiscovery;
+      if (!discoveryOnly && worker && "captureStep" in worker) state.captureStep = worker.captureStep;
       if (!scoped.register || (!state.root && !tools.schemas) || !invoke) {
         throw new Error("Worker discovery and code presentation require scoped registration, tool schemas and registry execution");
       }
@@ -356,6 +358,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
         onDescribe: name => state.selected.add(name),
       });
       const capabilities = new DshToolFactory().compileAll(createWorkerCapabilityTools({
+        discoveryOnly,
         resolveSession: () => {
           const outer = calls.getStore();
           if (!outer || outer.agent !== agent) throw new Error("Worker tool invocation requires its original host execution");

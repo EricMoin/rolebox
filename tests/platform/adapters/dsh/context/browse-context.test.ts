@@ -173,7 +173,10 @@ describe("DSH browse workflow", () => {
     expect(result).toContain("browse_open");
     expect(result).toContain("browse_snapshot");
     expect(result).not.toContain("browse_click");
-    if (mode === "discover") expect(result).toContain('action="call"');
+    if (mode === "discover") {
+      expect(result).toContain('action="describe"');
+      expect(result).not.toContain('action="call"');
+    }
     if (mode === "code") expect(result).toContain("graph_worker_code");
     f.options.worker = () => ({ agent: "parent--child" });
     expect(f.render({ id: "worker" })).toContain("browse_open");

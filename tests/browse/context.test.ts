@@ -90,18 +90,8 @@ describe("presentation wording", () => {
   it("describes describe-then-native for discover mode", () => {
     const block = buildBrowseContext({ tools: ALL_TOOLS, presentation: "discover" });
     expect(block).toContain('graph_worker_tools(action="describe", name=...)');
-    expect(block).toContain("Then call its native tool only after describe has exposed the schema");
+    expect(block).toContain("call the native tool on the next step");
     expect(block).not.toContain('graph_worker_tools(action="call"');
-  });
-
-  it("describes describe-then-call for discover mode with call invocation", () => {
-    const block = buildBrowseContext({
-      tools: ALL_TOOLS,
-      presentation: "discover",
-      discoverInvocation: "call",
-    });
-    expect(block).toContain('graph_worker_tools(action="call", name=..., arguments=...)');
-    expect(block).toContain("Call the native tool when its schema is visible for this step");
   });
 
   it("describes the code bridge for code mode", () => {

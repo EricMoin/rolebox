@@ -64,8 +64,10 @@ it.skipIf(!hasRegistry)("keeps a Workbench child's custom root when its parent c
   }
 });
 
-it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
-  "shows and executes the parent's authorized tools through a %s worker root", async mode => {
+it.skipIf(!hasRegistry).each([
+  ["native", "custom"], ["discover", "standard"], ["discover", "rolebox-workbench"], ["code", "custom"],
+] as const)(
+  "shows and executes the parent's authorized tools through a %s worker root on %s", async (mode, preset) => {
     const { host, baseUrl } = sourceHost();
     const { Context } = await host("cordis");
     const ctx = new Context();
@@ -78,7 +80,7 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
       }
       const { createScope } = await ctx.loader.import("@deepseek-ai/dsh-scope");
       const { ToolStep, NativeToolRegistry } = await ctx.loader.import("@deepseek-ai/dsh-tools/pipeline");
-      ctx.provide("agentPresets", { composedPreset: () => mode === "discover" ? "standard" : "custom" });
+      ctx.provide("agentPresets", { composedPreset: () => preset });
       ctx.tools.setRoot(new NativeToolRegistry());
       const parent = { id: "parent" };
       const worker = { id: "worker", ctx: undefined as DshWorkerAgent["ctx"] };
@@ -128,6 +130,9 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
         return batch.results[0].result;
       }
       const first = await capture();
+      let taskStep = first.step;
+      const results: string[] = [];
+      ctx.on("tools/result", (execution: { name: string }) => { results.push(execution.name); });
       const taskCatalog = boundary.catalogOf(worker)?.map(tool => tool.name);
       expect(taskCatalog).toContain("read_file");
       expect(taskCatalog).not.toContain("ungranted");
@@ -147,28 +152,31 @@ it.skipIf(!hasRegistry).each(["native", "discover", "code"] as const)(
       } else {
         expect(first.names).not.toContain("read_file");
         expect(first.names).toContain("graph_worker_tools");
-        const broker = mode === "code" ? "graph_worker_code" : "graph_worker_tools";
-        const args = mode === "code" ? { source: 'return await tools.call("read_file", {})' }
-          : { action: "call", name: "read_file", arguments: {} };
-        expect(JSON.stringify(await call(broker, args, first.step))).toContain("fixture result");
-        expect(boundary.selectedToolsOf(worker)).toContain("read_file");
-        const unguard = ctx.tools.guard(({ name }: { name: string }) => name === "read_file" ? "host policy refusal" : undefined);
-        expect(JSON.stringify(await call(broker, args, first.step))).toContain("host policy refusal");
-        unguard();
         if (mode === "discover") {
           await call("graph_worker_tools", { action: "describe", name: "read_file" }, first.step);
-          expect((await capture()).names).toContain("read_file");
+          const next = await capture();
+          expect(next.names).toContain("read_file");
+          taskStep = next.step;
         }
+        const run = mode === "code" ? () => call("graph_worker_code", { source: 'return await tools.call("read_file", {})' }, taskStep)
+          : () => call("read_file", {}, taskStep);
+        expect(JSON.stringify(await run())).toContain("fixture result");
+        if (mode === "discover") expect(results).toEqual(["graph_worker_tools", "read_file"]);
+        expect(boundary.selectedToolsOf(worker)).toContain("read_file");
+        const unguard = ctx.tools.guard(({ name }: { name: string }) => name === "read_file" ? "host policy refusal" : undefined);
+        expect(JSON.stringify(await run())).toContain("host policy refusal");
+        unguard();
         removeRead();
         removeRead = register("read_file");
-        await ctx.systemPrompt.assemble({ scope: worker, toolStep: first.step });
-        await call(broker, args, first.step);
+        await ctx.systemPrompt.assemble({ scope: worker, toolStep: taskStep });
+        await run();
         expect(ran).toBe(1);
       }
       // A role change can revoke a task between step admission and execution.
       allowRead = false;
-      const lateCall = mode === "native" ? await call("read_file", {}, first.step)
-        : await call("graph_worker_tools", { action: "call", name: "read_file", arguments: {} }, first.step);
+      const lateCall = mode === "code"
+        ? await call("graph_worker_tools", { action: "call", name: "read_file", arguments: {} }, taskStep)
+        : await call("read_file", {}, taskStep);
       expect(JSON.stringify(lateCall)).toContain("read_file");
       expect(ran).toBe(1);
       expect((await capture()).names).not.toContain("read_file");

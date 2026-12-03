@@ -1,11 +1,10 @@
 import { COMPUTER_TOOL_NAMES } from "../loader/computer-grants.ts";
 import { renderInjectBlock } from "../prompt/blocks.ts";
-import { workerToolInvocationGuidance } from "../prompt/worker-tool-discovery.ts";
+import { WORKER_TOOL_DISCOVERY_GUIDANCE } from "../prompt/worker-tool-discovery.ts";
 
 export interface ComputerContextOptions {
   tools: readonly string[];
   presentation?: "native" | "discover" | "code";
-  discoverInvocation?: "native" | "call";
 }
 
 const INPUT_TOOLS = ["computer_click", "computer_move", "computer_type", "computer_key", "computer_scroll", "computer_drag"] as const;
@@ -16,8 +15,7 @@ export function buildComputerContext(options: ComputerContextOptions): string {
 
   const instructions = ["Prefer a suitable dedicated API, CLI, or application tool when it can complete the task. Use the available computer tools when the task requires observing or interacting with the desktop."];
   if (options.presentation === "discover") {
-    instructions.push("The computer names below are authorized capabilities. First inspect a capability with graph_worker_tools(action=\"describe\", name=...). " +
-      workerToolInvocationGuidance(options.discoverInvocation));
+    instructions.push(WORKER_TOOL_DISCOVERY_GUIDANCE);
   } else if (options.presentation === "code") {
     instructions.push("First inspect the authorized computer schemas with graph_worker_tools(action=\"describe\", name=...), then invoke them through graph_worker_code with await tools.call(name, args). These names are not direct tool calls.");
   }

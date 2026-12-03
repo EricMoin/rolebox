@@ -76,11 +76,8 @@ describe("computer workflow context", () => {
     expect(native).not.toContain("graph_worker_");
     const pi = buildComputerContext({ tools, presentation: "discover" });
     expect(pi).toContain('graph_worker_tools(action="describe"');
-    expect(pi).toContain("native tool only after describe");
+    expect(pi).toContain("call the native tool on the next step");
     expect(pi).not.toContain('action="call"');
-    const dsh = buildComputerContext({ tools, presentation: "discover", discoverInvocation: "call" });
-    expect(dsh).toContain('graph_worker_tools(action="call"');
-    expect(dsh).toContain("Call the native tool when its schema is visible for this step");
     const code = buildComputerContext({ tools, presentation: "code" });
     expect(code).toContain("graph_worker_code with await tools.call(name, args)");
     expect(code).toContain('graph_worker_tools(action="describe"');

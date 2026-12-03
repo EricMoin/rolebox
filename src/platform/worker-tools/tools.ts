@@ -8,19 +8,26 @@ import type { Awaitable } from "./types.ts";
 export interface WorkerCapabilityToolOptions {
   resolveSession(context: CanonicalToolContext): Awaitable<WorkerToolSession | undefined>;
   formatResult?(result: unknown): ToolResult;
+  discoveryOnly?: boolean;
 }
 
 export function createWorkerCapabilityTools(options: WorkerCapabilityToolOptions): Record<string, CanonicalToolDef> {
   const format = options.formatResult ?? formatWorkerToolResult;
-  const directoryArgs = {
-    action: z.enum(["list", "search", "describe", "call"]),
+  const directory = z.object({
+    action: z.enum(["list", "search", "describe"], {
+      error: "must be list, search or describe. Use describe to load a tool, then call its native name directly.",
+    }),
     query: z.string().max(4096).optional(),
     source: z.string().max(1024).optional(),
     offset: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(100).optional(),
     name: z.string().min(1).max(1024).optional(),
+  });
+  const invocationDirectory = directory.extend({
+    action: z.enum(["list", "search", "describe", "call"]),
     arguments: z.record(z.string(), z.unknown()).optional(),
-  };
+  });
+  const directorySchema = options.discoveryOnly ? directory : invocationDirectory;
   const codeArgs = {
     source: z.string().min(1).max(65_536).describe("Async JavaScript body. Use await tools.call(name, args), tools[name](args), tools.list(query), tools.describe(name), emit(value), and return. Imports and timers are unavailable. Execution uses a disposable process, not an OS sandbox."),
     timeoutMs: z.number().int().min(1).max(120_000).optional(),
@@ -29,11 +36,13 @@ export function createWorkerCapabilityTools(options: WorkerCapabilityToolOptions
   };
   return {
     graph_worker_tools: defineTool({
-      description: "Discover this worker's authorized host tools. list/search return compact pages; describe returns the full schema and activates a native tool when supported. call invokes the named tool through the host's normal permission and execution pipeline. Discovery never grants additional permissions.",
-      args: directoryArgs,
+      description: options.discoveryOnly
+        ? "Find this worker's authorized host tools. Use list or search for names. Describe an exact name to expose its schema, then use the native tool directly on the next step."
+        : "Discover this worker's authorized host tools. list/search return compact pages; describe returns the full schema and activates a native tool when supported. call invokes the named tool through the host's normal permission and execution pipeline. Discovery never grants additional permissions.",
+      args: directorySchema.shape,
       async execute(input, context) {
         try {
-          const args = z.object(directoryArgs).parse(input);
+          const args: z.infer<typeof invocationDirectory> = directorySchema.parse(input);
           const session = await options.resolveSession(context);
           if (!session || session.presentation.mode === "native") throw new WorkerToolAccessError("Tool discovery is not enabled for this worker");
           context.abort.throwIfAborted();

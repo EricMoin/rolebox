@@ -179,9 +179,12 @@ requested artifact immediately and search for a renderer when it needs one.
 tool_preload: [load_role_skill, load_reference, read, write]
 ```
 
-Use `graph_worker_tools` with `action: "describe"` on a registered name to
-expose its schema on the next request. Its `call` action runs the named tool
-through the host's normal permission and execution pipeline.
+In Standard and Workbench, call a visible tool directly. For example, a Design
+worker can call its preloaded `write` immediately. For a tool missing from the
+current step, use `graph_worker_tools` with `action: "describe"` and its exact
+name. Use `search` or `list` first if you need to find the name. Call the tool
+directly on the next step and on subsequent uses. The trace records each
+execution under the tool's own name.
 
 For other DSH presets and hosts that support presentation settings,
 optional `toolPresentation` selects `native` (default), `discover`, or `code`,

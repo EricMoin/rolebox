@@ -11,7 +11,7 @@ describe("graph worker tool guidance", () => {
       expect(block).toContain("task tools authorized for this worker");
       expect(block).not.toContain("hashline_");
       expect(block).not.toContain("docs_read, browse_*");
-      expect(block).toContain("Call them directly when exposed");
+      expect(block).toContain(mode === "discover" ? "Call tools shown for this step directly" : "Call them directly when exposed");
       expect(block).toContain("Graph control tools and recursive agent dispatch remain unavailable");
       expect(block).not.toContain("only tools you may call");
     },
@@ -28,7 +28,7 @@ describe("graph worker tool guidance", () => {
   it("explains discovery before calling an activated native tool", () => {
     const block = buildGraphWorkerToolGrantBlock(["docs_*"], { mode: "discover" });
     expect(block).toContain("list/search authorized host tools");
-    expect(block).toContain("describe a tool to load its schema before calling its exposed native entry point");
+    expect(block).toContain("call the native tool on the next step");
     expect(block).not.toContain("graph_worker_code");
   });
 

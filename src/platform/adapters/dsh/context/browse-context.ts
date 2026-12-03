@@ -34,7 +34,7 @@ export function createDshBrowseContext(options: DshContextOptions) {
         ? 'For web pages, find browser tools with graph_worker_tools(action="search", query="browse_").'
         : "Use the available browser tools to work with web pages.";
     }
-    const guide = buildBrowseContext({ tools, presentation: worker?.toolPresentation?.mode, discoverInvocation: "call" })
+    const guide = buildBrowseContext({ tools, presentation: worker?.toolPresentation?.mode })
       .replace(/\bbrowse_[a-z_]+\b/g, actual);
     return broker ? `${guide}\nUse ${broker} to describe another browser tool before calling it.` : guide;
   };

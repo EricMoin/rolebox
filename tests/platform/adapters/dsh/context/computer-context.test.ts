@@ -66,7 +66,10 @@ describe("DSH computer workflow", () => {
     expect(result).toContain("computer_permissions");
     expect(result).toContain("computer_screenshot");
     expect(result).not.toContain("computer_click");
-    if (mode === "discover") expect(result).toContain('action="call"');
+    if (mode === "discover") {
+      expect(result).toContain('action="describe"');
+      expect(result).not.toContain('action="call"');
+    }
     if (mode === "code") expect(result).toContain("graph_worker_code");
     f.options.worker = () => ({ agent: "parent--child" });
     expect(f.render({ id: "worker" })).toContain("computer_screenshot");

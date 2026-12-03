@@ -36,8 +36,7 @@ export function createDshMemoryContext(options: DshMemoryOptions) {
       const overview = broker && showWorkflowOverview(options, agent, session, tools.filter(name => name.startsWith("memory_")).map(actual));
       const context = { roleId, config: role?.config.memory, tools, presentation: worker?.toolPresentation?.mode,
         overview: overview ? `Find memory tools with ${broker} when prior decisions matter. Verify saved information against current evidence.` : undefined,
-        discoveryTool: worker ? undefined : broker,
-        discoverInvocation: "call" as const };
+        discoveryTool: worker ? undefined : broker };
       const render = (store?: MemoryStore) => {
         const text = buildMemoryContext({ ...context, store });
         const split = text.indexOf("\n\n## Available memory");

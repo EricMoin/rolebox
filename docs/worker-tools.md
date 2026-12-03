@@ -112,9 +112,11 @@ including `bash` when registered and allowed.
 `graph_worker_tools` lists or searches names, descriptions and sources. Results
 are paginated and omit full schemas until a tool is described. A describe call
 in discovery mode activates that tool where the host supports native activation.
-The broker's call operation is available only when the host exposes invocation
-through its complete execution pipeline. Otherwise, describe the tool and call
-its native entry.
+In DSH Standard and Workbench, the directory exposes `list`, `search` and
+`describe`. Call preloaded tools directly. After describing another tool, call
+its native entry on the next step. Each execution appears under the tool's own
+name in the trace. Other DSH presets with explicit discovery also support a
+directory `call` action through the host's execution pipeline.
 
 Only registered task tools authorized for the worker appear in the catalog. Listing by source or paging through the catalog provides a fallback when a text search has
 no matches. Calls recheck registration and authorization; discovery never changes
@@ -128,7 +130,7 @@ a provider identifier.
 
 | Host | Native | Discovery | Code invocation |
 | --- | --- | --- | --- |
-| dsh | Registered built-in, custom and MCP tools | Native schema activation and broker invocation | Granted host tools through the host registry |
+| dsh | Registered built-in, custom and MCP tools | Native schema activation in Standard and Workbench. Other presets with explicit discovery also support broker invocation. | Granted host tools through the host registry in presets that allow code mode |
 | Pi | Tools actually loaded in the worker process | Native schema activation | Explicitly unsupported |
 | OpenCode 1.x | Existing default behavior; explicit presentation unsupported | Explicitly unsupported | Explicitly unsupported |
 | OpenCode 2 | Tools in the worker's actual session context | Native schema activation | Explicitly unsupported |

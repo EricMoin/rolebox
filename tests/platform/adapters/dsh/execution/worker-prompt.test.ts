@@ -48,7 +48,7 @@ describe("DSH graph worker prompt", () => {
     expect(prompt).toContain("DSH applies the assigned worker role's tool settings");
     expect(prompt).toContain("Worker entry points are graph_submit_outcome");
     expect(prompt).toContain("Graph control tools and recursive agent dispatch remain unavailable");
-    expect(prompt).toContain("Call them directly when exposed");
+    expect(prompt).toContain(mode === "discover" ? "Call tools shown for this step directly" : "Call them directly when exposed");
     expect(prompt).toContain("permissions and sandbox policy apply");
     expect(prompt).toContain("```json");
     expect(prompt).not.toContain("You are the planner.");
@@ -62,8 +62,9 @@ describe("DSH graph worker prompt", () => {
     expect(prompt).not.toContain("private copies");
     if (mode !== "native") expect(prompt).toContain("list/search authorized host tools");
     if (mode === "discover") {
-      expect(prompt).toContain("when its schema is visible for this step");
-      expect(prompt).toContain('Otherwise use graph_worker_tools(action="call"');
+      expect(prompt).toContain('graph_worker_tools(action="describe"');
+      expect(prompt).toContain("call the native tool on the next step");
+      expect(prompt).not.toContain('action="call"');
     }
     if (mode === "code") expect(prompt).toContain("graph_worker_code to call them from JavaScript");
   });

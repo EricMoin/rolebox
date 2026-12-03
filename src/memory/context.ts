@@ -1,6 +1,6 @@
 import { logEvent, withLogScope } from "../log/index.ts";
 import { renderInjectBlock } from "../prompt/blocks.ts";
-import { workerToolInvocationGuidance } from "../prompt/worker-tool-discovery.ts";
+import { WORKER_TOOL_DISCOVERY_GUIDANCE } from "../prompt/worker-tool-discovery.ts";
 import type { MemoryStore } from "./store.ts";
 import type { MemoryConfig } from "./types.ts";
 
@@ -10,7 +10,6 @@ export interface MemoryContextOptions {
   tools: readonly string[];
   store?: Pick<MemoryStore, "list">;
   presentation?: "native" | "discover" | "code";
-  discoverInvocation?: "native" | "call";
   overview?: string;
   discoveryTool?: string;
 }
@@ -32,8 +31,7 @@ export function buildMemoryContext(options: MemoryContextOptions): string {
   if (options.discoveryTool) {
     instructions.push(`Use ${options.discoveryTool} to describe another memory tool before calling it.`);
   } else if (options.presentation === "discover") {
-    instructions.push("The tool names below are authorized capabilities. First inspect a capability with graph_worker_tools(action=\"describe\", name=...). " +
-      workerToolInvocationGuidance(options.discoverInvocation));
+    instructions.push(WORKER_TOOL_DISCOVERY_GUIDANCE);
   } else if (options.presentation === "code") {
     instructions.push("The tool names below are authorized capabilities. First inspect their schemas with graph_worker_tools(action=\"describe\", name=...), then use graph_worker_code with await tools.call(name, args). These names are not direct tool calls.");
   }
