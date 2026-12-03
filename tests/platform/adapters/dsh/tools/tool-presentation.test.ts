@@ -75,6 +75,7 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     });
     const opened = await call({
       action: "open",
+      reuse_key: "echo",
       command: process.execPath,
       args: ["-e", "process.stdin.pipe(process.stdout)"],
       backend: "pipe",
@@ -83,6 +84,11 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     if (opened.isError) throw new Error(opened.error.message);
     const { id } = JSON.parse((opened.value as { output: string }).output) as { id: string };
 
+    const resumed = await call({ action: "open", reuse_key: "echo" });
+    expect(resumed.meta).toMatchObject({ metadata: { id, reused: true } });
+    expect(def.presentCall!({ action: "open", reuse_key: "echo" })).toMatchObject({ title: "Terminal: echo" });
+    const exchange = await call({ action: "write", id, data: "ready", until: "ready" });
+    expect(exchange.meta).toMatchObject({ metadata: { id, matched: true } });
     const written = await call({ action: "write", id, data: "hello" });
     const read = await call({ action: "read", id, until: "hello", timeout_ms: 4000 });
     const idleRead = await call({ action: "read", id });

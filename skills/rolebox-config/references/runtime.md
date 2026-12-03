@@ -156,6 +156,42 @@ Each family retains 32 recent session records in memory; older completed records
 may be forgotten by `status`, while their files remain on disk.
 Use the actual `browse_record` name; the browser family is `browse_*`.
 
+## Reuse an interactive terminal
+
+Use `bash` for independent commands. Use `interactive_terminal` when later
+steps need the same REPL, shell variables, working directory or TUI.
+
+Open a named terminal once. For example, start a Node REPL with this call.
+
+```json
+{"action":"open","reuse_key":"math","command":"node","args":["-i"]}
+```
+
+Use the returned `id` on later turns. These two writes use the same REPL.
+
+```json
+{"action":"write","id":"<returned id>","data":"let n = 40","wait_ms":200}
+```
+
+```json
+{"action":"write","id":"<returned id>","data":"n + 2","until":"42"}
+```
+
+`write` with `until` or `wait_ms` sends the input and returns terminal output
+in one call. A quiet period signals a pause in output. For completion, wait
+for the program's result or next prompt. If the wait times out, continue with
+`read` to avoid sending the input twice.
+
+If you lose the handle, use `list` or repeat the named `open`. A live match
+returns its ID and `reused: true`, preserving process state and unread output.
+Repeating the original launch options also starts a fresh process if the old
+one exited. A conflicting option on a live match returns an error.
+Omit `reuse_key` when you want a separate process.
+
+Use `close` when the whole interaction is finished. Terminals belong to the
+current host session and plugin process. The default idle timeout is ten
+minutes and can be set at creation with `idle_timeout_ms`.
+
 ## Hooks and recovery
 
 Codex's app-server adapter observes events only for managed worker threads. It does

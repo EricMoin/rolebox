@@ -7,7 +7,7 @@
  * calls so the model can send input and read evolving output.
  *
  * Actions:
- *   open   — start a session (returns an id). Gated via context.ask().
+ *   open   — start or reconnect to a terminal. Starting a process requires context.ask().
  *   write  — send input/keystrokes to a session.
  *   read   — read output: raw stream, or (pty) the rendered screen snapshot.
  *   resize — resize the terminal (PTY backend only).
@@ -20,14 +20,17 @@ import { z } from "zod";
 import { createSubLogger } from "../logger.ts";
 import {
   openSession,
+  openOrReuseSession,
   getOwned,
   writeSession,
+  writeAndReadSession,
   readSession,
   resizeSession,
   closeSession,
   listSessions,
   isTuiSession,
   type TerminalSession,
+  type ReadResult,
 } from "./session-registry.ts";
 
 const log = createSubLogger("interactive-terminal-tool");
@@ -143,6 +146,7 @@ function previewBytes(s: string, max = 80): string {
 function describe(sess: TerminalSession): Record<string, unknown> {
   return {
     id: sess.id,
+    ...(sess.reuseKey !== undefined && { reuse_key: sess.reuseKey }),
     backend: sess.backend,
     command: sess.command,
     alive: sess.alive,
@@ -155,30 +159,22 @@ function describe(sess: TerminalSession): Record<string, unknown> {
   };
 }
 
+class TerminalOpenDenied extends Error {}
+
 export function createInteractiveTerminalTool() {
   return defineTool({
     description:
-      "Drive a PERSISTENT, interactive terminal session — for REPLs, interactive " +
-      "prompts, and full-screen TUI apps (vim/htop/etc.) — as opposed to one-shot " +
-      "'one command → one result' execution. A session stays alive across calls so " +
-      "you can send input and read evolving output. Backend is hybrid: a real PTY " +
-      "(node-pty) when available, otherwise line-oriented pipes (no full-screen TUI). " +
-      "Actions: open | write | read | resize | close | list. " +
-      "WRITE input syntax: plain text plus escapes \\r \\n \\t \\e, \\uXXXX/\\xXX hex, and " +
-      "named keys in angle brackets: <enter> <esc> <tab> <up> <down> <left> <right> " +
-      "<ctrl+c> <ctrl+d> <alt+x> <f1>..<f12>. On a PTY, append_newline sends Enter (\\r) — " +
-      "the correct submit key for TUIs. " +
-      "READ modes: 'stream' returns raw new output since the last read; 'screen' (PTY only) " +
-      "returns the current rendered screen snapshot — like tmux capture-pane — which is the " +
-      "right way to observe full-screen TUIs that repaint in place; 'auto' (default) picks " +
-      "'screen' automatically once the app behaves like a full-screen TUI. " +
-      "Prefer `until` (regex) or `wait_ms` (quiet period) over fixed sleeps; the result " +
-      "reports matched/timed-out status honestly.",
+      "Keep a shell, REPL or TUI running across turns. Use bash for independent commands. " +
+      "For ongoing work, open once with a reuse_key and write to the returned id on later turns. " +
+      "Add until or wait_ms to write to receive output in the same call. " +
+      "Recover a handle with list or open with the same key. Close when you want to terminate the process. " +
+      "The PTY backend supports full-screen tools. The pipe backend supports line-oriented programs.",
     args: {
       action: z.enum(["open", "write", "read", "resize", "close", "list"]),
-      /** Session id. Returned by `open`; required for write/read/resize/close.
-       *  On open, a custom id may be requested (sanitized; suffixed on collision). */
-      id: z.string().optional(),
+      id: z.string().optional().describe("Returned terminal handle for write/read/resize/close. On open, requests an id with a suffix on collision."),
+      reuse_key: z.string().trim().min(1).max(128).optional().describe(
+        "Stable name in this conversation (open). Reconnects to the live terminal or starts one with the supplied options. Omit for a new independent process.",
+      ),
       // open
       command: z.string().optional().describe("Program to run (open). Defaults to $SHELL."),
       args: z.array(z.string()).optional().describe("Program arguments (open)."),
@@ -207,11 +203,10 @@ export function createInteractiveTerminalTool() {
       ),
       // read
       mode: z.enum(["auto", "stream", "screen"]).optional().describe(
-        "Read view (read). 'stream' = raw new output; 'screen' = rendered screen snapshot " +
-        "(PTY only, best for full-screen TUIs); 'auto' (default) = screen for TUIs, else stream.",
+        "Output view for read or write with a wait. Use stream for text or screen for a PTY snapshot. Auto detects TUIs.",
       ),
-      wait_ms: z.number().int().nonnegative().optional().describe("Block until output is quiet for this long (read)."),
-      until: z.string().optional().describe("Block until this regex matches (read) — tested against the ANSI-stripped stream or the screen snapshot."),
+      wait_ms: z.number().int().nonnegative().optional().describe("Wait for this many milliseconds of quiet output (read or write)."),
+      until: z.string().optional().describe("Wait for this regex in the ANSI-stripped stream or screen (read or write). A write waits for fresh output."),
       timeout_ms: z.number().int().positive().optional().describe("Overall wait budget for a blocking read."),
       from_start: z.boolean().optional().describe("Return the whole retained buffer, not just new output (read, stream view)."),
       strip_ansi: z.boolean().optional().describe("Strip ANSI escape sequences from stream output (read, default true)."),
@@ -224,33 +219,47 @@ export function createInteractiveTerminalTool() {
       switch (input.action) {
         case "open": {
           const cmdline = [input.command ?? "$SHELL", ...(input.args ?? [])].join(" ");
-          // Best-effort permission gate. Real prompt on pi; no-op on dsh.
-          try {
-            await context.ask({
-              permission: "interactive_terminal",
-              patterns: [cmdline],
-              always: [],
-              metadata: { command: input.command ?? null, args: input.args ?? [], shell: !!input.shell },
-            });
-          } catch (err) {
-            return `interactive_terminal: open denied — ${(err as Error).message}`;
-          }
-          const sess = await openSession(owner, {
+          const askToStart = async () => {
+            try {
+              await context.ask({
+                permission: "interactive_terminal",
+                patterns: [cmdline],
+                always: [],
+                metadata: { command: input.command ?? null, args: input.args ?? [], shell: !!input.shell },
+              });
+            } catch (err) {
+              throw new TerminalOpenDenied(`interactive_terminal: open denied — ${(err as Error).message}`);
+            }
+          };
+          const options = {
             command: input.command,
             args: input.args,
             shell: input.shell,
             backend: input.backend,
-            cwd: input.cwd || context.directory,
+            cwd: input.cwd,
             env: input.env,
             cols: input.cols,
             rows: input.rows,
             idleTimeoutMs: input.idle_timeout_ms,
             requestedId: input.id,
-          });
-          log.debug("opened", { id: sess.id, backend: sess.backend });
-          // openSession already waited for the program's first output.
-          const initial = await readSession(sess, { abort: context.abort });
+          };
+          let sess: TerminalSession;
+          let reused = false;
+          try {
+            if (input.reuse_key !== undefined) {
+              ({ session: sess, reused } = await openOrReuseSession(owner, input.reuse_key, options, askToStart, context.directory));
+            } else {
+              sess = await openSession(owner, { ...options, cwd: input.cwd || context.directory }, askToStart);
+            }
+          } catch (err) {
+            if (err instanceof TerminalOpenDenied) return err.message;
+            throw err;
+          }
+          log.debug(reused ? "reconnected" : "opened", { id: sess.id, backend: sess.backend });
+          // Another caller can already be using a named terminal. Its startup preview must leave unread output intact.
+          const initial = reused ? undefined : await readSession(sess, { fromStart: input.reuse_key !== undefined, abort: context.abort });
           const hints: string[] = [];
+          if (sess.alive) hints.push(`Use id "${sess.id}" for subsequent writes and reads. Keep it open while this work continues.`);
           if (sess.backend === "pipe") {
             hints.push(
               "pipe backend — line-oriented programs only (no full-screen TUI). Install node-pty for a real PTY.",
@@ -263,52 +272,25 @@ export function createInteractiveTerminalTool() {
           }
           if (!sess.alive) {
             hints.push(`process already exited with code ${sess.exitCode}.`);
-          } else if (initial.text.length === 0) {
+          } else if (initial?.text.length === 0) {
             hints.push("no initial output yet — the program may still be starting; read again with wait_ms/until.");
           }
           return {
             title: `terminal ${sess.id} (${sess.backend})`,
             output: JSON.stringify(
-              { ...describe(sess), note: hints.join(" "), initial_output: initial.text },
+              { ...describe(sess), reused, note: hints.join(" "), ...(initial && { initial_output: initial.text }) },
               null,
               2,
             ),
-            metadata: { id: sess.id, backend: sess.backend, alive: sess.alive },
+            metadata: { id: sess.id, backend: sess.backend, alive: sess.alive, reused },
           };
         }
 
+        case "read":
         case "write": {
-          if (!input.id) throw new Error("`id` is required for write");
-          if (input.data == null && !input.keys?.length)
-            throw new Error("`data` or `keys` is required for write");
+          if (!input.id) throw new Error(`\`id\` is required for ${input.action}`);
           const sess = getOwned(owner, input.id);
-
-          let payload = "";
-          if (input.data != null) payload += decodeKeystrokeEscapes(input.data);
-          if (input.keys?.length) {
-            for (const key of input.keys) {
-              const resolved = resolveNamedKey(key);
-              if (resolved === null) {
-                throw new Error(
-                  `Unknown key name "${key}". Use names like enter, escape, tab, up, down, ` +
-                    `ctrl+c, alt+x, f1..f12.`,
-                );
-              }
-              payload += resolved;
-            }
-          }
-          // Default: submit the line. On a PTY, Enter is \r (what a keyboard
-          // sends and what TUIs bind); on pipes, \n terminates the line.
-          const appendNewline = input.append_newline ?? !input.keys?.length;
-          if (appendNewline) payload += sess.backend === "pty" ? "\r" : "\n";
-          writeSession(sess, payload);
-          return `wrote ${payload.length} char(s) to ${sess.id}: "${previewBytes(payload)}"`;
-        }
-
-        case "read": {
-          if (!input.id) throw new Error("`id` is required for read");
-          const sess = getOwned(owner, input.id);
-          const res = await readSession(sess, {
+          const readOptions = {
             waitMs: input.wait_ms,
             until: input.until,
             timeoutMs: input.timeout_ms,
@@ -316,7 +298,37 @@ export function createInteractiveTerminalTool() {
             stripAnsi: input.strip_ansi ?? true,
             mode: input.mode,
             abort: context.abort,
-          });
+          };
+          let res: ReadResult;
+          if (input.action === "write") {
+            if (input.data == null && !input.keys?.length)
+              throw new Error("`data` or `keys` is required for write");
+            let payload = "";
+            if (input.data != null) payload += decodeKeystrokeEscapes(input.data);
+            if (input.keys?.length) {
+              for (const key of input.keys) {
+                const resolved = resolveNamedKey(key);
+                if (resolved === null) {
+                  throw new Error(
+                    `Unknown key name "${key}". Use names like enter, escape, tab, up, down, ` +
+                      `ctrl+c, alt+x, f1..f12.`,
+                  );
+                }
+                payload += resolved;
+              }
+            }
+            // Default: submit the line. On a PTY, Enter is \r (what a keyboard
+            // sends and what TUIs bind); on pipes, \n terminates the line.
+            const appendNewline = input.append_newline ?? !input.keys?.length;
+            if (appendNewline) payload += sess.backend === "pty" ? "\r" : "\n";
+            if (input.wait_ms === undefined && input.until === undefined) {
+              writeSession(sess, payload);
+              return `wrote ${payload.length} char(s) to ${sess.id}: "${previewBytes(payload)}"`;
+            }
+            res = await writeAndReadSession(sess, payload, readOptions);
+          } else {
+            res = await readSession(sess, readOptions);
+          }
           const notes: string[] = [];
           if (res.mode === "screen") {
             notes.push(res.screenChanged ? "screen snapshot (changed)" : "screen snapshot (unchanged since last read)");
@@ -325,6 +337,7 @@ export function createInteractiveTerminalTool() {
           if (res.matched === false && res.timedOut) notes.push("TIMEOUT — `until` pattern did NOT match within the wait budget");
           else if (res.timedOut) notes.push("timed out waiting for quiet output");
           if (res.aborted) notes.push("read aborted");
+          if (input.action === "write" && (res.timedOut || res.aborted)) notes.push("input was sent. Use read to continue waiting");
           if (res.truncated) notes.push("output truncated to the most recent portion");
           if (!sess.alive) notes.push(`process exited (code ${sess.exitCode}${sess.exitSignal ? `, signal ${sess.exitSignal}` : ""})`);
           const header = notes.length ? `[${notes.join("; ")}]\n` : "";

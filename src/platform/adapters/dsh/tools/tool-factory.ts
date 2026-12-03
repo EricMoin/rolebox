@@ -962,16 +962,17 @@ function presentFetchCall(args: unknown): DshToolCallView | undefined {
 
 /** Pure `presentCall` for the interactive-terminal action tool. */
 function presentTerminalCall(args: unknown): DshToolCallView | undefined {
-  const a = args as { action?: unknown; id?: unknown; command?: unknown };
+  const a = args as { action?: unknown; id?: unknown; command?: unknown; reuse_key?: unknown };
   const action = typeof a.action === "string" && a.action.length > 0 ? a.action : "call";
   const id = typeof a.id === "string" && a.id.length > 0 ? a.id : undefined;
   const command =
     typeof a.command === "string" && a.command.length > 0 ? a.command : undefined;
+  const key = typeof a.reuse_key === "string" && a.reuse_key.length > 0 ? a.reuse_key : undefined;
   const title =
     action === "open"
-      ? `Terminal: ${command ?? "$SHELL"}`
+      ? `Terminal: ${key ?? command ?? "$SHELL"}`
       : `Terminal ${action}${id !== undefined ? ` ${id}` : ""}`;
-  const rawInput = action === "open" ? command : id;
+  const rawInput = action === "open" ? command ?? key : id;
   return rawInput !== undefined
     ? { card: "generic", title, kind: "execute", rawInput }
     : { card: "generic", title, kind: "execute" };

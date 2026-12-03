@@ -22,6 +22,8 @@
  */
 
 import { spawn as cpSpawn } from "node:child_process";
+import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { createSubLogger } from "../logger.ts";
 import { TerminalScreen } from "./screen-buffer.ts";
 import { stripAnsi as canonicalStripAnsi } from "../utils/text-format.ts";
@@ -149,6 +151,7 @@ export interface ReadResult {
 export interface TerminalSession {
   id: string;
   owner: string;
+  reuseKey?: string;
   backend: TerminalBackendKind;
   command: string;
   cols: number;
@@ -179,6 +182,14 @@ export interface TerminalSession {
 }
 
 const sessions = new Map<string, TerminalSession>();
+// Reserve an ID and quota slot while a backend is starting, before it can be listed or used.
+const openingIds = new Map<string, string>();
+interface NamedTerminal {
+  options: OpenOptions;
+  opening: Promise<TerminalSession>;
+  session?: TerminalSession;
+}
+const namedTerminals = new Map<string, NamedTerminal>();
 let counter = 0;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -212,6 +223,7 @@ function armIdleTimer(sess: TerminalSession): void {
   if (sess.idleTimer) clearTimeout(sess.idleTimer);
   if (!sess.alive) return;
   sess.idleTimer = setTimeout(() => {
+    forgetNamedSession(sess);
     log.debug("idle timeout — killing session", { id: sess.id });
     appendOutput(sess, `\n[interactive_terminal] session "${sess.id}" killed after ${sess.idleTimeoutMs}ms idle\n`);
     try {
@@ -241,11 +253,11 @@ function appendOutput(sess: TerminalSession, data: string): void {
 }
 
 /** Return currently-buffered text from `readCursor` (or from start). */
-function peek(sess: TerminalSession, fromStart: boolean): string {
+function peek(sess: TerminalSession, fromStart: boolean, cursor = sess.readCursor): string {
   const all = sess.chunks.join("");
   if (fromStart) return all;
   const baseline = sess.produced - all.length;
-  const offset = Math.max(0, sess.readCursor - baseline);
+  const offset = Math.max(0, cursor - baseline);
   return all.slice(offset);
 }
 
@@ -399,6 +411,7 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<vo
 function onExit(sess: TerminalSession, code: number, signal: string | null): void {
   if (!sess.alive) return;
   sess.alive = false;
+  forgetNamedSession(sess);
   sess.exitCode = code;
   sess.exitSignal = signal;
   if (sess.idleTimer) {
@@ -414,24 +427,31 @@ function onExit(sess: TerminalSession, code: number, signal: string | null): voi
 
 // ── Public registry API ─────────────────────────────────────────────────────
 
-function allocateId(requested?: string): string {
-  if (requested) {
-    const clean = requested.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-    if (clean && !sessions.has(clean)) return clean;
-    if (clean) return `${clean}_${++counter}`;
+function reserveId(owner: string, requested?: string): string {
+  const live = listSessions(owner).filter(s => s.alive);
+  const starting = [...openingIds].filter(([id, openingOwner]) => openingOwner === owner && !sessions.has(id)).length;
+  if (live.length + starting >= MAX_SESSIONS_PER_OWNER) {
+    throw new Error(`Session limit reached (${MAX_SESSIONS_PER_OWNER} live or starting terminals). ` +
+      `Close a terminal before opening another. Live terminals: ${live.map(s => s.id).join(", ")}`);
   }
-  return `term_${++counter}_${Math.random().toString(36).slice(2, 8)}`;
+  const base = requested?.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  let id = base || `term_${++counter}_${Math.random().toString(36).slice(2, 8)}`;
+  while (sessions.has(id) || openingIds.has(id)) id = `${base || "term"}_${++counter}`;
+  openingIds.set(id, owner);
+  return id;
 }
 
-export async function openSession(owner: string, opts: OpenOptions): Promise<TerminalSession> {
-  const owned = [...sessions.values()].filter((s) => s.owner === owner);
-  if (owned.length >= MAX_SESSIONS_PER_OWNER) {
-    throw new Error(
-      `Session limit reached (${MAX_SESSIONS_PER_OWNER} live terminals). ` +
-        `Close one first: ${owned.map((s) => s.id).join(", ")}`,
-    );
+export async function openSession(owner: string, opts: OpenOptions, beforeOpen?: () => Promise<void>): Promise<TerminalSession> {
+  const id = reserveId(owner, opts.requestedId);
+  try {
+    if (beforeOpen) await beforeOpen();
+    return await startSession(id, owner, opts);
+  } finally {
+    openingIds.delete(id);
   }
-  const id = allocateId(opts.requestedId);
+}
+
+async function startSession(id: string, owner: string, opts: OpenOptions): Promise<TerminalSession> {
   const { command } = resolveSpawn(opts);
   const sess: TerminalSession = {
     id,
@@ -466,22 +486,91 @@ export async function openSession(owner: string, opts: OpenOptions): Promise<Ter
     throw new Error(`Failed to start "${command}": ${sess.spawnError}`);
   }
 
-  sessions.set(id, sess);
-  armIdleTimer(sess);
-
   // Give the program a moment to print its first prompt/banner so open()
   // can return meaningful initial output.
   const firstDeadline = Date.now() + OPEN_FIRST_OUTPUT_MS;
   while (sess.alive && sess.produced === 0 && Date.now() < firstDeadline) await sleep(POLL_MS);
+  // Keep final output readable by ID until another terminal actually needs its slot.
+  const owned = listSessions(owner);
+  if (owned.length >= MAX_SESSIONS_PER_OWNER) {
+    const exited = owned.find(s => !s.alive);
+    if (exited) sessions.delete(exited.id);
+  }
+  sessions.set(id, sess);
+  armIdleTimer(sess);
   return sess;
+}
+
+function namedIndex(owner: string, key: string): string {
+  return JSON.stringify([owner, key]);
+}
+
+function forgetNamedSession(sess: TerminalSession): void {
+  if (sess.reuseKey === undefined) return;
+  const index = namedIndex(sess.owner, sess.reuseKey);
+  if (namedTerminals.get(index)?.session === sess) namedTerminals.delete(index);
+}
+
+function namedOpenOptions(opts: OpenOptions, defaultCwd?: string): OpenOptions {
+  return {
+    command: opts.command?.trim() || nowShellDefault(),
+    args: [...(opts.args ?? [])],
+    shell: opts.shell ?? false,
+    cwd: resolve(opts.cwd || defaultCwd || process.cwd()),
+    env: { ...opts.env },
+    cols: Math.max(2, opts.cols ?? 80),
+    rows: Math.max(1, opts.rows ?? 24),
+    backend: opts.backend ?? ((process.env.ROLEBOX_TERMINAL_BACKEND as TerminalBackendPref) || "auto"),
+    idleTimeoutMs: opts.idleTimeoutMs ?? DEFAULT_IDLE_MS,
+    requestedId: opts.requestedId,
+  };
+}
+
+/** Reconnect by owner and key. Only the call creating the process requests permission. */
+export async function openOrReuseSession(
+  owner: string,
+  key: string,
+  opts: OpenOptions,
+  beforeOpen: () => Promise<void>,
+  defaultCwd?: string,
+): Promise<{ session: TerminalSession; reused: boolean }> {
+  if (!owner.trim() || !key.trim()) throw new Error("A named terminal needs a session owner and a non-empty reuse_key.");
+  const index = namedIndex(owner, key);
+  const options = namedOpenOptions(opts, defaultCwd);
+  const current = namedTerminals.get(index);
+  if (current) {
+    for (const field of Object.keys(opts) as (keyof OpenOptions)[]) {
+      if (opts[field] !== undefined && !isDeepStrictEqual(options[field], current.options[field])) {
+        throw new Error(`Terminal reuse_key "${key}" has a different ${field}. Use its original settings or another reuse_key.`);
+      }
+    }
+    const session = current.session ?? await current.opening;
+    if (session.alive) touch(session);
+    return { session, reused: true };
+  }
+
+  // Publish the pending open before permission or spawn yields to another call.
+  const opening = Promise.resolve().then(() => openSession(owner, options, beforeOpen));
+  const entry: NamedTerminal = { options, opening };
+  namedTerminals.set(index, entry);
+  try {
+    const session = await opening;
+    session.reuseKey = key;
+    entry.session = session;
+    if (!session.alive) forgetNamedSession(session);
+    return { session, reused: false };
+  } catch (error) {
+    namedTerminals.delete(index);
+    throw error;
+  }
 }
 
 /** Resolve a session for an owner. Throws if missing or owned by another session. */
 export function getOwned(owner: string, id: string): TerminalSession {
   const sess = sessions.get(id);
   if (!sess) {
-    const mine = [...sessions.values()].filter((s) => s.owner === owner).map((s) => s.id);
-    const hint = mine.length ? ` Live sessions: ${mine.join(", ")}` : " No live sessions — use action \"open\" first.";
+    const mine = listSessions(owner).map(s => s.alive ? s.id : `${s.id} (exited)`);
+    const hint = mine.length ? ` Your terminals: ${mine.join(", ")}` : " Use action \"open\" to start a terminal.";
     throw new Error(`No terminal session with id "${id}".${hint}`);
   }
   if (sess.owner !== owner) throw new Error(`Terminal session "${id}" is not owned by this session`);
@@ -521,6 +610,7 @@ export async function closeSession(
   signal?: string,
 ): Promise<TerminalSession> {
   const sess = getOwned(owner, id);
+  forgetNamedSession(sess);
   if (sess.idleTimer) {
     clearTimeout(sess.idleTimer);
     sess.idleTimer = null;
@@ -543,7 +633,7 @@ export async function closeSession(
       while (sess.alive && Date.now() < hardDeadline) await sleep(POLL_MS);
     }
   }
-  sessions.delete(id);
+  if (sessions.get(id) === sess) sessions.delete(id);
   return sess;
 }
 
@@ -574,7 +664,16 @@ function tailTruncate(text: string): { text: string; truncated: boolean } {
  * The stream read-cursor is always consumed (unless `fromStart`), regardless
  * of view, so consecutive reads never replay old output.
  */
-export async function readSession(sess: TerminalSession, opts: ReadOptions): Promise<ReadResult> {
+export function readSession(sess: TerminalSession, opts: ReadOptions): Promise<ReadResult> {
+  return readOutput(sess, opts);
+}
+
+/** Send input after the wait options validate, then observe the terminal's response. */
+export function writeAndReadSession(sess: TerminalSession, data: string, opts: ReadOptions): Promise<ReadResult> {
+  return readOutput(sess, opts, data);
+}
+
+async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: string): Promise<ReadResult> {
   const fromStart = opts.fromStart ?? false;
   const settleMs = opts.waitMs ?? 0;
   const requestedTimeout = opts.timeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
@@ -605,8 +704,16 @@ export async function readSession(sess: TerminalSession, opts: ReadOptions): Pro
     return isTuiSession(sess) ? "screen" : "stream";
   })();
 
-  const matchText = (): string =>
-    mode === "screen" ? sess.screen!.snapshot() : stripAnsi(peek(sess, fromStart));
+  const beforeWrite = sess.produced;
+  if (input !== undefined) {
+    opts.abort?.throwIfAborted();
+    writeSession(sess, input);
+  }
+
+  const matchText = (): string => {
+    if (mode === "screen") return sess.screen!.snapshot();
+    return stripAnsi(input === undefined ? peek(sess, fromStart) : peek(sess, false, beforeWrite));
+  };
 
   const readStart = Date.now();
   const deadline = readStart + timeout;
@@ -621,7 +728,7 @@ export async function readSession(sess: TerminalSession, opts: ReadOptions): Pro
         break;
       }
       if (untilRe) {
-        if (untilRe.test(matchText())) {
+        if ((input === undefined || sess.produced > beforeWrite) && untilRe.test(matchText())) {
           matched = true;
           break;
         }
@@ -674,5 +781,7 @@ export function __resetForTests(): void {
     s.alive = false;
   }
   sessions.clear();
+  openingIds.clear();
+  namedTerminals.clear();
   counter = 0;
 }

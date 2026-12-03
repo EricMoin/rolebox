@@ -168,7 +168,7 @@ export const TOOL_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
   },
   interactive_terminal: {
     icon: "terminal", verb: "control", noun: "terminal",
-    summarize: args => join([text(args, "action"), text(args, "id"), text(args, "command")]),
+    summarize: args => join([text(args, "action"), text(args, "id"), text(args, "reuse_key"), text(args, "command")]),
   },
   asset_search: {
     icon: "asset", verb: "search", noun: "assets",

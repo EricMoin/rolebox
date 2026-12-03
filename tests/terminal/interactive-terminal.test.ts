@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   createInteractiveTerminalTool,
   decodeKeystrokeEscapes,
@@ -47,6 +47,66 @@ describe("interactive_terminal tool", () => {
 
     const closed = await tool.execute({ action: "close", id: openInfo.id }, c);
     expect(textOf(closed)).toContain("closed");
+  });
+
+  it("reconnects to a named REPL on the next turn with its variables and unread output intact", async () => {
+    const tool = createInteractiveTerminalTool();
+    const ask = vi.fn(async () => {});
+    const firstTurn = { ...ctx(), ask };
+    const nextTurn = { ...ctx(), messageID: "m2", ask };
+    const opened = await tool.execute({
+      action: "open", reuse_key: "node-repl", command: process.execPath, args: ["-i"], backend: "pipe",
+    }, firstTurn);
+    const first = JSON.parse(textOf(opened)) as { id: string; alive: boolean; reused: boolean };
+    expect(first).toMatchObject({ alive: true, reused: false });
+    const { id } = first;
+
+    await tool.execute({ action: "write", id, data: 'var answer = 6 * 7; console.log("pending output")' }, firstTurn);
+    const buffered = await tool.execute({ action: "read", id, until: "pending output", from_start: true, timeout_ms: 3000 }, firstTurn);
+    expect(buffered).toMatchObject({ metadata: { matched: true } });
+
+    const list = await tool.execute({ action: "list" }, nextTurn);
+    expect(JSON.parse(textOf(list))).toEqual([expect.objectContaining({ id, reuse_key: "node-repl" })]);
+    const resumed = await tool.execute({ action: "open", reuse_key: "node-repl" }, nextTurn);
+    expect(JSON.parse(textOf(resumed))).toMatchObject({ id, alive: true, reused: true });
+    expect(ask).toHaveBeenCalledTimes(1);
+    const unread = await tool.execute({
+      action: "write", id, data: 'console.log("new output")', until: "pending output", timeout_ms: 1000,
+    }, nextTurn);
+    expect(unread).toMatchObject({ metadata: { matched: false, timedOut: true } });
+    expect(textOf(unread)).toContain("pending output");
+    expect(textOf(unread)).toContain("new output");
+
+    const reply = await tool.execute({
+      action: "write", id, data: 'console.log("answer=" + answer)', until: "answer=42", timeout_ms: 3000,
+    }, nextTurn);
+    expect(textOf(reply)).toContain("answer=42");
+    expect(reply).toMatchObject({ metadata: { id, matched: true, timedOut: false } });
+    const tail = await tool.execute({ action: "read", id }, nextTurn);
+    expect(textOf(tail)).not.toContain("answer=42");
+    await tool.execute({ action: "close", id }, nextTurn);
+  });
+
+  it("validates the requested read before sending input and can return output after a quiet period", async () => {
+    const tool = createInteractiveTerminalTool();
+    const c = ctx();
+    const opened = await tool.execute({
+      action: "open", command: process.execPath, args: ["-e", "console.log('ready'); process.stdin.pipe(process.stdout)"],
+      backend: "pipe",
+    }, c);
+    const { id } = JSON.parse(textOf(opened)) as { id: string };
+    await expect(tool.execute({
+      action: "write", id, data: "invalid-pattern-input", until: "[",
+    }, c)).rejects.toThrow(/regex/i);
+    await expect(tool.execute({
+      action: "write", id, data: "invalid-screen-input", mode: "screen", wait_ms: 50,
+    }, c)).rejects.toThrow(/pipe backend/);
+
+    const reply = await tool.execute({ action: "write", id, data: "confirmed", wait_ms: 150 }, c);
+    expect(reply).toMatchObject({ metadata: { id, mode: "stream", timedOut: false } });
+    expect(textOf(reply)).toContain("confirmed");
+    expect(textOf(reply)).not.toContain("invalid-");
+    await tool.execute({ action: "close", id }, c);
   });
 
   it("list reflects open then closed sessions", async () => {
