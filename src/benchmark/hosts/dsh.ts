@@ -12,7 +12,7 @@ import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../types.ts"
 
 const corePackages = [
   "cordis", "dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt",
-  "dsh-tools", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
+  "dsh-tools", "dsh-tool-executor-native", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
   "dsh-fs-local", "dsh-working-directory", "dsh-session-projection",
 ] as const;
 
@@ -90,6 +90,7 @@ interface StreamOptions {
 }
 interface HostContext {
   plugin(plugin: unknown, config?: unknown): Fiber;
+  provide(name: string, value: unknown): unknown;
   on(name: "session/event", listener: (session: { id: string }, event: { type: string; data: Record<string, unknown> }) => void): () => void;
   on(name: "llm/stream", listener: (options: StreamOptions, next: () => AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>): () => void;
   agents: { create(options: unknown): Promise<Handle>; list(): Agent[] };
@@ -171,11 +172,15 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     const Context = modules.cordis!.Context as new () => HostContext;
     context = new Context();
     const ctx = context;
+    ctx.provide("loader", {
+      import: (name: string) => import(pathToFileURL(hostRequire.resolve(name)).href),
+    });
     const mount = (plugin: unknown, config?: unknown): void => { fibers.push(ctx.plugin(plugin, config)); };
     for (const name of ["dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill", "dsh-session-projection"]) mount(modules[name]!.default);
     mount(modules["dsh-fs-local"]!.default, { cwd: request.workspace });
     mount(modules["dsh-working-directory"]!.default, { defaultDirectory: request.workspace });
-    mount(modules["dsh-tools"]!.default, { mode: "native" });
+    mount(modules["dsh-tools"]!.default);
+    mount(modules["dsh-tool-executor-native"]!.default ?? modules["dsh-tool-executor-native"]);
     if (runtime.workspaceModules) {
       const policy = await import(pathToFileURL(runtime.workspaceModules.policy).href);
       const tools = await import(pathToFileURL(runtime.workspaceModules.tools).href);
@@ -274,7 +279,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     }));
     handle = await ctx.agents.create({ sessionId, meta: { cwd: request.workspace },
       agentOptions: { provider: request.provider, model: request.model },
-      setup: (scope: { tools: { presentAs(mode: string): void } }) => { scope.tools.presentAs("native"); },
+      setup: (scope: { tools: { presentAs?(mode: string): void } }) => { scope.tools.presentAs?.("native"); },
     });
     const activated = await rolebox.activateRole(request.roleId, sessionId);
     if (!activated.ok || rolebox.getActiveRole(sessionId) !== request.roleId) {

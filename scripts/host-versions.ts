@@ -13,8 +13,7 @@ import { compare as compareSemver } from "semver";
  *
  * Why the dsh packages track `next`: their `latest` dist-tag still points at the
  * older 0.0.1-rc.1 line, so tracking `latest` would hold rolebox a generation
- * behind. cordis is the mirror case — its `next` tag (4.0.1-rc.4) is OLDER than
- * its `latest` (4.0.2) — so cordis tracks `latest`.
+ * behind. Cordis tracks `latest`, while its `next` tag is a prerelease line.
  *
  * check  — resolve each tracked package version (node_modules when the package
  *          is installed, otherwise the exact devDependencies pin) and compare it
@@ -37,7 +36,7 @@ import { compare as compareSemver } from "semver";
  *
  * Usage:
  *   npm run check:hosts
- *   npm run update:hosts --dry-run
+ *   npm run update:hosts -- --dry-run
  */
 
 import { spawnSync } from "node:child_process"
@@ -66,11 +65,13 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
   { name: "@opencode-ai/plugin", channel: "latest" },
   // opencode v2 host — a separate product line, also published to `latest`.
   { name: "@opencode/plugin", channel: "latest" },
-  // cordis — `latest` (4.0.2) is newer than its `next` tag (4.0.1-rc.4).
+  // cordis — `latest` is the stable line; `next` is prerelease.
   { name: "@deepseek-ai/cordis", channel: "latest" },
   // dsh packages — `next` is the current line; `latest` is the older 0.0.1-rc.1.
   { name: "@deepseek-ai/dsh-agent", channel: "next" },
   { name: "@deepseek-ai/dsh-agent-loop", channel: "next" },
+  { name: "@deepseek-ai/dsh-agent-preset", channel: "next" },
+  { name: "@deepseek-ai/dsh-agent-preset-registry", channel: "next" },
   { name: "@deepseek-ai/dsh-bash-local", channel: "next" },
   { name: "@deepseek-ai/dsh-bash-sandbox", channel: "next" },
   { name: "@deepseek-ai/dsh-shell-env", channel: "next" },
@@ -85,7 +86,6 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
   { name: "@deepseek-ai/dsh-sandbox-local", channel: "next" },
   { name: "@deepseek-ai/dsh-session-query-sqlite", channel: "next" },
   { name: "@deepseek-ai/dsh-session-persistence-jsonl", channel: "next" },
-  { name: "@deepseek-ai/dsh-invariants", channel: "next" },
   { name: "@deepseek-ai/dsh-llm", channel: "next" },
   { name: "@deepseek-ai/dsh-scope", channel: "next" },
   { name: "@deepseek-ai/dsh-session", channel: "next" },
@@ -97,6 +97,7 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
   { name: "@deepseek-ai/dsh-subagent-spawn-in-process", channel: "next" },
   { name: "@deepseek-ai/dsh-system-prompt", channel: "next" },
   { name: "@deepseek-ai/dsh-tool-fs", channel: "next" },
+  { name: "@deepseek-ai/dsh-tool-executor-native", channel: "next" },
   { name: "@deepseek-ai/dsh-tool-skill", channel: "next" },
   { name: "@deepseek-ai/dsh-tools", channel: "next" },
   { name: "@deepseek-ai/dsh-working-directory", channel: "next" },

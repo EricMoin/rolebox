@@ -7,7 +7,9 @@ import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { installDshGraphWorkerBoundary, type DshGraphWorkerRegistry } from "../../../../../src/platform/adapters/dsh/execution/graph-worker.ts";
+import { loadDshWorkerExecutorFactory } from "../../../../../src/platform/adapters/dsh/execution/worker-executor.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -37,6 +39,9 @@ async function fixture(script: (request: Request, index: number) => readonly Str
   for (const plugin of [SessionStore, SessionProjectionRegistry, AgentRegistry, LlmRuntime, SystemPrompt, ToolRuntime, AgentLoop]) {
     await ctx.plugin(plugin as never, {} as never);
   }
+  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+  ctx.provide("loader", { import: (name: string) => import(name) });
+  const executorFactory = await loadDshWorkerExecutorFactory(ctx);
   const requests: Request[] = [];
   class ScriptedAdapter extends LlmAdapter {
     async *stream(request: Request): AsyncIterable<StreamChunk> {
@@ -65,6 +70,7 @@ async function fixture(script: (request: Request, index: number) => readonly Str
     { workerPrincipalOf: () => undefined },
     ctx.tools as unknown as DshGraphWorkerRegistry,
     (event, listener) => ctx.on(event as never, listener as never),
+    executorFactory,
   );
   cleanups.push(() => boundary.dispose());
   const create = () => ctx.agents.create({

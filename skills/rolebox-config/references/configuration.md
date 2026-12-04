@@ -143,14 +143,14 @@ Use the host's own documentation for its installation command and provider
 configuration. The built-in skill's synchronization itself does not register a
 plugin, enable an MCP server, or install a model provider.
 
-DSH graph and loop workers support published `0.2.1-rc.3` hosts and source hosts
-with flattened activation task options, including `0.2.2-rc.1`. No plugin option
-selects the activation layout. After updating a locally linked rolebox checkout,
-rebuild rolebox and restart DSH so the host loads the updated `dist/` entry.
-Graph recovery also supports both host catalog APIs (`listChildren` and
-`listDescendants`); it correlates only direct children of the declaring session.
-Missing or ambiguous catalog evidence keeps an execution unresolved rather than
-automatically launching another worker.
+DSH graph and loop workers support the published `0.2.2-rc.5` host line and source
+hosts with flattened activation task options; the declared minimum remains
+`0.2.1-alpha.3`. No plugin option selects the activation layout. After updating a
+locally linked rolebox checkout, rebuild rolebox and restart DSH so the host loads the
+updated `dist/` entry. Graph recovery also supports both host catalog APIs
+(`listChildren` and `listDescendants`); it correlates only direct children of the
+declaring session. Missing or ambiguous catalog evidence keeps an execution
+unresolved rather than automatically launching another worker.
 
 ### Antigravity plugin, hooks, and session execution
 
@@ -582,12 +582,14 @@ in-process spawn and fork children also start with discovery and the available
 `read` tool when they have no assigned Rolebox role.
 See [Tool discovery in Standard and Workbench](roles.md#tool-discovery-in-standard-and-workbench).
 
-Main-session discovery needs a scoped DSH tool executor or registry.
-Older hosts without either API keep their existing main-session tool list.
-A profile with a custom tool executor or registry, such as a PTC-only root,
-keeps its own main-session interface. Graph workers in both presets require the native backend to enforce
-the worker's permissions and expose its outcome tool. Start a new conversation
-after changing the profile to another backend.
+Main-session discovery needs a scoped DSH tool executor or registry. Current DSH
+removed the tools-service `mode` option, so the profile must mount a tool executor
+plugin such as `@deepseek-ai/dsh-tool-executor-native`; the shipped Standard profile
+includes it. Older hosts without either API keep their existing main-session tool
+list. A profile with a custom tool executor or registry, such as a PTC-only root,
+keeps its own main-session interface. Graph workers in both presets require the
+native backend to enforce the worker's permissions and expose its outcome tool.
+Start a new conversation after changing the profile to another backend.
 
 Browser and desktop tools each start with a short guide when available.
 Using a tool from one family expands that family's guide on the next model

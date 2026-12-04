@@ -4,6 +4,7 @@ import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { ToolCallId } from "@deepseek-ai/dsh-llm";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +89,8 @@ async function fixture(takenHover = false) {
     const fiber = await ctx.plugin(plugin, {});
     cleanups.push(() => fiber.dispose());
   }
+  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
+  ctx.provide("loader", { import: (name: string) => import(name) });
   const sessions = new Sessions(ctx);
   const workingDirectory = new WorkingDirectory(ctx);
   new Subagents(ctx);
@@ -117,8 +120,19 @@ async function fixture(takenHover = false) {
     return { id, session: value } as unknown as Agent;
   }
   let sequence = 0;
+  async function execute(name: string, args: Record<string, unknown>, agent: Agent, signal = new AbortController().signal) {
+    const batch = await ctx.tools.execute({
+      calls: [{
+        type: "tool-call", id: `lsp-${++sequence}` as ToolCallId, name, arguments: JSON.stringify(args),
+      }],
+      agent, signal,
+    });
+    const result = batch.results[0]?.result;
+    if (!result) throw new Error(`Tool ${name} returned no result`);
+    return result;
+  }
   async function call(name: string, args: Record<string, unknown>, agent: Agent, signal = new AbortController().signal) {
-    const result = await ctx.tools.execute({ name, arguments: args, agent, signal, callId: `lsp-${++sequence}` as ToolCallId });
+    const result = await execute(name, args, agent, signal);
     expect(result.isError, JSON.stringify(result)).toBe(false);
     const text = result.content.map(block => block.type === "text" ? block.text : "").join("\n");
     expect(text).not.toMatch(/^(Error\b|Request timed out|invalid arguments|This language server does not support)/);
@@ -135,7 +149,7 @@ async function fixture(takenHover = false) {
     sessions.entries.delete(String(agent.id));
     ctx.emit("session/disposed", value as never);
   }
-  return { ctx, session, call, changeWorkspace, disposeSession, workingDirectory, disposer: disposer!, fiber };
+  return { ctx, session, call, execute, changeWorkspace, disposeSession, workingDirectory, disposer: disposer!, fiber };
 }
 
 describe("DSH LSP through the installed tool runtime and a stdio server", () => {
@@ -508,14 +522,12 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     LANGUAGE_SERVER_REGISTRY.typescript = [{ ...originalServers![0]!, command: "rolebox-missing-language-server" }];
     const f = await fixture();
     const agent = f.session("main", join(directory, "project"));
-    const result = await f.ctx.tools.execute({ name: "lsp_hover", callId: "missing" as ToolCallId,
-      arguments: { filePath: join(directory, "project", "index.ts"), line: 0, character: 14 },
-      agent, signal: new AbortController().signal });
+    const result = await f.execute("lsp_hover",
+      { filePath: join(directory, "project", "index.ts"), line: 0, character: 14 }, agent);
     expect(JSON.stringify(result.content)).toContain("ENOENT");
     const controller = new AbortController();
     controller.abort();
-    const aborted = await f.ctx.tools.execute({ name: "lsp_servers", callId: "aborted" as ToolCallId,
-      arguments: {}, agent, signal: controller.signal });
+    const aborted = await f.execute("lsp_servers", {}, agent, controller.signal);
     expect(aborted).toMatchObject({ isError: true, error: {
       message: "tool call aborted before dispatch", info: { code: "ABORTED_BEFORE_DISPATCH" },
     } });

@@ -57,7 +57,7 @@ import type {} from "@deepseek-ai/dsh-session";
 import type {} from "@deepseek-ai/dsh-tools";
 import { createSubLogger } from "../../../../logger.ts";
 import type { IHookProvider } from "../../../ports/hook-provider.ts";
-import type { DshCordisContext } from "./event-bridge.ts";
+import type { DshCordisContext, DshEventName } from "./event-bridge.ts";
 
 // ── Payload vocabulary ───────────────────────────────────────────────────────
 
@@ -206,7 +206,7 @@ export class DshHookProvider implements IHookProvider {
     // against the cordis event vocabulary (augmented by the type-only service imports at the
     // top of this module): a name the host does not declare fails `tsc` instead of silently
     // never firing.
-    const mappings: Array<{ dshEvent: keyof Events; kind: DshHookKind }> = [
+    const mappings: Array<{ dshEvent: DshEventName; kind: DshHookKind }> = [
       // tool-before → tools/pre-execute (allow/deny/ask waterfall, §3.5)
       { dshEvent: "tools/pre-execute", kind: "tool-before" },
       // tool-after → tools/post-execute (accept/replace/block gate, §3.5)
@@ -222,7 +222,7 @@ export class DshHookProvider implements IHookProvider {
     // the waterfall so the framework's `decision.kind` read throws
     // ("Cannot read properties of undefined (reading 'kind')") on EVERY tool
     // call. `tools/result` (emit) and `session/event` have no `next`.
-    const waterfallEvents = new Set<keyof Events>([
+    const waterfallEvents = new Set<DshEventName>([
       "tools/pre-execute",
       "tools/post-execute",
     ]);

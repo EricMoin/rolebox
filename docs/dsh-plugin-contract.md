@@ -2,8 +2,8 @@
 
 ## Current 0.2.x compatibility
 
-The runtime is verified against both the installed `0.2.1-rc.3` packages and
-a built `0.2.2-rc.1` source checkout. Source hosts have changed several
+The runtime is verified against the installed `0.2.2-rc.5` packages (Cordis
+`4.1.0`) and a built source checkout. Source hosts have changed several
 extension points, so the adapter supports both APIs:
 
 - Published rc3 reads activation task options from `spec.request`; current
@@ -16,7 +16,11 @@ extension points, so the adapter supports both APIs:
   parent. Nested descendants and diagnostic rows cannot establish an execution
   binding; missing, ambiguous or unreadable matches remain `unknown`.
 - Published rc3 exposes `ctx.tools.presentAs("native")` and includes `tools`
-  in the `system-prompt/assemble` waterfall.
+  in the `system-prompt/assemble` waterfall. `0.2.2-rc.5` removes that
+  presentation call, rejects the old tools-service `mode` option and takes
+  complete tool batches through an executor plugin. Rolebox treats
+  `presentAs` as optional, mounts no host executor itself, and invokes tools
+  through the host's pipeline.
 - Hosts with `ctx.tools.setExecutor` use a scoped executor. Their assembly waterfall
   carries text presentation only; provider-owned tool schemas are assembled
   separately. Each graph worker selects the host's native executor and filters
@@ -93,8 +97,9 @@ for changes to the model-facing tools and guidance.
 
 The source check in §9 covers the registry, Loader and Cordis service-read hook.
 It passed on DSH `0.2.1-alpha.3`, `0.2.1-rc.3` and `0.2.3-alpha.2`.
-The runtime contract was exercised on `0.2.3-alpha.2` and the Web picker on
-DSH Desktop `0.2.2-rc.5`.
+The SDK graph smoke runs against the installed `0.2.2-rc.5` packages;
+the runtime contract and Web picker were also exercised on DSH Desktop
+`0.2.2-rc.5`.
 The runtime contract test uses the actual Web registry, native
 preset declaration and Cordis Loader from a built public
 [DeepSeek Harness checkout](https://github.com/deepseek-ai/deepseek-harness).

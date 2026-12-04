@@ -50,6 +50,7 @@ function makeToolContext(overrides: {
     id: "call_1" as ToolContext["id"],
     signal: overrides.signal ?? new AbortController().signal,
     progress: overrides.progress ?? (async () => {}),
+    tool: {} as ToolContext["tool"],
   };
 }
 

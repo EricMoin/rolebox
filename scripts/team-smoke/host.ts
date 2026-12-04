@@ -22,7 +22,7 @@ const corePackages = [
   "dsh-subagent", "dsh-skill", "dsh-fs-sandbox", "dsh-working-directory",
   "dsh-sandbox-local", "dsh-sandbox-policy", "dsh-subprocess-local",
   "dsh-bash-sandbox", "dsh-shell-env", "dsh-tool-bash",
-  "dsh-tools", "dsh-agent-loop", "dsh-subagent-spawn-in-process", "dsh-tool-skill",
+  "dsh-tools", "dsh-tool-executor-native", "dsh-agent-loop", "dsh-subagent-spawn-in-process", "dsh-tool-skill",
   "dsh-fs-observation-policy", "dsh-tool-fs", "dsh-credentials-local", "dsh-launch-environment",
 ] as const;
 
@@ -175,6 +175,9 @@ export async function createSmokeHost(options: SmokeHostOptions): Promise<SmokeH
   }
   const modules = new Map(await Promise.all(names.map(async name => [name, await import(pathToFileURL(modulePath(name)).href)] as const)));
   const ctx = new (modules.get("@deepseek-ai/cordis")!.Context)() as Context;
+  ctx.provide("loader", {
+    import: (name: string) => import(pathToFileURL(modulePath(name)).href),
+  });
   const fibers: Array<{ await(): Promise<unknown>; dispose(): void | Promise<void> }> = [];
   let disposed = false;
   const dispose = async (): Promise<void> => {
@@ -222,7 +225,8 @@ export async function createSmokeHost(options: SmokeHostOptions): Promise<SmokeH
     mount("dsh-bash-sandbox", { cwd: workspace });
     mount("dsh-shell-env", { dshHome });
     mount("dsh-tool-bash", { enableRunInBackground: false, promoteOnTimeout: false });
-    mount("dsh-tools", { mode: "native" });
+    mount("dsh-tools");
+    mount("dsh-tool-executor-native");
     mount("dsh-fs-observation-policy");
     mount("dsh-tool-fs");
     mount("dsh-agent-loop", { agents: [], maxParallelToolCalls: 1 });

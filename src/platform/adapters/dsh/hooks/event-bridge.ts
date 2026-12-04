@@ -57,16 +57,16 @@ import type {
  * Only `on` / `emit` are required — the two event operations the bridge uses
  * (cordis `Context` proxies both to its `EventsService`; see
  * `dsh-plugin-contract.md` §2.5). `on` returns a disposer, matching cordis.
- *
- * The event name stays `string` on purpose: this is the generic bus surface, which must
- * accept any structural host ctx. Vocabulary narrowing belongs at the call sites — here via
- * {@link DSH_SESSION_EVENTS} and in hook-provider.ts via its `keyof Events` mapping table.
+ * `Events` has a symbol index for internal events, so string bus names are
+ * extracted from its key space instead of accepting any arbitrary string.
  */
+export type DshEventName = Extract<keyof Events, string>;
+
 export interface DshCordisContext {
   /** Subscribe to a cordis/dsh event. Returns an unsubscribe disposer. */
-  on(event: string, listener: (...args: unknown[]) => void): (() => void) | void;
+  on(event: DshEventName, listener: (...args: unknown[]) => void): (() => void) | void;
   /** Emit a cordis/dsh event. */
-  emit(event: string, ...args: unknown[]): void;
+  emit(event: DshEventName, ...args: unknown[]): void;
 }
 
 // ── dsh-to-canonical event type mapping ──────────────────────────────────────
@@ -457,7 +457,7 @@ export class DshEventBridge implements IEventBridge {
    */
   private register(
     ctx: DshCordisContext,
-    dshEvent: string,
+    dshEvent: DshEventName,
     describe: (...args: unknown[]) => { type?: string; properties: Record<string, unknown> },
   ): void {
     const disposer = ctx.on(dshEvent, (...args) => {

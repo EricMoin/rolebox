@@ -10,6 +10,7 @@ import SessionStore, { type SessionEvent, type SessionHeader } from "@deepseek-a
 import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { DshTeamSessionAdapter, type DshTeamAgentOptions, type DshTeamAgents } from "../../../../../src/platform/adapters/dsh/session/team-session.ts";
 import type { DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
 
@@ -83,6 +84,7 @@ async function fixture() {
     const fiber = await ctx.plugin(plugin as never, {} as never);
     cleanups.push(() => fiber.dispose());
   }
+  cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
   const bound = new Map<string, string>();
   const published: string[] = [];
   let agentOptions: DshTeamAgentOptions = { provider: "example-provider", model: "example-model" };

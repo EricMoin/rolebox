@@ -3,6 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import type { ToolCallId } from "@deepseek-ai/dsh-llm";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime, { type ToolDefinition } from "@deepseek-ai/dsh-tools";
+import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
 import { DshToolFactory } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import { defineTool } from "../../../../../src/platform/ports/tool-factory.ts";
 import { createInteractiveTerminalTool } from "../../../../../src/terminal/interactive-terminal-tool.ts";
@@ -18,6 +19,7 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
       const fiber = await ctx.plugin(plugin, {});
       cleanups.push(() => fiber.dispose());
     }
+    cleanups.push(ctx.tools.setExecutor(new NativeToolExecutor(ctx)));
   });
 
   afterEach(async () => {
@@ -29,6 +31,19 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     const def = compiled as ToolDefinition;
     cleanups.push(ctx.tools.register(def));
     return def;
+  }
+
+  let sequence = 0;
+  async function callTool(name: string, args: Record<string, unknown>, id = `call-${++sequence}`) {
+    const batch = await ctx.tools.execute({
+      calls: [{
+        type: "tool-call", id: id as ToolCallId, name, arguments: JSON.stringify(args),
+      }],
+      signal: new AbortController().signal,
+    });
+    const result = batch.results[0]?.result;
+    if (!result) throw new Error(`Tool ${name} returned no result`);
+    return result;
   }
 
   it.each(["interactive_terminal", "web_fetch"])(
@@ -43,12 +58,7 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
       });
       const def = register(compiled[name]);
 
-      const result = await ctx.tools.execute({
-        name,
-        callId: "call-plain" as ToolCallId,
-        arguments: {},
-        signal: new AbortController().signal,
-      });
+      const result = await callTool(name, {});
 
       expect(result).toMatchObject({
         isError: false,
@@ -67,12 +77,7 @@ describe("DSH presentation metadata with the installed tool runtime", () => {
     const def = register(compiled.interactive_terminal);
 
     // Without an agent, the adapter uses callId as the terminal owner.
-    const call = (args: Record<string, unknown>) => ctx.tools.execute({
-      name: "interactive_terminal",
-      callId: "terminal-owner" as ToolCallId,
-      arguments: args,
-      signal: new AbortController().signal,
-    });
+    const call = (args: Record<string, unknown>) => callTool("interactive_terminal", args, "terminal-owner");
     const opened = await call({
       action: "open",
       reuse_key: "echo",

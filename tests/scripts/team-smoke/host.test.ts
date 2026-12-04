@@ -114,15 +114,23 @@ describe("team smoke host with installed DSH services", () => {
       profileConfigPaths: layers(base.replace("provider: example-provider", "provider: deepseek-official")) });
     try {
       expect(await host.ctx.fs.readText(await host.ctx.fs.resolve("fixture.txt"))).toBe("workspace fixture");
-      const result = await host.ctx.tools.execute({ name: "bash", arguments: {
-        description: "Write the workspace fixture", command: "printf success > result.txt", timeoutMs: 10_000 },
-        callId: "workspace-write" as ToolCallId, signal: new AbortController().signal });
+      const batch = await host.ctx.tools.execute({
+        calls: [{ type: "tool-call", id: "workspace-write" as ToolCallId, name: "bash", arguments: JSON.stringify({
+          description: "Write the workspace fixture", command: "printf success > result.txt", timeoutMs: 10_000,
+        }) }],
+        signal: new AbortController().signal,
+      });
+      const result = batch.results[0]!.result;
       expect(result.isError).toBe(false);
       expect(result.value).toMatchObject({ kind: "foreground", cwd: workspace, exitCode: 0 });
       expect(readFileSync(join(workspace, "result.txt"), "utf8")).toBe("success");
-      const denied = await host.ctx.tools.execute({ name: "bash", arguments: {
-        description: "Probe the host sandbox boundary", command: "printf forbidden > ../roles/protected.txt", timeoutMs: 10_000 },
-        callId: "boundary-probe" as ToolCallId, signal: new AbortController().signal });
+      const deniedBatch = await host.ctx.tools.execute({
+        calls: [{ type: "tool-call", id: "boundary-probe" as ToolCallId, name: "bash", arguments: JSON.stringify({
+          description: "Probe the host sandbox boundary", command: "printf forbidden > ../roles/protected.txt", timeoutMs: 10_000,
+        }) }],
+        signal: new AbortController().signal,
+      });
+      const denied = deniedBatch.results[0]!.result;
       expect(denied.value).toMatchObject({ kind: "foreground", cwd: workspace, exitCode: expect.any(Number) });
       expect(denied.value).not.toMatchObject({ exitCode: 0 });
       await expect(host.ctx.fs.writeText(await host.ctx.fs.resolve("../roles/protected.txt"), "forbidden")).rejects.toThrow();

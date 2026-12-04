@@ -90,7 +90,7 @@ export async function apply(ctx, config) {
         const child = await ctx.agents.create({ sessionId: `child-${randomUUID()}`,
           parentAgent: ctx.agents.get(options.sessionId), meta: { cwd: process.cwd(), parentSession: options.sessionId },
           agentOptions: { provider: "example-provider", model: "scripted" },
-          setup: scope => { scope.tools.presentAs("native"); },
+          setup: scope => { scope.tools.presentAs?.("native"); },
         });
         child.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Complete the child fixture." }] });
         try { await child.agent.whenIdle(); }

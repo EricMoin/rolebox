@@ -123,8 +123,11 @@ export async function runTeamSmokeAudit(directory: string): Promise<TeamSmokeIso
     const invoke = async (name: string, args: Record<string, unknown>, agent: AgentHandle["agent"]) => {
       const actual = ctx.tools.get(name) ? name : `rb_${name}`;
       assert.ok(ctx.tools.get(actual), "A required registered audit tool is missing");
-      const result = await bounded(ctx.tools.execute({ name: actual, arguments: args, agent,
-        callId: randomUUID() as ToolCallId, signal: AbortSignal.timeout(15_000) }), name);
+      const batch = await bounded(ctx.tools.execute({
+        calls: [{ type: "tool-call", id: randomUUID() as ToolCallId, name: actual, arguments: JSON.stringify(args) }],
+        agent, signal: AbortSignal.timeout(15_000),
+      }), name);
+      const result = batch.results[0]!.result;
       const text = result.content.filter(block => block.type === "text").map(block => block.text).join("\n");
       diagnostic({ stage, name, caller: agent.id, args, result });
       assert.equal(report.modelRequests, 0, "An audit probe tried to contact a model");

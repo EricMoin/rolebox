@@ -151,7 +151,7 @@ Host packages — `@opencode-ai/*`, `@deepseek-ai/*`, `@earendil-works/*` — ar
 
 ```sh
 npm run update:hosts            # bump pins, reinstall, typecheck, vocabulary guards
-npm run update:hosts --dry-run  # print the edits, touch nothing
+npm run update:hosts -- --dry-run  # print the edits, touch nothing
 ```
 
 Releases are manual — there is no tag-triggered publish workflow.

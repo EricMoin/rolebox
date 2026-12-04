@@ -52,6 +52,9 @@ export interface DshTeamAgent {
   readonly id: string;
   readonly session: DshSessionLike;
   readonly status: "idle" | "running";
+  readonly model?: {
+    select(selection: { provider: string; model: string; reasoningEffort?: string }): void;
+  };
   readonly ctx?: NonNullable<DshWorkerAgent["ctx"]> & {
     on?(event: "agent/request", listener: (payload: unknown, next: () => Promise<DshTeamAgentOptions>) => Promise<DshTeamAgentOptions>): () => void;
   };
@@ -342,15 +345,31 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       if (!changed) return resident;
       if (resident.status !== "idle") throw new Error("DSH team member must be idle before changing its model");
       if (!this.handles.has(id)) throw new Error("DSH team session handle is not owned by this adapter");
+      if (typeof resident.model?.select === "function") {
+        resident.model.select({
+          provider: agentOptions.provider!,
+          model: agentOptions.model!,
+          ...(agentOptions.reasoningEffort === undefined ? {} : { reasoningEffort: agentOptions.reasoningEffort }),
+        });
+      }
       let current = this.requestOptions.get(id);
       if (!current || current.agent !== resident) {
-        if (!resident.ctx?.on) throw new Error("DSH host cannot update a resident member's model");
+        if (!resident.ctx?.on && typeof resident.model?.select !== "function") {
+          throw new Error("DSH host cannot update a resident member's model");
+        }
         const override: { agent: DshTeamAgent; options?: DshTeamAgentOptions } = { agent: resident };
-        // The driver reuses logged request config; this hook preserves its inbox while switching models.
-        resident.ctx.on("agent/request", async (_payload, next) => {
+        // The driver reuses logged request config. Model selection fixes the
+        // route; this hook updates sampling controls without losing the inbox.
+        resident.ctx?.on?.("agent/request", async (_payload, next) => {
           const proposed = await next();
           const selected = override.options;
           if (!selected) return proposed;
+          if (typeof resident.model?.select === "function") {
+            const updated = { ...proposed };
+            if (selected.maxTokens === undefined) delete updated.maxTokens;
+            else updated.maxTokens = selected.maxTokens;
+            return updated;
+          }
           const updated = { ...proposed, ...selected };
           if (selected.reasoningEffort === undefined) delete updated.reasoningEffort;
           if (selected.maxTokens === undefined) delete updated.maxTokens;

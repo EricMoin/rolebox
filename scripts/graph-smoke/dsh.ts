@@ -321,7 +321,7 @@ subagents:
   };
   let dispose = await mountRolebox();
   const parentOptions = {
-    setup: async (scope: any) => { if (profile) await ctx.agentPresets.mount(scope, "smoke"); else scope.tools.presentAs("native"); },
+    setup: async (scope: any) => { if (profile) await ctx.agentPresets.mount(scope, "smoke"); else scope.tools.presentAs?.("native"); },
     agentOptions: { provider: "example-provider", model: "deterministic" },
   };
   const handle = restoreRoot

@@ -112,9 +112,13 @@ async function worker() {
   let requests = 0;
   let checkpointing = false;
   const ownerId = "team-live-owner" as SessionId;
-  const call = async (name: string, parameters: unknown, agent: any) => ctx.tools.execute({
-    name, arguments: parameters, agent, callId: randomUUID() as ToolCallId, signal: new AbortController().signal,
-  });
+  const call = async (name: string, parameters: unknown, agent: any) => {
+    const batch = await ctx.tools.execute({
+      calls: [{ type: "tool-call", id: randomUUID() as ToolCallId, name, arguments: JSON.stringify(parameters) }],
+      agent, signal: new AbortController().signal,
+    });
+    return batch.results[0]!.result;
+  };
   try {
     ctx.on("llm/stream", async function* (options: any, next: () => AsyncIterable<any>) {
       if (++requests > modelRequestLimit) throw new Error("Live verification request budget exhausted");
