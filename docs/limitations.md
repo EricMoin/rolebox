@@ -166,7 +166,7 @@ Operating-system permissions and these platform limits still apply.
   must be committed through the host attachment service, and with no attachment
   service wired the model gets the text line plus the saved path under
   `.rolebox/computer/` instead of an image.
-- **Registration is host-side.** dsh, Pi, Codex and Antigravity register the 13 tools
+- **Registration is host-side.** dsh, Pi, Codex and Antigravity register the 14 tools
   themselves (`src/entries/dsh.ts:2237-2246`, `src/entries/pi.ts:1244`,
   `src/entries/codex.ts:138`, `src/entries/antigravity.ts:182`); the two opencode entries enforce the gate and the
   explicit role restrictions as agent-config tool rules

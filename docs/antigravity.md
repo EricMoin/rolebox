@@ -125,8 +125,8 @@ The server entry is `rolebox mcp --harness antigravity` (or
 `node dist/entries/antigravity.js`, exported as `rolebox/antigravity`).
 
 It registers 33 base tools — the 30 Codex-equivalent base tools plus `role_list`,
-`role_current`, and `role_switch` — and up to 70 tools when both gated
-`computer_*` (13) and `browse_*` (24) families are enabled.
+`role_current`, and `role_switch` — and up to 71 tools when both gated
+`computer_*` (14) and `browse_*` (24) families are enabled.
 
 ## Sessions and graph execution
 

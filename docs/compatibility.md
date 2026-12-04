@@ -81,7 +81,7 @@ plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`
 `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), in-session role switching
 (`role_list`, `role_current`, `role_switch`), session tools over `ConversationService`
 and local `transcript.jsonl` files, and declared-graph execution (`graph_*` including
-`graph_wait`). It registers 33 base tools, or 70 with both gated desktop and browser
+`graph_wait`). It registers 33 base tools, or 71 with both gated desktop and browser
 families.
 
 On Antigravity, roles load from `{cwd}/rolebox` when present, else
@@ -159,7 +159,7 @@ The parity matrix below is the tool surface shared with the 1.x entry; the diffe
 | lsp_* (32 tools) | ✓ | ✓ | — (not exposed) | — (not exposed) |
 | function_graph / skill_compose / context_assemble | ✓ | ✓ | — (not exposed) | — (not exposed) |
 | asset_hot_reload | ✓ | — (opencode-only) | — (opencode-only) | — (opencode-only) |
-| [computer_* (13 tools)](computer-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (default on) | ✓ (default on) | ✓ (default on) |
+| [computer_* (14 tools)](computer-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (default on) | ✓ (default on) | ✓ (default on) |
 | [browse_* (24 tools)](browser-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (when the browseUse gate is on) | ✓ (when the browseUse gate is on) | ✓ (when the browseUse gate is on) |
 | dispatch_* / loop_* | — (withheld) | — (withheld) | — (not exposed) | — (not exposed) |
 | task_retry | — (withheld) | — (withheld) | — (withheld) | — (withheld) |

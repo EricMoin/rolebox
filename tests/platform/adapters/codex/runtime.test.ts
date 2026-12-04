@@ -102,8 +102,8 @@ describe("Codex MCP runtime integration", () => {
   it("adds both optional tool families without replacing the runtime tools", async () => {
     const harness = await boot({ computerUse: true, browseUse: true });
     const listed = (await harness.request("tools/list")).tools!;
-    expect(listed).toHaveLength(67);
-    expect(listed.filter(tool => tool.name.startsWith("computer_"))).toHaveLength(13);
+    expect(listed).toHaveLength(68);
+    expect(listed.filter(tool => tool.name.startsWith("computer_"))).toHaveLength(14);
     expect(listed.filter(tool => tool.name.startsWith("browse_"))).toHaveLength(24);
   });
 

@@ -15,7 +15,7 @@ click depends on the desktop state and the visible window. `computer_*` remains
 the tool for the native desktop — application windows, the menu bar, dialogs and
 anything with no DOM.
 
-DSH, Pi and Codex expose the family by default. No global configuration or
+DSH, Pi, Codex and Antigravity expose the family by default. No global configuration or
 role YAML opt-in is required. Neither OpenCode entry registers the family. See
 [compatibility](compatibility.md#computer-use) for host support.
 
@@ -28,9 +28,9 @@ request. The user approves the OS dialog. A request is not proof of approval;
 check the resulting input and screen-capture statuses before retrying.
 
 DSH and Pi inject a **Computer use workflow** for the tools actually available
-to the current role or worker. Codex supplies the same guidance through MCP
-initialization instructions. It covers when desktop interaction is useful,
-how to request permission, and how to verify an action against a fresh image.
+to the current role or worker. Codex and Antigravity supply the same guidance
+through MCP initialization instructions. It covers when desktop interaction is
+useful, how to request permission, and how to verify an action against a fresh image.
 
 To disable the family, explicitly set `computerUse: false` in the host option,
 the global rolebox config (`~/.config/rolebox/config.yaml`), or the project's
@@ -89,9 +89,11 @@ roles additionally apply their rolebox tool restrictions per call.
 5. Perform one action and inspect a fresh screenshot to verify the result.
    Scrolling, focus changes and dragging can invalidate earlier coordinates.
 
-All real operations are serialized within one host process. This prevents
-rolebox calls in that process from interleaving, but does not lock out a person,
-another application or another host process. Delivered input has no rollback.
+Host desktop operations are serialized within one host process. Each virtual
+display session has its own queue, so it does not serialize against the host
+desktop or another virtual session. Serialization prevents rolebox calls in one
+scope from interleaving, but does not lock out a person, another application or
+another host process. Delivered input has no rollback.
 
 ## Tools and arguments
 
@@ -106,8 +108,8 @@ terminating the host cannot guarantee release.
 | --- | --- | --- |
 | `computer_status` | None | Diagnose operations, helpers and input permission without capturing or sending input |
 | `computer_permissions` | `request?` | Probe input and capture permissions; optionally request missing OS grants |
-| `computer_windows` | `app?` | List visible windows and the IDs used by capture/focus |
-| `computer_displays` | None | Return JSON display IDs, bounds, scale and primary flag |
+| `computer_windows` | `app?`, `session_id?` | List visible windows and the IDs used by capture/focus |
+| `computer_displays` | `session_id?` | Return JSON display IDs, bounds, scale and primary flag |
 | `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?`, `delivery?`, `session_id?` | Capture a PNG and return an image attachment (supports unoccluded background window capture and virtual sessions) |
 | `computer_record` | `action`, `window_id?`, `region?`, `display?`, `delivery?`, `session_id?`, `fps?`, `max_duration_ms?` | Start, inspect or stop an MP4 recording with a step timeline and local HTML replay (supports background window capture and virtual sessions) |
 | `computer_virtual` | `action`, `kind?`, `session_id?`, `width?`, `height?`, `host?`, `port?`, `password_env?`, `command?`, `args?` | Start, inspect, launch apps into (Xvfb), or stop isolated off-screen virtual display sessions (`xvfb` on Linux, `vnc` cross-platform) |
