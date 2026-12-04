@@ -109,7 +109,7 @@ Use `browse_record` and `computer_record` with `action: start`, `status` or `sto
 to record AI tool use as an MP4 plus a synchronized JSONL timeline and local HTML
 replay. These tools inherit their family's global/project/host gate, role tool
 rules and worker grants; there is no separate recording config or `role.yaml`
-field. DSH, Pi and Codex expose them when the corresponding family is registered;
+field. DSH, Pi, Codex and Antigravity expose them when the corresponding family is registered;
 the OpenCode entries do not register either family. Restart the host after
 updating rolebox to load the schemas.
 
@@ -193,6 +193,14 @@ current host session and plugin process. The default idle timeout is ten
 minutes and can be set at creation with `idle_timeout_ms`.
 
 ## Hooks and recovery
+
+Antigravity installs native command lifecycle hooks (`SessionStart`, `PreInvocation`,
+`PreToolUse`, `PostToolUse`, `Stop`) via `<antigravity-config>/plugins/rolebox/hooks.json`.
+`SessionStart` activates project `defaultRole`, `PreInvocation` injects prompts after
+`role_switch`, `PreToolUse` enforces active role denials (returning `{}` on allowed calls so
+Antigravity's native permission prompts remain unchanged), `PostToolUse` updates transcript
+metadata, and `Stop` checks one-shot pending continuations when `continuationActive` is false.
+PluginCore hot reload, extensions, recovery engine, and TUI are not installed on Antigravity.
 
 Codex's app-server adapter observes events only for managed worker threads. It does
 not install rolebox's `chat.message`, native tool-interception or idle hooks into
@@ -579,7 +587,7 @@ of an ordinary configuration task; explain this limitation if the user needs it.
 
 ## LSP
 
-OpenCode, Pi and DSH expose the same 32 `lsp_*` tools. The Codex integration does
+OpenCode, Pi and DSH expose the same 32 `lsp_*` tools. The Codex and Antigravity integrations do
 not expose this family. Rolebox selects the server by file extension and starts
 it on the first file operation; the server reads the workspace's project
 configuration. Servers are not installed automatically. Put the relevant

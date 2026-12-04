@@ -195,7 +195,9 @@ export async function sync(target: string, relink = false): Promise<void> {
   const availableModels = scanModelsForTarget(target, {
     projectDir: process.cwd(),
   });
-  const knownModelIds = availableModels.map((m) => m.id);
+  const knownModelIds = availableModels.flatMap((m) =>
+    !m.id.includes("/") && m.provider ? [m.id, `${m.provider}/${m.id}`] : [m.id],
+  );
 
   // Scan each synced role for placeholder models
   const rolesWithPlaceholders: { role: string; entries: RoleModelEntry[] }[] = [];
@@ -225,12 +227,12 @@ export async function sync(target: string, relink = false): Promise<void> {
 export default defineCommand({
   meta: {
     name: "sync",
-    description: "Deploy roles to target tool (opencode | pi | dsh | codex)",
+    description: "Deploy roles to target tool (opencode | pi | dsh | codex | antigravity)",
   },
   args: {
     target: {
       type: "positional",
-      description: "Sync target: opencode, pi, dsh, or codex (default: opencode)",
+      description: "Sync target: opencode, pi, dsh, codex, or antigravity (default: opencode)",
       default: SyncTarget.Opencode,
     },
     relink: {

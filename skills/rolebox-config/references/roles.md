@@ -214,6 +214,21 @@ apply to rolebox's own tools, including browser/desktop tools, independently of
 global registration gates. A graph worker's dedicated `graph_submit_outcome`
 channel remains available; it does not grant graph control or recursive dispatch.
 
+## Antigravity role mapping
+
+`rolebox sync antigravity` exports public top-level roles as native Antigravity custom agents
+at `<antigravity-config>/plugins/rolebox/agents/rolebox--<role-id>.md` (workspace `rolebox/`
+trees export to `<workspace>/.agents/agents/`). Each file carries YAML frontmatter with `name`,
+`description`, `subagent: true`, `mainAgent` (`false` only for `mode: subagent`), optional
+`model` tier (`inherit`, `flash_lite`, `flash`, `pro`; an `antigravity/` prefix is stripped),
+and an explicit `tools` list mapped to Antigravity's native tools (`read_file`, `edit_file`,
+`write_file`, `run_command`, `manage_task`, `search_web`). Unrecognized model values and
+sampling fields (`temperature`, `top_p`) are omitted with warnings.
+
+In-session role switching uses `role_list`, `role_current`, and `role_switch`. The `PreToolUse`
+hook and MCP server enforce the active role's `permission.deny` and `tools` rules across native
+and MCP tools. Private nested children stay scoped `graph_declare` targets for their owning role.
+
 ## Memory
 
 ```yaml

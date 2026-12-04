@@ -34,6 +34,7 @@ export {
   piCapabilities,
   dshCapabilities,
   codexCapabilities,
+  antigravityCapabilities,
   minimalCapabilities,
 } from "./capabilities.ts";
 export { resolvePlatformCapabilities } from "./registry.ts";

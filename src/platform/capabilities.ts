@@ -128,6 +128,32 @@ export function codexCapabilities(): PlatformCapabilities {
 }
 
 /**
+ * Capabilities for the Antigravity platform.
+ *
+ * Antigravity integrates through a native plugin bundle (MCP server, lifecycle
+ * hooks, custom agent Markdown files, skills and rules) plus the local
+ * `ConversationService` Connect API for session listing, status, creation and
+ * declared-graph workers. `ConversationService` does not expose a native fork
+ * or abort RPC, and MCP/hooks have no streaming event bus, so those three flags
+ * stay `false`. In-session role switching is supported via `role_switch` and
+ * the `SessionStart` / `PreInvocation` / `PreToolUse` lifecycle hooks.
+ */
+export function antigravityCapabilities(): PlatformCapabilities {
+  return {
+    platformId: "antigravity",
+    hasBackgroundTasks: true,
+    hasSessionFork: false,
+    hasSessionCreate: true,
+    hasSessionAbort: false,
+    hasAgentFileSync: true,
+    hasMultiStepTools: true,
+    hasEventStream: false,
+    hasSessionStatus: true,
+    hasRoleSwitch: true,
+  };
+}
+
+/**
  * Capabilities declared for the opencode **v2** plugin surface
  * (`@opencode/plugin@2.0.18`, consumed by `src/entries/opencode2.ts`).
  *

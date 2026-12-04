@@ -119,3 +119,33 @@ export function codexPlatformPaths(): PlatformPaths {
     skillsDir: join(codexHome, "skills"),
   };
 }
+
+/**
+ * Returns platform paths for the Antigravity platform.
+ *
+ * Antigravity discovers global customizations under `~/.gemini/config` (plugins,
+ * skills, agents, rules, hooks and MCP servers). Setting a non-blank
+ * `$ANTIGRAVITY_CONFIG_DIR` redirects that root; a blank value is treated as
+ * unset.
+ *
+ * - `configDir`: `$ANTIGRAVITY_CONFIG_DIR` or `~/.gemini/config`
+ * - `agentsDir`: `{configDir}/agents`
+ * - `skillsDir`: `{configDir}/skills`
+ * - `extensionsDir`: `{configDir}/plugins`
+ *
+ * Antigravity stores conversation transcripts under product-specific
+ * `~/.gemini/antigravity*` directories rather than inside `configDir`, so
+ * `sessionsDir` is omitted.
+ */
+export function antigravityPlatformPaths(): PlatformPaths {
+  const configDir = process.env.ANTIGRAVITY_CONFIG_DIR?.trim()
+    ? process.env.ANTIGRAVITY_CONFIG_DIR
+    : join(os.homedir(), ".gemini", "config");
+  return {
+    platformId: "antigravity",
+    configDir,
+    agentsDir: join(configDir, "agents"),
+    skillsDir: join(configDir, "skills"),
+    extensionsDir: join(configDir, "plugins"),
+  };
+}

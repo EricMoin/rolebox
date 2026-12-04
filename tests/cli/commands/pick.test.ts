@@ -93,6 +93,7 @@ beforeEach(() => {
   process.env.PI_CODING_AGENT_DIR = join(tmpConfigDir, "pi-agent");
   process.env.DSH_HOME = join(tmpConfigDir, "dsh-home");
   process.env.CODEX_HOME = join(tmpConfigDir, "codex-home");
+  process.env.ANTIGRAVITY_CONFIG_DIR = join(tmpConfigDir, "antigravity-config");
 
   // Simulate a TTY so the interactive flows pass the stdin guard.
   Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });

@@ -22,7 +22,8 @@ function infoTargetBase(target: string): string {
   if (target === "pi") return join(xdg, "pi-agent");
   if (target === "dsh") return join(xdg, "dsh");
   if (target === "codex") return join(xdg, "codex");
-  throw new Error(`Unknown sync target: "${target}". Supported targets: opencode, pi, dsh, codex`);
+  if (target === "antigravity") return join(xdg, "antigravity");
+  throw new Error(`Unknown sync target: "${target}". Supported targets: opencode, pi, dsh, codex, antigravity`);
 }
 
 vi.doMock("../../../src/cli/paths", () => createPathsMockPayload({

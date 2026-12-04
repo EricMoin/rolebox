@@ -199,6 +199,21 @@ submission instead of inventing shell or file wrapper APIs.
 For those explicit node-level settings, preload names must exist in the
 profile and be granted to the worker. A missing or denied name prevents startup.
 
+### Antigravity execution
+
+Antigravity registers `graph_declare`, `graph_submit_outcome`, `graph_wait`, `graph_status`,
+`graph_audit`, and `graph_control` over the shared graph application. Public roles and direct
+private children of the active role are valid node targets; deeper private descendants have no
+recursive dispatch path.
+
+`graph_declare` requires `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` so worker
+conversations can launch via `ConversationService/CreateConversation`. Workers poll
+`GetConversation` until `RUN_STATE_IDLE` and settle explicit outcomes with
+`graph_submit_outcome`. Use `graph_wait` to await run completion or attention. Only native tool
+presentation is supported; node token/cost ceilings are refused (execution-count budgets and
+`timeout_ms` are supported). Because `ConversationService` has no abort RPC, `graph_control`
+cancellation reports `unsupported` for already-running worker conversations.
+
 ### Codex execution
 
 Codex registers `graph_declare`, `graph_submit_outcome`, `graph_wait`, `graph_status`,
@@ -282,9 +297,8 @@ intermediate node completion keeps waiting.
 retries; supply it to wait for a specific archived run. `timeout_ms` accepts integers
 from `1` to `540000`, default `540000`. On `status: "timeout"`, call `graph_wait`
 again with the returned graph/run IDs. `include_output` defaults to `true`; set it
-to `false` to omit accepted data. Node prompts are omitted. Only the session that
-declared the graph may wait, and graph workers are refused. This wait tool is
-currently registered on Codex only; other hosts retain their notification workflow.
+to `false` to omit accepted data. Node prompts are omitted. Only the session that declared the graph may wait, and graph workers are refused.
+This wait tool is registered on Codex and Antigravity; other hosts retain their notification workflow.
 
 Cancellation stops waiting and returns `status: "cancelled"`; it does not cancel
 workers. Use `graph_control` for explicit lifecycle changes and `graph_status` for
@@ -378,7 +392,7 @@ started its turn. Restart DSH with the updated build to use the new responses.
 `team_create` accepts `max_turns` (1–100, default 40); a team has at most eight
 members and two in-flight deliveries. Failure pauses the team; resume preserves
 the consumed turn budget. The turn cap does not measure tokens or money. Team
-execution on OpenCode, Pi and Codex is not implemented by this integration.
+execution on OpenCode, Pi, Codex and Antigravity is not implemented by this integration.
 
 Team turns have no elapsed-time execution limit: a role may work for longer
 than 15 minutes. The scheduler checks live host activity and session ownership;

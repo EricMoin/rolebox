@@ -10,20 +10,25 @@ import type { PromptApi } from "../../src/cli/pick.ts";
 
 let tmpDir: string;
 let savedCodexHome: string | undefined;
+let savedAntigravityConfigDir: string | undefined;
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "rolebox-config-test-"));
   process.env.XDG_CONFIG_HOME = tmpDir;
-  // The platform registry includes codex, so registry-driven target sweeps must
-  // not resolve (or stat) a developer's real ~/.codex.
+  // The platform registry includes codex and antigravity, so registry-driven
+  // target sweeps must not resolve (or stat) a developer's real home dirs.
   savedCodexHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(tmpDir, "codex");
+  savedAntigravityConfigDir = process.env.ANTIGRAVITY_CONFIG_DIR;
+  process.env.ANTIGRAVITY_CONFIG_DIR = join(tmpDir, "antigravity");
 });
 
 afterEach(() => {
   delete process.env.XDG_CONFIG_HOME;
   if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = savedCodexHome;
+  if (savedAntigravityConfigDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
+  else process.env.ANTIGRAVITY_CONFIG_DIR = savedAntigravityConfigDir;
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -644,7 +649,7 @@ describe("config target menu (interactive)", () => {
     const target = await resolveConfigTarget({ interactive: true, prompts });
 
     expect(target).toBe("opencode");
-    expect(offeredTargets(select)).toEqual(["opencode", "pi", "dsh", "codex"]);
+    expect(offeredTargets(select)).toEqual(["opencode", "pi", "dsh", "codex", "antigravity"]);
   });
 
   it("(b) selecting pi resolves the role dir under the pi root", async () => {
@@ -685,7 +690,7 @@ describe("config target menu (interactive)", () => {
     const target = await resolveConfigTarget({ interactive: true, role: "ghost-role", prompts });
 
     expect(target).toBe("dsh");
-    expect(offeredTargets(select)).toEqual(["opencode", "pi", "dsh", "codex"]);
+    expect(offeredTargets(select)).toEqual(["opencode", "pi", "dsh", "codex", "antigravity"]);
   });
 
   it("(b3) run() with an explicit --target writes through that target's sync root", async () => {

@@ -24,22 +24,24 @@ let tmpDataDir: string;
 let savedPiDir: string | undefined;
 let savedDshHome: string | undefined;
 let savedCodexHome: string | undefined;
+let savedAntigravityConfigDir: string | undefined;
 
 beforeEach(() => {
   tmpConfigDir = mkdtempSync(join(tmpdir(), "rolebox-uninstall-config-"));
   tmpDataDir = mkdtempSync(join(tmpdir(), "rolebox-uninstall-data-"));
   process.env.XDG_CONFIG_HOME = tmpConfigDir;
   process.env.XDG_DATA_HOME = tmpDataDir;
-  // Isolate the pi / dsh / codex sync targets too — uninstall sweeps symlinks
+  // Isolate the pi / dsh / codex / antigravity sync targets too — uninstall sweeps symlinks
   // across ALL platform sync targets, and without these overrides it would
-  // touch the real ~/.pi/agent/rolebox, ~/.dsh/rolebox and ~/.codex/rolebox on
-  // the developer's machine.
+  // touch the real ~/.pi/agent/rolebox, ~/.dsh/rolebox, ~/.codex/rolebox, and ~/.gemini/config/rolebox.
   savedPiDir = process.env.PI_CODING_AGENT_DIR;
   savedDshHome = process.env.DSH_HOME;
   savedCodexHome = process.env.CODEX_HOME;
+  savedAntigravityConfigDir = process.env.ANTIGRAVITY_CONFIG_DIR;
   process.env.PI_CODING_AGENT_DIR = join(tmpConfigDir, "pi-agent");
   process.env.DSH_HOME = join(tmpConfigDir, "dsh-home");
   process.env.CODEX_HOME = join(tmpConfigDir, "codex-home");
+  process.env.ANTIGRAVITY_CONFIG_DIR = join(tmpConfigDir, "antigravity-config");
 });
 
 afterEach(() => {
@@ -51,6 +53,8 @@ afterEach(() => {
   else process.env.DSH_HOME = savedDshHome;
   if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = savedCodexHome;
+  if (savedAntigravityConfigDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
+  else process.env.ANTIGRAVITY_CONFIG_DIR = savedAntigravityConfigDir;
   rmSync(tmpConfigDir, { recursive: true, force: true });
   rmSync(tmpDataDir, { recursive: true, force: true });
 });
@@ -322,7 +326,7 @@ describe("uninstall symlink scoping", () => {
     const otherPath = await installRole("other-role", "my-registry", "1.0.0");
 
     const { getSyncTarget } = await import("../../../src/cli/paths.ts");
-    const targets = ["opencode", "pi", "dsh", "codex"] as const;
+    const targets = ["opencode", "pi", "dsh", "codex", "antigravity"] as const;
     for (const target of targets) {
       const targetDir = getSyncTarget(target);
       mkdirSync(targetDir, { recursive: true });

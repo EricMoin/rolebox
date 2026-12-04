@@ -27,6 +27,7 @@ import {
   piPlatformPaths,
   dshPlatformPaths,
   codexPlatformPaths,
+  antigravityPlatformPaths,
   type PlatformPaths,
 } from "./paths.ts";
 import { PLUGIN_ID } from "../constants.ts";
@@ -36,11 +37,14 @@ import {
   piCapabilities,
   dshCapabilities,
   codexCapabilities,
+  antigravityCapabilities,
   minimalCapabilities,
   type PlatformCapabilities,
 } from "./capabilities.ts";
 import { createSubLogger } from "../logger.ts";
 import { syncCodexTarget } from "./adapters/codex/installation/sync.ts";
+import { syncAntigravityTarget } from "./adapters/antigravity/installation/sync.ts";
+import { parseJsonc } from "../utils/jsonc.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -324,6 +328,104 @@ const codexDescriptor: PlatformDescriptor = {
   },
 };
 
+/**
+ * Inspect Antigravity's config directory for rolebox registration:
+ *   1. A valid plugin manifest at `<configDir>/plugins/rolebox/plugin.json`,
+ *      checking `<configDir>/config.json` to see if the user disabled it.
+ *   2. Otherwise a standalone `rolebox` server in `<configDir>/mcp_config.json`.
+ * Never writes or throws.
+ */
+function detectAntigravityRegistration(configDir: string): {
+  registered: boolean;
+  disabledByUser: boolean;
+  mechanism: string;
+} {
+  const pluginManifest = join(configDir, "plugins", PLUGIN_ID, "plugin.json");
+  if (existsSync(pluginManifest)) {
+    try {
+      const manifest = parseJsonc(readFileSync(pluginManifest, "utf-8"));
+      if (manifest !== null && typeof manifest === "object" && !Array.isArray(manifest)) {
+        const record = manifest as Record<string, unknown>;
+        let disabled = record.disabled === true;
+        const userConfigPath = join(configDir, "config.json");
+        if (existsSync(userConfigPath)) {
+          try {
+            const cfg = parseJsonc(readFileSync(userConfigPath, "utf-8")) as Record<string, unknown> | null;
+            const plugins = cfg && typeof cfg === "object" && !Array.isArray(cfg)
+              ? (cfg.plugins as Record<string, unknown> | undefined)
+              : undefined;
+            const entry = plugins && typeof plugins === "object" && !Array.isArray(plugins)
+              ? (plugins[PLUGIN_ID] as Record<string, unknown> | undefined)
+              : undefined;
+            if (entry && typeof entry === "object" && typeof entry.enabled === "boolean") {
+              disabled = !entry.enabled;
+            }
+          } catch {
+            // Unreadable user config.json does not hide a valid plugin manifest.
+          }
+        }
+        return {
+          registered: !disabled,
+          disabledByUser: disabled,
+          mechanism: "Plugin + MCP + Hooks",
+        };
+      }
+    } catch {
+      // Fall through to standalone mcp_config.json check.
+    }
+  }
+
+  const mcpConfigPath = join(configDir, "mcp_config.json");
+  if (existsSync(mcpConfigPath)) {
+    try {
+      const cfg = parseJsonc(readFileSync(mcpConfigPath, "utf-8")) as Record<string, unknown> | null;
+      const servers = cfg && typeof cfg === "object" && !Array.isArray(cfg)
+        ? (cfg.mcpServers as Record<string, unknown> | undefined)
+        : undefined;
+      if (servers && typeof servers === "object" && !Array.isArray(servers) && PLUGIN_ID in servers) {
+        const entry = servers[PLUGIN_ID] as Record<string, unknown> | undefined;
+        const disabled = entry !== null && typeof entry === "object" && entry.disabled === true;
+        return {
+          registered: !disabled,
+          disabledByUser: disabled,
+          mechanism: "MCP",
+        };
+      }
+    } catch {
+      // Malformed mcp_config.json counts as unregistered.
+    }
+  }
+
+  return { registered: false, disabledByUser: false, mechanism: "Plugin + MCP + Hooks" };
+}
+
+const antigravityDescriptor: PlatformDescriptor = {
+  id: "antigravity",
+  label: "Antigravity",
+  paths: antigravityPlatformPaths,
+  capabilities: antigravityCapabilities,
+  postSync: syncAntigravityTarget,
+  detectIntegration() {
+    const configDir = antigravityPlatformPaths().configDir;
+    const status = detectAntigravityRegistration(configDir);
+    const pluginDir = join(configDir, "plugins", PLUGIN_ID);
+    return {
+      mechanism: status.mechanism,
+      registered: status.registered,
+      detail: status.registered
+        ? "registered"
+        : status.disabledByUser
+          ? "disabled in antigravity config"
+          : "not found in antigravity config",
+      hint: status.registered
+        ? undefined
+        : status.disabledByUser
+          ? "Enable the rolebox plugin in Antigravity Customizations"
+          : `Run \`rolebox sync antigravity\` to install the rolebox plugin in ${tildify(pluginDir)}`,
+    };
+  },
+};
+
 // ── Registry ─────────────────────────────────────────────────────────────────
 
 /** Every host platform rolebox can target. Order = CLI display order. */
@@ -332,6 +434,7 @@ export const PLATFORM_REGISTRY: readonly PlatformDescriptor[] = [
   piDescriptor,
   dshDescriptor,
   codexDescriptor,
+  antigravityDescriptor,
 ];
 
 /**

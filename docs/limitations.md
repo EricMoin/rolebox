@@ -3,7 +3,7 @@
 > Part of the rolebox documentation. See [README](../README.md) for overview.
 
 - No role inheritance
-- No in-session role switcher on OpenCode or Codex; on DSH the composer tool-row chip switches the session's active role, and Pi selects a role with `/role <role-id>`.
+- No in-session role switcher on OpenCode or Codex; on DSH the composer tool-row chip switches the session's active role, Pi selects a role with `/role <role-id>`, and Antigravity switches roles in-session via `role_switch` paired with lifecycle hooks.
 - Functions persist for the entire session (no per-message deactivation yet)
 - No conditional functions based on project context
 - Recursive file-based subagent nesting is supported (max depth: 3). `--` is reserved as the parent/child separator.
@@ -80,6 +80,27 @@ these opencode-only subsystems remain out of scope:
 - Role switching (no in-session active-role switcher)
 - Hooks-driven activation (`chat.message` / `session.idle` / tool interception) in native UI conversations; managed app-server events do not supply those host hooks
 
+## Antigravity (Plugin + MCP + Hooks) parity
+
+The Antigravity plugin runtime registers 33 base tools (plus gated `computer_*` and
+`browse_*` families), lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`,
+`PostToolUse`, `Stop`), and native custom-agent `.md` files. See [antigravity.md](antigravity.md).
+
+- `ConversationService` does not expose native fork, per-conversation diff, or abort RPCs:
+  `session_fork` returns null, `session_diff` reports no diffs, and `graph_control` cancellation
+  reports `unsupported` for running worker conversations.
+- Session listing/status and declared-graph worker launches require `ANTIGRAVITY_LS_ADDRESS`
+  and `ANTIGRAVITY_CSRF_TOKEN` in the MCP process environment.
+- Node token/cost ceilings (`max_input_tokens`, `max_output_tokens`, `max_cost_usd`) and
+  non-native `toolPresentation` modes (`discover`, `code`) are refused; execution-count
+  budgets and `timeout_ms` remain supported.
+- Antigravity custom-agent `.md` files support model tiers (`inherit`, `flash_lite`, `flash`,
+  `pro`) and explicit native tool lists; non-tier model values and sampling parameters
+  (`temperature`, `top_p`) are omitted with warnings.
+- `dispatch_*`, `loop_*`, `task_*`, `lsp_*`, `function_graph`, `skill_compose`,
+  `context_assemble`, `asset_hot_reload`, PluginCore extensions, recovery engine, and TUI
+  remain out of scope on Antigravity.
+
 ## hashline_edit concurrency semantics
 
 `hashline_edit` serializes edits to the same file **within a single process** (per-path async mutex covering the full read → validate → compute → recheck → write cycle) and rejects duplicate file paths in one batch, folding them by filesystem identity (dev+inode) so symlink aliases, hardlink aliases, case aliases on case-insensitive filesystems (darwin/win32), and trailing-slash spellings of the same file are all caught.
@@ -93,7 +114,7 @@ these opencode-only subsystems remain out of scope:
 ## Computer use
 
 Rolebox's `computer_*` family drives the real desktop and is available by default
-on DSH, Pi and Codex (see [compatibility.md](compatibility.md#computer-use)).
+on DSH, Pi, Codex and Antigravity (see [compatibility.md](compatibility.md#computer-use)).
 Operating-system permissions and these platform limits still apply.
 
 - **No rollback of delivered input.** A click, a keystroke or a typed string
@@ -145,9 +166,9 @@ Operating-system permissions and these platform limits still apply.
   must be committed through the host attachment service, and with no attachment
   service wired the model gets the text line plus the saved path under
   `.rolebox/computer/` instead of an image.
-- **Registration is host-side.** dsh, Pi and Codex register the 13 tools
+- **Registration is host-side.** dsh, Pi, Codex and Antigravity register the 13 tools
   themselves (`src/entries/dsh.ts:2237-2246`, `src/entries/pi.ts:1244`,
-  `src/entries/codex.ts:138`); the two opencode entries enforce the gate and the
+  `src/entries/codex.ts:138`, `src/entries/antigravity.ts:182`); the two opencode entries enforce the gate and the
   explicit role restrictions as agent-config tool rules
   (`src/prompt/agent-config.ts:119-144`). A host that registers no `computer_*`
   tool shows none to any role, whatever that role's `tools:` map says.

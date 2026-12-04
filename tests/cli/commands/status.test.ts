@@ -22,7 +22,8 @@ function targetBase(target: string): string {
   if (target === "pi") return join(xdg, "pi-agent");
   if (target === "dsh") return join(xdg, "dsh");
   if (target === "codex") return join(xdg, "codex");
-  throw new Error(`Unknown sync target: "${target}". Supported targets: opencode, pi, dsh, codex`);
+  if (target === "antigravity") return join(xdg, "antigravity");
+  throw new Error(`Unknown sync target: "${target}". Supported targets: opencode, pi, dsh, codex, antigravity`);
 }
 
 vi.doMock("../../../src/cli/paths", () => createPathsMockPayload({
@@ -40,6 +41,7 @@ afterAll(() => {
 
 let tmpDir: string;
 let savedCodexHome: string | undefined;
+let savedAntigravityConfigDir: string | undefined;
 let savedHome: string | undefined;
 let savedOpencodeConfigDir: string | undefined;
 
@@ -54,6 +56,8 @@ beforeEach(() => {
   // redirect both away from a developer's real home too.
   savedCodexHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = join(tmpDir, "codex");
+  savedAntigravityConfigDir = process.env.ANTIGRAVITY_CONFIG_DIR;
+  process.env.ANTIGRAVITY_CONFIG_DIR = join(tmpDir, "antigravity");
   savedHome = process.env.HOME;
   process.env.HOME = join(tmpDir, "home");
   savedOpencodeConfigDir = process.env.OPENCODE_CONFIG_DIR;
@@ -65,6 +69,8 @@ afterEach(() => {
   delete process.env.XDG_DATA_HOME;
   if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = savedCodexHome;
+  if (savedAntigravityConfigDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
+  else process.env.ANTIGRAVITY_CONFIG_DIR = savedAntigravityConfigDir;
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
   if (savedOpencodeConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
@@ -238,7 +244,7 @@ describe("status", () => {
     // Every registered sync target must be reported.
     expect(parsed.targets).toBeInstanceOf(Array);
     const targetNames = parsed.targets.map((t: any) => t.target).sort();
-    expect(targetNames).toEqual(["codex", "dsh", "opencode", "pi"]);
+    expect(targetNames).toEqual(["antigravity", "codex", "dsh", "opencode", "pi"]);
     for (const t of parsed.targets) {
       expect(typeof t.syncTarget).toBe("string");
       expect(typeof t.present).toBe("boolean");

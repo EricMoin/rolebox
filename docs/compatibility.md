@@ -19,6 +19,7 @@ Each target has a minimum version, and each minimum is a runtime contract rather
 | [pi](https://pi.dev) | `0.86.0` | the `@earendil-works/pi-coding-agent` peer range |
 | [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) | `0.2.1-alpha.3` | the subagent contract below |
 | Codex | capability-based; protocol checked against `0.166.0-alpha.5.1` | session tools need app-server; delegation also needs sandbox metadata, exec-server, environment binding and dynamic tools; no Codex npm dependency |
+| [Antigravity](antigravity.md) | plugin + MCP + hooks + `ConversationService` Connect API | native plugin bundle under `~/.gemini/config/plugins/rolebox`; session/graph tools use `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`; no Antigravity npm dependency |
 
 rolebox's manifest also declares the `@deepseek-ai/cordis` peer (`4.0.2`) its dsh entry is built against.
 
@@ -71,6 +72,24 @@ and `graph_wait` is the bounded fallback when the channel is unavailable. An ext
 UI-owned chat still cannot be woken without its own shared connection. See
 [codex.md](codex.md).
 
+## Antigravity parity status
+
+Rolebox's Antigravity integration (`src/platform/adapters/antigravity/`, served by
+`rolebox mcp --harness antigravity` / `src/entries/antigravity.ts`) ships a native
+plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`,
+`skills`, and `agents/rolebox--*.md`), lifecycle hooks (`SessionStart`,
+`PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), in-session role switching
+(`role_list`, `role_current`, `role_switch`), session tools over `ConversationService`
+and local `transcript.jsonl` files, and declared-graph execution (`graph_*` including
+`graph_wait`). It registers 33 base tools, or 70 with both gated desktop and browser
+families.
+
+On Antigravity, roles load from `{cwd}/rolebox` when present, else
+`$ANTIGRAVITY_CONFIG_DIR/rolebox` (`~/.gemini/config/rolebox` by default). CLI sync
+generates installed public roles under `{configDir}/plugins/rolebox/agents/`; MCP boot
+exports workspace roles into `{cwd}/.agents/agents/`. Private children stay scoped
+runtime targets excluded from native discovery. See [antigravity.md](antigravity.md).
+
 ## opencode v2
 
 opencode v2 (CLI `@opencode/cli@2.0.18`, plugin API `@opencode/plugin@2.0.18`) is a separate product from the 1.x line and loads plugins through a different contract. rolebox serves both paths from one package; they are independent, and **the opencode 1.x entry contract, package root shape and every surface it already exposed are unchanged**. What both opencode entries now additionally register is the declared-graph tool face — `graph_declare`, `graph_submit_outcome`, `graph_status`, `graph_audit` and `graph_control` — assembled by a shared host capability layer.
@@ -103,7 +122,7 @@ Both entries run the same initialization (log directory, rolebox directories, ro
 - **Shutdown** — the `Cleanup` that `setup` returns aborts the event relay, disposes every registration and the handler map, and flushes loop, function and signal state (`src/entries/opencode2.ts`).
 - **Failure containment** — a registration the host rejects is logged and that one surface is skipped, and a role file that fails to load is logged and leaves the plugin with zero roles. The event stream is contained the same way: a `subscribe` that throws is logged, that stream is skipped and every other surface still registers. `setup` rejects only when the service graph itself cannot be built.
 
-### opencode v2 limitations
+## opencode v2 limitations
 
 - **The plugin session surface is reduced.** v2's plugin session domain exposes create/get/switchAgent/switchModel/prompt/generate/command/synthetic/interrupt/update/move/wait/context only. Session listing, child-session listing, todos, diff, fork, status polling and compaction are degraded accordingly in `src/platform/adapters/opencode2/session.ts`: `list`, `children`, `todo` and `diff` return empty, `fork` and `status` return null, and `compact` returns false — never throwing. (The declared-graph host's own execution reading does not go through that adapter: it reads the raw session domain and the event stream — see the last limitation below.) The matching tools (`session_list`, `session_diff`, `session_fork`, …) still register but have nothing to report on v2. **A created session cannot be given a parent either:** `SessionCreateInput` has no `parentID` field, so the adapter's `create()` drops it (`src/platform/adapters/opencode2/session.ts`), while the dispatch launcher passes `parentID: parentContext.sessionID` for every task that does not set `noParentInherit` (`src/dispatch/core/task-launcher.ts`, `src/dispatch/core/sync-executor.ts`). On v2 every dispatched session therefore starts without the parent conversation's history — it behaves as if `noParentInherit` were set. Dispatch itself still works, because it needs session create, prompt and interrupt.
 - **Agents register in process; there is no agent file sync.** v2's agent editor registers agents live, so rolebox passes no agent-file registrar and writes no agent files (`hasAgentFileSync: false`). Roles reach v2 only through the plugin's own in-process registration.
@@ -122,27 +141,28 @@ The parity matrix below is the tool surface shared with the 1.x entry; the diffe
 
 ## Parity matrix
 
-| Tool surface | Opencode | Pi | Codex |
-| --- | --- | --- | --- |
-| hashline_read / hashline_edit | ✓ | ✓ | ✓ |
-| memory_write / memory_recall / memory_list / memory_read / memory_update | ✓ | ✓ | ✓ |
-| web_search / web_read / web_fetch | ✓ | ✓ | ✓ |
-| signal | ✓ | ✓ | ✓ |
-| interactive_terminal | ✓ | ✓ | ✓ |
-| asset_search / asset_inspect / asset_validate | ✓ | ✓ | ✓ |
-| reference_search / load_reference | ✓ | ✓ | ✓ |
-| load_role_skill | — (native skill tool) | ✓ | ✓ |
-| session_list / session_read / session_search / session_info / session_diff / session_fork | ✓ | ✓ | ✓ (native threads; completed-turn forks) |
-| graph_declare / graph_submit_outcome / graph_status / graph_audit / graph_control | ✓ | ✓ | ✓ (managed app-server workers; native presentation) |
-| graph_wait | — | — | ✓ (wait for the selected run; no status polling) |
-| task_search / task_budget / task_graph / task_chronology / task_export (task_retry withheld) | ✓ | ✓ | — (not exposed) |
-| lsp_* (32 tools) | ✓ | ✓ | — (not exposed) |
-| function_graph / skill_compose / context_assemble | ✓ | ✓ | — (not exposed) |
-| asset_hot_reload | ✓ | — (opencode-only) | — (opencode-only) |
-| [computer_* (13 tools)](computer-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (default on) | ✓ (default on) |
-| [browse_* (24 tools)](browser-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (when the browseUse gate is on) | ✓ (when the browseUse gate is on) |
-| dispatch_* / loop_* | — (withheld) | — (withheld) | — (not exposed) |
-| task_retry | — (withheld) | — (withheld) | — (withheld) |
+| Tool surface | Opencode | Pi | Codex | Antigravity |
+| --- | --- | --- | --- | --- |
+| hashline_read / hashline_edit | ✓ | ✓ | ✓ | ✓ |
+| memory_write / memory_recall / memory_list / memory_read / memory_update | ✓ | ✓ | ✓ | ✓ |
+| web_search / web_read / web_fetch | ✓ | ✓ | ✓ | ✓ |
+| signal | ✓ | ✓ | ✓ | ✓ |
+| interactive_terminal | ✓ | ✓ | ✓ | ✓ |
+| asset_search / asset_inspect / asset_validate | ✓ | ✓ | ✓ | ✓ |
+| reference_search / load_reference | ✓ | ✓ | ✓ | ✓ |
+| load_role_skill | — (native skill tool) | ✓ | ✓ | ✓ |
+| role_list / role_current / role_switch | — | — (`/role` command) | — | ✓ (MCP + hooks) |
+| session_list / session_read / session_search / session_info / session_diff / session_fork | ✓ | ✓ | ✓ (native threads; completed-turn forks) | ✓ (`ConversationService` + transcripts; diff/fork degraded) |
+| graph_declare / graph_submit_outcome / graph_status / graph_audit / graph_control | ✓ | ✓ | ✓ (managed app-server workers; native presentation) | ✓ (`ConversationService` workers; native presentation) |
+| graph_wait | — | — | ✓ (wait for the selected run; no status polling) | ✓ (wait for the selected run; no status polling) |
+| task_search / task_budget / task_graph / task_chronology / task_export (task_retry withheld) | ✓ | ✓ | — (not exposed) | — (not exposed) |
+| lsp_* (32 tools) | ✓ | ✓ | — (not exposed) | — (not exposed) |
+| function_graph / skill_compose / context_assemble | ✓ | ✓ | — (not exposed) | — (not exposed) |
+| asset_hot_reload | ✓ | — (opencode-only) | — (opencode-only) | — (opencode-only) |
+| [computer_* (13 tools)](computer-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (default on) | ✓ (default on) | ✓ (default on) |
+| [browse_* (24 tools)](browser-use.md#tools-and-arguments) | — (not registered; the gate only emits deny rules) | ✓ (when the browseUse gate is on) | ✓ (when the browseUse gate is on) | ✓ (when the browseUse gate is on) |
+| dispatch_* / loop_* | — (withheld) | — (withheld) | — (not exposed) | — (not exposed) |
+| task_retry | — (withheld) | — (withheld) | — (withheld) | — (withheld) |
 
 The graph tools ship with dsh, Pi, Codex and both opencode entries (1.x and v2).
 A dispatched worker's default graph face is `graph_submit_outcome`; command execution
@@ -159,14 +179,14 @@ Rolebox's computer-use family — `computer_screenshot`, `computer_windows`,
 `computer_permissions`, `computer_scroll`, `computer_drag`, `computer_focus`,
 `computer_displays`, `computer_status` and `computer_record` — is assembled by the shared `buildCanonicalTools`, which
 merges it only when the host asked for it (`src/platform/tool-assembly.ts:146-151`).
-DSH, Pi and Codex enable it by default. No role YAML opt-in is needed; optional
+DSH, Pi, Codex and Antigravity enable it by default. No role YAML opt-in is needed; optional
 role `tools` rules can restrict it. An explicit `computerUse: false` in a host
 option, global config, or project config disables the family. DSH namespace
 filters and the role bound to each graph node govern DSH worker calls. Neither
 OpenCode entry registers the family.
 
 OS authorization is requested through `computer_permissions` and remains a
-separate user-controlled step. DSH/Pi prompt context and Codex MCP initialize
+separate user-controlled step. DSH/Pi prompt context and Codex/Antigravity MCP initialize
 instructions explain the available workflow. The family, per-host image
 transport, and platform requirements are documented in [computer-use.md](computer-use.md).
 
@@ -190,7 +210,7 @@ The `browseUse` gate is separate from `computerUse` and fail-closed: an explicit
 `false` in a host option, global config or project config disables the family,
 an explicit `true` registers it even when Playwright is missing (`browse_status`
 then reports the gap), and with no setting it is on exactly when Playwright
-resolves. DSH, Pi and Codex register the family when the gate is on; DSH
+resolves. DSH, Pi, Codex and Antigravity register the family when the gate is on; DSH
 additionally requires its tool-guard seam. Neither OpenCode entry registers it,
 though with the gate on they materialize an explicit per-role denial for every
 browse tool the role's `tools` map does not grant. Role `tools` rules can

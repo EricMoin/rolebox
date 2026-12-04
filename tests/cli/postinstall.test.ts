@@ -9,11 +9,12 @@ let homes: string[];
 beforeEach(() => {
   vi.resetModules();
   scratch = mkdtempSync(join(tmpdir(), "rolebox-postinstall-"));
-  homes = [join(scratch, "xdg", "opencode"), join(scratch, "pi"), join(scratch, "dsh"), join(scratch, "codex")];
+  homes = [join(scratch, "xdg", "opencode"), join(scratch, "pi"), join(scratch, "dsh"), join(scratch, "codex"), join(scratch, "antigravity")];
   vi.stubEnv("XDG_CONFIG_HOME", join(scratch, "xdg"));
   vi.stubEnv("PI_CODING_AGENT_DIR", homes[1]);
   vi.stubEnv("DSH_HOME", homes[2]);
   vi.stubEnv("CODEX_HOME", homes[3]);
+  vi.stubEnv("ANTIGRAVITY_CONFIG_DIR", homes[4]);
   vi.stubEnv("ROLEBOX_CONFIG_DIR", join(scratch, "config"));
   vi.stubEnv("ROLEBOX_DATA_DIR", join(scratch, "data"));
   vi.stubEnv("ROLEBOX_LOG_DIR", join(scratch, "logs"));
@@ -44,7 +45,7 @@ describe("installation skill sync", () => {
     mkdirSync(homes[2]);
     await import("../../src/cli/postinstall.ts");
     expect(existsSync(join(homes[2], "skills", "rolebox-config", "SKILL.md"))).toBe(true);
-    for (const home of [homes[0], homes[1], homes[3]]) expect(existsSync(home)).toBe(false);
+    for (const home of [homes[0], homes[1], homes[3], homes[4]]) expect(existsSync(home)).toBe(false);
   });
 
   it("continues with other hosts when one home cannot contain skills", async () => {

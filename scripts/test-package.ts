@@ -17,6 +17,7 @@ environment.XDG_CONFIG_HOME = join(scratch, "harnesses");
 environment.PI_CODING_AGENT_DIR = join(scratch, "pi");
 environment.DSH_HOME = join(scratch, "dsh");
 environment.CODEX_HOME = join(scratch, "codex");
+environment.ANTIGRAVITY_CONFIG_DIR = join(scratch, "antigravity");
 
 // Nested npm reads the original allow-scripts policy from its configuration file.
 for (const key of Object.keys(environment)) if (/^npm_config_allow_scripts$/i.test(key)) delete environment[key];
@@ -49,6 +50,8 @@ try {
   const manifest = JSON.parse(packed.slice(packed.indexOf("[\n"), packed.lastIndexOf("]") + 1)) as Array<{ filename: string; files: Array<{ path: string }> }>;
   const archive = join(scratch, manifest[0]!.filename);
   assert(manifest[0]!.files.some(file => file.path === "dist/cli/main.js"));
+  assert(manifest[0]!.files.some(file => file.path === "dist/entries/antigravity.js"));
+  assert(manifest[0]!.files.some(file => file.path === "dist/platform/adapters/antigravity/hooks/hook-runner.js"));
   for (const moduleName of ["launcher-process", "relay-process"]) {
     assert(manifest[0]!.files.some(file => file.path === `dist/platform/adapters/codex/desktop/${moduleName}.js`));
   }
@@ -71,6 +74,9 @@ try {
   const codexRole = join(environment.CODEX_HOME!, "rolebox", "reviewer");
   await mkdir(codexRole, { recursive: true });
   await writeFile(join(codexRole, "role.yaml"), "name: Reviewer\ndescription: Reviews changes.\nprompt: Review with evidence.\nmodel: native-review-model\n");
+  const agyRole = join(environment.ANTIGRAVITY_CONFIG_DIR!, "rolebox", "reviewer");
+  await mkdir(agyRole, { recursive: true });
+  await writeFile(join(agyRole, "role.yaml"), "name: Reviewer\ndescription: Reviews changes.\nprompt: Review with evidence.\nmodel: pro\n");
   const probe = join(consumer, "probe.mjs");
   await writeFile(probe, `
     import assert from "node:assert/strict";
@@ -81,8 +87,10 @@ try {
     import { join } from "node:path";
     import { pathToFileURL } from "node:url";
     import { startCodexMcpServer } from "rolebox/codex";
+    import { startAntigravityMcpServer } from "rolebox/antigravity";
     const require = createRequire(import.meta.url);
     assert.equal(typeof startCodexMcpServer, "function");
+    assert.equal(typeof startAntigravityMcpServer, "function");
     const manifest = require("rolebox/package.json");
     assert.equal(manifest.engines.node, ">=26.4.0");
     await import("rolebox");
@@ -152,6 +160,46 @@ try {
       lines.close();
     }
     console.log("packed Node MCP handshake, tool discovery and shutdown: PASS");
+    const agyChild = spawn(process.execPath, ["node_modules/rolebox/dist/cli/main.js", "mcp", "--harness", "antigravity"], { stdio: ["pipe", "pipe", "pipe"] });
+    const agyWaiting = new Map();
+    const agyLines = createInterface({ input: agyChild.stdout });
+    agyLines.on("line", line => {
+      const message = JSON.parse(line);
+      if (agyWaiting.has(message.id)) { agyWaiting.get(message.id).resolve(message); agyWaiting.delete(message.id); }
+    });
+    let agyDiagnostic = "";
+    agyChild.stderr.on("data", chunk => { agyDiagnostic += String(chunk); });
+    const agyExited = new Promise(resolve => agyChild.once("close", code => {
+      for (const item of agyWaiting.values()) item.reject(new Error("Packed Antigravity MCP exited: " + agyDiagnostic));
+      resolve(code);
+    }));
+    const agyDeadline = setTimeout(() => {
+      for (const item of agyWaiting.values()) item.reject(new Error("Packed Antigravity MCP response timed out"));
+      agyChild.kill("SIGKILL");
+    }, 15_000);
+    const agyRequest = (id, method, params = {}) => new Promise((resolve, reject) => {
+      agyWaiting.set(id, { resolve, reject });
+      agyChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n");
+    });
+    try {
+      const agyInit = await agyRequest(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "package-test", version: "1" } });
+      assert(agyInit.result.capabilities.tools);
+      assert.equal(agyInit.result.capabilities.experimental, undefined);
+      agyChild.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\\n");
+      const agyListed = await agyRequest(2, "tools/list");
+      const agyNames = new Set(agyListed.result.tools.map(tool => tool.name));
+      for (const name of ["role_list", "role_current", "role_switch", "load_role_skill", "session_list", "session_read", "session_search", "session_info", "graph_declare", "graph_submit_outcome", "graph_wait", "graph_status", "graph_audit", "graph_control"]) assert(agyNames.has(name), "Missing packed Antigravity tool: " + name);
+      const agyNative = await readFile(join(process.env.ANTIGRAVITY_CONFIG_DIR, "plugins", "rolebox", "agents", "rolebox--reviewer.md"), "utf8");
+      assert.match(agyNative, /Review with evidence/);
+      assert.match(agyNative, /model: pro/);
+      assert.deepEqual((await agyRequest(3, "ping")).result, {});
+    } finally {
+      agyChild.stdin.end();
+      assert.equal(await agyExited, 0);
+      clearTimeout(agyDeadline);
+      agyLines.close();
+    }
+    console.log("packed Antigravity MCP handshake, tool discovery and shutdown: PASS");
   `);
   process.stdout.write(command(process.execPath, [probe], consumer));
   const installedCli = join(consumer, "node_modules/rolebox/dist/cli/main.js");
@@ -178,6 +226,7 @@ try {
   await writeFile(typeProbe, `
     import tui from "rolebox/tui";
     import { startCodexMcpServer } from "rolebox/codex";
+    import { startAntigravityMcpServer } from "rolebox/antigravity";
     import opencode from "rolebox";
     import server from "rolebox/server";
     import pi from "rolebox/pi";
@@ -188,7 +237,7 @@ try {
     const name: string = clientName;
     type ClientProps = RoleSwitchDockProps | SuggestDockProps | RoleboxRolesPanelProps;
     const props: ClientProps | undefined = undefined;
-    void [id, name, props, startCodexMcpServer, opencode, server, pi, dsh];
+    void [id, name, props, startCodexMcpServer, startAntigravityMcpServer, opencode, server, pi, dsh];
   `);
   command(process.execPath, [join(repository, "node_modules/typescript/bin/tsc"), "--noEmit", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", "--skipLibCheck", typeProbe], consumer);
   console.log("packed consumer declarations: PASS");

@@ -10,6 +10,7 @@
  */
 
 import { SyncTarget, SYNC_TARGET_VALUES } from "../../constants.ts";
+import { readAntigravityCatalog } from "./antigravity.ts";
 import { readDshCatalog } from "./dsh.ts";
 import { readOpencodeCatalog } from "./opencode.ts";
 import { readPiCatalog } from "./pi.ts";
@@ -43,6 +44,7 @@ export const MODEL_SOURCES: Record<SyncTarget, ModelSource> = {
   // `model_providers`) and rolebox has no TOML reader, so it is served from
   // opencode exactly as the pre-restructure dispatcher did.
   [SyncTarget.Codex]: { seed: SyncTarget.Opencode },
+  [SyncTarget.Antigravity]: { read: readAntigravityCatalog, seed: SyncTarget.Opencode },
 };
 
 // ── Dispatch ──────────────────────────────────────────────────────

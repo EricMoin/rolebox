@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  One plugin for <a href="https://github.com/sst/opencode">opencode</a>, <a href="https://pi.dev">pi</a>, <a href="https://www.npmjs.com/package/@deepseek-ai/dsh">dsh</a> and <a href="docs/codex.md">Codex</a>.
+  One plugin for <a href="https://github.com/sst/opencode">opencode</a>, <a href="https://pi.dev">pi</a>, <a href="https://www.npmjs.com/package/@deepseek-ai/dsh">dsh</a>, <a href="docs/codex.md">Codex</a> and <a href="docs/antigravity.md">Antigravity</a>.
 </p>
 
 <p align="center">

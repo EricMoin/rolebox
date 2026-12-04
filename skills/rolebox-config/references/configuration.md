@@ -18,6 +18,7 @@ Each harness home has the same rolebox layout:
 | Pi | Non-blank `$PI_CODING_AGENT_DIR`, otherwise `~/.pi/agent` |
 | DSH | Non-blank `$DSH_HOME`, otherwise `~/.dsh` |
 | Codex | Non-blank `$CODEX_HOME`, otherwise `~/.codex` |
+| Antigravity | Non-blank `$ANTIGRAVITY_CONFIG_DIR`, otherwise `~/.gemini/config` |
 
 The workspace's `rolebox/`, when present, replaces `<harness-home>/rolebox/` as
 the role discovery root. It does not relocate global skills, functions or
@@ -65,6 +66,7 @@ rolebox sync opencode
 rolebox sync pi
 rolebox sync dsh
 rolebox sync codex
+rolebox sync antigravity
 rolebox config reviewer
 rolebox status --json
 rolebox info reviewer
@@ -135,6 +137,7 @@ Codex where `rolebox sync codex` also writes and registers a local marketplace.
 | Pi | Load the package's Pi extension, `rolebox/pi`, through the host package/extension mechanism |
 | DSH | Install the `rolebox` bundle with the host plugin manager; the package ships `dsh/cordis.patch.yml` |
 | Codex | Run `rolebox sync codex`, then `codex plugin add rolebox@rolebox` to install or refresh the local cache; restart Codex |
+| Antigravity | Run `rolebox sync antigravity` to write `<antigravity-config>/plugins/rolebox`; Antigravity discovers and enables it automatically without editing `config.json` |
 
 Use the host's own documentation for its installation command and provider
 configuration. The built-in skill's synchronization itself does not register a
@@ -148,6 +151,31 @@ Graph recovery also supports both host catalog APIs (`listChildren` and
 `listDescendants`); it correlates only direct children of the declaring session.
 Missing or ambiguous catalog evidence keeps an execution unresolved rather than
 automatically launching another worker.
+
+### Antigravity plugin, hooks, and session execution
+
+`rolebox sync antigravity` writes a self-contained plugin bundle under
+`<antigravity-config>/plugins/rolebox` (`plugin.json`, `mcp_config.json`, `hooks.json`,
+`rules/AGENTS.md`, a `skills` symlink to `<antigravity-config>/skills`, and native public
+agent Markdown files under `agents/rolebox--<role-id>.md` tracked by `rolebox-agents.json`).
+Rolebox never edits `<antigravity-config>/config.json`; toggle enablement in Antigravity's
+Customizations UI if needed.
+
+When the Antigravity MCP server (`rolebox mcp --harness antigravity` / `dist/entries/antigravity.js`)
+boots with a workspace `rolebox/` directory, it exports workspace public roles to
+`<workspace>/.agents/agents/` instead of the global plugin directory. Private nested children
+stay runtime descriptors for `graph_declare` only.
+
+Lifecycle hooks in `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`,
+`Stop`) run `dist/platform/adapters/antigravity/hooks/hook-runner.js` and share per-conversation
+state under `<rolebox-data-home>/antigravity/sessions/`. `SessionStart` activates
+`<workspace>/.rolebox/config.json`'s `defaultRole`, `PreInvocation` injects prompts after
+`role_switch`, and `PreToolUse` denies tools blocked by the active role while returning `{}`
+for permitted calls so Antigravity's native permission gates remain intact.
+
+Session inspection and `graph_declare` workers use Antigravity's local Connect endpoint
+(`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`) plus local `transcript.jsonl` files.
+`session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
 
 ### Codex native agents and session execution
 
@@ -646,7 +674,7 @@ settings.
 The project `copilot.draft` block is the middle precedence layer for DSH
 composer draft suggestions: the acting role's `copilot.draft` wins per field,
 then this project block, then the global `config.yaml` block. Only DSH reads it;
-the same JSON file's `defaultRole` is read by OpenCode. The copilot files are read
+the same JSON file's `defaultRole` is read by OpenCode and Antigravity. The copilot files are read
 once at plugin boot (no watching), and an invalid value is treated as absent so a
 lower source can supply it. See [Runtime](runtime.md#copilot-suggestions-and-automatic-continuation).
 
@@ -656,6 +684,7 @@ lower source can supply it. See [Runtime](runtime.md#copilot-suggestions-and-aut
 | DSH | Does not read project `defaultRole` for role selection. The rolebox plugin's `defaultRole` promotes role mode; its `activeRole` activates a valid primary role for a new root session without a saved selection. |
 | Pi | Does not read project `defaultRole`. Select with `/role <role-id>`; the role switcher restores the saved choice when that session resumes. A fresh session without a saved choice is not automatically activated by this JSON file. |
 | Codex | Does not use project `defaultRole` to switch an existing native agent, model or prompt. Public roles are generated native agents selected through Codex; private children launch through the owning role's graph. |
+| Antigravity | Reads project `defaultRole` at `SessionStart` for new interactive conversations and injects that role's prompt (graph workers launched via `graph_declare` retain their assigned worker role). Use `role_switch` to change or clear the active role in-session. |
 
 For DSH automatic activation, set the existing rolebox loader row's `config`
 in the intended DSH profile to include:

@@ -77,17 +77,16 @@ export function isPlaceholderModel(
   // Known placeholder literals (case-sensitive)
   if (PLACEHOLDER_MODEL_LITERALS.has(trimmed)) return true;
 
-  // Bare model name without provider — likely a placeholder
-  if (!trimmed.includes("/")) return true;
-
-  // A non-empty list is the only list that carries information: an empty
-  // array means "nothing known here", not "nothing is configured".
+  // A non-empty list is authoritative: exact identity matches (including bare
+  // harness-native tier IDs such as Antigravity's `flash`, `flash_lite`, `pro`)
+  // are configured; anything else — including whitespace-padded values — stays
+  // flagged because `resolveModel` tests membership with the raw string.
   if (knownModels !== undefined && knownModels.length > 0) {
-    // Exact identity, deliberately not the trimmed form: the trimmed form is
-    // not a configured id, and consumers (resolveModel) test membership with
-    // the raw string.
     return !knownModels.includes(model);
   }
+
+  // Without a known-model list, a bare name without provider is likely a placeholder.
+  if (!trimmed.includes("/")) return true;
 
   return false;
 }

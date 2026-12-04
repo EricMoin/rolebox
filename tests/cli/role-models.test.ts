@@ -111,6 +111,16 @@ describe("isPlaceholderModel", () => {
     expect(isPlaceholderModel("gpt-4o", [])).toBe(true);
     expect(isPlaceholderModel("   ", [])).toBe(true);
   });
+
+  it("accepts bare harness-native tier IDs when present in knownModels", () => {
+    const tiers = ["flash", "flash_lite", "pro"];
+    expect(isPlaceholderModel("pro", tiers)).toBe(false);
+    expect(isPlaceholderModel("flash", tiers)).toBe(false);
+    expect(isPlaceholderModel("flash_lite", tiers)).toBe(false);
+    // Still rejects whitespace-padded or unknown bare names.
+    expect(isPlaceholderModel(" pro ", tiers)).toBe(true);
+    expect(isPlaceholderModel("gpt-4o", tiers)).toBe(true);
+  });
 });
 
 describe("findPlaceholderRoles", () => {
