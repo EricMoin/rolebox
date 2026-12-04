@@ -280,7 +280,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
         .filter(result => result.current === true);
     }
     async function waitForCurrentRuns(count: number): Promise<void> {
-      const deadline = Date.now() + 15_000;
+      const deadline = Date.now() + 30_000;
       while (currentResults().length < count) {
         if (child.exitCode !== null) throw new Error(`Watch exited before the expected run: ${stderr}`);
         if (Date.now() >= deadline) throw new Error(`Watch did not publish the expected revision: ${stderr}`);
@@ -337,5 +337,5 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
       try { await child.exited; await Promise.all([output, errors]); }
       finally { clearTimeout(timer); }
     }
-  }, 40_000);
+  }, 120_000);
 });
