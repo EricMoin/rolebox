@@ -83,6 +83,7 @@ import { DshToolFactory } from "../platform/adapters/dsh/tools/tool-factory.ts";
 import { DshLspService } from "../platform/adapters/dsh/tools/lsp.ts";
 import type { DshToolDefinition } from "../platform/adapters/dsh/tools/tool-factory.ts";
 import { DshSessionAdapter } from "../platform/adapters/dsh/session/session.ts";
+import { readDshSessionEvents } from "../platform/adapters/dsh/session/session-events.ts";
 import { createDshSessionTools } from "../platform/adapters/dsh/session/session-visibility.ts";
 import { DshTeamSessionAdapter, type DshTeamSessionAdapterOptions } from "../platform/adapters/dsh/session/team-session.ts";
 import { TeamRuntime } from "../team/runtime.ts";
@@ -2115,37 +2116,40 @@ export async function apply(
           const owner = await registry.resolveByPath(workspace);
           await owner?.attachSession(sessionId);
         },
-        // The host's per-agent capability set. Resolve the preset the peer will
-        // record (the host default on creation) and mount it before its first
-        // turn, exactly as the gateway does for a new conversation. The service
-        // is resolved PER CALL for the same startup-race reason as
-        // `attachWorkspace`. Every resolution and mount failure propagates: a
-        // peer that silently loses its capability set is the defect this seam
-        // exists to prevent. The one exception is a recorded preset that no
-        // longer resolves (deleted or renamed): it falls back to the host
-        // default so an existing team stays resumable, and a failing fallback
-        // propagates too. Returning `undefined` is only the no-host-service path.
-        composePeer: async (presetId: string | undefined) => {
+        // Look up the service per call because the preset registry can mount after Rolebox.
+        composePeer: async (presetId, phase) => {
           const presets = probeAgentPresets(ctx);
           if (!presets) return undefined;
           let id: string;
-          if (presetId === undefined) {
-            // Creation asks for the host default; failing here fails the spawn.
+          try {
+            id = (await presets.resolve(presetId)).id;
+          } catch (error) {
+            if (presetId === undefined) throw error;
+            const detail = error instanceof Error ? error.message : String(error);
+            if (phase === "create") throw new Error(`Cannot resolve inherited team preset ${presetId}: ${detail}`, { cause: error });
+            log.warn("dsh team agent preset unavailable; using the host default", { agentPreset: presetId,
+              error: detail });
             id = (await presets.resolve()).id;
-          } else {
-            try {
-              id = (await presets.resolve(presetId)).id;
-            } catch (error) {
-              log.warn("dsh team agent preset unavailable; using the host default", { agentPreset: presetId,
-                error: error instanceof Error ? error.message : String(error) });
-              id = (await presets.resolve()).id;
-            }
           }
           return { presetId: id, mount: async (agentCtx: unknown) => { await presets.mount(agentCtx, id); } };
         },
       });
       const runtime = new TeamRuntime({ directory: workspace, platformId: "dsh", session,
         roles: () => resolvedRoles, canPollStatus: true, memberProblem,
+        creatorPreset: sessionId => {
+          const live = teamAgents.get(sessionId);
+          const composed = dshAgentPreset({ agent: live });
+          if (composed) return composed;
+          const owner = live?.session ?? ctx.sessions.get(sessionId);
+          if (!owner) return undefined;
+          const presets = probeAgentPresets(ctx);
+          if (presets?.presetForSession) return presets.presetForSession(owner) ?? undefined;
+          // Older registries expose the selection through session events and the header.
+          const selection = readDshSessionEvents(owner).findLast(event => event.type === "agent-preset/selected")?.data;
+          const recorded = selection && typeof selection === "object" && "agentPreset" in selection
+            ? selection.agentPreset : owner.header?.agentPreset;
+          return typeof recorded === "string" && recorded.length > 0 ? recorded : undefined;
+        },
         // A session switched to another role must not keep acting for its team
         // member; the reconciler pauses the team instead of recording its turns.
         // A cold peer with no selection may recover its descriptor's role;

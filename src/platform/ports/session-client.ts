@@ -103,6 +103,8 @@ export interface ISessionClient {
   create(options: {
     directory: string;
     agent?: string;
+    /** Host agent preset to mount on a new team peer, when available. */
+    agentPreset?: string;
     parentID?: string;
   }): Promise<SessionInfo | null>;
 

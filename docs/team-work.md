@@ -4,6 +4,10 @@ A team connects complementary top-level roles in separate, persistent sessions. 
 
 Team execution is currently supported on DSH. OpenCode, Pi, and Codex execution support is deferred; role discovery and private-child boundaries apply across hosts.
 
+When a DSH conversation creates a team, its active agent preset is saved with
+the team. A teammate invited from a Workbench conversation starts with
+Workbench on its first wake, even when the host default is Standard.
+
 DSH registers team tools only when its resumable agent registry and agent loop, durable session persistence and flush, execution guard, and role system-prompt contributions are available. A saved session record alone does not count as an executable member. Recovery starts after tool and prompt registration completes, so a resumed peer receives the full collaboration interface on its first turn.
 
 ## Discovery and boundaries

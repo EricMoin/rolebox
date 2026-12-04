@@ -38,6 +38,7 @@ function parseState(value: unknown, id: string): TeamState {
   if (value.version !== 1) throw new Error("Unsupported team state version");
   if (value.id !== id || !nonempty(value.name) || !nonempty(value.goal)
     || !nonempty(value.ownerSessionId) || !nonempty(value.ownerRoleId) || !nonempty(value.platformId)
+    || (value.agentPreset !== undefined && !nonempty(value.agentPreset))
     || !["active", "paused", "deleted"].includes(value.status as string)
     || !integer(value.createdAt) || !integer(value.nextSeq, 1) || !integer(value.maxTurns, 1) || !integer(value.turns)
     || !Array.isArray(value.members) || !Array.isArray(value.events) || !Array.isArray(value.tasks)) throw corrupt();

@@ -343,6 +343,53 @@ describe("DSH team entry", () => {
     expect(fixture.presetMountCalls).toEqual([{ ctx: { sessionId: peerId }, id: "standard" }]);
   });
 
+  it.each(["live scope", "session projection", "selection event", "session header"])(
+    "starts a peer with the creator's preset captured from its %s", async source => {
+      const fixture = host({ agentPresets: true });
+      const owner = fixture.owner("owner");
+      const plugin = await boot(fixture);
+      await plugin.activateRole("developer", owner.id);
+      let preset = "rolebox-workbench";
+      Object.assign(owner.session.header!, { agentPreset: source === "session header" ? preset : "standard" });
+      if (source !== "session header") {
+        owner.session.append("agent-preset/selected", { agentPreset: source === "selection event" ? preset : "standard" });
+      }
+      if (source === "session projection" || source === "live scope") {
+        Object.assign(fixture.ctx.get("agentPresets")!, { presetForSession: () => source === "live scope" ? "standard" : preset });
+      }
+      if (source === "live scope") {
+        Object.assign(owner.ctx!, { get: (name: string) => name === "agentPresets" ? { composedPreset: () => preset } : undefined });
+      }
+      const team = await fixture.call("team_create", { name: "Design", goal: "Prepare a layout" }, owner) as TeamState;
+      preset = "standard";
+      owner.session.append("agent-preset/selected", { agentPreset: preset });
+      await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
+      await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+      await eventually(() => fixture.created.length === 1);
+      const peer = fixture.created[0]!;
+      expect(fixture.presetResolveCalls).toEqual(["rolebox-workbench"]);
+      expect(peer.meta.agentPreset).toBe("rolebox-workbench");
+      expect(fixture.presetMountCalls).toEqual([{ ctx: { sessionId: peer.id }, id: "rolebox-workbench" }]);
+      expect(peer.prompt).toContain("designer specialist");
+    },
+  );
+
+  it("pauses a new peer whose inherited preset cannot be resolved", async () => {
+    const fixture = host({ agentPresets: true, agentPresetsFailResolve: true });
+    const owner = fixture.owner("owner");
+    const plugin = await boot(fixture);
+    await plugin.activateRole("developer", owner.id);
+    Object.assign(owner.session.header!, { agentPreset: "rolebox-workbench" });
+    const team = await fixture.call("team_create", { name: "Design", goal: "Prepare a layout" }, owner) as TeamState;
+    await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
+    await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    await eventually(async () => (await fixture.call("team_status", { team_id: team.id }, owner)).status === "paused");
+    const status = await fixture.call("team_status", { team_id: team.id }, owner) as TeamState;
+    expect(status.members.find(member => member.roleId === "designer")?.error).toContain("Cannot resolve inherited team preset rolebox-workbench");
+    expect(fixture.presetResolveCalls).toEqual(["rolebox-workbench"]);
+    expect(fixture.created).toEqual([]);
+  });
+
   it("attaches a peer to the creator's workspace when the registry mounts after boot", async () => {
     const fixture = host({ lateHost: { workspaceRegistry: true } });
     const owner = fixture.owner("owner");

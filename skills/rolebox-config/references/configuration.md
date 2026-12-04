@@ -580,10 +580,11 @@ peers with `team_add`. Members publish results to their existing team with
 `enabledNamespaces` and the role's tool policy if an expected tool is missing.
 See [Role teams](orchestration.md#role-teams-dsh).
 
-New team peers start with the host default preset. Set Workbench as the default
-in DSH settings if new peers should use it too. A resumed peer uses its recorded
-preset ID. If that ID no longer resolves, rolebox tries the current default.
-If a resolved preset fails to mount, peer startup fails with the host error.
+New teams use the creator's active preset for their peers. For example, select
+Workbench in the creating conversation and call `team_create`. Each peer starts
+with Workbench even if Standard is the host default. The team saves the preset
+ID at creation, so a peer added or woken later uses the same selection. Reload
+DSH with the updated build and create a team to use this behavior.
 
 For a targeted edit to local text, use `hashline_read` and pass its version and
 `LINE#HASH` anchors to `hashline_edit`. Read again after a version conflict.

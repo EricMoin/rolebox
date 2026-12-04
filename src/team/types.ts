@@ -54,6 +54,7 @@ export interface TeamState {
   goal: string;
   ownerSessionId: string;
   ownerRoleId: string;
+  agentPreset?: string;
   platformId: string;
   status: "active" | "paused" | "deleted";
   createdAt: number;

@@ -117,14 +117,10 @@ export interface DshTeamSessionAdapterOptions {
    * Host agent-composition seam: resolve the agent preset a peer records and
    * mounts before its first turn — the host's per-agent capability set.
    *
-   * The argument is the preset recorded on the session header when resuming;
-   * `undefined` on creation asks for the host default. Returning `undefined`
-   * keeps the host's process-wide composition, which is the only behavior on
-   * hosts without an agent-preset registry (headless/minimal profile). A
-   * rejection fails creation/resume: a peer that silently loses its capability
-   * set is the defect this seam exists to prevent.
+   * Creation uses the team's captured preset; resume uses the peer's recorded
+   * preset. An absent ID selects the host default when the service is present.
    */
-  composePeer?: (presetId: string | undefined) => Promise<DshPeerComposition | undefined>;
+  composePeer?: (presetId: string | undefined, phase: "create" | "resume") => Promise<DshPeerComposition | undefined>;
 }
 
 interface Descriptor {
@@ -289,7 +285,10 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     try {
       // Resolve the host composition BEFORE the descriptor is written: a peer
       // that silently loses its capability set must fail creation instead.
-      const composition = await this.options.composePeer?.(undefined);
+      const composition = await this.options.composePeer?.(input.agentPreset, "create");
+      if (input.agentPreset !== undefined && composition?.presetId !== input.agentPreset) {
+        throw new Error(`DSH cannot apply the team's inherited agent preset ${input.agentPreset}`);
+      }
       const descriptor: Descriptor = { version: 1, sessionId: id, roleId: input.agent,
         directory: this.directory, createdAt: Date.now(), agentOptions: role.agentOptions,
         ...(composition ? { agentPreset: composition.presetId } : {}) };
@@ -368,7 +367,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       try {
         // Resolve the recorded preset (or the host default) BEFORE resuming; a
         // host rejection aborts this resume and releases the lease below.
-        const composition = await this.options.composePeer?.(descriptor.agentPreset);
+        const composition = await this.options.composePeer?.(descriptor.agentPreset, "resume");
         const composed = composition !== undefined && descriptor.agentPreset !== composition.presetId;
         if (changed || composed) {
           // One rewrite carries both a repaired model and the resolved preset.

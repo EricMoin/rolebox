@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ afterEach(async () => {
  * dsh entry's role binding: a session switched to another role is unauthorized.
  */
 function setup(memberProblem?: (roleId: string) => string | undefined,
-  memberAuthorized?: (member: TeamMember) => boolean) {
+  memberAuthorized?: (member: TeamMember) => boolean, creatorPreset?: (sessionId: string) => string | undefined) {
   const directory = mkdtempSync(join(tmpdir(), "team-runtime-"));
   directories.push(directory);
   const roles = ["developer", "designer", "reviewer"].map(id => ({ id, config: { name: id }, subagents: [] }) as unknown as ResolvedRole);
@@ -58,7 +58,7 @@ function setup(memberProblem?: (roleId: string) => string | undefined,
     async attachWorkspace(id: string) { attached.push(id); if (attachFailure === id) throw new Error("Workspace registry unavailable"); },
   } as unknown as ISessionClient;
   function make(platformId = "opencode") {
-    const runtime = new TeamRuntime({ directory, platformId, session, roles: () => roles, canPollStatus: true,
+    const runtime = new TeamRuntime({ directory, platformId, session, roles: () => roles, canPollStatus: true, creatorPreset,
       ...(memberProblem ? { memberProblem } : {}), ...(memberAuthorized ? { memberAuthorized } : {}) });
     runtimes.push(runtime);
     return runtime;
@@ -92,6 +92,25 @@ function setup(memberProblem?: (roleId: string) => string | undefined,
 }
 
 describe("durable team runtime", () => {
+  it.each(["rolebox-workbench", undefined])("retains the team's initial preset (%s) when a peer first wakes after restart", async initial => {
+    const creatorPreset = vi.fn((): string | undefined => initial);
+    const f = setup(undefined, undefined, creatorPreset);
+    const createPeer = vi.spyOn(f.session, "create");
+    expect(creatorPreset).toHaveBeenCalledWith(owner.sessionID);
+    creatorPreset.mockReturnValue("standard");
+    f.runtime.add(owner, f.team.id, "designer");
+    expect(createPeer).not.toHaveBeenCalled();
+    await f.runtime.dispose();
+
+    const recovered = f.make();
+    recovered.send(owner, f.team.id, { kind: "message", content: "Design the screen" });
+    await recovered.tick();
+    expect(creatorPreset).toHaveBeenCalledTimes(1);
+    expect(createPeer.mock.calls).toStrictEqual([[{
+      directory: f.directory, agent: "designer", ...(initial ? { agentPreset: initial } : {}),
+    }]]);
+  });
+
   it("keeps a live member running beyond fifteen minutes without cancelling or replaying it", async () => {
     const f = setup();
     f.session.observeActivity = async id => f.statuses.get(id)?.type === "busy" ? "running" : "idle";

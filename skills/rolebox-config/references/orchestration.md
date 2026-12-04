@@ -417,8 +417,15 @@ attaches it to the Workspace that owns its directory; this is best effort, and a
 host without a Workspace registry leaves peers ungrouped. Peers created by older
 builds are repaired when the team's workspace runtime is restored at boot.
 
-On hosts that compose agents through agent presets (the DSH Web profile), rolebox
-resolves the host's default agent preset for each peer, records it on the peer
-session, and mounts it before the peer's first turn, so a peer starts with the
-same capability set as a new conversation. A host without an agent-preset
-registry keeps its process-wide composition.
+On DSH hosts with an agent-preset registry, `team_create` saves the creator's
+active preset ID on the team. Read `agentPreset` in `team_status(team_id)` to
+check the saved selection. Each peer mounts that preset before its first
+turn, including peers first woken after a host restart. The peer uses its own
+role, model and conversation history. If the inherited preset is unavailable
+when a new peer starts, restore the preset and use `team_resume` to retry.
+
+Teams without a saved preset ID, including teams created by older builds, use
+the host default when starting a new peer. Existing peers resume with the preset
+recorded for their session and fall back to the host default if that preset no
+longer resolves. On hosts without an agent-preset registry, teams without a
+saved preset use the host's process-wide composition.

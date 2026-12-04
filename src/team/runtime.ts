@@ -23,6 +23,8 @@ export interface TeamRuntimeOptions {
   session: ISessionClient;
   roles: () => ResolvedRole[];
   canPollStatus: boolean;
+  /** Capture the creator's current host preset before any peers are scheduled. */
+  creatorPreset?: (sessionId: string) => string | undefined;
   /**
    * Reject a role that cannot run a peer turn, returning the reason. Called by
    * {@link TeamRuntime.add} inside the durable update — after the platform,
@@ -196,9 +198,11 @@ export class TeamRuntime {
     if (!name.trim() || !goal.trim() || name.length > 200 || goal.length > 16000) throw new Error("Invalid team name or goal");
     if (!Number.isInteger(maxTurns) || maxTurns < 1 || maxTurns > 100) throw new Error("max_turns must be between 1 and 100");
     const member: TeamMember = { id: randomUUID(), roleId: actor.agent, sessionId: actor.sessionID, status: "active", cursor: 0, managed: false };
+    const agentPreset = this.options.creatorPreset?.(actor.sessionID);
     const state: TeamState = {
       version: 1, id: randomUUID(), name, goal, ownerSessionId: actor.sessionID,
       ownerRoleId: actor.agent, platformId: this.options.platformId, status: "active",
+      ...(agentPreset === undefined ? {} : { agentPreset }),
       createdAt: Date.now(), nextSeq: 1, maxTurns, turns: 0, members: [member], events: [], tasks: [],
     };
     append(state, { type: "team_created", sender: member.id, content: goal, wake: false });
@@ -703,7 +707,10 @@ export class TeamRuntime {
     if (!reserved) return;
     let sessionId = member.sessionId;
     if (!sessionId) {
-      const session = await withTimeout(this.options.session.create({ directory: this.options.directory, agent: member.roleId }), 30_000, "team session creation");
+      const session = await withTimeout(this.options.session.create({
+        directory: this.options.directory, agent: member.roleId,
+        ...(state.agentPreset === undefined ? {} : { agentPreset: state.agentPreset }),
+      }), 30_000, "team session creation");
       if (!session) throw new Error("Host could not create a team member session");
       sessionId = session.id;
       this.store.update(id, current => {

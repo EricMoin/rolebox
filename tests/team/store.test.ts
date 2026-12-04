@@ -76,6 +76,7 @@ describe("team store", () => {
     expect(store.read(original.id)).toEqual(original);
     expect(() => store.update(original.id, team => { team.id = "another-team"; })).toThrow("corrupt");
     expect(() => store.update(original.id, team => { team.nextSeq = 0; })).toThrow("corrupt");
+    expect(() => store.update(original.id, team => { team.agentPreset = ""; })).toThrow("corrupt");
     expect(() => store.update(original.id, team => {
       team.name = "async mutation";
       return Promise.resolve();
