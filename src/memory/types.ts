@@ -3,6 +3,10 @@
  * Consumers continue importing via the top-level types.ts barrel.
  */
 
+export const MEMORY_SCOPES = ["workspace", "workspace_role", "role"] as const;
+export const MEMORY_SCOPE_FILTERS = [...MEMORY_SCOPES, "both"] as const;
+export type MemoryScope = typeof MEMORY_SCOPES[number];
+
 /**
  * Memory configuration in role.yaml.
  * Controls how memories are injected into the system prompt.
@@ -14,8 +18,8 @@ export interface MemoryConfig {
   max_inject?: number;
   /** Minimum relevance level to inject: "high" | "medium" | "low" (default: "medium") */
   min_relevance?: "high" | "medium" | "low";
-  /** Which scope to inject: "role" | "workspace" | "both" (default: "both") */
-  scope?: "role" | "workspace" | "both";
+  /** Limit injected summaries to a scope. "both" includes all visible scopes. */
+  scope?: MemoryScope | "both";
   /** Keep and inject a session-focus memory entry across dsh compaction (DSH only; default: true) */
   session_focus?: boolean;
   /**
@@ -27,7 +31,7 @@ export interface MemoryConfig {
    * How turn recall builds its queries (DSH only; default: "auto").
    *
    * `auto` searches with the prompt first and runs the one-shot LLM query
-   * scout only when workspace memory is large (at least 20 entries by default)
+   * scout only when enough entries are visible (at least 20 by default)
    * and the deterministic search is weak (fewer than two hits). `always` runs
    * the scout on every new human prompt; `deterministic` never runs it.
    */

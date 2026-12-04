@@ -25,7 +25,7 @@ export interface DatabaseDriver {
   exec(sql: string): void;
   run(sql: string, ...params: unknown[]): void;
   query(sql: string): StatementDriver;
-  transaction<R>(fn: () => R): () => R;
+  transaction<R>(fn: () => R, mode?: "immediate"): () => R;
   close(): void;
 }
 
@@ -83,9 +83,9 @@ export function createDatabaseSync(
         },
       };
     },
-    transaction<R>(fn: () => R): () => R {
+    transaction<R>(fn: () => R, mode?: "immediate"): () => R {
       return () => {
-        db.exec("BEGIN");
+        db.exec(mode === "immediate" ? "BEGIN IMMEDIATE" : "BEGIN");
         try {
           const result = fn();
           db.exec("COMMIT");

@@ -34,6 +34,7 @@ describe("role memory configuration", () => {
     const configs: MemoryConfig[] = [
       { inject: false, max_inject: 0, min_relevance: "high", scope: "role" },
       { inject: true, max_inject: 100, min_relevance: "medium", scope: "workspace" },
+      { scope: "workspace_role" },
       { max_inject: 10, min_relevance: "low", scope: "both" },
       {},
     ];

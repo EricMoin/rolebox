@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -46,4 +47,9 @@ export function stateDirFor(dir: string): string {
  */
 export function memoryDbPath(dir: string): string {
   return join(dir, ROLEBOX_DIR, "memory.db");
+}
+
+/** Cross-project memories owned by individual roles. */
+export function roleMemoryDbPath(): string {
+  return join(process.env.ROLEBOX_ROLE_MEMORY_DIR || join(homedir(), ROLEBOX_DIR), "memory.db");
 }

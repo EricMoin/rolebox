@@ -1,7 +1,7 @@
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import { MemoryStore } from "./store.ts";
-import type { MemoryEntry } from "./types.ts";
+import { MEMORY_SCOPES, MEMORY_SCOPE_FILTERS, type MemoryEntry } from "./types.ts";
 
 function sourceSessions(sessions: string[] | undefined, currentSession: string): string[] {
   return [...new Set([...(sessions ?? []), currentSession].filter(Boolean))];
@@ -28,10 +28,10 @@ export function createMemoryWriteTool() {
         .optional()
         .default("note"),
       scope: z
-        .enum(["workspace", "role"])
+        .enum(MEMORY_SCOPES)
         .optional()
-        .default("role")
-        .describe("workspace=shared, role=private to current role"),
+        .default("workspace_role")
+        .describe("workspace_role saves privately for this role in this workspace (default). workspace shares with roles in this workspace. role saves privately for this role across workspaces."),
       tags: z
         .array(z.string())
         .optional()
@@ -44,7 +44,8 @@ export function createMemoryWriteTool() {
         .describe("Sessions supporting this memory; the current session is also recorded automatically"),
     },
     async execute(input, context) {
-      if (input.scope === "role" && !context.agent) {
+      const scope = input.scope ?? "workspace_role";
+      if (scope !== "workspace" && !context.agent) {
         return "Cannot write role-scoped memory without an active role. Select a role or use scope=workspace for shared knowledge.";
       }
       const store = await MemoryStore.create(context.directory);
@@ -53,9 +54,9 @@ export function createMemoryWriteTool() {
           title: input.title,
           content: input.content,
           category: input.category,
-          scope: input.scope,
+          scope,
           role_id:
-            input.scope === "workspace" ? "shared" : context.agent!,
+            scope === "workspace" ? "shared" : context.agent!,
           tags: input.tags ?? [],
           relevance: input.relevance,
           session_id: context.sessionID,
@@ -85,9 +86,9 @@ export function createMemoryRecallTool() {
         .default("markdown")
         .describe("Output format: 'markdown' for human-readable, 'json' for machine parsing"),
       scope: z
-        .enum(["workspace", "role", "both"])
+        .enum(MEMORY_SCOPE_FILTERS)
         .optional()
-        .default("both"),
+        .default("both").describe("Filter by memory scope. both includes all visible scopes."),
       category: z.string().optional().describe("Filter by category"),
       limit: z
         .number()
@@ -108,7 +109,7 @@ export function createMemoryRecallTool() {
           limit: input.limit,
         });
         for (const r of results) {
-          store.touch(r.id);
+          store.touch(r.id, context.agent ?? "");
         }
         if (input.format === "json") {
           return JSON.stringify(results, null, 2);
@@ -145,7 +146,7 @@ export function createMemoryReadTool() {
       try {
         const entry = store.read(input.id, context.agent ?? "");
         if (!entry) return input.format === "json" ? "null" : `Memory ID ${input.id} not found.`;
-        store.touch(entry.id);
+        store.touch(entry.id, context.agent ?? "");
         if (input.format === "json") return JSON.stringify(entry, null, 2);
         return `ID: ${entry.id}\nTitle: ${entry.title}\nScope: ${entry.scope} | Category: ${entry.category} | Relevance: ${entry.relevance}\nSource sessions: ${entry.source_sessions.join(", ")}\n\n${entry.content}`;
       } finally {
@@ -166,9 +167,9 @@ export function createMemoryListTool() {
     args: {
       format: z.enum(["markdown", "json"]).optional().describe("Output format; defaults to markdown"),
       scope: z
-        .enum(["workspace", "role", "both"])
+        .enum(MEMORY_SCOPE_FILTERS)
         .optional()
-        .default("both"),
+        .default("both").describe("Filter by memory scope. both includes all visible scopes."),
       category: z.string().optional(),
       limit: z.number().int().min(1).max(100).default(20),
       offset: z.number().int().min(0).optional().describe("Skip this many summaries for pagination; defaults to 0"),

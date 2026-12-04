@@ -1,13 +1,18 @@
-import { afterAll, afterEach, expect } from "vitest";
+import { afterAll, afterEach, beforeEach, expect } from "vitest";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import "./log-dir-preload.ts";
 
-const temporaryEnvironment = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+const temporaryEnvironment = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP,
+  ROLEBOX_ROLE_MEMORY_DIR: process.env.ROLEBOX_ROLE_MEMORY_DIR };
 const temporaryDirectory = mkdtempSync(join(realpathSync.native(process.env.RUNNER_TEMP || tmpdir()), "rolebox-test-worker-"));
 process.env.TMPDIR = process.env.TMP = process.env.TEMP = temporaryDirectory;
+// Each test and its subprocesses share one role store across their fixture workspaces.
+process.env.ROLEBOX_ROLE_MEMORY_DIR = join(temporaryDirectory, "role-memory");
+beforeEach(() => { process.env.ROLEBOX_ROLE_MEMORY_DIR = join(temporaryDirectory, randomUUID()); });
 afterAll(async () => {
   for (const [key, value] of Object.entries(temporaryEnvironment)) {
     if (value === undefined) delete process.env[key];

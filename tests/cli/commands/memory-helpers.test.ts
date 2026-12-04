@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -15,6 +15,20 @@ afterEach(() => {
 });
 
 describe("resolveProjectRoot", () => {
+  it("keeps an uninitialized project under the shared role memory directory's parent independent", () => {
+    const roleMemoryDir = join(tmpDir, ".rolebox");
+    const project = join(tmpDir, "projects", "demo");
+    mkdirSync(roleMemoryDir);
+    mkdirSync(project, { recursive: true });
+    vi.stubEnv("ROLEBOX_ROLE_MEMORY_DIR", roleMemoryDir);
+    try {
+      expect(resolveProjectRoot(project)).toBe(project);
+      expect(resolveProjectRoot(tmpDir)).toBe(tmpDir);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("returns the directory containing .rolebox when found above the start path", () => {
     mkdirSync(join(tmpDir, "a", "b", ".rolebox"), { recursive: true });
     const start = join(tmpDir, "a", "b", "c", "d");

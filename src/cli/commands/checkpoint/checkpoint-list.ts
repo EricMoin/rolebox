@@ -10,25 +10,12 @@
 import { defineCommand } from "citty";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
+import { resolveProjectRoot } from "../../fs-utils.ts";
 import { bold, dim } from "../../format.ts";
 import { formatDuration, formatTimestamp, truncateText } from "../../../utils/text-format.ts";
 import { FileSystemCheckpointStore } from "../../../dispatch/checkpoint/checkpoint-store.ts";
 import { DEFAULT_CHECKPOINT_TTL_MS } from "../../../dispatch/config.ts";
-
-/**
- * Resolve the project root by looking for a `.rolebox` directory.
- */
-function resolveProjectRoot(start: string): string {
-  let dir = start;
-  for (let i = 0; i < 64; i++) {
-    if (existsSync(join(dir, ".rolebox"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return start;
-}
 
 /**
  * Epoch milliseconds for a row's `created_at`, or `null` when it is missing,

@@ -178,9 +178,13 @@ describe("DSH memory prompt and execution integration", () => {
     Object.freeze(agent.session.header);
     f.active.set(agent.id, "role-a");
     await f.call("memory_write", { title: "First workspace", content: "First evidence" }, agent);
+    const receipt = await f.call("memory_write", { title: "Design preference", content: "Show a prototype first", scope: "role" }, agent);
+    const id = receipt.split("ID: ")[1];
     agent.session.events.push({ type: "working-directory/change", data: { cwd: join(root, "second") } });
     expect(f.memory.render(agent)).not.toContain("First workspace");
-    expect(await f.call("memory_list", { format: "json" }, agent)).toBe("[]");
+    expect(f.memory.render(agent)).toContain("Design preference");
+    expect(await f.call("memory_read", { id }, agent)).toContain("Show a prototype first");
+    expect(await f.call("memory_list", { scope: "workspace_role", format: "json" }, agent)).toBe("[]");
     await f.call("memory_write", { title: "Second workspace", content: "Second evidence" }, agent);
     expect(f.memory.render(agent)).toContain("Second workspace");
     agent.session.events.push({ type: "working-directory/change", data: { cwd: join(root, "first") } });
@@ -217,8 +221,8 @@ describe("DSH memory prompt and execution integration", () => {
     await f.call("memory_write", { title: "Child descriptor memory", content: "Child evidence" }, agent);
     const store = MemoryStore.open(root);
     try {
-      expect(store.list({ roleId: "parent", scope: "role" })).toEqual([]);
-      expect(store.list({ roleId: "parent--worker", scope: "role" })[0].title).toBe("Child descriptor memory");
+      expect(store.list({ roleId: "parent", scope: "workspace_role" })).toEqual([]);
+      expect(store.list({ roleId: "parent--worker", scope: "workspace_role" })[0].title).toBe("Child descriptor memory");
     } finally { store.close(); }
   });
 
@@ -266,7 +270,7 @@ describe("DSH memory prompt and execution integration", () => {
     await f.call("memory_write", { title: "Worker memory", content: "Worker fact" }, agent);
     const store = MemoryStore.open(root);
     try {
-      expect(store.list({ roleId: "parent--worker", scope: "role" })[0]).toMatchObject({ title: "Worker memory", role_id: "parent--worker" });
+      expect(store.list({ roleId: "parent--worker", scope: "workspace_role" })[0]).toMatchObject({ title: "Worker memory", role_id: "parent--worker" });
     } finally { store.close(); }
     expect(f.memory.render(agent)).toContain("Worker memory");
   });

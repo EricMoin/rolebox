@@ -272,6 +272,17 @@ describe("memory clean", () => {
   // ── Delete ────────────────────────────────────────────────────────────
 
   describe("delete", () => {
+    it("retains role memories when global and project entries share one database file", async () => {
+      const db = openDb();
+      insertEntry(db, { scope: "role", title: "Cross-project memory" });
+      insertEntry(db, { scope: "workspace_role", title: "Private project memory" });
+      insertEntry(db, { scope: "workspace", title: "Shared project memory" });
+      db.close();
+
+      await captureLogs(() => invokeClean({ yes: true }));
+      expect(allTitles()).toEqual(["Cross-project memory"]);
+    });
+
     it("removes stale entries and keeps non-stale when --yes is passed", async () => {
       const db = openDb();
       // Stale: access_count=0, accessed_at far in the past

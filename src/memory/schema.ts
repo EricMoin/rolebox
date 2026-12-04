@@ -11,6 +11,12 @@ const CURRENT_TRIGGER_MARKER = "new.search_text";
  * and migrates a pre-bigram database in place. All creation is idempotent.
  */
 export function ensureMemorySchema(db: DatabaseDriver): void {
+  // Concurrent workspaces can open the same, still-empty role database.
+  // Acquire the writer lock before deciding whether its FTS index needs repair.
+  db.transaction(() => initializeSchema(db), "immediate")();
+}
+
+function initializeSchema(db: DatabaseDriver): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS memories (
       id              TEXT PRIMARY KEY,
@@ -89,41 +95,38 @@ function needsMigration(db: DatabaseDriver): boolean {
  * content table.
  */
 function migrate(db: DatabaseDriver): void {
-  const migrateTransaction = db.transaction(() => {
-    dropTriggers(db);
-    db.exec("DROP TABLE IF EXISTS memories_fts");
+  dropTriggers(db);
+  db.exec("DROP TABLE IF EXISTS memories_fts");
 
-    const columns = db.query("PRAGMA table_info(memories)").all() as Array<{ name?: unknown }>;
-    if (!columns.some(column => column.name === "search_text")) {
-      db.exec("ALTER TABLE memories ADD COLUMN search_text TEXT");
-    }
+  const columns = db.query("PRAGMA table_info(memories)").all() as Array<{ name?: unknown }>;
+  if (!columns.some(column => column.name === "search_text")) {
+    db.exec("ALTER TABLE memories ADD COLUMN search_text TEXT");
+  }
 
-    const rows = db
-      .query("SELECT rowid, title, content, tags FROM memories")
-      .all() as Array<{ rowid: number; title: unknown; content: unknown; tags: unknown }>;
-    for (const row of rows) {
-      db.run(
-        "UPDATE memories SET search_text = ? WHERE rowid = ?",
-        memorySearchText({
-          title: String(row.title ?? ""),
-          content: String(row.content ?? ""),
-          tags: parseTags(row.tags),
-        }),
-        row.rowid,
-      );
-    }
+  const rows = db
+    .query("SELECT rowid, title, content, tags FROM memories")
+    .all() as Array<{ rowid: number; title: unknown; content: unknown; tags: unknown }>;
+  for (const row of rows) {
+    db.run(
+      "UPDATE memories SET search_text = ? WHERE rowid = ?",
+      memorySearchText({
+        title: String(row.title ?? ""),
+        content: String(row.content ?? ""),
+        tags: parseTags(row.tags),
+      }),
+      row.rowid,
+    );
+  }
 
-    db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-        search_text,
-        content='memories',
-        content_rowid='rowid'
-      )
-    `);
-    createTriggers(db);
-    db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
-  });
-  migrateTransaction();
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+      search_text,
+      content='memories',
+      content_rowid='rowid'
+    )
+  `);
+  createTriggers(db);
+  db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
 }
 
 /** Drop every FTS-sync trigger so a reindex cannot write a stale index. */

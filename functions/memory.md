@@ -76,12 +76,11 @@ Avoid storing ephemeral or redundant information:
 
 ## Scope for Memories
 
-When writing, decide whether each piece of knowledge belongs at the workspace level or the role level:
+Choose the scope for each entry based on who should recall it.
 
-- **`scope: workspace`** — shared knowledge useful to all roles: project facts, architecture decisions, conventions. The `role_id` is set to `shared`.
-- **`scope: role`** — role-specific working notes: how this role interprets patterns, role-specific preferences, internal methodology. The `role_id` is set to the current role.
-
-When in doubt, prefer **workspace** scope — it surfaces in all sessions and maximizes the value of the consolidation pass.
+- **`workspace`** shares project facts and decisions with every role in this workspace.
+- **`workspace_role`** keeps project-specific notes private to the role working on them.
+- **`role`** carries the current role's reusable preferences or methods across projects.
 
 ## Result Summary
 

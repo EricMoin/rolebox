@@ -23,11 +23,15 @@ describe("context_assemble memory visibility", () => {
       try {
         for (const roleId of ["role-a", "role-b", "shared"]) {
           store.write({
-            scope: roleId === "shared" ? "workspace" : "role", role_id: roleId,
+            scope: roleId === "shared" ? "workspace" : "workspace_role", role_id: roleId,
             title: `${prefix} ${roleId} cache`, content: `${prefix} ${roleId} evidence`,
             category: "decision", tags: [], relevance: "medium", session_id: "source", source_sessions: ["source"],
           });
         }
+        if (workspace === otherDirectory) store.write({
+          scope: "role", role_id: "role-a", title: "Cross-project cache rule", content: "Role-wide evidence",
+          category: "lesson", tags: [], relevance: "medium", session_id: "source", source_sessions: ["source"],
+        });
       } finally { store.close(); }
     }
   });
@@ -48,11 +52,12 @@ describe("context_assemble memory visibility", () => {
     });
   }
 
-  it("searches the current workspace and shares only workspace plus current-role entries", async () => {
+  it("includes cross-project role lessons and visible memories from the current workspace", async () => {
     const assemble = tool();
     const result = await assemble.execute(z.object(assemble.args).parse({ topic: "cache", sources: ["memory"] }), context("role-a"));
     expect(result).toContain("Current role-a evidence");
     expect(result).toContain("Current shared evidence");
+    expect(result).toContain("Role-wide evidence");
     expect(result).not.toContain("Current role-b evidence");
     expect(result).not.toContain("Other");
   });
@@ -63,6 +68,7 @@ describe("context_assemble memory visibility", () => {
     expect(result).toContain("Current shared evidence");
     expect(result).not.toContain("role-a evidence");
     expect(result).not.toContain("role-b evidence");
+    expect(result).not.toContain("Role-wide evidence");
     expect(result).not.toContain("Other");
   });
 

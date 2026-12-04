@@ -87,6 +87,18 @@ async function insertEntry(
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 describe("memory export", () => {
+  it("exports both project scopes by default and includes global role memories on request", async () => {
+    const shared = await insertEntry({ scope: "workspace" });
+    const privateProject = await insertEntry({ scope: "workspace_role" });
+    const global = await insertEntry({ scope: "role" });
+    const { exportCommand } = await importExport();
+    for (const [scope, expected] of [[undefined, [shared, privateProject]], ["role", [global]], ["both", [shared, privateProject, global]]] as const) {
+      const { stdout } = await captureLogs(() => invoke(exportCommand, { format: "json", scope }));
+      const entries: Array<{ id: string }> = JSON.parse(stdout.join("\n"));
+      expect(entries.map(entry => entry.id).sort()).toEqual([...expected].sort());
+    }
+  });
+
   it("exports markdown to stdout with header and entry structure", async () => {
     await insertEntry({
       title: "My Markdown Entry",

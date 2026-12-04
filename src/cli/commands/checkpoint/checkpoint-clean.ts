@@ -12,23 +12,10 @@ import { defineCommand } from "citty";
 import * as clack from "@clack/prompts";
 import { existsSync } from "node:fs";
 import { readdir, unlink } from "node:fs/promises";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
+import { resolveProjectRoot } from "../../fs-utils.ts";
 import { DEFAULT_CHECKPOINT_TTL_MS } from "../../../dispatch/config.ts";
 import { FileSystemCheckpointStore } from "../../../dispatch/checkpoint/checkpoint-store.ts";
-
-/**
- * Resolve the project root by looking for a `.rolebox` directory.
- */
-function resolveProjectRoot(start: string): string {
-  let dir = start;
-  for (let i = 0; i < 64; i++) {
-    if (existsSync(join(dir, ".rolebox"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return start;
-}
 
 export const cleanCommand = defineCommand({
   meta: {

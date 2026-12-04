@@ -15,6 +15,10 @@ export const exportCommand = defineCommand({
     description: "Export memory entries to markdown or json",
   },
   args: {
+    scope: {
+      type: "string",
+      description: "Scopes to export (workspace|workspace_role|role|both). Defaults to the two project scopes.",
+    },
     format: {
       type: "string",
       description: "Output format (markdown|json)",
@@ -30,7 +34,12 @@ export const exportCommand = defineCommand({
     const projectDir = resolveProjectRoot(process.cwd());
     const store = await MemoryStore.create(projectDir);
     try {
-      const summaries = store.list({ limit: 1000 });
+      const limit = 1000;
+      const summaries = args.scope === undefined
+        ? [...store.list({ scope: "workspace", limit }), ...store.list({ scope: "workspace_role", limit })]
+          .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id))
+          .slice(0, limit)
+        : store.list({ scope: args.scope, limit });
 
       if (summaries.length === 0) {
         console.log("No memory entries to export.");

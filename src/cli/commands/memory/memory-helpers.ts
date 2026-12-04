@@ -4,19 +4,7 @@
  * @module
  */
 
-import { existsSync } from "node:fs";
-import { join, dirname } from "node:path";
-
-export function resolveProjectRoot(start: string): string {
-  let dir = start;
-  for (let i = 0; i < 64; i++) {
-    if (existsSync(join(dir, ".rolebox"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return start;
-}
+export { resolveProjectRoot } from "../../fs-utils.ts";
 
 export function truncate(s: string, maxLen: number): string {
   if (s.length <= maxLen) return s;

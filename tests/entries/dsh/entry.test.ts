@@ -635,7 +635,7 @@ function seedWorkspaceMemory(
   const store = MemoryStore.open(workspace);
   try {
     store.write({
-      scope: roleId ? "role" : "workspace",
+      scope: roleId ? "workspace_role" : "workspace",
       role_id: roleId ?? "shared",
       category: "fact",
       title: entry.title,

@@ -45,6 +45,10 @@ Data home: `$ROLEBOX_DATA_DIR`, then `$XDG_DATA_HOME/rolebox`, then
 `%LOCALAPPDATA%/rolebox` on Windows or `~/.local/share/rolebox` on Unix/macOS.
 Do not confuse either home with the active harness home.
 
+Cross-project role memories use `~/.rolebox/memory.db` by default.
+`ROLEBOX_ROLE_MEMORY_DIR` overrides the containing directory. Project memories
+use `.rolebox/memory.db` inside each workspace. See [Memory scopes](roles.md#memory).
+
 Synced role paths share their source across harnesses. Editing through one link
 changes that shared role. For a project-specific variant, use the workspace role
 tree. Avoid editing generated agent files or the lock file by hand.

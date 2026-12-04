@@ -1,14 +1,15 @@
-import { mkdirSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
-import { type DatabaseDriver, createDatabase, createDatabaseSync } from "./db-driver.ts";
-import { memoryDbPath } from "../utils/state-paths.ts";
+import { type DatabaseDriver, createDatabaseSync } from "./db-driver.ts";
+import { memoryDbPath, roleMemoryDbPath } from "../utils/state-paths.ts";
 import { createSubLogger } from "../logger.ts";
 import { logEvent } from "../log/index.ts";
 import type { MemoryEntry, MemorySummary } from "../types.ts";
+import { MEMORY_SCOPES } from "./types.ts";
 import { ensureMemorySchema } from "./schema.ts";
 import { memorySearchText } from "./normalize.ts";
-import { searchMemories, type MemorySearchOptions } from "./search.ts";
+import { searchMemories, type MemorySearchOptions, type MemorySource } from "./search.ts";
 import { memoryVisibility } from "./visibility.ts";
 
 const log = createSubLogger("memory:store");
@@ -33,46 +34,73 @@ export interface MemoryListSummary extends MemorySummary {
 export type { MemorySearchOptions } from "./search.ts";
 
 export class MemoryStore {
-  private db: DatabaseDriver;
+  private readonly db = createDatabaseSync(":memory:");
+  private readonly paths: Record<"project" | "roles", string>;
+  private readonly attached = new Map<string, { schema: "project" | "roles"; dev: bigint; ino: bigint }>();
+  private closed = false;
 
-  private constructor(db: DatabaseDriver) {
-    this.db = db;
+  private constructor(workspaceDir: string) {
+    this.paths = { project: memoryDbPath(workspaceDir), roles: roleMemoryDbPath() };
+    this.db.exec("PRAGMA busy_timeout = 5000");
+  }
+
+  static async create(workspaceDir: string): Promise<MemoryStore> {
+    return MemoryStore.open(workspaceDir);
+  }
+
+  static open(workspaceDir: string): MemoryStore {
+    return new MemoryStore(workspaceDir);
   }
 
   /**
-   * Opens the Node SQLite database and runs schema migration.
+   * Attach on demand. A role-only write can run in a read-only checkout;
+   * reading an empty scope does not create a database in either location.
    */
-  static async create(workspaceDir: string): Promise<MemoryStore> {
-    const path = memoryDbPath(workspaceDir);
-    mkdirSync(dirname(path), { recursive: true });
-    const db = await createDatabase(path);
-    return MemoryStore.initialize(db);
-  }
-
-  /** Open synchronously for host prompt providers that cannot await. */
-  static open(workspaceDir: string): MemoryStore {
-    const path = memoryDbPath(workspaceDir);
-    mkdirSync(dirname(path), { recursive: true });
-    return MemoryStore.initialize(createDatabaseSync(path));
-  }
-
-  private static initialize(db: DatabaseDriver): MemoryStore {
-    try {
-      db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA foreign_keys = ON");
-      const store = new MemoryStore(db);
-      store.ensureSchema();
-      return store;
-    } catch (error) {
-      db.close();
-      throw error;
+  private source(location: "project" | "roles", create: boolean): MemorySource | undefined {
+    if (this.closed) throw new Error("Memory database is closed");
+    const path = this.paths[location];
+    let file = this.attached.get(path);
+    if (!file) {
+      if (!create && !existsSync(path)) return undefined;
+      if (create) {
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        closeSync(openSync(path, "a", 0o600));
+      }
+      const { dev, ino } = statSync(path, { bigint: true });
+      // The workspace may itself be the home directory (also via a symlink).
+      file = [...this.attached.values()].find(candidate => candidate.dev === dev && candidate.ino === ino);
+      if (!file) {
+        const storage = createDatabaseSync(path);
+        try {
+          storage.exec("PRAGMA busy_timeout = 5000");
+          try {
+            storage.exec("PRAGMA journal_mode = WAL");
+          } catch (error) {
+            // Simultaneous first opens may race to switch the journal to WAL.
+            // SQLite retains a valid journal, so schema setup can still proceed.
+            if ((error as { errcode?: number }).errcode !== 5) throw error;
+          }
+          ensureMemorySchema(storage);
+        } finally {
+          storage.close();
+        }
+        this.db.run(`ATTACH DATABASE ? AS ${location}`, path);
+        file = { schema: location, dev, ino };
+      }
+      this.attached.set(path, file);
     }
+    return { schema: file.schema, scopes: location === "roles" ? "('role')" : "('workspace','workspace_role')" };
   }
 
-  // ── Schema ──────────────────────────────────────────────────────────────
-
-  private ensureSchema(): void {
-    ensureMemorySchema(this.db);
+  private *sources(roleId?: string, scope?: string): Generator<MemorySource> {
+    if (scope !== "role") {
+      const project = this.source("project", false);
+      if (project) yield project;
+    }
+    if (roleId !== "" && (!scope || scope === "both" || scope === "role")) {
+      const roles = this.source("roles", false);
+      if (roles) yield roles;
+    }
   }
 
   // ── CRUD ────────────────────────────────────────────────────────────────
@@ -84,31 +112,29 @@ export class MemoryStore {
   write(
     entry: Omit<MemoryEntry, "id" | "created_at" | "updated_at" | "accessed_at" | "access_count">,
   ): string {
+    if (!MEMORY_SCOPES.some(scope => scope === entry.scope)) throw new Error(`Unknown memory scope: ${entry.scope}`);
     const id = randomUUID();
     const now = new Date().toISOString();
 
-    const doWrite = this.db.transaction((): string => {
-      this.db.run(
-        `INSERT INTO memories (id, scope, role_id, category, title, content, tags, relevance, created_at, updated_at, session_id, source_sessions, search_text)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        id,
-        entry.scope,
-        entry.role_id,
-        entry.category,
-        entry.title,
-        entry.content,
-        JSON.stringify(entry.tags ?? []),
-        entry.relevance ?? "medium",
-        now,
-        now,
-        entry.session_id,
-        JSON.stringify(entry.source_sessions ?? []),
-        memorySearchText({ title: entry.title, content: entry.content, tags: entry.tags }),
-      );
-      return id;
-    });
-
-    return doWrite();
+    const source = this.source(entry.scope === "role" ? "roles" : "project", true)!;
+    this.db.run(
+      `INSERT INTO ${source.schema}.memories (id, scope, role_id, category, title, content, tags, relevance, created_at, updated_at, session_id, source_sessions, search_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      entry.scope,
+      entry.role_id,
+      entry.category,
+      entry.title,
+      entry.content,
+      JSON.stringify(entry.tags ?? []),
+      entry.relevance ?? "medium",
+      now,
+      now,
+      entry.session_id,
+      JSON.stringify(entry.source_sessions ?? []),
+      memorySearchText({ title: entry.title, content: entry.content, tags: entry.tags }),
+    );
+    return id;
   }
 
   /**
@@ -117,23 +143,28 @@ export class MemoryStore {
    */
   read(id: string, roleId?: string): MemoryEntry | null {
     try {
-      const visibility = memoryVisibility(roleId);
-      const row = this.db
-        .query(`SELECT * FROM memories WHERE id = ? AND ${visibility.sql}`)
-        .get(id, ...visibility.params) as Record<string, unknown> | undefined;
-
-      if (!row) return null;
-
-      return {
-        ...withoutSearchText(row),
-        tags: parseJsonArray(row.tags),
-        source_sessions: parseJsonArray(row.source_sessions),
-        access_count: Number(row.access_count),
-      } as MemoryEntry;
+      for (const source of this.sources(roleId)) {
+        const entry = this.readFrom(source, id, roleId);
+        if (entry) return entry;
+      }
+      return null;
     } catch (err) {
       logEvent("store.read-failed", { id, error: String(err) });
       return null;
     }
+  }
+
+  private readFrom(source: MemorySource, id: string, roleId?: string): MemoryEntry | null {
+    const visibility = memoryVisibility(roleId);
+    const row = this.db.query(`SELECT * FROM ${source.schema}.memories WHERE id = ? AND scope IN ${source.scopes} AND ${visibility.sql}`)
+      .get(id, ...visibility.params) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      ...withoutSearchText(row),
+      tags: parseJsonArray(row.tags),
+      source_sessions: parseJsonArray(row.source_sessions),
+      access_count: Number(row.access_count),
+    } as MemoryEntry;
   }
 
   /**
@@ -142,69 +173,76 @@ export class MemoryStore {
    * Merges source sessions so provenance survives later updates.
    */
   update(id: string, fields: Partial<MemoryEntry>, roleId?: string): boolean {
-    const doUpdate = this.db.transaction(() => {
-      const existing = this.read(id, roleId);
-      if (!existing) return false;
-      if (roleId !== undefined &&
-          ((fields.scope !== undefined && fields.scope !== existing.scope) ||
-           (fields.role_id !== undefined && fields.role_id !== existing.role_id))) return false;
-      const now = new Date().toISOString();
-      const sets: string[] = [];
-      const params: unknown[] = [];
+    for (const source of this.sources(roleId)) {
+      const updated = this.db.transaction(() => {
+        const existing = this.readFrom(source, id, roleId);
+        return existing ? this.updateEntry(source, existing, fields) : undefined;
+      }, "immediate")();
+      if (updated !== undefined) return updated;
+    }
+    return false;
+  }
 
-      const fieldMap: Array<[keyof MemoryEntry, string]> = [
-        ["scope", "scope"],
-        ["role_id", "role_id"],
-        ["category", "category"],
-        ["title", "title"],
-        ["content", "content"],
-        ["relevance", "relevance"],
-        ["session_id", "session_id"],
-      ];
+  private updateEntry(source: MemorySource, existing: MemoryEntry, fields: Partial<MemoryEntry>): boolean {
+    if ((fields.scope !== undefined && fields.scope !== existing.scope) ||
+        (fields.role_id !== undefined && fields.role_id !== existing.role_id)) return false;
+    const now = new Date().toISOString();
+    const sets: string[] = [];
+    const params: unknown[] = [];
 
-      for (const [key, col] of fieldMap) {
-        if (fields[key] !== undefined) {
-          sets.push(`${col} = ?`);
-          params.push(fields[key]);
-        }
+    const fieldMap: Array<[keyof MemoryEntry, string]> = [
+      ["category", "category"],
+      ["title", "title"],
+      ["content", "content"],
+      ["relevance", "relevance"],
+      ["session_id", "session_id"],
+    ];
+
+    for (const [key, col] of fieldMap) {
+      if (fields[key] !== undefined) {
+        sets.push(`${col} = ?`);
+        params.push(fields[key]);
       }
+    }
 
-      if (fields.tags !== undefined) {
-        sets.push("tags = ?");
-        params.push(JSON.stringify(fields.tags));
-      }
+    if (fields.tags !== undefined) {
+      sets.push("tags = ?");
+      params.push(JSON.stringify(fields.tags));
+    }
 
-      if (fields.source_sessions !== undefined) {
-        sets.push("source_sessions = ?");
-        params.push(JSON.stringify([...new Set([...existing.source_sessions, ...fields.source_sessions])]));
-      }
+    if (fields.source_sessions !== undefined) {
+      sets.push("source_sessions = ?");
+      params.push(JSON.stringify([...new Set([...existing.source_sessions, ...fields.source_sessions])]));
+    }
 
-      if (fields.title !== undefined || fields.content !== undefined || fields.tags !== undefined) {
-        sets.push("search_text = ?");
-        params.push(memorySearchText({
-          title: fields.title ?? existing.title,
-          content: fields.content ?? existing.content,
-          tags: fields.tags ?? existing.tags,
-        }));
-      }
+    if (fields.title !== undefined || fields.content !== undefined || fields.tags !== undefined) {
+      sets.push("search_text = ?");
+      params.push(memorySearchText({
+        title: fields.title ?? existing.title,
+        content: fields.content ?? existing.content,
+        tags: fields.tags ?? existing.tags,
+      }));
+    }
 
-      sets.push("updated_at = ?");
-      params.push(now);
+    sets.push("updated_at = ?");
+    params.push(now);
 
-      const sql = `UPDATE memories SET ${sets.join(", ")} WHERE id = ?`;
-      params.push(id);
-      this.db.run(sql, ...params);
-      return true;
-    });
-
-    return doUpdate();
+    const sql = `UPDATE ${source.schema}.memories SET ${sets.join(", ")} WHERE id = ?`;
+    params.push(existing.id);
+    this.db.run(sql, ...params);
+    return true;
   }
 
   /**
    * Delete a memory entry by ID. The AFTER DELETE trigger cleans up the FTS index.
    */
-  delete(id: string): void {
-    this.db.run("DELETE FROM memories WHERE id = ?", id);
+  delete(id: string, roleId?: string): void {
+    const visibility = memoryVisibility(roleId);
+    for (const source of this.sources(roleId)) {
+      const removed = this.db.query(`DELETE FROM ${source.schema}.memories
+        WHERE id = ? AND scope IN ${source.scopes} AND ${visibility.sql} RETURNING id`).get(id, ...visibility.params);
+      if (removed) return;
+    }
   }
 
   // ── Query ───────────────────────────────────────────────────────────────
@@ -259,7 +297,9 @@ export class MemoryStore {
     const limit = options?.limit ?? 20;
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-    const sql = `SELECT id, title, category, relevance, updated_at, scope, role_id, source_sessions FROM memories ${where} ${orderClause}, id LIMIT ? OFFSET ?`;
+    const sources = [...this.sources(options?.roleId, options?.scope)];
+    if (sources.length === 0) return [];
+    const sql = `SELECT id, title, category, relevance, updated_at, scope, role_id, source_sessions FROM (${memoryRows(sources)}) ${where} ${orderClause}, id LIMIT ? OFFSET ?`;
 
     params.push(limit, options?.offset ?? 0);
 
@@ -278,16 +318,21 @@ export class MemoryStore {
    * Supports optional scope and category filtering.
    */
   search(options: MemorySearchOptions): MemoryEntry[] {
-    return searchMemories(this.db, options);
+    return searchMemories(this.db, [...this.sources(options.roleId, options.scope)], options);
   }
 
   /**
    * Update the accessed_at timestamp and increment access_count for a memory.
    * Called when a memory is recalled via search or direct read.
    */
-  touch(id: string): void {
+  touch(id: string, roleId?: string): void {
     const now = new Date().toISOString();
-    this.db.run("UPDATE memories SET accessed_at = ?, access_count = access_count + 1 WHERE id = ?", now, id);
+    const visibility = memoryVisibility(roleId);
+    for (const source of this.sources(roleId)) {
+      const touched = this.db.query(`UPDATE ${source.schema}.memories SET accessed_at = ?, access_count = access_count + 1
+        WHERE id = ? AND scope IN ${source.scopes} AND ${visibility.sql} RETURNING id`).get(now, id, ...visibility.params);
+      if (touched) return;
+    }
   }
 
   // ── Stats ───────────────────────────────────────────────────────────────
@@ -295,29 +340,21 @@ export class MemoryStore {
   /**
    * Return aggregated statistics about the memory store.
    */
-  stats(): {
+  stats(roleId?: string): {
     total: number;
     byScope: Record<string, number>;
     byCategory: Record<string, number>;
     byRelevance: Record<string, number>;
   } {
     try {
-      const total = (
-        this.db.query("SELECT COUNT(*) as count FROM memories").get() as { count: number }
-      ).count;
-
-      const byScope = this.db
-        .query("SELECT scope, COUNT(*) as count FROM memories GROUP BY scope")
-        .all() as { scope: string; count: number }[];
-
-      const byCategory = this.db
-        .query("SELECT category, COUNT(*) as count FROM memories GROUP BY category")
-        .all() as { category: string; count: number }[];
-
-      const byRelevance = this.db
-        .query("SELECT relevance, COUNT(*) as count FROM memories GROUP BY relevance")
-        .all() as { relevance: string; count: number }[];
-
+      const sources = [...this.sources(roleId)];
+      if (sources.length === 0) return { total: 0, byScope: {}, byCategory: {}, byRelevance: {} };
+      const visibility = memoryVisibility(roleId);
+      const table = `FROM (${memoryRows(sources)}) WHERE ${visibility.sql}`;
+      const { count: total } = this.db.query(`SELECT COUNT(*) AS count ${table}`).get(...visibility.params) as { count: number };
+      const byScope = this.db.query(`SELECT scope, COUNT(*) AS count ${table} GROUP BY scope`).all(...visibility.params) as Record<string, unknown>[];
+      const byCategory = this.db.query(`SELECT category, COUNT(*) AS count ${table} GROUP BY category`).all(...visibility.params) as Record<string, unknown>[];
+      const byRelevance = this.db.query(`SELECT relevance, COUNT(*) AS count ${table} GROUP BY relevance`).all(...visibility.params) as Record<string, unknown>[];
       return {
         total,
         byScope: toRecord(byScope, "scope"),
@@ -337,11 +374,16 @@ export class MemoryStore {
    */
   close(): void {
     try {
+      this.closed = true;
       this.db.close();
     } catch (err) {
       log.warn("memory store close error", { error: String(err) });
     }
   }
+}
+
+function memoryRows(sources: MemorySource[]): string {
+  return sources.map(source => `SELECT * FROM ${source.schema}.memories WHERE scope IN ${source.scopes}`).join(" UNION ALL ");
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────

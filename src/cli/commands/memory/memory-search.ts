@@ -22,7 +22,7 @@ export const searchCommand = defineCommand({
     },
     scope: {
       type: "string",
-      description: "Filter by scope (workspace|role|both)",
+      description: "Filter by scope (workspace|workspace_role|role|both)",
       default: "both",
     },
     limit: {

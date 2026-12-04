@@ -17,7 +17,7 @@ export const listCommand = defineCommand({
   args: {
     scope: {
       type: "string",
-      description: "Filter by scope (workspace|role|both)",
+      description: "Filter by scope (workspace|workspace_role|role|both)",
       default: "both",
     },
     category: {

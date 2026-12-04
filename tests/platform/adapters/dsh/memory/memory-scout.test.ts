@@ -138,7 +138,7 @@ describe("DSH memory query scout", () => {
     const store = MemoryStore.open(root);
     try {
       return store.write({
-        scope: "workspace",
+        scope: options.roleId ? "role" : "workspace",
         role_id: options.roleId ?? "shared",
         category: "fact",
         title: options.title ?? "Misc note",
@@ -300,8 +300,9 @@ describe("DSH memory query scout", () => {
   }
 
   it("does not call the model in auto mode when workspace memory is small", async () => {
-    const f = fixture();
+    const f = fixture({ minEntries: 2 });
     seed({ title: "Unrelated", content: "Unrelated workspace content." });
+    seed({ roleId: "other-role", title: "Private note" });
     f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
     const { llm, calls } = fakeLlm(fenced(["deployment"]));
     f.install(llm);

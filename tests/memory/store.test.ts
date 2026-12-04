@@ -1,9 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MemoryStore } from "../../src/memory/store.ts";
+import { createDatabaseSync } from "../../src/memory/db-driver.ts";
+import { memoryDbPath, roleMemoryDbPath } from "../../src/utils/state-paths.ts";
 import type { MemoryEntry } from "../../src/types.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -67,6 +69,83 @@ describe("MemoryStore", () => {
 
   afterEach(() => {
     cleanup(store, tempDir);
+  });
+
+  it("opens only the stores it needs and finds role memories written from another project", () => {
+    const anotherDir = join(tempDir, "another");
+    const another = MemoryStore.open(anotherDir);
+    try {
+      const local = store.write(makeEntry({ scope: "workspace_role", title: "Local decision" }));
+      const shared = store.write(makeEntry({ scope: "workspace", title: "Shared decision" }));
+      expect(existsSync(memoryDbPath(tempDir))).toBe(true);
+      expect(existsSync(roleMemoryDbPath())).toBe(false);
+      expect(another.list({ roleId: "test-role" })).toEqual([]);
+
+      const global = store.write(makeEntry({ title: "Global decision" }));
+      expect(existsSync(roleMemoryDbPath())).toBe(true);
+      expect(another.search({ roleId: "test-role", query: "decision" }).map(entry => entry.id)).toEqual([global]);
+      expect(another.read(local, "test-role")).toBeNull();
+      expect(another.read(shared, "test-role")).toBeNull();
+      expect(store.read(local, "other-role")).toBeNull();
+      expect(store.read(shared, "other-role")).toBeTruthy();
+      expect(another.read(global, "other-role")).toBeNull();
+      expect(another.update(global, { content: "new" }, "test-role")).toBe(true);
+      expect(store.read(global)?.content).toBe("new");
+      another.touch(global, "other-role");
+      another.delete(global, "other-role");
+      expect(store.read(global)?.access_count).toBe(0);
+      another.touch(global, "test-role");
+      expect(store.read(global)?.access_count).toBe(1);
+      another.delete(global, "test-role");
+      expect(store.read(global)).toBeNull();
+      expect(existsSync(memoryDbPath(anotherDir))).toBe(false);
+    } finally {
+      another.close();
+    }
+  });
+
+  it("leaves legacy project role rows in place without exposing or importing them", () => {
+    const id = store.write(makeEntry({ scope: "workspace_role", title: "Legacy decision" }));
+    const local = createDatabaseSync(memoryDbPath(tempDir));
+    try {
+      local.run("UPDATE memories SET scope = 'role' WHERE id = ?", id);
+      expect(store.read(id)).toBeNull();
+      expect(store.list()).toEqual([]);
+      expect(store.search({ query: "Legacy" })).toEqual([]);
+      expect(existsSync(roleMemoryDbPath())).toBe(false);
+      expect(local.query("SELECT scope FROM memories WHERE id = ?").get(id)).toEqual({ scope: "role" });
+    } finally {
+      local.close();
+    }
+  });
+
+  it("sorts and paginates role and project entries together", () => {
+    const high = store.write(makeEntry({ scope: "workspace_role", relevance: "high" }));
+    const medium = store.write(makeEntry({ scope: "role", relevance: "medium" }));
+    const low = store.write(makeEntry({ scope: "workspace", relevance: "low" }));
+    expect(store.list({ sort: "relevance" }).map(row => row.id)).toEqual([high, medium, low]);
+    expect(store.list({ sort: "relevance", offset: 1, limit: 1 }).map(row => row.id)).toEqual([medium]);
+    expect(store.stats("other-role").total).toBe(1);
+  });
+
+  it("keeps project entries private to the home workspace when both scopes use one file", () => {
+    const homeProject = join(tempDir, "home");
+    vi.stubEnv("ROLEBOX_ROLE_MEMORY_DIR", join(homeProject, ".rolebox"));
+    const home = MemoryStore.open(homeProject);
+    const other = MemoryStore.open(join(tempDir, "project"));
+    try {
+      const global = home.write(makeEntry({ title: "Search term" }));
+      home.write(makeEntry({ title: "Search term", scope: "workspace" }));
+      expect(home.list()).toHaveLength(2);
+      expect(home.stats().total).toBe(2);
+      expect(home.search({ query: "term" })).toHaveLength(2);
+      expect(other.list().map(row => row.id)).toEqual([global]);
+      expect(other.search({ query: "term" }).map(row => row.id)).toEqual([global]);
+    } finally {
+      home.close();
+      other.close();
+      vi.unstubAllEnvs();
+    }
   });
 
   // ── write → read roundtrip ────────────────────────────────────────────

@@ -1,4 +1,4 @@
-import type { MemoryConfig } from "./types.ts";
+import { MEMORY_SCOPE_FILTERS, type MemoryConfig } from "./types.ts";
 
 export function parseMemoryConfig(raw: unknown): MemoryConfig | undefined {
   if (raw === undefined) return undefined;
@@ -20,8 +20,9 @@ export function parseMemoryConfig(raw: unknown): MemoryConfig | undefined {
   if (min_relevance !== undefined && min_relevance !== "high" && min_relevance !== "medium" && min_relevance !== "low") {
     throw new Error('memory.min_relevance must be "high", "medium", or "low"');
   }
-  if (scope !== undefined && scope !== "role" && scope !== "workspace" && scope !== "both") {
-    throw new Error('memory.scope must be "role", "workspace", or "both"');
+  const scopeFilter = MEMORY_SCOPE_FILTERS.find(value => value === scope);
+  if (scope !== undefined && scopeFilter === undefined) {
+    throw new Error(`memory.scope must be one of ${MEMORY_SCOPE_FILTERS.join(", ")}`);
   }
   if (session_focus !== undefined && typeof session_focus !== "boolean") {
     throw new Error("memory.session_focus must be a boolean");
@@ -36,7 +37,7 @@ export function parseMemoryConfig(raw: unknown): MemoryConfig | undefined {
     ...(inject === undefined ? {} : { inject }),
     ...(max_inject === undefined ? {} : { max_inject }),
     ...(min_relevance === undefined ? {} : { min_relevance }),
-    ...(scope === undefined ? {} : { scope }),
+    ...(scopeFilter === undefined ? {} : { scope: scopeFilter }),
     ...(session_focus === undefined ? {} : { session_focus }),
     ...(recall === undefined ? {} : { recall }),
     ...(recall_mode === undefined ? {} : { recall_mode }),

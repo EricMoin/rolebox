@@ -462,7 +462,7 @@ function isSearchWeak(
   if (!query) return false;
   const store = MemoryStore.open(directory);
   try {
-    if (store.stats().total < minEntries) return false;
+    if (store.list({ roleId, limit: minEntries }).length < minEntries) return false;
     const hits = store.search({ query, roleId, limit: AUTO_HIT_PROBE_LIMIT });
     let strong = 0;
     for (const hit of hits) {

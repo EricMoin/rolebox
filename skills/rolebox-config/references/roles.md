@@ -232,12 +232,12 @@ memory:
 | `inject` | `true`; include memory summaries in the prompt |
 | `max_inject` | `10`; integer 0–100 |
 | `min_relevance` | `medium`; `low`, `medium`, `high` |
-| `scope` | `both`; `role`, `workspace`, `both` |
+| `scope` | `both` includes all visible scopes. Select `role`, `workspace_role`, or `workspace` to filter summaries. |
 | `session_focus` | `true`; DSH session focus across compaction |
 | `recall` | `true`; DSH relevant-memory search for each human prompt |
 | `recall_mode` | `auto`; `auto`, `always`, `deterministic` |
 
-`auto` adds a one-shot query scout only when workspace memory has at least 20
+`auto` adds a one-shot query scout only when the role can see at least 20
 entries and deterministic search finds fewer than two. `always` scouts each new
 human prompt; `deterministic` never scouts. Other hosts do not implement these
 DSH-specific prompt blocks.
@@ -250,6 +250,13 @@ activation is supported. In DSH, request consolidation directly instead of
 assuming `|memory|` activates instructions. A memory setting never grants tools
 that the parent or host has denied.
 
-Persistent entries live in the workspace's `.rolebox/memory.db`. A `workspace`
-entry is shared across roles in that workspace; a `role` entry stays associated
-with its role. With no active role, write workspace memories explicitly.
+Use `scope: role` in `memory_write` for preferences or lessons that apply to the
+same role ID across projects. These entries live in `~/.rolebox/memory.db`.
+Set `ROLEBOX_ROLE_MEMORY_DIR` in the host environment to choose a different
+directory for this database. Restart the host after changing the environment.
+
+Project memories live in `<workspace>/.rolebox/memory.db`. Use
+`scope: workspace_role` for private project notes (the write default for a role)
+and `scope: workspace` for shared project knowledge. With no active role, choose
+`workspace` explicitly. DSH session-focus entries use `workspace_role` when a
+role is active.

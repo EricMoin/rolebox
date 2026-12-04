@@ -6,7 +6,7 @@ export function memoryVisibility(roleId: string | undefined, prefix = ""): {
   if (roleId === undefined) return { sql: "1 = 1", params: [] };
   if (roleId === "") return { sql: `${prefix}scope = 'workspace'`, params: [] };
   return {
-    sql: `(${prefix}scope = 'workspace' OR (${prefix}scope = 'role' AND ${prefix}role_id = ?))`,
+    sql: `(${prefix}scope = 'workspace' OR (${prefix}scope IN ('role', 'workspace_role') AND ${prefix}role_id = ?))`,
     params: [roleId],
   };
 }

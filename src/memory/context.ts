@@ -64,11 +64,8 @@ export function buildMemoryContext(options: MemoryContextOptions): string {
     }
     instructions.push("A write or update is complete only after the tool confirms success. If it fails, do not claim the memory was saved.");
   }
-  instructions.push("Workspace memories are shared across roles; role memories belong to the current role." + (write
-    ? options.roleId.trim()
-      ? " Choose workspace for shared project knowledge and role for role-specific lessons."
-      : " No role is active: pass scope=\"workspace\" when writing; role-scoped writes are unavailable."
-    : ""));
+  instructions.push("Workspace memories are shared with roles in this project. workspace_role keeps project details private to the active role. role makes a lesson or preference available to that role across projects." +
+    (write && !options.roleId.trim() ? ' With no active role, pass scope="workspace" when writing.' : ""));
 
   if (tools.has("session_list") && tools.has("session_read") && canRead && (write || update)) {
     const steps = ["Only when the user explicitly requests session consolidation:"];

@@ -191,6 +191,8 @@ describe("memory access and provenance", () => {
     const write = createMemoryWriteTool();
     const args = z.object(write.args).parse({ title: "Decision", content: "Validated evidence" });
     expect(await write.execute(args, context())).toContain("without an active role");
+    expect(args.scope).toBe("workspace_role");
+    expect(await write.execute({ ...args, scope: "role" }, context())).toContain("without an active role");
     expect(store.list()).toEqual([]);
     expect(await write.execute({ ...args, scope: "workspace" }, context())).toContain("Memory written");
     expect(store.list({ roleId: "" })).toHaveLength(1);

@@ -144,7 +144,7 @@ function renderFocus(options: DshSessionFocusOptions, ctx: DshSystemPromptContex
       return renderCreateBlock({
         writeTool: toolName(names, "memory_write"),
         sessionId,
-        scope: role ? "role" : "workspace",
+        scope: role ? "workspace_role" : "workspace",
         compactionTime,
       });
     }
@@ -218,7 +218,7 @@ function renderEntryBlock(input: {
 function renderCreateBlock(input: {
   writeTool: string;
   sessionId: string;
-  scope: "role" | "workspace";
+  scope: "workspace_role" | "workspace";
   compactionTime: number | undefined;
 }): string {
   const recipe = `write the single session-focus memory entry with ${input.writeTool}: title "${FOCUS_TITLE} — ${shortSession(input.sessionId)}", tags ["${FOCUS_TAG}"], category "note", relevance "high", scope "${input.scope}". Content: current goal; key facts and decisions; constraints and preferences; what needs attention now; open threads. Keep it concise — never the compaction summary or a transcript.`;
@@ -264,7 +264,9 @@ function lastCompactionTime(events: readonly { type: string; data?: unknown }[])
 function readFocusEntry(directory: string, sessionId: string, roleId: string): MemoryEntry | undefined {
   const store = MemoryStore.open(directory);
   try {
-    const entries = store.search({ query: FOCUS_TITLE, roleId, limit: 50 });
+    const query = { query: FOCUS_TITLE, roleId, limit: 50 };
+    const entries = store.search({ ...query, scope: "workspace" });
+    if (roleId) entries.push(...store.search({ ...query, scope: "workspace_role" }));
     let best: MemoryEntry | undefined;
     let bestUpdated = Number.NEGATIVE_INFINITY;
     for (const entry of entries) {

@@ -15,6 +15,11 @@ export interface MemorySearchOptions {
   limit?: number;
 }
 
+export interface MemorySource {
+  schema: "project" | "roles";
+  scopes: "('workspace','workspace_role')" | "('role')";
+}
+
 /**
  * Full-text search across memories using FTS5 MATCH.
  * Returns full MemoryEntry[] ranked by relevance.
@@ -24,35 +29,36 @@ export interface MemorySearchOptions {
  * ({@link memorySearchQuery}) so a short term matches inside a longer run;
  * other queries keep their explicit FTS syntax unchanged.
  */
-export function searchMemories(db: DatabaseDriver, options: MemorySearchOptions): MemoryEntry[] {
+export function searchMemories(db: DatabaseDriver, sources: MemorySource[], options: MemorySearchOptions): MemoryEntry[] {
   const matchQuery = memorySearchQuery(options.query);
-  if (matchQuery === "") return [];
+  if (matchQuery === "" || sources.length === 0) return [];
   const conditions: string[] = [];
   const params: unknown[] = [];
 
-  params.push(matchQuery);
-
-  // Use a JOIN with the FTS table to access the `rank` column for ordering
-  conditions.push("memories_fts MATCH ?");
-  const visibility = memoryVisibility(options.roleId, "m.");
+  const matches = sources.map(source => {
+    params.push(matchQuery);
+    return `SELECT m.*, f.rank AS search_rank FROM ${source.schema}.memories_fts(?) AS f
+      JOIN ${source.schema}.memories AS m ON m.rowid = f.rowid WHERE m.scope IN ${source.scopes}`;
+  }).join(" UNION ALL ");
+  const visibility = memoryVisibility(options.roleId);
   conditions.push(visibility.sql);
   params.push(...visibility.params);
 
   // Scope filtering
   if (options?.scope && options.scope !== "both") {
-    conditions.push("m.scope = ?");
+    conditions.push("scope = ?");
     params.push(options.scope);
   }
 
   // Category filtering
   if (options?.category) {
-    conditions.push("m.category = ?");
+    conditions.push("category = ?");
     params.push(options.category);
   }
 
   const limit = options?.limit ?? 10;
   const where = conditions.join(" AND ");
-  const sql = `SELECT m.* FROM memories m INNER JOIN memories_fts ON m.rowid = memories_fts.rowid WHERE ${where} ORDER BY rank LIMIT ?`;
+  const sql = `SELECT * FROM (${matches}) WHERE ${where} ORDER BY search_rank, id LIMIT ?`;
   params.push(limit);
 
   try {
@@ -68,7 +74,7 @@ export function searchMemories(db: DatabaseDriver, options: MemorySearchOptions)
       // Retain explicit valid FTS queries; retry invalid ones as literal AND terms.
       const terms = options.query.match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
       if (terms.length === 0) return [];
-      params[0] = terms.map(term => `"${term}"`).join(" AND ");
+      params.fill(terms.map(term => `"${term}"`).join(" AND "), 0, sources.length);
       rows = statement.all(...params) as Record<string, unknown>[];
     }
     return rows.map((row) => ({
@@ -90,6 +96,7 @@ export function searchMemories(db: DatabaseDriver, options: MemorySearchOptions)
 function withoutSearchText(row: Record<string, unknown>): Record<string, unknown> {
   const copy = { ...row };
   delete copy.search_text;
+  delete copy.search_rank;
   return copy;
 }
 

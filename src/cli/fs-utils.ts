@@ -1,5 +1,25 @@
-import { renameSync, rmSync, cpSync, mkdirSync, accessSync, constants, lstatSync, chmodSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { renameSync, rmSync, cpSync, mkdirSync, accessSync, constants, lstatSync, chmodSync, readdirSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, dirname } from "node:path";
+import { normalizeWorkspaceDir, roleMemoryDbPath, ROLEBOX_DIR } from "../utils/state-paths.ts";
+
+/** Find a workspace marker without treating the role memory directory as an enclosing project. */
+export function resolveProjectRoot(start: string): string {
+  const roleMemoryDir = normalizeWorkspaceDir(dirname(roleMemoryDbPath()));
+  const userHome = normalizeWorkspaceDir(homedir());
+  let dir = start;
+  for (let i = 0; i < 64; i++) {
+    const marker = join(dir, ROLEBOX_DIR);
+    if (existsSync(marker)) {
+      if (normalizeWorkspaceDir(dir) === userHome || normalizeWorkspaceDir(marker) === roleMemoryDir) return start;
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
 
 /**
  * Make a tree removable by its owner. A tree that came out of an archive can

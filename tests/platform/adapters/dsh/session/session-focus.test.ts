@@ -160,7 +160,7 @@ describe("DSH session focus", () => {
 
   function seedFocus(overrides: {
     content?: string;
-    scope?: "role" | "workspace";
+    scope?: "role" | "workspace_role" | "workspace";
     roleId?: string;
     sessionId?: string;
     title?: string;
@@ -168,7 +168,7 @@ describe("DSH session focus", () => {
     category?: string;
     relevance?: string;
   } = {}): string {
-    const scope = overrides.scope ?? "role";
+    const scope = overrides.scope ?? "workspace_role";
     const store = MemoryStore.open(root);
     try {
       return store.write({
@@ -187,7 +187,7 @@ describe("DSH session focus", () => {
     }
   }
 
-  it("renders the standing create recipe with the write tool and role scope", () => {
+  it("keeps the session-focus recipe private to this role in this workspace", () => {
     const f = fixture();
     f.active.set(SESSION, "role-a");
     f.setSession(session(SESSION, root));
@@ -196,7 +196,7 @@ describe("DSH session focus", () => {
 
     expect(rendered).toContain("## Session focus");
     expect(rendered).toContain("memory_write");
-    expect(rendered).toContain('scope "role"');
+    expect(rendered).toContain('scope "workspace_role"');
     expect(rendered).toContain(`Session focus — ${SESSION.slice(0, 8)}`);
     expect(rendered).toContain('tags ["session-focus"]');
     expect(rendered).toContain('category "note"');
@@ -233,7 +233,7 @@ describe("DSH session focus", () => {
     const rendered = f.render();
 
     expect(rendered).toContain('scope "workspace"');
-    expect(rendered).not.toContain('scope "role"');
+    expect(rendered).not.toContain('scope "workspace_role"');
   });
 
   it("renders the urgent create recipe after a compaction without reading the summary", () => {
@@ -322,6 +322,16 @@ describe("DSH session focus", () => {
 
     expect(rendered).toContain("SHARED FOCUS CONTENT");
     expect(rendered).toContain(`memory_update(id=${id})`);
+  });
+
+  it("keeps cross-project role entries out of the session focus", () => {
+    const f = fixture();
+    f.active.set(SESSION, "role-a");
+    f.setSession(session(SESSION, root));
+    seedFocus({ scope: "role", content: "Cross-project note with a matching title" });
+    const rendered = f.render();
+    expect(rendered).not.toContain("Cross-project note with a matching title");
+    expect(rendered).toContain('scope "workspace_role"');
   });
 
   it("renders '' when the role sets session_focus: false", () => {

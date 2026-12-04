@@ -49,7 +49,7 @@ import type {
 import { DshAgentRegistrar } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import { createActiveRoleRef } from "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts";
 import { MemoryStore } from "../../../../../src/memory/store.ts";
-import type { MemoryEntry } from "../../../../../src/memory/types.ts";
+import type { MemoryEntry, MemoryScope } from "../../../../../src/memory/types.ts";
 import type { ResolvedRole } from "../../../../../src/types.ts";
 
 const SESSION = "session-recall";
@@ -179,15 +179,15 @@ describe("DSH turn recall", () => {
 
   function seed(overrides: {
     content?: string;
-    scope?: "role" | "workspace";
+    scope?: MemoryScope;
     roleId?: string;
     title?: string;
     tags?: string[];
     category?: string;
     relevance?: string;
-  } = {}): string {
+  } = {}, workspace = root): string {
     const scope = overrides.scope ?? "workspace";
-    const store = MemoryStore.open(root);
+    const store = MemoryStore.open(workspace);
     try {
       return store.write({
         scope,
@@ -359,15 +359,21 @@ describe("DSH turn recall", () => {
     expect(relative.render()).toBe("");
   });
 
-  it("keeps a role-scoped entry invisible to another role and shares workspace entries", () => {
+  it("recalls cross-project role memory only for its owner and shares the current workspace's entries", () => {
     const f = fixture();
     f.active.set(SESSION, "role-a");
+    const otherWorkspace = mkdtempSync(join(root, "other-"));
     const secret = seed({
       scope: "role",
       roleId: "role-a",
       title: "Role A secret",
       content: "记忆机制 ROLE-A PRIVATE content",
-    });
+    }, otherWorkspace);
+    const projectPrivate = seed({
+      scope: "workspace_role",
+      roleId: "role-a",
+      content: "记忆机制 OTHER PROJECT content",
+    }, otherWorkspace);
     const shared = seed({
       scope: "workspace",
       title: "Shared recall",
@@ -379,6 +385,7 @@ describe("DSH turn recall", () => {
     expect(asRoleA).toContain("ROLE-A PRIVATE content");
     expect(asRoleA).toContain("SHARED content");
     expect(asRoleA).toContain(secret);
+    expect(asRoleA).not.toContain(projectPrivate);
     expect(asRoleA).toContain(shared);
 
     f.active.set(SESSION, "role-b");
