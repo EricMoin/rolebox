@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { linuxComputerUse } from "../../src/computer/drivers/linux/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import type { ComputerCaptureGeometry, ComputerInputRequest, ComputerPlan, ComputerPlanOrRefusal } from "../../src/platform/system/types.ts";
 
 const ENV = { XDG_SESSION_TYPE: "x11", DISPLAY: ":7.0" };
@@ -22,7 +23,7 @@ afterEach(() => {
 });
 
 function plan(result: ComputerPlanOrRefusal): ComputerPlan {
-  if (typeof result === "string") throw new Error(result);
+  if (!isComputerPlan(result)) throw new Error(planRefusalOf(result)!.refusal);
   return result;
 }
 

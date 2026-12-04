@@ -28,16 +28,54 @@ call; no selection persists, and omitting it uses the current desktop focus.
 Windows discovery includes multiple visible top-level windows per process.
 
 For example, call `computer_type` with `{"window_id":42,"text":"Example"}`
-after observing window 42. Targeting brings a window forward; it does not
-provide background input or lock out external focus changes. Pointer positions
-remain absolute screen coordinates unless `screenshot_id` is supplied;
-`window_id` does not
-translate or constrain them. Use fresh coordinates inside the target window.
-For targeted scrolling, supply both `x` and `y` to place the pointer; omitting
-them scrolls at its current position. Windows and X11 window captures copy
-visible screen content, including covering windows; X11 excludes decorations.
-Focus first and verify the UI after each action. These arguments need no additional role
-configuration; restart the host after updating rolebox to load the new schemas.
+after observing window 42. Default `"foreground"` targeting brings a window
+forward. To avoid hijacking the host mouse or foreground focus, use either
+**host background delivery** (`delivery`) or an **isolated off-screen virtual
+display** (`computer_virtual` + `session_id`):
+
+- Pass `delivery: "background"` with `window_id` (or a window `screenshot_id`)
+  for strict no-hijack delivery on both `computer_screenshot` and input tools
+  (omitting `window_id` refuses rather than downgrading): macOS uses
+  `screencapture -o -l`, `AXUIElement` hit-testing (`AXPress`/`AXShowMenu`/
+  `AXFocused` on text inputs) and `CGEventPostToPid` (`type`, `key`, `scroll`);
+  Windows uses `PrintWindow(PW_RENDERFULLCONTENT)` and `PostMessageW` to
+  resolved child HWNDs (`click`, `move`, `scroll`, `drag`, `type`, `key`); Linux
+  X11 uses `import -window <id>` and `xdotool --window <id>` (`type`, `key`,
+  unpositioned `scroll`). Unsupported host background actions refuse cleanly
+  with `background_unsupported: true` instead of moving the host mouse.
+- Pass `delivery: "auto"` to attempt background delivery first and explicitly
+  fall back to foreground only when background is unavailable (never on invalid
+  arguments, OS permission denials, or stale screenshot geometry guards).
+  Results report `effective_delivery`, `fell_back` and `fallback_reason`.
+- Configure the default delivery mode with `computerDelivery` (`foreground`,
+  `background`, or `auto`) in `<rolebox-config-home>/config.yaml` or
+  `<workspace>/.rolebox/config.json`, or `ROLEBOX_COMPUTER_DELIVERY`
+  (precedence: per-call `delivery` > `ROLEBOX_COMPUTER_DELIVERY` > project JSON
+  > global YAML > `foreground`). Invalid values or malformed config files fail
+  closed instead of silently defaulting to foreground.
+- Use `computer_virtual` for completely isolated off-screen desktops with full
+  pointer/drag/keyboard fidelity and per-session operation queues:
+  `{"action":"start","kind":"xvfb"}` on Linux (uses `-displayfd`, supports
+  `action: "launch"` for apps, and works even on a Wayland host) or
+  `{"action":"start","kind":"vnc","host":"127.0.0.1","port":5900,"password_env":"..."}`
+  on macOS, Windows and Linux (loopback-only unless `allow_remote: true`,
+  `password_env` only — plaintext passwords are not accepted in tool args,
+  extraneous args per action/kind are rejected, max 4 concurrent sessions,
+  default 30-minute idle cleanup). Pass the returned `session_id` to
+  `computer_screenshot`, `computer_displays`, input tools and `computer_record`
+  (which also supports `delivery` and validates targets eagerly on `start`), and
+  stop with `{"action":"stop","session_id":"..."}`. `computer_status` reports
+  `default_delivery` (outside `dry_run`), `background_delivery` and
+  session-scoped `virtual_sessions`.
+
+Pointer positions remain absolute screen coordinates unless `screenshot_id` is
+supplied; `window_id` does not translate or constrain them. Use fresh
+coordinates inside the target window. For targeted scrolling, supply both `x`
+and `y` to place the pointer; omitting them scrolls at its current position.
+Windows and X11 foreground window captures copy visible screen content,
+including covering windows; X11 excludes decorations. Focus first (in foreground
+mode) and verify the UI after each action. Restart the host after updating
+rolebox to load the updated schemas.
 
 For multiple monitors, call `computer_displays` for current IDs, bounds, names,
 UI scales and primary flags. IDs are 1-based on macOS and 0-based on Windows

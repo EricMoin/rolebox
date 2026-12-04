@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { darwinComputerUse } from "../../src/computer/drivers/darwin/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import { runComputerPlan } from "../../src/computer/exec.ts";
 import { createComputerTools } from "../../src/computer/tools.ts";
 import { setPlatformForTest } from "../../src/platform/system/index.ts";
@@ -184,7 +185,7 @@ describe("independent permission requests", () => {
 describe("macOS screen permission request plan", () => {
   it.each([true, false])("binds the request API and reports its boolean response (%s)", granted => {
     const plan = darwinComputerUse.capturePermissionPrompt!();
-    if (typeof plan === "string") throw new Error(plan);
+    if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
     const tokens: string[] = [];
     let requests = 0;
     runInNewContext(plan.script!, {
@@ -201,7 +202,7 @@ describe("macOS screen permission request plan", () => {
 
   it("fails explicitly when the native request API is absent", () => {
     const plan = darwinComputerUse.capturePermissionPrompt!();
-    if (typeof plan === "string") throw new Error(plan);
+    if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
     expect(() => runInNewContext(plan.script!, { ObjC: { import() {}, bindFunction() {} }, $: {} }))
       .toThrow("no Screen Recording permission request API");
   });

@@ -17,6 +17,7 @@ import {
   type SystemDescriptor,
   type SystemId,
 } from "../../../src/platform/system/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../../src/computer/drivers/shared.ts";
 import type { ComputerPlan, ComputerPlanOrRefusal } from "../../../src/platform/system/types.ts";
 
 function descriptor(id: SystemId): SystemDescriptor {
@@ -26,7 +27,7 @@ function descriptor(id: SystemId): SystemDescriptor {
 }
 
 function planOf(built: ComputerPlanOrRefusal): ComputerPlan {
-  if (typeof built === "string") throw new Error(`expected a plan, got the refusal: ${built}`);
+  if (!isComputerPlan(built)) throw new Error(`expected a plan, got the refusal: ${planRefusalOf(built)!.refusal}`);
   return built;
 }
 

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureDirectory, captureFilePath, captureResult, ensureCaptureDirectory, readPixelScale } from "../../src/computer/capture.ts";
 import { darwinComputerUse } from "../../src/computer/drivers/darwin/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import { helperAvailable, spawnVectorFor } from "../../src/computer/exec.ts";
 import { PNG_SIGNATURE, hasPngSignature, readPngResolution, readPngSize } from "../../src/computer/png.ts";
 import {
@@ -46,6 +47,7 @@ const COMPUTER_TOOL_NAMES = [
   "computer_scroll",
   "computer_status",
   "computer_type",
+  "computer_virtual",
   "computer_windows",
 ];
 
@@ -398,7 +400,7 @@ describe("the permission verdict", () => {
   it("builds the refusal sentence and metadata the permissions tool returns", () => {
     setPlatformForTest("darwin");
     const plan = darwinComputerUse.permissionProbe();
-    if (typeof plan === "string") throw new Error(plan);
+    if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
     const refusal = structuredResult(permissionRefusal(plan.driver, plan.permissionHint));
     expect(refusal.output.startsWith("Error: osascript reports that input is not permitted; macOS gives input")).toBe(
       true,
@@ -419,7 +421,7 @@ describe("the permission verdict", () => {
   it("quotes a non-empty probe answer and names the request route when it asked", () => {
     setPlatformForTest("darwin");
     const plan = darwinComputerUse.permissionProbe();
-    if (typeof plan === "string") throw new Error(plan);
+    if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
     const requested = structuredResult(permissionRefusal(plan.driver, plan.permissionHint, { answer: "not granted", requested: true }));
     expect(requested.output.startsWith("Error: osascript reports that input is not permitted; macOS gives input")).toBe(
       true,

@@ -27,7 +27,7 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../../../platform/system/types.ts";
-import { REGION_REFUSAL, powerShellQuote, usableWindowId, wholeRegion } from "../shared.ts";
+import { BACKGROUND_FAILURE_MARKER, REGION_REFUSAL, backgroundRefusal, powerShellQuote, usableWindowId, wholeRegion } from "../shared.ts";
 import {
   WIN32_DPI_SCRIPT as DPI_API,
   WIN32_MOUSE_SCRIPT as MOUSE_API,
@@ -36,6 +36,9 @@ import {
   WIN32_DISPLAY_SCRIPT as DISPLAY_API,
   WIN32_ASSERT_GEOMETRY_SCRIPT, WIN32_CAPTURE_GUARD_SCRIPT, WIN32_CAPTURE_SCRIPT, WIN32_FOCUS_SCRIPT,
   WIN32_DRAG_SCRIPT, WIN32_WINDOWS_SCRIPT, WIN32_PERMISSION_SCRIPT,
+  WIN32_BACKGROUND_API_SCRIPT, WIN32_BACKGROUND_CAPTURE_SCRIPT, WIN32_BACKGROUND_CLICK_SCRIPT,
+  WIN32_BACKGROUND_MOVE_SCRIPT, WIN32_BACKGROUND_SCROLL_SCRIPT, WIN32_BACKGROUND_DRAG_SCRIPT,
+  WIN32_BACKGROUND_TYPE_SCRIPT, WIN32_BACKGROUND_KEY_SCRIPT,
 } from "./native-scripts.ts";
 
 const POWERSHELL = "powershell";
@@ -249,10 +252,86 @@ function captureGuardStatements(guard: ComputerCaptureGuard | undefined, windowA
   ];
 }
 
+/** Windows virtual key codes for background WM_KEYDOWN/WM_KEYUP messages. */
+const VIRTUAL_KEYS: Record<string, number> = {
+  return: 0x0d, enter: 0x0d, tab: 0x09, space: 0x20, escape: 0x1b, esc: 0x1b,
+  backspace: 0x08, delete: 0x2e, insert: 0x2d,
+  up: 0x26, down: 0x28, left: 0x25, right: 0x27,
+  home: 0x24, end: 0x23, pageup: 0x21, pagedown: 0x22,
+  f1: 0x70, f2: 0x71, f3: 0x72, f4: 0x73, f5: 0x74, f6: 0x75,
+  f7: 0x76, f8: 0x77, f9: 0x78, f10: 0x79, f11: 0x7a, f12: 0x7b,
+};
+
+const BACKGROUND_MODIFIER_VKS: Record<string, number> = {
+  ctrl: 0x11, control: 0x11, shift: 0x10, alt: 0x12, option: 0x12,
+};
+
+const BACKGROUND_BUTTON_MESSAGES: Record<string, { down: string; up: string; dblclk: string; wParam: number }> = {
+  left: { down: "0x0201", up: "0x0202", dblclk: "0x0203", wParam: 1 },
+  right: { down: "0x0204", up: "0x0205", dblclk: "0x0206", wParam: 2 },
+  middle: { down: "0x0207", up: "0x0208", dblclk: "0x0209", wParam: 16 },
+};
+
+function backgroundKeySpec(keys: readonly string[]): { readonly vk: number; readonly modifiers: readonly number[]; readonly sysKey: boolean } | { readonly refusal: string } {
+  const parts = keys.map(key => key.trim()).filter(key => key.length > 0);
+  if (parts.length === 0) return { refusal: 'computer_key needs at least one key name, such as ["ctrl", "shift", "t"].' };
+  const modifiers: number[] = [];
+  let sysKey = false;
+  for (const name of parts.slice(0, -1)) {
+    const lower = name.toLowerCase();
+    if (WINDOWS_KEY_NAMES.includes(lower)) return { refusal: windowsKeyRefusal(name) };
+    const mod = BACKGROUND_MODIFIER_VKS[lower];
+    if (mod === undefined) {
+      return { refusal: `"${name}" is not a modifier, and only the last key of a press may be a normal key (modifiers: ctrl, shift, alt).` };
+    }
+    if (mod === 0x12) sysKey = true;
+    modifiers.push(mod);
+  }
+  const final = parts[parts.length - 1];
+  const lower = final.toLowerCase();
+  if (BACKGROUND_MODIFIER_VKS[lower] !== undefined) {
+    return { refusal: `"${final}" is a modifier and cannot be the key of a press; put modifiers first and end with a normal key.` };
+  }
+  if (WINDOWS_KEY_NAMES.includes(lower)) return { refusal: windowsKeyRefusal(final) };
+  const named = VIRTUAL_KEYS[lower];
+  if (named !== undefined) return { vk: named, modifiers, sysKey };
+  if ([...final].length === 1) {
+    const upper = final.toUpperCase();
+    const code = upper.charCodeAt(0);
+    if ((code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)) {
+      return { vk: code, modifiers, sysKey };
+    }
+    return { refusal: `Windows background key delivery supports alphanumeric characters and named keys (${Object.keys(VIRTUAL_KEYS).join(", ")}); use computer_type for punctuation or symbols.` };
+  }
+  return { refusal: `Windows has no key named "${final}"; pass a single character or one of ${Object.keys(VIRTUAL_KEYS).join(", ")}.` };
+}
+
+function backgroundPlan(script: string, guard: ComputerCaptureGuard | undefined): ComputerPlan {
+  return {
+    ...pointerPlan(script, guard),
+    backgroundFailureMarker: BACKGROUND_FAILURE_MARKER,
+  };
+}
+
 function capturePlan(request: ComputerCaptureRequest): ComputerPlanOrRefusal {
   const refusal = captureTargetRefusal(request);
   if (refusal !== undefined) return refusal;
   const path = powerShellQuote(request.path);
+  if (request.delivery === "background") {
+    if (request.windowId === undefined) {
+      return backgroundRefusal("Windows background screenshot (PrintWindow) requires a target window_id.");
+    }
+    return backgroundPlan([
+      "$ErrorActionPreference = 'Stop'",
+      DPI_API,
+      "Add-Type -AssemblyName System.Drawing",
+      WIN32_BACKGROUND_API_SCRIPT,
+      ...geometryStatements(request),
+      `$bgHandle = [IntPtr]${request.windowId}`,
+      `$capturePath = ${path}`,
+      WIN32_BACKGROUND_CAPTURE_SCRIPT,
+    ].join("\n"), undefined);
+  }
   return powerShellPlan([
     "$ErrorActionPreference = 'Stop'",
     DPI_API,
@@ -272,6 +351,102 @@ function focusStatements(windowId: number | undefined): string[] {
   ];
 }
 
+function backgroundInputPlan(
+  request: Exclude<ComputerInputRequest, { action: "windows" | "displays" | "focus" }>,
+): ComputerPlanOrRefusal {
+  if (request.windowId === undefined) {
+    return backgroundRefusal("background delivery requires a target window_id (or a window screenshot_id) so input can be delivered without touching the shared host mouse or foreground focus.");
+  }
+  const guard = "captureGuard" in request ? request.captureGuard : undefined;
+  const prefix = [
+    "$ErrorActionPreference = 'Stop'",
+    DPI_API,
+    WINDOW_API,
+    WIN32_BACKGROUND_API_SCRIPT,
+    ...captureGuardStatements(guard, true),
+    `$bgHandle = [IntPtr]${request.windowId}`,
+  ];
+  switch (request.action) {
+    case "click": {
+      const x = Math.round(request.x);
+      const y = Math.round(request.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
+      if (request.clicks !== 1 && request.clicks !== 2) return "clicks must be 1 or 2.";
+      const msgs = BACKGROUND_BUTTON_MESSAGES[request.button];
+      if (msgs === undefined) return "click button must be left, right or middle.";
+      return backgroundPlan([
+        ...prefix,
+        `$bgX = ${x}; $bgY = ${y}; $bgClicks = ${request.clicks}`,
+        `$bgDownMsg = ${msgs.down}; $bgUpMsg = ${msgs.up}; $bgDblClkMsg = ${msgs.dblclk}; $bgDownWParam = ${msgs.wParam}`,
+        WIN32_BACKGROUND_CLICK_SCRIPT,
+      ].join("\n"), guard);
+    }
+    case "move": {
+      const x = Math.round(request.x);
+      const y = Math.round(request.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return "pointer coordinates must be finite numbers.";
+      return backgroundPlan([
+        ...prefix,
+        `$bgX = ${x}; $bgY = ${y}`,
+        WIN32_BACKGROUND_MOVE_SCRIPT,
+      ].join("\n"), guard);
+    }
+    case "scroll": {
+      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
+      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
+      if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
+      let coordLines = ["$bgX = $null; $bgY = $null"];
+      if (request.x !== undefined && request.y !== undefined) {
+        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
+        coordLines = [`$bgX = ${Math.round(request.x)}; $bgY = ${Math.round(request.y)}`];
+      }
+      const horizontal = request.direction === "left" || request.direction === "right";
+      const delta = request.amount * 120 * (request.direction === "down" || request.direction === "left" ? -1 : 1);
+      return backgroundPlan([
+        ...prefix,
+        ...coordLines,
+        `$bgWheelMsg = ${horizontal ? "0x020E" : "0x020A"}; $bgDelta = ${delta}`,
+        WIN32_BACKGROUND_SCROLL_SCRIPT,
+      ].join("\n"), guard);
+    }
+    case "drag": {
+      const points = [request.fromX, request.fromY, request.toX, request.toY];
+      if (!points.every(Number.isFinite)) return "drag coordinates must be finite numbers.";
+      if (!Number.isInteger(request.durationMs) || request.durationMs < 100 || request.durationMs > 5000) return "drag duration must be an integer from 100 to 5000 milliseconds.";
+      const [fromX, fromY, toX, toY] = points.map(Math.round);
+      const steps = Math.min(100, Math.ceil(request.durationMs / 20));
+      return backgroundPlan([
+        ...prefix,
+        `$dragFromX = ${fromX}; $dragFromY = ${fromY}; $dragToX = ${toX}; $dragToY = ${toY}`,
+        `$dragSteps = ${steps}; $dragDelay = ${Math.round(request.durationMs / steps)}`,
+        WIN32_BACKGROUND_DRAG_SCRIPT,
+      ].join("\n"), guard);
+    }
+    case "type": {
+      if (request.text.length === 0) return "computer_type needs non-empty text.";
+      return backgroundPlan([
+        ...prefix,
+        `$bgText = ${powerShellQuote(request.text)}`,
+        WIN32_BACKGROUND_TYPE_SCRIPT,
+      ].join("\n"), undefined);
+    }
+    case "key": {
+      const spec = backgroundKeySpec(request.keys);
+      if ("refusal" in spec) {
+        return spec.refusal.startsWith("Windows background key delivery")
+          ? backgroundRefusal(spec.refusal)
+          : spec.refusal;
+      }
+      return backgroundPlan([
+        ...prefix,
+        `$bgModifiers = @(${spec.modifiers.join(", ")})`,
+        `$bgVk = ${spec.vk}; $bgSysKey = ${spec.sysKey ? "$true" : "$false"}`,
+        WIN32_BACKGROUND_KEY_SCRIPT,
+      ].join("\n"), undefined);
+    }
+  }
+}
+
 function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
   if ("windowId" in request && request.windowId !== undefined && !usableWindowId(request.windowId)) {
     return "a window id must be a positive whole number.";
@@ -280,6 +455,9 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
   if (captureGuard !== undefined) {
     const refusal = captureTargetRefusal(captureGuard.target);
     if (refusal !== undefined) return refusal;
+  }
+  if (request.action !== "windows" && request.action !== "displays" && request.action !== "focus" && request.delivery === "background") {
+    return backgroundInputPlan(request);
   }
   switch (request.action) {
     case "displays": {
@@ -441,5 +619,14 @@ export const win32ComputerUse: SupportedComputerUse = {
     // the grant, so `readsProbeOutput` stays absent and the printed sentence is
     // prose for the caller, never a permission token.
     return powerShellPlan(WIN32_PERMISSION_SCRIPT);
+  },
+  backgroundCapabilities: {
+    screenshot: { supported: true, mechanism: "PrintWindow(PW_RENDERFULLCONTENT) unoccluded HWND capture" },
+    click: { supported: true, mechanism: "PostMessageW WM_*BUTTON* to resolved child HWND (no SetCursorPos/SetForegroundWindow)" },
+    move: { supported: true, mechanism: "PostMessageW WM_MOUSEMOVE to resolved child HWND" },
+    scroll: { supported: true, mechanism: "PostMessageW WM_MOUSEWHEEL/WM_MOUSEHWHEEL to resolved child HWND" },
+    drag: { supported: true, mechanism: "PostMessageW WM_LBUTTONDOWN + stepped WM_MOUSEMOVE + WM_LBUTTONUP" },
+    type: { supported: true, mechanism: "PostMessageW WM_CHAR / WM_KEYDOWN to target HWND" },
+    key: { supported: true, mechanism: "PostMessageW WM_KEYDOWN/WM_KEYUP (WM_SYSKEYDOWN for Alt) to target HWND" },
   },
 };

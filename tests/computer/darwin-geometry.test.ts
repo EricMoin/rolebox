@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import { darwinComputerUse } from "../../src/computer/drivers/darwin/index.ts";
 import { DARWIN_COMPOSITE_SCRIPT } from "../../src/computer/drivers/darwin/geometry.ts";
 import { readPngSize } from "../../src/computer/png.ts";
@@ -180,7 +181,7 @@ function nativeEnvironment() {
 
 function capture(request: Partial<ComputerCaptureRequest>, env = nativeEnvironment()) {
   const plan = darwinComputerUse.capturePlan({ path: "/tmp/capture.png", ...request }, {});
-  if (typeof plan === "string") throw new Error(plan);
+  if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
   return { ...env, result: JSON.parse(String(runInNewContext(plan.script!, env.globals))) as ComputerCaptureGeometry };
 }
 
@@ -402,7 +403,7 @@ describe("macOS screenshot guards", () => {
   ];
   function run(request: ComputerInputRequest, env: ReturnType<typeof nativeEnvironment>, guard: ComputerCaptureGuard) {
     const plan = darwinComputerUse.inputPlan({ ...request, captureGuard: guard } as ComputerInputRequest, {});
-    if (typeof plan === "string") throw new Error(plan);
+    if (!isComputerPlan(plan)) throw new Error(planRefusalOf(plan)!.refusal);
     expect(plan.inputGuardFailureMarker).toBe("ROLEBOX_SCREENSHOT_STALE");
     return runInNewContext(plan.script!, env.globals);
   }

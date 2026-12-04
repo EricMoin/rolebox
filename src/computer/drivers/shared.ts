@@ -6,7 +6,27 @@
  * system's own command would receive.
  */
 
-import type { ComputerRegion } from "../../platform/system/types.ts";
+import type { ComputerPlan, ComputerPlanOrRefusal, ComputerPlanRefusal, ComputerRegion } from "../../platform/system/types.ts";
+
+/** Stderr/stdout marker emitted by background scripts when the target/OS cannot deliver without host mouse/focus. */
+export const BACKGROUND_FAILURE_MARKER = "ROLEBOX_BACKGROUND_UNSUPPORTED";
+
+/** Construct a structured refusal indicating background delivery is unavailable (eligible for explicit `delivery: "auto"` fallback). */
+export function backgroundRefusal(refusal: string): ComputerPlanRefusal {
+  return { refusal, kind: "background_unsupported" };
+}
+
+/** Narrow a {@link ComputerPlanOrRefusal} to its normalized refusal, or `null` if it is a runnable plan. */
+export function planRefusalOf(result: ComputerPlanOrRefusal): ComputerPlanRefusal | null {
+  if (typeof result === "string") return { refusal: result, kind: "invalid_argument" };
+  if ("refusal" in result) return result;
+  return null;
+}
+
+/** Narrow a {@link ComputerPlanOrRefusal} to a runnable {@link ComputerPlan}. */
+export function isComputerPlan(result: ComputerPlanOrRefusal): result is ComputerPlan {
+  return typeof result !== "string" && !("refusal" in result);
+}
 
 /** One screen rectangle in whole pixels, as a capture helper takes it. */
 export interface WholeRegion {

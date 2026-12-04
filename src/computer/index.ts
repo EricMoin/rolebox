@@ -21,3 +21,5 @@ export { darwinComputerUse } from "./drivers/darwin/index.ts";
 export { linuxComputerUse } from "./drivers/linux/index.ts";
 export { win32ComputerUse } from "./drivers/win32/index.ts";
 export { unsupportedComputerUse } from "./drivers/unsupported.ts";
+export { resolveComputerDelivery } from "./delivery.ts";
+export { ComputerVirtualSessionManager, computerVirtualSessions } from "./virtual/manager.ts";

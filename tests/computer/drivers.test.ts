@@ -9,6 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 import { darwinComputerUse } from "../../src/computer/drivers/darwin/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import { linuxComputerUse } from "../../src/computer/drivers/linux/index.ts";
 import { unsupportedComputerUse } from "../../src/computer/drivers/unsupported.ts";
 import { win32ComputerUse } from "../../src/computer/drivers/win32/index.ts";
@@ -23,13 +24,13 @@ const CAPTURE: ComputerCaptureRequest = { path: "/tmp/rolebox-shot.png" };
 const LINUX_ENV: NodeJS.ProcessEnv = { XDG_SESSION_TYPE: "x11", DISPLAY: ":0" };
 
 function planOf(built: ComputerPlanOrRefusal): ComputerPlan {
-  if (typeof built === "string") throw new Error(`expected a plan, got the refusal: ${built}`);
+  if (!isComputerPlan(built)) throw new Error(`expected a plan, got the refusal: ${planRefusalOf(built)!.refusal}`);
   return built;
 }
 
 function refusalOf(built: ComputerPlanOrRefusal): string {
-  if (typeof built !== "string") throw new Error(`expected a refusal, got the plan: ${built.argv.join(" ")}`);
-  return built;
+  if (isComputerPlan(built)) throw new Error(`expected a refusal, got the plan: ${built.argv.join(" ")}`);
+  return planRefusalOf(built)!.refusal;
 }
 
 // ── darwin ───────────────────────────────────────────────────────────────────

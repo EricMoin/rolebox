@@ -313,6 +313,11 @@ export const TOOL_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
   // ── Computer use ────────────────────────────────────────────────────────
   computer_status: { icon: "computer", verb: "read", noun: "computer status" },
   computer_record: { icon: "computer", verb: "manage", noun: "recording", summarize: args => text(args, "action") },
+  // Never echo VNC passwords or arbitrary host credentials in tool summaries.
+  computer_virtual: {
+    icon: "computer", verb: "manage", noun: "virtual display",
+    summarize: args => join([text(args, "action"), text(args, "kind")]),
+  },
   computer_permissions: {
     icon: "computer", verb: "check", noun: "permissions",
     summarize: args => (args.request === true ? "request" : undefined),

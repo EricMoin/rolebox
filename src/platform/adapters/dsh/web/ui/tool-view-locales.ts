@@ -146,6 +146,7 @@ export const NOUN_COPY = {
   browser: { en: "browser", zh: "浏览器" },
   permissions: { en: "permissions", zh: "权限" },
   displays: { en: "displays", zh: "显示器" },
+  "virtual display": { en: "virtual display", zh: "虚拟桌面" },
   windows: { en: "windows", zh: "窗口" },
   "computer status": { en: "computer status", zh: "电脑状态" },
 } as const satisfies Record<string, NounCopy>;

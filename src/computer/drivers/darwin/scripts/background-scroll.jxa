@@ -1,0 +1,5 @@
+ObjC.bindFunction('CGEventPostToPid', ['void', ['int', 'void *']]);
+var event = $.CGEventCreateScrollWheelEvent2(null, $.kCGScrollEventUnitLine, 2, vertical, horizontal, 0);
+if (!event) throw new Error('macOS could not create a scroll event');
+if (scrollPoint !== null) $.CGEventSetLocation(event, $.CGPointMake(scrollPoint.x, scrollPoint.y));
+$.CGEventPostToPid(targetPid, event);

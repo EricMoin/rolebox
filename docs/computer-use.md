@@ -1,9 +1,13 @@
 # Computer use
 
-Rolebox's `computer_*` family provides 13 tools for observing and operating a
-native desktop: screenshots, windows, displays, focus, mouse input, text, keys
-and diagnostics. Drivers cover macOS, Windows and Linux X11. Wayland is
-explicitly unsupported.
+Rolebox's `computer_*` family provides 14 tools for observing and operating a
+native desktop or an isolated off-screen virtual display: screenshots, windows,
+displays, focus, mouse input, text, keys, virtual display sessions, recording
+and diagnostics. Drivers cover macOS, Windows and Linux X11, plus a built-in
+cross-platform VNC/RFB client and managed Linux Xvfb sessions for off-screen
+operation without touching the host mouse. Wayland host sessions remain
+explicitly unsupported (a managed Linux Xvfb or VNC virtual session still works
+off-screen).
 
 A web page is better served by the [browse_* family](browser-use.md): it acts on
 the page's DOM through element refs and returns page text, while a coordinate
@@ -104,15 +108,16 @@ terminating the host cannot guarantee release.
 | `computer_permissions` | `request?` | Probe input and capture permissions; optionally request missing OS grants |
 | `computer_windows` | `app?` | List visible windows and the IDs used by capture/focus |
 | `computer_displays` | None | Return JSON display IDs, bounds, scale and primary flag |
-| `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?` | Capture a PNG and return an image attachment |
-| `computer_record` | `action`, `window_id?`, `region?`, `display?`, `fps?`, `max_duration_ms?` | Start, inspect or stop an MP4 recording with a step timeline and local HTML replay |
-| `computer_focus` | `window_id` | Bring the selected window forward and verify focus, or report refusal |
-| `computer_click` | `x`, `y`, `button?`, `clicks?`, `window_id?`, `screenshot_id?` | Click at screen coordinates, or image pixels with `screenshot_id`; button defaults to left, clicks to 1 |
-| `computer_move` | `x`, `y`, `window_id?`, `screenshot_id?` | Move the pointer without clicking |
-| `computer_type` | `text`, `window_id?` | Type into the focused window, optionally selecting it first |
-| `computer_key` | `keys`, `window_id?` | Press modifiers followed by one final key |
-| `computer_scroll` | `direction`, `amount?`, `x?`, `y?`, `window_id?`, `screenshot_id?` | Scroll up/down/left/right by 1–100 wheel ticks, default 3; position requires both coordinates and is required with `screenshot_id` |
-| `computer_drag` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`, `window_id?`, `screenshot_id?` | Left-button drag between screen coordinates, or image pixels with `screenshot_id`, over 100–5000 ms, default 500 ms |
+| `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?`, `delivery?`, `session_id?` | Capture a PNG and return an image attachment (supports unoccluded background window capture and virtual sessions) |
+| `computer_record` | `action`, `window_id?`, `region?`, `display?`, `delivery?`, `session_id?`, `fps?`, `max_duration_ms?` | Start, inspect or stop an MP4 recording with a step timeline and local HTML replay (supports background window capture and virtual sessions) |
+| `computer_virtual` | `action`, `kind?`, `session_id?`, `width?`, `height?`, `host?`, `port?`, `password_env?`, `command?`, `args?` | Start, inspect, launch apps into (Xvfb), or stop isolated off-screen virtual display sessions (`xvfb` on Linux, `vnc` cross-platform) |
+| `computer_focus` | `window_id`, `session_id?` | Bring the selected window forward and verify focus, or report refusal |
+| `computer_click` | `x`, `y`, `button?`, `clicks?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Click at screen coordinates, image pixels with `screenshot_id`, background window, or virtual display |
+| `computer_move` | `x`, `y`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Move the pointer without clicking |
+| `computer_type` | `text`, `window_id?`, `delivery?`, `session_id?` | Type text into the focused window, background window, or virtual display |
+| `computer_key` | `keys`, `window_id?`, `delivery?`, `session_id?` | Press modifiers followed by one final key |
+| `computer_scroll` | `direction`, `amount?`, `x?`, `y?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Scroll up/down/left/right by 1–100 wheel ticks, default 3; position requires both coordinates and is required with `screenshot_id` |
+| `computer_drag` | `from_x`, `from_y`, `to_x`, `to_y`, `duration_ms?`, `window_id?`, `screenshot_id?`, `delivery?`, `session_id?` | Left-button drag between screen coordinates, image pixels with `screenshot_id`, background window (Windows), or virtual display over 100–5000 ms, default 500 ms |
 
 ### Recording operations
 
@@ -170,14 +175,82 @@ Pass this object to `computer_type`, then use another observed window ID to
 type into a second window. Windows discovery includes multiple visible
 top-level windows belonging to the same process.
 
-Targeting changes foreground focus; it does not provide background input.
+Default `"foreground"` targeting changes foreground focus. To operate **without
+hijacking the host mouse or stealing foreground focus**, use either **host
+background delivery** (`delivery: "background"` or `"auto"`) or an **isolated
+virtual off-screen display** (`computer_virtual` + `session_id`):
+
+### Background delivery (no host mouse/focus hijacking)
+
+All six input tools and `computer_screenshot` accept `delivery`:
+
+- `"foreground"` (default unless configured otherwise): focuses `window_id` and
+  sends standard desktop events.
+- `"background"`: strict no-hijack mode targeting `window_id` (or a window
+  `screenshot_id`) without moving the host mouse or raising the window. Applies
+  equally to `computer_screenshot` (which refuses without `window_id`) and all
+  six input tools. Refuses cleanly (`metadata.background_unsupported: true`)
+  when the OS or target control cannot handle the operation in the background —
+  never silently hijacks the host mouse.
+- `"auto"`: attempts `"background"` first and explicitly falls back to
+  `"foreground"` only when background delivery is unsupported or declined by the
+  target control (`kind: "background_unsupported"`). Never falls back on invalid
+  arguments, OS permission denials, or stale screenshot geometry guards. Reports
+  `effective_delivery`, `fell_back`, and `fallback_reason` in both output and
+  metadata.
+
+Set a default delivery mode via `computerDelivery` in
+`~/.config/rolebox/config.yaml` or `<workspace>/.rolebox/config.json`, or via
+`ROLEBOX_COMPUTER_DELIVERY` (precedence: per-call `delivery` >
+`ROLEBOX_COMPUTER_DELIVERY` > project `.rolebox/config.json` > global
+`config.yaml` > `"foreground"`). Delivery configuration fails closed: an invalid
+value or malformed config file refuses the call instead of silently defaulting
+to foreground mouse input.
+
+Per-OS host background delivery support (also reported by `computer_status`):
+
+| Platform | Background capture | Background input | Limitations |
+| --- | --- | --- | --- |
+| macOS | `screencapture -o -l` (unoccluded backing store) | `click` (single left/right via `AXUIElement` `AXPress`/`AXShowMenu`/`AXFocused`), `type`/`key`/`scroll` via `CGEventPostToPid` | `move`, `drag`, double/middle clicks, and custom canvas views without Accessibility actions require `computer_virtual` (`kind: "vnc"`) or `delivery: "auto"` |
+| Windows | `PrintWindow(PW_RENDERFULLCONTENT)` (unoccluded HWND) | `click`, `move`, `scroll`, `drag`, `type`, `key` via `PostMessageW` to resolved child `HWND` | Subject to UIPI (elevated windows) and apps that ignore synthetic `WM_*` messages |
+| Linux X11 | `import -window <id>` (composited window pixmap) | `type`, `key`, and unpositioned `scroll` via `xdotool --window <id>` | Positioned pointer actions (`click`, `move`, `drag`, positioned `scroll`) require `computer_virtual` (`kind: "xvfb"`) or `delivery: "auto"` |
+
+### Off-screen virtual display sessions (`computer_virtual`)
+
+For 100% isolated off-screen control (including full drag, hover, menus, custom
+canvases, and parallel work with zero interference with the host mouse or
+keyboard), use `computer_virtual`:
+
+- **Linux (`kind: "xvfb"`)**: starts a managed `Xvfb` display (plus an optional
+  lightweight window manager such as `openbox`/`fluxbox`/`metacity` when
+  installed). Use `{"action":"launch","session_id":"...","command":"..."}` to
+  launch applications inside that off-screen display, then pass `session_id` to
+  any `computer_*` tool (including `computer_windows`, `computer_focus`, and
+  `computer_record`). Works even on a Wayland host.
+- **Cross-platform (`kind: "vnc"`)**: built-in pure-Node RFB 3.8 client works on
+  macOS, Windows and Linux to connect to any off-screen VNC desktop (such as a
+  Docker/OrbStack desktop container, a macOS secondary user Screen Sharing
+  session, a Tart/Lume/UTM VM, or `Xvfb`+`x11vnc`). Defaults to loopback hosts
+  only (`127.0.0.1`, `localhost`, `::1`, `::ffff:127.0.0.1`); non-loopback hosts
+  require `allow_remote: true`. Supply VNC credentials via `password_env`
+  (plaintext passwords are not accepted in tool arguments and are never echoed
+  in results, dry runs or timelines). Extraneous parameters for a given
+  `action`/`kind` are explicitly rejected.
+
+Each virtual session owns its own operation queue (so it never blocks or
+serializes against the host desktop), is scoped to `(sessionID, worktree)`,
+auto-cleans after `idle_timeout_ms` (default 30 minutes), and at most four
+virtual sessions run per process. A `screenshot_id` captured inside a virtual
+session automatically binds pointer calls back to that `session_id` and rejects
+stale coordinates if the framebuffer resizes (`DesktopSize`).
+
 Without `screenshot_id`, pointer coordinates remain absolute screen coordinates
 on every platform, including X11, and are not constrained to the window. Use fresh
 screen coordinates inside that window for pointer actions. Scrolling without
 `x` and `y` uses the current pointer position, which may be outside the target;
 supply both coordinates to select where to scroll. Other applications, people
-or host processes can still change focus during an operation. Inspect the
-resulting UI before continuing.
+or host processes can still change focus during foreground operations. Inspect
+the resulting UI before continuing.
 
 ### Dry runs
 

@@ -1,0 +1,16 @@
+ObjC.bindFunction('CGEventKeyboardSetUnicodeString', ['void', ['void *', 'unsigned long', 'void *']]);
+ObjC.bindFunction('CGEventPostToPid', ['void', ['int', 'void *']]);
+var down = $.CGEventCreateKeyboardEvent(null, keyCode, true);
+var up = $.CGEventCreateKeyboardEvent(null, keyCode, false);
+if (!down || !up) throw new Error('macOS could not create a keyboard event');
+$.CGEventSetFlags(down, modifierFlags);
+$.CGEventSetFlags(up, modifierFlags);
+if (keyChar !== null && modifierFlags === 0) {
+  var data = $(keyChar).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+  if (data && Number(data.length) === keyChar.length * 2) {
+    $.CGEventKeyboardSetUnicodeString(down, keyChar.length, data.bytes);
+    $.CGEventKeyboardSetUnicodeString(up, keyChar.length, data.bytes);
+  }
+}
+try { $.CGEventPostToPid(targetPid, down); }
+finally { $.CGEventPostToPid(targetPid, up); }

@@ -1,0 +1,106 @@
+ObjC.bindFunction('AXUIElementCreateApplication', ['void *', ['int']]);
+ObjC.bindFunction('AXUIElementCopyElementAtPosition', ['int', ['void *', 'float', 'float', 'void **']]);
+ObjC.bindFunction('AXUIElementCopyActionNames', ['int', ['void *', 'void **']]);
+ObjC.bindFunction('AXUIElementPerformAction', ['int', ['void *', 'void *']]);
+ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['void *', 'void *', 'void **']]);
+ObjC.bindFunction('AXUIElementSetAttributeValue', ['int', ['void *', 'void *', 'void *']]);
+ObjC.bindFunction('AXValueGetValue', ['bool', ['void *', 'int', 'void *']]);
+ObjC.bindFunction('CFRelease', ['void', ['void *']]);
+function axActionNames(element) {
+  var ref = Ref();
+  if ($.AXUIElementCopyActionNames(element, ref) !== 0 || !ref[0]) return [];
+  try {
+    var arr = ObjC.castRefToObject(ref[0]);
+    var out = [];
+    for (var idx = 0; idx < Number(arr.count); idx++) out.push(String(arr.objectAtIndex(idx).js));
+    return out;
+  } finally { $.CFRelease(ref[0]); }
+}
+function axStringAttr(element, name) {
+  var ref = Ref();
+  if ($.AXUIElementCopyAttributeValue(element, $(name), ref) !== 0 || !ref[0]) return '';
+  try { return String(ObjC.castRefToObject(ref[0]).js || ''); }
+  finally { $.CFRelease(ref[0]); }
+}
+function axWindowMatchesTarget(element) {
+  var winRef = Ref();
+  if ($.AXUIElementCopyAttributeValue(element, $('AXWindow'), winRef) !== 0 || !winRef[0]) return true;
+  var win = winRef[0];
+  try {
+    var title = axStringAttr(win, 'AXTitle');
+    if (targetTitle && title && title !== targetTitle) return false;
+    var posRef = Ref();
+    var sizeRef = Ref();
+    var hasPos = $.AXUIElementCopyAttributeValue(win, $('AXPosition'), posRef) === 0 && posRef[0];
+    var hasSize = $.AXUIElementCopyAttributeValue(win, $('AXSize'), sizeRef) === 0 && sizeRef[0];
+    try {
+      if (hasPos && hasSize) {
+        var pt = $.CGPointMake(0, 0);
+        var sz = $.CGSizeMake(0, 0);
+        if ($.AXValueGetValue(posRef[0], 1, pt) && $.AXValueGetValue(sizeRef[0], 2, sz)) {
+          if (Math.abs(pt.x - targetBounds.X) > 2 || Math.abs(pt.y - targetBounds.Y) > 2 || Math.abs(sz.width - targetBounds.Width) > 2 || Math.abs(sz.height - targetBounds.Height) > 2) {
+            return false;
+          }
+        }
+      }
+    } finally {
+      if (hasPos) $.CFRelease(posRef[0]);
+      if (hasSize) $.CFRelease(sizeRef[0]);
+    }
+    return true;
+  } finally { $.CFRelease(win); }
+}
+if (x < targetBounds.X || x >= targetBounds.X + targetBounds.Width || y < targetBounds.Y || y >= targetBounds.Y + targetBounds.Height) {
+  throw new Error('ROLEBOX_BACKGROUND_UNSUPPORTED: coordinates (' + x + ',' + y + ') lie outside target window ' + targetId + ' bounds');
+}
+var appEl = $.AXUIElementCreateApplication(targetPid);
+if (!appEl) throw new Error('ROLEBOX_BACKGROUND_UNSUPPORTED: macOS could not open an Accessibility handle for the target application');
+try {
+  var hitRef = Ref();
+  var hitErr = $.AXUIElementCopyElementAtPosition(appEl, x, y, hitRef);
+  if (hitErr !== 0 || !hitRef[0]) {
+    throw new Error('ROLEBOX_BACKGROUND_UNSUPPORTED: no macOS Accessibility element was found at (' + x + ',' + y + ') in window ' + targetId + ' (AX error ' + hitErr + ')');
+  }
+  var current = hitRef[0];
+  var performed = false;
+  var editableRoles = { AXTextField: true, AXTextArea: true, AXSearchField: true, AXComboBox: true };
+  var leftActions = ['AXPress', 'AXConfirm', 'AXPick', 'AXOpen', 'AXSelect'];
+  try {
+    if (!axWindowMatchesTarget(current)) {
+      throw new Error('ROLEBOX_BACKGROUND_UNSUPPORTED: Accessibility hit at (' + x + ',' + y + ') resolved to a different overlapping window of the same application');
+    }
+    for (var depth = 0; depth < 6 && current; depth++) {
+      var actions = axActionNames(current);
+      if (buttonName === 'right') {
+        if (actions.indexOf('AXShowMenu') !== -1 && $.AXUIElementPerformAction(current, $('AXShowMenu')) === 0) {
+          performed = true;
+          break;
+        }
+      } else {
+        for (var a = 0; a < leftActions.length; a++) {
+          if (actions.indexOf(leftActions[a]) !== -1 && $.AXUIElementPerformAction(current, $(leftActions[a])) === 0) {
+            performed = true;
+            break;
+          }
+        }
+        if (performed) break;
+        var role = axStringAttr(current, 'AXRole');
+        if (editableRoles[role] && $.AXUIElementSetAttributeValue(current, $('AXFocused'), $(true)) === 0) {
+          performed = true;
+          break;
+        }
+      }
+      var parentRef = Ref();
+      if ($.AXUIElementCopyAttributeValue(current, $('AXParent'), parentRef) !== 0 || !parentRef[0]) break;
+      $.CFRelease(current);
+      current = parentRef[0];
+    }
+  } finally {
+    if (current) $.CFRelease(current);
+  }
+  if (!performed) {
+    throw new Error('ROLEBOX_BACKGROUND_UNSUPPORTED: no actionable macOS Accessibility control matched (' + x + ',' + y + ') in window ' + targetId);
+  }
+} finally {
+  $.CFRelease(appEl);
+}

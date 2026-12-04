@@ -1,0 +1,21 @@
+ObjC.import('CoreGraphics');
+ObjC.import('ApplicationServices');
+ObjC.import('Foundation');
+if (!$.AXIsProcessTrusted()) throw new Error('Accessibility permission is not granted');
+function bgValue(dict, key) { var o = dict.objectForKey(key); return (o === undefined || o === null) ? undefined : o.js; }
+function bgGeometry(dict) { return ObjC.deepUnwrap(dict.objectForKey('kCGWindowBounds')); }
+var bgList = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, $.kCGNullWindowID));
+if (!bgList) throw new Error('the window server did not return a readable window list');
+var bgTarget;
+for (var i = 0; i < Number(bgList.count); i++) {
+  var item = bgList.objectAtIndex(i);
+  if (Number(bgValue(item, 'kCGWindowNumber')) === targetId && Number(bgValue(item, 'kCGWindowLayer')) === 0) {
+    bgTarget = item;
+    break;
+  }
+}
+if (!bgTarget) throw new Error('the requested window is not visible; refresh computer_windows');
+var targetPid = Number(bgValue(bgTarget, 'kCGWindowOwnerPID'));
+var targetBounds = bgGeometry(bgTarget);
+var targetTitle = String(bgValue(bgTarget, 'kCGWindowName') || '');
+if (!(targetPid > 0)) throw new Error('the window owner process could not be resolved');

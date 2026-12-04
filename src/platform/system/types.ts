@@ -108,6 +108,33 @@ export interface ComputerCaptureGuard {
   readonly geometry: ComputerCaptureGeometry;
 }
 
+/** How a host-desktop computer-use operation should be delivered. */
+export type ComputerDeliveryMode = "foreground" | "background" | "auto";
+
+/** The concrete delivery path a driver plan builds for. */
+export type ComputerDriverDelivery = "foreground" | "background";
+
+/** The actual delivery path reported in tool results. */
+export type ComputerEffectiveDelivery = "foreground" | "background" | "virtual";
+
+/** Actions that participate in host background-delivery capability reporting. */
+export type ComputerBackgroundAction = "screenshot" | "click" | "move" | "scroll" | "drag" | "type" | "key";
+
+/** One background capability entry reported by diagnostics. */
+export interface ComputerBackgroundCapability {
+  readonly supported: boolean;
+  readonly mechanism: string;
+  readonly note?: string;
+}
+
+/** Structured refusal categories distinguishing invalid caller args from unsupported background delivery. */
+export type ComputerRefusalKind = "invalid_argument" | "unsupported_platform" | "background_unsupported";
+
+export interface ComputerPlanRefusal {
+  readonly refusal: string;
+  readonly kind: ComputerRefusalKind;
+}
+
 /** Where one screenshot is written, and what it must cover. */
 export interface ComputerCaptureRequest {
   /** Absolute path the capture helper writes the PNG to. */
@@ -121,6 +148,11 @@ export interface ComputerCaptureRequest {
    * ordering may change after a topology change; refresh discovery then.
    */
   readonly display?: number;
+  /**
+   * When `"background"` with `windowId`, capture the target window without
+   * focusing it or including covering windows where the OS supports it.
+   */
+  readonly delivery?: ComputerDriverDelivery;
 }
 
 /** Desktop discovery and input operations, as the tool face receives them. */
@@ -136,6 +168,7 @@ export type ComputerInputRequest =
       readonly y?: number;
       readonly windowId?: number;
       readonly captureGuard?: ComputerCaptureGuard;
+      readonly delivery?: ComputerDriverDelivery;
     }
   | {
       readonly action: "drag";
@@ -146,6 +179,7 @@ export type ComputerInputRequest =
       readonly durationMs: number;
       readonly windowId?: number;
       readonly captureGuard?: ComputerCaptureGuard;
+      readonly delivery?: ComputerDriverDelivery;
     }
   | {
       readonly action: "click";
@@ -155,10 +189,28 @@ export type ComputerInputRequest =
       readonly clicks: 1 | 2;
       readonly windowId?: number;
       readonly captureGuard?: ComputerCaptureGuard;
+      readonly delivery?: ComputerDriverDelivery;
     }
-  | { readonly action: "move"; readonly x: number; readonly y: number; readonly windowId?: number; readonly captureGuard?: ComputerCaptureGuard }
-  | { readonly action: "type"; readonly text: string; readonly windowId?: number }
-  | { readonly action: "key"; readonly keys: readonly string[]; readonly windowId?: number };
+  | {
+      readonly action: "move";
+      readonly x: number;
+      readonly y: number;
+      readonly windowId?: number;
+      readonly captureGuard?: ComputerCaptureGuard;
+      readonly delivery?: ComputerDriverDelivery;
+    }
+  | {
+      readonly action: "type";
+      readonly text: string;
+      readonly windowId?: number;
+      readonly delivery?: ComputerDriverDelivery;
+    }
+  | {
+      readonly action: "key";
+      readonly keys: readonly string[];
+      readonly windowId?: number;
+      readonly delivery?: ComputerDriverDelivery;
+    };
 
 /**
  * One resolved OS command, plus what running it needs.
@@ -190,15 +242,24 @@ export interface ComputerPlan {
   readonly cleanupPlan?: ComputerPlan;
   /** Emitted only when a guarded input plan refuses before sending any input. */
   readonly inputGuardFailureMarker?: string;
+  /**
+   * Emitted only when a background-delivery plan cannot deliver to the target
+   * without touching the shared cursor or foreground focus, allowing explicit
+   * `delivery: "auto"` fallback while never mistaking permission or geometry
+   * errors for fallback triggers.
+   */
+  readonly backgroundFailureMarker?: string;
 }
 
 /**
- * A plan, or one sentence naming why this system cannot build one.
+ * A plan, or a refusal naming why this system cannot build one.
  *
- * A refusal is a plain string so a per-OS builder never throws: the caller
- * turns it into the `Error: ...` text a tool returns.
+ * Plain strings remain accepted for backwards-compatible argument/platform
+ * refusals; structured {@link ComputerPlanRefusal} distinguishes
+ * `background_unsupported` so `delivery: "auto"` never mistakes invalid
+ * arguments for missing background support.
  */
-export type ComputerPlanOrRefusal = ComputerPlan | string;
+export type ComputerPlanOrRefusal = ComputerPlan | ComputerPlanRefusal | string;
 
 /** The computer-use facts of a system that can drive its own screen. */
 export interface SupportedComputerUse {
@@ -240,6 +301,8 @@ export interface SupportedComputerUse {
    * for the caller.
    */
   readonly readsProbeOutput?: boolean;
+  /** Per-action summary of host background-delivery support (no mouse/focus hijacking). */
+  readonly backgroundCapabilities?: Readonly<Record<ComputerBackgroundAction, ComputerBackgroundCapability>>;
 }
 
 /** The computer-use facts of a system rolebox declares no driver for. */

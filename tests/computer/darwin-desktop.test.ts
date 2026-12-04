@@ -2,11 +2,12 @@
 import { describe, expect, it } from "vitest";
 import { runInNewContext } from "node:vm";
 import { darwinComputerUse } from "../../src/computer/drivers/darwin/index.ts";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import type { ComputerInputRequest, ComputerPlan } from "../../src/platform/system/types.ts";
 
 function plan(request: ComputerInputRequest): ComputerPlan {
   const built = darwinComputerUse.inputPlan(request, {});
-  if (typeof built === "string") throw new Error(built);
+  if (!isComputerPlan(built)) throw new Error(planRefusalOf(built)!.refusal);
   expect(built.argv).toEqual(["/usr/bin/osascript", "-l", "JavaScript", "-e", built.script!]);
   expect(built.requires).toEqual(["/usr/bin/osascript"]);
   return built;
@@ -162,7 +163,7 @@ describe("macOS native pointer events", () => {
 describe("macOS Screen Recording permission probe", () => {
   function probePlan(): ComputerPlan {
     const result = darwinComputerUse.capturePermissionProbe!();
-    if (typeof result === "string") throw new Error(result);
+    if (!isComputerPlan(result)) throw new Error(planRefusalOf(result)!.refusal);
     return result;
   }
 
@@ -207,7 +208,7 @@ describe("macOS Screen Recording permission probe", () => {
 describe("macOS Accessibility permission prompt", () => {
   it.each([true, false])("bridges the CFString option key before building the native dictionary for granted=%s", granted => {
     const prompt = darwinComputerUse.permissionPrompt!();
-    if (typeof prompt === "string") throw new Error(prompt);
+    if (!isComputerPlan(prompt)) throw new Error(planRefusalOf(prompt)!.refusal);
     const rawKey = { type: "{__CFString=}" };
     const nativeKey = { value: "AXTrustedCheckOptionPrompt" };
     const tokens: string[] = [];

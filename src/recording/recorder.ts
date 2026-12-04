@@ -282,13 +282,22 @@ export class OperationRecorder {
   }
 }
 
+const SAFE_STRING_ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
+  direction: new Set(["up", "down", "left", "right"]),
+  button: new Set(["left", "right", "middle"]),
+  action: new Set(["back", "forward", "reload", "new", "select", "list", "close", "accept", "dismiss", "get", "set", "clear", "start", "status", "stop", "launch"]),
+  delivery: new Set(["foreground", "background", "auto"]),
+  kind: new Set(["xvfb", "vnc"]),
+};
+
 function safeArguments(args: Record<string, unknown>): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
   for (const key of ["x", "y", "from_x", "from_y", "to_x", "to_y", "window_id", "display", "clicks", "amount", "delta_x", "delta_y", "duration_ms"]) {
     if (typeof args[key] === "number" && Number.isFinite(args[key])) safe[key] = args[key];
   }
-  for (const key of ["direction", "button", "action"]) {
-    if (typeof args[key] === "string" && /^(up|down|left|right|middle|back|forward|reload|new|select|list|close|accept|dismiss|get|set|clear)$/.test(args[key])) safe[key] = args[key];
+  for (const [key, allowed] of Object.entries(SAFE_STRING_ENUMS)) {
+    const value = args[key];
+    if (typeof value === "string" && allowed.has(value)) safe[key] = value;
   }
   if (typeof args.text === "string") safe.text_length = args.text.length;
   if (Array.isArray(args.keys)) safe.key_count = args.keys.length;

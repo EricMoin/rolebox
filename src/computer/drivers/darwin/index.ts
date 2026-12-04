@@ -38,7 +38,14 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../../../platform/system/types.ts";
-import { REGION_REFUSAL, usableWindowId, wholeRegion } from "../shared.ts";
+import {
+  BACKGROUND_FAILURE_MARKER,
+  REGION_REFUSAL,
+  backgroundRefusal,
+  isComputerPlan,
+  usableWindowId,
+  wholeRegion,
+} from "../shared.ts";
 import { DARWIN_GEOMETRY_SCRIPT, darwinCaptureGuardScript, darwinCaptureScript } from "./geometry.ts";
 
 import {
@@ -46,6 +53,8 @@ import {
   DARWIN_CLICK_SCRIPT, DARWIN_MOVE_SCRIPT, DARWIN_SCROLL_SCRIPT, DARWIN_DRAG_SCRIPT, DARWIN_TYPE_SCRIPT,
   DARWIN_WINDOWS_SCRIPT, DARWIN_ACCESSIBILITY_PROBE_SCRIPT, DARWIN_ACCESSIBILITY_PROMPT_SCRIPT,
   DARWIN_CAPTURE_PERMISSION_PROBE_SCRIPT, DARWIN_CAPTURE_PERMISSION_PROMPT_SCRIPT, DARWIN_PERMISSION_RESULT_SCRIPT,
+  DARWIN_BACKGROUND_TARGET_SCRIPT, DARWIN_BACKGROUND_CLICK_SCRIPT, DARWIN_BACKGROUND_TYPE_SCRIPT,
+  DARWIN_BACKGROUND_KEY_SCRIPT, DARWIN_BACKGROUND_SCROLL_SCRIPT,
 } from "./native-scripts.ts";
 
 const OSASCRIPT = "/usr/bin/osascript";
@@ -119,7 +128,32 @@ const KEY_CODES: Record<string, number> = {
   f12: 111,
 };
 
-type KeyPress = { readonly statement: string; readonly javaScript: string } | { readonly refusal: string };
+/** macOS ANSI virtual key codes for single ASCII characters (used by background CGEvent key presses). */
+const CHAR_KEY_CODES: Record<string, number> = {
+  a: 0, s: 1, d: 2, f: 3, h: 4, g: 5, z: 6, x: 7, c: 8, v: 9, b: 11, q: 12, w: 13, e: 14, r: 15,
+  y: 16, t: 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26,
+  "-": 27, "8": 28, "0": 29, "]": 30, o: 31, u: 32, "[": 33, i: 34, p: 35, l: 37, j: 38, "'": 39,
+  k: 40, ";": 41, "\\": 42, ",": 43, "/": 44, n: 45, m: 46, ".": 47, "`": 50, " ": 49,
+};
+
+/** Quartz CGEventFlags masks for background key presses. */
+const CG_MODIFIER_FLAGS: Record<string, number> = {
+  cmd: 0x00100000,
+  command: 0x00100000,
+  shift: 0x00020000,
+  alt: 0x00080000,
+  option: 0x00080000,
+  ctrl: 0x00040000,
+  control: 0x00040000,
+};
+
+type KeyPress = {
+  readonly statement: string;
+  readonly javaScript: string;
+  readonly keyCode: number | null;
+  readonly keyChar: string | null;
+  readonly modifierFlags: number;
+} | { readonly refusal: string };
 
 /**
  * Turn one key list into the System Events statement that presses it.
@@ -134,14 +168,17 @@ function keyPress(keys: readonly string[]): KeyPress {
 
   const final = parts[parts.length - 1];
   const modifiers: string[] = [];
+  let modifierFlags = 0;
   for (const name of parts.slice(0, -1)) {
-    const modifier = MODIFIERS[name.toLowerCase()];
+    const lowerMod = name.toLowerCase();
+    const modifier = MODIFIERS[lowerMod];
     if (modifier === undefined) {
       return {
         refusal: `"${name}" is not a modifier, and only the last key of a press may be a normal key (modifiers: cmd, shift, alt, ctrl).`,
       };
     }
     modifiers.push(modifier);
+    modifierFlags |= CG_MODIFIER_FLAGS[lowerMod] ?? 0;
   }
   const using = modifiers.length > 0 ? ` using {${modifiers.join(", ")}}` : "";
   const options = modifiers.length > 0 ? `, {using: ${JSON.stringify(modifiers)}}` : "";
@@ -150,14 +187,23 @@ function keyPress(keys: readonly string[]): KeyPress {
   if (code !== undefined) return {
     statement: `key code ${code}${using}`,
     javaScript: `Application('System Events').keyCode(${code}${options});`,
+    keyCode: code,
+    keyChar: null,
+    modifierFlags,
   };
   if (MODIFIERS[lower] !== undefined) {
     return { refusal: `"${final}" is a modifier and cannot be the key of a press; put modifiers first and end with a normal key.` };
   }
-  if (final.length === 1) return {
-    statement: `keystroke "${escapeAppleScript(final)}"${using}`,
-    javaScript: `Application('System Events').keystroke(${JSON.stringify(final)}${options});`,
-  };
+  if (final.length === 1) {
+    const charCode = CHAR_KEY_CODES[lower];
+    return {
+      statement: `keystroke "${escapeAppleScript(final)}"${using}`,
+      javaScript: `Application('System Events').keystroke(${JSON.stringify(final)}${options});`,
+      keyCode: charCode ?? null,
+      keyChar: final,
+      modifierFlags,
+    };
+  }
   return {
     refusal: `macOS has no key named "${final}"; pass a single character or one of ${Object.keys(KEY_CODES).join(", ")}.`,
   };
@@ -280,7 +326,7 @@ function dragPlan(request: Extract<ComputerInputRequest, { action: "drag" }>): C
   };
 }
 
-function typePlan(text: string): ComputerPlanOrRefusal {
+function textSegments(text: string): Array<string | number> | string {
   if (text.length === 0) return "computer_type needs non-empty text.";
   const segments: Array<string | number> = [];
   for (const part of text.split(/(\r\n|\r|\n|\t)/)) {
@@ -304,18 +350,123 @@ function typePlan(text: string): ComputerPlanOrRefusal {
     }
     if (chunk.length > 0) segments.push(chunk);
   }
+  return segments;
+}
+
+function typePlan(text: string): ComputerPlanOrRefusal {
+  const segments = textSegments(text);
+  if (typeof segments === "string") return segments;
   return javaScriptPlan([
     `var segments = ${JSON.stringify(segments)};`,
     DARWIN_TYPE_SCRIPT,
   ].join("\n"), QUARTZ_PERMISSION_HINT);
 }
 
+function backgroundWindowPlan(
+  windowId: number | undefined,
+  body: string[],
+  guard?: ComputerCaptureGuard,
+): ComputerPlanOrRefusal {
+  if (windowId === undefined) {
+    return backgroundRefusal("background delivery requires a target window_id (or a window screenshot_id) so input can be delivered without touching the shared host mouse or foreground focus.");
+  }
+  if (!usableWindowId(windowId)) {
+    return "a window id must be a positive whole number (macOS window numbers come from computer_windows).";
+  }
+  const scripts: string[] = [
+    `var targetId = ${windowId};`,
+    DARWIN_BACKGROUND_TARGET_SCRIPT,
+  ];
+  if (guard !== undefined) scripts.push(`(function () {\n${darwinCaptureGuardScript(guard)}\n})();`);
+  scripts.push(...body);
+  const combined = javaScriptPlan(scripts.join("\n"), QUARTZ_PERMISSION_HINT);
+  return {
+    ...combined,
+    ...(guard === undefined ? {} : { inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE" }),
+    backgroundFailureMarker: BACKGROUND_FAILURE_MARKER,
+  };
+}
+
+function backgroundInputPlan(
+  request: Exclude<ComputerInputRequest, { action: "windows" | "displays" | "focus" }>,
+): ComputerPlanOrRefusal {
+  switch (request.action) {
+    case "click": {
+      const x = Math.round(request.x);
+      const y = Math.round(request.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
+      if (request.clicks !== 1 && request.clicks !== 2) return "clicks must be 1 or 2.";
+      if (request.button !== "left" && request.button !== "right" && request.button !== "middle") {
+        return "click button must be left, right or middle.";
+      }
+      if (request.clicks !== 1) {
+        return backgroundRefusal("macOS background click supports single clicks via Accessibility; double clicks require a virtual display session or foreground delivery.");
+      }
+      if (request.button !== "left" && request.button !== "right") {
+        return backgroundRefusal("macOS background click supports left (AXPress) and right (AXShowMenu) buttons; middle click requires a virtual display session or foreground delivery.");
+      }
+      return backgroundWindowPlan(
+        request.windowId,
+        [`var x = ${x}, y = ${y}, buttonName = ${JSON.stringify(request.button)};`, DARWIN_BACKGROUND_CLICK_SCRIPT],
+        request.captureGuard,
+      );
+    }
+    case "move":
+      return backgroundRefusal("macOS cannot perform background pointer move on a host window without moving the shared cursor; use a virtual display session or delivery=\"auto\" / \"foreground\".");
+    case "drag":
+      return backgroundRefusal("macOS cannot perform background pointer drag on a host window without moving the shared cursor; use a virtual display session or delivery=\"auto\" / \"foreground\".");
+    case "scroll": {
+      if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
+      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be a whole number from 1 to 100 wheel ticks.";
+      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates must include both x and y.";
+      let point: { x: number; y: number } | null = null;
+      if (request.x !== undefined && request.y !== undefined) {
+        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
+        point = { x: Math.round(request.x), y: Math.round(request.y) };
+      }
+      const vertical = request.direction === "up" ? request.amount : request.direction === "down" ? -request.amount : 0;
+      const horizontal = request.direction === "left" ? request.amount : request.direction === "right" ? -request.amount : 0;
+      return backgroundWindowPlan(
+        request.windowId,
+        [
+          `var scrollPoint = ${JSON.stringify(point)};`,
+          `var vertical = ${vertical}, horizontal = ${horizontal};`,
+          DARWIN_BACKGROUND_SCROLL_SCRIPT,
+        ],
+        request.captureGuard,
+      );
+    }
+    case "type": {
+      const segments = textSegments(request.text);
+      if (typeof segments === "string") return segments;
+      return backgroundWindowPlan(
+        request.windowId,
+        [`var segments = ${JSON.stringify(segments)};`, DARWIN_BACKGROUND_TYPE_SCRIPT],
+      );
+    }
+    case "key": {
+      const press = keyPress(request.keys);
+      if ("refusal" in press) return press.refusal;
+      if (press.keyCode === null && (press.modifierFlags !== 0 || press.keyChar === null)) {
+        return backgroundRefusal(`macOS background key delivery cannot map "${request.keys[request.keys.length - 1]}" with modifiers to a virtual key code without foreground System Events.`);
+      }
+      return backgroundWindowPlan(
+        request.windowId,
+        [
+          `var keyCode = ${press.keyCode ?? 0}, keyChar = ${JSON.stringify(press.keyChar)}, modifierFlags = ${press.modifierFlags};`,
+          DARWIN_BACKGROUND_KEY_SCRIPT,
+        ],
+      );
+    }
+  }
+}
+
 function windowInputPlan(windowId: number | undefined, input: ComputerPlanOrRefusal, guard?: ComputerCaptureGuard): ComputerPlanOrRefusal {
-  if (typeof input === "string" || (windowId === undefined && guard === undefined)) return input;
+  if (!isComputerPlan(input) || (windowId === undefined && guard === undefined)) return input;
   const scripts: string[] = [];
   if (windowId !== undefined) {
     const focus = focusPlan(windowId);
-    if (typeof focus === "string") return focus;
+    if (!isComputerPlan(focus)) return focus;
     scripts.push(`(function () {\n${focus.script}\n})();`);
   }
   if (guard !== undefined) scripts.push(`(function () {\n${darwinCaptureGuardScript(guard)}\n})();`);
@@ -340,6 +491,9 @@ function capturePlan(request: ComputerCaptureRequest): ComputerPlanOrRefusal {
   }
   if (request.display !== undefined && (!Number.isInteger(request.display) || request.display < 1)) {
     return "macOS counts displays from 1 (1 is the main display, 2 the next), so pass a display of 1 or more.";
+  }
+  if (request.delivery === "background" && request.windowId === undefined) {
+    return backgroundRefusal("macOS background screenshot requires a target window_id (screencapture -o -l captures one unoccluded window without focusing it).");
   }
   let target = request;
   if (request.windowId !== undefined) {
@@ -403,6 +557,9 @@ function windowListingPlan(app: string | null): ComputerPlan {
 }
 
 function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
+  if (request.action !== "windows" && request.action !== "displays" && request.action !== "focus" && request.delivery === "background") {
+    return backgroundInputPlan(request);
+  }
   switch (request.action) {
     case "displays": return displayListingPlan();
     case "focus": return focusPlan(request.windowId);
@@ -522,4 +679,13 @@ export const darwinComputerUse: SupportedComputerUse = {
     return permissionPromptPlan();
   },
   readsProbeOutput: true,
+  backgroundCapabilities: {
+    screenshot: { supported: true, mechanism: "screencapture -o -l (unoccluded window backing store)" },
+    click: { supported: true, mechanism: "AXUIElement hit-test + AXPress/AXShowMenu/AXFocused", note: "Single left/right click on Accessibility controls without moving host mouse or stealing focus; custom canvas views or double/middle clicks need computer_virtual or delivery='auto'." },
+    type: { supported: true, mechanism: "CGEventPostToPid Unicode keyboard events" },
+    key: { supported: true, mechanism: "CGEventPostToPid virtual key + modifier events" },
+    scroll: { supported: true, mechanism: "CGEventPostToPid scroll wheel events (no pointer warp)" },
+    move: { supported: false, mechanism: "unsupported on shared WindowServer cursor", note: "Use computer_virtual (VNC) or delivery='auto'/'foreground'." },
+    drag: { supported: false, mechanism: "unsupported on shared WindowServer cursor", note: "Use computer_virtual (VNC) or delivery='auto'/'foreground'." },
+  },
 };

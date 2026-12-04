@@ -25,6 +25,7 @@ interface ScreenshotOwner {
   readonly sessionID: string;
   readonly worktree: string;
   readonly platform: string;
+  readonly virtualSessionId?: string;
 }
 
 interface Screenshot extends ScreenshotOwner, ComputerCaptureGuard {
@@ -47,11 +48,27 @@ export class ComputerScreenshotRegistry {
     return id;
   }
 
+  /** Look up the virtual display session (if any) bound to a remembered screenshot. */
+  virtualSessionOf(id: string, owner: Omit<ScreenshotOwner, "virtualSessionId">): string | undefined {
+    this.prune();
+    const screenshot = this.screenshots.get(id)?.screenshot;
+    if (screenshot === undefined || screenshot.sessionID !== owner.sessionID || screenshot.worktree !== owner.worktree || screenshot.platform !== owner.platform) {
+      return undefined;
+    }
+    return screenshot.virtualSessionId;
+  }
+
   map(id: string, request: PointerRequest, owner: ScreenshotOwner): PointerRequest {
     this.prune();
     const screenshot = this.screenshots.get(id)?.screenshot;
     if (screenshot === undefined || screenshot.sessionID !== owner.sessionID || screenshot.worktree !== owner.worktree || screenshot.platform !== owner.platform) {
       throw new Error("screenshot_id is unknown, expired or belongs to another session; take a fresh screenshot");
+    }
+    if (owner.virtualSessionId !== undefined && owner.virtualSessionId !== screenshot.virtualSessionId) {
+      throw new Error("session_id must match the virtual display session captured by screenshot_id; take a fresh screenshot");
+    }
+    if (owner.virtualSessionId === undefined && screenshot.virtualSessionId !== undefined) {
+      throw new Error("screenshot_id belongs to a virtual display session; pass its session_id or take a host screenshot");
     }
     const windowId = screenshot.target.windowId;
     if (request.windowId !== undefined && request.windowId !== windowId) {

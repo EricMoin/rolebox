@@ -21,10 +21,10 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../../../platform/system/types.ts";
-import { shellQuote, usableWindowId } from "../shared.ts";
+import { BACKGROUND_FAILURE_MARKER, backgroundRefusal, isComputerPlan, shellQuote, usableWindowId } from "../shared.ts";
 import { linuxDisplayScript, linuxGeometryJson, linuxGeometryScript, linuxTargetRefusal } from "./geometry.ts";
 import {
-  LINUX_CAPTURE_GUARD_SCRIPT, LINUX_CAPTURE_SCRIPT, LINUX_DRAG_SCRIPT, LINUX_FOCUS_CHECK_SCRIPT,
+  LINUX_BACKGROUND_CAPTURE_SCRIPT, LINUX_CAPTURE_GUARD_SCRIPT, LINUX_CAPTURE_SCRIPT, LINUX_DRAG_SCRIPT, LINUX_FOCUS_CHECK_SCRIPT,
   LINUX_LIST_DISPLAYS_SCRIPT, LINUX_PERMISSION_PROBE_SCRIPT, LINUX_WINDOWS_SCRIPT,
 } from "./native-scripts.ts";
 
@@ -54,21 +54,26 @@ function capturePlan(request: ComputerCaptureRequest, env: NodeJS.ProcessEnv): C
   if (wayland !== null) return wayland;
   const refusal = linuxTargetRefusal(request);
   if (refusal !== null) return refusal;
+  const useBackground = request.delivery === "background";
+  if (useBackground && request.windowId === undefined) {
+    return backgroundRefusal("Linux X11 background screenshot (import -window) requires a target window_id.");
+  }
   const path = shellQuote(request.path);
   const script = [
     "set -e",
     linuxGeometryScript(request, env),
     `rolebox_capture_path=${path}`,
     `rolebox_capture_install_hint=${shellQuote(CAPTURE_INSTALL_HINT)}`,
-    LINUX_CAPTURE_SCRIPT,
+    ...(useBackground ? [`rolebox_capture_window_id=${request.windowId}`, LINUX_BACKGROUND_CAPTURE_SCRIPT] : [LINUX_CAPTURE_SCRIPT]),
   ].join("\n");
 
   return {
     argv: [SH, "-c", script],
     windowsVerbatimArguments: false,
     script,
-    requires: [SH, "xrandr", "awk", ...(request.windowId === undefined ? [] : [XDOTOOL])],
+    requires: [SH, "xrandr", "awk", ...(useBackground ? ["import"] : []), ...(request.windowId === undefined ? [] : [XDOTOOL])],
     driver: "import",
+    ...(useBackground ? { backgroundFailureMarker: BACKGROUND_FAILURE_MARKER } : {}),
   };
 }
 
@@ -265,14 +270,90 @@ function operationPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
   }
 }
 
+function backgroundInputPlan(
+  request: Exclude<ComputerInputRequest, { action: "windows" | "displays" | "focus" }>,
+  env: NodeJS.ProcessEnv,
+): ComputerPlanOrRefusal {
+  if (request.windowId === undefined) {
+    return backgroundRefusal("background delivery requires a target window_id (or a window screenshot_id) so input can be delivered without touching the shared host mouse or foreground focus.");
+  }
+  const guard = "captureGuard" in request ? request.captureGuard : undefined;
+  if (guard !== undefined) {
+    const refusal = linuxTargetRefusal(guard.target);
+    if (refusal !== null) return refusal;
+  }
+  let plan: ComputerPlan;
+  switch (request.action) {
+    case "type":
+      if (request.text.length === 0) return "computer_type needs non-empty text.";
+      plan = {
+        argv: [XDOTOOL, "type", "--window", String(request.windowId), "--delay", "12", "--", request.text],
+        windowsVerbatimArguments: false,
+        requires: [XDOTOOL],
+        driver: "xdotool",
+      };
+      break;
+    case "key": {
+      const combo = keyCombo(request.keys);
+      if ("refusal" in combo) return combo.refusal;
+      plan = {
+        argv: [XDOTOOL, "key", "--window", String(request.windowId), "--clearmodifiers", combo.combo],
+        windowsVerbatimArguments: false,
+        requires: [XDOTOOL],
+        driver: "xdotool",
+      };
+      break;
+    }
+    case "scroll": {
+      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
+      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
+      if (request.x !== undefined || request.y !== undefined) {
+        return backgroundRefusal('Linux X11 background scroll cannot move the shared pointer to x,y; omit x/y, use an isolated Xvfb virtual display, or pass delivery="auto".');
+      }
+      const buttons = { up: 4, down: 5, left: 6, right: 7 };
+      const button = buttons[request.direction];
+      if (button === undefined) return "scroll direction must be up, down, left or right.";
+      plan = {
+        argv: [XDOTOOL, "click", "--window", String(request.windowId), "--repeat", String(request.amount), "--delay", "20", String(button)],
+        windowsVerbatimArguments: false,
+        requires: [XDOTOOL],
+        driver: "xdotool",
+      };
+      break;
+    }
+    case "click":
+    case "move":
+    case "drag":
+      return backgroundRefusal(`Linux X11 cannot deliver positioned background ${request.action} on the host display without moving the shared X11 pointer; start an isolated Xvfb virtual display for full off-screen pointer control, or pass delivery="auto" / "foreground".`);
+  }
+  if (guard === undefined) return plan;
+  const script = [
+    "set -e",
+    linuxGeometryScript(guard.target, env),
+    `rolebox_expected_geometry=${shellQuote(linuxGeometryJson(guard.geometry))}`,
+    LINUX_CAPTURE_GUARD_SCRIPT,
+    'exec "$@"',
+  ].join("\n");
+  return {
+    ...plan,
+    inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE",
+    argv: [SH, "-c", script, "rolebox-computer", ...plan.argv],
+    script,
+    requires: [...new Set([SH, XDOTOOL, ...plan.requires, "xrandr", "awk"])],
+  };
+}
+
 function inputPlan(request: ComputerInputRequest, env: NodeJS.ProcessEnv): ComputerPlanOrRefusal {
   const wayland = waylandRefusal(env);
   if (wayland !== null) return wayland;
   const windowId = request.action !== "focus" && "windowId" in request ? request.windowId : undefined;
   if (windowId !== undefined && !usableWindowId(windowId)) return "a window id must be a positive whole number.";
+  if (request.action !== "windows" && request.action !== "displays" && request.action !== "focus" && request.delivery === "background") {
+    return backgroundInputPlan(request, env);
+  }
   const plan = operationPlan(request);
   const guard = "captureGuard" in request ? request.captureGuard : undefined;
-  if (typeof plan === "string" || (windowId === undefined && guard === undefined)) return plan;
+  if (!isComputerPlan(plan) || (windowId === undefined && guard === undefined)) return plan;
   if (guard !== undefined) {
     const refusal = linuxTargetRefusal(guard.target);
     if (refusal !== null) return refusal;
@@ -320,5 +401,14 @@ export const linuxComputerUse: SupportedComputerUse = {
       requires: [SH],
       driver: "xdotool",
     };
+  },
+  backgroundCapabilities: {
+    screenshot: { supported: true, mechanism: "ImageMagick import -window <id> (composited window pixmap)" },
+    type: { supported: true, mechanism: "xdotool type --window <id> (XSendEvent, no focus/cursor change)" },
+    key: { supported: true, mechanism: "xdotool key --window <id> (XSendEvent, no focus/cursor change)" },
+    scroll: { supported: true, mechanism: "xdotool click --window <id> wheel button (unpositioned only)", note: "Positioned scroll or full pointer control on Linux should use computer_virtual (kind='xvfb')." },
+    click: { supported: false, mechanism: "unsupported without warping shared X11 pointer", note: "Use computer_virtual (kind='xvfb') for full isolated off-screen desktop control, or delivery='auto'." },
+    move: { supported: false, mechanism: "unsupported without warping shared X11 pointer", note: "Use computer_virtual (kind='xvfb') or delivery='auto'." },
+    drag: { supported: false, mechanism: "unsupported without warping shared X11 pointer", note: "Use computer_virtual (kind='xvfb') or delivery='auto'." },
   },
 };

@@ -14,12 +14,16 @@ export function darwinCaptureGuardScript(guard: ComputerCaptureGuard): string {
 }
 
 export function darwinCaptureScript(request: ComputerCaptureRequest): string {
-  const { path, ...target } = request;
+  const target = {
+    ...(request.windowId === undefined ? {} : { windowId: request.windowId }),
+    ...(request.region === undefined ? {} : { region: request.region }),
+    ...(request.display === undefined ? {} : { display: request.display }),
+  };
   return [
     DARWIN_GEOMETRY_SCRIPT,
     DARWIN_COMPOSITE_SCRIPT,
     `var target = ${JSON.stringify(target)};`,
-    `var path = ${JSON.stringify(path)};`,
+    `var path = ${JSON.stringify(request.path)};`,
     DARWIN_CAPTURE_SCRIPT,
   ].join("\n");
 }

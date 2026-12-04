@@ -43,6 +43,7 @@ const COMPUTER_TOOL_NAMES = [
   "computer_displays",
   "computer_status",
   "computer_record",
+  "computer_virtual",
 ] as const;
 
 /** Tools that mutate shared desktop state. */

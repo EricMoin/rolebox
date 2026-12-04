@@ -1,11 +1,12 @@
 
 import { describe, expect, it } from "vitest";
+import { isComputerPlan, planRefusalOf } from "../../src/computer/drivers/shared.ts";
 import { win32ComputerUse } from "../../src/computer/drivers/win32/index.ts";
 import { parseCaptureGeometry } from "../../src/computer/geometry.ts";
 import type { ComputerCaptureGuard, ComputerCaptureRequest, ComputerInputRequest, ComputerPlan, ComputerPlanOrRefusal } from "../../src/platform/system/types.ts";
 
 function plan(result: ComputerPlanOrRefusal): ComputerPlan {
-  if (typeof result === "string") throw new Error(result);
+  if (!isComputerPlan(result)) throw new Error(planRefusalOf(result)!.refusal);
   return result;
 }
 

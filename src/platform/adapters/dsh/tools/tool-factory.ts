@@ -1101,6 +1101,10 @@ export const DSH_TOOL_PRESENTATION: Readonly<Record<string, DshToolPresentation>
   computer_displays: { isConcurrencySafe: () => true },
   computer_status: { isConcurrencySafe: () => true },
   computer_record: {},
+  computer_virtual: {
+    isConcurrencySafe: args => args !== null && typeof args === "object" &&
+      ("action" in args && (args.action === "list" || args.action === "status")),
+  },
   // Browse (src/browse/tools.ts, merged only when the host's browse gate
   // resolved on). One browser session is parent-owned state shared by every
   // page, so ONLY the read-only dependency/session probe may join a parallel

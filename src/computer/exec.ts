@@ -32,7 +32,13 @@ const MAX_DETAIL_CHARS = 400;
 /** What one executed plan produced. */
 export type ComputerRunResult =
   | { readonly ok: true; readonly output: string; readonly stdout: string }
-  | { readonly ok: false; readonly error: string; readonly permission?: ComputerPermission; readonly inputNotStarted?: boolean };
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly permission?: ComputerPermission;
+      readonly inputNotStarted?: boolean;
+      readonly backgroundUnsupported?: boolean;
+    };
 
 /** One plan run's bounds. */
 export interface ComputerRunOptions {
@@ -231,7 +237,14 @@ async function runComputerCommand(
       if (code !== 0) {
         const guardMarker = signal === null ? plan.inputGuardFailureMarker : undefined;
         const guardLine = guardMarker === undefined ? undefined : output.split(/\r?\n/).find(line => line.includes(guardMarker));
-        const detail = firstLine(guardLine === undefined ? output : guardLine.replace(`${guardMarker}: `, ""));
+        const bgMarker = signal === null && guardLine === undefined ? plan.backgroundFailureMarker : undefined;
+        const bgLine = bgMarker === undefined ? undefined : output.split(/\r?\n/).find(line => line.includes(bgMarker));
+        const rawDetail = guardLine !== undefined
+          ? guardLine.replace(`${guardMarker}: `, "")
+          : bgLine !== undefined
+            ? bgLine.replace(`${bgMarker}: `, "")
+            : output;
+        const detail = firstLine(rawDetail);
         const permission = signal === null ? deniedComputerPermission(output) : undefined;
         const outcome = signal === null ? `exited with status ${code}` : `was terminated by signal ${signal}`;
         resolve({
@@ -240,6 +253,7 @@ async function runComputerCommand(
             (permission !== undefined && plan.permissionHint !== undefined ? ` ${plan.permissionHint}` : ""),
           ...(permission === undefined ? {} : { permission }),
           ...(guardLine === undefined ? {} : { inputNotStarted: true }),
+          ...(bgLine !== undefined && permission === undefined ? { backgroundUnsupported: true } : {}),
         });
         return;
       }
