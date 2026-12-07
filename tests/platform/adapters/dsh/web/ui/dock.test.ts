@@ -225,6 +225,8 @@ interface FetchConfig {
     mode: string | null;
   }>;
   active: string | null;
+  /** Optional per-session backing store for multi-session workspace tests. */
+  activeBySession?: Record<string, string | null>;
   switchOk: boolean;
   clearOk: boolean;
   /** When false, `GET /rolebox/roles` answers 500 so the load-failure path is reachable. */
@@ -256,13 +258,18 @@ globalThis.fetch = ((input: unknown, init?: RequestInit) => {
     return Promise.resolve(fakeResponse(200, cfg.roles));
   }
   if (url.startsWith(dock.ACTIVE_ENDPOINT + "?")) {
+    const session = new URL(url, "http://localhost").searchParams.get("session") ?? "sess-1";
     if (method === "DELETE") {
       if (!cfg.clearOk) {
         return Promise.resolve(fakeResponse(500, { ok: false, error: "server exploded" }));
       }
-      return Promise.resolve(fakeResponse(200, { ok: true, session: "sess-1", role: null }));
+      if (cfg.activeBySession) cfg.activeBySession[session] = null;
+      return Promise.resolve(fakeResponse(200, { ok: true, session, role: null }));
     }
-    return Promise.resolve(fakeResponse(200, { session: "sess-1", role: cfg.active }));
+    const role = cfg.activeBySession
+      ? (Object.hasOwn(cfg.activeBySession, session) ? cfg.activeBySession[session]! : null)
+      : cfg.active;
+    return Promise.resolve(fakeResponse(200, { session, role }));
   }
   if (url === dock.SWITCH_ENDPOINT && method === "POST") {
     if (cfg.gateSwitch) {
@@ -273,8 +280,10 @@ globalThis.fetch = ((input: unknown, init?: RequestInit) => {
     if (!cfg.switchOk) {
       return Promise.resolve(fakeResponse(500, { ok: false, error: "server exploded" }));
     }
-    const role = (JSON.parse(init!.body as string) as { role: string }).role;
-    return Promise.resolve(fakeResponse(200, { ok: true, session: "sess-1", role }));
+    const parsed = JSON.parse(init!.body as string) as { role: string; session?: string };
+    const session = parsed.session ?? "sess-1";
+    if (cfg.activeBySession) cfg.activeBySession[session] = parsed.role;
+    return Promise.resolve(fakeResponse(200, { ok: true, session, role: parsed.role }));
   }
   return Promise.resolve(fakeResponse(404, { ok: false, error: "not found" }));
 }) as typeof fetch;
@@ -313,6 +322,7 @@ const ROLES = [
 ];
 
 function mountDock(sessionId = "sess-1"): void {
+  dock.resetStagedBlankRoleForTests();
   calls.length = 0;
   focusCalls.length = 0;
   releaseSwitch = null;
@@ -1069,6 +1079,248 @@ describe("RoleSwitchDock", () => {
       expect(cssText).toContain("@supports (transition-behavior: allow-discrete)");
       expect(cssText).toContain("content-visibility: hidden");
       expect(cssText).toContain("transition-behavior: normal, allow-discrete");
+    });
+  });
+
+  describe("workspace switching on blank sessions", () => {
+    interface WorkspaceHarness {
+      session: { blank?: boolean; openState?: string; subagent?: unknown };
+      sessionsById: Record<string, { blank?: boolean; cwd?: string }>;
+      workspaces: Array<{ workspaceId: string; sessionIds: string[] }>;
+    }
+
+    function dockProps(sessionId: string, state: WorkspaceHarness) {
+      return {
+        sessionId,
+        useSession: <T,>(selector: (s: WorkspaceHarness["session"] | undefined) => T) =>
+          selector(state.session),
+        useSessions: <T,>(selector: (s: { byId: WorkspaceHarness["sessionsById"] } | undefined) => T) =>
+          selector({ byId: state.sessionsById }),
+        useWorkspaces: <T,>(selector: (s: { items: WorkspaceHarness["workspaces"] } | undefined) => T) =>
+          selector({ items: state.workspaces }),
+      };
+    }
+
+    it("preserves the selected role when switching workspaces on a blank session and clears the vacated blank session", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.activeBySession = { "sess-ws1": null, "sess-ws2": null };
+      const state: WorkspaceHarness = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-ws2": { blank: true, cwd: "/path/to/ws-2" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1"] },
+          { workspaceId: "ws-2", sessionIds: ["sess-ws2"] },
+        ],
+      };
+
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+
+      expand();
+      click(roleRows()[1]!); // Software Architect
+      await settle();
+      expect(textOf(headerButton())).toContain("Software Architect");
+      expect(cfg.activeBySession["sess-ws1"]).toBe("architect");
+
+      // Switch workspace: DSH moves the blank composer to ws-2's blank session.
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Software Architect");
+      expect(cfg.activeBySession["sess-ws2"]).toBe("architect");
+      expect(cfg.activeBySession["sess-ws1"]).toBeNull();
+    });
+
+    it("survives unmount/remount across workspace switches and chained hops", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.activeBySession = { "sess-ws1": null, "sess-ws2": null, "sess-ws3": null };
+      const state: WorkspaceHarness = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-ws2": { blank: true, cwd: "/path/to/ws-2" },
+          "sess-ws3": { blank: true, cwd: "/path/to/ws-3" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1"] },
+          { workspaceId: "ws-2", sessionIds: ["sess-ws2"] },
+          { workspaceId: "ws-3", sessionIds: ["sess-ws3"] },
+        ],
+      };
+
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expand();
+      click(roleRows()[0]!); // Engineer
+      await settle();
+      expect(cfg.activeBySession["sess-ws1"]).toBe("engineer");
+
+      // Simulate InputBar unmounting conversation.input.right while sessionId briefly becomes undefined,
+      // then remounting on ws-2's blank session.
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Engineer");
+      expect(cfg.activeBySession["sess-ws2"]).toBe("engineer");
+      expect(cfg.activeBySession["sess-ws1"]).toBeNull();
+
+      // Chain to ws-3 and back to ws-1.
+      rerender(dockProps("sess-ws3", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Engineer");
+      expect(cfg.activeBySession["sess-ws3"]).toBe("engineer");
+      expect(cfg.activeBySession["sess-ws2"]).toBeNull();
+
+      rerender(dockProps("sess-ws1", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Engineer");
+      expect(cfg.activeBySession["sess-ws1"]).toBe("engineer");
+      expect(cfg.activeBySession["sess-ws3"]).toBeNull();
+    });
+
+    it("completes carryover when workspace metadata hydrates after the initial session load", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.activeBySession = { "sess-ws1": null, "sess-ws2": null };
+      const state: WorkspaceHarness = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1"] },
+          { workspaceId: "ws-2", sessionIds: [] },
+        ],
+      };
+
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expand();
+      click(roleRows()[1]!); // Software Architect
+      await settle();
+
+      // Switch to sess-ws2 while its workspace list and openState are still loading.
+      state.session = { blank: true, openState: "loading", subagent: null };
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(cfg.activeBySession["sess-ws2"]).toBeNull();
+
+      // Store hydrates sess-ws2 as blank in ws-2.
+      state.session = { blank: true, openState: "open", subagent: null };
+      state.sessionsById["sess-ws2"] = { blank: true, cwd: "/path/to/ws-2" };
+      state.workspaces[1]!.sessionIds.push("sess-ws2");
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Software Architect");
+      expect(cfg.activeBySession["sess-ws2"]).toBe("architect");
+      expect(cfg.activeBySession["sess-ws1"]).toBeNull();
+    });
+
+    it("preserves an explicit clear-to-base when the target workspace has a host default role", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.activeBySession = { "sess-ws1": "engineer", "sess-ws2": "engineer" };
+      const state: WorkspaceHarness = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-ws2": { blank: true, cwd: "/path/to/ws-2" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1"] },
+          { workspaceId: "ws-2", sessionIds: ["sess-ws2"] },
+        ],
+      };
+
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Engineer");
+
+      expand();
+      click(rows().find((row) => textOf(row).includes("Return to base agent"))!);
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+      expect(cfg.activeBySession["sess-ws1"]).toBeNull();
+
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+      expect(cfg.activeBySession["sess-ws2"]).toBeNull();
+    });
+
+    it("does not overwrite an existing non-blank conversation, same-workspace new session, or subagent", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.activeBySession = {
+        "sess-ws1": null,
+        "sess-ws1-new": null,
+        "sess-existing": "qa",
+        "sess-sub": null,
+        "sess-ws2": null,
+      };
+      const state: WorkspaceHarness = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-ws1-new": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-existing": { blank: false, cwd: "/path/to/ws-2" },
+          "sess-sub": { blank: true, cwd: "/path/to/ws-2" },
+          "sess-ws2": { blank: true, cwd: "/path/to/ws-2" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1", "sess-ws1-new"] },
+          { workspaceId: "ws-2", sessionIds: ["sess-existing", "sess-sub", "sess-ws2"] },
+        ],
+      };
+
+      // Same-workspace new blank session does not inherit.
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expand();
+      click(roleRows()[1]!); // Software Architect
+      await settle();
+      rerender(dockProps("sess-ws1-new", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+      expect(cfg.activeBySession["sess-ws1-new"]).toBeNull();
+
+      // Existing non-blank session in another workspace keeps its own role even while loading.
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Software Architect");
+      state.session = { blank: true, openState: "loading", subagent: null };
+      rerender(dockProps("sess-existing", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("QA Lead");
+      expect(cfg.activeBySession["sess-existing"]).toBe("qa");
+
+      // After leaving into a non-blank chat, opening ws-2's blank session starts fresh.
+      state.session = { blank: true, openState: "open", subagent: null };
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+      expect(cfg.activeBySession["sess-ws2"]).toBeNull();
+
+      // Sending a first message on sess-ws1 clears staged blank state so later workspace switch starts fresh.
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      state.session = { blank: false, openState: "open", subagent: null };
+      state.sessionsById["sess-ws1"] = { blank: false, cwd: "/path/to/ws-1" };
+      rerender(dockProps("sess-ws1", state));
+      await settle();
+      state.session = { blank: true, openState: "open", subagent: null };
+      rerender(dockProps("sess-ws2", state));
+      await settle();
+      expect(textOf(headerButton())).toContain("Base agent");
+      expect(cfg.activeBySession["sess-ws2"]).toBeNull();
+
+      // Subagent sessions never receive carryover.
+      state.sessionsById["sess-ws1"] = { blank: true, cwd: "/path/to/ws-1" };
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, dockProps("sess-ws1", state));
+      await settle();
+      state.session = { blank: true, openState: "open", subagent: { id: "sub-1" } };
+      rerender(dockProps("sess-sub", state));
+      await settle();
+      expect(cfg.activeBySession["sess-sub"]).toBeNull();
     });
   });
 });

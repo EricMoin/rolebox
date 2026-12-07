@@ -135,13 +135,40 @@ export interface RoleSwitchErrorBody {
 }
 
 /**
+ * Minimal subset of DSH's `SessionSnapshot` read by the role chip to distinguish
+ * a blank new-session flow from an existing conversation or subagent.
+ */
+export interface RoleSwitchSessionState {
+  blank?: boolean;
+  openState?: string;
+  subagent?: unknown;
+}
+
+/** Minimal subset of DSH's global `useSessions` store read as workspace/blank fallback. */
+export interface RoleSwitchSessionsSnapshot {
+  byId?: Readonly<Record<string, { blank?: boolean; cwd?: string } | undefined>>;
+}
+
+/** Minimal subset of DSH's global `useWorkspaces` store used to identify the owning workspace. */
+export interface RoleSwitchWorkspacesSnapshot {
+  items?: ReadonlyArray<{
+    workspaceId?: string;
+    sessionIds?: readonly string[];
+  }>;
+}
+
+/**
  * Composed props of the role chip entry — a duck-type of the slot framework's
  * `PropsRuntime<'conversation.input.right'> & InjectFace<...> & PropsLocale<'conversation'>`
- * intersection, restricted to the two seats this component consumes:
+ * intersection:
  *
  *   - `sessionId` — the framework-resolved session id, delivered through the
  *     entry's inject factory (`client.ts` passes `inject: (sessionId) =>
  *     ({ sessionId })`, per the InjectParams of a `scope: 'session'` slot).
+ *   - `useSession` / `useSessions` / `useWorkspaces` — optional standard DSH
+ *     slot hooks used to preserve a staged role selection when the user
+ *     switches workspaces on a blank new-session screen (where DSH moves the
+ *     composer to the target workspace's blank session id).
  *   - `t` — the locale seat promised by declaring `locale: 'conversation'`.
  *     Declared (optional) so the component satisfies the four-share
  *     composition, but the chip renders hardcoded English text: the
@@ -151,6 +178,12 @@ export interface RoleSwitchErrorBody {
 export interface RoleSwitchDockProps {
   /** Framework-resolved session id, delivered via the entry's inject factory. */
   sessionId: string;
+  /** Session snapshot selector (standard DSH session seat; optional in standalone tests). */
+  useSession?: <T>(selector: (state: RoleSwitchSessionState | undefined) => T) => T;
+  /** Global sessions selector (standard DSH global seat; optional in standalone tests). */
+  useSessions?: <T>(selector: (snapshot: RoleSwitchSessionsSnapshot | undefined) => T) => T;
+  /** Global workspaces selector (standard DSH global seat; optional in standalone tests). */
+  useWorkspaces?: <T>(selector: (snapshot: RoleSwitchWorkspacesSnapshot | undefined) => T) => T;
   /** Locale seat (declared `locale: 'conversation'`); accepted, not used. */
   t?: (key: string, params?: Record<string, unknown>) => string;
 }
@@ -446,7 +479,158 @@ function AlertGlyph() {
  *
  * @param props - composed slot props (see {@link RoleSwitchDockProps}).
  */
-export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
+/**
+ * Staged role selection on a blank new-session screen. Module-scoped because
+ * DSH's `InputBar` can briefly unmount `conversation.input.right` while
+ * `sessionId` swaps to the target workspace's blank session.
+ */
+interface StagedBlankRole {
+  sessionId: string;
+  workspaceId: string | null;
+  cwd: string | null;
+  role: string | null;
+}
+
+type BlankStatus = "blank" | "non-blank" | "unknown";
+
+let stagedBlankRole: StagedBlankRole | null = null;
+
+/** Reset module-scoped blank-session handoff state between unit tests. */
+export function resetStagedBlankRoleForTests(): void {
+  stagedBlankRole = null;
+}
+
+const NOOP_USE_SESSION: NonNullable<RoleSwitchDockProps["useSession"]> = (selector) =>
+  selector(undefined);
+const NOOP_USE_SESSIONS: NonNullable<RoleSwitchDockProps["useSessions"]> = (selector) =>
+  selector(undefined);
+const NOOP_USE_WORKSPACES: NonNullable<RoleSwitchDockProps["useWorkspaces"]> = (selector) =>
+  selector(undefined);
+
+function resolveBlankStatus(
+  sessionBlank: boolean | undefined,
+  sessionOpenState: string | undefined,
+  summaryBlank: boolean | undefined,
+): BlankStatus {
+  if (summaryBlank === false || sessionBlank === false) return "non-blank";
+  if (summaryBlank === true) return "blank";
+  if (sessionBlank === true && (sessionOpenState === "open" || sessionOpenState === undefined)) {
+    return "blank";
+  }
+  return "unknown";
+}
+
+function hasKnownWorkspace(
+  staged: StagedBlankRole,
+  workspaceId: string | null,
+  cwd: string | null,
+): boolean {
+  return (
+    (staged.workspaceId !== null && workspaceId !== null) ||
+    (staged.cwd !== null && cwd !== null)
+  );
+}
+
+function isDifferentWorkspace(
+  staged: StagedBlankRole,
+  workspaceId: string | null,
+  cwd: string | null,
+): boolean {
+  if (staged.workspaceId !== null && workspaceId !== null) {
+    return staged.workspaceId !== workspaceId;
+  }
+  if (staged.cwd !== null && cwd !== null) {
+    return staged.cwd !== cwd;
+  }
+  return false;
+}
+
+/**
+ * Carry a blank-session role selection onto the target workspace's blank
+ * session, mirroring how DSH moves the composer draft across workspace picks.
+ * Clears the vacated blank session best-effort so switching back later does
+ * not resurrect a stale selection.
+ */
+async function applyWorkspaceRoleCarryover(
+  staged: StagedBlankRole,
+  targetSessionId: string,
+  targetWorkspaceId: string | null,
+  targetCwd: string | null,
+  roles: readonly RoleSwitchRoleDto[],
+  currentActive: string | null,
+  isCancelled: () => boolean,
+): Promise<string | null> {
+  if (isCancelled() || stagedBlankRole !== staged) return currentActive;
+  const desired = staged.role;
+  if (desired !== null && !roles.some((item) => item.id === desired)) {
+    stagedBlankRole =
+      currentActive !== null
+        ? {
+            sessionId: targetSessionId,
+            workspaceId: targetWorkspaceId,
+            cwd: targetCwd,
+            role: currentActive,
+          }
+        : null;
+    return currentActive;
+  }
+
+  let resolved = currentActive;
+  if (desired !== currentActive) {
+    try {
+      const res =
+        desired === null
+          ? await fetch(CLEAR_ENDPOINT + "?session=" + encodeURIComponent(targetSessionId), {
+              method: "DELETE",
+            })
+          : await fetch(SWITCH_ENDPOINT, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ role: desired, session: targetSessionId }),
+            });
+      const mutation = await readMutation(res);
+      if (isCancelled() || stagedBlankRole !== staged) return currentActive;
+      if (mutation.ok) resolved = mutation.role;
+    } catch {
+      if (isCancelled() || stagedBlankRole !== staged) return currentActive;
+    }
+  }
+
+  if (staged.role !== null) {
+    void fetch(CLEAR_ENDPOINT + "?session=" + encodeURIComponent(staged.sessionId), {
+      method: "DELETE",
+    }).catch(() => {});
+  }
+
+  stagedBlankRole = {
+    sessionId: targetSessionId,
+    workspaceId: targetWorkspaceId,
+    cwd: targetCwd,
+    role: resolved,
+  };
+  return resolved;
+}
+
+export function RoleSwitchDock({
+  sessionId,
+  useSession,
+  useSessions,
+  useWorkspaces,
+}: RoleSwitchDockProps) {
+  const readSession = useSession ?? NOOP_USE_SESSION;
+  const readSessions = useSessions ?? NOOP_USE_SESSIONS;
+  const readWorkspaces = useWorkspaces ?? NOOP_USE_WORKSPACES;
+  const sessionBlank = readSession((state) => state?.blank);
+  const sessionOpenState = readSession((state) => state?.openState);
+  const subagent = readSession((state) => state?.subagent ?? null);
+  const summaryBlank = readSessions((snapshot) => snapshot?.byId?.[sessionId]?.blank);
+  const cwd = readSessions((snapshot) => snapshot?.byId?.[sessionId]?.cwd ?? null);
+  const workspaceId = readWorkspaces(
+    (snapshot) =>
+      snapshot?.items?.find((item) => item.sessionIds?.includes(sessionId))?.workspaceId ?? null,
+  );
+  const blankStatus = resolveBlankStatus(sessionBlank, sessionOpenState, summaryBlank);
+
   const [roles, setRoles] = useState<RoleSwitchRoleDto[]>([]);
   const [busy, setBusy] = useState(false);
   /**
@@ -482,6 +666,8 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
   const [loadToken, setLoadToken] = useState(0);
   /** Hydration tri-state; see {@link DockRoleState}. */
   const [roleState, setRoleState] = useState<DockRoleState>("loading");
+  /** The session id that `roles` and `activeRole` were actually loaded for. */
+  const [loadedSessionId, setLoadedSessionId] = useState<string | null>(null);
   /**
    * The trigger. Used only to restore focus after a successful switch/clear
    * closes the popover out from under the activated row, and by the Escape
@@ -493,20 +679,42 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
    * else dismisses the popover, like every other menu in the composer.
    */
   const rootRef = useRef<HTMLElement | null>(null);
+  /** Latest session/workspace snapshot for async load completion without extra reloads. */
+  const sessionMetaRef = useRef({ blankStatus, subagent, workspaceId, cwd });
+  sessionMetaRef.current = { blankStatus, subagent, workspaceId, cwd };
 
   /** Popover openness — derived from `collapsed` and read by both handlers. */
   const open = !collapsed;
+
+  // Keep staged blank-session metadata aligned as stores hydrate, and clear it
+  // as soon as the user commits a message or navigates into a non-blank/subagent
+  // conversation.
+  useEffect(() => {
+    if (subagent !== null || blankStatus === "non-blank") {
+      stagedBlankRole = null;
+      return;
+    }
+    if (stagedBlankRole?.sessionId === sessionId) {
+      if (workspaceId !== null && stagedBlankRole.workspaceId === null) {
+        stagedBlankRole = { ...stagedBlankRole, workspaceId };
+      }
+      if (cwd !== null && stagedBlankRole.cwd === null) {
+        stagedBlankRole = { ...stagedBlankRole, cwd };
+      }
+    }
+  }, [sessionId, blankStatus, subagent, workspaceId, cwd]);
 
   // Session-scoped reset. Deliberately does NOT depend on `loadToken`: a
   // session switch must never render stale state, but a Reload must not throw
   // away the user's filter or the open list.
   useEffect(() => {
+    setLoadedSessionId(null);
+    setRoleState("loading");
     setRoles([]);
     setActiveRole(null);
     setFailedAction(null);
     setCollapsed(true);
     setQuery("");
-    setRoleState("loading");
     setStatus({ text: "Loading roles…", error: false });
   }, [sessionId]);
 
@@ -541,9 +749,44 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
         if (isActiveBody(activeData)) active = activeData.role;
       }
 
+      const live = sessionMetaRef.current;
+      const staged = stagedBlankRole;
+      if (
+        staged !== null &&
+        staged.sessionId !== sessionId &&
+        live.subagent === null &&
+        live.blankStatus === "blank"
+      ) {
+        if (isDifferentWorkspace(staged, live.workspaceId, live.cwd)) {
+          active = await applyWorkspaceRoleCarryover(
+            staged,
+            sessionId,
+            live.workspaceId,
+            live.cwd,
+            list,
+            active,
+            () => cancelled,
+          );
+          if (cancelled) return;
+        } else if (hasKnownWorkspace(staged, live.workspaceId, live.cwd)) {
+          stagedBlankRole =
+            active !== null
+              ? { sessionId, workspaceId: live.workspaceId, cwd: live.cwd, role: active }
+              : null;
+        }
+      } else if (live.subagent === null && live.blankStatus === "blank") {
+        if (staged?.sessionId !== sessionId) {
+          stagedBlankRole =
+            active !== null
+              ? { sessionId, workspaceId: live.workspaceId, cwd: live.cwd, role: active }
+              : null;
+        }
+      }
+
       if (cancelled) return;
       setRoles(list);
       setActiveRole(active);
+      setLoadedSessionId(sessionId);
       setRoleState("ready");
       // The value seat and the Active marker carry the steady state; the seat
       // stays empty until there is something to report (progress or failure).
@@ -563,6 +806,51 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
       cancelled = true;
     };
   }, [sessionId, loadToken]);
+
+  // Deferred workspace carryover: if the workspace or blank-session metadata
+  // hydrated one tick after `loadDockState` settled, complete the transfer now.
+  useEffect(() => {
+    if (
+      roleState !== "ready" ||
+      loadedSessionId !== sessionId ||
+      subagent !== null ||
+      blankStatus !== "blank"
+    ) {
+      return;
+    }
+    const staged = stagedBlankRole;
+    if (staged === null) {
+      if (activeRole !== null) {
+        stagedBlankRole = { sessionId, workspaceId, cwd, role: activeRole };
+      }
+      return;
+    }
+    if (staged.sessionId === sessionId) return;
+    if (!hasKnownWorkspace(staged, workspaceId, cwd)) return;
+    if (!isDifferentWorkspace(staged, workspaceId, cwd)) {
+      stagedBlankRole =
+        activeRole !== null
+          ? { sessionId, workspaceId, cwd, role: activeRole }
+          : null;
+      return;
+    }
+    let cancelled = false;
+    void applyWorkspaceRoleCarryover(
+      staged,
+      sessionId,
+      workspaceId,
+      cwd,
+      roles,
+      activeRole,
+      () => cancelled,
+    ).then((transferred) => {
+      if (cancelled) return;
+      setActiveRole(transferred);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, roleState, loadedSessionId, blankStatus, subagent, workspaceId, cwd, roles, activeRole]);
 
   // Dismiss the open popover on a pointerdown outside the root. The listener
   // exists only while the popover is open, and only when there is a document
@@ -617,6 +905,15 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
       }
       setFailedAction(null);
       setActiveRole(result.role);
+      const live = sessionMetaRef.current;
+      if (live.subagent === null && live.blankStatus === "blank") {
+        stagedBlankRole = {
+          sessionId,
+          workspaceId: live.workspaceId,
+          cwd: live.cwd,
+          role: result.role,
+        };
+      }
       // The popover closes on success and that close IS the visible
       // confirmation: the value seat re-mounts with the new name, the Active
       // chip appears, and the chip returns to its 28px rest posture instead of
@@ -670,6 +967,15 @@ export function RoleSwitchDock({ sessionId }: RoleSwitchDockProps) {
       }
       setFailedAction(null);
       setActiveRole(null);
+      const live = sessionMetaRef.current;
+      if (live.subagent === null && live.blankStatus === "blank") {
+        stagedBlankRole = {
+          sessionId,
+          workspaceId: live.workspaceId,
+          cwd: live.cwd,
+          role: null,
+        };
+      }
       setStatus({
         text: "Returned to the base agent",
         error: false,
