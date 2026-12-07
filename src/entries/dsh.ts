@@ -404,7 +404,7 @@ export interface DshPluginContext {
   inject?: DshWorkerExecutorContext["inject"];
   plugin?(plugin: typeof workbenchPresetPlugin): unknown;
   /** Subscribe to a cordis/dsh event (contract §2.5). */
-  on(event: string, listener: (...args: unknown[]) => void): (() => void) | void;
+  on(event: string, listener: (...args: unknown[]) => unknown, options?: boolean | { prepend?: boolean }): (() => void) | void;
   /** Emit a cordis/dsh event. */
   emit(event: string, ...args: unknown[]): void;
 }
@@ -2045,7 +2045,7 @@ export async function apply(
   );
   primaryDiscovery = installDshRoleToolDiscovery({
     tools: ctx.tools,
-    subscribe: (event, listener) => ctx.on(event, listener),
+    subscribe: (event, listener, options) => ctx.on(event, listener, options),
     createExecutor,
     skipAgent: agent => {
       const { worker, provider, role, nativeDelegate } = resolveDshSessionContext(contextOptions, agent);

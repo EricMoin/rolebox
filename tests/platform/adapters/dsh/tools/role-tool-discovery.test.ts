@@ -24,9 +24,10 @@ function harness(collision = false, hostExecutor: DshWorkerToolExecutor = new Na
   let roleId = "director";
   let preload = ["read"];
   let worker = false;
-  const tools = new Map(["read", "write", "graph_declare", "graph_submit_outcome", "rb_graph_worker_tools", "conditional",
+  const tools = new Map(["read", "write", "bash", "graph_declare", "graph_submit_outcome", "rb_graph_worker_tools", "conditional",
     ...(collision ? ["role_tools"] : [])].map(name => [name, tool(name)]));
   const events = new Map<string, (...args: unknown[]) => unknown>();
+  const eventOptions = new Map<string, boolean | { prepend?: boolean } | undefined>();
   let executor: DshWorkerToolExecutor | undefined;
   let guard: Parameters<NonNullable<DshGraphWorkerRegistry["guard"]>>[0] | undefined;
   const agent = { id: "main", ctx: {
@@ -43,7 +44,11 @@ function harness(collision = false, hostExecutor: DshWorkerToolExecutor = new Na
       selectExecutor: scope => scope === agent && executor ? executor : hostExecutor,
       guard(fn) { guard = fn; return () => { guard = undefined; }; },
     },
-    subscribe(event, fn) { events.set(event, fn); return () => { events.delete(event); }; },
+    subscribe(event, fn, options) {
+      events.set(event, fn);
+      eventOptions.set(event, options);
+      return () => { events.delete(event); eventOptions.delete(event); };
+    },
     agentOf: id => id === agent.id ? agent : undefined,
     skipAgent: () => worker,
     canonicalName: name => name.replace(/^rb_/, ""),
@@ -53,16 +58,19 @@ function harness(collision = false, hostExecutor: DshWorkerToolExecutor = new Na
     notifyChange,
   });
   return {
-    agent, tools, boundary, notifyChange, events,
+    agent, tools, boundary, notifyChange, events, eventOptions,
     begin: () => events.get("session/event")?.({ id: agent.id }, { type: "turn/start" }),
     role: (id: string, tools: string[]) => { roleId = id; preload = tools; },
     preset: (name: string) => { preset = name; },
     worker: () => { worker = true; },
     names: () => (executor ?? hostExecutor).describe([...tools.values()]).schemas.map(tool => tool.name).sort(),
     guard: (name: string) => guard?.({ name, agent }),
-    call: (input: object, caller: DshWorkerAgent = agent) => tools.get(boundary.discoveryNameOf(agent)!)!.execute({ ...input }, {
-      agent: caller, callId: "call", signal: new AbortController().signal, toolSet: "step", deferContext() {}, concludeTurn() {},
-    }),
+    preExecute: (exec: { name: string; agent?: DshWorkerAgent; parent?: unknown; toolSet?: unknown; toolStep?: unknown }, next = () => ({ kind: "allow" })) =>
+      events.get("tools/pre-execute")?.({ agent, ...exec }, next),
+    call: (input: object, caller: DshWorkerAgent = agent, step: { toolSet?: unknown; toolStep?: unknown } = { toolSet: "step" }) =>
+      tools.get(boundary.discoveryNameOf(agent)!)!.execute({ ...input }, {
+        agent: caller, callId: "call", signal: new AbortController().signal, ...step, deferContext() {}, concludeTurn() {},
+      }),
   };
 }
 
@@ -74,7 +82,7 @@ describe("DSH primary role discovery", () => {
     expect(f.names()).toEqual(["read", "role_tools"]);
     expect(f.boundary.catalogOf(f.agent)?.map(tool => tool.name)).toContain("write");
     expect(f.boundary.catalogOf(f.agent)?.map(tool => tool.name)).not.toContain("role_tools");
-    expect(f.boundary.authorizedToolsOf(f.agent)).toEqual(["conditional", "graph_declare", "read"]);
+    expect(f.boundary.authorizedToolsOf(f.agent)).toEqual(["bash", "conditional", "graph_declare", "read"]);
     expect(await f.call({ action: "search", query: "graph" })).toEqual({ offset: 0, total: 1, tools: [{ name: "graph_declare", description: "graph_declare" }] });
     for (const hidden of ["write", "graph_submit_outcome", "rb_graph_worker_tools", "conditional"]) {
       await expect(f.call({ action: "describe", name: hidden })).rejects.toThrow("available to this role");
@@ -156,6 +164,191 @@ describe("DSH primary role discovery", () => {
     expect(f.guard("write")).toBeUndefined();
     f.boundary.dispose();
   });
+
+  it("supports batch describe with deduplication and partial unavailable reporting", async () => {
+    const f = harness();
+    f.begin();
+    try {
+      const result = await f.call({ action: "describe", names: ["bash", "graph_declare", "bash", "write", "missing"] });
+      expect(result).toEqual({
+        tools: [
+          { name: "bash", description: "bash", inputSchema: { type: "object", properties: {} } },
+          { name: "graph_declare", description: "graph_declare", inputSchema: { type: "object", properties: {} } },
+        ],
+        unavailable: ["write", "missing"],
+      });
+      expect(f.notifyChange).toHaveBeenCalledTimes(1);
+      expect(f.names()).toEqual(["bash", "graph_declare", "read", "role_tools"]);
+
+      // Describing already-selected tools with both name and names deduplicates without another change notification.
+      const repeat = await f.call({ action: "describe", name: "bash", names: ["graph_declare", "bash"] });
+      expect(repeat).toEqual({
+        tools: [
+          { name: "bash", description: "bash", inputSchema: { type: "object", properties: {} } },
+          { name: "graph_declare", description: "graph_declare", inputSchema: { type: "object", properties: {} } },
+        ],
+      });
+      expect(f.notifyChange).toHaveBeenCalledTimes(1);
+
+      await expect(f.call({ action: "describe", names: ["write", "missing"] })).rejects.toThrow(/Unavailable: write, missing/);
+      await expect(f.call({ action: "describe", names: [] })).rejects.toThrow();
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("auto-discloses authorized undisclosed tools on tools/pre-execute without running them until the next step", async () => {
+    const f = harness();
+    f.begin();
+    try {
+      expect(f.eventOptions.get("tools/pre-execute")).toEqual({ prepend: true });
+      const step1 = { id: "step-1" };
+      const step2 = { id: "step-2" };
+
+      // Preloaded, discovery, nested, unauthorized, conditional, and unknown calls pass through.
+      for (const pass of [
+        { name: "read", toolStep: step1 },
+        { name: "role_tools", toolStep: step1 },
+        { name: "bash", parent: Symbol("parent"), toolStep: step1 },
+        { name: "write", toolStep: step1 },
+        { name: "conditional", toolSet: "step" },
+        { name: "nonexistent", toolStep: step1 },
+      ]) {
+        const next = vi.fn(() => ({ kind: "allow" }));
+        expect(f.preExecute(pass, next)).toEqual({ kind: "allow" });
+        expect(next).toHaveBeenCalledTimes(1);
+      }
+      expect(f.notifyChange).not.toHaveBeenCalled();
+
+      // First call to an authorized undisclosed tool discloses it and returns its schema.
+      const next1 = vi.fn(() => ({ kind: "allow" }));
+      const firstDecision = f.preExecute({ name: "bash", toolStep: step1 }, next1) as { kind: string; reason?: string; info?: { code?: string } };
+      expect(next1).not.toHaveBeenCalled();
+      expect(firstDecision.kind).toBe("deny");
+      expect(firstDecision.info?.code).toBe("TOOL_DISCLOSED");
+      expect(firstDecision.reason).toContain('"bash"');
+      expect(firstDecision.reason).toContain('"inputSchema"');
+      expect(f.notifyChange).toHaveBeenCalledTimes(1);
+      expect(f.names()).toEqual(["bash", "read", "role_tools"]);
+
+      // A duplicate call in the same step is still blocked with a compact retry notice.
+      const nextDup = vi.fn(() => ({ kind: "allow" }));
+      const dupDecision = f.preExecute({ name: "bash", toolStep: step1 }, nextDup) as { kind: string; reason?: string; info?: { code?: string } };
+      expect(nextDup).not.toHaveBeenCalled();
+      expect(dupDecision.kind).toBe("deny");
+      expect(dupDecision.info?.code).toBe("TOOL_DISCLOSED");
+      expect(dupDecision.reason).toContain("just enabled during this step");
+      expect(dupDecision.reason).not.toContain('"inputSchema"');
+
+      // On the next step, the disclosed tool executes normally.
+      const next2 = vi.fn(() => ({ kind: "allow" }));
+      expect(f.preExecute({ name: "bash", toolStep: step2 }, next2)).toEqual({ kind: "allow" });
+      expect(next2).toHaveBeenCalledTimes(1);
+
+      // Describing an already-preloaded tool does not block calling it in the same step.
+      await f.call({ action: "describe", name: "read" }, f.agent, { toolStep: step2 });
+      const nextRead = vi.fn(() => ({ kind: "allow" }));
+      expect(f.preExecute({ name: "read", toolStep: step2 }, nextRead)).toEqual({ kind: "allow" });
+      expect(nextRead).toHaveBeenCalledTimes(1);
+
+      // Describing a hidden tool in step2 blocks calling it in the same step2, then allows step3.
+      await f.call({ action: "describe", name: "graph_declare" }, f.agent, { toolStep: step2 });
+      const sameStep = f.preExecute({ name: "graph_declare", toolStep: step2 }) as { kind: string; reason?: string };
+      expect(sameStep.kind).toBe("deny");
+      expect(sameStep.reason).toContain("just enabled during this step");
+      expect(f.preExecute({ name: "graph_declare", toolStep: { id: "step-3" } })).toEqual({ kind: "allow" });
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("intercepts undisclosed calls before earlier approval hooks on the real DSH executor pipeline", async () => {
+    const { Context } = await import("@deepseek-ai/cordis");
+    const { default: dshSystemPrompt } = await import("@deepseek-ai/dsh-system-prompt");
+    const { default: dshTools, defineTool } = await import("@deepseek-ai/dsh-tools");
+    const { NativeToolExecutor } = await import("@deepseek-ai/dsh-tool-executor-native");
+    const { createScope } = await import("@deepseek-ai/dsh-scope");
+    const ctx = new Context();
+    let stop: (() => void) | undefined;
+    try {
+      await ctx.plugin(dshSystemPrompt);
+      await ctx.plugin(dshTools);
+      const nativeExecutor = new NativeToolExecutor(ctx);
+      ctx.tools.setExecutor(nativeExecutor);
+      ctx.provide("agentPresets", { composedPreset: () => "rolebox-workbench" } as never);
+
+      const approvalSpy = vi.fn(() => ({ kind: "ask" as const, reason: "confirm bash" }));
+      ctx.on("tools/pre-execute", async (exec, next) => exec.name === "bash" ? approvalSpy() : next());
+
+      const bashRun = vi.fn(async () => "ok");
+      ctx.tools.register(defineTool({
+        name: "read",
+        description: "read",
+        parameters: {},
+        output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
+        execute: async () => "read",
+      }));
+      ctx.tools.register(defineTool({
+        name: "bash",
+        description: "Run shell commands",
+        parameters: {},
+        output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
+        execute: bashRun,
+      }));
+
+      const agent = { id: "main", ctx: undefined as DshWorkerAgent["ctx"] };
+      await ctx.plugin({
+        inject: ["tools", "agentPresets"],
+        apply(owner: InstanceType<typeof Context>) { agent.ctx = createScope(owner, agent).ctx as unknown as DshWorkerAgent["ctx"]; },
+      });
+      const createExecutor = Object.assign(() => ({ executor: new NativeToolExecutor(ctx) as unknown as DshWorkerToolExecutor, invoke: async () => ({}) }), {
+        parentScopeOf: () => undefined,
+      });
+      const discovery = installDshRoleToolDiscovery({
+        tools: ctx.tools as unknown as DshGraphWorkerRegistry,
+        subscribe: (event, fn, opts) => ctx.on(event as never, fn as never, opts),
+        agentOf: () => agent,
+        skipAgent: () => false,
+        roleOf: () => ({ id: "director", preload: ["read"] }),
+        allowed: () => true,
+        canonicalName: name => name,
+        createExecutor,
+        notifyChange: () => ctx.emit("tools/change"),
+      });
+      stop = discovery.dispose;
+      discovery.prepare(agent);
+
+      const signal = new AbortController().signal;
+      const runtimeAgent = agent as never;
+      const step1 = await ctx.tools.resolve({ agent: runtimeAgent, signal, modelSelection: { provider: "p", model: "m" } });
+      const firstBatch = await ctx.tools.execute({
+        agent: runtimeAgent,
+        calls: [{ type: "tool-call", id: "c1" as never, name: "bash", arguments: "{}" }],
+        signal,
+        toolSet: step1,
+      });
+      step1.dispose();
+      expect(firstBatch.results[0].result.isError).toBe(true);
+      expect(firstBatch.results[0].result.error?.info?.code).toBe("TOOL_DISCLOSED");
+      expect(firstBatch.results[0].result.error?.message).toContain("Run shell commands");
+      expect(approvalSpy).not.toHaveBeenCalled();
+      expect(bashRun).not.toHaveBeenCalled();
+
+      // Next step now exposes bash and reaches normal approval / execution policy.
+      const step2 = await ctx.tools.resolve({ agent: runtimeAgent, signal, modelSelection: { provider: "p", model: "m" } });
+      const assembled = await ctx.systemPrompt.assemble({ scope: agent, toolSet: step2 });
+      expect(assembled.tools.map(s => s.name)).toContain("bash");
+      const secondBatch = await ctx.tools.execute({
+        agent: runtimeAgent,
+        calls: [{ type: "tool-call", id: "c2" as never, name: "bash", arguments: "{}" }],
+        signal,
+        toolSet: step2,
+      });
+      step2.dispose();
+      expect(approvalSpy).toHaveBeenCalledTimes(1);
+      expect(secondBatch.results[0].result.isError).toBe(true);
+      expect(secondBatch.results[0].result.error?.info?.code).toBe("APPROVAL_UNAVAILABLE");
+    } finally {
+      stop?.();
+      await ctx.fiber.dispose();
+    }
+  });
 });
 
 const source = process.env.DSH_SOURCE_DIR;
@@ -185,7 +378,7 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
       for (const name of ["read", "edit", "write", "graph_submit_outcome"]) ctx.tools.register(tool(name));
       const createExecutor = await loadDshWorkerExecutorFactory(ctx, "registry");
       const install = () => installDshRoleToolDiscovery({
-        tools: ctx.tools, subscribe: (event, fn) => ctx.on(event, fn), agentOf: () => agent,
+        tools: ctx.tools, subscribe: (event, fn, opts) => ctx.on(event, fn, opts), agentOf: () => agent,
         skipAgent: () => false, roleOf: () => ({ id: "director", preload: ["read"] }), allowed: (_id, name) => name !== "write",
         canonicalName: name => name, createExecutor,
       });

@@ -11,7 +11,11 @@ interface DshRoleToolDiscoveryOptions {
   tools: DshHostToolSelections & {
     schemas?(agent?: DshWorkerAgent, toolSet?: unknown): readonly DshWorkerToolSchema[];
   };
-  subscribe(event: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
+  subscribe(
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    options?: boolean | { prepend?: boolean },
+  ): (() => void) | void;
   createExecutor?: DshWorkerExecutorFactory;
   agentOf(id: string): DshWorkerAgent | undefined;
   skipAgent(agent: DshWorkerAgent): boolean;
@@ -24,6 +28,7 @@ interface DshRoleToolDiscoveryOptions {
 interface PrimarySurface {
   name: string;
   selected: Set<string>;
+  disclosedInStep?: { step: unknown; names: Set<string> };
   roleId?: string;
   root?: Pick<DshWorkerRoot, "get" | "getAll">;
   executor?: () => DshWorkerToolExecutor;
@@ -39,7 +44,32 @@ const directoryArgs = z.object({
   offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(100).optional(),
   name: z.string().min(1).max(1024).optional(),
+  names: z.array(z.string().min(1).max(1024)).min(1).max(50).optional(),
 });
+
+function stepTokenOf(execution: { toolStep?: unknown; toolSet?: unknown }): unknown {
+  return execution.toolStep ?? execution.toolSet;
+}
+
+function markDisclosedInStep(state: PrimarySurface, step: unknown, name: string) {
+  if (step === undefined) return;
+  if (state.disclosedInStep?.step !== step) {
+    state.disclosedInStep = { step, names: new Set([name]) };
+  } else {
+    state.disclosedInStep.names.add(name);
+  }
+}
+
+function wasDisclosedInStep(state: PrimarySurface, step: unknown, name: string): boolean {
+  return step !== undefined && state.disclosedInStep?.step === step && state.disclosedInStep.names.has(name);
+}
+
+function formatAutoDisclosure(tool: DshWorkerToolSchema): string {
+  return [
+    `Tool ${JSON.stringify(tool.name)} was not loaded yet and has now been enabled for your next step. Review its schema below and retry the call.`,
+    JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.parameters }),
+  ].join("\n");
+}
 
 export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions) {
   const surfaces = new Map<DshWorkerAgent, PrimarySurface>();
@@ -51,6 +81,7 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
     if (state.roleId !== role.id) {
       state.roleId = role.id;
       state.selected.clear();
+      state.disclosedInStep = undefined;
     }
     return role;
   }
@@ -69,11 +100,26 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
   function visibility(agent: DshWorkerAgent, state: PrimarySurface) {
     if (!usesDshRoleToolDiscovery({ agent })) {
       state.selected.clear();
+      state.disclosedInStep = undefined;
       return (name: string) => name !== state.name;
     }
     const role = currentRole(agent, state);
     return (name: string) => name === state.name ||
       ((role.preload?.includes(name) || state.selected.has(name)) && allowed(role.id, name));
+  }
+
+  function selectTools(agent: DshWorkerAgent, state: PrimarySurface, found: readonly DshWorkerToolSchema[], step: unknown) {
+    const visible = visibility(agent, state);
+    let changed = false;
+    for (const tool of found) {
+      const wasVisible = visible(tool.name);
+      if (!state.selected.has(tool.name)) {
+        state.selected.add(tool.name);
+        changed = true;
+      }
+      if (!wasVisible) markDisclosedInStep(state, step, tool.name);
+    }
+    if (changed) options.notifyChange?.();
   }
 
   function authorizedCatalog(agent: DshWorkerAgent, toolSet?: unknown) {
@@ -86,12 +132,14 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
   function directory(agent: DshWorkerAgent, state: PrimarySurface): DshToolDefinition {
     return {
       name: state.name,
-      description: "Find tools available to your role. List or search for names; describe one exact name to expose its schema for direct use on your next step.",
+      description: "Find tools available to your role. List or search for names; describe one exact name or a list of names to expose their schemas for direct use on your next step.",
       parameters: {
         type: "object", additionalProperties: false, required: ["action"],
         properties: {
           action: { type: "string", enum: ["list", "search", "describe"] },
-          query: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" }, name: { type: "string" },
+          query: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" },
+          name: { type: "string", description: "Exact tool name to describe." },
+          names: { type: "array", items: { type: "string" }, description: "Multiple exact tool names to describe in one call." },
         },
       },
       output: { schema: {}, render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }] },
@@ -104,13 +152,30 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
         // rc.5 can admit conditional registrations for just this model step.
         const catalog = authorizedCatalog(agent, execution.toolSet);
         if (args.action === "describe") {
-          const tool = catalog.find(tool => tool.name === args.name);
-          if (!tool) throw new Error("describe requires the exact name of a tool available to this role.");
-          if (!state.selected.has(tool.name)) {
-            state.selected.add(tool.name);
-            options.notifyChange?.();
+          const step = stepTokenOf(execution as { toolStep?: unknown; toolSet?: unknown });
+          if (args.names === undefined) {
+            const tool = args.name ? catalog.find(candidate => candidate.name === args.name) : undefined;
+            if (!tool) throw new Error("describe requires the exact name of a tool available to this role.");
+            selectTools(agent, state, [tool], step);
+            return { name: tool.name, description: tool.description, inputSchema: tool.parameters };
           }
-          return { name: tool.name, description: tool.description, inputSchema: tool.parameters };
+          const requested = [...new Set([...(args.name ? [args.name] : []), ...args.names])];
+          const byName = new Map(catalog.map(tool => [tool.name, tool]));
+          const found: DshWorkerToolSchema[] = [];
+          const unavailable: string[] = [];
+          for (const toolName of requested) {
+            const tool = byName.get(toolName);
+            if (tool) found.push(tool);
+            else unavailable.push(toolName);
+          }
+          if (!found.length) {
+            throw new Error(`describe requires exact names of tools available to this role. Unavailable: ${unavailable.join(", ")}.`);
+          }
+          selectTools(agent, state, found, step);
+          return {
+            tools: found.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.parameters })),
+            ...(unavailable.length ? { unavailable } : {}),
+          };
         }
         return pageToolCatalog(catalog, args);
       },
@@ -176,8 +241,12 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
     }
   }
 
-  function on(event: string, listener: (...args: unknown[]) => unknown) {
-    const dispose = options.subscribe(event, listener);
+  function on(
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    listenerOptions?: boolean | { prepend?: boolean },
+  ) {
+    const dispose = options.subscribe(event, listener, listenerOptions);
     if (dispose) subscriptions.push(dispose);
   }
   // A blank DSH session can still rebind to a different preset, including a
@@ -191,6 +260,45 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
     if (source === "resume" && readDshSessionEvents(agent.session).some(event => event.type === "turn/start")) prepare(agent);
   });
   on("agent/disposed", payload => release((payload as { agent: DshWorkerAgent }).agent));
+
+  // Auto-disclose authorized tools called before describe() so the model receives
+  // their schema immediately and can retry on the next step without an extra
+  // role_tools(describe) round-trip. Prepended so approval prompts do not fire
+  // before the tool is even disclosed.
+  on("tools/pre-execute", (rawExec, next) => {
+    const proceed = next as () => unknown;
+    const exec = rawExec as {
+      name?: string;
+      agent?: DshWorkerAgent;
+      parent?: unknown;
+      toolSet?: unknown;
+      toolStep?: unknown;
+    };
+    const agent = exec?.agent;
+    const state = agent && surfaces.get(agent);
+    if (!agent || !state || exec.parent !== undefined || !exec.name || exec.name === state.name ||
+        !usesDshRoleToolDiscovery({ agent }) || options.skipAgent(agent)) {
+      return proceed();
+    }
+    const visible = visibility(agent, state);
+    const step = stepTokenOf(exec);
+    if (wasDisclosedInStep(state, step, exec.name)) {
+      return {
+        kind: "deny",
+        reason: `Tool ${JSON.stringify(exec.name)} was just enabled during this step and was not executed yet. Retry it on your next step.`,
+        info: { name: "ToolDisclosureNotice", code: "TOOL_DISCLOSED" },
+      };
+    }
+    if (visible(exec.name)) return proceed();
+    const tool = authorizedCatalog(agent, exec.toolSet).find(candidate => candidate.name === exec.name);
+    if (!tool) return proceed();
+    selectTools(agent, state, [tool], step);
+    return {
+      kind: "deny",
+      reason: formatAutoDisclosure(tool),
+      info: { name: "ToolDisclosureNotice", code: "TOOL_DISCLOSED" },
+    };
+  }, { prepend: true });
 
   // rc.5 describes a subset of the admitted definitions. A guessed call still
   // passes through the host's guards, including the current role's policy.
@@ -216,7 +324,7 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
     isDiscoveryTool: (agent: DshWorkerAgent, name: string) => usesDshRoleToolDiscovery({ agent }) && surfaces.get(agent)?.name === name,
     reset(agent: DshWorkerAgent) {
       const state = surfaces.get(agent);
-      if (state) { state.selected.clear(); options.notifyChange?.(); }
+      if (state) { state.selected.clear(); state.disclosedInStep = undefined; options.notifyChange?.(); }
     },
     dispose() {
       for (const dispose of subscriptions.splice(0).reverse()) dispose();

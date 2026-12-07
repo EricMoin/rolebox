@@ -570,8 +570,13 @@ receive their assigned role's resolved `auto_activate` function instructions.
 
 Standard and Workbench use on-demand discovery in the main session and in graph workers.
 The main session starts with its role's `tool_preload` and `role_tools`. Use
-`role_tools` to list or search available tools. Describe one by its exact name
-to expose its native schema on the next step. Use the discovery tool shown by
+`role_tools` to list or search available tools. Describe one exact name (`name`)
+or a batch of exact names (`names`) to expose their native schemas on the next
+step; a batch returns all available schemas and lists any unavailable names.
+Calling an authorized but not-yet-disclosed tool directly in the main session
+automatically enables it for the next step and returns its schema without
+running the tool, so the model can retry on the next step without an extra
+`role_tools` round-trip. Use the discovery tool shown by
 the host if a profile already uses that name. Switching roles starts a fresh
 selection. A graph worker uses its own role's startup list and discovers tools
 with `graph_worker_tools`. Its catalog comes from the declaring session's full
