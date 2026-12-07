@@ -23,9 +23,9 @@
  *   - Counts before names. Each tool-policy half always shows its count; a
  *     long name list caps at `TOOL_NAME_LIMIT` and puts the full list in the
  *     `title`, so the card stays scannable without hiding anything.
- *   - Motion is meaningful only: the in-flight spinner (delayed 120ms so a
- *     fast refresh does not flash), the loading skeleton, and hover. The
- *     status seat is the live region that announces outcomes.
+ *   - Motion is meaningful only: the shared loading indicator, the host-style
+ *     opacity pulse on the first-load skeleton, and hover. The status seat is
+ *     the live region that announces outcomes.
  *
  * Token discipline: this module may reference ONLY `--dsw-*` host tokens, and
  * every `var(--rolebox-...)` CONSUMPTION must carry a comma and a fallback so
@@ -51,8 +51,6 @@ export const rolesCss = `
 
   --rolebox-surface: var(--dsw-specific-tip, rgb(245, 246, 247));
   --rolebox-surface-hover: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
-  --rolebox-surface-skeleton: var(--dsw-alias-bg-skeleton, rgba(0, 0, 0, 0.04));
-  --rolebox-surface-skeleton-hi: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
   --rolebox-surface-failed: var(--dsw-alias-interactive-bg-hover-danger, rgba(236, 19, 19, 0.05));
   --rolebox-border-hairline: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.04));
   --rolebox-border-strong: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12));
@@ -147,31 +145,6 @@ export const rolesCss = `
   opacity: 0.45;
 }
 
-@keyframes rolebox-roles-spin {
-  0% {
-    opacity: 0;
-    transform: rotate(0deg);
-  }
-  1% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 1;
-    transform: rotate(360deg);
-  }
-}
-
-.rolebox-roles-spinner {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border: 2px solid var(--dsw-alias-border-l3);
-  border-top-color: var(--rolebox-ink-muted, rgb(97, 102, 107));
-  border-radius: 999px;
-  animation: rolebox-roles-spin 800ms linear infinite;
-  animation-delay: 120ms;
-}
-
 .rolebox-roles-status {
   min-width: 0;
   flex: 1 1 100%;
@@ -249,15 +222,6 @@ export const rolesCss = `
   gap: var(--rolebox-space-3, 12px);
 }
 
-@keyframes rolebox-roles-shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: -100% 0;
-  }
-}
-
 .rolebox-roles-skeleton-card {
   box-sizing: border-box;
   padding: var(--rolebox-space-3, 12px) var(--rolebox-space-4, 16px);
@@ -268,18 +232,28 @@ export const rolesCss = `
   gap: var(--rolebox-space-2, 8px);
 }
 
-.rolebox-roles-skeleton-bar {
+.rolebox-roles-skeleton-bar,
+.rolebox-roles-skeleton-bar-wide,
+.rolebox-roles-skeleton-bar-half {
   height: 12px;
   border-radius: var(--rolebox-radius-chip, 6px);
-  background:
-    linear-gradient(
-      90deg,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 0%,
-      var(--rolebox-surface-skeleton-hi, rgba(38, 49, 72, 0.06)) 50%,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 100%
-    );
-  background-size: 200% 100%;
-  animation: rolebox-roles-shimmer 1400ms linear infinite;
+  background: var(--dsw-alias-bg-skeleton);
+  animation: rolebox-roles-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite;
+}
+
+@keyframes rolebox-roles-skeleton-pulse {
+  0% {
+    opacity: 1;
+  }
+
+  40% {
+    opacity: 0.6;
+  }
+
+  80%,
+  100% {
+    opacity: 1;
+  }
 }
 
 .rolebox-roles-skeleton-bar-wide {
@@ -444,10 +418,9 @@ export const rolesCss = `
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rolebox-roles-spinner {
-    display: none;
-  }
-  .rolebox-roles-skeleton-bar {
+  .rolebox-roles-skeleton-bar,
+  .rolebox-roles-skeleton-bar-wide,
+  .rolebox-roles-skeleton-bar-half {
     animation: none;
   }
   .rolebox-roles-refresh,
@@ -467,7 +440,6 @@ export const rolesClass = {
   refresh: "rolebox-roles-refresh",
   reload: "rolebox-roles-reload",
   openMonitor: "rolebox-roles-open-monitor",
-  spinner: "rolebox-roles-spinner",
   status: "rolebox-roles-status",
   statusError: "rolebox-roles-status-error",
   state: "rolebox-roles-state",

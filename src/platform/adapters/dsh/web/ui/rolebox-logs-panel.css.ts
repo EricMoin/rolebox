@@ -21,8 +21,9 @@
  *   - Silent blanks are banned: an absent code, scope or field list renders
  *     nothing rather than an empty chip, but the record itself always states
  *     its message and its channel.
- *   - Motion is meaningful only: the in-flight spinner (delayed 120ms so a fast
- *     poll does not flash) and hover. Nothing animates on its own.
+ *   - Motion is meaningful only: the shared loading indicator, the host-style
+ *     opacity pulse on the first-read skeleton, and hover. Nothing else
+ *     animates on its own.
  *   - No decorative edge stripes: a row's level is a chip and a tint, never a
  *     coloured left border (`border-left` is banned here, as in the monitor
  *     sheet).
@@ -201,22 +202,6 @@ export const logsCss = `
   flex: none;
 }
 
-.rolebox-logs-spinner {
-  width: 10px;
-  height: 10px;
-  flex: none;
-  border: 1.5px solid var(--rolebox-logs-border-strong, rgba(0, 0, 0, 0.12));
-  border-top-color: var(--rolebox-logs-info, rgb(40, 110, 220));
-  border-radius: 50%;
-  animation: rolebox-logs-spin 700ms linear 120ms infinite;
-}
-
-@keyframes rolebox-logs-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 .rolebox-logs-source {
   display: flex;
   flex-wrap: wrap;
@@ -283,6 +268,79 @@ export const logsCss = `
 
 .rolebox-logs-row:hover {
   background: var(--rolebox-logs-surface-hover, rgba(38, 49, 72, 0.06));
+}
+
+/* Content-shaped skeleton ledger rows for the first read. The pulse matches
+   the host ListSkeleton treatment; reduced motion keeps the static fill. */
+.rolebox-logs-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rolebox-logs-skeleton-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--rolebox-logs-border, rgba(0, 0, 0, 0.04));
+}
+
+.rolebox-logs-skeleton-time,
+.rolebox-logs-skeleton-level,
+.rolebox-logs-skeleton-message,
+.rolebox-logs-skeleton-meta {
+  display: block;
+  background: var(--dsw-alias-bg-skeleton);
+  animation: rolebox-logs-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite;
+}
+
+.rolebox-logs-skeleton-time {
+  width: 64px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.rolebox-logs-skeleton-level {
+  width: 38px;
+  height: 14px;
+  border-radius: var(--rolebox-logs-radius, 6px);
+}
+
+.rolebox-logs-skeleton-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rolebox-logs-skeleton-message {
+  width: 80%;
+  height: 12px;
+  border-radius: 3px;
+}
+
+.rolebox-logs-skeleton-meta {
+  width: 55%;
+  height: 8px;
+  border-radius: 3px;
+}
+
+@keyframes rolebox-logs-skeleton-pulse {
+  0% {
+    opacity: 1;
+  }
+
+  40% {
+    opacity: 0.6;
+  }
+
+  80%,
+  100% {
+    opacity: 1;
+  }
 }
 
 .rolebox-logs-time {
@@ -452,6 +510,15 @@ export const logsCss = `
   white-space: nowrap;
   border: 0;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .rolebox-logs-skeleton-time,
+  .rolebox-logs-skeleton-level,
+  .rolebox-logs-skeleton-message,
+  .rolebox-logs-skeleton-meta {
+    animation: none;
+  }
+}
 `;
 
 /** The class names the panel component applies, one place per name. */
@@ -472,7 +539,6 @@ export const logsClass = {
   select: "rolebox-logs-select",
   button: "rolebox-logs-button",
   buttonGlyph: "rolebox-logs-button-glyph",
-  spinner: "rolebox-logs-spinner",
   source: "rolebox-logs-source",
   sourcePath: "rolebox-logs-source-path",
   facts: "rolebox-logs-facts",
@@ -481,6 +547,13 @@ export const logsClass = {
   factValue: "rolebox-logs-fact-value",
   list: "rolebox-logs-list",
   row: "rolebox-logs-row",
+  skeleton: "rolebox-logs-skeleton",
+  skeletonRow: "rolebox-logs-skeleton-row",
+  skeletonTime: "rolebox-logs-skeleton-time",
+  skeletonLevel: "rolebox-logs-skeleton-level",
+  skeletonBody: "rolebox-logs-skeleton-body",
+  skeletonMessage: "rolebox-logs-skeleton-message",
+  skeletonMeta: "rolebox-logs-skeleton-meta",
   time: "rolebox-logs-time",
   level: "rolebox-logs-level",
   levelDebug: "rolebox-logs-level-debug",

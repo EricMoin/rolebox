@@ -185,6 +185,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 
 const panel = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-logs-panel.tsx");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-logs-panel.css.ts");
+const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
 // ── Timer double (the panel's own interval is under test) ──────────────────
 
@@ -977,6 +978,36 @@ describe("RoleboxLogsPanel", () => {
   });
 
   describe("empty and error states", () => {
+    it("shows a content-shaped skeleton ledger on the first read and empty only after it settles", async () => {
+      queue = [{ body: emptyPage("c1"), hold: true }];
+      mountPanel();
+
+      expect(byClass(css.logsClass.root)[0]!.props["aria-busy"]).toBe(true);
+      expect(byClass(css.logsClass.skeleton)).toHaveLength(1);
+      expect(byClass(css.logsClass.skeleton)[0]!.props["aria-hidden"]).toBe("true");
+      expect(byClass(css.logsClass.skeletonRow)).toHaveLength(4);
+      expect(byClass(css.logsClass.skeletonTime)).toHaveLength(4);
+      expect(byClass(css.logsClass.skeletonLevel)).toHaveLength(4);
+      expect(byClass(css.logsClass.skeletonMessage)).toHaveLength(4);
+      expect(byClass(css.logsClass.skeletonMeta)).toHaveLength(4);
+      // The first answer has not settled: not the empty state, not an error.
+      expect(emptyText()).toBe("");
+      expect(rows()).toHaveLength(0);
+      // The status seat remains the ONE live region; the skeleton is decorative.
+      const live = allNodes().filter((node) => node.props.role === "status");
+      expect(live).toHaveLength(1);
+      expect(live[0]).toBe(statusSeat());
+      expect(within(refreshButton(), loadingCss.loadingIndicatorClass.spinner)).toHaveLength(1);
+
+      await releaseHeld();
+      expect(byClass(css.logsClass.skeleton)).toHaveLength(0);
+      expect(emptyText()).toContain("No records yet");
+      expect(allNodes().filter((node) => node.props.role === "status")).toHaveLength(1);
+      expect(
+        within(refreshButton(), loadingCss.loadingIndicatorClass.spinner),
+      ).toHaveLength(0);
+    });
+
     it("explains an empty view with the source it looked in", async () => {
       queue = [{ body: emptyPage("c1") }];
       mountPanel();
@@ -1015,6 +1046,26 @@ describe("RoleboxLogsPanel", () => {
       expect(rowTexts().join(" ")).toContain("kept");
       expect(errorText()).toContain("HTTP 503");
       expect(retryButton()).toBeDefined();
+    });
+
+    it("keeps existing records on screen while a refresh is in flight", async () => {
+      queue = [{ body: page([rec({ message: "kept" })], "c1") }];
+      mountPanel();
+      await settle();
+      expect(rowTexts().join(" ")).toContain("kept");
+
+      queue = [{ body: page([rec({ message: "next" })], "c2"), hold: true }];
+      click(refreshButton());
+      expect(byClass(css.logsClass.root)[0]!.props["aria-busy"]).toBe(true);
+      expect(byClass(css.logsClass.skeleton)).toHaveLength(0);
+      expect(emptyText()).toBe("");
+      expect(rows()).toHaveLength(1);
+      expect(rowTexts().join(" ")).toContain("kept");
+      expect(within(refreshButton(), loadingCss.loadingIndicatorClass.spinner)).toHaveLength(1);
+
+      await releaseHeld();
+      expect(rowTexts().join(" ")).toContain("next");
+      expect(byClass(css.logsClass.root)[0]!.props["aria-busy"]).toBe(false);
     });
 
     it("treats a page without a cursor as a broken contract, not as empty", async () => {
@@ -1162,14 +1213,35 @@ describe("RoleboxLogsPanel", () => {
       expect(cssText).not.toContain("border-inline-start");
       // One motion curve: the host's.
       expect(cssText.match(/--rolebox-logs-ease[a-z-]*:/g)).toEqual(["--rolebox-logs-ease:"]);
+
+      // The list's first-read skeleton uses the host fill + opacity pulse.
+      expect(cssText).toContain("background: var(--dsw-alias-bg-skeleton)");
+      expect(cssText).toContain(
+        "animation: rolebox-logs-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite",
+      );
+      expect(cssText).toContain("@keyframes rolebox-logs-skeleton-pulse");
+      expect(cssText).toContain("opacity: 0.6");
+      const reduced = cssText.slice(cssText.indexOf("@media (prefers-reduced-motion: reduce)"));
+      expect(reduced).toContain(".rolebox-logs-skeleton-time");
+      expect(reduced).toContain("animation: none");
+      expect(reduced).not.toContain("display: none");
+
+      // No stale hand-rolled loading implementation remains.
+      expect(cssText).not.toContain("rolebox-logs-spinner");
+      expect(cssText).not.toMatch(/@keyframes rolebox-logs-spin\b/);
+      expect(cssText).not.toContain("700ms");
+      expect(cssText).not.toContain("animation-delay");
     });
 
-    it("announces the poll outcome in one live region, not many", () => {
+    it("announces the poll outcome in one live region, not many", async () => {
       // Render the panel this test asserts on rather than inheriting whichever
       // render a sibling test happened to leave in the harness's shared tree.
       mountPanel();
       expect(byClass("rolebox-logs-status")).toHaveLength(1);
       expect(statusSeat().props.role).toBe("status");
+      expect(allNodes().filter((node) => node.props.role === "status")).toHaveLength(1);
+      await settle();
+      expect(allNodes().filter((node) => node.props.role === "status")).toHaveLength(1);
     });
   });
 });

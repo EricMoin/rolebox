@@ -28,6 +28,7 @@ import type { RoleboxToolViewProps, ToolCallBlockLike } from "./tool-view-contra
 import { ToolViewIcon } from "./tool-view-icons.tsx";
 import { toolViewClasses as css } from "./tool-view-css.ts";
 import { en } from "./tool-view-locales.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 
 export type { RoleboxToolViewProps, ToolCallBlockLike } from "./tool-view-contract.ts";
 
@@ -136,7 +137,7 @@ export function RoleboxToolRow(props: RoleboxToolViewProps) {
         {summary === undefined ? null : <span className={css.summary} title={summary}>{summary}</span>}
         <span className={css.state}>
           {running
-            ? <span className={css.spinner} aria-hidden="true" />
+            ? renderLoadingSpinner()
             : <svg
                 className={css.chevron}
                 viewBox="0 0 16 16"

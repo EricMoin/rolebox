@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { monitorClass } from "./rolebox-monitor-panel.css.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 import {
   layoutGraphTopology,
   TOPOLOGY_EDGE_LABEL_CHAR_WIDTH,
@@ -521,9 +522,10 @@ export const ROUND_CELL_LIMIT = 12;
  * How long one seat's request may hang before it fails into the error path.
  *
  * A bare `fetch` has no deadline: a request that never answers leaves the
- * skeleton on screen with the panel's only control disabled, which is a
- * recovery path of zero width. The abort is a platform timer, not a scheduled
- * poll — the panel still issues exactly one request per seat per refresh.
+ * loading treatment on screen with the panel's only control disabled, which
+ * is a recovery path of zero width. The abort is a platform timer, not a
+ * scheduled poll — the panel still issues exactly one request per seat per
+ * refresh.
  */
 export const FETCH_TIMEOUT_MS = 15_000;
 
@@ -2577,9 +2579,9 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
 
   useEffect(() => {
     let cancelled = false;
-    // Distinguish the first load from a refresh: the skeleton only substitutes
-    // for content that has never rendered, and the seat names which one is
-    // happening.
+    // Distinguish the first load from a refresh: the page-level loader only
+    // substitutes for content that has never rendered, and the seat names
+    // which one is happening.
     const isInitialLoad = statusBody === null;
     setLoading(true);
     setStatus({
@@ -2733,24 +2735,13 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
   // whether or not the other seat answered.
   let body: unknown;
   if (loading && statusBody === null && metricsBody === null) {
-    // The header seat is the panel's ONE live region and already announces the
-    // load, so the skeleton stays purely decorative: a second live region with
-    // the same sentence would have every screen reader say it twice.
+    // The monitor is a PAGE-LEVEL load, not a list: DSH's loading posture
+    // centers one bare shared loader and keeps loading text out of the body.
+    // The header seat is the panel's ONE live region and already announces
+    // the load, so the body stays purely decorative.
     body = (
       <div className={monitorClass.loading}>
-        <div className={monitorClass.skeleton} aria-hidden="true">
-          {[0, 1].map((section) => (
-            <div className={monitorClass.skeletonCard} key={section}>
-              <span className={monitorClass.skeletonBarWide} />
-              {[0, 1, 2].map((row) => (
-                <div className={monitorClass.skeletonRow} key={row}>
-                  <span className={monitorClass.skeletonIcon} />
-                  <span className={monitorClass.skeletonBar} />
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
+        {renderLoadingSpinner({ size: 20 })}
       </div>
     );
   } else if (status.error && !hasData) {
@@ -2986,9 +2977,7 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
             disabled={loading}
             onClick={refresh}
           >
-            {loading ? (
-              <span className={monitorClass.spinner} aria-hidden="true" />
-            ) : (
+            {loading ? renderLoadingSpinner() : (
               <span className={monitorClass.buttonGlyph} aria-hidden="true">
                 <Icon name="retry" size={14} />
               </span>

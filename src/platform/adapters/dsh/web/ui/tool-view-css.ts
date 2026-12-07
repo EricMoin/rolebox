@@ -21,7 +21,6 @@ export const toolViewClasses = {
   title: "rolebox-tool-title",
   summary: "rolebox-tool-summary",
   state: "rolebox-tool-state",
-  spinner: "rolebox-tool-spinner",
   chevron: "rolebox-tool-chevron",
   details: "rolebox-tool-details",
   section: "rolebox-tool-section",
@@ -133,15 +132,6 @@ export const toolViewCss = `
   color: var(--rolebox-tool-ink-danger);
 }
 
-.rolebox-tool-spinner {
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid var(--rolebox-tool-ink-glyph);
-  border-top-color: transparent;
-  border-radius: 50%;
-  animation: rolebox-tool-spin 800ms linear infinite;
-}
-
 .rolebox-tool-chevron {
   transition: transform 130ms cubic-bezier(0.4, 0, 0.2, 1);
 }
@@ -193,13 +183,8 @@ export const toolViewCss = `
   text-overflow: ellipsis;
 }
 
-@keyframes rolebox-tool-spin {
-  to { transform: rotate(360deg); }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .rolebox-tool-head { transition: none; }
-  .rolebox-tool-spinner { animation: none; opacity: 0.6; }
   .rolebox-tool-chevron { transition: none; }
 }
 `;

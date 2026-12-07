@@ -297,25 +297,9 @@ export const suggestCss = `
   color: var(--rolebox-ink-muted, rgb(97, 102, 107));
 }
 
-@keyframes rolebox-suggest-pulse {
-  0%,
-  100% {
-    opacity: 0.55;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-.rolebox-suggest-button[data-state="loading"] .rolebox-suggest-glyph {
-  animation: rolebox-suggest-pulse 900ms var(--rolebox-ease, cubic-bezier(0.4, 0, 0.2, 1)) infinite;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .rolebox-suggest-button,
-  .rolebox-suggest-button[data-state="loading"] .rolebox-suggest-glyph {
+  .rolebox-suggest-button {
     transition: none;
-    animation: none;
   }
 }
 `;

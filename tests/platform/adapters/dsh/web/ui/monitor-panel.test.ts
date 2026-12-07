@@ -204,6 +204,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 
 const panel = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-monitor-panel.tsx");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-monitor-panel.css.ts");
+const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
 // ── EventSource double ─────────────────────────────────────────────────────
 
@@ -1286,12 +1287,21 @@ describe("RoleboxMonitorPanel", () => {
       expect(live).toHaveLength(1);
       expect(live[0]).toBe(statusSeat());
       expect(textOf(live[0]!)).toBe("Loading monitoring data…");
-      expect(byClass("rolebox-monitor-skeleton")).toHaveLength(1);
+      const loadingBody = byClass(css.monitorClass.loading)[0]!;
+      expect(loadingBody).toBeDefined();
+      expect(textOf(loadingBody)).toBe("");
+      const bodyLoaders = within(loadingBody, loadingCss.loadingIndicatorClass.spinner);
+      expect(bodyLoaders).toHaveLength(1);
+      expect(bodyLoaders[0]!.props.width).toBe(20);
+      expect(bodyLoaders[0]!.props["data-state"]).toBe("ongoing");
+      expect(bodyLoaders[0]!.props["aria-hidden"]).toBe("true");
+      expect(byClass("rolebox-monitor-skeleton")).toHaveLength(0);
 
       releaseGate();
       await settle();
       expect(root().props["aria-busy"]).toBe(false);
       expect(byClass("rolebox-monitor-body")).toHaveLength(1);
+      expect(byClass(css.monitorClass.loading)).toHaveLength(0);
     });
 
     it("shows an alert error state with a Retry control when a fetch fails", async () => {
@@ -1674,6 +1684,22 @@ describe("RoleboxMonitorPanel", () => {
       expect(cssText).not.toContain("border-left");
       expect(cssText).not.toContain("border-inline-start");
       expect(cssText).not.toContain("inset 0 0 0");
+
+      // The page-level first load centers one bare shared loader; the
+      // hand-rolled spinner and content skeleton are gone.
+      const loadingBlock =
+        /\.rolebox-monitor-loading\s*\{([^}]*)\}/s.exec(cssText)?.[1] ?? "";
+      expect(loadingBlock).toContain("display: flex");
+      expect(loadingBlock).toContain("align-items: center");
+      expect(loadingBlock).toContain("justify-content: center");
+      expect(loadingBlock).toContain("min-height: 160px");
+      expect(cssText).not.toContain("rolebox-monitor-spinner");
+      expect(cssText).not.toContain("rolebox-monitor-skeleton");
+      expect(cssText).not.toContain("rolebox-monitor-shimmer");
+      expect(cssText).not.toContain("@keyframes");
+      expect(cssText).not.toContain("800ms");
+      expect(cssText).not.toContain("1400ms");
+      expect(cssText).not.toContain("animation-delay");
     });
 
     it("never glues readings into a dot-separated metadata line", async () => {
@@ -1986,22 +2012,31 @@ describe("RoleboxMonitorPanel", () => {
     });
   });
 
-  describe("loading skeleton", () => {
-    it("substitutes a content-shaped skeleton for the first load only", async () => {
+  describe("loading indicator", () => {
+    it("shows a centered bare shared loader for the first load only", async () => {
       cfg.gate = true;
       mountPanel();
 
-      expect(byClass("rolebox-monitor-skeleton")).toHaveLength(1);
-      expect(byClass("rolebox-monitor-spinner")).toHaveLength(1);
-      // The skeleton mirrors the lanes it stands in for: two sections of
-      // glyph-led rows.
-      expect(byClass("rolebox-monitor-skeleton-card")).toHaveLength(2);
-      expect(byClass("rolebox-monitor-skeleton-row")).toHaveLength(6);
-      expect(byClass("rolebox-monitor-skeleton-icon")).toHaveLength(6);
+      const loadingBody = byClass(css.monitorClass.loading)[0]!;
+      const loaders = within(loadingBody, loadingCss.loadingIndicatorClass.spinner);
+      expect(loaders).toHaveLength(1);
+      expect(loaders[0]!.props.width).toBe(20);
+      expect(loaders[0]!.props.height).toBe(20);
+      // No skeleton cards and no visible loading sentence in the body: the
+      // header status seat is the single announcer.
+      expect(byClass("rolebox-monitor-skeleton")).toHaveLength(0);
+      expect(textOf(loadingBody)).toBe("");
+      expect(allNodes().filter((node) => node.props.role === "status")).toHaveLength(1);
+
+      // The Refresh control still carries the inline 14px variant.
+      const controlLoaders = within(refreshButton(), loadingCss.loadingIndicatorClass.spinner);
+      expect(controlLoaders).toHaveLength(1);
+      expect(controlLoaders[0]!.props.width).toBe(14);
 
       releaseGate();
       await settle();
-      expect(byClass("rolebox-monitor-skeleton")).toHaveLength(0);
+      expect(byClass(css.monitorClass.loading)).toHaveLength(0);
+      expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
     });
 
     it("names a refresh as a refresh rather than a first load", async () => {
@@ -2012,10 +2047,12 @@ describe("RoleboxMonitorPanel", () => {
       cfg.gate = true;
       click(refreshButton());
       // With data already on screen the seat says what is happening, and the
-      // body is never replaced by the skeleton.
+      // body is never replaced by the page-level loader.
       expect(textOf(statusSeat())).toBe("Refreshing…");
       expect(byClass("rolebox-monitor-skeleton")).toHaveLength(0);
       expect(byClass("rolebox-monitor-body")).toHaveLength(1);
+      expect(byClass(css.monitorClass.loading)).toHaveLength(0);
+      expect(within(refreshButton(), loadingCss.loadingIndicatorClass.spinner)).toHaveLength(1);
 
       releaseGate();
       await settle();

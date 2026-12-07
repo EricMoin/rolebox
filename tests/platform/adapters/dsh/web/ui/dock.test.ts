@@ -213,6 +213,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 
 const dock = await import("../../../../../../src/platform/adapters/dsh/web/ui/role-switch-dock.tsx");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/role-switch-dock.css.ts");
+const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
 // ── fetch double ───────────────────────────────────────────────────────────
 
@@ -438,6 +439,43 @@ describe("RoleSwitchDock", () => {
       expect(byClass("rolebox-dock-mark-active")).toHaveLength(0);
       expect(byClass("rolebox-dock-current")).toHaveLength(0);
       expect(textOf(statusSeat())).toBe("");
+    });
+
+    it("shows the shared loader and a skeleton list while hydrating", async () => {
+      mountDock();
+
+      // The trigger keeps its visible Loading… label and replaces the chevron
+      // with the shared loader.
+      expect(textOf(valueSeat())).toBe("Loading…");
+      expect(String(headerButton().props["aria-label"])).toContain("Loading");
+      const loaders = byClass(loadingCss.loadingIndicatorClass.spinner);
+      expect(loaders).toHaveLength(1);
+      expect(loaders[0]!.type).toBe("svg");
+      expect(loaders[0]!.props["data-state"]).toBe("ongoing");
+      expect(loaders[0]!.props["aria-hidden"]).toBe("true");
+      expect(loaders[0]!.props.width).toBe(14);
+      expect(byClass(css.dockClass.chevron)).toHaveLength(0);
+
+      // The popover body is a skeleton, not a bare loading sentence, and it
+      // adds no live region: the header status seat is the only role=status.
+      const placeholder = byClass(css.dockClass.empty)[0]!;
+      expect(placeholder.props["aria-hidden"]).toBe("true");
+      expect(textOf(placeholder)).not.toContain("Loading roles");
+      expect(byClass(css.dockClass.skeleton)).toHaveLength(1);
+      expect(byClass(css.dockClass.skeletonRow)).toHaveLength(3);
+      expect(byClass(css.dockClass.skeletonName)).toHaveLength(3);
+      expect(byClass(css.dockClass.skeletonMeta)).toHaveLength(3);
+      expect(byClass(css.dockClass.skeletonMark)).toHaveLength(3);
+      const live = allNodes().filter((node) => node.props.role === "status");
+      expect(live).toHaveLength(1);
+      expect(live[0]).toBe(statusSeat());
+      expect(textOf(statusSeat())).toBe("Loading roles…");
+
+      await settle();
+      expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
+      expect(byClass(css.dockClass.chevron)).toHaveLength(1);
+      expect(byClass(css.dockClass.skeleton)).toHaveLength(0);
+      expect(roleRows()).toHaveLength(ROLES.length);
     });
 
     it("expands with one click and marks the active role with aria-current", async () => {
@@ -727,6 +765,24 @@ describe("RoleSwitchDock", () => {
         /\.rolebox-dock-disclosure\s*\{([^}]*)\}/s.exec(cssText)?.[1] ?? "";
       expect(disclosure).toContain("backdrop-filter: var(--dsw-menu-backdrop-filter");
       expect(cssText).not.toContain(".rolebox-dock-current");
+
+      // Every mapped class exists in the sheet.
+      for (const cls of Object.values(css.dockClass)) {
+        expect(cssText).toContain("." + cls);
+      }
+
+      // The role-list skeleton uses the host fill + opacity pulse.
+      expect(cssText).toContain("background: var(--dsw-alias-bg-skeleton)");
+      expect(cssText).toContain(
+        "animation: rolebox-dock-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite",
+      );
+      expect(cssText).toContain("@keyframes rolebox-dock-skeleton-pulse");
+      expect(cssText).toContain("opacity: 0.6");
+      const reduced = cssText.slice(cssText.indexOf("@media (prefers-reduced-motion: reduce)"));
+      expect(reduced).toContain(".rolebox-dock-skeleton-name");
+      expect(reduced).toContain("animation: none");
+      expect(cssText).not.toContain("spinner");
+      expect(cssText).not.toContain("animation-delay");
     });
   });
 
@@ -1012,7 +1068,10 @@ describe("RoleSwitchDock", () => {
       // placeholder is deliberately NOT a live region (the header seat already
       // announces the load, so a second one would double-announce).
       const placeholder = byClass("rolebox-dock-empty")[0]!;
-      expect(textOf(placeholder)).toContain("Loading roles…");
+      expect(textOf(placeholder)).not.toContain("Loading roles…");
+      expect(byClass(css.dockClass.skeleton)).toHaveLength(1);
+      expect(byClass(css.dockClass.skeletonRow)).toHaveLength(3);
+      expect(placeholder.props["aria-hidden"]).toBe("true");
       expect(placeholder.props.role).toBeUndefined();
 
       await settle();

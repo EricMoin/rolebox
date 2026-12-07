@@ -232,6 +232,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 
 const panel = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-roles-panel.tsx");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-roles-panel.css.ts");
+const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
 // ── fetch double ───────────────────────────────────────────────────────────
 
@@ -502,6 +503,14 @@ describe("RoleboxRolesPanel", () => {
       expect(refreshButton().props.disabled).toBe(true);
       expect(reloadButton().props.disabled).toBe(true);
       expect(textOf(statusSeat())).toBe("Refreshing…");
+      // The in-flight control uses the shared DSH-shaped loader, not a
+      // hand-rolled border spinner.
+      const loaders = byClass(loadingCss.loadingIndicatorClass.spinner);
+      expect(loaders).toHaveLength(1);
+      expect(loaders[0]!.type).toBe("svg");
+      expect(loaders[0]!.props["data-state"]).toBe("ongoing");
+      expect(loaders[0]!.props["aria-hidden"]).toBe("true");
+      expect(loaders[0]!.props.width).toBe(14);
 
       // The in-flight guard: a second gesture cannot queue another request.
       click(refreshButton());
@@ -513,6 +522,7 @@ describe("RoleboxRolesPanel", () => {
       expect(cards()).toHaveLength(1);
       expect(textOf(cards()[0]!)).toContain("QA");
       expect(textOf(statusSeat())).toContain("Loaded 1 role");
+      expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
     });
   });
 
@@ -526,6 +536,7 @@ describe("RoleboxRolesPanel", () => {
       // In flight: the page is busy and both controls are gated.
       expect(root().props["aria-busy"]).toBe(true);
       expect(reloadButton().props.disabled).toBe(true);
+      expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(1);
       await settle();
 
       expect(calls).toEqual([
@@ -534,6 +545,7 @@ describe("RoleboxRolesPanel", () => {
         "GET /rolebox/roles",
       ]);
       expect(root().props["aria-busy"]).toBe(false);
+      expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
 
       // The button is the only trigger: one click, one POST.
       click(reloadButton());
@@ -615,7 +627,12 @@ describe("RoleboxRolesPanel", () => {
 
       expect(root().props["aria-busy"]).toBe(true);
       expect(byClass("rolebox-roles-skeleton")).toHaveLength(1);
+      expect(byClass("rolebox-roles-skeleton")[0]!.props["aria-hidden"]).toBe("true");
       expect(byClass("rolebox-roles-skeleton-card")).toHaveLength(2);
+      // Every placeholder shape is present, including the full / wide / half bars.
+      expect(byClass("rolebox-roles-skeleton-bar")).toHaveLength(3);
+      expect(byClass("rolebox-roles-skeleton-bar-wide")).toHaveLength(2);
+      expect(byClass("rolebox-roles-skeleton-bar-half")).toHaveLength(1);
       expect(textOf(statusSeat())).toBe("Loading roles…");
 
       releaseGate();
@@ -816,12 +833,48 @@ describe("RoleboxRolesPanel", () => {
       ]) {
         expect(cssText).toContain(step);
       }
-      // No fixed width that could overflow the content column.
-      const fixedWidths = [...cssText.matchAll(/[;{\s]width:\s*(\d+)px/g)].map((m) =>
-        Number(m[1]),
-      );
-      expect(fixedWidths.length).toBeGreaterThan(0);
+      // No fixed px width that could overflow the content column. Percentage
+      // widths are the skeleton's shape and are deliberately not "fixed".
+      const widthDeclarations = [
+        ...cssText.matchAll(/(?:^|[;{\s])(?:min-|max-)?width:\s*([^;]+);/g),
+      ];
+      expect(widthDeclarations.length).toBeGreaterThan(0);
+      const fixedWidths = widthDeclarations
+        .map((match) => /^(\d+)px$/.exec(match[1]!.trim()))
+        .filter((match): match is RegExpExecArray => match !== null)
+        .map((match) => Number(match[1]));
       expect(fixedWidths.every((width) => width <= 280)).toBe(true);
+
+      // Every mapped class exists in the sheet.
+      for (const cls of Object.values(css.rolesClass)) {
+        expect(cssText).toContain("." + cls);
+      }
+
+      // The list's first-load skeleton uses the host's fill + opacity pulse
+      // for every placeholder shape (full, wide and half bars).
+      const skeletonBar =
+        /\.rolebox-roles-skeleton-bar,\s*\.rolebox-roles-skeleton-bar-wide,\s*\.rolebox-roles-skeleton-bar-half\s*\{([^}]*)\}/s.exec(
+          cssText,
+        )?.[1] ?? "";
+      expect(skeletonBar).toContain("background: var(--dsw-alias-bg-skeleton)");
+      expect(skeletonBar).toContain(
+        "animation: rolebox-roles-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite",
+      );
+      expect(cssText).toContain("@keyframes rolebox-roles-skeleton-pulse");
+      expect(cssText).toContain("opacity: 0.6");
+      const reduced = cssText.slice(cssText.indexOf("@media (prefers-reduced-motion: reduce)"));
+      expect(reduced).toMatch(
+        /\.rolebox-roles-skeleton-bar,\s*\.rolebox-roles-skeleton-bar-wide,\s*\.rolebox-roles-skeleton-bar-half\s*\{\s*animation:\s*none;\s*\}/,
+      );
+      expect(reduced).not.toContain("display: none");
+
+      // No stale hand-rolled loading implementation remains.
+      expect(cssText).not.toContain("rolebox-roles-spinner");
+      expect(cssText).not.toMatch(/@keyframes rolebox-roles-(?:spin|shimmer)\b/);
+      expect(cssText).not.toContain("800ms");
+      expect(cssText).not.toContain("1400ms");
+      expect(cssText).not.toContain("animation-delay");
+      expect(cssText).not.toContain("linear-gradient");
     });
   });
 });

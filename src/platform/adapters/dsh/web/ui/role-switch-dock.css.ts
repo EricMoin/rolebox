@@ -529,6 +529,67 @@ export const dockCss = `
   outline-offset: -2px;
 }
 
+/* Content-shaped skeleton rows while the first role list is loading. The
+   pulse matches the host ListSkeleton treatment; reduced motion keeps the
+   static fill. The wrapper is decorative; the header status seat announces. */
+.rolebox-dock-skeleton {
+  width: 100%;
+  display: grid;
+}
+
+.rolebox-dock-skeleton-row {
+  box-sizing: border-box;
+  align-items: center;
+  gap: var(--rolebox-space-2, 8px);
+  width: 100%;
+  height: var(--rolebox-row-height, 40px);
+  padding: 0 var(--rolebox-space-2, 8px) 0 var(--rolebox-space-3, 12px);
+  display: flex;
+}
+
+.rolebox-dock-skeleton-name,
+.rolebox-dock-skeleton-meta,
+.rolebox-dock-skeleton-mark {
+  background: var(--dsw-alias-bg-skeleton);
+  animation: rolebox-dock-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite;
+}
+
+.rolebox-dock-skeleton-name {
+  flex: none;
+  width: 34%;
+  height: 12px;
+  border-radius: var(--rolebox-radius-chip, 6px);
+}
+
+.rolebox-dock-skeleton-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 10px;
+  border-radius: var(--rolebox-radius-chip, 6px);
+}
+
+.rolebox-dock-skeleton-mark {
+  flex: none;
+  width: var(--rolebox-mark-seat, 20px);
+  height: var(--rolebox-mark-seat, 20px);
+  border-radius: var(--rolebox-radius-chip, 6px);
+}
+
+@keyframes rolebox-dock-skeleton-pulse {
+  0% {
+    opacity: 1;
+  }
+
+  40% {
+    opacity: 0.6;
+  }
+
+  80%,
+  100% {
+    opacity: 1;
+  }
+}
+
 @keyframes rolebox-dock-seat-in {
   from {
     opacity: 0;
@@ -562,6 +623,11 @@ export const dockCss = `
   .rolebox-dock-filter-clear,
   .rolebox-dock-empty-action {
     transition: none;
+  }
+  .rolebox-dock-skeleton-name,
+  .rolebox-dock-skeleton-meta,
+  .rolebox-dock-skeleton-mark {
+    animation: none;
   }
   .rolebox-dock-value {
     animation: none;
@@ -603,6 +669,11 @@ export const dockClass = {
   emptyTitle: "rolebox-dock-empty-title",
   emptyBody: "rolebox-dock-empty-body",
   emptyAction: "rolebox-dock-empty-action",
+  skeleton: "rolebox-dock-skeleton",
+  skeletonRow: "rolebox-dock-skeleton-row",
+  skeletonName: "rolebox-dock-skeleton-name",
+  skeletonMeta: "rolebox-dock-skeleton-meta",
+  skeletonMark: "rolebox-dock-skeleton-mark",
 } as const;
 
 if (

@@ -193,6 +193,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 
 const suggest = await import("../../../../../../src/platform/adapters/dsh/web/ui/suggest-dock.tsx");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/suggest-dock.css.ts");
+const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 const locales = await import("../../../../../../src/platform/adapters/dsh/web/ui/suggest-locales.ts");
 const preferences = await import("../../../../../../src/platform/adapters/dsh/web/ui/suggest-preferences.ts");
 const storedPreferences = new Map<string, string>();
@@ -918,6 +919,40 @@ describe("SuggestDock", () => {
     expect(allNodes().some((node) => node.props.role === "tooltip")).toBe(false);
   });
 
+  it("shows the shared loader, keeps the loading label and marks the pill busy", async () => {
+    autoRespond = false;
+    mountDock();
+    click(button());
+
+    expect(button().props["data-state"]).toBe("loading");
+    expect(button().props.disabled).toBe(true);
+    expect(button().props["aria-busy"]).toBe(true);
+    expect(textOf(button())).toContain("Suggesting");
+    expect(button().props["aria-label"]).toBe("Generating a suggestion");
+    const loaders = byClass(loadingCss.loadingIndicatorClass.spinner);
+    expect(loaders).toHaveLength(1);
+    expect(loaders[0]!.type).toBe("svg");
+    expect(loaders[0]!.props["data-state"]).toBe("ongoing");
+    expect(loaders[0]!.props["aria-hidden"]).toBe("true");
+    expect(loaders[0]!.props.width).toBe(14);
+    // The sparkle is replaced while loading: the glyph seat now holds the
+    // actual shared-loader svg vnode.
+    const glyphSeat = byClass(css.suggestClass.glyph)[0]!;
+    const glyphChild = childNodes(glyphSeat)[0] as VNode;
+    expect(glyphChild.type).toBe("svg");
+    expect(glyphChild.props["data-state"]).toBe("ongoing");
+
+    responders[0]!(responseForMode());
+    await settle();
+    expect(button().props["aria-busy"]).toBeUndefined();
+    expect(button().props.disabled).toBe(false);
+    expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
+    const restoredGlyph = childNodes(byClass(css.suggestClass.glyph)[0]!)[0] as VNode;
+    expect((restoredGlyph.type as { name?: string }).name).toBe("SuggestGlyph");
+    // The localized loading label stays in the copy table.
+    expect(locales.zh["label.loading"]).toBe("生成中");
+  });
+
   it("does not request or fill while the user already has draft text", async () => {
     host.input.draft = "I already typed this";
     mountDock();
@@ -1237,6 +1272,11 @@ describe("SuggestDock", () => {
     expect(css.suggestCss).not.toContain('[data-state="injected"]');
     expect(css.suggestCss).not.toContain("Clear");
     expect(css.suggestCss).toContain("@media (prefers-reduced-motion: reduce)");
+    // The old glyph pulse is gone; loading is the shared SVG loader.
+    expect(css.suggestCss).not.toContain("rolebox-suggest-pulse");
+    expect(css.suggestCss).not.toContain("@keyframes");
+    expect(css.suggestCss).not.toContain("animation:");
+    expect(css.suggestCss).not.toContain("900ms");
     expect(css.suggestClass.button).toBe("rolebox-suggest-button");
     expect(css.suggestClass.tip).toBe("rolebox-suggest-tip");
     expect(css.suggestClass.card).toBe("rolebox-suggest-card");

@@ -74,6 +74,7 @@
 import { useState, useEffect, useRef } from "react";
 import type { DraftIntent } from "../../../../../copilot/draft/prompt.ts";
 import { suggestClass } from "./suggest-dock.css.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 import { en as suggestEn, type SuggestKey } from "./suggest-locales.ts";
 import {
   COPILOT_MODES,
@@ -697,12 +698,13 @@ export function SuggestDock({
         className={suggestClass.button}
         data-state={state}
         aria-label={title}
+        aria-busy={state === "loading" ? true : undefined}
         aria-describedby={description === undefined ? undefined : descriptionId}
         disabled={state === "loading" || state === "disabled"}
         onClick={onActivate}
       >
         <span className={suggestClass.glyph} aria-hidden="true">
-          <SuggestGlyph />
+          {state === "loading" ? renderLoadingSpinner() : <SuggestGlyph />}
         </span>
         <span className={suggestClass.label} aria-hidden="true">
           {label}

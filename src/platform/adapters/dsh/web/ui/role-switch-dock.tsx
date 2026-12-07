@@ -93,6 +93,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { dockClass } from "./role-switch-dock.css.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 
 /**
  * Structural role DTO — the `GET /rolebox/roles` list item. Mirrors the
@@ -236,8 +237,9 @@ interface DockStatus {
  * Hydration state of the chip's data.
  *
  *   - `loading` — the roles/active probes are in flight; the value seat reads
- *     "Loading…" and no chip is shown, so the trigger never claims "Base agent"
- *     before the active-role probe has answered.
+ *     "Loading…", the trigger shows the shared loading indicator in place of
+ *     its chevron, and no chip is shown, so the trigger never claims "Base
+ *     agent" before the active-role probe has answered.
  *   - `ready` — both probes settled; the value seat and the `Active` marker
  *     are truthful.
  *   - `unknown` — the roles probe failed; the empty state offers Reload.
@@ -1087,13 +1089,15 @@ export function RoleSwitchDock({
                 Active
               </span>
             )}
-            <span
-              className={dockClass.chevron}
-              data-open={String(open)}
-              aria-hidden="true"
-            >
-              <ChevronGlyph />
-            </span>
+            {roleState === "loading" ? renderLoadingSpinner() : (
+              <span
+                className={dockClass.chevron}
+                data-open={String(open)}
+                aria-hidden="true"
+              >
+                <ChevronGlyph />
+              </span>
+            )}
           </button>
           {/* The ONE live region. A SIBLING of the trigger (never inside it),
               always mounted and visually hidden: the chip and the list carry
@@ -1216,9 +1220,19 @@ export function RoleSwitchDock({
                 </div>
               )}
               {roles.length === 0 && needle === "" && roleState === "loading" && (
-                // Not a live region: the header seat already announces the load.
-                <div className={dockClass.empty}>
-                  <span className={dockClass.emptyBody}>Loading roles…</span>
+                // Content-shaped skeleton rows instead of a bare loading line.
+                // Not a live region: the header seat already announces the
+                // load, and the wrapper keeps the retry/empty seat's anchor.
+                <div className={dockClass.empty} aria-hidden="true">
+                  <div className={dockClass.skeleton}>
+                    {[0, 1, 2].map((index) => (
+                      <div className={dockClass.skeletonRow} key={index}>
+                        <span className={dockClass.skeletonName} />
+                        <span className={dockClass.skeletonMeta} />
+                        <span className={dockClass.skeletonMark} />
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
               {roles.length === 0 &&

@@ -52,6 +52,7 @@
 
 import { useEffect, useState } from "react";
 import { rolesClass } from "./rolebox-roles-panel.css.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 
 // ── Endpoint contract ──────────────────────────────────────────────────────
 
@@ -585,9 +586,7 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
           disabled={loading || reloading}
           onClick={refresh}
         >
-          {loading && (
-            <span className={rolesClass.spinner} aria-hidden="true" />
-          )}
+          {loading && renderLoadingSpinner()}
           Refresh
         </button>
         <button
@@ -596,9 +595,7 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
           disabled={loading || reloading}
           onClick={() => void reloadRoles()}
         >
-          {reloading && (
-            <span className={rolesClass.spinner} aria-hidden="true" />
-          )}
+          {reloading && renderLoadingSpinner()}
           Reload roles
         </button>
         {props.openMonitor ? (

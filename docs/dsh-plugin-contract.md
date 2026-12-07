@@ -1147,8 +1147,9 @@ so nothing renders above the composer card. The `scope: 'session'` slot makes
 the inject factory resolve the definite session id
 (`(sessionId) => ({ sessionId })`, `client.ts`) even though the seat passes no
 owner props. The contribution is a 28px chip naming the active role (glyph,
-full display name, an `Active` marker only while a role is set, and a chevron)
-whose role list opens UPWARD in a popover anchored to the chip
+full display name, an `Active` marker only while a role is set, and a chevron
+that becomes the shared loading indicator while the role probes hydrate) whose
+role list opens UPWARD in a popover anchored to the chip
 (`position: absolute; bottom: calc(100% + 8px)`), and the root carries
 `data-trigger-menu` while open so the host raises the sticky composer seat
 (`:has([data-trigger-menu])` in ConversationRoot.module.css).
@@ -1448,9 +1449,10 @@ sessions clears the displayed snapshot and discards late responses.
   The two endpoints settle INDEPENDENTLY — metrics are env-gated and optional,
   so a metrics failure reports itself in the metrics section rather than
   blanking a console whose status seat answered — and each request is bounded
-  (`FETCH_TIMEOUT_MS`), so a seat that never answers cannot leave the skeleton
-  on screen behind a disabled Refresh. A failed status read keeps its message
-  and its Retry control in the BODY, whether or not the metrics seat answered:
+  (`FETCH_TIMEOUT_MS`), so a seat that never answers cannot leave the page-level
+  loading indicator on screen behind a disabled Refresh. A failed status read
+  keeps its message and its Retry control in the BODY, whether or not the
+  metrics seat answered:
   partial data must never cost the user their way back. The role-reload control
   is **not** here any more (it moved to (a)). The chrome fills the available
   Conversation width with 8px horizontal padding and single-column sections.
@@ -1540,8 +1542,9 @@ sessions clears the displayed snapshot and discards late responses.
 - **Reference data is demoted, not hidden** — metric groups cap at
   `GROUP_ROW_LIMIT` rows behind an accessible "Show all N" disclosure, node
   ledgers at `NODE_ROW_LIMIT` and the session roster at `SESSION_ROW_LIMIT`,
-  and the first load shows a content-shaped skeleton in place of the former bare
-  text line while a refresh keeps the existing data on screen.
+  and the first load (a page-level load, not a list) centers one bare shared
+  loading indicator with no body text while the header status seat announces
+  it; a refresh keeps the existing data on screen.
 - **Chip focus restoration and popover dismissal** — a successful switch or
   clear closes the popover out from under the row the user just activated, which
   would drop keyboard focus to `<body>`. The chip therefore holds a ref on the
@@ -1623,7 +1626,7 @@ row component; the row derives its title from the call's stage
 (`preparing`/`start`/`result`) and the arguments:
 
 ```text
-preparing/start:  正在声明图结构   (Declaring graph)     ← running tense + spinner
+preparing/start:  正在声明图结构   (Declaring graph)     ← running tense + shared loader
 result:           已声明图结构     (Declared graph)      ← completed tense + disclosure
                   build · 2 个节点 · 1 条边
 ```

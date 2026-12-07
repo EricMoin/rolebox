@@ -1,6 +1,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { logsClass } from "./rolebox-logs-panel.css.ts";
+import { renderLoadingSpinner } from "./loading-indicator.tsx";
 
 // ── Endpoint and cadence ───────────────────────────────────────────────────
 
@@ -569,6 +570,14 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
         ? logsClass.liveDotPending
         : logsClass.liveDotOn;
   const hasData = records.length > 0;
+  /**
+   * The first read of a view: still loading, nothing buffered, no settled
+   * source to describe, and no failure yet. A list loads with a skeleton, not
+   * the "No records yet" empty state; that state is only truthful after the
+   * first answer has settled.
+   */
+  const firstReadLoading =
+    loading && !hasData && source === null && !status.error;
 
   const refresh = (): void => setRefreshToken((count) => count + 1);
 
@@ -588,9 +597,26 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
         </button>
       </div>
     );
+  } else if (firstReadLoading) {
+    // Content-shaped skeleton ledger rows. The status seat below is the
+    // panel's ONE live region, so the skeleton itself is decorative.
+    body = (
+      <div className={logsClass.skeleton} aria-hidden="true">
+        {[0, 1, 2, 3].map((index) => (
+          <div className={logsClass.skeletonRow} key={index}>
+            <span className={logsClass.skeletonTime} />
+            <span className={logsClass.skeletonLevel} />
+            <span className={logsClass.skeletonBody}>
+              <span className={logsClass.skeletonMessage} />
+              <span className={logsClass.skeletonMeta} />
+            </span>
+          </div>
+        ))}
+      </div>
+    );
   } else if (!hasData) {
     body = (
-      <div className={logsClass.empty} role="status">
+      <div className={logsClass.empty}>
         <span className={logsClass.emptyIcon} aria-hidden="true">
           ▤
         </span>
@@ -679,9 +705,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
               {paused ? "Resume" : "Pause"}
             </button>
             <button type="button" className={logsClass.button} disabled={loading} onClick={refresh}>
-              {loading ? (
-                <span className={logsClass.spinner} aria-hidden="true" />
-              ) : (
+              {loading ? renderLoadingSpinner() : (
                 <span className={logsClass.buttonGlyph} aria-hidden="true">
                   ↻
                 </span>

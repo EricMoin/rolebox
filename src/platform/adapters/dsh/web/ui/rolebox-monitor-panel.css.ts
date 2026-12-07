@@ -42,8 +42,7 @@
  *     blocked cells also spike taller than the row and blocked glyphs keep their
  *     distinct shape, and the strip stays aria-hidden redundancy for the counts
  *     and rows that state the same thing in words.
- *   - Motion is meaningful only: the in-flight spinner (delayed so a fast
- *     refresh does not flash), the loading shimmer, hover and focus.
+ *   - Motion is meaningful only: the shared loading indicator, hover and focus.
  *
  * Token discipline: this module may reference ONLY `--dsw-*` host tokens (the
  * monitor CSS-contract test does not whitelist the `--dsh-composer-*` frame
@@ -71,8 +70,6 @@ export const monitorCss = `
 
   --rolebox-surface: var(--dsw-specific-tip, rgb(245, 246, 247));
   --rolebox-surface-hover: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
-  --rolebox-surface-skeleton: var(--dsw-alias-bg-skeleton, rgba(0, 0, 0, 0.04));
-  --rolebox-surface-skeleton-hi: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
   --rolebox-surface-running: var(--dsw-alias-state-business-tertiary, rgb(228, 237, 253));
   --rolebox-surface-complete: var(--dsw-alias-state-success-tertiary, rgb(230, 250, 237));
   --rolebox-surface-blocked: var(--dsw-alias-state-warn-tertiary, rgb(254, 245, 231));
@@ -278,20 +275,6 @@ export const monitorCss = `
   opacity: 0.45;
 }
 
-@keyframes rolebox-monitor-spin {
-  0% {
-    opacity: 0;
-    transform: rotate(0deg);
-  }
-  1% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 1;
-    transform: rotate(360deg);
-  }
-}
-
 /* The Refresh control's own glyph, so it reads as a control at the top of a
    wide panel rather than as an empty slab. */
 .rolebox-monitor-button-glyph {
@@ -299,17 +282,6 @@ export const monitorCss = `
   color: var(--rolebox-ink-muted, rgb(97, 102, 107));
   display: grid;
   place-items: center;
-}
-
-.rolebox-monitor-spinner {
-  flex: none;
-  width: 11px;
-  height: 11px;
-  border: 2px solid var(--rolebox-border-strong, rgba(0, 0, 0, 0.12));
-  border-top-color: var(--rolebox-ink-muted, rgb(97, 102, 107));
-  border-radius: 999px;
-  animation: rolebox-monitor-spin 800ms linear infinite;
-  animation-delay: 120ms;
 }
 
 .rolebox-monitor-status {
@@ -1360,90 +1332,18 @@ export const monitorCss = `
   overflow-wrap: anywhere;
 }
 
-/* ── Loading skeleton ─────────────────────────────────────────────────── */
+/* ── Loading state ────────────────────────────────────────────────────── */
 
+/* Page-level loads center one bare shared loader (DSH's page loading
+   posture); the header status seat carries the only loading text. */
 .rolebox-monitor-loading {
-  padding-top: var(--rolebox-space-4, 16px);
-}
-
-@keyframes rolebox-monitor-shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: -100% 0;
-  }
-}
-
-.rolebox-monitor-skeleton {
-  grid-template-columns: minmax(0, 1fr);
-  display: grid;
-  gap: var(--rolebox-space-6, 24px);
-}
-
-.rolebox-monitor-skeleton-card {
-  grid-template-columns: minmax(0, 1fr);
-  box-sizing: border-box;
-  display: grid;
-  gap: var(--rolebox-space-2, 8px);
-}
-
-.rolebox-monitor-skeleton-row {
-  align-items: center;
-  gap: var(--rolebox-space-2, 8px);
   display: flex;
-}
-
-.rolebox-monitor-skeleton-icon {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  background:
-    linear-gradient(
-      90deg,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 0%,
-      var(--rolebox-surface-skeleton-hi, rgba(38, 49, 72, 0.06)) 50%,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 100%
-    );
-  background-size: 200% 100%;
-  animation: rolebox-monitor-shimmer 1400ms linear infinite;
-}
-
-.rolebox-monitor-skeleton-bar {
-  flex: 1 1 auto;
-  height: 10px;
-  border-radius: var(--rolebox-radius-chip, 6px);
-  background:
-    linear-gradient(
-      90deg,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 0%,
-      var(--rolebox-surface-skeleton-hi, rgba(38, 49, 72, 0.06)) 50%,
-      var(--rolebox-surface-skeleton, rgba(0, 0, 0, 0.04)) 100%
-    );
-  background-size: 200% 100%;
-  animation: rolebox-monitor-shimmer 1400ms linear infinite;
-}
-
-.rolebox-monitor-skeleton-bar-wide {
-  width: 40%;
-  height: 14px;
-}
-
-.rolebox-monitor-skeleton-bar-half {
-  width: 62%;
-  height: 14px;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rolebox-monitor-spinner,
-  .rolebox-monitor-skeleton-icon,
-  .rolebox-monitor-skeleton-bar {
-    animation: none;
-  }
-  .rolebox-monitor-spinner {
-    display: none;
-  }
   .rolebox-monitor-chip,
   .rolebox-monitor-refresh,
   .rolebox-monitor-retry,
@@ -1492,7 +1392,6 @@ export const monitorClass = {
   liveLabel: "rolebox-monitor-live-label",
   liveTime: "rolebox-monitor-live-time",
   refresh: "rolebox-monitor-refresh",
-  spinner: "rolebox-monitor-spinner",
   status: "rolebox-monitor-status",
   statusError: "rolebox-monitor-status-error",
   body: "rolebox-monitor-body",
@@ -1594,13 +1493,6 @@ export const monitorClass = {
   emptyTitle: "rolebox-monitor-empty-title",
   emptyHint: "rolebox-monitor-empty-hint",
   loading: "rolebox-monitor-loading",
-  skeleton: "rolebox-monitor-skeleton",
-  skeletonCard: "rolebox-monitor-skeleton-card",
-  skeletonRow: "rolebox-monitor-skeleton-row",
-  skeletonIcon: "rolebox-monitor-skeleton-icon",
-  skeletonBar: "rolebox-monitor-skeleton-bar",
-  skeletonBarWide: "rolebox-monitor-skeleton-bar-wide",
-  skeletonBarHalf: "rolebox-monitor-skeleton-bar-half",
   more: "rolebox-monitor-more",
 } as const;
 
