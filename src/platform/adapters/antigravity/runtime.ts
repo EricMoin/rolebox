@@ -55,6 +55,7 @@ export function createAntigravityRuntime(options: AntigravityRuntimeOptions) {
     roles: options.roles,
     sessions,
     env: options.env,
+    pollIntervalMs: options.pollIntervalMs,
   });
 
   const browseManager = options.browseUse === true

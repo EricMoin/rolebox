@@ -387,5 +387,167 @@ describe("Antigravity lifecycle hook handler", () => {
     );
     expect(otherMcp).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "role_switch")).toBeNull();
+
+    // Denied rolebox MCP calls MUST NOT enqueue pending attribution, and PostToolUse clears stale entries.
+    expect(store.consumePendingToolCall(workspaceDir, "browse_open")).toBeNull();
+    await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
+        },
+      },
+      { stateStore: store, loadRoles },
+    );
+    await handleAntigravityHook(
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
+        },
+        error: "cancelled",
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(store.consumePendingToolCall(workspaceDir, "graph_status")).toBeNull();
+  });
+
+  it("guards worker Stop terminal recording against intermediate/duplicate Stops and fails closed on expired launch tokens", async () => {
+    mkdirSync(join(workspaceDir, ".rolebox"), { recursive: true });
+    writeFileSync(
+      join(workspaceDir, ".rolebox", "config.json"),
+      JSON.stringify({ defaultRole: "reviewer" }),
+      "utf-8",
+    );
+
+    // 1. Expired launch token fails closed: defaultRole cannot hijack it, PreInvocation terminates, PreToolUse denies.
+    const expiredToken = store.registerWorkerLaunch(
+      "builder",
+      workspaceDir,
+      1,
+      Date.now() - 10_000,
+      { graphId: "g-exp", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
+    );
+    await handleAntigravityHook(
+      {
+        hookEventName: "SessionStart",
+        conversationId: "conv-expired-worker",
+        cwd: workspaceDir,
+        lastUserInput: `${formatWorkerLaunchMarker(expiredToken)}\nDo work.`,
+      },
+      { stateStore: store, loadRoles },
+    );
+    const expiredState = store.read("conv-expired-worker");
+    expect(expiredState?.isWorker).toBe(true);
+    expect(expiredState?.activeRoleId).toBeNull();
+    expect(expiredState?.launchRejectedReason).toContain("expired");
+
+    const preInvRejected = await handleAntigravityHook(
+      { hookEventName: "PreInvocation", conversationId: "conv-expired-worker", cwd: workspaceDir },
+      { stateStore: store, loadRoles },
+    );
+    expect(preInvRejected).toMatchObject({ terminationBehavior: "terminate" });
+
+    const preToolRejected = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-expired-worker",
+        cwd: workspaceDir,
+        toolCall: { name: "read_file" },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(preToolRejected).toMatchObject({ decision: "deny" });
+
+    // 2. Intermediate Stops (pendingContinuation, continuationActive: true, fullyIdle: false) do not record terminal.
+    const validToken = store.registerWorkerLaunch(
+      "builder",
+      workspaceDir,
+      60_000,
+      Date.now(),
+      { graphId: "g-stop", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
+    );
+    await handleAntigravityHook(
+      {
+        hookEventName: "SessionStart",
+        conversationId: "conv-stop-worker",
+        cwd: workspaceDir,
+        lastUserInput: `${formatWorkerLaunchMarker(validToken)}\nWork.`,
+      },
+      { stateStore: store, loadRoles },
+    );
+    store.update("conv-stop-worker", { pendingContinuation: "Keep going" });
+
+    const contOut = await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop-worker",
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(contOut).toEqual({ decision: "continue", reason: "Keep going" });
+    expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
+
+    // continuationActive: true guard must not prematurely finalize.
+    await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop-worker",
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: true,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
+
+    // fullyIdle: false must not prematurely finalize.
+    await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop-worker",
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: false,
+        continuationActive: false,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
+
+    // Final normal Stop records completed once; duplicate Stop is idempotent.
+    await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop-worker",
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        continuationActive: false,
+      },
+      { stateStore: store, loadRoles },
+    );
+    const recorded = store.readWorkerTerminal("g-stop", "n1#1");
+    expect(recorded).toMatchObject({ outcome: "completed", conversationId: "conv-stop-worker" });
+
+    await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop-worker",
+        terminationReason: "ERROR",
+        error: "late duplicate stop",
+        fullyIdle: true,
+        continuationActive: false,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(store.readWorkerTerminal("g-stop", "n1#1")?.outcome).toBe("completed");
   });
 });

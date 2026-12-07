@@ -269,7 +269,7 @@ export function buildAntigravityPluginRules(): string {
     "",
     "- Use `load_role_skill`, `load_reference`, `reference_search`, and `asset_*` to inspect role-scoped skills and references.",
     "- Use `memory_write`, `memory_recall`, `memory_list`, `memory_read`, and `memory_update` for persistent project and cross-project role memories.",
-    "- Use `graph_declare`, `graph_wait`, `graph_status`, `graph_audit`, and `graph_control` for declared multi-agent graphs. Private nested role children (`<parent>--<child>`) are scoped graph targets for their owning role only.",
+    "- Use `graph_declare`, `graph_wait`, `graph_status`, `graph_audit`, and `graph_control` for declared multi-agent graphs. Private nested role children (`<parent>--<child>`) are scoped graph targets for their owning role only. When a graph response includes `pending_subagent_dispatches`, launch each entry with Antigravity's native `define_subagent` (if present) and `invoke_subagent` tools so workers settle outcomes via `graph_submit_outcome`.",
     "",
   ].join("\n");
 }

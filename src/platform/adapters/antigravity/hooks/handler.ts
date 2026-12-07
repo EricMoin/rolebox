@@ -31,12 +31,88 @@ import {
 } from "../tool-policy.ts";
 import { AntigravitySessionStateStore } from "./state.ts";
 
-/** One-shot worker launch marker embedded in `CreateConversation` worker prompts. */
+/** One-shot worker launch marker embedded in worker launch prompts. */
 export const WORKER_LAUNCH_MARKER_RE = /<!--\s*rolebox-worker-launch:([a-f0-9-]+)\s*-->/i;
 
-/** Format the single-use worker launch marker comment for `CreateConversation`. */
+/** Format the single-use worker launch marker comment for worker prompts. */
 export function formatWorkerLaunchMarker(token: string): string {
   return `<!-- rolebox-worker-launch:${token} -->`;
+}
+
+function extractWorkerLaunchTokensFromInvokeSubagent(args?: Record<string, unknown>): string[] {
+  if (!args) return [];
+  const prompts: string[] = [];
+  if (typeof args.Prompt === "string") prompts.push(args.Prompt);
+  if (typeof args.prompt === "string") prompts.push(args.prompt);
+  if (Array.isArray(args.Subagents)) {
+    for (const item of args.Subagents) {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.Prompt === "string") prompts.push(rec.Prompt);
+        if (typeof rec.prompt === "string") prompts.push(rec.prompt);
+      }
+    }
+  }
+  const tokens: string[] = [];
+  for (const text of prompts) {
+    const match = WORKER_LAUNCH_MARKER_RE.exec(text);
+    if (match?.[1]) tokens.push(match[1]);
+  }
+  return tokens;
+}
+
+/**
+ * Correlate a newly launched graph worker conversation via its one-shot host
+ * launch token (works across both `ConversationService` and host-driven
+ * `invoke_subagent` launches) and record the host-trusted confirmation.
+ *
+ * Fails closed when a launch marker is present but expired or invalid: marks
+ * the conversation as a rejected worker so `defaultRole` cannot hijack it and
+ * `PreToolUse` denies tool calls rather than falling back to unrestricted mode.
+ */
+function correlatePendingWorkerLaunch(
+  store: AntigravitySessionStateStore,
+  conversationId: string,
+  workspaceDir: string,
+  input: AntigravityHookInput,
+): "matched" | "rejected" | "none" {
+  if (typeof input.lastUserInput !== "string") return "none";
+  const launchMatch = WORKER_LAUNCH_MARKER_RE.exec(input.lastUserInput);
+  if (!launchMatch?.[1]) return "none";
+  const result = store.consumeWorkerLaunchResult(launchMatch[1]);
+  if (result.kind === "matched") {
+    store.update(conversationId, {
+      activeRoleId: result.roleId,
+      injectedRoleId: result.roleId,
+      isWorker: true,
+      workspaceDir: result.workspaceDir,
+      launchRejectedReason: undefined,
+      ...(result.workerGraph ? { workerGraph: result.workerGraph } : {}),
+    });
+
+    if (result.workerGraph) {
+      store.recordConfirmedWorker({
+        ...result.workerGraph,
+        conversationId,
+        workspaceDir: result.workspaceDir,
+        confirmedAt: Date.now(),
+      });
+    }
+    return "matched";
+  }
+
+  const reason =
+    result.kind === "expired"
+      ? `Antigravity graph worker launch token for role '${result.roleId}' has expired; refusing unauthenticated worker execution.`
+      : "Antigravity graph worker launch token is invalid or already consumed; refusing unauthenticated worker execution.";
+  store.update(conversationId, {
+    activeRoleId: null,
+    injectedRoleId: null,
+    isWorker: true,
+    workspaceDir: result.kind === "expired" ? result.workspaceDir : workspaceDir,
+    launchRejectedReason: reason,
+  });
+  return "rejected";
 }
 
 // ── Wire Shapes (Antigravity protojson camelCase) ────────────────────────────
@@ -280,22 +356,10 @@ export async function handleAntigravityHook(
     case "SessionStart": {
       recordHookMetadataIfChanged(store, conversationId, workspaceDir, input);
 
-      // Correlate a graph worker even if SessionStart fires before
-      // CreateConversation returns the worker's conversationId.
-      if (typeof input.lastUserInput === "string") {
-        const launchMatch = WORKER_LAUNCH_MARKER_RE.exec(input.lastUserInput);
-        if (launchMatch?.[1]) {
-          const pendingWorker = store.consumeWorkerLaunch(launchMatch[1]);
-          if (pendingWorker) {
-            store.update(conversationId, {
-              activeRoleId: pendingWorker.roleId,
-              injectedRoleId: pendingWorker.roleId,
-              isWorker: true,
-              workspaceDir: pendingWorker.workspaceDir,
-            });
-            return {};
-          }
-        }
+      // Correlate a graph worker launched via CreateConversation or host-driven
+      // invoke_subagent before defaultRole activation can hijack it.
+      if (correlatePendingWorkerLaunch(store, conversationId, workspaceDir, input) !== "none") {
+        return {};
       }
 
       const existing = store.read(conversationId);
@@ -340,7 +404,20 @@ export async function handleAntigravityHook(
 
     case "PreInvocation": {
       recordHookMetadataIfChanged(store, conversationId, workspaceDir, input);
+      const existing = store.read(conversationId);
+      if (
+        !existing?.isWorker &&
+        correlatePendingWorkerLaunch(store, conversationId, workspaceDir, input) !== "none"
+      ) {
+        return {};
+      }
       const state = store.read(conversationId);
+      if (state?.launchRejectedReason) {
+        return {
+          injectSteps: [{ errorMessage: { userMessage: state.launchRejectedReason } }],
+          terminationBehavior: "terminate",
+        };
+      }
       if (!state?.isWorker) {
         store.recordWorkspaceConversation(workspaceDir, conversationId);
       }
@@ -371,24 +448,40 @@ export async function handleAntigravityHook(
         return PRE_TOOL_ALLOW;
       }
 
-      const state = store.read(conversationId);
+      let state = store.read(conversationId);
+      if (
+        !state?.isWorker &&
+        correlatePendingWorkerLaunch(store, conversationId, workspaceDir, input) !== "none"
+      ) {
+        state = store.read(conversationId);
+      }
+      if (state?.launchRejectedReason) {
+        return {
+          decision: "deny",
+          reason: state.launchRejectedReason,
+        };
+      }
       const effectiveWorkspaceDir = state?.workspaceDir ?? workspaceDir;
       const target = resolvePreToolTarget(toolCall);
 
-      // Bridge host-trusted conversationId to the shared stdio MCP server for
-      // rolebox MCP tool calls before enforcing role policies.
-      if (target.isRoleboxMcp) {
-        store.recordPendingToolCall(effectiveWorkspaceDir, target.normalized, conversationId);
-      }
+      const allowWithBridge = (): AntigravityHookOutput => {
+        // Bridge host-trusted conversationId to the shared stdio MCP server
+        // ONLY for permitted rolebox MCP calls so denied calls never pollute
+        // the pending-call attribution queue.
+        if (target.isRoleboxMcp) {
+          store.recordPendingToolCall(effectiveWorkspaceDir, target.normalized, conversationId);
+        }
+        return PRE_TOOL_ALLOW;
+      };
 
-      if (!state?.activeRoleId) return PRE_TOOL_ALLOW;
-      if (POLICY_EXEMPT_TOOLS.has(target.normalized)) return PRE_TOOL_ALLOW;
+      if (!state?.activeRoleId) return allowWithBridge();
+      if (POLICY_EXEMPT_TOOLS.has(target.normalized)) return allowWithBridge();
 
       const roles = await loadRoles(effectiveWorkspaceDir);
       if (antigravityRoleToolAllowed(roles, state.activeRoleId, target.policyName)) {
         // Antigravity requires an explicit decision on PreToolUse; "allow"
         // delegates to the next hook or Antigravity's default permission policy.
-        return PRE_TOOL_ALLOW;
+        return allowWithBridge();
       }
 
       return {
@@ -399,6 +492,17 @@ export async function handleAntigravityHook(
 
     case "PostToolUse": {
       recordHookMetadataIfChanged(store, conversationId, workspaceDir, input);
+      if (input.toolCall?.name === "invoke_subagent" && !input.error?.trim()) {
+        for (const token of extractWorkerLaunchTokensFromInvokeSubagent(input.toolCall.args)) {
+          store.markWorkerLaunchDispatched(token);
+        }
+      }
+      if (input.toolCall && typeof input.toolCall.name === "string" && input.toolCall.name.length > 0) {
+        const target = resolvePreToolTarget(input.toolCall);
+        if (target.isRoleboxMcp) {
+          store.clearPendingToolCall(conversationId, target.normalized);
+        }
+      }
       return {};
     }
 
@@ -407,18 +511,47 @@ export async function handleAntigravityHook(
     }
 
     case "Stop": {
-      if (input.continuationActive === true) return {};
-      if (input.terminationReason && input.terminationReason !== "NO_TOOL_CALL") return {};
-
       const state = store.read(conversationId);
-      if (!state?.pendingContinuation) return {};
+      const errorText = input.error?.trim() ?? "";
+      const terminationReason = input.terminationReason?.trim() ?? "";
+      const isNormalStop = !errorText && (!terminationReason || terminationReason === "NO_TOOL_CALL");
 
-      const reason = state.pendingContinuation;
-      store.update(conversationId, { pendingContinuation: undefined });
-      return {
-        decision: "continue",
-        reason,
-      };
+      // 1. If a one-shot continuation is queued on a normal non-continuing stop,
+      //    continue execution instead of treating this as a terminal stop.
+      if (isNormalStop && input.continuationActive !== true && state?.pendingContinuation) {
+        const reason = state.pendingContinuation;
+        store.update(conversationId, { pendingContinuation: undefined });
+        return {
+          decision: "continue",
+          reason,
+        };
+      }
+
+      // 2. Intermediate / guarded stops (background work still running or
+      //    continuation loop-guard stop) must not prematurely finalize a worker.
+      if (isNormalStop && (input.continuationActive === true || input.fullyIdle === false)) {
+        return {};
+      }
+
+      // 3. Final stop: record worker terminal state at most once (idempotent).
+      if (state?.isWorker && state.workerGraph && !state.workerStopped) {
+        const { graphId, nodeId, attemptId } = state.workerGraph;
+        if (!store.readWorkerTerminal(graphId, attemptId)) {
+          const reason = errorText || terminationReason || "STOP";
+          store.recordWorkerTerminal({
+            graphId,
+            nodeId,
+            attemptId,
+            conversationId,
+            outcome: isNormalStop ? "completed" : "failed",
+            reason,
+            stoppedAt: Date.now(),
+          });
+        }
+        store.update(conversationId, { workerStopped: true });
+      }
+
+      return {};
     }
 
     default:

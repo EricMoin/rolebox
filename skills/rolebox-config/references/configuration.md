@@ -174,9 +174,12 @@ state under `<rolebox-data-home>/antigravity/sessions/`. `SessionStart` activate
 `{"decision": "allow"}` for permitted calls (delegating to the next hook or Antigravity's
 default permission policy without auto-approving prompts).
 
-Session inspection and `graph_declare` workers use Antigravity's local Connect endpoint
-(`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`) plus local `transcript.jsonl` files.
-`session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
+Declared graphs (`graph_declare`) work without LS credentials via host-driven native subagent
+dispatches (`pending_subagent_dispatches` launched with `define_subagent` + `invoke_subagent`),
+and automatically use `ConversationService` when `ANTIGRAVITY_LS_ADDRESS` and
+`ANTIGRAVITY_CSRF_TOKEN` are present. Session inspection (`session_list`, `session_info`,
+`session_status`) uses `ConversationService` when configured plus local `transcript.jsonl`
+files. `session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
 
 ### Codex native agents and session execution
 

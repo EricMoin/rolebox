@@ -113,10 +113,15 @@ per-conversation state store under `<rolebox-data-dir>/antigravity/sessions/`:
   `{"decision": "deny", "reason": "..."}`; permitted calls return
   `{"decision": "allow"}` so execution delegates to the next hook or
   Antigravity's default permission gates without auto-approving prompts.
-- **`PostToolUse`**: updates conversation metadata only when changed so
-  transcript reads stay fresh without redundant disk writes.
-- **`Stop`**: honors a one-shot pending continuation only when
-  `continuationActive` is `false` and `terminationReason` is `NO_TOOL_CALL`.
+- **`PostToolUse`**: updates conversation metadata only when changed, marks
+  host-driven `invoke_subagent` launch tokens as dispatched so `graph_wait` does
+  not re-surface already-launched workers, and clears unconsumed pending MCP
+  attribution entries.
+- **`Stop`**: honors a one-shot pending continuation first when
+  `continuationActive` is `false` and `terminationReason` is `NO_TOOL_CALL`;
+  otherwise, on final stops (skipping intermediate `continuationActive: true`
+  and `fullyIdle: false` stops), records an idempotent terminal state for bound
+  graph workers.
 
 Use `role_list`, `role_current`, and `role_switch` in any conversation to
 inspect installed roles, activate a role, or clear the active role.
@@ -132,25 +137,40 @@ It registers 33 base tools — the 30 Codex-equivalent base tools plus `role_lis
 
 ## Sessions and graph execution
 
+- **Host-driven graph subagents (default)**: when `ANTIGRAVITY_LS_ADDRESS` and
+  `ANTIGRAVITY_CSRF_TOKEN` are absent in the MCP server environment (the normal
+  Antigravity plugin setup), `graph_declare`, `graph_status`, `graph_control`,
+  and `graph_wait` return `pending_subagent_dispatches` containing exact
+  `define_subagent` (for private nested child roles) and `invoke_subagent`
+  arguments. Lifecycle hooks consume each single-use launch marker to bind the
+  worker's host-trusted `conversationId`, track `invoke_subagent` dispatch on
+  `PostToolUse`, and record `Stop` terminal status so workers authenticate
+  `graph_submit_outcome` and multi-wave DAGs advance without LS credentials.
 - **ConversationService**: `session_list`, `session_info`, `session_status`,
-  and `graph_declare` workers call Antigravity's local Connect endpoint at
-  `http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/<Method>`
-  using `ANTIGRAVITY_CSRF_TOKEN`. When those environment variables are absent,
-  standalone tools (`hashline_*`, `memory_*`, `web_*`, `role_*`, `asset_*`,
-  `computer_*`, `browse_*`) continue working normally while `graph_declare`
-  fails explicitly with an actionable error.
+  and (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set)
+  direct `graph_declare` worker creation call Antigravity's local Connect
+  endpoint at `http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/<Method>`
+  using `ANTIGRAVITY_CSRF_TOKEN`.
 - **Transcripts**: `session_read` and `session_search` read Antigravity's local
   `transcript.jsonl` files from the hook-recorded `transcriptPath` or standard
   `~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript.jsonl`
   paths.
-- **Declared graphs**: `graph_declare` launches worker conversations via
-  `ConversationService/CreateConversation`, confirms each execution, and polls
-  `GetConversation` until `RUN_STATE_IDLE`. Call `graph_wait` to await run
-  completion or attention. Only native tool presentation is supported; node
-  token/cost ceilings are refused because Antigravity does not report measured
-  usage through `ConversationService`.
+- **Declared graphs**: `graph_declare` defaults to host-driven subagent mode
+  (returning `pending_subagent_dispatches` for `define_subagent` +
+  `invoke_subagent` with a 30-minute single-use launch token that fails closed
+  on expiry/replay), or launches worker conversations directly via
+  `ConversationService/CreateConversation` when `ANTIGRAVITY_LS_ADDRESS` and
+  `ANTIGRAVITY_CSRF_TOKEN` are set. Call `graph_wait` to await completion,
+  attention, or downstream `dispatch_required` waves. Only native tool
+  presentation is supported; node token/cost ceilings are refused because
+  Antigravity does not report measured usage.
 - **Known host limits**: Antigravity's `ConversationService` does not expose
   native conversation fork, per-conversation file diff, or abort RPCs, so
   `session_fork` returns null, `session_diff` reports no diffs, and
-  `graph_control` cancellation reports `unsupported` for running worker
-  conversations.
+  `graph_control` cancellation reports `unsupported` for running workers (use
+  native `manage_subagents` to cancel host-driven subagents; node `timeout_ms`
+  marks ledger timeout without cancelling the subagent). In host-driven mode,
+  already-confirmed workers recover across an MCP server restart via durable
+  confirmation/`Stop` files, while unconfirmed pending dispatches lost across a
+  restart surface `status: "attention"` / `unrecoverable_dispatches` for
+  explicit `graph_control` retry.

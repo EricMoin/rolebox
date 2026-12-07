@@ -55,6 +55,12 @@ export { AntigravitySessionStateStore } from "./hooks/state.ts";
 export type {
   AntigravitySessionState,
   AntigravitySessionStoreOptions,
+  AntigravityWorkerGraphBinding,
+  AntigravityConfirmedWorker,
+  AntigravityWorkerTerminal,
+  WorkerLaunchInspection,
+  ConsumeWorkerLaunchResult,
+  ConsumePendingToolCallOptions,
 } from "./hooks/state.ts";
 
 export {
@@ -94,7 +100,14 @@ export { AntigravitySessionAdapter } from "./session.ts";
 export type { AntigravitySessionOptions } from "./session.ts";
 
 export { AntigravityGraphHost } from "./graph/graph-host.ts";
-export type { AntigravityGraphHostOptions } from "./graph/graph-host.ts";
+export type {
+  AntigravityGraphHostOptions,
+  AntigravitySubagentDispatch,
+  AntigravityDefineSubagentSpec,
+  AntigravityInvokeSubagentSpec,
+  AntigravitySubagentModel,
+  AntigravityUnrecoverableDispatch,
+} from "./graph/graph-host.ts";
 
 export { createAntigravityRoleTools } from "./role-tools.ts";
 

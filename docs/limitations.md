@@ -88,9 +88,17 @@ The Antigravity plugin runtime registers 33 base tools (plus gated `computer_*` 
 
 - `ConversationService` does not expose native fork, per-conversation diff, or abort RPCs:
   `session_fork` returns null, `session_diff` reports no diffs, and `graph_control` cancellation
-  reports `unsupported` for running worker conversations.
-- Session listing/status and declared-graph worker launches require `ANTIGRAVITY_LS_ADDRESS`
-  and `ANTIGRAVITY_CSRF_TOKEN` in the MCP process environment.
+  reports `unsupported` for running workers. In host-driven subagent mode, neither `graph_control`
+  nor node `timeout_ms` cancels the native Antigravity subagent — use Antigravity's native
+  `manage_subagents` to cancel stuck subagents.
+- Session listing/status (`session_list`, `session_info`, `session_status`) uses
+  `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` when present; `graph_declare` works
+  without them via host-driven native `define_subagent` + `invoke_subagent` dispatches.
+- Host-driven graph workers rely on `graph_submit_outcome` or the worker `Stop` hook for terminal
+  observation (set node `budget.timeout_ms` to guard against lost `Stop` hooks). Across an MCP
+  server restart, confirmed workers still settle via durable hook records, while unconfirmed
+  in-memory pending dispatches cannot be reconstructed and surface `status: "attention"` /
+  `unrecoverable_dispatches` for explicit `graph_control` retry.
 - Node token/cost ceilings (`max_input_tokens`, `max_output_tokens`, `max_cost_usd`) and
   non-native `toolPresentation` modes (`discover`, `code`) are refused; execution-count
   budgets and `timeout_ms` remain supported.

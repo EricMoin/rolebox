@@ -234,11 +234,18 @@ minutes and can be set at creation with `idle_timeout_ms`.
 
 Antigravity installs native command lifecycle hooks (`SessionStart`, `PreInvocation`,
 `PreToolUse`, `PostToolUse`, `Stop`) via `<antigravity-config>/plugins/rolebox/hooks.json`.
-`SessionStart` activates project `defaultRole`, `PreInvocation` injects prompts after
-`role_switch`, `PreToolUse` enforces active role denials (returning `{"decision": "allow"}`
-on permitted calls so Antigravity's default permission prompts remain unchanged), `PostToolUse` updates transcript
-metadata, and `Stop` checks one-shot pending continuations when `continuationActive` is false.
-PluginCore hot reload, extensions, recovery engine, and TUI are not installed on Antigravity.
+`SessionStart`, `PreInvocation`, and `PreToolUse` correlate graph worker conversations via
+single-use `<!-- rolebox-worker-launch:<token> -->` markers (30-minute default TTL for
+host-driven dispatches) and fail closed — blocking `defaultRole` takeover and denying tools
+— if a marker is expired or invalid. `SessionStart` otherwise activates project `defaultRole`,
+`PreInvocation` injects prompts after `role_switch`, `PreToolUse` enforces active role denials
+(recording pending MCP call attribution only on permitted calls and returning
+`{"decision": "allow"}` so Antigravity's default permission prompts remain unchanged),
+`PostToolUse` updates transcript metadata, marks `invoke_subagent` worker launch tokens as
+dispatched, and cleans up unconsumed pending MCP call entries, and `Stop` handles one-shot
+pending continuations before recording idempotent worker terminal states only on final stops
+(skipping `continuationActive: true` and `fullyIdle: false` intermediate stops). PluginCore
+hot reload, extensions, recovery engine, and TUI are not installed on Antigravity.
 
 Codex's app-server adapter observes events only for managed worker threads. It does
 not install rolebox's `chat.message`, native tool-interception or idle hooks into

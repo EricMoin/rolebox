@@ -206,13 +206,38 @@ Antigravity registers `graph_declare`, `graph_submit_outcome`, `graph_wait`, `gr
 private children of the active role are valid node targets; deeper private descendants have no
 recursive dispatch path.
 
-`graph_declare` requires `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` so worker
-conversations can launch via `ConversationService/CreateConversation`. Workers poll
-`GetConversation` until `RUN_STATE_IDLE` and settle explicit outcomes with
-`graph_submit_outcome`. Use `graph_wait` to await run completion or attention. Only native tool
-presentation is supported; node token/cost ceilings are refused (execution-count budgets and
-`timeout_ms` are supported). Because `ConversationService` has no abort RPC, `graph_control`
-cancellation reports `unsupported` for already-running worker conversations.
+Graph execution supports two automatic delivery modes:
+
+- **Host-driven subagent mode** (default when `ANTIGRAVITY_LS_ADDRESS` and
+  `ANTIGRAVITY_CSRF_TOKEN` are absent in the MCP server environment): `graph_declare`,
+  `graph_status`, `graph_control`, and `graph_wait` return `pending_subagent_dispatches` (only to
+  the declaring conversation, authenticated strictly via `_meta.conversationId`, env, or an
+  unambiguous `PreToolUse` bridge — never via latest-conversation fallback) containing exact
+  `define_subagent` (for private child roles) and `invoke_subagent` arguments with a single-use
+  launch marker (30-minute default TTL). Antigravity's lifecycle hooks (`SessionStart`,
+  `PreInvocation`, `PreToolUse`) consume the marker to bind the worker's host-trusted
+  `conversationId` (and fail closed if expired/invalid), `PostToolUse` marks `invoke_subagent`
+  launches as dispatched (monotonically preventing duplicate re-surface), and `Stop` records
+  worker completion or failure only on final stops (skipping intermediate `continuationActive` /
+  `fullyIdle: false` stops). Workers settle explicit outcomes with `graph_submit_outcome`; when
+  downstream waves become ready, `graph_wait` returns `status: "dispatch_required"` with the next
+  wave's `pending_subagent_dispatches`. If a launch token expires before confirmation, the attempt
+  is timed out in the ledger and evicted rather than re-surfaced.
+- **ConversationService mode** (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are
+  present): worker conversations launch directly via `ConversationService/CreateConversation`,
+  poll `GetConversation` until `RUN_STATE_IDLE`, and settle outcomes with `graph_submit_outcome`.
+
+Only native tool presentation is supported; node token/cost ceilings are refused
+(execution-count budgets and `timeout_ms` are supported). Host-driven mode relies on
+`graph_submit_outcome` or the worker's `Stop` hook for terminal observation, so setting node
+`budget.timeout_ms` is recommended to avoid indefinitely in-flight attempts if a `Stop` hook is
+dropped; note that `timeout_ms` and `graph_control` cancellation record ledger decisions without
+cancelling the running native subagent (use Antigravity's native `manage_subagents` to cancel
+host-driven subagents, and `ConversationService` has no abort RPC). Across an MCP server restart
+in host-driven mode, already-confirmed workers can still settle via `graph_submit_outcome` or
+durable `Stop` terminal records, whereas unconfirmed pending dispatches whose in-memory payloads
+were lost cannot be reconstructed and surface as `status: "attention"` /
+`unrecoverable_dispatches` (recover with `graph_control` retry or a new graph declaration).
 
 ### Codex execution
 

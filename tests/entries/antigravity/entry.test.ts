@@ -468,4 +468,307 @@ describe("Antigravity MCP server entry", () => {
       server.close();
     }
   });
+
+  it("executes host-driven subagent graphs end-to-end over shared stdio MCP without LS credentials", async () => {
+    const leadDir = join(workspaceDir, "rolebox", "lead");
+    const childDir = join(leadDir, "subagents", "worker");
+    mkdirSync(childDir, { recursive: true });
+    writeFileSync(
+      join(leadDir, "role.yaml"),
+      "name: Lead\ndescription: Coordinates.\nprompt: Coordinate.\nmodel: pro\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(childDir, "role.yaml"),
+      "name: Worker\ndescription: Executes.\nprompt: Execute.\nmodel: flash\n",
+      "utf-8",
+    );
+
+    const output = new PassThrough();
+    const responses: Array<Record<string, unknown>> = [];
+    output.setEncoding("utf-8");
+    output.on("data", (chunk: string) => {
+      for (const line of chunk.split("\n")) {
+        if (line.trim()) responses.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const server = await startAntigravityMcpServer({
+      directory: workspaceDir,
+      output,
+      computerUse: false,
+      browseUse: false,
+      stateStore,
+      pollIntervalMs: 20,
+      // Neither ANTIGRAVITY_LS_ADDRESS nor ANTIGRAVITY_CSRF_TOKEN is present.
+      env: {},
+    });
+
+    try {
+      // Parent session activates "lead".
+      await handleAntigravityHook(
+        { hookEventName: "SessionStart", conversationId: "parent-host-mcp", cwd: workspaceDir },
+        { stateStore },
+      );
+      stateStore.update("parent-host-mcp", { activeRoleId: "lead", injectedRoleId: "lead", workspaceDir });
+
+      // Parent calls graph_declare via lazy call_mcp_tool (PreToolUse unwraps ToolName).
+      const preDeclare = await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "parent-host-mcp",
+          cwd: workspaceDir,
+          toolCall: {
+            name: "call_mcp_tool",
+            args: { ServerName: "rolebox_rolebox", ToolName: "graph_declare", Arguments: {} },
+          },
+        },
+        { stateStore },
+      );
+      expect(preDeclare).toEqual({ decision: "allow" });
+
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "graph_declare",
+            arguments: {
+              declaration: {
+                version: 3,
+                name: "host-driven-mcp-graph",
+                nodes: [
+                  {
+                    id: "step1",
+                    agent: "lead--worker",
+                    prompt: "Run check",
+                    outcomes: [{ id: "done" }],
+                    completion: { mode: "explicit" },
+                  },
+                ],
+                edges: [],
+              },
+            },
+          },
+        }),
+      );
+
+      const declareText = (responses.at(-1)?.result as { content: Array<{ text: string }> }).content[0]!.text;
+      const declared = JSON.parse(declareText) as {
+        execution_mode: string;
+        pending_subagent_dispatches: Array<{
+          invoke_subagent: { Prompt: string };
+          define_subagent?: { Name: string };
+        }>;
+      };
+      expect(declared.execution_mode).toBe("antigravity_subagent");
+      expect(declared.pending_subagent_dispatches).toHaveLength(1);
+      const workerPrompt = declared.pending_subagent_dispatches[0]!.invoke_subagent.Prompt;
+      const credMatch = /credential:\s*(\S+)/.exec(workerPrompt);
+      expect(credMatch?.[1]).toBeTruthy();
+
+      // Worker subagent starts and calls graph_submit_outcome via lazy call_mcp_tool.
+      await handleAntigravityHook(
+        {
+          hookEventName: "SessionStart",
+          conversationId: "worker-subagent-mcp-1",
+          cwd: workspaceDir,
+          lastUserInput: workerPrompt,
+        },
+        { stateStore },
+      );
+      const preSubmit = await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "worker-subagent-mcp-1",
+          cwd: workspaceDir,
+          toolCall: {
+            name: "call_mcp_tool",
+            args: { ServerName: "rolebox_rolebox", ToolName: "graph_submit_outcome", Arguments: {} },
+          },
+        },
+        { stateStore },
+      );
+      expect(preSubmit).toEqual({ decision: "allow" });
+
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "graph_submit_outcome",
+            arguments: {
+              graph_id: "host-driven-mcp-graph",
+              node_id: "step1",
+              outcome_id: "done",
+              credential: credMatch![1],
+              data: { ok: true },
+            },
+          },
+        }),
+      );
+      const submitRes = responses.at(-1)?.result as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(submitRes.isError).toBeUndefined();
+      expect(JSON.parse(submitRes.content[0]!.text).decision).toBe("accepted");
+
+      // Parent calls graph_wait -> status: "complete".
+      await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "parent-host-mcp",
+          cwd: workspaceDir,
+          toolCall: {
+            name: "call_mcp_tool",
+            args: { ServerName: "rolebox_rolebox", ToolName: "graph_wait", Arguments: {} },
+          },
+        },
+        { stateStore },
+      );
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "graph_wait",
+            arguments: { graph_id: "host-driven-mcp-graph", timeout_ms: 2000 },
+          },
+        }),
+      );
+      const waitText = (responses.at(-1)?.result as { content: Array<{ text: string }> }).content[0]!.text;
+      expect(JSON.parse(waitText).status).toBe("complete");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("fails closed on unattributed or ambiguous graph_status calls so pending credentials never leak", async () => {
+    const leadDir = join(workspaceDir, "rolebox", "lead");
+    const childDir = join(leadDir, "subagents", "worker");
+    mkdirSync(childDir, { recursive: true });
+    writeFileSync(
+      join(leadDir, "role.yaml"),
+      "name: Lead\ndescription: Coordinates.\nprompt: Coordinate.\nmodel: pro\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(childDir, "role.yaml"),
+      "name: Worker\ndescription: Executes.\nprompt: Execute.\nmodel: flash\n",
+      "utf-8",
+    );
+
+    const output = new PassThrough();
+    const responses: Array<Record<string, unknown>> = [];
+    output.setEncoding("utf-8");
+    output.on("data", (chunk: string) => {
+      for (const line of chunk.split("\n")) {
+        if (line.trim()) responses.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const server = await startAntigravityMcpServer({
+      directory: workspaceDir,
+      output,
+      computerUse: false,
+      browseUse: false,
+      stateStore,
+      pollIntervalMs: 20,
+      env: {},
+    });
+
+    try {
+      await handleAntigravityHook(
+        { hookEventName: "SessionStart", conversationId: "owner-conv", cwd: workspaceDir },
+        { stateStore },
+      );
+      stateStore.update("owner-conv", { activeRoleId: "lead", injectedRoleId: "lead", workspaceDir });
+
+      // Owner declares graph via bridged PreToolUse.
+      await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "owner-conv",
+          cwd: workspaceDir,
+          toolCall: {
+            name: "call_mcp_tool",
+            args: { ServerName: "rolebox_rolebox", ToolName: "graph_declare", Arguments: {} },
+          },
+        },
+        { stateStore },
+      );
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "graph_declare",
+            arguments: {
+              declaration: {
+                version: 3,
+                name: "secret-cred-graph",
+                nodes: [
+                  {
+                    id: "step1",
+                    agent: "lead--worker",
+                    prompt: "Secret work",
+                    outcomes: [{ id: "done" }],
+                    completion: { mode: "explicit" },
+                  },
+                ],
+                edges: [],
+              },
+            },
+          },
+        }),
+      );
+
+      // 1. Unattributed graph_status (no _meta and no PreToolUse bridge) MUST NOT fall back to owner-conv!
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "graph_status",
+            arguments: { graph_id: "secret-cred-graph", format: "json" },
+          },
+        }),
+      );
+      const unattributedText = (
+        responses.at(-1)?.result as { content: Array<{ text: string }> }
+      ).content[0]!.text;
+      expect(unattributedText).not.toContain("pending_subagent_dispatches");
+      expect(unattributedText).not.toContain("credential:");
+
+      // 2. Concurrent PreToolUse entries from two distinct conversations MUST fail closed!
+      stateStore.recordPendingToolCall(workspaceDir, "graph_status", "owner-conv");
+      stateStore.recordPendingToolCall(workspaceDir, "graph_status", "other-conv");
+      await server.handleLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "graph_status",
+            arguments: { graph_id: "secret-cred-graph", format: "json" },
+          },
+        }),
+      );
+      const ambiguousText = (
+        responses.at(-1)?.result as { content: Array<{ text: string }> }
+      ).content[0]!.text;
+      expect(ambiguousText).not.toContain("pending_subagent_dispatches");
+      expect(ambiguousText).not.toContain("credential:");
+    } finally {
+      server.close();
+    }
+  });
 });

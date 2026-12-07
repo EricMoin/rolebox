@@ -52,6 +52,22 @@ export const ROLEBOX_SESSION_ID_ENV = "ROLEBOX_SESSION_ID";
 /** Fallback prefix when neither metadata nor environment supplies a conversation ID. */
 export const DEFAULT_ANTIGRAVITY_SESSION_ID = "antigravity";
 
+/**
+ * Graph tools that either return credential-bearing host-driven dispatches or
+ * mutate/authenticate graph execution. These tools require an unambiguous
+ * host-supplied conversation ID (`_meta.conversationId`, env, or an unambiguous
+ * `PreToolUse` bridge) and NEVER fall back to `latestWorkspaceConversation` or
+ * `latestInteractiveConversation`.
+ */
+const STRICT_ATTRIBUTION_TOOLS = new Set([
+  "graph_declare",
+  "graph_submit_outcome",
+  "graph_status",
+  "graph_wait",
+  "graph_control",
+  "graph_audit",
+]);
+
 const log = createSubLogger("antigravity");
 
 /**
@@ -100,8 +116,22 @@ function resolvePackageVersion(): string {
  * Build the MCP `instructions` string matching only the tool families actually
  * registered on this Antigravity server.
  */
-export function buildAntigravityInstructions(tools: Record<string, unknown>): string {
+export function buildAntigravityInstructions(
+  tools: Record<string, unknown>,
+  options: { conversationServiceConfigured?: boolean } = {},
+): string {
   const names = Object.keys(tools);
+  const graphExecutionGuidance = options.conversationServiceConfigured
+    ? "Workers launch as Antigravity conversations via ConversationService and settle explicit outcomes with graph_submit_outcome. " +
+      ("graph_wait" in tools
+        ? "Call graph_wait with the returned graph_id instead of polling graph_status repeatedly; on timeout, call graph_wait again with graph_id and run_id. " +
+          "Continue dependent work only after status=complete, and use graph_control for lifecycle changes."
+        : "Use graph_status to inspect progress and graph_control for lifecycle changes.")
+    : "Graph execution runs in host-driven subagent mode (no ConversationService LS credentials required): " +
+      "graph_declare, graph_status, graph_control, and graph_wait return pending_subagent_dispatches containing exact define_subagent (for private child roles) and invoke_subagent arguments. " +
+      "Launch each ready worker with Antigravity's native define_subagent (when present) and invoke_subagent tools; workers settle outcomes via graph_submit_outcome. " +
+      "Wait for worker notifications (or call graph_wait / graph_status) to collect downstream dispatches (status=dispatch_required) or final outcomes (status=complete), and use graph_control for lifecycle changes.";
+
   return [
     buildComputerContext({ tools: names }),
     buildBrowseContext({ tools: names }),
@@ -117,11 +147,7 @@ export function buildAntigravityInstructions(tools: Record<string, unknown>): st
       ? [
           "## Antigravity rolebox graph execution\n" +
             "Public roles and direct private children of the active role can be targeted in graph_declare. " +
-            "Workers launch as Antigravity conversations via ConversationService and settle explicit outcomes with graph_submit_outcome. " +
-            ("graph_wait" in tools
-              ? "Call graph_wait with the returned graph_id instead of polling graph_status repeatedly; on timeout, call graph_wait again with graph_id and run_id. " +
-                "Continue dependent work only after status=complete, and use graph_control for lifecycle changes."
-              : "Use graph_status to inspect progress and graph_control for lifecycle changes."),
+            graphExecutionGuidance,
         ]
       : []),
   ]
@@ -206,20 +232,26 @@ export async function startAntigravityMcpServer(
     if (supplied !== DEFAULT_ANTIGRAVITY_SESSION_ID) {
       sessionID = supplied;
     } else {
+      const strict = STRICT_ATTRIBUTION_TOOLS.has(info.name);
       // On a shared stdio MCP server where Antigravity does not send per-call
       // `_meta.conversationId`, prefer host-trusted `PreToolUse` pending-call
-      // attribution, then (for non-submission calls) the latest interactive
-      // conversation recorded by hooks in this workspace.
-      const bridged = runtime.sessions.stateStore.consumePendingToolCall(workingDir, info.name);
+      // attribution. Strict graph tools fail closed on ambiguity and never fall
+      // back to latest interactive conversation pointers.
+      const bridged = runtime.sessions.stateStore.consumePendingToolCall(
+        workingDir,
+        info.name,
+        Date.now(),
+        strict ? { failClosedOnAmbiguous: true } : undefined,
+      );
       if (bridged) {
         sessionID = bridged;
-      } else if (info.name !== "graph_submit_outcome") {
+      } else if (!strict) {
         sessionID =
           runtime.sessions.stateStore.latestWorkspaceConversation(workingDir) ??
           runtime.sessions.stateStore.latestInteractiveConversation() ??
           `${supplied}:${connectionId}`;
       } else {
-        sessionID = `${supplied}:${connectionId}`;
+        sessionID = `${supplied}:${connectionId}:unattributed:${randomUUID()}`;
       }
     }
     const agent = runtime.sessions.agentOf(sessionID);
@@ -241,7 +273,9 @@ export async function startAntigravityMcpServer(
     tools,
     sandboxState: false,
     onClose: () => runtime.close(),
-    instructions: buildAntigravityInstructions(tools),
+    instructions: buildAntigravityInstructions(tools, {
+      conversationServiceConfigured: runtime.sessions.client.configured,
+    }),
     serverVersion: resolvePackageVersion(),
     input: options.input,
     output: options.output,

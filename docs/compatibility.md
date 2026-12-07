@@ -19,7 +19,7 @@ Each target has a minimum version, and each minimum is a runtime contract rather
 | [pi](https://pi.dev) | `0.86.0` | the `@earendil-works/pi-coding-agent` peer range |
 | [dsh](https://www.npmjs.com/package/@deepseek-ai/dsh) | `0.2.1-alpha.3` | the subagent contract below |
 | Codex | capability-based; protocol checked against `0.166.0-alpha.5.1` | session tools need app-server; delegation also needs sandbox metadata, exec-server, environment binding and dynamic tools; no Codex npm dependency |
-| [Antigravity](antigravity.md) | plugin + MCP + hooks + `ConversationService` Connect API | native plugin bundle under `~/.gemini/config/plugins/rolebox`; session/graph tools use `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`; no Antigravity npm dependency |
+| [Antigravity](antigravity.md) | plugin + MCP + hooks (plus optional `ConversationService` Connect API) | native plugin bundle under `~/.gemini/config/plugins/rolebox`; `graph_*` runs via host-driven native subagents by default (no LS credentials needed); `session_*` and optional direct worker launch use `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`; no Antigravity npm dependency |
 
 rolebox's manifest also declares the optional `@deepseek-ai/cordis` peer (`4.0.2`), while the
 development dependencies and acceptance tests run against Cordis `4.1.0` with DSH `0.2.2-rc.5`.
