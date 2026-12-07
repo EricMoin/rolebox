@@ -111,7 +111,30 @@ describe("Antigravity lifecycle hook handler", () => {
     expect(second).toEqual({});
   });
 
-  it("enforces PreToolUse denials for native and prefixed MCP tools without overriding native allows", async () => {
+  it("enforces PreToolUse denials for native and prefixed MCP tools and returns decision allow for permitted calls", async () => {
+    // No active role still returns explicit decision: "allow" (omitting decision denies in Antigravity).
+    const noRoleAllow = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-no-role",
+        cwd: workspaceDir,
+        toolCall: { id: "t0", name: "read_file" },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(noRoleAllow).toEqual({ decision: "allow" });
+
+    // Missing conversationId on PreToolUse also degrades to explicit decision: "allow".
+    const missingConvAllow = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        cwd: workspaceDir,
+        toolCall: { id: "t0b", name: "update_focus" },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(missingConvAllow).toEqual({ decision: "allow" });
+
     store.update("conv-3", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
 
     // Native run_command maps to bash: false -> denied.
@@ -138,19 +161,21 @@ describe("Antigravity lifecycle hook handler", () => {
     );
     expect(deniedEdit).toMatchObject({ decision: "deny" });
 
-    // Prefixed MCP tool matching permission.deny wildcard -> denied.
-    const deniedBrowse = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-3",
-        cwd: workspaceDir,
-        toolCall: { id: "t3", name: "mcp_rolebox_browse_open" },
-      },
-      { stateStore: store, loadRoles },
-    );
-    expect(deniedBrowse).toMatchObject({ decision: "deny" });
+    // Prefixed MCP tool matching permission.deny wildcard -> denied (both mcp_rolebox_ and mcp_rolebox_rolebox_).
+    for (const prefixed of ["mcp_rolebox_browse_open", "mcp_rolebox_rolebox_browse_open"]) {
+      const deniedBrowse = await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "conv-3",
+          cwd: workspaceDir,
+          toolCall: { id: "t3", name: prefixed },
+        },
+        { stateStore: store, loadRoles },
+      );
+      expect(deniedBrowse).toMatchObject({ decision: "deny" });
+    }
 
-    // Allowed native tool returns {} (never overrides native permission gates with "allow").
+    // Allowed native tool returns explicit decision: "allow" (delegates to default policy without auto-approving).
     const allowedRead = await handleAntigravityHook(
       {
         hookEventName: "PreToolUse",
@@ -160,7 +185,7 @@ describe("Antigravity lifecycle hook handler", () => {
       },
       { stateStore: store, loadRoles },
     );
-    expect(allowedRead).toEqual({});
+    expect(allowedRead).toEqual({ decision: "allow" });
 
     // Exempt role_switch tool remains allowed so the session can switch roles.
     const allowedSwitch = await handleAntigravityHook(
@@ -172,7 +197,7 @@ describe("Antigravity lifecycle hook handler", () => {
       },
       { stateStore: store, loadRoles },
     );
-    expect(allowedSwitch).toEqual({});
+    expect(allowedSwitch).toEqual({ decision: "allow" });
   });
 
   it("handles Stop one-shot continuation and respects continuationActive loop guard", async () => {
@@ -287,8 +312,19 @@ describe("Antigravity lifecycle hook handler", () => {
       expect(res, `expected ${nativeTool} to be denied`).toMatchObject({ decision: "deny" });
     }
 
-    // Native tools do not queue pending MCP attribution.
+    // Native tools (including built-in UI tools) do not queue pending MCP attribution.
+    const focusHook = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: { name: "update_focus", args: { focus: "Testing" } },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(focusHook).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "write_to_file")).toBeNull();
+    expect(store.consumePendingToolCall(workspaceDir, "update_focus")).toBeNull();
 
     // Prefixed MCP tool queues host-trusted conversationId for the shared MCP server.
     const switchHook = await handleAntigravityHook(
@@ -300,7 +336,56 @@ describe("Antigravity lifecycle hook handler", () => {
       },
       { stateStore: store, loadRoles },
     );
-    expect(switchHook).toEqual({});
+    expect(switchHook).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "role_switch")).toBe("conv-ide");
+
+    // Lazy call_mcp_tool targeting rolebox_rolebox unwraps ToolName for attribution and policy.
+    const lazySwitch = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "rolebox_rolebox", ToolName: "role_switch", Arguments: { role: "builder" } },
+        },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(lazySwitch).toEqual({ decision: "allow" });
+    // Even when a global plugin MCP server consumes from a different cwd (plugin root),
+    // the fallback matches the pending rolebox tool call.
+    expect(store.consumePendingToolCall("/tmp/other-plugin-cwd", "role_switch")).toBe("conv-ide");
+
+    const lazyDeniedBrowse = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "rolebox_rolebox", ToolName: "browse_open", Arguments: { url: "https://example.com" } },
+        },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(lazyDeniedBrowse).toMatchObject({ decision: "deny" });
+    expect((lazyDeniedBrowse as { reason?: string }).reason).toContain("browse_open");
+
+    // Non-rolebox call_mcp_tool does not pollute rolebox's pending attribution queue.
+    const otherMcp = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-ide",
+        cwd: workspaceDir,
+        toolCall: {
+          name: "call_mcp_tool",
+          args: { ServerName: "other_server", ToolName: "role_switch", Arguments: {} },
+        },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(otherMcp).toEqual({ decision: "allow" });
+    expect(store.consumePendingToolCall(workspaceDir, "role_switch")).toBeNull();
   });
 });

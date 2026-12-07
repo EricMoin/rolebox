@@ -49,6 +49,7 @@ export interface AntigravitySessionStoreOptions {
 interface PendingToolCallEntry {
   toolName: string;
   conversationId: string;
+  workspaceDir?: string;
   expiresAt: number;
 }
 
@@ -83,8 +84,12 @@ function workspaceFilePath(stateDir: string, workspaceDir: string): string {
   return join(stateDir, `workspace-${sha256Hex(normalizeWorkspaceKey(workspaceDir))}.json`);
 }
 
-function pendingCallsFilePath(stateDir: string, workspaceDir: string): string {
-  return join(stateDir, `pending-calls-${sha256Hex(normalizeWorkspaceKey(workspaceDir))}.json`);
+function latestInteractiveFilePath(stateDir: string): string {
+  return join(stateDir, "workspace-latest.json");
+}
+
+function pendingCallsFilePath(stateDir: string): string {
+  return join(stateDir, "pending-calls.json");
 }
 
 function workerLaunchFilePath(stateDir: string, token: string): string {
@@ -185,17 +190,27 @@ export class AntigravitySessionStateStore {
   /** Record the most recent interactive (non-worker) conversation observed by hooks in a workspace. */
   recordWorkspaceConversation(workspaceDir: string, conversationId: string): void {
     if (!workspaceDir || !conversationId) return;
-    const filePath = workspaceFilePath(this.stateDir, workspaceDir);
-    writeAtomic(
-      filePath,
-      `${JSON.stringify({ workspaceDir: normalizeWorkspaceKey(workspaceDir), conversationId, updatedAt: Date.now() }, null, 2)}\n`,
-    );
+    const payload = `${JSON.stringify({ workspaceDir: normalizeWorkspaceKey(workspaceDir), conversationId, updatedAt: Date.now() }, null, 2)}\n`;
+    writeAtomic(workspaceFilePath(this.stateDir, workspaceDir), payload);
+    writeAtomic(latestInteractiveFilePath(this.stateDir), payload);
   }
 
   /** Read the most recent interactive conversation recorded for a workspace, if any. */
   latestWorkspaceConversation(workspaceDir: string): string | null {
     if (!workspaceDir) return null;
-    const filePath = workspaceFilePath(this.stateDir, workspaceDir);
+    return this.readConversationPointer(workspaceFilePath(this.stateDir, workspaceDir));
+  }
+
+  /**
+   * Read the most recent interactive conversation recorded across workspaces.
+   * Used when the global Antigravity plugin MCP server runs with `process.cwd()`
+   * set to the plugin directory rather than the active workspace.
+   */
+  latestInteractiveConversation(): string | null {
+    return this.readConversationPointer(latestInteractiveFilePath(this.stateDir));
+  }
+
+  private readConversationPointer(filePath: string): string | null {
     if (!existsSync(filePath)) return null;
     try {
       const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
@@ -220,9 +235,14 @@ export class AntigravitySessionStateStore {
     now = Date.now(),
   ): void {
     if (!workspaceDir || !toolName || !conversationId) return;
-    const filePath = pendingCallsFilePath(this.stateDir, workspaceDir);
+    const filePath = pendingCallsFilePath(this.stateDir);
     const active = this.readPendingCalls(filePath, now);
-    active.push({ toolName, conversationId, expiresAt: now + ttlMs });
+    active.push({
+      toolName,
+      conversationId,
+      workspaceDir: normalizeWorkspaceKey(workspaceDir),
+      expiresAt: now + ttlMs,
+    });
     // Keep a bounded queue so stale/abandoned calls never grow unbounded.
     const trimmed = active.slice(-64);
     writeAtomic(filePath, `${JSON.stringify({ calls: trimmed }, null, 2)}\n`);
@@ -230,14 +250,21 @@ export class AntigravitySessionStateStore {
 
   /**
    * Consume the oldest non-expired pending tool-call attribution matching
-   * `toolName` for `workspaceDir`, returning its host-verified `conversationId`.
+   * `toolName`, preferring entries for `workspaceDir` and falling back to any
+   * workspace when the global plugin MCP server runs from the plugin directory.
    */
   consumePendingToolCall(workspaceDir: string, toolName: string, now = Date.now()): string | null {
     if (!workspaceDir || !toolName) return null;
-    const filePath = pendingCallsFilePath(this.stateDir, workspaceDir);
+    const filePath = pendingCallsFilePath(this.stateDir);
     if (!existsSync(filePath)) return null;
     const active = this.readPendingCalls(filePath, now);
-    const matchIndex = active.findIndex((entry) => entry.toolName === toolName);
+    const normalizedWorkspace = normalizeWorkspaceKey(workspaceDir);
+    let matchIndex = active.findIndex(
+      (entry) => entry.toolName === toolName && entry.workspaceDir === normalizedWorkspace,
+    );
+    if (matchIndex === -1) {
+      matchIndex = active.findIndex((entry) => entry.toolName === toolName);
+    }
     if (matchIndex === -1) {
       if (active.length === 0) {
         try {

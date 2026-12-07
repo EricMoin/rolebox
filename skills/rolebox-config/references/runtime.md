@@ -235,8 +235,8 @@ minutes and can be set at creation with `idle_timeout_ms`.
 Antigravity installs native command lifecycle hooks (`SessionStart`, `PreInvocation`,
 `PreToolUse`, `PostToolUse`, `Stop`) via `<antigravity-config>/plugins/rolebox/hooks.json`.
 `SessionStart` activates project `defaultRole`, `PreInvocation` injects prompts after
-`role_switch`, `PreToolUse` enforces active role denials (returning `{}` on allowed calls so
-Antigravity's native permission prompts remain unchanged), `PostToolUse` updates transcript
+`role_switch`, `PreToolUse` enforces active role denials (returning `{"decision": "allow"}`
+on permitted calls so Antigravity's default permission prompts remain unchanged), `PostToolUse` updates transcript
 metadata, and `Stop` checks one-shot pending continuations when `continuationActive` is false.
 PluginCore hot reload, extensions, recovery engine, and TUI are not installed on Antigravity.
 

@@ -97,11 +97,30 @@ const NATIVE_TO_ROLEBOX_ALIASES: Record<string, readonly string[]> = {
   search_web: SEARCH_WEB_ALIASES,
 };
 
+const ANTIGRAVITY_EXTRA_NATIVE_TOOLS: ReadonlySet<string> = new Set([
+  "call_mcp_tool",
+  "schedule",
+  "list_resources",
+  "read_resource",
+  "invoke_subagent",
+  "define_subagent",
+  "send_message",
+  "manage_subagents",
+  "ask_question",
+  "generate_image",
+  "update_focus",
+  "update_steps",
+  "search_marketplace",
+  "run_workflow",
+  "swarm",
+  "list_plugin_accounts",
+]);
+
 export const ALL_ANTIGRAVITY_NATIVE_ALIASES: ReadonlySet<string> = new Set(
   Object.values(ANTIGRAVITY_NATIVE_TOOL_ALIASES).flat(),
 );
 
-const MCP_PREFIXES = ["mcp_rolebox_", "rolebox__", "rolebox:"] as const;
+const MCP_PREFIXES = ["mcp_rolebox_rolebox_", "mcp_rolebox_", "rolebox__", "rolebox:"] as const;
 
 /** Strip optional Antigravity MCP server/plugin prefixes from a tool name. */
 export function normalizeAntigravityToolName(name: string): string {
@@ -113,9 +132,14 @@ export function normalizeAntigravityToolName(name: string): string {
   return name;
 }
 
+/** Whether a `call_mcp_tool` `ServerName` identifies the rolebox MCP server. */
+export function isRoleboxMcpServerName(serverName: string): boolean {
+  return serverName === "rolebox" || serverName === "rolebox_rolebox";
+}
+
 /** Whether a raw `PreToolUse` tool name refers to a built-in Antigravity native tool. */
 export function isAntigravityNativeToolName(name: string): boolean {
-  return name in NATIVE_TO_ROLEBOX_ALIASES;
+  return name in NATIVE_TO_ROLEBOX_ALIASES || ANTIGRAVITY_EXTRA_NATIVE_TOOLS.has(name);
 }
 
 /** Whether a raw `PreToolUse` tool name carries a rolebox MCP prefix. */

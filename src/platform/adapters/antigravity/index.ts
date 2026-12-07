@@ -47,6 +47,7 @@ export {
   antigravityRoleToolAllowed,
   normalizeAntigravityToolName,
   isAntigravityNativeToolName,
+  isRoleboxMcpServerName,
   hasAntigravityMcpPrefix,
 } from "./tool-policy.ts";
 

@@ -108,9 +108,11 @@ per-conversation state store under `<rolebox-data-dir>/antigravity/sessions/`:
   worker `graph_submit_outcome` attribute to the exact conversation even when
   MCP `_meta.conversationId` is absent) and enforces the active role's `tools`
   and `permission.deny` rules across both native Antigravity tools (App, CLI,
-  and IDE names) and rolebox MCP tools. Denied calls return
-  `{"decision": "deny", "reason": "..."}`; permitted calls return `{}` so
-  Antigravity's native sandbox and user-approval gates remain authoritative.
+  and IDE names) and rolebox MCP tools (both lazy `call_mcp_tool` calls and
+  eager prefixed tools). Denied calls return
+  `{"decision": "deny", "reason": "..."}`; permitted calls return
+  `{"decision": "allow"}` so execution delegates to the next hook or
+  Antigravity's default permission gates without auto-approving prompts.
 - **`PostToolUse`**: updates conversation metadata only when changed so
   transcript reads stay fresh without redundant disk writes.
 - **`Stop`**: honors a one-shot pending continuation only when

@@ -7,9 +7,10 @@
  *   - `PreInvocation`: injects the active role's prompt whenever `role_switch`
  *     activated a role not yet injected into the conversation trajectory.
  *   - `PreToolUse`: enforces the active role's `tools` and `permission.deny`
- *     policies, returning `{ decision: "deny", reason }` when blocked and `{}`
- *     otherwise (never overriding Antigravity's native permission prompts with
- *     an unconditional `"allow"`).
+ *     policies, returning `{ decision: "deny", reason }` when blocked and
+ *     `{ decision: "allow" }` otherwise (per Antigravity's `PreToolUse`
+ *     contract, `decision` is required and `"allow"` delegates to the next hook
+ *     or default permission policy without auto-approving prompts).
  *   - `PostToolUse`: keeps session metadata (`transcriptPath`, `workspaceDir`)
  *     fresh for the MCP session reader.
  *   - `Stop`: honors a one-shot pending continuation when `continuationActive`
@@ -25,6 +26,7 @@ import {
   antigravityRoleToolAllowed,
   hasAntigravityMcpPrefix,
   isAntigravityNativeToolName,
+  isRoleboxMcpServerName,
   normalizeAntigravityToolName,
 } from "../tool-policy.ts";
 import { AntigravitySessionStateStore } from "./state.ts";
@@ -73,7 +75,12 @@ export type AntigravityInjectStep =
 export type AntigravityHookOutput =
   | Record<string, never>
   | { injectSteps?: AntigravityInjectStep[]; terminationBehavior?: "" | "terminate" | "force_continue" }
-  | { decision: "allow" | "deny" | "ask" | "force_ask"; reason?: string; overwrite?: Record<string, unknown> }
+  | {
+      decision: "allow" | "auto_approve" | "deny" | "ask" | "force_ask" | "deny_unless_prior_grant";
+      reason?: string;
+      overwrite?: Record<string, unknown>;
+      permissionOverrides?: string[];
+    }
   | { overwriteResult?: string }
   | { decision: "continue" | "stop"; reason?: string };
 
@@ -86,6 +93,13 @@ export interface AntigravityHookHandlerOptions {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/**
+ * Neutral pass-through decision required by Antigravity's `PreToolUse`
+ * contract (`decision: "allow"` delegates to the next hook or default policy,
+ * whereas omitting `decision` causes Antigravity to deny the tool call).
+ */
+const PRE_TOOL_ALLOW: AntigravityHookOutput = { decision: "allow" };
+
 /** Tools that remain usable so a session can always inspect or switch roles or submit graph outcomes. */
 const POLICY_EXEMPT_TOOLS = new Set([
   "graph_submit_outcome",
@@ -93,6 +107,67 @@ const POLICY_EXEMPT_TOOLS = new Set([
   "role_current",
   "role_switch",
 ]);
+
+interface ResolvedPreToolTarget {
+  displayName: string;
+  policyName: string;
+  normalized: string;
+  isRoleboxMcp: boolean;
+}
+
+/**
+ * Unwrap Antigravity's default lazy MCP wrapper (`call_mcp_tool`) when it
+ * targets the rolebox MCP server so conversation attribution, exempt tools,
+ * and role tool policies apply to the actual rolebox tool name.
+ */
+function resolvePreToolTarget(toolCall: AntigravityHookToolCall): ResolvedPreToolTarget {
+  const rawName = toolCall.name;
+  if (rawName === "call_mcp_tool") {
+    const serverName =
+      typeof toolCall.args?.ServerName === "string" ? toolCall.args.ServerName.trim() : "";
+    const innerToolName =
+      typeof toolCall.args?.ToolName === "string" ? toolCall.args.ToolName.trim() : "";
+    if (isRoleboxMcpServerName(serverName) && innerToolName.length > 0) {
+      return {
+        displayName: innerToolName,
+        policyName: innerToolName,
+        normalized: normalizeAntigravityToolName(innerToolName),
+        isRoleboxMcp: true,
+      };
+    }
+    return {
+      displayName: rawName,
+      policyName: rawName,
+      normalized: rawName,
+      isRoleboxMcp: false,
+    };
+  }
+
+  if (hasAntigravityMcpPrefix(rawName)) {
+    return {
+      displayName: rawName,
+      policyName: rawName,
+      normalized: normalizeAntigravityToolName(rawName),
+      isRoleboxMcp: true,
+    };
+  }
+
+  if (isAntigravityNativeToolName(rawName)) {
+    return {
+      displayName: rawName,
+      policyName: rawName,
+      normalized: rawName,
+      isRoleboxMcp: false,
+    };
+  }
+
+  return {
+    displayName: rawName,
+    policyName: rawName,
+    normalized: rawName,
+    isRoleboxMcp: true,
+  };
+}
 
 function resolveWorkspaceDir(input: AntigravityHookInput): string {
   if (typeof input.cwd === "string" && input.cwd.trim().length > 0) {
@@ -194,7 +269,8 @@ export async function handleAntigravityHook(
 ): Promise<AntigravityHookOutput> {
   const event = input.hookEventName?.trim();
   const conversationId = input.conversationId?.trim();
-  if (!event || !conversationId) return {};
+  if (!event) return {};
+  if (!conversationId) return event === "PreToolUse" ? PRE_TOOL_ALLOW : {};
 
   const store = options.stateStore ?? new AntigravitySessionStateStore();
   const loadRoles = options.loadRoles ?? defaultLoadRoles;
@@ -289,32 +365,35 @@ export async function handleAntigravityHook(
     }
 
     case "PreToolUse": {
-      const toolName = input.toolCall?.name;
-      if (typeof toolName !== "string" || toolName.length === 0) return {};
+      const toolCall = input.toolCall;
+      const toolName = toolCall?.name;
+      if (!toolCall || typeof toolName !== "string" || toolName.length === 0) {
+        return PRE_TOOL_ALLOW;
+      }
 
       const state = store.read(conversationId);
       const effectiveWorkspaceDir = state?.workspaceDir ?? workspaceDir;
-      const normalized = normalizeAntigravityToolName(toolName);
+      const target = resolvePreToolTarget(toolCall);
 
       // Bridge host-trusted conversationId to the shared stdio MCP server for
-      // non-native (MCP) tool calls before enforcing role policies.
-      if (hasAntigravityMcpPrefix(toolName) || !isAntigravityNativeToolName(toolName)) {
-        store.recordPendingToolCall(effectiveWorkspaceDir, normalized, conversationId);
+      // rolebox MCP tool calls before enforcing role policies.
+      if (target.isRoleboxMcp) {
+        store.recordPendingToolCall(effectiveWorkspaceDir, target.normalized, conversationId);
       }
 
-      if (!state?.activeRoleId) return {};
-      if (POLICY_EXEMPT_TOOLS.has(normalized)) return {};
+      if (!state?.activeRoleId) return PRE_TOOL_ALLOW;
+      if (POLICY_EXEMPT_TOOLS.has(target.normalized)) return PRE_TOOL_ALLOW;
 
       const roles = await loadRoles(effectiveWorkspaceDir);
-      if (antigravityRoleToolAllowed(roles, state.activeRoleId, toolName)) {
-        // Return empty object rather than "allow" so Antigravity's native
-        // permission/approval policy remains authoritative.
-        return {};
+      if (antigravityRoleToolAllowed(roles, state.activeRoleId, target.policyName)) {
+        // Antigravity requires an explicit decision on PreToolUse; "allow"
+        // delegates to the next hook or Antigravity's default permission policy.
+        return PRE_TOOL_ALLOW;
       }
 
       return {
         decision: "deny",
-        reason: `Active rolebox role '${state.activeRoleId}' disables tool '${toolName}'.`,
+        reason: `Active rolebox role '${state.activeRoleId}' disables tool '${target.displayName}'.`,
       };
     }
 

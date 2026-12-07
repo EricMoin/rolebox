@@ -4,7 +4,8 @@
  * Spawned by Antigravity for events registered in `plugins/rolebox/hooks.json`.
  * Reads one JSON payload from stdin, runs {@link handleAntigravityHook}, and
  * writes one JSON object to stdout. Any unexpected error is written to stderr
- * and degraded to `{}` so a hook failure never wedges Antigravity.
+ * and degraded to `{"decision":"allow"}` for `PreToolUse` (or `{}` for other
+ * events) so a hook failure never wedges Antigravity.
  */
 
 import { realpathSync } from "node:fs";
@@ -42,8 +43,17 @@ export async function runHookProcess(): Promise<void> {
     return;
   }
 
-  const output = await handleAntigravityHook(parsed as AntigravityHookInput);
-  process.stdout.write(`${JSON.stringify(output)}\n`);
+  const input = parsed as AntigravityHookInput;
+  const isPreToolUse = input.hookEventName?.trim() === "PreToolUse";
+  try {
+    const output = await handleAntigravityHook(input);
+    process.stdout.write(`${JSON.stringify(output)}\n`);
+  } catch (err) {
+    process.stderr.write(
+      `[rolebox antigravity hook] error: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+    process.stdout.write(isPreToolUse ? '{"decision":"allow"}\n' : "{}\n");
+  }
 }
 
 function isDirectEntryPoint(): boolean {

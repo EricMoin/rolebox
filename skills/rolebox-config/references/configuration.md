@@ -170,8 +170,9 @@ Lifecycle hooks in `hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, 
 `Stop`) run `dist/platform/adapters/antigravity/hooks/hook-runner.js` and share per-conversation
 state under `<rolebox-data-home>/antigravity/sessions/`. `SessionStart` activates
 `<workspace>/.rolebox/config.json`'s `defaultRole`, `PreInvocation` injects prompts after
-`role_switch`, and `PreToolUse` denies tools blocked by the active role while returning `{}`
-for permitted calls so Antigravity's native permission gates remain intact.
+`role_switch`, and `PreToolUse` denies tools blocked by the active role while returning
+`{"decision": "allow"}` for permitted calls (delegating to the next hook or Antigravity's
+default permission policy without auto-approving prompts).
 
 Session inspection and `graph_declare` workers use Antigravity's local Connect endpoint
 (`ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`) plus local `transcript.jsonl` files.

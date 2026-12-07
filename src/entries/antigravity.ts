@@ -216,6 +216,7 @@ export async function startAntigravityMcpServer(
       } else if (info.name !== "graph_submit_outcome") {
         sessionID =
           runtime.sessions.stateStore.latestWorkspaceConversation(workingDir) ??
+          runtime.sessions.stateStore.latestInteractiveConversation() ??
           `${supplied}:${connectionId}`;
       } else {
         sessionID = `${supplied}:${connectionId}`;
