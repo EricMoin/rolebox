@@ -335,6 +335,9 @@ export class GraphNotifications {
       beforeCommit: graphIds => { this.captured = this.capture(graphIds); },
       afterCommit: () => { if (this.captured) this.schedule(); },
     });
+    if (this.store.all(`SELECT 1 FROM ${GRAPH_STORE_TABLES.origins} LIMIT 1`).length === 0) {
+      this.capturedExternalVersion = this.store.externalDataVersion();
+    }
     this.timer = setInterval(() => this.schedule(), this.retryMs);
     this.timer.unref();
     this.schedule();
@@ -414,16 +417,7 @@ export class GraphNotifications {
     if (this.store.externalDataVersion() === version) this.capturedExternalVersion = version;
   }
 
-  private schedule(): void {
-    if (this.closed) return;
-    this.queued = true;
-    queueMicrotask(() => {
-      if (!this.closed) void this.flush().catch(error => log.warn("Graph notification delivery deferred", { error: errorText(error) }));
-    });
-  }
-
-  /** Also used by lifecycle owners to await delivery without waiting for the retry timer. */
-  flush(): Promise<void> {
+  private startDrain(): Promise<void> {
     if (this.closed) return Promise.resolve();
     if (this.active !== undefined) return this.active;
     this.active = this.drain().finally(() => {
@@ -431,6 +425,24 @@ export class GraphNotifications {
       if (this.closed) this.store.close();
     });
     return this.active;
+  }
+
+  private schedule(): void {
+    if (this.closed) return;
+    this.queued = true;
+    queueMicrotask(() => {
+      if (!this.closed) void this.startDrain().catch(error => log.warn("Graph notification delivery deferred", { error: errorText(error) }));
+    });
+  }
+
+  /** Also used by lifecycle owners to await delivery without waiting for the retry timer. */
+  flush(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (this.active !== undefined) {
+      this.queued = true;
+      return this.active;
+    }
+    return this.startDrain();
   }
 
   private async drain(): Promise<void> {

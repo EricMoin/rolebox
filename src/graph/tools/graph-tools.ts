@@ -125,7 +125,26 @@ export class GraphToolSet {
         `declaring graph "${built.graphId}" — it is never overwritten blindly.`,
       );
     }
+    const origin =
+      invokingSessionId !== undefined && invokingSessionId.length > 0
+        ? {
+          sessionId: invokingSessionId,
+          ...(agent !== undefined && agent.length > 0 ? { agent } : {}),
+        }
+        : undefined;
     if (onDisk.kind === "declared") {
+      if (
+        onDisk.originSessionId !== undefined &&
+        invokingSessionId !== undefined &&
+        invokingSessionId.length > 0 &&
+        onDisk.originSessionId !== invokingSessionId
+      ) {
+        throw new GraphDeclareRefusedError(
+          "declaration-changed",
+          `graph_declare refused: graph "${built.graphId}" is already declared by another session. ` +
+          "Declare under a unique graph name; a session may not adopt or overwrite another session's graph.",
+        );
+      }
       if (onDisk.planRevision !== built.plan.planRevision) {
         throw new GraphDeclareRefusedError(
           "declaration-changed",
@@ -136,11 +155,18 @@ export class GraphToolSet {
           "under a new graph name; replacing a plan is a separate replanning decision.",
         );
       }
+      if (onDisk.originSessionId === undefined && origin !== undefined) {
+        const claimed = persistDeclaredGraph(built, this.storeDirectory(), origin);
+        if (!claimed) {
+          this.declaredGraphs.set(built.graphId, { graph: built, persisted: false });
+          return declaredGraphResult(built, { persisted: false, preserved: true });
+        }
+      }
       this.declaredGraphs.set(built.graphId, { graph: built, persisted: true });
       return declaredGraphResult(built, { persisted: true, preserved: true });
     }
 
-    const persisted = persistDeclaredGraph(built, this.storeDirectory());
+    const persisted = persistDeclaredGraph(built, this.storeDirectory(), origin);
     this.declaredGraphs.set(built.graphId, { graph: built, persisted });
     return declaredGraphResult(built, { persisted, preserved: false });
   }

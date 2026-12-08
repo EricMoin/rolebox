@@ -5,7 +5,9 @@ import { createGraphNotificationSender } from "../platform/graph-notifications.t
 import { dshWorkerTaskToolAllowed, installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
 import { prepareDshGraphWorkerExecutionPrompt, prepareDshGraphWorkerRolePrompt } from "../platform/adapters/dsh/execution/worker-prompt.ts";
 import { installDshRoleToolDiscovery } from "../platform/adapters/dsh/tools/role-tool-discovery.ts";
-import { findGraphWorkerRole } from "../prompt/graph-worker.ts";
+import { findGraphWorkerRole, workerDelegationToolsForRole } from "../graph/policy/worker-delegation.ts";
+import { GraphWait } from "../graph/application/graph-wait.ts";
+import { createGraphWaitTool } from "../graph/tools/wait.ts";
 /**
  * dsh (DeepSeek Harness) cordis plugin entry point — `src/dsh-plugin.ts`
  *
@@ -1588,6 +1590,20 @@ export async function apply(
     }
     return activeRole.get(sessionId);
   };
+  const isGraphWorkerSession = (sessionId?: string): boolean => {
+    if (!sessionId || !workerBoundary) return false;
+    const agent = agentRegistry?.get(sessionId) ?? { id: sessionId, session: ctx.sessions.get(sessionId) };
+    return workerBoundary.isWorker(agent);
+  };
+  const effectiveRoleForSession = (sessionId?: string): string | undefined => {
+    if (!sessionId) return undefined;
+    const agent = agentRegistry?.get(sessionId) ?? { id: sessionId, session: ctx.sessions.get(sessionId) };
+    if (workerBoundary?.isWorker(agent)) {
+      const resolved = resolveDshSessionContext(contextOptions, agent);
+      return resolved.roleId || resolved.requestedRoleId || undefined;
+    }
+    return actingRole(sessionId) ?? undefined;
+  };
   const memoryContext = createDshMemoryContext(contextOptions);
   const computerContext = createDshComputerContext(contextOptions);
   const browseContext = createDshBrowseContext(contextOptions);
@@ -2040,8 +2056,9 @@ export async function apply(
     createExecutor,
     (agent, startup) => {
       const { roleId } = resolveDshSessionContext(contextOptions, agent, startup.agent, startup);
-      return prepareDshGraphWorkerRolePrompt(resolvedRoles, roleId);
+      return prepareDshGraphWorkerRolePrompt(resolvedRoles, roleId, publishedToolNames);
     },
+    publishedToolNames,
   );
   primaryDiscovery = installDshRoleToolDiscovery({
     tools: ctx.tools,
@@ -2251,7 +2268,7 @@ export async function apply(
       // the target role into the child's scoped system section before its first turn.
       workerExecutionPrompt: (request) => {
         const prompt = prepareDshGraphWorkerExecutionPrompt(resolvedRoles, request.agent, workspace,
-          request.declaredTools, request.toolPresentation);
+          request.declaredTools, request.toolPresentation, publishedToolNames);
         const memory = systemPromptRegistry ? "" : memoryContext.render({ session: { header: { cwd: workspace } } }, request.agent, request);
         const computer = systemPromptRegistry ? "" : computerContext({ session: { header: { cwd: workspace } } }, request.agent, request);
         // The fallback path carries the browse workflow block too: a headless
@@ -2262,7 +2279,10 @@ export async function apply(
       },
       composeRequest: (agent, request, workerExecutionPrompt) =>
         registrar.composeSpawnRequest(agent, request, workerExecutionPrompt),
-      startWorker: async (label, start, request) => workerBoundary!.start(label, start, request),
+      startWorker: async (label, start, request) => workerBoundary!.start(label, start, {
+        ...request,
+        delegationTools: workerDelegationToolsForRole(resolvedRoles, request.agent, publishedToolNames),
+      }),
       subagents: ctx.subagents,
       parentResolver: (sid) => agentRegistry?.get(sid),
       onStartFailed: (_request, effect, reason) => {
@@ -2352,12 +2372,26 @@ export async function apply(
     // `command-exit` acceptance requirement is judged by; it is host
     // configuration keyed by (graph, node, outcome), so a worker can neither
     // author nor select the command.
+    const graphWait = new GraphWait(outcomeStoreRoot);
+    const sendGraphNotification = createGraphNotificationSender(sessionAdapter);
     const graphApplication = GraphApplication.open({
-      notifications: { send: createGraphNotificationSender(sessionAdapter) },
+      notifications: {
+        send: async notification => {
+          // Dispatched graph workers wait synchronously in-turn via graph_wait;
+          // sending async followup notifications would either wake a settled
+          // worker redundantly or retry forever once DSH disposes the worker.
+          if (isGraphWorkerSession(notification.sessionId) || outcomeHost?.workerPrincipalOf(notification.sessionId)) {
+            return true;
+          }
+          return sendGraphNotification(notification);
+        },
+      },
       workspaceDir: workspace,
       storeRoot: outcomeStoreRoot,
       deliver: outcomeDelivery.deliver,
       defaultWorkerToolPresentation: { mode: "native" },
+      workerDelegationToolsOf: (_invocation, workerRoleId) =>
+        workerDelegationToolsForRole(resolvedRoles, workerRoleId, publishedToolNames),
       workerToolPresentationOf: (invocation, workerRoleId, authorized) => {
         const agent = invocation.sessionId ? agentRegistry?.get(invocation.sessionId) : undefined;
         if (agent) {
@@ -2380,11 +2414,14 @@ export async function apply(
         const workerRole = findGraphWorkerRole(resolvedRoles, workerRoleId);
         if (!parent || !workerRole) return [];
         // The preset supplies the catalog. Each graph node supplies its own acting role.
-        const catalog = usesDshRoleToolDiscovery({ agent: parent }) && primaryDiscovery
-          ? primaryDiscovery.catalogOf(parent) : readDshToolCatalog(ctx.tools, parent);
+        const catalog = workerBoundary?.isWorker(parent)
+          ? workerBoundary.rawCatalogOf(parent)
+          : usesDshRoleToolDiscovery({ agent: parent }) && primaryDiscovery
+            ? primaryDiscovery.catalogOf(parent) : readDshToolCatalog(ctx.tools, parent);
         return (catalog ?? []).map(tool => tool.name).filter(name => {
           const canonical = canonicalToolNames.get(name) ?? name;
-          return dshWorkerTaskToolAllowed(name) && dshRoleToolRule(workerRole.config.tools, name, canonical) !== false;
+          return dshWorkerTaskToolAllowed(name) && dshWorkerTaskToolAllowed(canonical) &&
+            dshRoleToolRule(workerRole.config.tools, name, canonical) !== false;
         });
       },
       // The registry and the credential RECORDS are durable; no credential VALUE
@@ -2462,10 +2499,14 @@ export async function apply(
     // The outcome toolset: the four entries that operate on a DECLARED graph.
     // No manager / dispatch seam is injected, so it can never build a legacy
     // engine; the outcome deps are the host layer above.
-    const runtimeTools = graphApplication.createTools(
-      (sessionID) => sessionID ? actingRole(sessionID) ?? "" : "",
-      () => notifyRoleboxChanged("graph"),
-    );
+    const effectiveGraphAgent = (sessionID?: string) => effectiveRoleForSession(sessionID) ?? "";
+    const runtimeTools: Record<string, CanonicalToolDef> = {
+      ...graphApplication.createTools(
+        effectiveGraphAgent,
+        () => notifyRoleboxChanged("graph"),
+      ),
+      ...outcomeHost.bindTools({ graph_wait: createGraphWaitTool(graphWait) }, effectiveGraphAgent),
+    };
     // Boot recovery for declared graphs: a graph interrupted by the previous
     // process is continued from its persisted state, and one that was declared
     // but never started gets its first execution — through the same runtime entry
@@ -2508,7 +2549,7 @@ export async function apply(
         });
       });
 
-    return { host: outcomeHost, application: graphApplication, delivery: outcomeDelivery,
+    return { host: outcomeHost, application: graphApplication, waiter: graphWait, delivery: outcomeDelivery,
       tools: runtimeTools, workspace, storeRoot: outcomeStoreRoot };
   }
   function graphRuntime(directory: string) {
@@ -2523,7 +2564,10 @@ export async function apply(
   }
   const resolveGraphRuntime = (context: CanonicalToolContext) => graphRuntime(context.directory);
   const graphTools: Record<string, CanonicalToolDef> = Object.fromEntries(
-    Object.entries(createOutcomeGraphTools(createGraphToolSet())).map(([name, tool]) => [name, {
+    Object.entries({
+      ...createOutcomeGraphTools(createGraphToolSet()),
+      graph_wait: createGraphWaitTool(new GraphWait("")),
+    }).map(([name, tool]) => [name, {
       ...tool,
       execute: (args, context) => resolveGraphRuntime(context).tools[name]!.execute(args, context),
     } satisfies CanonicalToolDef]),
@@ -2842,7 +2886,8 @@ export async function apply(
   const tools = {
     ...buildCanonicalTools({
       resolvedRoles,
-      getEffectiveAgent: sessionID => sessionID ? actingRole(sessionID) ?? undefined : undefined,
+      getEffectiveAgent: effectiveRoleForSession,
+      isWorkerSession: isGraphWorkerSession,
       outcomeGraphTools: graphTools,
       teamTools,
       directory: process.cwd(),
@@ -3017,6 +3062,7 @@ export async function apply(
     });
     stopGraphSessions?.();
     for (const runtime of graphRuntimes.values()) {
+      runtime.waiter.close();
       runtime.delivery.close();
       runtime.application.close();
     }

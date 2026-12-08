@@ -389,8 +389,8 @@ export class SqliteAcceptanceLedger implements AcceptanceLedger {
    * together. The callback MUST be synchronous and it must not call
    * `runInTransaction` again: both are refused by name.
    */
-  runInTransaction<R>(fn: (tx: AcceptanceLedgerTx) => R): R {
-    return this.store.transaction(fn);
+  runInTransaction<R>(fn: (tx: AcceptanceLedgerTx) => R, mode?: "immediate"): R {
+    return this.store.transaction(fn, mode);
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────────────

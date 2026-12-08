@@ -144,4 +144,48 @@ describe("DSH graph worker prompt", () => {
         .toThrow("The 'workspace' argument must be a non-blank absolute path");
     }
   });
+
+  it("advertises same-turn graph_wait delegation for non-leaf workers without root turn-ending or graph_audit guidance", () => {
+    const f = fixture();
+    const rolePrompt = prepareDshGraphWorkerRolePrompt(f.roles, "coordinator");
+    expect(rolePrompt).toContain("## Available sub-agents");
+    expect(rolePrompt).toContain("coordinator--planner");
+    expect(rolePrompt).toContain("call graph_wait(graph_id=...) in the SAME turn");
+    expect(rolePrompt).not.toContain("end your turn after graph_declare");
+    expect(rolePrompt).not.toContain("graph_audit");
+
+    const execPrompt = prepareDshGraphWorkerExecutionPrompt(f.roles, "coordinator", f.workspace);
+    expect(execPrompt).toContain("Worker entry points are graph_submit_outcome, graph_declare, graph_wait, graph_status, graph_control.");
+    expect(execPrompt).toContain("Call graph_wait in the same turn after graph_declare");
+  });
+
+  it("maps graph tool names in worker prompts when host collisions publish rb_graph_* aliases", () => {
+    const f = fixture();
+    const published = new Map<string, string>([
+      ["graph_submit_outcome", "rb_graph_submit_outcome"],
+      ["graph_declare", "rb_graph_declare"],
+      ["graph_wait", "rb_graph_wait"],
+      ["graph_status", "rb_graph_status"],
+      ["graph_control", "rb_graph_control"],
+    ]);
+    const execPrompt = prepareDshGraphWorkerExecutionPrompt(f.roles, "coordinator", f.workspace, [], undefined, published);
+    expect(execPrompt).toContain("Worker entry points are rb_graph_submit_outcome, rb_graph_declare, rb_graph_wait, rb_graph_status, rb_graph_control.");
+    expect(execPrompt).toContain("Call rb_graph_wait in the same turn after rb_graph_declare");
+    expect(execPrompt).toContain("rb_graph_status and rb_graph_control apply only to graphs declared by your own session");
+
+    const rolePrompt = prepareDshGraphWorkerRolePrompt(f.roles, "coordinator", published);
+    expect(rolePrompt).toContain("with rb_graph_declare");
+    expect(rolePrompt).toContain("call rb_graph_wait(graph_id=...) in the SAME turn");
+    expect(rolePrompt).toContain("settle your own assigned attempt with rb_graph_submit_outcome");
+
+    // If graph_wait was skipped due to double collision, delegation instructions are omitted.
+    const noWait = new Map<string, string>([
+      ["graph_submit_outcome", "rb_graph_submit_outcome"],
+      ["graph_declare", "rb_graph_declare"],
+    ]);
+    const disabledExec = prepareDshGraphWorkerExecutionPrompt(f.roles, "coordinator", f.workspace, [], undefined, noWait);
+    expect(disabledExec).toContain("Graph control tools and recursive agent dispatch remain unavailable.");
+    const disabledRole = prepareDshGraphWorkerRolePrompt(f.roles, "coordinator", noWait);
+    expect(disabledRole).not.toContain("## Available sub-agents");
+  });
 });

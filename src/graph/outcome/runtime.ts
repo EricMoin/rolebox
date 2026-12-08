@@ -263,6 +263,25 @@ class ControlStoppedError extends Error {
   }
 }
 
+class StartGuardRefusedError extends Error {
+  readonly refusal: OutcomeRuntimeRefusal;
+
+  constructor(refusal: OutcomeRuntimeRefusal) {
+    super(refusal.message);
+    this.name = "StartGuardRefusedError";
+    this.refusal = refusal;
+  }
+}
+
+export interface OutcomeStartGuardOptions {
+  /**
+   * Synchronous invariant evaluated inside the write transaction (`BEGIN IMMEDIATE`)
+   * immediately before minting a first run or re-execution successor run.
+   * Returning a refusal rolls the transaction back without mutating the ledger.
+   */
+  readonly beforeStartInTransaction?: (tx: AcceptanceLedgerTx) => OutcomeRuntimeRefusal | undefined;
+}
+
 /** Resolve the node restriction on every dispatch path, including recovery, from the executing plan. */
 function withDeclaredNodeTools(
   dispatch: NormalizedOutcomeDispatch | undefined,
@@ -472,7 +491,7 @@ export class OutcomeGraphRuntime {
    * `already-started` and NOT re-dispatched — re-running an entry node would
    * overwrite the attempt a settled node's replay identity depends on.
    */
-  start(now?: number): OutcomeStartResult {
+  start(now?: number, options?: OutcomeStartGuardOptions): OutcomeStartResult {
     // THE RUN PREFLIGHT, in its one order (see {@link runPreflight}).
     const preflight = this.runPreflight(now);
     if ("refusal" in preflight) return refused([preflight.refusal]);
@@ -532,8 +551,13 @@ export class OutcomeGraphRuntime {
       readonly dispatched: readonly OutcomeDispatchRequest[];
     };
     try {
-      run = this.ledger.runInTransaction((tx) =>
-        this.mintRunInTransaction(tx, at, {
+      const beforeStart = options?.beforeStartInTransaction;
+      run = this.ledger.runInTransaction((tx) => {
+        if (beforeStart !== undefined) {
+          const blocked = beforeStart(tx);
+          if (blocked !== undefined) throw new StartGuardRefusedError(blocked);
+        }
+        return this.mintRunInTransaction(tx, at, {
           runId,
           // The identity the run's attempts are armed under (D9). Absent when the
           // host declared none: the absence IS the record, and no later process
@@ -544,9 +568,10 @@ export class OutcomeGraphRuntime {
           // the whole graph and a later run can never address an earlier run's
           // attempt.
           fromAttemptSeq: 0,
-        }),
-      );
+        });
+      }, beforeStart !== undefined ? "immediate" : undefined);
     } catch (error) {
+      if (error instanceof StartGuardRefusedError) return refused([error.refusal]);
       // A dispatch the declared budget did not authorize rolls the WHOLE start
       // back — no run identity, no state, no effect, no credential — and is
       // answered the named refusal the store's claim produced.
@@ -763,7 +788,7 @@ export class OutcomeGraphRuntime {
    * 创建新 run，保留旧 run 和回执；修改有效 plan 形成新 revision，不能改写旧 attempt
    * 的语义").
  */
-  reexecute(now?: number): OutcomeReexecutionResult {
+  reexecute(now?: number, options?: OutcomeStartGuardOptions): OutcomeReexecutionResult {
     // THE RUN PREFLIGHT, in its one order (see {@link runPreflight}).
     const preflight = this.runPreflight(now);
     if ("refusal" in preflight) return refused([preflight.refusal]);
@@ -958,7 +983,12 @@ export class OutcomeGraphRuntime {
     const successorRunId = reexecutionRunIdentityOf(this.graphId, at, run.runSeq + 1);
     let started: { state: OutcomeGraphState; dispatched: readonly OutcomeDispatchRequest[] };
     try {
+      const beforeStart = options?.beforeStartInTransaction;
       started = this.ledger.runInTransaction((tx) => {
+        if (beforeStart !== undefined) {
+          const blocked = beforeStart(tx);
+          if (blocked !== undefined) throw new StartGuardRefusedError(blocked);
+        }
         const successor = tx.runs?.mintNextRun(
           {
             graphId: this.graphId,
@@ -985,8 +1015,9 @@ export class OutcomeGraphRuntime {
           // credential can never resolve to the successor's attempt.
           fromAttemptSeq: position.attemptSeq,
         });
-      });
+      }, beforeStart !== undefined ? "immediate" : undefined);
     } catch (error) {
+      if (error instanceof StartGuardRefusedError) return refused([error.refusal]);
       if (error instanceof ReexecutionRacedError) {
         return refused([
           {
@@ -1851,7 +1882,7 @@ export class OutcomeGraphRuntime {
    * Continue this graph from its PERSISTED state — the restart-recovery entry
    * point (C3c).
  */
-  resume(now?: number): OutcomeResumeResult {
+  resume(now?: number, options?: OutcomeStartGuardOptions): OutcomeResumeResult {
     const at = readRuntimeClock(this.clock, now);
     if (typeof at !== "number") return refused([at]);
     const unavailable = this.executionCapabilityRefusal();
@@ -1870,7 +1901,7 @@ export class OutcomeGraphRuntime {
       // it. A concurrent process that started the graph between the read above
       // and this write makes start() answer `already-started`; that state is
       // then resumed below instead of being reported as a fresh start.
-      const started = this.start(at);
+      const started = this.start(at, options);
       if (started.kind === "refused") return started;
       if (started.kind === "started") {
         const effects = this.unsettledEffectsReading();

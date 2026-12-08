@@ -34,6 +34,18 @@ export const WORKER_GRANTED_GRAPH_TOOLS: readonly GraphToolName[] = Object.freez
 ]);
 
 /**
+ * Additional graph tools granted only to workers whose role owns private direct subagents
+ * and permits delegation. Every read/control entry remains scoped to graphs declared by
+ * the worker's own session; parent and sibling graphs stay inaccessible.
+ */
+export const WORKER_DELEGATION_GRAPH_TOOLS: readonly GraphToolName[] = Object.freeze([
+  "graph_declare",
+  "graph_wait",
+  "graph_status",
+  "graph_control",
+]);
+
+/**
  * What the host bound one SESSION as: the worker of a dispatched attempt.
  *
  * Every field is a host fact — the platform named the execution
@@ -53,6 +65,7 @@ export interface OutcomeWorkerToolGrant {
   readonly declaredTools?: readonly string[];
   readonly inheritedTools?: readonly string[];
   readonly toolPresentation?: WorkerToolPresentation;
+  readonly delegationTools?: readonly GraphToolName[];
 }
 
 /**
@@ -75,6 +88,9 @@ export interface OutcomeWorkerToolBoundary {
   ) => readonly string[] | undefined;
   readonly presentationOf?: (principal: OutcomeWorkerPrincipal) => WorkerToolPresentation | undefined;
   readonly inheritedToolsOf?: (principal: OutcomeWorkerPrincipal) => readonly string[] | undefined;
+  readonly delegationToolsOf?: (principal: OutcomeWorkerPrincipal) => readonly GraphToolName[] | undefined;
+  /** Whether a bound worker session declared (owns) the target graph. */
+  readonly ownsGraph?: (sessionId: string, graphId: string) => boolean;
 }
 
 /**
@@ -204,6 +220,16 @@ function workerToolRefusal(
   if (sessionId === undefined || sessionId.length === 0) return undefined;
   const principal = boundary.principalOf(sessionId);
   if (principal === undefined) return undefined;
+  let delegationTools: readonly GraphToolName[] = [];
+  try {
+    const resolved = boundary.delegationToolsOf?.(principal);
+    if (resolved !== undefined) {
+      delegationTools = resolved.filter(name => WORKER_DELEGATION_GRAPH_TOOLS.includes(name));
+    }
+  } catch {
+    // An unreadable delegation grant never widens the worker boundary.
+  }
+  if (isGraphToolName(toolName) && delegationTools.includes(toolName)) return undefined;
   let presentationTools: readonly string[] = [];
   try {
     presentationTools = workerPresentationTools(boundary.presentationOf?.(principal));
@@ -219,6 +245,7 @@ function workerToolRefusal(
     toolName,
     [
       ...boundary.granted,
+      ...delegationTools,
       ...presentationTools,
       ...(inherited ?? []).filter(isWorkerTaskTool),
     ],
@@ -418,6 +445,50 @@ function requestedGraphIdOf(args: Record<string, unknown>): string {
 }
 
 /**
+ * Bound workers with delegation tools may control ONLY graphs declared by
+ * their own session, including approval commands (`approve`/`reject`).
+ * Checked before `applyGraphControl` so cross-owner approval exceptions cannot
+ * reach parent or sibling graphs and cannot leak their attempt identifiers.
+ */
+function workerGraphControlScopeRefusal(
+  toolName: string,
+  args: Record<string, unknown>,
+  boundary: OutcomeWorkerToolBoundary | undefined,
+  sessionId: string | undefined,
+): string | undefined {
+  if (toolName !== "graph_control" || boundary === undefined) return undefined;
+  if (sessionId === undefined || sessionId.length === 0) return undefined;
+  const principal = boundary.principalOf(sessionId);
+  if (principal === undefined) return undefined;
+  const graphId = requestedGraphIdOf(args);
+  let owns = false;
+  try {
+    owns = graphId.length > 0 && boundary.ownsGraph?.(sessionId, graphId) === true;
+  } catch {
+    owns = false;
+  }
+  if (owns) return undefined;
+  return JSON.stringify(
+    {
+      kind: "refused",
+      graphId,
+      refusals: [
+        {
+          code: "control-not-authorized",
+          path: "$.principal",
+          message:
+            `graph-control refused [control-not-authorized]: dispatched worker session ` +
+            `${JSON.stringify(sessionId)} may control only graphs declared by its own session; ` +
+            `graph ${JSON.stringify(graphId)} is outside this worker's scope`,
+        },
+      ],
+    },
+    null,
+    2,
+  );
+}
+
+/**
  * Report what one cancel delivery established, per attempt.
  *
  * `confirmed` is the platform's own substantiation; every other state leaves the execution
@@ -520,6 +591,13 @@ function withInvocation<Args extends z.ZodRawShape>(
             parsed.error.issues.map((issue) => issue.path.join(".") + ":" + issue.code),
           );
         }
+        const controlScopeRefusal = workerGraphControlScopeRefusal(
+          name,
+          parsed.data,
+          attribution.workerBoundary,
+          context?.sessionID,
+        );
+        if (controlScopeRefusal !== undefined) return controlScopeRefusal;
         return await inner(parsed.data, context);
       } finally {
         attribution.holder.clear();

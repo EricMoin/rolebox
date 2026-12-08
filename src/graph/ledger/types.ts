@@ -1623,7 +1623,7 @@ export interface AcceptanceLedger extends AcceptanceLedgerTx {
    * callback already committed, so a state that cannot be stored can never leave
    * a receipt, an event or an effect behind.
    */
-  runInTransaction<R>(fn: (tx: AcceptanceLedgerTx) => R): R;
+  runInTransaction<R>(fn: (tx: AcceptanceLedgerTx) => R, mode?: "immediate"): R;
   /** Close the substrate. Idempotent; a closed ledger refuses further use. */
   close(): void;
 }

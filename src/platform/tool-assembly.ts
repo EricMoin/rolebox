@@ -1,4 +1,4 @@
-import { bindRoleVisibility, type RoleForSession } from "./role-visibility.ts";
+import { bindRoleVisibility, type RoleForSession, type WorkerSessionCheck } from "./role-visibility.ts";
 /**
  * tool-assembly.ts — Cross-platform tool assembly.
  *
@@ -60,6 +60,7 @@ export interface BuildToolsOptions {
   subagentModelKey?: Map<string, string>;
   resolvedRoles: ResolvedRole[];
   getEffectiveAgent?: RoleForSession;
+  isWorkerSession?: WorkerSessionCheck;
   directory: string;
   // Accepted for future use; not consulted in Phase 1 tool assembly.
   capabilities: PlatformCapabilities;
@@ -246,5 +247,5 @@ export function buildCanonicalTools(
     Object.assign(tools, opts.teamTools);
   }
 
-  return bindRoleVisibility(tools, opts.resolvedRoles, opts.getEffectiveAgent);
+  return bindRoleVisibility(tools, opts.resolvedRoles, opts.getEffectiveAgent, opts.isWorkerSession);
 }

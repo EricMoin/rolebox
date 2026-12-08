@@ -181,7 +181,7 @@ export function decodeStoredDefinition(
   };
 }
 export type DeclaredGraphStoreReading =
-  | { readonly kind: "ok"; readonly declared: StoredDeclaredGraph }
+  | { readonly kind: "ok"; readonly declared: StoredDeclaredGraph; readonly originSessionId?: string }
   | { readonly kind: "absent" }
   | { readonly kind: "blocked"; readonly verdict: GraphStoreLoadResult }
   | { readonly kind: "refused"; readonly issues: readonly StoredDefinitionIssue[] };
@@ -196,8 +196,13 @@ export function readStoredDefinition(
     const row = store.readDefinition(graphId);
     if (row === undefined) return { kind: "absent" };
     const decoded = decodeStoredDefinition(row);
+    const originSessionId = store.readInvocationOrigin(graphId)?.sessionId;
     return decoded.kind === "ok"
-      ? { kind: "ok", declared: decoded.declared }
+      ? {
+        kind: "ok",
+        declared: decoded.declared,
+        ...(originSessionId === undefined ? {} : { originSessionId }),
+      }
       : { kind: "refused", issues: decoded.issues };
   } finally {
     store.close();

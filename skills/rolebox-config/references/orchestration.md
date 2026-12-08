@@ -105,8 +105,32 @@ usage limits future dispatch and does not cancel work already running.
 ### Worker tool presentation
 
 Task-tool authorization depends on the host. The
-graph node's `tools` list is legacy metadata. Graph control, team orchestration
-and recursive dispatch remain unavailable to workers.
+graph node's `tools` list is legacy metadata. Parent graph control and team
+orchestration remain unavailable to workers. Leaf workers (and workers on hosts
+without nested delegation) cannot dispatch further work.
+
+On DSH, a dispatched graph worker whose resolved role defines direct private
+`subagents` (and does not set `tools.graph_declare: false`) receives scoped
+sub-graph delegation tools (`graph_declare`, `graph_wait`, `graph_status`,
+`graph_control`) alongside `graph_submit_outcome`, plus an
+`## Available sub-agents` list naming only its own direct private children.
+If another host tool collides with a `graph_*` tool name, Rolebox authorizes
+and prompts the registered `rb_graph_*` alias instead of the colliding host
+tool (and withholds delegation if `graph_declare` or `graph_wait` cannot be
+registered). Once any role — including a top-level role — runs as a dispatched
+graph node, it may only target its own direct private subagents in
+`graph_declare` (never top-level roles or foreign subagents), guaranteeing an
+acyclic finite delegation tree. `graph_status`, `graph_control` (including
+`approve`/`reject`) and `graph_wait` are scoped strictly to graphs declared by
+that worker's own session; parent and sibling graphs remain inaccessible, and
+`graph_audit` stays forbidden. After calling `graph_declare`, a delegating DSH
+worker must call `graph_wait` in the same turn so it stays active until the
+sub-graph reaches `complete`, `stopped` or `attention` (ending the turn would
+dispose the worker run). Cancelling, timing out, failing or retrying a parent
+attempt cascades cancellation to still-active child graphs declared by that
+worker session (preserving already-completed child graphs), replays unconfirmed
+cancellations across retries and restarts, and revokes further child-graph
+delegation for that attempt.
 
 On DSH the worker inherits the parent's agent preset, including its persona.
 Its attempt handoff identifies the assigned node, permitted outcomes and
@@ -115,13 +139,16 @@ assigned attempt. Stop once the host accepts the submission. If it rejects
 the outcome or evidence, use the reported reason to correct the submission.
 
 On DSH Standard and Workbench, the declaring session's preset supplies the
-scoped tool catalog. Each node's `agent` selects the resolved role whose
-`tools` rules apply to that worker. The declaring role's rules govern its own
-calls, including a denied native tool that the host still lists in its schema.
-Host registration, scope, approvals and sandbox limits also apply to workers.
-DSH reserves `subagent`, `subagent_fork` and `workflow` for the parent. If
-your preset renames a delegation tool, set its published name to `false` in
-the worker role's `tools` map to prevent recursive dispatch.
+scoped tool catalog (including when a delegating worker starts a child worker,
+so a child's `tools` policy is evaluated against the full preset catalog rather
+than the intermediate worker's narrower task-tool grant). Each node's `agent`
+selects the resolved role whose `tools` rules apply to that worker. The
+declaring role's rules govern its own calls, including a denied native tool
+that the host still lists in its schema. Host registration, scope, approvals
+and sandbox limits also apply to workers. DSH reserves native `subagent`,
+`subagent_fork` and `workflow` for the parent. If your preset renames a native
+delegation tool, set its published name to `false` in the worker role's `tools`
+map to prevent native recursive dispatch.
 
 The following `coordinator/role.yaml` assigns command execution and source
 review to two private children.
@@ -322,8 +349,8 @@ intermediate node completion keeps waiting.
 retries; supply it to wait for a specific archived run. `timeout_ms` accepts integers
 from `1` to `540000`, default `540000`. On `status: "timeout"`, call `graph_wait`
 again with the returned graph/run IDs. `include_output` defaults to `true`; set it
-to `false` to omit accepted data. Node prompts are omitted. Only the session that declared the graph may wait, and graph workers are refused.
-This wait tool is registered on Codex and Antigravity; other hosts retain their notification workflow.
+to `false` to omit accepted data. Node prompts are omitted. Only the session that declared the graph may wait; leaf workers and workers on hosts without nested delegation are refused.
+This wait tool is registered on DSH, Codex and Antigravity; other hosts retain their notification workflow.
 
 Cancellation stops waiting and returns `status: "cancelled"`; it does not cancel
 workers. Use `graph_control` for explicit lifecycle changes and `graph_status` for

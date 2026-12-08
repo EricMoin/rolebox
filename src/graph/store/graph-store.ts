@@ -986,7 +986,7 @@ export class GraphStore {
    * transaction — and a nested call is REFUSED rather than silently becoming a
    * savepoint whose rollback scope differs.
    */
-  transaction<R>(fn: (tx: GraphStoreTx) => R): R {
+  transaction<R>(fn: (tx: GraphStoreTx) => R, mode?: "immediate"): R {
     this.assertOpen("runInTransaction");
     if (this.connection.depth > 0) {
       throw new GraphStoreWriteError(
@@ -1003,7 +1003,7 @@ export class GraphStore {
         );
       }
       return result;
-    });
+    }, mode);
   }
 
   /**
@@ -1076,7 +1076,7 @@ export class GraphStore {
    * connection sees the open transaction and joins it instead of opening a
    * second one over the same file.
    */
-  private inTransaction<R>(work: () => R): R {
+  private inTransaction<R>(work: () => R, mode?: "immediate"): R {
     if ((this.connection.observers?.size ?? 0) > 0) ensureDirtyGraphJournal(this.db);
     this.connection.depth += 1;
     let committed = false;
@@ -1094,7 +1094,7 @@ export class GraphStore {
           }
         }
         return result;
-      })();
+      }, mode)();
       committed = true;
       return result;
     } finally {

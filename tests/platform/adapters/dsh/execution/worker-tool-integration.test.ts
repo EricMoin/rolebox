@@ -453,4 +453,32 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
       expect(f.executions).toHaveLength(1);
     } finally { f.boundary.dispose(); }
   });
+
+  it("exposes scoped delegation graph tools when granted while keeping graph_audit and native delegation blocked, and retains unfiltered rawCatalogOf", async () => {
+    const f = fixture({
+      inheritedTools: ["custom_search"],
+      toolPresentation: { mode: "discover", preload: ["custom_search"] },
+      delegationTools: ["graph_declare", "graph_wait", "graph_status", "graph_control"],
+    });
+    for (const name of ["graph_declare", "graph_wait", "graph_status", "graph_audit", "subagent", "team_create"]) {
+      f.register(name);
+    }
+    try {
+      await f.start();
+      const visible = await f.visible();
+      for (const allowed of ["graph_submit_outcome", "graph_declare", "graph_wait", "graph_status", "graph_control"]) {
+        expect(visible).toContain(allowed);
+        expect(f.guard(allowed)).toBeUndefined();
+      }
+      for (const denied of ["graph_audit", "subagent", "team_create"]) {
+        expect(visible).not.toContain(denied);
+        expect(f.guard(denied)).toContain("Graph workers may only");
+      }
+      // rawCatalogOf preserves tools outside the worker's own inheritedTools so child workers
+      // dispatched by this worker can still inherit their own authorized preset tools.
+      const rawNames = f.boundary.rawCatalogOf(f.agent)?.map(tool => tool.name) ?? [];
+      expect(rawNames).toContain("mcp_docs_lookup");
+      expect(rawNames).toContain("private_lookup");
+    } finally { f.boundary.dispose(); }
+  });
 });

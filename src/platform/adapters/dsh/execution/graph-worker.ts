@@ -128,6 +128,7 @@ export interface DshWorkerStartupTools {
   readonly declaredTools?: readonly string[];
   readonly inheritedTools?: readonly string[];
   readonly toolPresentation?: WorkerToolPresentation;
+  readonly delegationTools?: readonly GraphToolName[];
 }
 
 function nativeResultContent(value: unknown): DshContentBlock[] {
@@ -150,7 +151,8 @@ function nativeResultFailed(value: unknown): boolean {
 export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, tools: DshGraphWorkerRegistry,
   subscribe: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void,
   createExecutor?: DshWorkerExecutorFactory,
-  rolePromptOf?: (agent: DshWorkerAgent, startup: DshWorkerStartupTools) => string) {
+  rolePromptOf?: (agent: DshWorkerAgent, startup: DshWorkerStartupTools) => string,
+  publishedToolNames?: ReadonlyMap<string, string>) {
   const labels = new Map<string, DshWorkerStartupTools>();
   interface WorkerState {
     startup: DshWorkerStartupTools;
@@ -190,23 +192,46 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
       return { toolPresentation: host.workerToolPresentationOf?.(principal) };
     } catch { return { inheritedTools: [] }; }
   };
+  const publishedGraphTool = (canonical: GraphToolName): string | undefined =>
+    publishedToolNames === undefined ? canonical : publishedToolNames.get(canonical);
+  const canonicalGraphToolOf = (name: string): GraphToolName | undefined => {
+    if (publishedToolNames === undefined) {
+      return isGraphToolName(name) ? name : undefined;
+    }
+    for (const [canonical, published] of publishedToolNames) {
+      if (published === name && isGraphToolName(canonical)) return canonical;
+    }
+    return undefined;
+  };
+  const isBaselineGraphTool = (name: string): boolean => {
+    const canonical = canonicalGraphToolOf(name);
+    return canonical !== undefined && DSH_GRAPH_WORKER_GRANT.includes(canonical);
+  };
+  const isDelegationGraphTool = (name: string, grant: DshWorkerStartupTools): boolean => {
+    const canonical = canonicalGraphToolOf(name);
+    return canonical !== undefined && grant.delegationTools?.includes(canonical) === true;
+  };
+  const isGrantedGraphTool = (name: string, grant: DshWorkerStartupTools): boolean =>
+    isBaselineGraphTool(name) || isDelegationGraphTool(name, grant);
   const grantedBy = (name: string, grant: DshWorkerStartupTools): boolean =>
-    (isGraphToolName(name) && DSH_GRAPH_WORKER_GRANT.includes(name)) ||
+    isGrantedGraphTool(name, grant) ||
     workerPresentationTools(grant.toolPresentation).some(tool => tool === name) ||
-    dshWorkerTaskToolAllowed(name, grant.inheritedTools);
+    (canonicalGraphToolOf(name) === undefined && dshWorkerTaskToolAllowed(name, grant.inheritedTools));
   const grantedToWorker = (name: string, agent?: DshWorkerAgent): boolean => {
-    if (isGraphToolName(name) && DSH_GRAPH_WORKER_GRANT.includes(name)) return true;
+    if (isBaselineGraphTool(name)) return true;
     const grant = grantOf(agent);
     if (agent) prepared.get(agent)?.refresh?.(grant);
     return grantedBy(name, grant);
   };
   const guard = tools.guard?.(({ name, agent }) => {
     if (!isWorker(agent) || grantedToWorker(name, agent)) return;
+    const submitTool = publishedGraphTool("graph_submit_outcome") ?? "graph_submit_outcome";
     const reason = name === "graph_worker_tools" || name === "graph_worker_code"
       ? "This worker's tool presentation does not enable that entry point."
-      : dshWorkerTaskToolAllowed(name) ? "This task tool is unavailable in the session catalog or disabled for the assigned worker role."
-      : "Orchestration tools belong to the parent.";
-    return `Graph workers may only use their granted tools. ${JSON.stringify(name)} was refused. ${reason} Follow the handoff and use graph_submit_outcome to settle this attempt.`;
+      : canonicalGraphToolOf(name) === undefined && dshWorkerTaskToolAllowed(name)
+        ? "This task tool is unavailable in the session catalog or disabled for the assigned worker role."
+        : "Orchestration tools belong to the parent.";
+    return `Graph workers may only use their granted tools. ${JSON.stringify(name)} was refused. ${reason} Follow the handoff and use ${submitTool} to settle this attempt.`;
   });
   if (guard) disposers.push(guard);
   const catalogOf = (agent: DshWorkerAgent, toolSet?: unknown): readonly DshWorkerToolSchema[] | undefined => {
@@ -235,7 +260,8 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   const visibleToWorker = (name: string, grant: DshWorkerStartupTools, activated?: Set<string>): boolean => {
     if (!grantedBy(name, grant)) return false;
     const presentation = grant.toolPresentation;
-    return !presentation || presentation.mode === "native" || isGraphToolName(name) ||
+    return !presentation || presentation.mode === "native" || isGrantedGraphTool(name, grant) ||
+      workerPresentationTools(presentation).some(tool => tool === name) ||
       declaredToolsAllow(name, presentation.preload ?? []) || (presentation.mode === "discover" && activated?.has(name) === true);
   };
   const prepare = (agent?: DshWorkerAgent, admitted = false, startup: DshWorkerStartupTools = {}) => {
@@ -252,8 +278,8 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
       if (rolePromptOf) {
         const registry = agent.ctx?.systemPrompt;
         if (!registry) throw new Error("Graph workers require an agent-scoped system-prompt registry");
-        const rolePrompt = rolePromptOf(agent, state.startup);
-        owned.push(registry.section({ name: "rolebox:role", order: 50, interpolate: false, text: () => rolePrompt }));
+        rolePromptOf(agent, state.startup);
+        owned.push(registry.section({ name: "rolebox:role", order: 50, interpolate: false, text: () => rolePromptOf(agent, state.startup) }));
       }
       let invoke = tools.execute ? (execution: DshWorkerToolExecution) => tools.execute!(execution) : undefined;
       const worker = (scoped.setRoot || scoped.setExecutor) && createExecutor?.(agent);
@@ -432,12 +458,14 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
       const grant = grantOf(agent);
       return catalogOf(agent)?.filter(tool => dshWorkerTaskToolAllowed(tool.name, grant.inheritedTools));
     },
+    rawCatalogOf: (agent: DshWorkerAgent) => catalogOf(agent),
     selectedToolsOf: (agent: DshWorkerAgent) => [...(prepared.get(agent)?.selected ?? [])],
     roleOf: (agent?: DshWorkerAgent) => agent ? prepared.get(agent)?.startup.agent : undefined,
     async start<T>(label: string, create: () => Promise<T>, startup: DshWorkerStartupTools = {}): Promise<T> {
       if (!guard) throw new Error("This dsh host cannot enforce the graph worker execution guard");
       const grant = { agent: startup.agent, declaredTools: startup.declaredTools, inheritedTools: startup.inheritedTools,
-        toolPresentation: startup.toolPresentation };
+        toolPresentation: startup.toolPresentation,
+        ...(startup.delegationTools === undefined ? {} : { delegationTools: startup.delegationTools }) };
       labels.set(label, grant);
       const scope = { active: true, tools: grant };
       try { return await starting.run(scope, create); }

@@ -1,12 +1,18 @@
 import { HostGraphRuntimes, type RunningGraphRuntime } from "./graph-runtimes.ts";
 import { declaredNodeTools, declaredNodeToolPresentation } from "../compiler/plan.ts";
 import type { WorkerToolPresentation } from "../domain/worker-tools.ts";
-import { WORKER_GRANTED_GRAPH_TOOLS, bindOutcomeToolInvocation, reportControlContinuation } from "./tool-binding.ts";
-import type { OutcomeWorkerPrincipal, OutcomeWorkerToolGrant } from "./tool-binding.ts";
+import {
+  WORKER_DELEGATION_GRAPH_TOOLS,
+  WORKER_GRANTED_GRAPH_TOOLS,
+  bindOutcomeToolInvocation,
+  reportControlContinuation,
+} from "./tool-binding.ts";
+import type { GraphToolName, OutcomeWorkerPrincipal, OutcomeWorkerToolGrant } from "./tool-binding.ts";
 import { applyGraphControl, type GraphControlResult } from "../control/application.ts";
 export {
   WORKER_TOOL_FORBIDDEN_CODE,
   WORKER_GRANTED_GRAPH_TOOLS,
+  WORKER_DELEGATION_GRAPH_TOOLS,
   bindOutcomeToolInvocation,
   withCancelDelivery,
 } from "./tool-binding.ts";
@@ -27,12 +33,19 @@ import {
   type StoredRunStateReading,
 } from "../persistence/declared-record.ts";
 import { loadGraphStoreSync } from "../store/load.ts";
+import {
+  CHILD_RECLAIM_CONTROL_COMMANDS,
+  classifyChildGraphLifecycle,
+  isAttemptActiveInLedger,
+  parentAttemptInactiveRefusal,
+} from "./attempt-lifecycle.ts";
 import { SqliteAcceptanceLedger } from "../ledger/sqlite-ledger.ts";
-import type {
-  AcceptedEventRecord,
-  ControlDecisionRecord,
-  PendingEffectRecord,
-  RunReexecutionRecord,
+import {
+  STOPPING_CONTROL_COMMANDS,
+  type AcceptedEventRecord,
+  type ControlDecisionRecord,
+  type PendingEffectRecord,
+  type RunReexecutionRecord,
 } from "../ledger/types.ts";
 import {
   OutcomeGraphRuntime,
@@ -44,6 +57,7 @@ import {
   type OutcomeBudgetUsageReport,
   type OutcomeHostDerivedSettlementResult,
   type OutcomeResumeResult,
+  type OutcomeStartGuardOptions,
 } from "../outcome/runtime.ts";
 import type { HostDerivedSettlement } from "../outcome/host-derived.ts";
 import type {
@@ -214,6 +228,11 @@ export interface OutcomeHostOptions {
   readonly deliver: HostDispatchDelivery;
   /** Resolve task tools for the compiled worker role in the declaring host invocation. */
   readonly workerTaskToolsOf?: (invocation: HostDispatchInvocation, workerAgent: string) => readonly string[] | undefined;
+  /** Resolve graph delegation tools for workers whose role owns private direct subagents. */
+  readonly workerDelegationToolsOf?: (
+    invocation: HostDispatchInvocation,
+    workerAgent: string,
+  ) => readonly GraphToolName[] | undefined;
   /** A preset can own worker presentation. Returning undefined keeps the node's declared mode. */
   readonly workerToolPresentationOf?: (
     invocation: HostDispatchInvocation, workerAgent: string, inheritedTools: readonly string[] | undefined,
@@ -987,6 +1006,7 @@ export class OutcomeHost {
     | undefined;
   private readonly dispatchAdapter: HostOutcomeDispatch;
   private readonly workerTaskToolsOf: OutcomeHostOptions["workerTaskToolsOf"];
+  private readonly workerDelegationPolicy: OutcomeHostOptions["workerDelegationToolsOf"];
   private readonly presentationPolicy: OutcomeHostOptions["workerToolPresentationOf"];
   private readonly defaultWorkerToolPresentation: WorkerToolPresentation | undefined;
   /** The platform port the boot sweep observes a confirmed execution through. */
@@ -1079,6 +1099,7 @@ export class OutcomeHost {
     });
     this.workerSessionOf = options.workerSessionOf;
     this.workerTaskToolsOf = options.workerTaskToolsOf;
+    this.workerDelegationPolicy = options.workerDelegationToolsOf;
     this.presentationPolicy = options.workerToolPresentationOf;
     this.defaultWorkerToolPresentation = options.defaultWorkerToolPresentation;
     this.observeExecution = options.observeExecution;
@@ -1595,10 +1616,64 @@ export class OutcomeHost {
     invocation: OutcomeHostInvocation = {},
   ): Promise<OutcomeResumeResult> {
     this.assertOpen();
+    const existingOrigin = this.origins.get(graphId);
+    if (
+      existingOrigin !== undefined &&
+      invocation.sessionId !== undefined &&
+      invocation.sessionId.length > 0 &&
+      existingOrigin.sessionId !== invocation.sessionId
+    ) {
+      return Object.freeze({
+        kind: "refused" as const,
+        refusals: Object.freeze([
+          {
+            code: "host-identity-mismatch" as const,
+            message:
+              `graph ${JSON.stringify(graphId)} is already owned by another session and cannot be started by session ${JSON.stringify(invocation.sessionId)}`,
+          },
+        ]),
+      });
+    }
+    const parentPrincipal =
+      invocation.sessionId !== undefined && invocation.sessionId.length > 0
+        ? this.parentWorkerPrincipalOf(invocation.sessionId)
+        : undefined;
+    if (parentPrincipal !== undefined) {
+      const earlyRefusal = this.checkParentAttemptForGraphStart(graphId, parentPrincipal);
+      if (earlyRefusal !== undefined) {
+        return Object.freeze({
+          kind: "refused" as const,
+          refusals: Object.freeze([earlyRefusal]),
+        });
+      }
+    }
     const { runtime, ledger } = await this.runtimeFor(graphId);
     this.rememberOrigin(graphId, invocation);
-    if (this.pendingReexecutionOf(graphId, ledger) === undefined) {
+    const pendingReexecution = this.pendingReexecutionOf(graphId, ledger);
+    if (pendingReexecution === undefined) {
       await this.primePlatformReadings(graphId, runtime, ledger, invocation);
+    }
+    const startGuard: OutcomeStartGuardOptions | undefined =
+      parentPrincipal === undefined
+        ? undefined
+        : {
+            beforeStartInTransaction: (tx) =>
+              isAttemptActiveInLedger(tx, parentPrincipal)
+                ? undefined
+                : parentAttemptInactiveRefusal(parentPrincipal, graphId),
+          };
+    if (parentPrincipal !== undefined) {
+      const postAwaitPending = this.pendingReexecutionOf(graphId, ledger);
+      const childLifecycle = classifyChildGraphLifecycle(ledger, graphId);
+      const terminalWithoutReexec =
+        postAwaitPending === undefined &&
+        (childLifecycle === "complete" || childLifecycle === "stopped");
+      if (!terminalWithoutReexec && !isAttemptActiveInLedger(ledger, parentPrincipal)) {
+        return Object.freeze({
+          kind: "refused" as const,
+          refusals: Object.freeze([parentAttemptInactiveRefusal(parentPrincipal, graphId)]),
+        });
+      }
     }
     this.setInvocation(invocation);
     try {
@@ -1609,9 +1684,9 @@ export class OutcomeHost {
       // follow-up, the boot sweep, a restart), so an order survives the process
       // that decided it instead of being a command nothing would finish.
       if (this.pendingReexecutionOf(graphId, ledger) !== undefined) {
-        return this.reexecuteDeclaredGraph(graphId, runtime, ledger);
+        return this.reexecuteDeclaredGraph(graphId, runtime, ledger, startGuard);
       }
-      return runtime.resume(this.clock());
+      return runtime.resume(this.clock(), startGuard);
     } finally {
       this.holder.clear();
     }
@@ -1656,8 +1731,9 @@ export class OutcomeHost {
     graphId: string,
     runtime: OutcomeGraphRuntime,
     ledger: SqliteAcceptanceLedger,
+    startGuard?: OutcomeStartGuardOptions,
   ): OutcomeResumeResult {
-    const reexecuted = runtime.reexecute(this.clock());
+    const reexecuted = runtime.reexecute(this.clock(), startGuard);
     if (reexecuted.kind === "refused") {
       return { kind: "refused", refusals: reexecuted.refusals };
     }
@@ -1981,6 +2057,11 @@ export class OutcomeHost {
           if (deliveries.blocked !== undefined) {
             cancelBlocked.push(graphId + ":" + deliveries.blocked);
           }
+        } else if (result.kind === "resumed" && this.workerSessionOf !== undefined) {
+          // Even when the parent run itself is still executing (e.g., an attempt-scoped
+          // failure, timeout, or retry), reclaim any child graphs owned by ended/superseded
+          // attempts whose cascade was interrupted before restart.
+          await this.reclaimChildrenForGraph(graphId);
         }
         // ── RE-READ THE HOST'S TERMINAL STATE (P2 item 6) ───────────────────
         //
@@ -2372,8 +2453,10 @@ export class OutcomeHost {
   async deliverCancelIntents(
     graphId: string,
     options: OutcomeCancelDeliveryOptions = {},
+    visited: Set<string> = new Set(),
   ): Promise<OutcomeCancelDeliveryReport> {
     this.assertOpen();
+    visited.add(graphId);
     const at = options.at ?? this.clock();
     let ledger: SqliteAcceptanceLedger;
     try {
@@ -2386,17 +2469,24 @@ export class OutcomeHost {
       });
     }
     let runId: string | undefined;
-    let decisions: readonly ControlDecisionRecord[];
+    let targets: readonly ControlDecisionRecord[];
+    let childReclaimDecisions: readonly ControlDecisionRecord[];
     try {
       runId = ledger.runs.readRun(graphId)?.runId;
-      // Node timeouts and run stops both leave cancellation intents for their
-      // exact attempts. A control decision alone does not confirm interruption.
-      decisions = ledger.runs
+      // Platform cancel intents cover run stops and attempt timeouts; child-graph
+      // reclamation additionally covers attempt failures and retries that supersede
+      // a parent attempt and revoke its worker grant.
+      const runDecisions = ledger.runs
         .controlDecisions(graphId)
-        .filter(
-          (decision) =>
-            decision.command === "cancel" || decision.command === "budget-stop" || decision.command === "timeout",
-        );
+        .filter((decision) => runId === undefined || decision.runId === runId);
+      targets = runDecisions.filter(
+        (decision) =>
+          STOPPING_CONTROL_COMMANDS.includes(decision.command) &&
+          decision.command !== "failure",
+      );
+      childReclaimDecisions = runDecisions.filter((decision) =>
+        CHILD_RECLAIM_CONTROL_COMMANDS.includes(decision.command),
+      );
     } catch (error) {
       return Object.freeze({
         graphId,
@@ -2404,10 +2494,18 @@ export class OutcomeHost {
         blocked: errorText(error),
       });
     }
-    const targets = decisions.filter(
-      (decision) => runId === undefined || decision.runId === runId,
-    );
     if (targets.length === 0) {
+      if (childReclaimDecisions.length > 0) {
+        await this.cascadeCancelForAttempts(
+          graphId,
+          childReclaimDecisions.map(decision => ({
+            execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
+            reason: decision.reason,
+          })),
+          options,
+          visited,
+        );
+      }
       return Object.freeze({
         graphId,
         ...(runId === undefined ? {} : { runId }),
@@ -2584,11 +2682,127 @@ export class OutcomeHost {
         );
       }),
     );
+    await this.cascadeCancelForAttempts(
+      graphId,
+      childReclaimDecisions.map(decision => ({
+        execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
+        reason: decision.reason,
+      })),
+      options,
+      visited,
+    );
     return Object.freeze({
       graphId,
       ...(runId === undefined ? {} : { runId }),
       entries: Object.freeze(entries),
     });
+  }
+
+  private async reclaimChildrenForGraph(graphId: string): Promise<void> {
+    if (this.closed || !this.workerSessionOf) return;
+    let ledger: SqliteAcceptanceLedger;
+    try {
+      ledger = (await this.runtimeFor(graphId)).ledger;
+    } catch {
+      return;
+    }
+    let decisions: readonly ControlDecisionRecord[];
+    try {
+      const runId = ledger.runs.readRun(graphId)?.runId;
+      decisions = ledger.runs
+        .controlDecisions(graphId)
+        .filter(
+          (decision) =>
+            CHILD_RECLAIM_CONTROL_COMMANDS.includes(decision.command) &&
+            (runId === undefined || decision.runId === runId),
+        );
+    } catch {
+      return;
+    }
+    if (decisions.length === 0) return;
+    await this.cascadeCancelForAttempts(
+      graphId,
+      decisions.map(decision => ({
+        execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
+        reason: decision.reason,
+      })),
+      {},
+      new Set([graphId]),
+    );
+  }
+
+  /**
+   * Cascade a parent attempt termination/supersession down to any child graphs
+   * declared by that attempt's confirmed worker session, recursively.
+   *
+   * - `unstarted` / `complete` child graphs are skipped (preserving completed work).
+   * - `stopped` child graphs are NOT re-cancelled in the ledger, but DO re-enter
+   *   `deliverCancelIntents` so unconfirmed platform cancel effects (e.g. a prior
+   *   `requested` reply or crash) are retried and grandchildren are still traversed.
+   * - `executing` child graphs receive a durable `cancel` control command followed
+   *   by cancel-intent delivery.
+   */
+  private async cascadeCancelForAttempts(
+    parentGraphId: string,
+    attempts: readonly { readonly execution?: HostExecutionIdentity; readonly reason: string }[],
+    options: OutcomeCancelDeliveryOptions,
+    visited: Set<string>,
+  ): Promise<void> {
+    if (!this.workerSessionOf || attempts.length === 0) return;
+    const at = options.at ?? this.clock();
+    const store = this.sharedStore ?? GraphStore.openFile(this.storeRoot);
+    const cascaded: string[] = [];
+    try {
+      for (const { execution, reason } of attempts) {
+        if (!execution) continue;
+        const workerSessionId = this.workerSessionOf(execution);
+        if (!workerSessionId) continue;
+        for (const childGraphId of this.origins.graphIds()) {
+          if (visited.has(childGraphId)) continue;
+          if (this.originOf(childGraphId)?.sessionId !== workerSessionId) continue;
+          visited.add(childGraphId);
+          try {
+            const lifecycle = classifyChildGraphLifecycle(store, childGraphId);
+            if (lifecycle === "unstarted" || lifecycle === "complete" || lifecycle === "unreadable") {
+              continue;
+            }
+            if (lifecycle === "stopped") {
+              cascaded.push(childGraphId);
+              continue;
+            }
+            const applied = applyGraphControl(store, {
+              graphId: childGraphId,
+              command: "cancel",
+              principal: { sessionId: workerSessionId },
+              reason: `Parent graph ${parentGraphId} stopped: ${reason}`,
+              at,
+            });
+            if (applied.kind === "applied" || classifyChildGraphLifecycle(store, childGraphId) === "stopped") {
+              cascaded.push(childGraphId);
+            }
+          } catch (error) {
+            log.warn("outcome-host: cascade cancel of child graph failed", {
+              parentGraphId,
+              childGraphId,
+              error: errorText(error),
+            });
+          }
+        }
+      }
+    } finally {
+      if (store !== this.sharedStore) store.close();
+    }
+    for (const childGraphId of cascaded) {
+      try {
+        await this.deliverCancelIntents(childGraphId, options, visited);
+      } catch (error) {
+        log.warn("outcome-host: cascade cancel delivery for child graph failed", {
+          parentGraphId,
+          childGraphId,
+          error: errorText(error),
+        });
+      }
+    }
   }
 
   /**
@@ -2829,6 +3043,8 @@ export class OutcomeHost {
           this.workerDeclaredToolsOf(principal),
         presentationOf: (principal: OutcomeWorkerPrincipal) => this.workerToolPresentationOf(principal),
         inheritedToolsOf: (principal: OutcomeWorkerPrincipal) => this.workerToolGrantOf(principal).inheritedTools,
+        delegationToolsOf: (principal: OutcomeWorkerPrincipal) => this.workerToolGrantOf(principal).delegationTools,
+        ownsGraph: (sessionId: string, graphId: string) => this.originOf(graphId)?.sessionId === sessionId,
       },
       ...(getEffectiveAgent === undefined ? {} : { getEffectiveAgent }),
     });
@@ -2936,6 +3152,8 @@ export class OutcomeHost {
   ): void {
     const sessionId = invocation.sessionId;
     if (typeof sessionId !== "string" || sessionId.length === 0) return;
+    const existing = this.origins.get(graphId);
+    if (existing !== undefined && existing.sessionId !== sessionId) return;
     this.origins.record(
       graphId,
       invocation.agent === undefined || invocation.agent.length === 0
@@ -3097,8 +3315,8 @@ export class OutcomeHost {
     const principal = this.workerPrincipalOf(sessionId);
     if (principal === undefined) return true;
     return (
-      principal.graphId === identity.graphId &&
-      principal.attemptId === identity.attemptId
+      (principal.graphId === identity.graphId && principal.attemptId === identity.attemptId) ||
+      this.originOf(identity.graphId)?.sessionId === sessionId
     );
   }
 
@@ -3110,24 +3328,136 @@ export class OutcomeHost {
     const binding = this.nodeToolGrantOf(principal);
     if (!binding) return BASELINE_WORKER_GRANT;
     const { agent, grant } = binding;
-    if (!this.workerTaskToolsOf && !this.presentationPolicy) return grant;
+    if (!this.workerTaskToolsOf && !this.presentationPolicy && !this.workerDelegationPolicy) return grant;
     try {
       const origin = this.originOf(principal.graphId);
       // A lost origin cannot substantiate a preset override or a legacy code broker.
       if (!origin && this.presentationPolicy) return BASELINE_WORKER_GRANT;
-      const tools = this.hostWorkerTools(origin, agent, grant.toolPresentation);
+      const tools = this.hostWorkerTools(origin, agent, grant.toolPresentation, principal);
       return Object.freeze({ ...grant, ...tools });
     } catch { return BASELINE_WORKER_GRANT; }
   }
 
-  private hostWorkerTools(invocation: HostDispatchInvocation | undefined, workerAgent: string, declared?: WorkerToolPresentation) {
+  private hostWorkerTools(
+    invocation: HostDispatchInvocation | undefined,
+    workerAgent: string,
+    declared?: WorkerToolPresentation,
+    principal?: OutcomeWorkerPrincipal,
+  ) {
     const inheritedTools = this.inheritedTaskTools(invocation, workerAgent);
+    const delegationTools = this.resolvedDelegationTools(invocation, workerAgent, principal);
     const preset = invocation && this.presentationPolicy?.(invocation, workerAgent, inheritedTools);
     const toolPresentation = preset ?? declared ?? this.defaultWorkerToolPresentation;
     return {
       ...(inheritedTools === undefined ? {} : { inheritedTools }),
+      ...(delegationTools === undefined ? {} : { delegationTools }),
       ...(toolPresentation === undefined ? {} : { toolPresentation }),
     };
+  }
+
+  private resolvedDelegationTools(
+    invocation: HostDispatchInvocation | undefined,
+    workerAgent: string,
+    principal?: OutcomeWorkerPrincipal,
+  ): readonly GraphToolName[] | undefined {
+    if (!this.workerDelegationPolicy) return undefined;
+    if (!invocation || (principal !== undefined && !this.isWorkerAttemptActive(principal))) {
+      return Object.freeze([]);
+    }
+    try {
+      const tools = this.workerDelegationPolicy(invocation, workerAgent);
+      if (!Array.isArray(tools) || tools.length === 0) return Object.freeze([]);
+      const allowed = [...new Set(tools.filter(name => WORKER_DELEGATION_GRAPH_TOOLS.includes(name)))];
+      return Object.freeze(allowed);
+    } catch {
+      return Object.freeze([]);
+    }
+  }
+
+  /**
+   * Resolve a session's confirmed worker principal using the in-memory map or
+   * the writable store without opening a retained read-only `workerReadStore`.
+   */
+  private parentWorkerPrincipalOf(sessionId: string): OutcomeWorkerPrincipal | undefined {
+    const remembered = this.workerPrincipals.get(sessionId);
+    if (remembered !== undefined) return remembered;
+    const workerSessionOf = this.workerSessionOf;
+    if (workerSessionOf === undefined) return undefined;
+    let store: GraphStore | undefined;
+    let ownsStore = false;
+    try {
+      if (this.sharedStore !== undefined) {
+        store = this.sharedStore;
+      } else {
+        store = GraphStore.openFile(this.storeRoot);
+        ownsStore = true;
+      }
+      for (const row of store.readWorkerExecutions()) {
+        if (row.state !== "created") continue;
+        if (workerSessionOf(row.execution) !== sessionId) continue;
+        return Object.freeze({
+          graphId: row.graphId,
+          attemptId: row.attemptId,
+          executionId: row.execution.executionId,
+          workerSessionId: sessionId,
+        });
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (ownsStore && store !== undefined) store.close();
+    }
+  }
+
+  /**
+   * Fast-path pre-await check for `startDeclaredGraph`: refuses starting or
+   * re-dispatching a child graph whose parent attempt is already inactive, while
+   * allowing already-terminal (`complete` / `stopped`) child graphs without a
+   * pending re-execution to resume during recovery so unconfirmed cancels can be
+   * replayed without launching new work.
+   */
+  private checkParentAttemptForGraphStart(
+    childGraphId: string,
+    parentPrincipal: OutcomeWorkerPrincipal,
+  ) {
+    let store: GraphStore | undefined;
+    let ownsStore = false;
+    try {
+      if (this.sharedStore !== undefined) {
+        store = this.sharedStore;
+      } else {
+        store = GraphStore.openFile(this.storeRoot);
+        ownsStore = true;
+      }
+      if (isAttemptActiveInLedger(store, parentPrincipal)) return undefined;
+      const lifecycle = classifyChildGraphLifecycle(store, childGraphId);
+      const run = store.runs.readRun(childGraphId);
+      const reexec = run !== undefined ? store.runs.readReexecution(childGraphId, run.runId) : undefined;
+      const hasPendingReexec = reexec !== undefined && reexec.successorRunId === undefined;
+      if (!hasPendingReexec && (lifecycle === "complete" || lifecycle === "stopped")) {
+        return undefined;
+      }
+      return parentAttemptInactiveRefusal(parentPrincipal, childGraphId);
+    } catch {
+      return parentAttemptInactiveRefusal(parentPrincipal, childGraphId);
+    } finally {
+      if (ownsStore && store !== undefined) store.close();
+    }
+  }
+
+  /**
+   * Whether the worker's own attempt in its parent graph is still active and
+   * unstopped. Reuses the retained read-only snapshot when on the worker
+   * authorization path and reads only the parent graph's current run, control,
+   * state row, accepted events, and current-run control decisions.
+   */
+  private isWorkerAttemptActive(principal: OutcomeWorkerPrincipal): boolean {
+    if (this.closed) return false;
+    if (this.sharedStore !== undefined) {
+      return isAttemptActiveInLedger(this.sharedStore, principal);
+    }
+    return this.readWorkerSnapshot(store => isAttemptActiveInLedger(store, principal)) === true;
   }
 
   private inheritedTaskTools(invocation: HostDispatchInvocation | undefined, workerAgent: string): readonly string[] | undefined {

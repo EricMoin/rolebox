@@ -210,7 +210,7 @@ function createGraphDeclareTool(
           "The v3 declaration as JSON text or an already-parsed JSON value: " +
           "{ version: 3, name, nodes[], edges[], loop_groups?[] } with the closed " +
           "v3 grammar (nodes declare outcomes; every edge binds one). " +
-          "The host resolves each worker's authorized task tools. Node tool lists cannot change that grant. Graph control and recursive dispatch remain unavailable. " +
+          "The host resolves each worker's authorized task tools. Node tool lists cannot change that grant. Parent graph control remains unavailable to workers; on hosts that support nested delegation (such as DSH), a worker whose role defines direct private subagents may declare and wait on sub-graphs targeting only its own direct subagents. " +
           "On DSH Standard and Workbench, omit toolPresentation: the preset supplies discovery and the worker role supplies its initial tools. " +
           "Other presets and hosts can support toolPresentation: { mode: 'native' | 'discover' | 'code', preload?: [exact granted names] }. " +
           "Presentation controls schema visibility only. See worker-tools.md for host support.",

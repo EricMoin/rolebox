@@ -19,12 +19,16 @@ function roles(): ResolvedRole[] {
   ];
 }
 
-function fixture(result = "host-result", getEffectiveAgent?: (sessionID?: string) => string | undefined) {
+function fixture(
+  result = "host-result",
+  getEffectiveAgent?: (sessionID?: string) => string | undefined,
+  isWorkerSession?: (sessionID?: string) => boolean,
+) {
   const execute = vi.fn(async () => result);
   const graph: CanonicalToolDef = { description: "Host-bound graph tool", args: {}, execute };
   const tools = buildCanonicalTools({
     resolvedRoles: roles(), directory: "/tmp/rolebox-visibility", capabilities: opencodeCapabilities(),
-    outcomeGraphTools: { graph_declare: graph }, getEffectiveAgent,
+    outcomeGraphTools: { graph_declare: graph }, getEffectiveAgent, isWorkerSession,
   });
   return { tool: tools.graph_declare, execute };
 }
@@ -88,6 +92,35 @@ describe("graph role delegation boundary", () => {
   it("leaves malformed declaration diagnostics to the graph compiler", async () => {
     const { tool, execute } = fixture("compiler-refusal");
     expect(await tool.execute({ declaration: "invalid JSON" }, makeToolContext({ agent: "engineer" }))).toBe("compiler-refusal");
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("restricts a dispatched top-level role worker to its own direct private children (no top-level roles)", async () => {
+    const { tool, execute } = fixture("host-result", () => "engineer", sid => sid === "worker-session");
+    const workerCtx = makeToolContext({ sessionID: "worker-session", agent: "" });
+    // Allowed: direct private child of engineer
+    expect(await tool.execute({ declaration: declaration("engineer--worker") }, workerCtx)).toBe("host-result");
+    expect(execute).toHaveBeenCalledTimes(1);
+    // Refused: any top-level role (including peers and itself), foreign children, grandchildren
+    for (const target of ["designer", "engineer", "designer--private", "engineer--worker--nested"]) {
+      const result = await tool.execute({ declaration: declaration(target) }, workerCtx);
+      expect(result).toContain("graph_declare refused");
+      expect(result).toContain("direct child subagents");
+    }
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("restricts a dispatched nested subagent worker to its own direct children and fails closed for leaves or unresolved workers", async () => {
+    const { tool, execute } = fixture("host-result", undefined, sid => sid === "worker-session");
+    const nestedWorker = makeToolContext({ sessionID: "worker-session", agent: "engineer--worker" });
+    expect(await tool.execute({ declaration: declaration("engineer--worker--nested") }, nestedWorker)).toBe("host-result");
+    for (const target of ["designer", "engineer", "engineer--worker", "designer--private"]) {
+      expect(await tool.execute({ declaration: declaration(target) }, nestedWorker)).toContain("graph_declare refused");
+    }
+    const leafWorker = makeToolContext({ sessionID: "worker-session", agent: "engineer--worker--nested" });
+    expect(await tool.execute({ declaration: declaration("engineer") }, leafWorker)).toContain("graph_declare refused");
+    const unknownWorker = makeToolContext({ sessionID: "worker-session", agent: "" });
+    expect(await tool.execute({ declaration: declaration("engineer") }, unknownWorker)).toContain("graph_declare refused");
     expect(execute).toHaveBeenCalledTimes(1);
   });
 });

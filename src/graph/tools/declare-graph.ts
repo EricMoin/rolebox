@@ -582,7 +582,7 @@ export type ExistingDeclaredGraph =
   /** No state file exists for the id: this is a first declaration. */
   | { readonly kind: "absent" }
   /** A declared graph, with the plan revision its file carries. */
-  | { readonly kind: "declared"; readonly planRevision: string }
+  | { readonly kind: "declared"; readonly planRevision: string; readonly originSessionId?: string }
   /** A file exists but is not this build's declared-graph record — never
    * overwrite it blindly. */
   | { readonly kind: "unreadable"; readonly reason: string };
@@ -614,7 +614,11 @@ export function readExistingDeclaredGraph(
   const reading = readStoredDefinition(storeDirectory, graphId);
   switch (reading.kind) {
     case "ok":
-      return { kind: "declared", planRevision: reading.declared.plan.planRevision };
+      return {
+        kind: "declared",
+        planRevision: reading.declared.plan.planRevision,
+        ...(reading.originSessionId === undefined ? {} : { originSessionId: reading.originSessionId }),
+      };
     case "absent":
       return { kind: "absent" };
     case "blocked":
@@ -686,6 +690,7 @@ export function retiredDeclaredRecord(
 export function persistDeclaredGraph(
   graph: DeclaredOutcomeGraph,
   storeDirectory: string | undefined,
+  origin?: { readonly sessionId?: string; readonly agent?: string },
 ): boolean {
   if (storeDirectory === undefined) return false;
   let store: GraphStore;
@@ -696,16 +701,56 @@ export function persistDeclaredGraph(
     return false;
   }
   try {
-    store.writeDefinition({
-      graphId: graph.graphId,
-      declarationDigest: graph.declarationDigest,
-      planRevision: graph.plan.planRevision,
-      declaration: graph.declaration,
-      plan: graph.record,
-      recordedAt: Date.now(),
-    });
-    return true;
+    return store.transaction(() => {
+      const existingOrigin = store.readInvocationOrigin(graph.graphId);
+      if (
+        existingOrigin !== undefined &&
+        origin?.sessionId !== undefined &&
+        origin.sessionId.length > 0 &&
+        existingOrigin.sessionId !== origin.sessionId
+      ) {
+        throw new GraphDeclareRefusedError(
+          "declaration-changed",
+          `graph_declare refused: graph "${graph.graphId}" is already declared by another session. ` +
+          "Declare under a unique graph name; a session may not adopt or overwrite another session's graph.",
+        );
+      }
+      const now = Date.now();
+      const written = store.writeDefinition({
+        graphId: graph.graphId,
+        declarationDigest: graph.declarationDigest,
+        planRevision: graph.plan.planRevision,
+        declaration: graph.declaration,
+        plan: graph.record,
+        recordedAt: now,
+      });
+      if (written.kind === "changed") {
+        throw new GraphDeclareRefusedError(
+          "declaration-changed",
+          `graph_declare refused: graph "${graph.graphId}" already owns a PERSISTED compiled ` +
+          `plan (revision ${written.definition.planRevision}) and the incoming declaration compiles to ` +
+          `${graph.plan.planRevision}. The persisted plan is authoritative for the declaration ` +
+          "it was compiled from — it is neither overwritten nor silently dropped. Declare " +
+          "under a new graph name; replacing a plan is a separate replanning decision.",
+        );
+      }
+      if (
+        existingOrigin === undefined &&
+        origin?.sessionId !== undefined &&
+        origin.sessionId.length > 0
+      ) {
+        store.recordInvocationOrigin(
+          graph.graphId,
+          origin.agent !== undefined && origin.agent.length > 0
+            ? { sessionId: origin.sessionId, agent: origin.agent }
+            : { sessionId: origin.sessionId },
+          now,
+        );
+      }
+      return true;
+    }, "immediate");
   } catch (error) {
+    if (error instanceof GraphDeclareRefusedError) throw error;
     logDeclarePersistenceFailure(graph.graphId, error);
     return false;
   } finally {

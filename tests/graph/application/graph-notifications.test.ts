@@ -565,4 +565,34 @@ describe("notification capture work", () => {
       expect(callbacks).toBe(13);
     } finally { definitions.mockRestore(); }
   });
+
+  it("drains commits made before flush() even when an earlier drain is already active", async () => {
+    const f = fixture();
+    await f.declare();
+    f.app.host.confirmExecution(f.requests[0]!.effect, { executionId: "worker" });
+    await f.app.notifications!.flush();
+    f.app.close();
+
+    // Reopen on a non-empty store so startup drain enters captureExternalChanges and yields on setImmediate.
+    const delivered: GraphNotification[] = [];
+    const reopened = new GraphNotifications(f.storeRoot, {
+      clock: f.clock,
+      send: async n => { delivered.push(n); return true; },
+    });
+    closers.push(reopened);
+    // Kick off the initial drain and wait one microtask so it is suspended at setImmediate.
+    const initialDrain = reopened.flush();
+    await Promise.resolve();
+
+    // Commit a raw local observation while the first drain is already active, then await flush() once.
+    const store = GraphStore.openFile(f.storeRoot); closers.push(store);
+    store.run(
+      `INSERT INTO ${GRAPH_STORE_TABLES.executionObservations} VALUES ('worker', 'completed', 'Finished', ?)`,
+      f.clock(),
+    );
+    await reopened.flush();
+    await initialDrain;
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toMatchObject({ kind: "attention", graphId: "flow", nodeId: "work" });
+  });
 });

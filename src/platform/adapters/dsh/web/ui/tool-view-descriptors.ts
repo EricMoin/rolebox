@@ -232,6 +232,10 @@ export const TOOL_DESCRIPTORS: Readonly<Record<string, ToolDescriptor>> = {
     icon: "graph", verb: "read", noun: "graph status",
     summarize: args => join([text(args, "graph_id"), text(args, "format")]),
   },
+  graph_wait: {
+    icon: "graph", verb: "wait", noun: "graph run",
+    summarize: args => join([text(args, "graph_id"), text(args, "run_id")]),
+  },
   graph_control: {
     icon: "graph", verb: "control", noun: "graph run",
     summarize: args => join([text(args, "graph_id"), text(args, "command")]),

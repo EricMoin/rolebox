@@ -60,6 +60,7 @@ export interface AgentPromptOptions {
   canDelegate?: boolean;
   canTeam?: boolean;
   compactDelegation?: { graphTool?: string; teamTool?: string };
+  subagentInstruction?: string;
   resourceTool?: "files";
 }
 
@@ -100,7 +101,11 @@ export function buildAgentPrompt(
 
   const compact = options.compactDelegation;
   const canDelegate = options.canDelegate !== false && (!compact || !!compact.graphTool);
-  const subagentBlock = buildSubagentBlock(canDelegate ? subagents ?? [] : [], compact?.graphTool);
+  const subagentBlock = buildSubagentBlock(
+    canDelegate ? subagents ?? [] : [],
+    compact?.graphTool,
+    options.subagentInstruction,
+  );
   if (subagentBlock) {
     parts.push(subagentBlock);
   }
@@ -263,6 +268,7 @@ const SUBAGENT_INSTRUCTIONS = "You can delegate tasks to these sub-agents throug
 export function buildSubagentBlock(
   subagents: Array<{ id: string; name: string; description: string }>,
   discoveryTool?: string,
+  customInstruction?: string,
 ): string {
   if (subagents.length === 0) return "";
   // The display `name` stays in the type but is not rendered: the id-first
@@ -270,9 +276,10 @@ export function buildSubagentBlock(
   // `<location>` path.
   return renderInjectBlock({
     title: "Available sub-agents",
-    instruction: discoveryTool
-      ? `Use ${discoveryTool} to assign these specialists and declare their outcomes. End your turn after declaring the graph.`
-      : SUBAGENT_INSTRUCTIONS,
+    instruction: customInstruction
+      ?? (discoveryTool
+        ? `Use ${discoveryTool} to assign these specialists and declare their outcomes. End your turn after declaring the graph.`
+        : SUBAGENT_INSTRUCTIONS),
     items: subagents.map((a) => ({ label: a.id, value: a.description })),
   });
 }
