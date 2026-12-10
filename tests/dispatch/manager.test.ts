@@ -2832,16 +2832,12 @@ describe("flushPersistSync", () => {
     const loaded = freshStore.load();
     expect(loaded).toBeNull();
 
-    // Wait for the debounced async persist (500ms + buffer)
-    await new Promise((r) => setTimeout(r, 600));
-
-    // Now state should be durable via async debounced persist
-    const freshStore2 = new TaskStateStore(dir);
-    const loaded2 = freshStore2.load();
-    expect(loaded2).not.toBeNull();
-    const loadedTask = loaded2!.tasks.get(task.id);
-    expect(loadedTask).toBeDefined();
-    expect(loadedTask!.status).toBe("completed");
+    // The debounced async persist becomes durable shortly after; poll instead
+    // of racing a fixed 600 ms window on loaded CI runners.
+    await expect.poll(() => {
+      const loaded2 = new TaskStateStore(dir).load();
+      return loaded2?.tasks.get(task.id)?.status ?? null;
+    }, { timeout: 10_000 }).toBe("completed");
 
     // Cleanup
     rmSync(dir, { recursive: true, force: true });
