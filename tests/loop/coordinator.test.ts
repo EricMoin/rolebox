@@ -254,8 +254,6 @@ describe("LoopCoordinator", () => {
       c.register(REGISTER_INPUT);
       await flushMicrotask(); // dispatch round 1
       await c.onWorkerCompleted("task-1"); // push chain: dispatch round 2
-      // onOriginIdle is now a no-op since push chain already advanced (phase=awaiting_worker)
-      await c.onOriginIdle("origin-1");
 
       const startedNotes = calls.filter(
         (call) =>
@@ -266,14 +264,6 @@ describe("LoopCoordinator", () => {
       expect(startedNotes.length).toBe(1);
     });
 
-    it("no-ops for unknown originSessionId", async () => {
-      const { adapter, calls } = createFakeAdapter();
-      const c = new LoopCoordinator(adapter);
-
-      await c.onOriginIdle("nonexistent");
-
-      expect(calls.filter((c) => c.method === "dispatchRound").length).toBe(0);
-    });
 
     it("registers terminated listener after dispatching round 1", async () => {
       const { adapter, calls } = createFakeAdapter();
@@ -499,9 +489,6 @@ describe("LoopCoordinator", () => {
       await flushMicrotask(); // self-start → dispatch
       await c.onWorkerCompleted("task-1"); // push chain: summarize → finalize (current 2 > total 1)
 
-      // onOriginIdle is a no-op (phase is already complete)
-      await c.onOriginIdle("origin-1");
-
       const state = c.getLoopState("origin-1")!;
       expect(state.phase).toBe("complete");
       expect(state.current).toBe(2);
@@ -523,15 +510,12 @@ describe("LoopCoordinator", () => {
       // Round 1 — self-start then onWorkerCompleted push-chains round 2
       await flushMicrotask(); // self-start → dispatch
       await c.onWorkerCompleted("task-1"); // push chain: dispatch round 2
-      await c.onOriginIdle("origin-1"); // no-op (phase=awaiting_worker)
 
       // Round 2 — onWorkerCompleted push-chains round 3
       await c.onWorkerCompleted("task-2"); // push chain: dispatch round 3
-      await c.onOriginIdle("origin-1"); // no-op (phase=awaiting_worker)
 
       // Round 3 — onWorkerCompleted push-chains finalize
       await c.onWorkerCompleted("task-3"); // push chain: finalize complete
-      await c.onOriginIdle("origin-1"); // no-op (phase=complete)
 
       const state = c.getLoopState("origin-1")!;
       expect(state.phase).toBe("complete");
@@ -635,12 +619,6 @@ describe("LoopCoordinator", () => {
       // which dispatches round 2.
       await c.onWorkerCompleted("task-1");
 
-      // Fire two onOriginIdle calls concurrently (both are no-ops now)
-      await Promise.all([
-        c.onOriginIdle("origin-1"),
-        c.onOriginIdle("origin-1"),
-      ]);
-
       // Should have advanced exactly once to round 2 (via push chain)
       expect(state.current).toBe(2);
     });
@@ -662,7 +640,6 @@ describe("LoopCoordinator", () => {
       c.register({ ...REGISTER_INPUT, iterations: 1 });
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: finalize complete
-      await c.onOriginIdle("origin-1"); // no-op (phase is complete)
 
       expect(c.isActiveLoopOrigin("origin-1")).toBe(false);
     });
@@ -809,7 +786,6 @@ describe("LoopCoordinator", () => {
       // Complete origin-1 (push chain finalizes on worker completion)
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1"); // no-op
 
       const nonTerminal = c.getNonTerminalLoops();
       expect(nonTerminal.length).toBe(1);
@@ -854,15 +830,12 @@ describe("LoopCoordinator", () => {
       // Round 1: onWorkerCompleted push-chains round 2
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1"); // no-op
 
       // Round 2: onWorkerCompleted push-chains round 3
       await c.onWorkerCompleted("task-2");
-      await c.onOriginIdle("origin-1"); // no-op
 
       // Round 3: onWorkerCompleted push-chains finalize
       await c.onWorkerCompleted("task-3");
-      await c.onOriginIdle("origin-1"); // no-op
 
       const state = c.getLoopState("origin-1")!;
       expect(state.phase).toBe("complete");
@@ -926,7 +899,6 @@ describe("LoopCoordinator", () => {
       c.register(REGISTER_INPUT);
       await flushMicrotask();        // self-start → dispatch
       await c.onWorkerCompleted("task-1");     // push chain: summarize + advance (boundary=msg-1)
-      await c.onOriginIdle("origin-1");        // no-op
 
       const readCalls = calls.filter(
         (call) => call.method === "readOriginSummary",
@@ -945,15 +917,12 @@ describe("LoopCoordinator", () => {
       // Round 1: boundary=msg-1, push chain reads summary with sinceMessageId=msg-1
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: dispatch round 2
-      await c.onOriginIdle("origin-1"); // no-op
 
       // Round 2: boundary=msg-2, push chain reads summary with sinceMessageId=msg-2
       await c.onWorkerCompleted("task-2"); // push chain: dispatch round 3
-      await c.onOriginIdle("origin-1"); // no-op
 
       // Round 3: boundary=msg-3
       await c.onWorkerCompleted("task-3"); // push chain: finalize complete
-      await c.onOriginIdle("origin-1"); // no-op
 
       // Each readOriginSummary should have a distinct sinceMessageId
       const readCalls = calls.filter(
@@ -979,7 +948,6 @@ describe("LoopCoordinator", () => {
       c.register(REGISTER_INPUT);
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: caps summary
-      await c.onOriginIdle("origin-1"); // no-op
 
       const state = c.getLoopState("origin-1")!;
       expect(state.lastSummary!.length).toBe(SEED_CHAR_CAP);
@@ -996,7 +964,6 @@ describe("LoopCoordinator", () => {
       c.register(REGISTER_INPUT); // mode=inherit, iterations=3
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: captures summary, dispatches round 2 with seed
-      await c.onOriginIdle("origin-1"); // no-op
 
       const state = c.getLoopState("origin-1")!;
       expect(state.lastSummary).toBe("isolated round 1 result.");
@@ -1019,7 +986,6 @@ describe("LoopCoordinator", () => {
       c.register({ ...REGISTER_INPUT, mode: "fresh" });
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: captures summary, dispatches round 2 without seed
-      await c.onOriginIdle("origin-1"); // no-op
 
       const state = c.getLoopState("origin-1")!;
       // lastSummary is still captured (for monitoring/recovery)
@@ -1044,7 +1010,6 @@ describe("LoopCoordinator", () => {
       c.register(REGISTER_INPUT);
       await flushMicrotask();
       await c.onWorkerCompleted("task-1"); // push chain: uses msg-boundary for readOriginSummary
-      await c.onOriginIdle("origin-1"); // no-op
 
       const readCalls = calls.filter(
         (call) => call.method === "readOriginSummary",
@@ -1131,24 +1096,5 @@ describe("LoopCoordinator", () => {
       expect(state.activeWorkerTaskId).toBe("task-1");
     });
 
-    it("onOriginIdle no-ops for activating phase", async () => {
-      const { adapter } = createFakeAdapter();
-      const c = new LoopCoordinator(adapter);
-
-      c.register(REGISTER_INPUT);
-
-      // Phase is still activating (microtask not yet fired)
-      expect(c.getLoopState("origin-1")!.phase).toBe("activating");
-
-      // Call onOriginIdle WITHOUT await to prove it runs synchronously as a no-op
-      // (awaiting would drain microtasks and trigger the self-start kickoff)
-      c.onOriginIdle("origin-1");
-      // Phase should still be activating — onOriginIdle is a no-op
-      expect(c.getLoopState("origin-1")!.phase).toBe("activating");
-
-      // Only the self-start microtask advances the loop
-      await flushMicrotask();
-      expect(c.getLoopState("origin-1")!.phase).toBe("awaiting_worker");
-    });
   });
 });

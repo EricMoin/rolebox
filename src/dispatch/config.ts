@@ -82,6 +82,9 @@ export const DEFAULT_METRICS_EVENT_LOG_MAX_BYTES = 102_400;
 /** Default budget sampling interval (30 s): how often to sample token/cost from sessions. */
 export const DEFAULT_BUDGET_SAMPLE_INTERVAL_MS = 30_000;
 
+/** TTL (1 h) for completed sync-session continuation mappings. */
+export const COMPLETED_SYNC_TTL_MS = 3_600_000;
+
 // ── Streaming progress constants ────────────────────────────────────
 
 /** Default TTL for progress events (5 min): how long events live before cleanup.
@@ -205,6 +208,21 @@ export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
 
   const rr = intEnv("ROLEBOX_DISPATCH_RESULT_RETENTION_MS");
   if (rr !== undefined) result.resultRetentionMs = rr;
+
+  const budgetEnv: Array<[keyof DispatchManagerConfig, string]> = [
+    ["maxInputTokensPerRequest", "ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST"],
+    ["maxOutputTokensPerRequest", "ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST"],
+    ["maxCostPerRequest", "ROLEBOX_DISPATCH_MAX_COST_PER_REQUEST"],
+    ["maxInputTokensPerSession", "ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_SESSION"],
+    ["maxCostPerSession", "ROLEBOX_DISPATCH_MAX_COST_PER_SESSION"],
+    ["budgetSampleIntervalMs", "ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS"],
+  ];
+  for (const [field, envKey] of budgetEnv) {
+    const value = intEnv(envKey);
+    if (value !== undefined) {
+      (result as Record<string, unknown>)[field] = value;
+    }
+  }
 
   return result;
 }

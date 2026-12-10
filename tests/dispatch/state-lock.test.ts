@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { acquireStateLock, StaleLockTimeoutMs } from "../../src/dispatch/concurrency/state-lock.ts";
+import { acquireStateLock, StaleLockTimeoutMs, HeartbeatIntervalMs } from "../../src/dispatch/concurrency/state-lock.ts";
 
 const dirs: string[] = [];
 
@@ -120,9 +120,8 @@ describe("acquireStateLock", () => {
     expect(lock.heldByPid).toBe(process.pid);
   });
 
-  it("live pid with stale lock (>5min old) is reclaimed", () => {
+  it("live pid with an old lock is never reclaimed by age alone", () => {
     const path = makePath();
-    // Write lock as current process (alive) with startedAt beyond timeout
     writeFileSync(
       path + ".lock",
       JSON.stringify({ pid: process.pid, startedAt: Date.now() - StaleLockTimeoutMs - 10_000, lastHeartbeat: Date.now() - StaleLockTimeoutMs - 10_000 }),
@@ -130,16 +129,8 @@ describe("acquireStateLock", () => {
     );
 
     const lock = acquireStateLock(path);
-    expect(lock.ok).toBe(true);
-
-    // Verify new lock file has our pid
-    const raw = readFileSync(path + ".lock", "utf-8");
-    const parsed = JSON.parse(raw);
-    expect(parsed.pid).toBe(process.pid);
-    expect(typeof parsed.lastHeartbeat).toBe("number");
-
-    lock.release();
-    expect(existsSync(path + ".lock")).toBe(false);
+    expect(lock.ok).toBe(false);
+    expect(lock.heldByPid).toBe(process.pid);
   });
 
   it("live pid with lock just under timeout boundary is not reclaimed", () => {
@@ -231,4 +222,27 @@ describe("acquireStateLock", () => {
       killSpy.mockRestore();
     }
   });
+  it("refreshes lastHeartbeat while held and stops after release", () => {
+    const path = makePath();
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(1_000_000));
+      const lock = acquireStateLock(path);
+      expect(lock.ok).toBe(true);
+      const first = JSON.parse(readFileSync(path + ".lock", "utf-8"));
+      vi.setSystemTime(new Date(1_000_000 + HeartbeatIntervalMs + 5));
+      vi.advanceTimersByTime(HeartbeatIntervalMs);
+      const second = JSON.parse(readFileSync(path + ".lock", "utf-8"));
+      expect(second.pid).toBe(process.pid);
+      expect(second.startedAt).toBe(first.startedAt);
+      expect(second.lastHeartbeat).toBeGreaterThan(first.lastHeartbeat);
+      expect(acquireStateLock(path).ok).toBe(false);
+      lock.release();
+      expect(existsSync(path + ".lock")).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 });

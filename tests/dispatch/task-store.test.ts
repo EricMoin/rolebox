@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -698,6 +698,61 @@ describe("TaskStateStore", () => {
       storeB.unlock();
     });
   });
+  describe("crash-safe concurrent writes", () => {
+    it("a synchronous exit save wins over an older in-flight async save", async () => {
+      const { store, dir } = createTestStore();
+      dirs.push(dir);
+      const map = new Map<string, DispatchTask>([[ "bg_race", makeTask({ id: "bg_race", prompt: "old" }) ]]);
+      const pending = store.save(map);
+      const finalTask = makeTask({ id: "bg_race", prompt: "final" });
+      store.saveSync(new Map([[finalTask.id, finalTask]]));
+      await pending;
+      expect(store.load()!.tasks.get("bg_race")!.prompt).toBe("final");
+      const leftovers = readdirSync(join(dir, ".rolebox", "state")).filter((name) => name.endsWith(".tmp"));
+      expect(leftovers).toEqual([]);
+    });
+
+    it("v4 migration re-save preserves outbox and uses a fresh schema", async () => {
+      const { store, dir } = createTestStore();
+      dirs.push(dir);
+      const path = stateFilePath(dir);
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, JSON.stringify({
+        version: 4,
+        outbox: ["bg_migrate_outbox"],
+        tasks: [{
+          id: "bg_migrate_outbox",
+          sessionId: "ses_migrate",
+          parentSessionId: "ses_parent",
+          status: "completed",
+          agent: "helper",
+          prompt: "work",
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          progress: { lastUpdate: new Date().toISOString(), toolCalls: 1 },
+        }],
+      }), "utf-8");
+      const loaded = store.load();
+      expect(loaded!.outbox).toEqual(["bg_migrate_outbox"]);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const persisted = JSON.parse(readFileSync(path, "utf-8"));
+      expect(persisted.version).toBe(5);
+      expect(persisted.outbox).toEqual(["bg_migrate_outbox"]);
+    });
+
+    it("treats structurally corrupt task records as a fresh state", () => {
+      const { store, dir } = createTestStore();
+      dirs.push(dir);
+      const path = stateFilePath(dir);
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, JSON.stringify({
+        version: 5,
+        tasks: [{ id: "broken", sessionId: "s", parentSessionId: "p", status: "running", agent: "a", prompt: "x", startedAt: new Date().toISOString(), progress: null }],
+      }), "utf-8");
+      expect(store.load()).toBeNull();
+    });
+  });
+
 });
 
 type TaskStateStore = InstanceType<typeof TaskStateStore>;

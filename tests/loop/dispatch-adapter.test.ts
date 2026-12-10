@@ -262,43 +262,42 @@ describe("DispatchAdapter", () => {
     });
   });
 
-  describe("lastProcessedMessageId tracking", () => {
-    it("updates lastProcessedMessageId after readOriginSummary", async () => {
+  describe("incremental summary boundaries", () => {
+    it("does not carry a cross-call cursor: omission reads the whole summary", async () => {
       freshAdapter({
         messages: [
-          {
-            info: { role: "assistant", id: "msg-1" },
-            parts: [{ type: "text", text: "first response" }],
-          },
+          { info: { role: "assistant", id: "msg-1" }, parts: [{ type: "text", text: "first" }] },
+          { info: { role: "assistant", id: "msg-2" }, parts: [{ type: "text", text: "second" }] },
         ],
       });
-
-      await adapter.readOriginSummary("origin-123");
-      expect((adapter as any).lastProcessedMessageId).toBe("msg-1");
+      expect(await adapter.readOriginSummary("origin-123")).toBe("firstsecond");
+      expect(await adapter.readOriginSummary("origin-123")).toBe("firstsecond");
+      expect((adapter as any).lastProcessedMessageId).toBeUndefined();
     });
 
-    it("uses lastProcessedMessageId as default sinceMessageId", async () => {
-      freshAdapter();
-      const da = adapter as any;
-      da.lastProcessedMessageId = "msg-1";
-      // Override client to return three messages
-      da.client = {
-        ...da.client,
-        messages: vi.fn(() =>
-          Promise.resolve([
-            { info: { role: "assistant", id: "msg-1" }, parts: [{ type: "text", text: "old" }] },
-            { info: { role: "assistant", id: "msg-2" }, parts: [{ type: "text", text: "newer" }] },
-            { info: { role: "assistant", id: "msg-3" }, parts: [{ type: "text", text: "latest" }] },
-          ]),
-        ),
-      };
+    it("isolates two loops' explicit boundaries on the shared adapter", async () => {
+      freshAdapter({
+        messages: [
+          { info: { role: "assistant", id: "common" }, parts: [{ type: "text", text: "common " }] },
+          { info: { role: "assistant", id: "a" }, parts: [{ type: "text", text: "A" }] },
+          { info: { role: "assistant", id: "b" }, parts: [{ type: "text", text: "B" }] },
+        ],
+      });
+      const first = await adapter.readOriginSummary("origin-a", "common");
+      const second = await adapter.readOriginSummary("origin-b", "common");
+      expect(first).toBe("AB");
+      expect(second).toBe("AB");
+    });
 
-      const summary = await adapter.readOriginSummary("origin-123");
-
-      // Should skip msg-1 and only include msg-2 and msg-3
-      expect(summary).not.toContain("old");
-      expect(summary).toContain("newer");
-      expect(summary).toContain("latest");
+    it("throws instead of returning an empty summary when the boundary is absent", async () => {
+      freshAdapter({
+        messages: [
+          { info: { role: "assistant", id: "msg-2" }, parts: [{ type: "text", text: "new" }] },
+        ],
+      });
+      await expect(adapter.readOriginSummary("origin-123", "missing")).rejects.toThrow(
+        /boundary message .*not found/,
+      );
     });
   });
 });

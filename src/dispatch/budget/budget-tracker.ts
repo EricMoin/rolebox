@@ -335,6 +335,7 @@ export class BudgetTracker {
       this._dirty = false;
       this.persist();
     }, 200);
+    (this._debounceTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   /**

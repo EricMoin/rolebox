@@ -1,6 +1,7 @@
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { uniqueTmpPath } from "../../function/fs-util.ts";
 import type { ProgressEvent, ProgressStore } from "../types.progress.ts";
 import {
   DEFAULT_PROGRESS_TTL_MS,
@@ -22,6 +23,8 @@ export class InMemoryProgressStore implements ProgressStore {
   private store = new Map<string, ProgressEvent[]>();
   private directory: string;
   private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Per-task write generation: a stale async write must not overwrite a newer one. */
+  private generations = new Map<string, number>();
   private readonly DEBOUNCE_MS = 5_000;
 
   /** Optional periodic sweeper timer. */
@@ -46,6 +49,7 @@ export class InMemoryProgressStore implements ProgressStore {
     }
 
     events.push(event);
+    this.bumpGeneration(taskId);
     this.schedulePersist(taskId);
   }
 
@@ -62,6 +66,7 @@ export class InMemoryProgressStore implements ProgressStore {
   clearProgress(taskId: string): void {
     this.store.delete(taskId);
     this.cancelPersist(taskId);
+    this.bumpGeneration(taskId);
     // Reflect the cleared state on disk (write empty file)
     this.persistTaskSync(taskId, []);
   }
@@ -77,10 +82,12 @@ export class InMemoryProgressStore implements ProgressStore {
         // No remaining events — remove the task entirely
         this.store.delete(taskId);
         this.cancelPersist(taskId);
+        this.bumpGeneration(taskId);
         this.removeDiskFile(taskId);
       } else if (filtered.length < events.length) {
         // Some events expired — update and persist
         this.store.set(taskId, filtered);
+        this.bumpGeneration(taskId);
         this.schedulePersist(taskId);
       }
       // else: nothing expired — no-op
@@ -160,6 +167,12 @@ export class InMemoryProgressStore implements ProgressStore {
     return join(this.directory, ".rolebox", "state", "progress", `${taskId}.json`);
   }
 
+  private bumpGeneration(taskId: string): number {
+    const next = (this.generations.get(taskId) ?? 0) + 1;
+    this.generations.set(taskId, next);
+    return next;
+  }
+
   private schedulePersist(taskId: string): void {
     this.cancelPersist(taskId);
     const timer = setTimeout(() => {
@@ -168,6 +181,7 @@ export class InMemoryProgressStore implements ProgressStore {
         // Non-critical — disk spill is best-effort
       });
     }, this.DEBOUNCE_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
     this.debounceTimers.set(taskId, timer);
   }
 
@@ -194,15 +208,20 @@ export class InMemoryProgressStore implements ProgressStore {
     const dir = join(path, "..");
     mkdirSync(dir, { recursive: true });
 
+    const generation = this.generations.get(taskId) ?? 0;
     const json = JSON.stringify(events);
-    const tmp = path + ".tmp";
-    await writeFile(tmp, json, "utf-8");
+    const tmp = uniqueTmpPath(path);
     try {
-      unlinkSync(path);
-    } catch {
-      // File may not exist yet — that is fine
+      await writeFile(tmp, json, "utf-8");
+      if (generation !== (this.generations.get(taskId) ?? 0)) {
+        try { unlinkSync(tmp); } catch {}
+        return;
+      }
+      renameSync(tmp, path);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch {}
+      throw err;
     }
-    renameSync(tmp, path);
   }
 
   private writeAtomicallySync(taskId: string, events: ProgressEvent[]): void {
@@ -211,14 +230,14 @@ export class InMemoryProgressStore implements ProgressStore {
     mkdirSync(dir, { recursive: true });
 
     const json = JSON.stringify(events);
-    const tmp = path + ".tmp";
-    writeFileSync(tmp, json, "utf-8");
+    const tmp = uniqueTmpPath(path);
     try {
-      unlinkSync(path);
-    } catch {
-      // File may not exist yet
+      writeFileSync(tmp, json, { encoding: "utf-8", flag: "wx" });
+      renameSync(tmp, path);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch {}
+      throw err;
     }
-    renameSync(tmp, path);
   }
 
   private removeDiskFile(taskId: string): void {
@@ -227,11 +246,6 @@ export class InMemoryProgressStore implements ProgressStore {
       unlinkSync(path);
     } catch {
       // File may not exist
-    }
-    try {
-      unlinkSync(path + ".tmp");
-    } catch {
-      // Temp file may not exist
     }
   }
 }

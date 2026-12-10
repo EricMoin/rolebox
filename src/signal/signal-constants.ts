@@ -51,14 +51,14 @@ export const SIGNAL_TYPE: Record<Uppercase<SignalType>, SignalType> = {
 // the definition site, so a misspelled member fails to compile and the
 // category sets cannot accumulate values outside the vocabulary.
 
-/** Signals that satisfy `continue_until` — terminate the node's run. */
+/** Signals that satisfy `continue_until` — terminate the node's run (severity order). */
 const TERMINATING_SIGNAL_TYPES = [
-  "answer",
-  "revise_needed",
   "escalate",
+  "revise_needed",
+  "answer",
 ] as const satisfies readonly SignalType[];
 
-/** Signals that trigger a pausing transition (approval / blocked / clarification). */
+/** Signals that trigger a pausing transition (approval / blocked / clarification), in HITL priority order. */
 const PAUSING_SIGNAL_TYPES = [
   "need_approval",
   "blocked",
@@ -135,7 +135,10 @@ export type TerminatingSignalType = (typeof TERMINATING_SIGNAL_TYPES)[number];
  * Used by the completion evaluator so the highest-severity terminating signal
  * wins when multiple were recorded during a sub-agent session.
  */
-export const TERMINATING_SIGNALS_BY_SEVERITY = ["escalate", "revise_needed", "answer"] as const;
+export const TERMINATING_SIGNALS_BY_SEVERITY = TERMINATING_SIGNAL_TYPES;
+
+/** HITL/pausing signals in priority order (need_approval > blocked > need_clarification). */
+export const HITL_SIGNALS_BY_PRIORITY = PAUSING_SIGNAL_TYPES;
 
 /**
  * Synthetic terminating signal emitted by the completion evaluator for a

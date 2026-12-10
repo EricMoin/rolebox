@@ -3,7 +3,7 @@
  * thresholds are properly cleaned up on task completion / error / cleanup.
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -91,8 +91,10 @@ describe("lifecycle progress and checkpoint cleanup", () => {
     // Complete the task — this should trigger cleanupTerminalCompleted
     manager.handleTaskCompleted(task.id);
 
-    // Progress events should be cleared
-    expect(progressStore.getProgressStream(task.id)).toEqual([]);
+    // Stale progress events are cleared, but the final completion event remains observable
+    const stream = progressStore.getProgressStream(task.id);
+    expect(stream).toHaveLength(1);
+    expect(stream[0]).toMatchObject({ percentage: 100, stage: "complete" });
   });
 
   // ── Final 100% event emitted on completion ─────────────────────
@@ -106,6 +108,7 @@ describe("lifecycle progress and checkpoint cleanup", () => {
     const manager = new DispatchManager(client, {
       taskTtlMs: 100,
     });
+    manager.setStoreDirectory(testDir);
 
     const task = await manager.launch(
       {
@@ -136,6 +139,15 @@ describe("lifecycle progress and checkpoint cleanup", () => {
     expect(completionEvent).toBeDefined();
     expect(completionEvent!.task_id).toBe(task.id);
     expect(completionEvent!.message).toBe("Task completed");
+
+    const stream = progressStore.getProgressStream(task.id);
+    expect(stream).toHaveLength(1);
+    expect(stream[0].percentage).toBe(100);
+    progressStore.flushSync();
+    const filePath = join(testDir, ".rolebox", "state", "progress", `${task.id}.json`);
+    expect(JSON.parse(readFileSync(filePath, "utf-8"))).toEqual(stream);
+    const leftovers = readdirSync(join(testDir, ".rolebox", "state", "progress")).filter((f) => f.endsWith(".tmp"));
+    expect(leftovers).toEqual([]);
   });
 
   // ── Checkpoints survive on error/timeout ───────────────────────

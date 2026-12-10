@@ -368,8 +368,8 @@ export function createLoopStartTool(
 export function createLoopStatusTool(coordinator: LoopCoordinator) {
   return defineTool({
     description:
-      "Get runtime status of a loop execution or all loops. " +
-      "Without session_id, returns aggregate metrics. " +
+      "Get runtime status of a loop execution or your loops. " +
+      "Without session_id, returns aggregate metrics for loops you own. " +
       "With session_id, returns a detailed snapshot of that loop.",
     args: {
       session_id: z
@@ -379,7 +379,7 @@ export function createLoopStatusTool(coordinator: LoopCoordinator) {
           "Origin session ID of the loop. Omit for aggregate metrics.",
         ),
     },
-    async execute(input) {
+    async execute(input, ctx) {
       if (input.session_id) {
         // ── Direct lookup by origin session ID ──────────────────────
         let state = coordinator.getLoopState(input.session_id);
@@ -405,7 +405,7 @@ export function createLoopStatusTool(coordinator: LoopCoordinator) {
           }
         }
 
-        if (!state) {
+        if (!state || state.originSessionId !== ctx.sessionID) {
           return `No loop found for session: ${input.session_id}`;
         }
 
@@ -473,8 +473,10 @@ export function createLoopStatusTool(coordinator: LoopCoordinator) {
         return lines.join("\n");
       }
 
-      // ── Aggregate metrics (no session_id) ────────────────────────
-      const allStates = coordinator.getAllLoopStates();
+      // ── Aggregate metrics (no session_id), scoped to the caller ──
+      const allStates = new Map(
+        [...coordinator.getAllLoopStates()].filter(([, s]) => s.originSessionId === ctx.sessionID),
+      );
       if (allStates.size === 0) {
         return "No loops tracked.";
       }
@@ -500,36 +502,29 @@ export function createLoopCancelTool(coordinator: LoopCoordinator) {
         .string()
         .describe("Session ID of the loop to cancel (origin or worker)."),
     },
-    async execute(input) {
-      // Resolve session_id to the loop's origin session ID for reporting.
-      // cancelNow() handles worker→origin resolution internally via the
-      // private _workerToOrigin map; we only need this for the status
-      // lookup after cancellation completes.
-      let originId: string | undefined = input.session_id;
-      if (!coordinator.getLoopState(input.session_id)) {
-        // input.session_id is not a direct origin — search all loops
-        // for a matching worker session (active or in round history).
-        originId = undefined;
-        for (const [id, state] of coordinator.getAllLoopStates()) {
-          if (state.activeWorkerSessionId === input.session_id) {
-            originId = id;
-            break;
-          }
-          if (state.rounds?.some((r) => r.workerSessionId === input.session_id)) {
-            originId = id;
+    async execute(input, ctx) {
+      // Resolve session_id to the loop's origin session ID for reporting and
+      // ownership checks.
+      let target = coordinator.getLoopState(input.session_id);
+      if (!target) {
+        for (const state of coordinator.getAllLoopStates().values()) {
+          if (state.activeWorkerSessionId === input.session_id
+            || state.rounds?.some((r) => r.workerSessionId === input.session_id)) {
+            target = state;
             break;
           }
         }
       }
+      if (!target || target.originSessionId !== ctx.sessionID) {
+        return `No active loop found for session: ${input.session_id}`;
+      }
+      const resolvedId = target.originSessionId;
 
       // Issue cancellation — cancelNow resolves worker→origin internally
       // and cascades to all descendants.
       await coordinator.cancelNow(input.session_id);
 
-      // Read post-cancellation state using the resolved origin ID
-      const resolvedId = originId ?? input.session_id;
       const state = coordinator.getLoopState(resolvedId);
-
       if (!state) {
         return `No active loop found for session: ${input.session_id}`;
       }
@@ -611,7 +606,7 @@ export function createLoopOutputTool(
           "Return the last max_chars characters of the result instead of a window from offset.",
         ),
     },
-    async execute(input) {
+    async execute(input, ctx) {
       // ── Resolve session_id to LoopState (same fallback as loop_status) ──
       let state = coordinator.getLoopState(input.session_id);
       let matchedVia: string | null = null;
@@ -637,7 +632,7 @@ export function createLoopOutputTool(
         }
       }
 
-      if (!state) {
+      if (!state || state.originSessionId !== ctx.sessionID) {
         return `No loop found for session: ${input.session_id}`;
       }
 
@@ -811,9 +806,9 @@ export function createLoopHistoryTool(coordinator: LoopCoordinator) {
         .optional()
         .describe("Filter to a specific round number (1-based). Omit for all rounds."),
     },
-    async execute(input) {
+    async execute(input, ctx) {
       const state = coordinator.getLoopState(input.session_id);
-      if (!state) {
+      if (!state || state.originSessionId !== ctx.sessionID) {
         return `No loop found for session: ${input.session_id}`;
       }
 
@@ -869,7 +864,7 @@ export function createLoopHistoryTool(coordinator: LoopCoordinator) {
 export function createLoopListTool(coordinator: LoopCoordinator) {
   return defineTool({
     description:
-      "List loop executions tracked by the coordinator. " +
+      "List loop executions you own. " +
       "Filter by phase (running/terminal) and/or agent. " +
       "Returns a table with origin session ID, agent, phase, round progress, elapsed time, and mode.",
     args: {
@@ -894,8 +889,10 @@ export function createLoopListTool(coordinator: LoopCoordinator) {
           "Output format: 'summary' for human-readable table, 'json' for machine parsing",
         ),
     },
-    async execute(input) {
-      const allStates = coordinator.getAllLoopStates();
+    async execute(input, ctx) {
+      const allStates = new Map(
+        [...coordinator.getAllLoopStates()].filter(([, s]) => s.originSessionId === ctx.sessionID),
+      );
 
       // ── Convert to array for filtering ──────────────────────────
       let entries = [...allStates.entries()];

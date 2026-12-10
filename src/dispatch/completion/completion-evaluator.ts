@@ -59,7 +59,6 @@ async function checkHitlSignals(d: TaskLifecycleDeps, taskId: string): Promise<b
 
   metrics.counter("dispatch_hitl_paused_total", { type: hitlType }).inc();
 
-  metrics.gauge("inflight_tasks").dec();
   d.persistState();
 
   // Send <system-reminder> to parent with approval details
@@ -133,9 +132,11 @@ function emitCompletionEvent(d: TaskLifecycleDeps, taskId: string): void {
 
 /** Clear progress, milestone thresholds, and checkpoints for a completed task. */
 function cleanupTerminalCompleted(d: TaskLifecycleDeps, taskId: string): void {
-  emitCompletionEvent(d, taskId);
+  // Drop stale progress first, then retain the final completion event so it
+  // is observable in memory and on disk until TTL/cleanup removes it.
   d.progressStore.clearProgress(taskId);
   d.clearEmittedThresholds(taskId);
+  emitCompletionEvent(d, taskId);
   // Delete checkpoints on success — no retry needed
   d.deleteTaskCheckpoint(taskId).catch(() => {});
 }
@@ -542,6 +543,7 @@ export async function handleSessionIdle(d: TaskLifecycleDeps, sessionId: string)
           void handleSessionIdle(d, sessionId);
         }
       }, remaining);
+      (timer as unknown as { unref?: () => void }).unref?.();
       d.deferredIdleTimers.set(taskId, timer);
     }
     d.watchdog.resetWatchdog(taskId);

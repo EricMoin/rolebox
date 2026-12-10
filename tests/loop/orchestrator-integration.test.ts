@@ -232,7 +232,6 @@ describe("Orchestrator Integration", () => {
       expect(afterWorker.phase).toBe("complete");
       expect(afterWorker.current).toBe(2);
 
-      await c.onOriginIdle("origin-1"); // no-op
 
       const final = c.getLoopState("origin-1")!;
       expect(final.phase).toBe("complete");
@@ -252,19 +251,6 @@ describe("Orchestrator Integration", () => {
       expect(completeInject).not.toBeUndefined();
     });
 
-    it("no-ops onOriginIdle for terminal phase", async () => {
-      const { adapter, calls } = createFakeAdapter();
-      const c = new LoopCoordinator(adapter);
-
-      c.register({ ...REGISTER_INPUT, iterations: 1 });
-      await flushMicrotask();
-      await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1");
-
-      const preCalls = calls.length;
-      await c.onOriginIdle("origin-1");
-      expect(calls.length).toBe(preCalls);
-    });
   });
 
   // ── Scenario 2: |loop:3| inherit threads seeds ───────────────────────
@@ -296,13 +282,10 @@ describe("Orchestrator Integration", () => {
 
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1");
 
       await c.onWorkerCompleted("task-2");
-      await c.onOriginIdle("origin-1");
 
       await c.onWorkerCompleted("task-3");
-      await c.onOriginIdle("origin-1");
 
       const state = c.getLoopState("origin-1")!;
       expect(state.phase).toBe("complete");
@@ -335,13 +318,10 @@ describe("Orchestrator Integration", () => {
 
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1");
 
       await c.onWorkerCompleted("task-2");
-      await c.onOriginIdle("origin-1");
 
       await c.onWorkerCompleted("task-3");
-      await c.onOriginIdle("origin-1");
 
       const dispatchCalls = calls.filter(
         (call) => call.method === "dispatchRound",
@@ -364,10 +344,8 @@ describe("Orchestrator Integration", () => {
 
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1");
 
       await c.onWorkerCompleted("task-2");
-      await c.onOriginIdle("origin-1");
 
       const state = c.getLoopState("origin-1")!;
       expect(state.phase).toBe("complete");
@@ -395,7 +373,6 @@ describe("Orchestrator Integration", () => {
       c.register({ ...REGISTER_INPUT, mode: "fresh", iterations: 2 });
       await flushMicrotask();
       await c.onWorkerCompleted("task-1");
-      await c.onOriginIdle("origin-1");
 
       const state = c.getLoopState("origin-1")!;
       expect(state.lastSummary).toBe("fresh round summary.");
@@ -618,7 +595,6 @@ describe("Orchestrator Integration", () => {
       const preDispatchCount = calls.filter(
         (call) => call.method === "dispatchRound",
       ).length;
-      await c.onOriginIdle("origin-1");
 
       const postDispatchCount = calls.filter(
         (call) => call.method === "dispatchRound",

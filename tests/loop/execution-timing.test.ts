@@ -11,7 +11,6 @@
  * - stale completions are rejected by the onWorkerCompleted guards,
  * - a completion arriving while the _advancing critical section is held is
  *   deferred into _pendingCompletions and drained exactly once,
- * - onOriginIdle never advances the loop (advancement is push-chain only).
  */
 
 import { describe, it, expect } from "vitest";
@@ -226,7 +225,7 @@ describe("execution timing of the loop push chain", () => {
       // coordinator.ts:410), so the loop advanced exactly once.
       await processing;
       await settle();
-      expect(coord._pendingCompletions.get("d-origin")).toEqual([]);
+      expect(coord._pendingCompletions.has("d-origin")).toBe(false);
 
       const state = c.getLoopState("d-origin")!;
       expect(state.current).toBe(2);
@@ -239,62 +238,4 @@ describe("execution timing of the loop push chain", () => {
     }
   });
 
-  it("e) onOriginIdle never advances the loop", async () => {
-    // Regression intent: onOriginIdle is a no-op switch (coordinator.ts:349-366);
-    // every advance must come from the terminated-listener push chain
-    // (completeTask → listener → onWorkerCompleted → _advanceFromSummarizing).
-    const { adapter, calls, dispatchedTasks, completeTask } =
-      createStatefulAdapter();
-    const c = new LoopCoordinator(adapter);
-    try {
-      c.register({
-        originSessionId: "e-origin",
-        agent: "test-agent",
-        prompt: "do work",
-        mode: "inherit",
-        iterations: 3,
-      });
-      await settle();
-      let state = c.getLoopState("e-origin")!;
-      expect(state.phase).toBe("awaiting_worker");
-      expect(state.current).toBe(1);
-
-      await c.onOriginIdle("e-origin");
-      state = c.getLoopState("e-origin")!;
-      expect(state.phase).toBe("awaiting_worker");
-      expect(state.current).toBe(1);
-
-      // Only a terminated-listener completion advances the loop.
-      completeTask("task-1");
-      await settle();
-      expect(c.getLoopState("e-origin")!.current).toBe(2);
-
-      await c.onOriginIdle("e-origin");
-      state = c.getLoopState("e-origin")!;
-      expect(state.phase).toBe("awaiting_worker");
-      expect(state.current).toBe(2);
-
-      completeTask("task-2");
-      await settle();
-      expect(c.getLoopState("e-origin")!.current).toBe(3);
-
-      completeTask("task-3");
-      await settle();
-      state = c.getLoopState("e-origin")!;
-      expect(state.phase).toBe("complete");
-      expect(state.current).toBe(4);
-
-      // Idle on the completed loop is also a no-op.
-      await c.onOriginIdle("e-origin");
-      state = c.getLoopState("e-origin")!;
-      expect(state.phase).toBe("complete");
-      expect(state.current).toBe(4);
-
-      // Every dispatch/advance came from a terminated-listener completion.
-      expect(dispatchedTasks).toEqual(["task-1", "task-2", "task-3"]);
-      expect(getResultTaskIds(calls)).toEqual(["task-1", "task-2", "task-3"]);
-    } finally {
-      c.dispose();
-    }
-  });
 });

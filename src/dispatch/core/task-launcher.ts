@@ -7,6 +7,8 @@ import {
   notifyTerminated,
   leaveRunning,
   addToParentIndex,
+  getInflightCount,
+  notifyCompletion,
 } from "./lifecycle-shared.ts";
 import { infoLog, debugLog } from "./debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
@@ -71,6 +73,11 @@ export async function startBackgroundTask(
   let didMarkRunning = false;
 
   try {
+    const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+    if (budgetCheck.exceeded) {
+      throw new Error(`Request budget exhausted: ${budgetCheck.reason}`);
+    }
+
     // Bounded retry around session creation for TRANSIENT failures only.
     // Classification (mirrors OpencodeSessionAdapter.create, session.ts:236-270):
     //   - SessionCreateRejectedError (tagged) → server-side rejection (r.error)
@@ -121,6 +128,12 @@ export async function startBackgroundTask(
     // SessionCreateRejectedError above, which re-threw past this point.
     if (!session) throw new SessionCreateRejectedError("Failed to create session: empty response");
 
+    if (!transition(d, taskId, ["pending"], "running", { completedAt: undefined })) {
+      // Cancelled while session creation was in flight: undo the new session.
+      try { await d.client.abort(session.id); } catch { /* session may already be gone */ }
+      return;
+    }
+    didMarkRunning = true;
     task.sessionId = session.id;
     d.sessionToTask.set(session.id, taskId);
     d.eventState.set(taskId, {
@@ -131,21 +144,8 @@ export async function startBackgroundTask(
       lastEventAt: Date.now(),
       consecutiveFetchFailures: 0,
     });
-    task.status = "running";
-    // Track inflight counter (mirrors transition() entering-running logic for direct status assignment)
-    {
-      const pid = task.parentSessionId;
-      d.inflightByParent.set(pid, (d.inflightByParent.get(pid) ?? 0) + 1);
-      const startedAt = task.startedAt.getTime();
-      const currOldest = d.oldestStartedAtByParent.get(pid);
-      if (currOldest === undefined || startedAt < currOldest) {
-        d.oldestStartedAtByParent.set(pid, startedAt);
-      }
-    }
-    didMarkRunning = true;
     infoLog("launch", taskId, `running agent=${input.subagent}`);
     metrics.counter("dispatch_total", { agent: input.subagent, mode: "background" }).inc();
-    metrics.gauge("inflight_tasks").inc();
     task.progress.lastUpdate = new Date();
     d.persistState();
 
@@ -159,28 +159,13 @@ export async function startBackgroundTask(
 
       if (!promptResult) {
         // Spawn failed — sub-agent process never started
-        task.status = "error";
-        task.error = "Failed to spawn sub-agent process";
-        task.completedAt = new Date();
+        transition(d, taskId, ["running"], "error", { error: "Failed to spawn sub-agent process" });
         debugLog("launch", taskId, `SPAWN-FAILED: prompt returned null for agent=${input.subagent}`);
-        // Decrement inflight counter — status changed directly, not via transition()
-        {
-          const pid = task.parentSessionId;
-          const curr = d.inflightByParent.get(pid);
-          if (curr !== undefined) {
-            if (curr <= 1) {
-              d.inflightByParent.delete(pid);
-              d.oldestStartedAtByParent.delete(pid);
-            } else {
-              d.inflightByParent.set(pid, curr - 1);
-            }
-          }
-        }
         d.sessionToTask.delete(task.sessionId);
         leaveRunning(d, taskId);
         notifyTerminated(d, taskId, "error");
         try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
-        void notifyParent(d.client, task, 0, { maxRetries: 0 });
+        void notifyParent(d.client, task, 0, { maxRetries: 0, state: d.notificationState });
         return;
       }
 
@@ -188,30 +173,20 @@ export async function startBackgroundTask(
       d.watchdog.registerTask(taskId);
     }
   } catch (err) {
-    task.status = "error";
-    task.error = err instanceof Error ? err.message : String(err);
-    debugLog("launch", taskId, `ERROR: ${task.error}`);
+    const message = err instanceof Error ? err.message : String(err);
+    debugLog("launch", taskId, `ERROR: ${message}`);
     if (didMarkRunning) {
-      // Decrement inflight counter — status changed directly, not via transition()
-      {
-        const pid = task.parentSessionId;
-        const curr = d.inflightByParent.get(pid);
-        if (curr !== undefined) {
-          if (curr <= 1) {
-            d.inflightByParent.delete(pid);
-            d.oldestStartedAtByParent.delete(pid);
-          } else {
-            d.inflightByParent.set(pid, curr - 1);
-          }
-        }
-      }
+      const moved = transition(d, taskId, ["running"], "error", { error: message });
       d.sessionToTask.delete(task.sessionId);
-      task.completedAt = new Date();
-      leaveRunning(d, taskId);
-      notifyTerminated(d, taskId, "error");
+      if (moved) {
+        leaveRunning(d, taskId);
+        notifyTerminated(d, taskId, "error");
+      }
       try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
-      void notifyParent(d.client, task, 0, { maxRetries: 0 });
+      void notifyParent(d.client, task, 0, { maxRetries: 0, state: d.notificationState });
     } else {
+      task.status = "error";
+      task.error = message;
       scheduleCleanup(d, taskId);
       notifyTerminated(d, taskId, "error");
     }
@@ -219,8 +194,10 @@ export async function startBackgroundTask(
 }
 
 /**
- * Reopen a completed/errored task for continuation with a new prompt.
- * The task is returned to "running" status on the same session.
+ * Reopen a completed/errored/timed-out task for continuation with a new
+ * prompt. The task is returned to "running" status on the same session only
+ * after the transition succeeds; watchdog, event state and persistence are
+ * armed before prompting, and a failed prompt releases the task as "error".
  */
 export async function reopenForContinuation(
   d: TaskLifecycleDeps,
@@ -231,7 +208,18 @@ export async function reopenForContinuation(
   if (d.cleanedUpTasks.has(taskId)) throw new Error(`Task '${taskId}' was cleaned up`);
   const task = d.tasks.get(taskId);
   if (!task) throw new Error(`Task '${taskId}' not found`);
+  if (task.parentSessionId !== parentContext.sessionID) {
+    throw new Error(`Task '${taskId}' not found`);
+  }
   if (task.agent !== input.subagent) throw new Error(`Task '${taskId}' agent mismatch: expected ${task.agent}, got ${input.subagent}`);
+  if (task.status !== "completed" && task.status !== "error" && task.status !== "timeout") {
+    throw new Error(`Task '${taskId}' cannot be reopened from status '${task.status}'`);
+  }
+
+  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+  if (budgetCheck.exceeded) {
+    throw new Error(`Request budget exhausted: ${budgetCheck.reason}`);
+  }
 
   const msgs = await withTimeout(
     d.client.messages(task.sessionId),
@@ -240,25 +228,31 @@ export async function reopenForContinuation(
   );
   const messageCountAtStart = (msgs ?? []).length;
 
-  transition(d, taskId, ["completed", "error", "timeout", "running"], "running", { completedAt: undefined });
-  task.startedAt = new Date();
-  task.progress = { lastUpdate: new Date(), toolCalls: 0 };
-  task.error = undefined;
-  task.messageCountAtStart = messageCountAtStart;
+  // No await between the status re-check/mutations and the CAS transition:
+  // cancellation or cleanup cannot interleave and leave half-reset fields.
+  const currentTask = d.tasks.get(taskId);
+  if (!currentTask || currentTask.status !== "completed" && currentTask.status !== "error" && currentTask.status !== "timeout") {
+    throw new Error(`Task '${taskId}' cannot be reopened from status '${currentTask?.status ?? "missing"}'`);
+  }
+  currentTask.startedAt = new Date();
+  currentTask.progress = { lastUpdate: new Date(), toolCalls: 0 };
+  currentTask.error = undefined;
+  currentTask.result = undefined;
+  currentTask.terminatingSignal = undefined;
+  currentTask.messageCountAtStart = messageCountAtStart;
   if (input.timeout_ms !== undefined) {
-    task.timeoutMs = input.timeout_ms;
+    currentTask.timeoutMs = input.timeout_ms;
+  }
+  if (!transition(d, taskId, ["completed", "error", "timeout"], "running", { completedAt: undefined })) {
+    throw new Error(`Task '${taskId}' cannot be reopened from status '${task.status}'`);
+  }
+  const previousCleanup = d.cleanupTimers.get(taskId);
+  if (previousCleanup) {
+    clearTimeout(previousCleanup);
+    d.cleanupTimers.delete(taskId);
   }
 
   debugLog("reopen", taskId, `continuing ${task.agent} on session ${task.sessionId} (msgCount=${messageCountAtStart})`);
-
-  await d.client.prompt(task.sessionId, {
-    agent: input.subagent,
-    parts: [{ type: "text", text: input.prompt }],
-  });
-
-  d.watchdog.cancelDebounce(taskId);
-  d.watchdog.unregisterTask(taskId);
-  d.watchdog.registerTask(taskId);
 
   const es = d.eventState.get(taskId) ?? {
     lastMessageCount: 0,
@@ -274,9 +268,31 @@ export async function reopenForContinuation(
   es.lastEventAt = Date.now();
   d.eventState.set(taskId, es);
 
+  d.watchdog.cancelDebounce(taskId);
+  d.watchdog.unregisterTask(taskId);
+  d.watchdog.registerTask(taskId);
   d.sessionToTask.set(task.sessionId, taskId);
-  metrics.gauge("inflight_tasks").inc();
   d.persistState();
+
+  try {
+    const promptResult = await d.client.prompt(task.sessionId, {
+      agent: input.subagent,
+      parts: [{ type: "text", text: input.prompt }],
+    });
+    if (!promptResult) throw new Error("Failed to spawn sub-agent process");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (transition(d, taskId, ["running"], "error", { error: message })) {
+      d.watchdog.unregisterTask(taskId);
+      d.watchdog.cancelDebounce(taskId);
+      notifyTerminated(d, taskId, "error");
+      const failed = d.tasks.get(taskId)!;
+      leaveRunning(d, taskId);
+      void notifyCompletion(d, failed, getInflightCount(d, failed.parentSessionId));
+    }
+    try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
+    throw err;
+  }
 
   return task;
 }

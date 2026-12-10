@@ -1,7 +1,8 @@
 import type { DispatchTask } from "../types.ts";
 import type { CompletionOrchestratorDeps } from "../completion/completion-orchestrator.ts";
 import { debugLog } from "../core/debug-log.ts";
-import { removeFromParentIndex } from "../core/lifecycle-shared.ts";
+import { removeFromParentIndex, scheduleTaskCleanup } from "../core/lifecycle-shared.ts";
+import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
 
 /**
  * Debounced asynchronous state persistence. Safe to call frequently.
@@ -9,7 +10,7 @@ import { removeFromParentIndex } from "../core/lifecycle-shared.ts";
 export function persistState(deps: CompletionOrchestratorDeps): void {
   deps._dirtyInternal = true;
   if (deps._persistTimerInternal) return;
-  deps._persistTimerInternal = setTimeout(async () => {
+  const timer = setTimeout(async () => {
     deps._persistTimerInternal = undefined;
     if (!deps._dirtyInternal) return;
     deps._dirtyInternal = false;
@@ -24,6 +25,8 @@ export function persistState(deps: CompletionOrchestratorDeps): void {
       debugLog("persist", "*", `metrics persist failed: ${err}`);
     }
   }, 500);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  deps._persistTimerInternal = timer;
 }
 
 /**
@@ -97,9 +100,13 @@ export function flushPersistSync(deps: CompletionOrchestratorDeps): void {
  */
 export function cleanupTask(deps: CompletionOrchestratorDeps, taskId: string): void {
   const t = deps.tasks.get(taskId);
-  if (t?.sessionId) deps.sessionToTask.delete(t.sessionId);
+  if (t?.sessionId) {
+    deps.sessionToTask.delete(t.sessionId);
+    sessionSignalLedger.clearSession(t.sessionId);
+  }
   if (t) {
     removeFromParentIndex(deps.parentTasksIndex, t.parentSessionId, taskId);
+    deps.cleanedUpTaskOwners.set(taskId, t.parentSessionId);
   }
   deps.eventState.delete(taskId);
   deps.tasks.delete(taskId);
@@ -122,7 +129,10 @@ export function cleanupTask(deps: CompletionOrchestratorDeps, taskId: string): v
         oldestKey = key;
       }
     }
-    if (oldestKey) deps.cleanedUpTasks.delete(oldestKey);
+    if (oldestKey) {
+      deps.cleanedUpTasks.delete(oldestKey);
+      deps.cleanedUpTaskOwners.delete(oldestKey);
+    }
   }
   const timer = deps.cleanupTimers.get(taskId);
   if (timer) {
@@ -135,16 +145,12 @@ export function cleanupTask(deps: CompletionOrchestratorDeps, taskId: string): v
  * Schedule a delayed cleanup. Used by recovery.
  */
 export function scheduleCleanup(deps: CompletionOrchestratorDeps, taskId: string): void {
-  const existing = deps.cleanupTimers.get(taskId);
-  if (existing) clearTimeout(existing);
-
-  const timer = setTimeout(() => {
-    if (deps.pendingNotifications.has(taskId) || deps.notifyOutbox.has(taskId)) {
-      scheduleCleanup(deps, taskId);
-      return;
-    }
-    cleanupTask(deps, taskId);
-  }, deps.config.taskTtlMs);
-
-  deps.cleanupTimers.set(taskId, timer);
+  scheduleTaskCleanup({
+    taskId,
+    ttlMs: deps.config.taskTtlMs,
+    cleanupTimers: deps.cleanupTimers,
+    pendingNotifications: deps.pendingNotifications,
+    notifyOutbox: deps.notifyOutbox,
+    onCleanup: (id) => cleanupTask(deps, id),
+  });
 }

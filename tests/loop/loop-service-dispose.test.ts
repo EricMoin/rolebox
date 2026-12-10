@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopService } from "../../src/core/services/loop-service.ts";
+import { LoopStore } from "../../src/loop/loop-store.ts";
 import { hookState } from "../../src/hooks/state.ts";
 
 /**
@@ -141,4 +142,23 @@ describe("LoopService dispose → init recovery", () => {
     await svc.dispose();
     // Still empty, no crash
   });
+  it("dispose persists the live loop snapshot before the coordinator clears it", async () => {
+    const ctx = createMockContext(tmpDir);
+    await svc.init(ctx);
+    const manager = hookState.loopManagerMap.get(tmpDir)!;
+    expect(manager.register({
+      originSessionId: "dispose-origin",
+      agent: "primary",
+      prompt: "persist me",
+      mode: "inherit",
+      iterations: 1,
+    }).ok).toBe(true);
+
+    await svc.dispose();
+
+    const loaded = new LoopStore(tmpDir).load();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.has("dispose-origin")).toBe(true);
+  });
+
 });

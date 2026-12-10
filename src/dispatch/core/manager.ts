@@ -11,7 +11,9 @@ import {
   IDLE_DEBOUNCE_MS,
 } from "../config.ts";
 import { TaskWatchdogManager } from "./watchdog.ts";
-import { notifyParent } from "../notification.ts";
+import { createNotificationState, notifyParent, type NotificationState } from "../notification.ts";
+import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
+import { addToParentIndex, pruneCompletedSyncSessions } from "./lifecycle-shared.ts";
 import { SessionMonitor } from "../completion/session-monitor.ts";
 import { MetricsPersister } from "../persistence/metrics-persister.ts";
 import { BudgetTracker } from "../budget/budget-tracker.ts";
@@ -48,6 +50,8 @@ export class DispatchManager {
   private completedSyncSessions = new Map<string, string>();
   /** Timestamps (epoch ms) for completedSyncSessions entries — used for TTL eviction. */
   private completedSyncSessionsSetAt = new Map<string, number>();
+  /** Parent-session owner for retained completed-sync continuations. */
+  private completedSyncOwners = new Map<string, string>();
   private subagentModelKey: Map<string, string>;
   /** Role-scoped dispatch configs (subtask 3) — resolved per subagent role in lifecycle. */
   private roleConfigs: ReadonlyMap<string, DispatchManagerConfig>;
@@ -67,6 +71,10 @@ export class DispatchManager {
   private inflightByParent: Map<string, number> = new Map();
   /** Oldest startedAt timestamp per parentSessionId — replaces O(n) scan in getOldestInflightChildStartedAt. */
   private oldestStartedAtByParent: Map<string, number> = new Map();
+  /** Bounded parent-session ownership for cleaned-up tasks (session isolation checks). */
+  private cleanedUpTaskOwners = new Map<string, string>();
+  /** Per-manager notification queue + final-notification dedup state. */
+  private notificationState: NotificationState = createNotificationState();
 
   /** Delegated lifecycle manager. */
   private lifecycle: TaskLifecycleManager;
@@ -122,7 +130,12 @@ export class DispatchManager {
       client: this.client,
       watchdog: this.watchdog,
       config: this.config,
+      notificationState: this.notificationState,
       sessionToTask: this.sessionToTask,
+      completedSyncSessions: this.completedSyncSessions,
+      completedSyncSessionsSetAt: this.completedSyncSessionsSetAt,
+      completedSyncOwners: this.completedSyncOwners,
+      cleanedUpTaskOwners: this.cleanedUpTaskOwners,
       notifyOutbox: this.notifyOutbox,
       cleanupTimers: this.cleanupTimers,
       sidecarGCTimers: this.sidecarGCTimers,
@@ -154,10 +167,13 @@ export class DispatchManager {
       client: this.client,
       watchdog: this.watchdog,
       config: this.config,
+      budgetTracker: this.budgetTracker,
+      notificationState: this.notificationState,
       cancelQueue: this._cancelQueue,
       syncControllers: this._syncControllers,
       completedSyncSessions: this.completedSyncSessions,
       completedSyncSessionsSetAt: this.completedSyncSessionsSetAt,
+      completedSyncOwners: this.completedSyncOwners,
       cleanupTimers: this.cleanupTimers,
       sidecarGCTimers: this.sidecarGCTimers,
       pendingNotifications: this.pendingNotifications,
@@ -292,7 +308,16 @@ export class DispatchManager {
     this.progressStore.dispose();
     const budgetDispose = (this.budgetTracker as unknown as { dispose?: () => void }).dispose;
     if (budgetDispose) budgetDispose.call(this.budgetTracker);
-    this.cleanupCompletedSyncSessions();
+    pruneCompletedSyncSessions(
+      this.completedSyncSessions,
+      this.completedSyncSessionsSetAt,
+      undefined,
+      undefined,
+      this.completedSyncOwners,
+    );
+    this.completedSyncSessions.clear();
+    this.completedSyncSessionsSetAt.clear();
+    this.completedSyncOwners.clear();
     // The release tail is unconditional: a throwing flush must not leave the
     // watchdog timers running or the state lock held for its stale window.
     try {
@@ -300,6 +325,7 @@ export class DispatchManager {
     } finally {
       this.watchdog.dispose();
       this.store.unlock();
+      this.notificationState.dispose();
     }
   }
 
@@ -314,25 +340,17 @@ export class DispatchManager {
     return this.orchestrator.isRunning() && this.progressStore.isSweeping();
   }
 
-  /** Sweep completedSyncSessions entries older than 1 hour (COMPLETED_SYNC_TTL_MS). */
-  private cleanupCompletedSyncSessions(): void {
-    const ttlMs = 3_600_000; // 1 hour
-    const now = Date.now();
-    for (const [taskId, setAt] of this.completedSyncSessionsSetAt) {
-      if (now - setAt > ttlMs) {
-        this.completedSyncSessions.delete(taskId);
-        this.completedSyncSessionsSetAt.delete(taskId);
-      }
-    }
-  }
-
   async recover(): Promise<void> {
     await this.orchestrator.recover();
-    // Rebuild inflight counters from tasks after recovery (one-time O(n), replaces per-tick O(n))
+    // Rebuild indexes and inflight counters from recovered tasks (one-time O(n)).
+    this.parentTasksIndex.clear();
+    for (const [taskId, task] of this.tasks) {
+      addToParentIndex(this.parentTasksIndex, task.parentSessionId, taskId);
+    }
     this.inflightByParent.clear();
     this.oldestStartedAtByParent.clear();
     for (const task of this.tasks.values()) {
-      if (task.status === "running" || task.status === "pending") {
+      if (task.status === "running") {
         const pid = task.parentSessionId;
         this.inflightByParent.set(pid, (this.inflightByParent.get(pid) ?? 0) + 1);
         const startedAt = task.startedAt.getTime();
@@ -348,7 +366,34 @@ export class DispatchManager {
 
   /** Notify the parent session about a task's completion. */
   async notifyCompletion(task: DispatchTask, remainingTasks: number, resultText?: string): Promise<boolean> {
-    return notifyParent(this.client, task, remainingTasks, undefined, resultText);
+    return notifyParent(this.client, task, remainingTasks, { state: this.notificationState }, resultText);
+  }
+
+  /** Seed persistent notification dedup IDs for this manager (host restart support). */
+  seedSentFinalNotifies(ids: Iterable<string>): void {
+    this.notificationState.seed(ids);
+  }
+
+  /** Snapshot this manager's final-notification dedup IDs. */
+  getNotifiedTaskIds(): Set<string> {
+    return this.notificationState.getSentFinalNotifies();
+  }
+
+  /** True when this manager already sent a final notification for taskId. */
+  hasFinalNotificationBeenSent(taskId: string): boolean {
+    return this.notificationState.hasSent(taskId);
+  }
+
+  /**
+   * Ownership check for a task ID: a live task's parentSessionId, or the
+   * recorded parent of a cleaned-up task.
+   */
+  getTaskOwnership(taskId: string, sessionId: string): "owned" | "foreign" | "unknown" {
+    const task = this.tasks.get(taskId);
+    if (task) return task.parentSessionId === sessionId ? "owned" : "foreign";
+    const owner = this.cleanedUpTaskOwners.get(taskId);
+    if (owner !== undefined) return owner === sessionId ? "owned" : "foreign";
+    return "unknown";
   }
 
   /**
@@ -391,6 +436,7 @@ export class DispatchManager {
   async handleSessionDeleted(sessionId: string): Promise<void> {
     this.budgetTracker.removeRequest(sessionId);
     this.budgetTracker.removeSession(sessionId);
+    sessionSignalLedger.clearSession(sessionId);
     return this.lifecycle.handleSessionDeleted(sessionId);
   }
 

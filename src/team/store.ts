@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createDatabaseSync, type DatabaseDriver } from "../memory/db-driver.ts";
 import { getSystem } from "../platform/system/index.ts";
@@ -83,15 +83,15 @@ function parseState(value: unknown, id: string): TeamState {
 }
 
 function encodeState(state: TeamState, id: string): string {
+  // Validate the in-memory state once before serialization; re-parsing every
+  // write only repeated the same full-state validation.
   parseState(state, id);
-  const body = JSON.stringify(state);
-  parseState(JSON.parse(body), id);
-  return body;
+  return JSON.stringify(state);
 }
 
 function readState(db: DatabaseDriver, id: string): TeamState {
   let rows: unknown[];
-  try { rows = db.query("SELECT id, state FROM team_state").all(); }
+  try { rows = db.query("SELECT id, state FROM team_state WHERE id = 1").all(); }
   catch (error) { throw corrupt(error); }
   if (rows.length !== 1 || !object(rows[0]) || rows[0].id !== 1 || typeof rows[0].state !== "string") throw corrupt();
   let value: unknown;
@@ -122,9 +122,16 @@ function syncDirectory(path: string): void {
   finally { closeSync(descriptor); }
 }
 
+interface CachedTeam {
+  mtimeNs: bigint;
+  size: bigint;
+  state: TeamState;
+}
+
 export class TeamStore {
   private readonly directory: string;
   private readonly connections = new Map<string, DatabaseDriver>();
+  private readonly listCache = new Map<string, CachedTeam>();
   private scheduler?: DatabaseDriver;
   private closed = false;
 
@@ -209,21 +216,49 @@ export class TeamStore {
   acquireSession(sessionKey: string, deliveryId: string): boolean {
     if (!nonempty(sessionKey) || !nonempty(deliveryId)) throw new Error("Invalid team session lease identity");
     const db = this.schedulerConnection();
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    const readLease = (): string | undefined => {
       const lease = db.query("SELECT delivery_id FROM session_leases WHERE session_key = ?").get(sessionKey);
-      if (lease !== undefined && lease !== null) {
-        if (!object(lease) || !nonempty(lease.delivery_id)) throw corrupt();
-        // Read team state only while holding this lock; callers acquire it outside team update callbacks.
-        if (lease.delivery_id !== deliveryId && this.list().some(team => team.members.some(member => member.delivery?.id === lease.delivery_id))) {
-          db.exec("COMMIT");
-          return false;
-        }
-      }
+      if (lease === undefined || lease === null) return undefined;
+      if (!object(lease) || !nonempty(lease.delivery_id)) throw corrupt();
+      return lease.delivery_id;
+    };
+    const upsert = (): void => {
       db.run("INSERT INTO session_leases (session_key, delivery_id) VALUES (?, ?) ON CONFLICT(session_key) DO UPDATE SET delivery_id = excluded.delivery_id", sessionKey, deliveryId);
-      db.exec("COMMIT");
-      return true;
-    } catch (error) { return rollback(db, error); }
+    };
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      db.exec("BEGIN IMMEDIATE");
+      let existing: string | undefined;
+      try {
+        existing = readLease();
+        if (existing === undefined || existing === deliveryId) {
+          upsert();
+          db.exec("COMMIT");
+          return true;
+        }
+        db.exec("COMMIT");
+      } catch (error) { return rollback(db, error); }
+
+      // Do not scan every team while holding the scheduler write lock.
+      if (this.list().some(team => team.members.some(member => member.delivery?.id === existing))) {
+        return false;
+      }
+
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const current = readLease();
+        if (current !== existing) {
+          // Another owner changed the lease while we scanned; retry from its
+          // latest value instead of overwriting blindly.
+          db.exec("COMMIT");
+          continue;
+        }
+        upsert();
+        db.exec("COMMIT");
+        return true;
+      } catch (error) { return rollback(db, error); }
+    }
+    return false;
   }
 
   releaseSession(sessionKey: string, deliveryId: string): void {
@@ -260,6 +295,7 @@ export class TeamStore {
         throw error;
       }
       syncDirectory(this.directory);
+      this.listCache.delete(state.id);
     } catch (error) {
       db?.close();
       rmSync(staging, { recursive: true, force: true });
@@ -274,10 +310,40 @@ export class TeamStore {
   list(): TeamState[] {
     this.assertOpen();
     const states: TeamState[] = [];
+    const seen = new Set<string>();
     for (const entry of readdirSync(this.directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isSymbolicLink()) throw new Error("Unsafe team directory");
       if (entry.isDirectory() && stagingDirectory.test(entry.name)) continue;
-      if (entry.isDirectory()) states.push(this.read(entry.name));
+      if (!entry.isDirectory()) continue;
+      validateId(entry.name);
+      const dbPath = join(this.directory, entry.name, "team.sqlite");
+      let file;
+      try { file = lstatSync(dbPath); }
+      catch (error) {
+        // Let read() surface the precise corrupt/missing error.
+        states.push(this.read(entry.name));
+        continue;
+      }
+      if (!file.isFile() || file.isSymbolicLink()) throw new Error("Unsafe team database path");
+      let stat;
+      try { stat = statSync(dbPath, { bigint: true }); }
+      catch { states.push(this.read(entry.name)); continue; }
+      seen.add(entry.name);
+      const cached = this.listCache.get(entry.name);
+      if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
+        states.push(structuredClone(cached.state));
+        continue;
+      }
+      const fresh = this.read(entry.name);
+      this.listCache.set(entry.name, {
+        mtimeNs: stat.mtimeNs,
+        size: stat.size,
+        state: structuredClone(fresh),
+      });
+      states.push(fresh);
+    }
+    for (const id of this.listCache.keys()) {
+      if (!seen.has(id)) this.listCache.delete(id);
     }
     return states;
   }
@@ -292,6 +358,7 @@ export class TeamStore {
         && typeof (result as { then?: unknown }).then === "function") throw new Error("Team updates must be synchronous");
       db.run("UPDATE team_state SET state = ? WHERE id = 1", encodeState(state, id));
       db.exec("COMMIT");
+      this.listCache.delete(id);
       return result;
     } catch (error) { return rollback(db, error); }
   }
@@ -305,6 +372,7 @@ export class TeamStore {
       catch (error) { failures.push(error); }
     }
     this.connections.clear();
+    this.listCache.clear();
     this.scheduler = undefined;
     if (failures.length) throw new AggregateError(failures, "Failed to close team storage");
   }

@@ -104,7 +104,7 @@ export async function getResult(
       resultText: "",
       hadFence: false,
       totalChars: 0,
-      error: "Task status neither completed nor has materialized result",
+      error: task.error ?? `Task status ${task.status} neither completed nor has materialized result`,
     };
   }
   if (d.cleanedUpTasks.has(taskId)) {

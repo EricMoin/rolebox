@@ -6,10 +6,10 @@
  * so round completions flow through the same fire-once terminated-listener
  * push chain as production:
  *
- *  1. (a) The iteration cap beats a pending cancel request. handleSummary
- *     (src/loop/worker-dispatch.ts) checks `current > total` BEFORE
- *     `cancelRequested`, so a cancel that arrives while the final round is in
- *     flight still yields phase "complete" — no extra dispatch happens.
+ *  1. (a) A pending cancel request beats the iteration cap. handleSummary
+ *     (src/loop/worker-dispatch.ts) checks `cancelRequested` BEFORE
+ *     `current > total`, so a cancel that arrives while the final round is in
+ *     flight yields phase "cancelled" — no extra dispatch happens.
  *  2. (b) A mid-loop cancel request with rounds remaining is honored at the
  *     NEXT summarize boundary: phase "cancelled", and no further dispatch.
  *  3. (c) /stop-loop (STOP_LOOP_SIGNAL via shouldCancelOnUserMessage) during
@@ -48,18 +48,17 @@ function registerLoop(c: LoopCoordinator, iterations: number): void {
 }
 
 describe("loop termination precedence (stateful adapter)", () => {
-  it("(a) iteration cap beats cancelRequested — final phase 'complete'", async () => {
+  it("(a) cancelRequested beats the iteration cap — final phase 'cancelled'", async () => {
     const { adapter, dispatchedTasks, completeTask } = createStatefulAdapter();
     const c = new LoopCoordinator(adapter);
 
     registerLoop(c, 3);
-    await settle(); // self-start kickoff → round 1 (task-1)
+    await settle();
     completeTask("task-1");
-    await settle(); // → round 2 (task-2)
+    await settle();
     completeTask("task-2");
-    await settle(); // → round 3 (task-3)
+    await settle();
 
-    // Cancel is requested while the FINAL round is still in flight.
     const beforeCancel = c.getLoopState(ORIGIN)!;
     expect(beforeCancel.phase).toBe("awaiting_worker");
     expect(beforeCancel.current).toBe(3);
@@ -67,17 +66,12 @@ describe("loop termination precedence (stateful adapter)", () => {
     c.requestCancel(ORIGIN);
     expect(c.getLoopState(ORIGIN)!.cancelRequested).toBe(true);
 
-    // The final round completes normally. handleSummary checks the cap
-    // (current > total) BEFORE cancelRequested, so the loop must end as
-    // "complete", not "cancelled".
     completeTask("task-3");
     await settle();
 
     const state = c.getLoopState(ORIGIN)!;
-    expect(state.phase).toBe("complete");
+    expect(state.phase).toBe("cancelled");
     expect(state.current).toBe(4);
-    // Cap wins: exactly the requested 3 rounds, no extra dispatch despite
-    // the pending cancel flag.
     expect(dispatchedTasks).toEqual(["task-1", "task-2", "task-3"]);
   });
 

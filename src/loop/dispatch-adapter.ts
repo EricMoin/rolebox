@@ -77,8 +77,6 @@ export class DispatchAdapter implements IDispatchAdapter {
     private readonly client: ISessionClient,
     private readonly directory?: string,
   ) {}
-  /** Tracks the last message ID processed by readOriginSummary for incremental reads. */
-  lastProcessedMessageId?: string;
   async dispatchRound(input: {
     originSessionId: string;
     agent: string;
@@ -130,17 +128,19 @@ export class DispatchAdapter implements IDispatchAdapter {
     originSessionId: string,
     sinceMessageId?: string,
   ): Promise<string> {
-    const effectiveSinceId = sinceMessageId ?? this.lastProcessedMessageId;
     const messages = await this.client.messages(originSessionId);
-    if (!messages || messages.length === 0) return "";
+    if (!messages || messages.length === 0) {
+      if (sinceMessageId !== undefined) {
+        throw new Error(`Summary boundary message "${sinceMessageId}" was not found in session ${originSessionId}`);
+      }
+      return "";
+    }
 
-    let capture = !effectiveSinceId;
-
-
+    let capture = sinceMessageId === undefined;
     const textParts: string[] = [];
 
     for (const msg of messages) {
-      if (!capture && msg.info?.id === effectiveSinceId) {
+      if (!capture && msg.info?.id === sinceMessageId) {
         capture = true;
         continue;
       }
@@ -155,17 +155,15 @@ export class DispatchAdapter implements IDispatchAdapter {
       }
     }
 
-    let text = textParts.join("");
+    if (!capture) {
+      throw new Error(`Summary boundary message "${sinceMessageId}" was not found in session ${originSessionId}`);
+    }
 
+    let text = textParts.join("");
     if (text.length > SUMMARY_INPUT_CHAR_CAP) {
       text = text.slice(-SUMMARY_INPUT_CHAR_CAP);
     }
-    const result = text;
-    // Track the last message ID for the next incremental call
-    if (messages.length > 0) {
-      this.lastProcessedMessageId = messages[messages.length - 1]?.info?.id ?? this.lastProcessedMessageId;
-    }
-    return result;
+    return text;
   }
 
   async getLastMessageId(originSessionId: string): Promise<string | undefined> {

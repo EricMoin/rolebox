@@ -145,23 +145,37 @@ describe("DispatchManager", () => {
     expect(client.promptSync).toHaveBeenCalledTimes(1);
   });
 
-  it("executeSync() returns empty string when response is undefined", async () => {
+  it("executeSync() rejects when the host returns no response", async () => {
     const client = createMockClient({
       sessionPrompt: () =>
         Promise.resolve(null),
     });
-    const manager = makeManager(client);
+    const manager = makeManager(client, fastConfig);
 
-    const result = await manager.executeSync(
+    const err = await manager.executeSync(
       {
         subagent: "reviewer",
         prompt: "review",
         run_in_background: false,
       },
       parentContext(),
-    );
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    const parsed = JSON.parse((err as Error).message);
+    expect(parsed.phase).toBe("prompt");
+    expect(parsed.error).toContain("no response");
+  });
 
-    expect(result).toBe("");
+  it("executeSync() propagates promptSync rejection instead of returning empty success", async () => {
+    const client = createMockClient({
+      sessionPrompt: () => Promise.reject(new Error("host transport failed")),
+    });
+    const manager = makeManager(client, fastConfig);
+
+    await expect(manager.executeSync(
+      { subagent: "reviewer", prompt: "review", run_in_background: false },
+      parentContext(),
+    )).rejects.toThrow("host transport failed");
   });
 
   // ── 2b. executeSync() hardened ───────────────────────────────
@@ -3169,9 +3183,7 @@ describe("T8: Notification outbox", () => {
       const result = await mgr.notifyCompletion(task, 0);
       expect(result).toBe(true);
 
-      const { hasFinalNotifyBeenSent: hfs } =
-        await import("../../src/dispatch/notification.ts");
-      expect(hfs(task.id)).toBe(true);
+      expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
 
       mgr.notifyOutbox.add(task.id);
       expect(mgr.notifyOutbox.has(task.id)).toBe(true);
@@ -3221,9 +3233,6 @@ describe("T8: Notification outbox", () => {
       const sweepCb = capturedCallbacks[capturedCallbacks.length - 1];
       expect(sweepCb).toBeDefined();
 
-      const { hasFinalNotifyBeenSent: hfs } =
-        await import("../../src/dispatch/notification.ts");
-
       // Task A is the last of its cohort → final notification. Simulate that its
       // initial send failed by parking it in the outbox without a recorded delivery.
       const taskA = await manager.launch(
@@ -3233,7 +3242,7 @@ describe("T8: Notification outbox", () => {
       taskA.status = "completed";
       taskA.completedAt = new Date();
       mgr.notifyOutbox.add(taskA.id);
-      expect(hfs(taskA.id)).toBe(false);
+      expect(manager.hasFinalNotificationBeenSent(taskA.id)).toBe(false);
       expect(mgr.notifyOutbox.has(taskA.id)).toBe(true);
 
       // An UNRELATED new task for the SAME parent is now inflight.
@@ -3247,7 +3256,7 @@ describe("T8: Notification outbox", () => {
       // Sweeper must retry and deliver A's final notification — NOT drop it.
       await sweepCb();
 
-      expect(hfs(taskA.id)).toBe(true);
+      expect(manager.hasFinalNotificationBeenSent(taskA.id)).toBe(true);
       expect(finalNotifyAttempts).toBeGreaterThanOrEqual(1);
       expect(mgr.notifyOutbox.has(taskA.id)).toBe(false);
 

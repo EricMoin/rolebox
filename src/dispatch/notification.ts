@@ -18,6 +18,8 @@ export interface NotifyOpts {
   maxRetries?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Per-manager notification state; standalone callers share the default state. */
+  state?: NotificationState;
 }
 
 // Markers for `<system-reminder>` messages the dispatch subsystem injects into a
@@ -29,14 +31,6 @@ export const DISPATCH_COMPLETION_MARKER = "[BACKGROUND TASK COMPLETED]";
 export const DISPATCH_ALL_COMPLETE_MARKER = "[ALL BACKGROUND TASKS COMPLETE]";
 export const DISPATCH_RECOVERY_MARKER = "[RECOVERY: PENDING TASKS DROPPED]";
 export const DISPATCH_PROGRESS_MILESTONE_MARKER = "[PROGRESS MILESTONE]";
-/**
- * Marker for graph-node-completion reminders injected into the emperor session
- * by the deleted legacy graph notifier. Like every other
- * parent-targeted reminder, it is part of {@link DISPATCH_NOTIFICATION_MARKERS}
- * so the re-entering chat.message hook recognizes it as a non-user turn and does
- * NOT reset the auto-continue counter.
- */
-export const GRAPH_COMPLETION_MARKER = "[GRAPH NODE COMPLETED]";
 /**
  * Marker for graph-terminal reminders (GRAPH COMPLETE) injected into the emperor
  * session by the durable graph notification outbox.
@@ -53,15 +47,6 @@ export const GRAPH_COMPLETE_MARKER = "[GRAPH COMPLETE]";
  */
 export const GRAPH_BLOCKED_MARKER = "[GRAPH BLOCKED]";
 /**
- * Marker for graph-node-stall reminders injected into the emperor session by
- * the deleted legacy graph stall notifier. Like every
- * other parent-targeted reminder, it is part of
- * {@link DISPATCH_NOTIFICATION_MARKERS} so the re-entering chat.message hook
- * recognizes it as a non-user turn and does NOT reset the auto-continue
- * counter.
- */
-export const GRAPH_STALL_MARKER = "[GRAPH NODE STALLED]";
-/**
  * Marker for the startup-time "pending approvals" aggregation reminder injected
  * into the emperor session once when the Pi extension boots (subtask 4). It
  * summarizes every `blocked` `needs_approval` gate recovered from the persisted
@@ -77,10 +62,8 @@ export const DISPATCH_NOTIFICATION_MARKERS = [
   DISPATCH_ALL_COMPLETE_MARKER,
   DISPATCH_RECOVERY_MARKER,
   DISPATCH_PROGRESS_MILESTONE_MARKER,
-  GRAPH_COMPLETION_MARKER,
   GRAPH_COMPLETE_MARKER,
   GRAPH_BLOCKED_MARKER,
-  GRAPH_STALL_MARKER,
   PENDING_APPROVALS_MARKER,
 ] as const;
 
@@ -88,51 +71,104 @@ export function isDispatchNotification(text: string): boolean {
   return DISPATCH_NOTIFICATION_MARKERS.some((m) => text.includes(m));
 }
 
-/** Per-parent-session queue for serializing notification sends. */
-const parentQueues = new Map<string, Promise<boolean>>();
+/** Upper bound on remembered final-notification task IDs per state instance. */
+export const MAX_SENT_FINAL_NOTIFIES = 2000;
 
-/** Tracks taskIds for which a final notification has already been sent. */
-const sentFinalNotifies = new Set<string>();
+/**
+ * Per-manager notification serialization and final-notification idempotency.
+ *
+ * A DispatchManager owns one instance so notification queues and dedup sets
+ * never leak across managers or grow without bound in a long-lived process.
+ */
+export class NotificationState {
+  private readonly parentQueues = new Map<string, Promise<boolean>>();
+  private readonly sentFinalNotifies = new Set<string>();
 
-export function clearSentFinalNotifies(): void {
-  sentFinalNotifies.clear();
-}
+  constructor(private readonly maxSentFinalNotifies: number = MAX_SENT_FINAL_NOTIFIES) {}
 
-export function seedSentFinalNotifies(ids: Iterable<string>): void {
-  for (const id of ids) {
-    sentFinalNotifies.add(id);
+  hasSent(taskId: string): boolean {
+    return this.sentFinalNotifies.has(taskId);
+  }
+
+  markSent(taskId: string): void {
+    if (this.sentFinalNotifies.has(taskId)) return;
+    this.sentFinalNotifies.add(taskId);
+    if (this.sentFinalNotifies.size > this.maxSentFinalNotifies) {
+      const oldest = this.sentFinalNotifies.values().next().value;
+      if (oldest !== undefined) this.sentFinalNotifies.delete(oldest);
+    }
+  }
+
+  seed(ids: Iterable<string>): void {
+    for (const id of ids) this.markSent(id);
+  }
+
+  getSentFinalNotifies(): Set<string> {
+    return new Set(this.sentFinalNotifies);
+  }
+
+  clearSentFinalNotifies(): void {
+    this.sentFinalNotifies.clear();
+  }
+
+  clearParentQueues(): void {
+    this.parentQueues.clear();
+  }
+
+  dispose(): void {
+    this.parentQueues.clear();
+    this.sentFinalNotifies.clear();
+  }
+
+  enqueue(parentSessionId: string, fn: () => Promise<boolean>): Promise<boolean> {
+    const prev = this.parentQueues.get(parentSessionId) ?? Promise.resolve(true);
+    const next = prev.then(() => fn(), () => fn()).catch((err) => {
+      metrics.counter("notify_failed_total").inc();
+      log.warn("notify chain error", err instanceof Error ? err.message : String(err));
+      return false;
+    });
+    next.finally(() => {
+      if (this.parentQueues.get(parentSessionId) === next) {
+        this.parentQueues.delete(parentSessionId);
+      }
+    });
+    this.parentQueues.set(parentSessionId, next);
+    return next;
   }
 }
 
-export function getSentFinalNotifies(): Set<string> {
-  return sentFinalNotifies;
+export function createNotificationState(maxSentFinalNotifies?: number): NotificationState {
+  return new NotificationState(maxSentFinalNotifies);
 }
 
-export function clearParentQueues(): void {
-  parentQueues.clear();
+const defaultNotificationState = new NotificationState();
+
+export function clearSentFinalNotifies(state: NotificationState = defaultNotificationState): void {
+  state.clearSentFinalNotifies();
 }
 
-export function hasFinalNotifyBeenSent(taskId: string): boolean {
-  return sentFinalNotifies.has(taskId);
+export function seedSentFinalNotifies(ids: Iterable<string>, state: NotificationState = defaultNotificationState): void {
+  state.seed(ids);
+}
+
+export function getSentFinalNotifies(state: NotificationState = defaultNotificationState): Set<string> {
+  return state.getSentFinalNotifies();
+}
+
+export function clearParentQueues(state: NotificationState = defaultNotificationState): void {
+  state.clearParentQueues();
+}
+
+export function hasFinalNotifyBeenSent(taskId: string, state: NotificationState = defaultNotificationState): boolean {
+  return state.hasSent(taskId);
 }
 
 export function enqueueNotify(
   parentSessionId: string,
   fn: () => Promise<boolean>,
+  state: NotificationState = defaultNotificationState,
 ): Promise<boolean> {
-  const prev = parentQueues.get(parentSessionId) ?? Promise.resolve(true);
-  const next = prev.then(() => fn(), () => fn()).catch((err) => {
-    metrics.counter("notify_failed_total").inc();
-    log.warn("notify chain error", err instanceof Error ? err.message : String(err));
-    return false;
-  });
-  next.finally(() => {
-    if (parentQueues.get(parentSessionId) === next) {
-      parentQueues.delete(parentSessionId);
-    }
-  });
-  parentQueues.set(parentSessionId, next);
-  return next;
+  return state.enqueue(parentSessionId, fn);
 }
 
 /**
@@ -166,13 +202,13 @@ export function buildNotificationText(payload: NotificationPayload): string {
   if (payload.resultText) {
     const MAX_INLINE_CHARS = 4000;
     const truncated = payload.resultText.length > MAX_INLINE_CHARS
-      ? payload.resultText.slice(0, MAX_INLINE_CHARS) + "\n\n[... result truncated, use graph_status for full content ...]"
+      ? payload.resultText.slice(0, MAX_INLINE_CHARS) + "\n\n[... result truncated ...]"
       : payload.resultText;
 
     return buildReminder({
       marker: DISPATCH_ALL_COMPLETE_MARKER,
       fields,
-      action: `Use graph_status(node_id="${payload.taskId}", include_output=true) to retrieve the full result or paginate.`,
+      action: `Use dispatch_output(task_id="${payload.taskId}") to retrieve the full result or paginate.`,
       body: ["```result", truncated, "```"].join("\n"),
     });
   }
@@ -197,6 +233,7 @@ export async function notifyParent(
   resultText?: string,
 ): Promise<boolean> {
   if (task.suppressCompletionNotification) return true;
+  const state = opts?.state ?? defaultNotificationState;
   const maxRetries = opts?.maxRetries ?? NOTIFY_MAX_RETRIES;
   const baseDelayMs = opts?.baseDelayMs ?? NOTIFY_BASE_DELAY_MS;
   const maxDelayMs = opts?.maxDelayMs ?? NOTIFY_MAX_DELAY_MS;
@@ -222,7 +259,7 @@ export async function notifyParent(
     const shouldReply = remainingCount === 0 || isTaskFailure;
 
     if (shouldReply) {
-      if (sentFinalNotifies.has(task.id)) {
+      if (state.hasSent(task.id)) {
         return true;
       }
 
@@ -235,7 +272,7 @@ export async function notifyParent(
             noReply: false,
           });
           metrics.counter("notify_sent_total").inc();
-          sentFinalNotifies.add(task.id);
+          state.markSent(task.id);
           return true;
         } catch (err) {
           lastError = err;
@@ -265,7 +302,7 @@ export async function notifyParent(
           noReply: true,
         });
         metrics.counter("notify_sent_total").inc();
-        return false;
+        return true;
       } catch (err) {
         metrics.counter("notify_failed_total").inc();
         withLogScope({ sessionId: task.parentSessionId }, () =>
@@ -278,7 +315,7 @@ export async function notifyParent(
     }
   };
 
-  return enqueueNotify(task.parentSessionId, doNotify);
+  return state.enqueue(task.parentSessionId, doNotify);
 }
 
 /**

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { uniqueTmpPath } from "../../function/fs-util.ts";
 import { createSubLogger } from "../../logger.ts";
 import { shortHash } from "../../utils/state-paths.ts";
 import { acquireStateLock } from "../concurrency/state-lock.ts";
@@ -35,6 +36,9 @@ export class TaskStateStore {
   private _saveLock: Promise<void> = Promise.resolve();
   private _lockState?: ReturnType<typeof acquireStateLock>;
   private _readOnly = false;
+  /** Monotonic write sequence and latest committed sequence (sync writes win over older async writes). */
+  private _writeSeq = 0;
+  private _committedSeq = 0;
 
   constructor(directory: string) {
     this.directory = directory;
@@ -80,19 +84,22 @@ export class TaskStateStore {
     eventState?: Map<string, TaskEventState>,
   ): Promise<void> {
     if (this._readOnly) return;
+    const seq = ++this._writeSeq;
     // Chain onto the previous save to serialize writes
     this._saveLock = this._saveLock.then(
-      () => this._doSave(tasks, outbox, eventState),
-      () => this._doSave(tasks, outbox, eventState),
+      () => this._doSave(tasks, outbox, eventState, seq),
+      () => this._doSave(tasks, outbox, eventState, seq),
     );
     return this._saveLock;
   }
 
   private async _doSave(
     tasks: Map<string, DispatchTask>,
-    outbox?: Set<string>,
-    eventState?: Map<string, TaskEventState>,
+    outbox: Set<string> | undefined,
+    eventState: Map<string, TaskEventState> | undefined,
+    seq: number,
   ): Promise<void> {
+    let tmp: string | undefined;
     try {
       const json = this.serialize(tasks, outbox, eventState);
       const statePath = this.getStatePath();
@@ -100,14 +107,29 @@ export class TaskStateStore {
 
       mkdirSync(stateDir, { recursive: true });
 
-      const tmp = statePath + ".tmp";
+      // Unique sibling temp so an in-flight async save can never collide with
+      // a concurrent saveSync() or another writer using the same path.
+      tmp = uniqueTmpPath(statePath);
       await writeFile(tmp, json, "utf-8");
+
+      // A newer synchronous save (process exit) already landed — discard this
+      // older snapshot instead of overwriting it.
+      if (seq < this._committedSeq) {
+        try { unlinkSync(tmp); } catch {}
+        tmp = undefined;
+        return;
+      }
 
       // Atomic replace: rename-over the destination. POSIX rename is atomic,
       // so a concurrent reader never observes an ENOENT window and a crash
       // never leaves the target missing.
       renameSync(tmp, statePath);
+      tmp = undefined;
+      this._committedSeq = Math.max(this._committedSeq, seq);
     } catch (err) {
+      if (tmp) {
+        try { unlinkSync(tmp); } catch {}
+      }
       log.warn("Failed to persist dispatch state", err);
     }
   }
@@ -138,78 +160,83 @@ export class TaskStateStore {
     const parsed = this.deserialize(raw);
     if (!parsed) return null;
 
-    const { version, tasks } = parsed;
-    if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5) {
-      log.warn(`Unsupported dispatch state schema version ${version}, starting fresh`);
-      return null;
-    }
+    try {
+      const { version, tasks } = parsed;
+      if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5) {
+        log.warn(`Unsupported dispatch state schema version ${version}, starting fresh`);
+        return null;
+      }
 
-    // Collect outbox (v4+) — defaults to empty for v1-v3
-    const outbox: string[] = ((version === 4 || version === 5) && Array.isArray(parsed.outbox))
-      ? parsed.outbox.filter((x): x is string => typeof x === "string")
-      : [];
+      // Collect outbox (v4+) — defaults to empty for v1-v3
+      const outbox: string[] = ((version === 4 || version === 5) && Array.isArray(parsed.outbox))
+        ? parsed.outbox.filter((x): x is string => typeof x === "string")
+        : [];
 
-    // Collect eventState (v5+ optional) — defaults to empty Map for backward compat
-    const eventState = new Map<string, TaskEventState>();
-    if (version === 5 && parsed.eventState && typeof parsed.eventState === "object") {
-      for (const [taskId, es] of Object.entries(parsed.eventState)) {
-        eventState.set(taskId, {
-          lastMessageCount: es.lastMessageCount,
-          lastProgressUpdate: es.lastProgressUpdate,
-          hasProducedOutput: es.hasProducedOutput,
-          messageCountAtStart: es.messageCountAtStart,
-          lastEventAt: es.lastEventAt,
-          pendingConfirm: es.pendingConfirm,
-          consecutiveFetchFailures: es.consecutiveFetchFailures ?? 0,
+      // Collect eventState (v5+ optional) — defaults to empty Map for backward compat
+      const eventState = new Map<string, TaskEventState>();
+      if (version === 5 && parsed.eventState && typeof parsed.eventState === "object") {
+        for (const [taskId, es] of Object.entries(parsed.eventState)) {
+          eventState.set(taskId, {
+            lastMessageCount: es.lastMessageCount,
+            lastProgressUpdate: es.lastProgressUpdate,
+            hasProducedOutput: es.hasProducedOutput,
+            messageCountAtStart: es.messageCountAtStart,
+            lastEventAt: es.lastEventAt,
+            pendingConfirm: es.pendingConfirm,
+            consecutiveFetchFailures: es.consecutiveFetchFailures ?? 0,
+          });
+        }
+      }
+
+      // Build the task map, applying v1→v2/v2→v3 defaults when migrating
+      const map = new Map<string, DispatchTask>();
+      for (const st of tasks) {
+        map.set(st.id, {
+          id: st.id,
+          sessionId: st.sessionId,
+          parentSessionId: st.parentSessionId,
+          parentAgent: st.parentAgent,
+          suppressCompletionNotification: st.suppressCompletionNotification,
+          status: st.status,
+          agent: st.agent,
+          prompt: st.prompt,
+          description: st.description,
+          startedAt: new Date(st.startedAt),
+          completedAt: st.completedAt ? new Date(st.completedAt) : undefined,
+          error: st.error,
+          progress: {
+            lastUpdate: new Date(st.progress.lastUpdate),
+            toolCalls: st.progress.toolCalls,
+          },
+          continuationOf: version === 1 ? undefined : st.continuationOf,
+          messageCountAtStart: version === 1 ? 0 : st.messageCountAtStart,
+          timeoutMs: version === 1 || version === 2 ? undefined : st.timeoutMs,
+          mode: version === 1 || version === 2 ? "background" : (st.mode as "background" | "sync" | undefined),
+          depth: st.depth ?? 0,
+          priority: st.priority ?? 0,
+          result: (version === 4 || version === 5) && st.result
+            ? {
+                sidecarPath: st.result.sidecarPath,
+                totalChars: st.result.totalChars,
+                hadFence: st.result.hadFence,
+                fetchError: st.result.fetchError,
+                materializedAt: st.result.materializedAt,
+              }
+            : undefined,
         });
       }
-    }
 
-    // Build the task map, applying v1→v2/v2→v3 defaults when migrating
-    const map = new Map<string, DispatchTask>();
-    for (const st of tasks) {
-      map.set(st.id, {
-        id: st.id,
-        sessionId: st.sessionId,
-        parentSessionId: st.parentSessionId,
-        parentAgent: st.parentAgent,
-        suppressCompletionNotification: st.suppressCompletionNotification,
-        status: st.status,
-        agent: st.agent,
-        prompt: st.prompt,
-        description: st.description,
-        startedAt: new Date(st.startedAt),
-        completedAt: st.completedAt ? new Date(st.completedAt) : undefined,
-        error: st.error,
-        progress: {
-          lastUpdate: new Date(st.progress.lastUpdate),
-          toolCalls: st.progress.toolCalls,
-        },
-        continuationOf: version === 1 ? undefined : st.continuationOf,
-        messageCountAtStart: version === 1 ? 0 : st.messageCountAtStart,
-        timeoutMs: version === 1 || version === 2 ? undefined : st.timeoutMs,
-        mode: version === 1 || version === 2 ? "background" : (st.mode as "background" | "sync" | undefined),
-        depth: st.depth ?? 0,
-        priority: st.priority ?? 0,
-        result: (version === 4 || version === 5) && st.result
-          ? {
-              sidecarPath: st.result.sidecarPath,
-              totalChars: st.result.totalChars,
-              hadFence: st.result.hadFence,
-              fetchError: st.result.fetchError,
-              materializedAt: st.result.materializedAt,
-            }
-          : undefined,
-      });
-    }
+      // Re-save in the current schema after migration, preserving outbox and
+      // event state so a crash during recovery does not drop pending state.
+      if (version !== 5) {
+        void this.save(map, new Set(outbox), eventState);
+      }
 
-    // Re-save as v4 after single-shot migration (fire-and-forget —
-    // will be picked up on next persist cycle even if this write fails)
-    if (version === 1 || version === 2 || version === 3 || version === 4) {
-      void this.save(map);
+      return { tasks: map, outbox, eventState };
+    } catch (err) {
+      log.warn("Corrupt dispatch state file content, starting fresh", err);
+      return null;
     }
-
-    return { tasks: map, outbox, eventState };
   }
 
   /**
@@ -236,6 +263,8 @@ export class TaskStateStore {
     eventState?: Map<string, TaskEventState>,
   ): void {
     if (this._readOnly) return;
+    let tmp: string | undefined;
+    const seq = ++this._writeSeq;
     try {
       const json = this.serialize(tasks, outbox, eventState);
       const statePath = this.getStatePath();
@@ -243,12 +272,16 @@ export class TaskStateStore {
 
       mkdirSync(stateDir, { recursive: true });
 
-      const tmp = statePath + ".tmp";
-      writeFileSync(tmp, json, "utf-8");
-
+      tmp = uniqueTmpPath(statePath);
+      writeFileSync(tmp, json, { encoding: "utf-8", flag: "wx" });
       // Atomic replace: rename-over the destination (see _doSave note above).
       renameSync(tmp, statePath);
+      tmp = undefined;
+      this._committedSeq = Math.max(this._committedSeq, seq);
     } catch (err) {
+      if (tmp) {
+        try { unlinkSync(tmp); } catch {}
+      }
       log.warn("Failed to persist dispatch state (sync)", err);
     }
   }
@@ -368,12 +401,83 @@ export class TaskStateStore {
 
 // ─── Type Guards ───────────────────────────────────────────────────────────
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isIsoDateString(value: unknown): value is string {
+  return typeof value === "string" && !Number.isNaN(new Date(value).getTime());
+}
+
+const TASK_STATUSES = new Set([
+  "pending",
+  "running",
+  "completed",
+  "awaiting_approval",
+  "error",
+  "cancelled",
+  "timeout",
+]);
+
+function optionalString(value: unknown): boolean {
+  return value === undefined || typeof value === "string";
+}
+
+function optionalNumber(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isSerializedTaskShape(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value.id !== "string" || value.id.length === 0) return false;
+  if (typeof value.sessionId !== "string" || typeof value.parentSessionId !== "string") return false;
+  if (typeof value.status !== "string" || !TASK_STATUSES.has(value.status)) return false;
+  if (typeof value.agent !== "string" || typeof value.prompt !== "string") return false;
+  if (!optionalString(value.parentAgent) || !optionalString(value.description) || !optionalString(value.error)) return false;
+  if (value.suppressCompletionNotification !== undefined && typeof value.suppressCompletionNotification !== "boolean") return false;
+  if (!isIsoDateString(value.startedAt)) return false;
+  if (value.completedAt !== undefined && !isIsoDateString(value.completedAt)) return false;
+  if (!isRecord(value.progress)) return false;
+  if (!isIsoDateString(value.progress.lastUpdate)) return false;
+  if (typeof value.progress.toolCalls !== "number" || !Number.isFinite(value.progress.toolCalls)) return false;
+  if (!optionalString(value.continuationOf)) return false;
+  if (!optionalNumber(value.messageCountAtStart) || !optionalNumber(value.timeoutMs)) return false;
+  if (!optionalNumber(value.depth) || !optionalNumber(value.priority)) return false;
+  if (value.mode !== undefined && value.mode !== "background" && value.mode !== "sync") return false;
+  if (value.result !== undefined) {
+    if (!isRecord(value.result)) return false;
+    if (typeof value.result.sidecarPath !== "string") return false;
+    if (typeof value.result.totalChars !== "number" || !Number.isFinite(value.result.totalChars)) return false;
+    if (typeof value.result.hadFence !== "boolean") return false;
+    if (!optionalString(value.result.fetchError)) return false;
+    if (typeof value.result.materializedAt !== "number" || !Number.isFinite(value.result.materializedAt)) return false;
+  }
+  return true;
+}
+
 /** Runtime check that an unknown value looks like a DispatchStateFile. */
 function isDispatchStateFile(value: unknown): value is DispatchStateFile {
-  if (typeof value !== "object" || value === null) return false;
-  const obj = value as Record<string, unknown>;
-  if (obj.version !== 1 && obj.version !== 2 && obj.version !== 3 && obj.version !== 4 && obj.version !== 5) return false;
-  if (!Array.isArray(obj.tasks)) return false;
+  if (!isRecord(value)) return false;
+  if (value.version !== 1 && value.version !== 2 && value.version !== 3 && value.version !== 4 && value.version !== 5) return false;
+  if (!Array.isArray(value.tasks) || !value.tasks.every(isSerializedTaskShape)) return false;
+  if (value.outbox !== undefined && (!Array.isArray(value.outbox) || !value.outbox.every((id) => typeof id === "string"))) return false;
+  if (value.eventState !== undefined) {
+    if (!isRecord(value.eventState)) return false;
+    for (const entry of Object.values(value.eventState)) {
+      if (!isRecord(entry)) return false;
+      if (typeof entry.lastMessageCount !== "number"
+        || typeof entry.lastProgressUpdate !== "number"
+        || typeof entry.hasProducedOutput !== "boolean"
+        || typeof entry.messageCountAtStart !== "number"
+        || typeof entry.lastEventAt !== "number") return false;
+      if (entry.pendingConfirm !== undefined) {
+        if (!isRecord(entry.pendingConfirm)
+          || typeof entry.pendingConfirm.messageCount !== "number"
+          || typeof entry.pendingConfirm.at !== "number") return false;
+      }
+      if (entry.consecutiveFetchFailures !== undefined && typeof entry.consecutiveFetchFailures !== "number") return false;
+    }
+  }
   return true;
 }
 

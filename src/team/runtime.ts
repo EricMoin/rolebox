@@ -137,6 +137,7 @@ export class TeamRuntime {
   private readonly statuses = new Map<string, string>();
   /** Members whose intentional removal is aborting a turn right now. */
   private readonly removing = new Set<string>();
+  private readonly pendingUnboundDeliveries = new Map<string, { id: string; memberId: string; deliveryId: string }>();
   private timer?: ReturnType<typeof setInterval>;
   private pumping?: Promise<void>;
   private stopped = false;
@@ -159,6 +160,13 @@ export class TeamRuntime {
     return JSON.stringify([this.options.platformId, sessionId]);
   }
 
+  /** True while a lifecycle control held by a live runtime is in progress. */
+  private controlActive(state: TeamState): boolean {
+    const control = state.control;
+    if (!control) return false;
+    return alive(control.ownerPid) && (control.ownerPid !== process.pid || runtimes.has(control.ownerId));
+  }
+
   private beginControl(actor: Actor, id: string, resume = false): string {
     return this.store.update(id, state => {
       this.assertPlatform(state);
@@ -166,8 +174,7 @@ export class TeamRuntime {
       else ownerOf(state, actor);
       if (state.status === "deleted") throw new Error("Team is deleted");
       if (resume && state.status !== "paused") throw new Error("Only a paused team can resume");
-      const control = state.control;
-      if (control && alive(control.ownerPid) && (control.ownerPid !== process.pid || runtimes.has(control.ownerId))) {
+      if (this.controlActive(state)) {
         throw new Error("A team lifecycle operation is still in progress");
       }
       state.status = "paused";
@@ -178,6 +185,47 @@ export class TeamRuntime {
 
   private endControl(id: string, token: string): void {
     this.store.update(id, state => { if (state.control?.id === token) delete state.control; });
+    this.drainUnboundDeliveryCleanups(id);
+  }
+
+  private tryCleanupUnboundDelivery(key: string, allowControl: boolean): void {
+    const pending = this.pendingUnboundDeliveries.get(key);
+    if (!pending) return;
+    try {
+      const applied = this.store.update(pending.id, state => {
+        if (!allowControl && this.controlActive(state)) return false;
+        if (state.status === "deleted") {
+          // Team deletion already dropped every delivery; still refund the
+          // reservation whose session never became bound.
+          if (state.turns > 0) state.turns--;
+          return true;
+        }
+        const target = state.members.find(m => m.id === pending.memberId);
+        if (target && target.delivery?.id === pending.deliveryId && !target.sessionId) {
+          delete target.delivery;
+          if (state.turns > 0) state.turns--;
+        }
+        return true;
+      });
+      if (applied) this.pendingUnboundDeliveries.delete(key);
+    } catch (error) {
+      log.warn("Team could not clean an unbound member delivery", {
+        teamId: pending.id,
+        error: failureText(error),
+      });
+    }
+  }
+
+  private drainUnboundDeliveryCleanups(teamId: string, allowControl = false): void {
+    for (const [key, pending] of [...this.pendingUnboundDeliveries]) {
+      if (pending.id === teamId) this.tryCleanupUnboundDelivery(key, allowControl);
+    }
+  }
+
+  private queueUnboundDeliveryCleanup(id: string, memberId: string, deliveryId: string): void {
+    const key = `${id}:${deliveryId}`;
+    this.pendingUnboundDeliveries.set(key, { id, memberId, deliveryId });
+    this.tryCleanupUnboundDelivery(key, false);
   }
 
   roles(): Array<{ id: string; name: string; description: string }> {
@@ -369,6 +417,17 @@ export class TeamRuntime {
     catch (error) { log.warn("Team could not release a removed member session", { error: failureText(error) }); }
   }
 
+  /** Stop and release a just-created session that never became a team member's durable identity. */
+  private async discardUnownedSession(sessionId: string): Promise<void> {
+    try {
+      const aborted = await this.options.session.abort(sessionId);
+      if (!aborted) log.warn("Team could not abort an unbound member session", { sessionId });
+    } catch (error) {
+      log.warn("Team could not abort an unbound member session", { sessionId, error: failureText(error) });
+    }
+    await this.forgetMember({ managed: true, sessionId });
+  }
+
   async resume(actor: Actor, id: string): Promise<string[]> {
     const before = this.status(actor, id);
     if (before.status !== "paused") throw new Error("Only a paused team can resume");
@@ -394,8 +453,11 @@ export class TeamRuntime {
       for (const member of this.store.read(id).members) {
         if (member.status !== "active") continue;
         if (!member.managed && !member.delivery) continue;
-        await this.reconcile(id, member.id);
+        await this.reconcile(id, member.id, true);
       }
+      // A deliver() whose session creation raced this control could not bind
+      // its member; reclaim that reservation before validating deliveries.
+      this.drainUnboundDeliveryCleanups(id, true);
       const continuing = new Set<string>();
       for (const member of this.store.read(id).members) {
         if (member.delivery) {
@@ -529,6 +591,9 @@ export class TeamRuntime {
     // A member being removed on purpose is not a member that failed.
     if (this.removing.has(memberId)) return;
     const released = this.store.update(id, state => {
+      // Lifecycle control owns a paused-team snapshot until it finishes; an
+      // event must not mutate members/deliveries/turns underneath it.
+      if (this.controlActive(state)) return;
       const member = state.members.find(m => m.id === memberId)!;
       if (state.status === "deleted" || member.status !== "active") return;
       if (member.error === reason && !(clearDelivery && member.delivery)) return;
@@ -549,6 +614,8 @@ export class TeamRuntime {
     for (const state of this.store.list()) {
       if (this.stopped) return;
       if (state.platformId !== this.options.platformId) continue;
+      if (this.controlActive(state)) continue;
+      this.drainUnboundDeliveryCleanups(state.id);
       // Durable membership lets the owning host finish cleanup requested elsewhere.
       for (const member of state.members.filter(m => m.status === "removed" || state.status === "deleted")) {
         await this.forgetMember(member);
@@ -590,7 +657,7 @@ export class TeamRuntime {
     return this.statuses.get(sessionId) === "idle";
   }
 
-  private async reconcile(id: string, memberId: string): Promise<void> {
+  private async reconcile(id: string, memberId: string, throughControl = false): Promise<void> {
     const member = this.store.read(id).members.find(m => m.id === memberId)!;
     // This member is being removed and its turn is being aborted on purpose.
     if (this.removing.has(memberId)) return;
@@ -627,6 +694,7 @@ export class TeamRuntime {
         ? failureText(last.info.error ?? (last.info.finish === "aborted" ? "Member turn was stopped" : "Member turn failed"))
         : undefined;
       this.store.update(id, state => {
+        if (!throughControl && this.controlActive(state)) return;
         const current = state.members.find(m => m.id === memberId)!;
         // A known final turn is recorded regardless of the TEAM's status: the
         // team may already be paused (another member failed, or the creator
@@ -689,6 +757,7 @@ export class TeamRuntime {
     const baseline = member.sessionId ? await this.options.session.messages(member.sessionId, { directory: this.options.directory }) : [];
     const deliveryId = randomUUID();
     const reserved = this.store.update(id, current => {
+      if (this.controlActive(current)) return false;
       const target = current.members.find(m => m.id === memberId)!;
       if (current.status !== "active" || target.status !== "active" || target.delivery || target.cursor !== member.cursor) return false;
       if (current.members.filter(m => m.delivery).length >= 2) return false;
@@ -713,16 +782,31 @@ export class TeamRuntime {
       }), 30_000, "team session creation");
       if (!session) throw new Error("Host could not create a team member session");
       sessionId = session.id;
+      let bound = false;
       this.store.update(id, current => {
+        if (this.controlActive(current)) return;
         const target = current.members.find(m => m.id === memberId)!;
-        if (target.delivery?.id === deliveryId) target.sessionId = sessionId;
+        if (target.delivery?.id === deliveryId) {
+          target.sessionId = sessionId;
+          bound = true;
+        }
       });
+      if (!bound) {
+        // A lifecycle control (or member removal) won the race while the host
+        // was creating this session. Its paused snapshot could not know the
+        // new session id, so release the host resource here instead of
+        // leaving an unregistered orphan behind.
+        await this.discardUnownedSession(sessionId);
+        this.queueUnboundDeliveryCleanup(id, memberId, deliveryId);
+        return;
+      }
     }
     const current = this.store.read(id);
     const target = current.members.find(m => m.id === memberId)!;
     if (this.stopped || current.status !== "active" || target.status !== "active" || target.delivery?.id !== deliveryId) return;
     if (!this.store.acquireSession(this.sessionKey(sessionId), deliveryId)) {
       this.store.update(id, latest => {
+        if (this.controlActive(latest)) return;
         const waiting = latest.members.find(m => m.id === memberId)!;
         if (waiting.delivery?.id === deliveryId) { delete waiting.delivery; latest.turns--; }
       });
@@ -745,6 +829,7 @@ export class TeamRuntime {
     }), 30_000, "team event delivery");
     if (!response) throw new Error("Host did not confirm event delivery; cursor retained, team paused");
     this.store.update(id, latest => {
+      if (this.controlActive(latest)) return;
       const activeMember = latest.members.find(m => m.id === memberId)!;
       if (activeMember.delivery?.id === deliveryId) activeMember.delivery.promptId = response.id;
     });
@@ -762,6 +847,7 @@ export class TeamRuntime {
     if (this.timer) clearInterval(this.timer);
     await this.pumping;
     runtimes.delete(this.ownerId);
+    this.pendingUnboundDeliveries.clear();
     this.store.close();
   }
 }

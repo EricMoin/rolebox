@@ -4,7 +4,10 @@ import { metrics } from "../persistence/metrics.ts";
 import { resultSidecarPath } from "../completion/result-extractor.ts";
 import type { ProgressStore } from "../types.progress.ts";
 import { clearEmittedThresholds } from "../progress/progress-tools.ts";
-import type { DispatchManagerConfig } from "../config.ts";
+import { COMPLETED_SYNC_TTL_MS, type DispatchManagerConfig } from "../config.ts";
+import type { BudgetTracker } from "../budget/budget-tracker.ts";
+import type { NotificationState } from "../notification.ts";
+import { debugLog } from "./debug-log.ts";
 
 /** Index mapping parentSessionId → set of task IDs for O(1) lookup. */
 export type ParentTasksIndex = Map<string, Set<string>>;
@@ -46,10 +49,14 @@ export interface TaskLifecycleDeps {
   client: import("../../platform/ports/session-client.ts").ISessionClient;
   watchdog: import("./watchdog.ts").TaskWatchdogManager;
   config: DispatchManagerConfig;
+  budgetTracker: BudgetTracker;
+  notificationState: NotificationState;
   cancelQueue: Map<string, () => void>;
   syncControllers: Map<string, AbortController>;
   completedSyncSessions: Map<string, string>;
   completedSyncSessionsSetAt: Map<string, number>;
+  /** Parent-session owner for each retained completed-sync continuation. */
+  completedSyncOwners: Map<string, string>;
   cleanupTimers: Map<string, ReturnType<typeof setTimeout>>;
   sidecarGCTimers: Map<string, ReturnType<typeof setTimeout>>;
   pendingNotifications: Set<string>;
@@ -117,6 +124,99 @@ export function computeDepth(d: TaskLifecycleDeps, parentSessionId: string): num
   return (parentTask.depth ?? 0) + 1;
 }
 
+/** State maps used to track running tasks per parent and their oldest start. */
+export interface InflightTrackingState {
+  tasks: Map<string, DispatchTask>;
+  inflightByParent: Map<string, number>;
+  oldestStartedAtByParent: Map<string, number>;
+}
+
+/**
+ * Tasks whose contribution to the process-wide `inflight_tasks` gauge is
+ * currently counted. Using a WeakSet keyed by the task object keeps the gauge
+ * balanced without persisting runtime bookkeeping on DispatchTask.
+ */
+const runningGaugeTasks = new WeakSet<DispatchTask>();
+
+function markRunningGauge(task: DispatchTask): void {
+  if (runningGaugeTasks.has(task)) return;
+  runningGaugeTasks.add(task);
+  metrics.gauge("inflight_tasks").inc();
+}
+
+function releaseRunningGauge(task: DispatchTask | undefined): void {
+  if (!task || !runningGaugeTasks.has(task)) return;
+  runningGaugeTasks.delete(task);
+  metrics.gauge("inflight_tasks").dec();
+}
+
+function recomputeOldestRunning(state: InflightTrackingState, parentSessionId: string): void {
+  let oldest: number | undefined;
+  for (const task of state.tasks.values()) {
+    if (task.parentSessionId !== parentSessionId || task.status !== "running") continue;
+    const startedAt = task.startedAt.getTime();
+    if (oldest === undefined || startedAt < oldest) oldest = startedAt;
+  }
+  if (oldest === undefined) state.oldestStartedAtByParent.delete(parentSessionId);
+  else state.oldestStartedAtByParent.set(parentSessionId, oldest);
+}
+
+function trackEnteringRunning(state: InflightTrackingState, task: DispatchTask): void {
+  const pid = task.parentSessionId;
+  state.inflightByParent.set(pid, (state.inflightByParent.get(pid) ?? 0) + 1);
+  const startedAt = task.startedAt.getTime();
+  const currOldest = state.oldestStartedAtByParent.get(pid);
+  if (currOldest === undefined || startedAt < currOldest) {
+    state.oldestStartedAtByParent.set(pid, startedAt);
+  }
+  markRunningGauge(task);
+}
+
+function trackLeavingRunning(state: InflightTrackingState, task: DispatchTask): void {
+  const pid = task.parentSessionId;
+  const curr = state.inflightByParent.get(pid);
+  if (curr !== undefined) {
+    if (curr <= 1) {
+      state.inflightByParent.delete(pid);
+      state.oldestStartedAtByParent.delete(pid);
+    } else {
+      state.inflightByParent.set(pid, curr - 1);
+      const oldest = state.oldestStartedAtByParent.get(pid);
+      if (oldest === undefined || oldest === task.startedAt.getTime()) {
+        recomputeOldestRunning(state, pid);
+      }
+    }
+  }
+  releaseRunningGauge(task);
+}
+
+/**
+ * Shared compare-and-swap status transition implementation used by both the
+ * lifecycle facade and the completion orchestrator.
+ * Returns true iff THIS call won the race.
+ */
+export function transitionTask(
+  state: InflightTrackingState,
+  taskId: string,
+  from: DispatchTaskStatus[],
+  to: DispatchTaskStatus,
+  fields?: Partial<Pick<DispatchTask, "error" | "completedAt">>,
+): boolean {
+  const t = state.tasks.get(taskId);
+  if (!t) return false;
+  if (!from.includes(t.status)) return false;
+  const wasRunning = t.status === "running";
+  t.status = to;
+  t.completedAt = fields && "completedAt" in fields ? fields.completedAt : new Date();
+  if (fields?.error !== undefined) t.error = fields.error;
+  if (to === "running" && !wasRunning) {
+    trackEnteringRunning(state, t);
+  } else if (wasRunning && to !== "running") {
+    trackLeavingRunning(state, t);
+  }
+  return true;
+}
+
 /**
  * Atomic compare-and-swap status transition.
  * Returns true iff THIS call won the race.
@@ -128,57 +228,67 @@ export function transition(
   to: DispatchTaskStatus,
   fields?: Partial<Pick<DispatchTask, "error" | "completedAt">>,
 ): boolean {
-  const t = d.tasks.get(taskId);
-  if (!t) return false;
-  if (!from.includes(t.status)) return false;
-  const wasRunning = t.status === "running";
-  t.status = to;
-  t.completedAt = fields && "completedAt" in fields ? fields.completedAt : new Date();
-  if (fields?.error !== undefined) t.error = fields.error;
-  // Track inflight counters inline with status transitions
-  if (to === "running" && !wasRunning) {
-    const pid = t.parentSessionId;
-    d.inflightByParent.set(pid, (d.inflightByParent.get(pid) ?? 0) + 1);
-    const startedAt = t.startedAt.getTime();
-    const currOldest = d.oldestStartedAtByParent.get(pid);
-    if (currOldest === undefined || startedAt < currOldest) {
-      d.oldestStartedAtByParent.set(pid, startedAt);
-    }
-  } else if (wasRunning && to !== "running") {
-    // Decrement when leaving running — counter stays in sync with status
-    const pid = t.parentSessionId;
-    const curr = d.inflightByParent.get(pid);
-    if (curr !== undefined) {
-      if (curr <= 1) {
-        d.inflightByParent.delete(pid);
-        d.oldestStartedAtByParent.delete(pid);
-      } else {
-        d.inflightByParent.set(pid, curr - 1);
-      }
-    }
-  }
-  return true;
+  return transitionTask(d, taskId, from, to, fields);
 }
 
-/** Count inflight (running + pending) tasks for a given parent session. */
+/** Count inflight (running) tasks for a given parent session. */
 export function getInflightCount(d: TaskLifecycleDeps, parentSessionId: string): number {
   return d.inflightByParent.get(parentSessionId) ?? 0;
 }
 
-/** Schedule cleanup of a task (via the cleanupTask callback). */
-export function scheduleCleanup(d: TaskLifecycleDeps, taskId: string): void {
-  const existing = d.cleanupTimers.get(taskId);
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  (timer as unknown as { unref?: () => void }).unref?.();
+}
+
+/** Maximum cleanup deferrals while waiting for a pending notification. */
+export const MAX_CLEANUP_DEFERRALS = 20;
+
+export interface TaskCleanupSchedule {
+  taskId: string;
+  ttlMs: number;
+  cleanupTimers: Map<string, ReturnType<typeof setTimeout>>;
+  pendingNotifications: Set<string>;
+  notifyOutbox: Set<string>;
+  onCleanup: (taskId: string) => void;
+}
+
+/**
+ * Shared cleanup scheduling used by both the lifecycle facade and the
+ * persistence helpers. Defers while a notification is pending, bounded by
+ * MAX_CLEANUP_DEFERRALS so a permanently failing notification cannot
+ * reschedule timers forever.
+ */
+export function scheduleTaskCleanup(deps: TaskCleanupSchedule, attempt = 0): void {
+  const existing = deps.cleanupTimers.get(deps.taskId);
   if (existing) clearTimeout(existing);
 
   const timer = setTimeout(() => {
-    if (d.pendingNotifications.has(taskId) || d.notifyOutbox.has(taskId)) {
-      scheduleCleanup(d, taskId);
+    deps.cleanupTimers.delete(deps.taskId);
+    if (deps.pendingNotifications.has(deps.taskId) || deps.notifyOutbox.has(deps.taskId)) {
+      if (attempt + 1 >= MAX_CLEANUP_DEFERRALS) {
+        debugLog("cleanup", deps.taskId, `notification still pending after ${MAX_CLEANUP_DEFERRALS} deferrals — cleaning up task record`);
+        deps.onCleanup(deps.taskId);
+        return;
+      }
+      scheduleTaskCleanup(deps, attempt + 1);
       return;
     }
-    d.cleanupTask(taskId);
-  }, d.config.taskTtlMs);
+    deps.onCleanup(deps.taskId);
+  }, deps.ttlMs);
+  unrefTimer(timer);
+  deps.cleanupTimers.set(deps.taskId, timer);
+}
 
-  d.cleanupTimers.set(taskId, timer);
+/** Schedule cleanup of a task (via the cleanupTask callback). */
+export function scheduleCleanup(d: TaskLifecycleDeps, taskId: string): void {
+  scheduleTaskCleanup({
+    taskId,
+    ttlMs: d.config.taskTtlMs,
+    cleanupTimers: d.cleanupTimers,
+    pendingNotifications: d.pendingNotifications,
+    notifyOutbox: d.notifyOutbox,
+    onCleanup: d.cleanupTask,
+  });
 }
 
 /** Schedule garbage collection of the result sidecar file. */
@@ -186,12 +296,16 @@ export function scheduleSidecarGC(d: TaskLifecycleDeps, taskId: string): void {
   const t = d.tasks.get(taskId);
   if (!t?.result) return;
 
+  const existing = d.sidecarGCTimers.get(taskId);
+  if (existing) clearTimeout(existing);
+
   const retention = d.config.resultRetentionMs ?? 3_600_000;
   const timer = setTimeout(() => {
+    d.sidecarGCTimers.delete(taskId);
     const path = resultSidecarPath(taskId, d.directory);
     try { unlinkSync(path); } catch {}
-    d.sidecarGCTimers.delete(taskId);
   }, retention);
+  unrefTimer(timer);
   d.sidecarGCTimers.set(taskId, timer);
 }
 
@@ -219,7 +333,7 @@ export function leaveRunning(d: TaskLifecycleDeps, taskId: string): void {
     clearTimeout(timer);
     d.deferredIdleTimers.delete(taskId);
   }
-  metrics.gauge("inflight_tasks").dec();
+  releaseRunningGauge(t);
   d.persistState();
   scheduleCleanup(d, taskId);
   clearEmittedThresholds(taskId);
@@ -246,3 +360,31 @@ export function notifyTerminated(d: TaskLifecycleDeps, taskId: string, status: s
   d.taskTerminatedListeners.delete(taskId);
 }
 
+
+/** Evict completed sync-session continuation entries older than the TTL. */
+export function pruneCompletedSyncSessions(
+  completedSyncSessions: Map<string, string>,
+  completedSyncSessionsSetAt: Map<string, number>,
+  ttlMs: number = COMPLETED_SYNC_TTL_MS,
+  now: number = Date.now(),
+  completedSyncOwners?: Map<string, string>,
+): number {
+  let removed = 0;
+  for (const [taskId, setAt] of completedSyncSessionsSetAt) {
+    if (now - setAt > ttlMs) {
+      completedSyncSessions.delete(taskId);
+      completedSyncSessionsSetAt.delete(taskId);
+      completedSyncOwners?.delete(taskId);
+      removed++;
+    }
+  }
+  // Keep orphaned entries bounded even if the companion timestamp is missing.
+  for (const taskId of completedSyncSessions.keys()) {
+    if (!completedSyncSessionsSetAt.has(taskId)) {
+      completedSyncSessions.delete(taskId);
+      completedSyncOwners?.delete(taskId);
+      removed++;
+    }
+  }
+  return removed;
+}

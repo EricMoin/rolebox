@@ -25,6 +25,12 @@ function resetEnvVars() {
     "ROLEBOX_DISPATCH_BG_STALE_MS",
     "ROLEBOX_DISPATCH_MATERIALIZE_TIMEOUT_MS",
     "ROLEBOX_DISPATCH_RESULT_RETENTION_MS",
+    "ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST",
+    "ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST",
+    "ROLEBOX_DISPATCH_MAX_COST_PER_REQUEST",
+    "ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_SESSION",
+    "ROLEBOX_DISPATCH_MAX_COST_PER_SESSION",
+    "ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS",
   ]) {
     if (key in process.env) {
       savedEnv[key] = process.env[key];
@@ -159,6 +165,23 @@ describe("resolveEnvConfig", () => {
     expect(result.materializeTimeoutMs).toBe(20000);
     expect(result.resultRetentionMs).toBe(7200000);
     expect(Object.keys(result).length).toBe(3);
+  });
+  it("parses budget limit and sampling environment overrides", () => {
+    process.env.ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST = "1000";
+    process.env.ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST = "2000";
+    process.env.ROLEBOX_DISPATCH_MAX_COST_PER_REQUEST = "0.25";
+    process.env.ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_SESSION = "500";
+    process.env.ROLEBOX_DISPATCH_MAX_COST_PER_SESSION = "0.1";
+    process.env.ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS = "1000";
+    const result = resolveEnvConfig();
+    expect(result).toMatchObject({
+      maxInputTokensPerRequest: 1000,
+      maxOutputTokensPerRequest: 2000,
+      maxCostPerRequest: 0.25,
+      maxInputTokensPerSession: 500,
+      maxCostPerSession: 0.1,
+      budgetSampleIntervalMs: 1000,
+    });
   });
 });
 

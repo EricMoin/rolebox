@@ -112,15 +112,17 @@ export async function handleSummary(
 
   loop.current += 1;
 
-  if (loop.current > loop.total) {
-    loop.phase = "finalizing";
-    await finalizeLoop(adapter, loop, "complete", workerToOrigin);
-    return;
-  }
-
+  // Cancellation wins over the iteration cap: a cancel that arrived while the
+  // final round was in flight must report "cancelled", not "complete".
   if (loop.cancelRequested) {
     loop.phase = "finalizing";
     await finalizeLoop(adapter, loop, "cancelled", workerToOrigin);
+    return;
+  }
+
+  if (loop.current > loop.total) {
+    loop.phase = "finalizing";
+    await finalizeLoop(adapter, loop, "complete", workerToOrigin);
     return;
   }
 
@@ -135,6 +137,11 @@ export async function handleSummary(
   const delay = opts?.delayMs ?? 0;
   if (delay > 0) {
     await new Promise((r) => setTimeout(r, delay));
+  }
+  if (loop.cancelRequested) {
+    loop.phase = "finalizing";
+    await finalizeLoop(adapter, loop, "cancelled", workerToOrigin);
+    return;
   }
   await dispatchRoundFn();
 }

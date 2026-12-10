@@ -147,14 +147,18 @@ describe("loop slice event vocabulary", () => {
 });
 
 describe("the loop slice's events come from the modules that own them", () => {
-  it("reports a swept stale advancing lock from the coordinator's sweeper", () => {
+  it("reports a long-held advancing lock from the coordinator's diagnostic sweeper", () => {
     const coordinator = new LoopCoordinator(createFakeAdapter());
     try {
       const internals = coordinator as unknown as {
-        _advancing: Map<string, number>;
+        _advancing: Map<string, { token: number; acquiredAt: number; staleReported: boolean }>;
         _sweepStaleLocks: () => void;
       };
-      internals._advancing.set("loop-1", Date.now() - ADVANCING_LOCK_TIMEOUT_MS - 10_000);
+      internals._advancing.set("loop-1", {
+        token: 1,
+        acquiredAt: Date.now() - ADVANCING_LOCK_TIMEOUT_MS - 10_000,
+        staleReported: false,
+      });
 
       internals._sweepStaleLocks();
 

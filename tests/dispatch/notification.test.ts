@@ -8,6 +8,7 @@ import {
   NOTIFY_MAX_RETRIES,
   clearSentFinalNotifies,
   clearParentQueues,
+  createNotificationState,
 } from "../../src/dispatch/notification.ts";
 import { metrics } from "../../src/dispatch/persistence/metrics.ts";
 
@@ -133,7 +134,8 @@ describe("buildNotificationText", () => {
     expect(text).toContain("```result");
     expect(text).toContain("some result");
     expect(text).toContain("</system-reminder>");
-    expect(text).toContain('graph_status(node_id="bg_res", include_output=true)');
+    expect(text).toContain('dispatch_output(task_id="bg_res")');
+    expect(text).not.toContain("graph_status");
   });
 
   it("final notification without resultText falls back to legacy format", () => {
@@ -187,8 +189,9 @@ describe("buildNotificationText", () => {
     expect(text).toContain("```result");
     // First 4000 chars should be present
     expect(text).toContain("X".repeat(4000));
-    // Truncation note should be present
-    expect(text).toContain("result truncated, use graph_status for full content");
+    // Truncation note should be present and not leak graph-only tool guidance
+    expect(text).toContain("result truncated");
+    expect(text).not.toContain("graph_status");
     // The full 5000 chars should NOT be present
     expect(text).not.toContain("X".repeat(5000));
   });
@@ -663,4 +666,40 @@ describe("notifyParent retry and idempotency", () => {
     expect(hasFinalNotifyBeenSent(task.id)).toBe(true);
     expect(promptAsyncMock).toHaveBeenCalledTimes(1);
   });
+describe("NotificationState isolation and bounds", () => {
+  it("keeps dedup state independent per manager", async () => {
+    const client = createClient();
+    const task = createTask({ id: "bg_isolated" });
+    const stateA = createNotificationState();
+    const stateB = createNotificationState();
+    expect(await notifyParent(client, task, 0, { state: stateA })).toBe(true);
+    expect(await notifyParent(client, task, 0, { state: stateB })).toBe(true);
+    await notifyParent(client, task, 0, { state: stateA });
+    expect(client.prompt).toHaveBeenCalledTimes(2);
+    expect(stateA.hasSent(task.id)).toBe(true);
+    expect(stateB.hasSent(task.id)).toBe(true);
+  });
+
+  it("returns true after a successful intermediate notification", async () => {
+    const client = createClient();
+    const result = await notifyParent(client, createTask({ status: "completed" }), 2);
+    expect(result).toBe(true);
+  });
+
+  it("bounds remembered final-notification ids and returns a copy", () => {
+    const state = createNotificationState(2);
+    state.markSent("a");
+    state.markSent("b");
+    state.markSent("c");
+    expect(state.hasSent("a")).toBe(false);
+    expect(state.hasSent("b")).toBe(true);
+    expect(state.hasSent("c")).toBe(true);
+    const snapshot = state.getSentFinalNotifies();
+    snapshot.clear();
+    expect(state.hasSent("c")).toBe(true);
+    state.dispose();
+    expect(state.hasSent("c")).toBe(false);
+  });
+});
+
 });

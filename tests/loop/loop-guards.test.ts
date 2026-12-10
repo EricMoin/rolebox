@@ -295,13 +295,26 @@ describe("(b) Fingerprint dedup", () => {
     const c = new LoopCoordinator(adapter);
 
     c.register({ originSessionId: "loop-a", agent: "a", prompt: "  Do  THE thing  ", mode: "inherit", iterations: 2 });
-    c.register({ originSessionId: "loop-b", agent: "b", prompt: "do the thing", mode: "fresh", iterations: 1 });
+    c.register({ originSessionId: "loop-b", agent: "a", prompt: "do the thing", mode: "inherit", iterations: 1 });
 
     const a = c.getLoopState("loop-a")!;
     const b = c.getLoopState("loop-b")!;
 
     // Normalization: whitespace collapse + trim + lowercase
     expect(a.promptFingerprint).toBe(b.promptFingerprint);
+  });
+
+  it("covers agent, mode and objective in the fingerprint", () => {
+    const { adapter } = createFakeAdapter();
+    const c = new LoopCoordinator(adapter);
+    c.register({ originSessionId: "base", agent: "a", prompt: "same", mode: "inherit", iterations: 1 });
+    c.register({ originSessionId: "agent", agent: "b", prompt: "same", mode: "inherit", iterations: 1 });
+    c.register({ originSessionId: "mode", agent: "a", prompt: "same", mode: "fresh", iterations: 1 });
+    c.register({ originSessionId: "objective", agent: "a", prompt: "same", mode: "inherit", objective: "finish", iterations: 1 });
+    const base = c.getLoopState("base")!.promptFingerprint!;
+    expect(c.getLoopState("agent")!.promptFingerprint).not.toBe(base);
+    expect(c.getLoopState("mode")!.promptFingerprint).not.toBe(base);
+    expect(c.getLoopState("objective")!.promptFingerprint).not.toBe(base);
   });
 
   it("different prompts produce different fingerprints", () => {
@@ -341,8 +354,8 @@ describe("(b) Fingerprint dedup", () => {
     // Now try to register grandchild with same prompt as root
     const gcResult = c.register({
       originSessionId: child.activeWorkerSessionId!,
-      agent: "grandchild",
-      prompt: "Explore the system", // same as root!
+      agent: "root-agent",
+      prompt: "Explore the system", // same config as root
       mode: "inherit",
       iterations: 2,
     });
@@ -418,8 +431,8 @@ describe("(b) Fingerprint dedup", () => {
     // two root-level loops with same prompt are both allowed (no shared ancestor).
     const root2Result = c.register({
       originSessionId: "root-2",
-      agent: "root-2",
-      prompt: "Explore the system", // same as root-1!
+      agent: "root",
+      prompt: "Explore the system", // same config as root
       mode: "inherit",
       iterations: 3,
     });
@@ -972,9 +985,9 @@ describe("Edge cases", () => {
     const c2 = new LoopCoordinator(ad2);
     c2.register({
       originSessionId: "ws-2",
-      agent: "b",
+      agent: "a",
       prompt: "hello world test",
-      mode: "fresh",
+      mode: "inherit",
       iterations: 1,
     });
 

@@ -7,6 +7,7 @@ import {
 } from "./lifecycle-shared.ts";
 import { debugLog } from "./debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
+import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
 import { withTimeout, TimeoutError } from "./with-timeout.ts";
 import {
   SYNC_TIMEOUT_MS,
@@ -36,13 +37,36 @@ export async function executeSync(
     }));
   }
 
+  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+  if (budgetCheck.exceeded) {
+    throw new Error(JSON.stringify({
+      error: `Request budget exhausted: ${budgetCheck.reason}`,
+      phase: "budget",
+    }));
+  }
+
   let existingSessionId: string | undefined;
+  let continuedSyncTaskId: string | undefined;
   if (input.session_id) {
     const prevTask = d.tasks.get(input.session_id);
+    if (prevTask && prevTask.parentSessionId !== parentContext.sessionID) {
+      throw new Error(JSON.stringify({
+        error: `Session continuation: task '${input.session_id}' not found or has no session`,
+        phase: "continuation",
+      }));
+    }
     if (prevTask && prevTask.sessionId) {
       existingSessionId = prevTask.sessionId;
     } else if (d.completedSyncSessions.has(input.session_id)) {
+      const owner = d.completedSyncOwners.get(input.session_id);
+      if (owner !== undefined && owner !== parentContext.sessionID) {
+        throw new Error(JSON.stringify({
+          error: `Session continuation: task '${input.session_id}' not found or has no session`,
+          phase: "continuation",
+        }));
+      }
       existingSessionId = d.completedSyncSessions.get(input.session_id)!;
+      continuedSyncTaskId = input.session_id;
     } else {
       throw new Error(JSON.stringify({
         error: `Session continuation: task '${input.session_id}' not found or has no session`,
@@ -118,6 +142,7 @@ export async function executeSync(
       d.sessionToTask.set(session.id, taskId);
       d.completedSyncSessions.set(taskId, session.id);
       d.completedSyncSessionsSetAt.set(taskId, Date.now());
+      d.completedSyncOwners.set(taskId, parentContext.sessionID);
     }
 
     const controller = new AbortController();
@@ -141,17 +166,24 @@ export async function executeSync(
         agent: input.subagent,
         parts: [{ type: "text", text: input.prompt }],
         signal: controller.signal,
-      }).catch(() => {});
+      });
+      // The timeout may win the race; keep a late rejection observed without
+      // swallowing a rejection that actually wins the race.
+      void promptPromise.catch(() => {});
       const promptResult = await Promise.race([promptPromise, promptTimeout]);
 
       clearTimeout(promptTimer);
 
-      const text = promptResult
-        ? promptResult.parts
-            .filter((p) => p.type === "text")
-            .map((p) => (p as { type: "text"; text: string }).text)
-            .join("")
-        : "";
+      if (!promptResult) {
+        throw new Error(JSON.stringify({
+          error: "Sync prompt failed: no response from sub-agent session",
+          phase: "prompt",
+        }));
+      }
+      const text = promptResult.parts
+        .filter((p) => p.type === "text" && typeof p.text === "string")
+        .map((p) => p.text as string)
+        .join("");
       metrics.counter("dispatch_completed_total", { mode: "sync" }).inc();
       metrics.histogram("task_duration_ms", { mode: "sync" }).observe(Date.now() - startTime);
       return text;
@@ -162,9 +194,17 @@ export async function executeSync(
     metrics.counter("dispatch_error_total", { mode: "sync" }).inc();
     throw err;
   } finally {
+    if (d.completedSyncSessions.has(taskId)) {
+      d.completedSyncSessionsSetAt.set(taskId, Date.now());
+    }
+    if (continuedSyncTaskId && d.completedSyncSessions.has(continuedSyncTaskId)) {
+      d.completedSyncSessionsSetAt.set(continuedSyncTaskId, Date.now());
+      d.completedSyncOwners.set(continuedSyncTaskId, parentContext.sessionID);
+    }
     metrics.gauge("inflight_tasks").dec();
     d.syncControllers.delete(taskId);
     d.sessionToTask.delete(task.sessionId);
+    if (task.sessionId) sessionSignalLedger.clearSession(task.sessionId);
     removeFromParentIndex(d.parentTasksIndex, task.parentSessionId, taskId);
     d.tasks.delete(taskId);
   }

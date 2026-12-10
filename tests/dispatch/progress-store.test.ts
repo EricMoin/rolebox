@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -289,7 +289,7 @@ describe("InMemoryProgressStore", () => {
       expect(parsed).toEqual([]);
     });
 
-    it("no .tmp file remains after write", () => {
+    it("no temporary file remains after write", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-tmp-check-"));
       dirs.push(dir);
       const store = new InMemoryProgressStore(dir);
@@ -298,7 +298,31 @@ describe("InMemoryProgressStore", () => {
       store.flushSync();
 
       const progressDir = join(dir, ".rolebox", "state", "progress");
+      const leftovers = readdirSync(progressDir).filter((f) => f.endsWith(".tmp"));
+      expect(leftovers).toEqual([]);
       expect(existsSync(join(progressDir, "task_tmp.json.tmp"))).toBe(false);
+    });
+
+    it("debounced persist timers are unref'd", () => {
+      const store = makeStore();
+      store.addProgressEvent("task_unref", makeEvent("task_unref", "x", "unref"));
+      const timer = [...(store as any).debounceTimers.values()][0] as NodeJS.Timeout;
+      expect(timer.hasRef()).toBe(false);
+      store.dispose();
+    });
+
+    it("a pending async write cannot overwrite a newer clear", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "progress-race-"));
+      dirs.push(dir);
+      const store = new InMemoryProgressStore(dir);
+      const internals = store as any;
+      store.addProgressEvent("task_race", makeEvent("task_race", "x", "first"));
+      const stale = internals.writeAtomically("task_race", store.getProgressStream("task_race"));
+      store.clearProgress("task_race");
+      await stale;
+      const filePath = join(dir, ".rolebox", "state", "progress", "task_race.json");
+      expect(JSON.parse(readFileSync(filePath, "utf-8"))).toEqual([]);
+      store.dispose();
     });
   });
 

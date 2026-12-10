@@ -11,10 +11,11 @@ import { SessionMonitor } from "./session-monitor.ts";
 import { MetricsPersister } from "../persistence/metrics-persister.ts";
 import { BudgetTracker } from "../budget/budget-tracker.ts";
 import { TaskStateStore } from "../persistence/task-store.ts";
-import { hasFinalNotifyBeenSent } from "../notification.ts";
+import type { NotificationState } from "../notification.ts";
 import { extractResultBlock, readResultSidecar, cleanupOrphanSidecars } from "./result-extractor.ts";
 import { debugLog } from "../core/debug-log.ts";
 import { startBudgetSampler } from "../budget/budget-sampler.ts";
+import { transitionTask, pruneCompletedSyncSessions } from "../core/lifecycle-shared.ts";
 import {
   cleanupTask as cleanupTaskFn,
   scheduleCleanup as scheduleCleanupFn,
@@ -44,6 +45,7 @@ export interface CompletionOrchestratorDeps {
   pendingNotifications: Set<string>;
   sessionMonitor: SessionMonitor;
   budgetTracker: BudgetTracker;
+  notificationState: NotificationState;
   store: TaskStateStore;
   metricsPersister: MetricsPersister;
   directory: string;
@@ -78,6 +80,12 @@ export interface CompletionOrchestratorDeps {
   inflightByParent: Map<string, number>;
   /** Oldest startedAt timestamp per parentSessionId — shared with TaskLifecycleDeps for O(1) getOldestInflightChildStartedAt. */
   oldestStartedAtByParent: Map<string, number>;
+  /** Completed sync-session continuation map + timestamps (pruned on the sweeper tick). */
+  completedSyncSessions: Map<string, string>;
+  completedSyncSessionsSetAt: Map<string, number>;
+  completedSyncOwners: Map<string, string>;
+  /** Parent-session ownership for cleaned-up tasks (bounded with cleanedUpTasks). */
+  cleanedUpTaskOwners: Map<string, string>;
 }
 
 /**
@@ -208,6 +216,14 @@ export class CompletionOrchestrator implements OrchestratorBridge {
   startSweeper(): void {
     const interval = this.d.config.outboxSweepIntervalMs ?? OUTBOX_SWEEP_INTERVAL_MS;
     this.d._sweeperTimerInternal = setInterval(async () => {
+      // Periodic sync-session continuation TTL eviction (long-lived hosts).
+      pruneCompletedSyncSessions(
+        this.d.completedSyncSessions,
+        this.d.completedSyncSessionsSetAt,
+        undefined,
+        undefined,
+        this.d.completedSyncOwners,
+      );
       // Fire-and-forget periodic checkpoint cleanup (never blocks outbox processing)
       this.d.checkpointStore.cleanupExpired(this.d.config.taskTtlMs ?? 1_800_000).catch(() => {});
       // Fire-and-forget periodic orphan sidecar cleanup
@@ -218,7 +234,7 @@ export class CompletionOrchestrator implements OrchestratorBridge {
       );
       for (const taskId of this.d.notifyOutbox) {
         const task = this.d.tasks.get(taskId);
-        if (!task || hasFinalNotifyBeenSent(taskId)) {
+        if (!task || this.d.notificationState.hasSent(taskId)) {
           this.d.notifyOutbox.delete(taskId);
           continue;
         }
@@ -236,7 +252,7 @@ export class CompletionOrchestrator implements OrchestratorBridge {
       }
     }, interval);
     if (this.d._sweeperTimerInternal && typeof this.d._sweeperTimerInternal === "object" && "unref" in this.d._sweeperTimerInternal) {
-      (this.d._sweeperTimerInternal as any).unref();
+      (this.d._sweeperTimerInternal as any).unref?.();
     }
   }
 
@@ -267,35 +283,7 @@ export class CompletionOrchestrator implements OrchestratorBridge {
     to: DispatchTaskStatus,
     fields?: Partial<Pick<DispatchTask, "error" | "completedAt">>,
   ): boolean {
-    const t = this.d.tasks.get(taskId);
-    if (!t) return false;
-    if (!from.includes(t.status)) return false;
-    const wasRunning = t.status === "running";
-    t.status = to;
-    t.completedAt = fields && "completedAt" in fields ? fields.completedAt : new Date();
-    if (fields?.error !== undefined) t.error = fields.error;
-    // Track inflight counters (mirrors lifecycle-shared.ts transition() logic)
-    if (to === "running" && !wasRunning) {
-      const pid = t.parentSessionId;
-      this.d.inflightByParent.set(pid, (this.d.inflightByParent.get(pid) ?? 0) + 1);
-      const startedAt = t.startedAt.getTime();
-      const currOldest = this.d.oldestStartedAtByParent.get(pid);
-      if (currOldest === undefined || startedAt < currOldest) {
-        this.d.oldestStartedAtByParent.set(pid, startedAt);
-      }
-    } else if (wasRunning && to !== "running") {
-      const pid = t.parentSessionId;
-      const curr = this.d.inflightByParent.get(pid);
-      if (curr !== undefined) {
-        if (curr <= 1) {
-          this.d.inflightByParent.delete(pid);
-          this.d.oldestStartedAtByParent.delete(pid);
-        } else {
-          this.d.inflightByParent.set(pid, curr - 1);
-        }
-      }
-    }
-    return true;
+    return transitionTask(this.d, taskId, from, to, fields);
   }
 
   // ── Bridge setter methods (mutate deps from DispatchManager) ──

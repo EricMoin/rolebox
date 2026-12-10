@@ -41,8 +41,10 @@ export class SessionMonitor {
    * @param sessionId  The session ID to verify
    * @returns
    *   - `"exists"`:  session.get returned data (session still alive)
-   *   - `"missing"`: 404 or not-found error (session deleted)
-   *   - `"unknown"`: network error, unexpected response, can't determine
+   *   - `"missing"`: a definite 404 / not-found error (session deleted)
+   *   - `"unknown"`: network error, unexpected response, or a null adapter
+   *     result (adapters conflate not-found and transport errors) — callers
+   *     must not treat this as confirmed deletion
    */
   async verifyExistence(
     client: ISessionClient,
@@ -55,8 +57,9 @@ export class SessionMonitor {
         return "exists";
       }
 
-      // client.get() returns null for both not-found and errors
-      return "missing";
+      // client.get() returns null for both not-found and errors; this is not
+      // proof of deletion. Only an explicit not-found error is conclusive.
+      return "unknown";
     } catch (err: unknown) {
       if (_isNotFoundError(err)) {
         return "missing";

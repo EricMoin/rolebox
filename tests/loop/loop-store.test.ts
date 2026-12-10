@@ -159,6 +159,27 @@ describe("LoopStore persistence", () => {
     expect(result).toBeNull();
   });
 
+  it("rejects a missing/non-integer version", () => {
+    const stateDir = join(tempDir, ".rolebox", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const filePath = join(stateDir, `loops-${shortHash(tempDir)}.json`);
+    writeFileSync(filePath, JSON.stringify({ loops: [] }));
+    expect(store.load()).toBeNull();
+    writeFileSync(filePath, JSON.stringify({ version: 2.5, loops: [] }));
+    expect(store.load()).toBeNull();
+  });
+
+  it("rejects malformed loop entries instead of loading corrupt state", () => {
+    const stateDir = join(tempDir, ".rolebox", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const filePath = join(stateDir, `loops-${shortHash(tempDir)}.json`);
+    writeFileSync(filePath, JSON.stringify({
+      version: 3,
+      loops: [{ id: "bad", state: { originSessionId: "s", agent: "a", basePrompt: "p", mode: "inherit", total: "3", current: 1, phase: "weird", cancelRequested: false, startedAt: 1, updatedAt: 1, roundStartedAt: 1, schemaVersion: 3 } }],
+    }));
+    expect(store.load()).toBeNull();
+  });
+
   it("v2 file is migrated, not rejected", () => {
 
     const stateDir = join(tempDir, ".rolebox", "state");
@@ -527,28 +548,39 @@ describe("LoopStore debounce", () => {
     expect(loaded!.get("l1")!.phase).toBe("complete");
   });
 
-  it("dispose() clears pending timer and pending resolves", () => {
+  it("dispose() flushes pending state and resolves pending saves", async () => {
     const loop = makeLoop({ current: 1, phase: "activating" });
     const input = new Map<string, LoopState>([["l1", loop]]);
 
-    // Call save() to start the timer but don't await
     const savePromise = store.save(input);
-
-    // Immediately dispose — timer should be cleared
     store.dispose();
+    await savePromise;
 
-    // The promise should resolve (even though we disposed)
-    // We just need to ensure no crash or hanging
-    // Use a short timeout to verify the promise resolves
-    const timeout = new Promise<void>((_, reject) =>
-      setTimeout(() => reject(new Error("save promise never resolved")), 500),
-    );
-    return Promise.race([
-      savePromise.then(() => { /* ok — disposed, resolved */ }),
-      timeout,
-    ]);
+    const loaded = store.load();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.get("l1")).toEqual(loop);
   });
 
+
+  it("keeps the captured snapshot when the live map is cleared before dispose", async () => {
+    const live = new Map<string, LoopState>([["live", makeLoop({ originSessionId: "live" })]]);
+    const pending = store.save(live);
+    live.clear();
+    store.dispose();
+    await pending;
+    const loaded = store.load();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.get("live")?.originSessionId).toBe("live");
+  });
+
+  it("dispose keeps the last saveSync snapshot after the live map is cleared", async () => {
+    const live = new Map<string, LoopState>([["live", makeLoop({ originSessionId: "live" })]]);
+    void store.save(live);
+    store.saveSync(live);
+    live.clear();
+    store.dispose();
+    expect(store.load()?.get("live")?.originSessionId).toBe("live");
+  });
   it("subsequent save() after dispose starts fresh", async () => {
     const loop = makeLoop({ current: 5, phase: "complete" });
 

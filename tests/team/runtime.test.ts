@@ -517,6 +517,8 @@ describe("durable team runtime", () => {
   it("reports authorization and team state before a member's role-model problem", async () => {
     const f = setup(() => "no usable provider/model");
     const outsider = { sessionID: "unrelated", agent: "designer" };
+    expect(f.runtime.list(outsider)).toEqual([]);
+    expect(() => f.runtime.status(outsider, f.team.id)).toThrow("not an active member");
 
     // A call that may not change membership is told exactly that; the model
     // gate belongs to a call that reached the mutation.
@@ -903,5 +905,199 @@ describe("durable team runtime", () => {
     expect(f.prompts).toHaveLength(2);
     expect(f.prompts[1].text).toContain("Design loudly");
     expect(f.runtime.status(owner, f.team.id).tasks.find(task => task.id === loud.taskId)?.status).toBe("offered");
+  });
+  it("defers event and pump mutations while a lifecycle control awaits host calls", async () => {
+    const f = setup();
+    f.session.observeActivity = async id => f.statuses.get(id)?.type === "busy" ? "running" : "idle";
+    const member = f.runtime.add(owner, f.team.id, "designer");
+    f.runtime.add(owner, f.team.id, "reviewer");
+    await f.wakePeer();
+    expect(f.prompts).toHaveLength(2);
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { entered = resolve; });
+    f.onAbort(async id => {
+      if (id === "peer-1") {
+        entered();
+        await gate;
+      }
+    });
+    const removing = f.runtime.remove(owner, f.team.id, member.id);
+    await enteredPromise;
+    const before = f.runtime.status(owner, f.team.id);
+    expect(before.control).toBeDefined();
+    expect(before.members[2].delivery).toBeDefined();
+
+    await f.runtime.handleEvent({
+      type: "session.error",
+      rawType: "session.error",
+      properties: { sessionID: "peer-2" },
+    } as never);
+    f.finish("peer-2");
+    await f.runtime.tick();
+
+    const during = f.runtime.status(owner, f.team.id);
+    expect(during.status).toBe("paused");
+    expect(during.members[2].error).toBeUndefined();
+    expect(during.members[2].delivery).toEqual(before.members[2].delivery);
+    expect(during.turns).toBe(before.turns);
+    expect(during.events.some(event => event.type === "turn_completed")).toBe(false);
+
+    release();
+    await removing;
+    const after = f.runtime.status(owner, f.team.id);
+    expect(after.members[1].status).toBe("removed");
+    expect(after.members[2].delivery).toBeDefined();
+    expect(after.events.some(event => event.type === "member_failed")).toBe(false);
+
+    await f.runtime.resume(owner, f.team.id);
+    const resumed = f.runtime.status(owner, f.team.id);
+    expect(resumed.status).toBe("active");
+    expect(resumed.members[2].delivery).toBeUndefined();
+    expect(resumed.events.some(event => event.type === "turn_completed")).toBe(true);
+  });
+
+  it.each(["remove", "delete"] as const)(
+    "reclaims an unbound delivery when session creation completes during %s control",
+    async operation => {
+      const f = setup();
+      const first = f.runtime.add(owner, f.team.id, "designer");
+      f.runtime.add(owner, f.team.id, "reviewer");
+      const forget = vi.fn();
+      (f.session as unknown as { forget?: (id: string) => Promise<void> }).forget = forget;
+      let createCalls = 0;
+      let secondSessionId = "";
+      let releaseCreate!: () => void;
+      const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+      let enteredCreate!: () => void;
+      const createEntered = new Promise<void>((resolve) => { enteredCreate = resolve; });
+      const originalCreate = f.session.create.bind(f.session);
+      f.session.create = (async (opts: Parameters<typeof f.session.create>[0]) => {
+        createCalls++;
+        if (createCalls === 2) {
+          enteredCreate();
+          await createGate;
+        }
+        const info = await originalCreate(opts);
+        if (info === null) throw new Error("team member session creation failed");
+        if (createCalls === 2) secondSessionId = info.id;
+        return info;
+      }) as typeof f.session.create;
+
+      let abortEntered!: () => void;
+      const abortStarted = new Promise<void>((resolve) => { abortEntered = resolve; });
+      let releaseAbort!: () => void;
+      const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve; });
+      f.onAbort(async id => {
+        if (id === "peer-1") {
+          abortEntered();
+          await abortGate;
+        }
+      });
+
+      f.wake();
+      const pumping = f.runtime.tick();
+      await createEntered;
+      const controlling = operation === "remove"
+        ? f.runtime.remove(owner, f.team.id, first.id)
+        : f.runtime.delete(owner, f.team.id);
+      await abortStarted;
+
+      releaseCreate();
+      await pumping;
+      const during = f.runtime.status(owner, f.team.id);
+      expect(secondSessionId).not.toBe("");
+      expect(during.members[2].sessionId).toBeUndefined();
+
+      releaseAbort();
+      await controlling;
+
+      expect(f.abortedSessions).toContain(secondSessionId);
+      expect(forget).toHaveBeenCalledWith(secondSessionId);
+      const state = f.runtime.status(owner, f.team.id);
+      expect(state.members[2].sessionId).toBeUndefined();
+      expect(state.members[2].delivery).toBeUndefined();
+      expect(state.turns).toBe(1);
+      if (operation === "remove") {
+        expect(state.members[1].status).toBe("removed");
+        expect(state.members[1].delivery).toBeUndefined();
+        await expect(f.runtime.resume(owner, f.team.id)).resolves.toBeDefined();
+        expect(f.runtime.status(owner, f.team.id).status).toBe("active");
+      } else {
+        expect(state.status).toBe("deleted");
+      }
+      expect(f.prompts).toHaveLength(1);
+    },
+  );
+
+  it("resumes cleanly when session creation completes during resume control", async () => {
+    const f = setup();
+    f.runtime.add(owner, f.team.id, "designer");
+    f.runtime.add(owner, f.team.id, "reviewer");
+    const forget = vi.fn();
+    (f.session as unknown as { forget?: (id: string) => Promise<void> }).forget = forget;
+    let createCalls = 0;
+    let secondSessionId = "";
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    let enteredCreate!: () => void;
+    const createEntered = new Promise<void>((resolve) => { enteredCreate = resolve; });
+    const originalCreate = f.session.create.bind(f.session);
+    f.session.create = (async (opts: Parameters<typeof f.session.create>[0]) => {
+      createCalls++;
+      if (createCalls === 2) {
+        enteredCreate();
+        await createGate;
+      }
+      const info = await originalCreate(opts);
+      if (info === null) throw new Error("team member session creation failed");
+      if (createCalls === 2) secondSessionId = info.id;
+      return info;
+    }) as typeof f.session.create;
+
+    f.wake();
+    const pumping = f.runtime.tick();
+    await createEntered;
+    await f.runtime.handleEvent({
+      type: "session.error",
+      rawType: "session.error",
+      properties: { sessionID: "owner" },
+    } as never);
+    expect(f.runtime.status(owner, f.team.id).status).toBe("paused");
+
+    let prepareEntered!: () => void;
+    const prepareStarted = new Promise<void>((resolve) => { prepareEntered = resolve; });
+    let releasePrepare!: () => void;
+    const prepareGate = new Promise<void>((resolve) => { releasePrepare = resolve; });
+    (f.session as unknown as { prepareResume?: (id: string, options: unknown) => Promise<boolean> })
+      .prepareResume = async (id: string) => {
+      if (id === "peer-1") {
+        prepareEntered();
+        await prepareGate;
+      }
+      return true;
+    };
+
+    const resuming = f.runtime.resume(owner, f.team.id);
+    await prepareStarted;
+    releaseCreate();
+    await pumping;
+    expect(f.runtime.status(owner, f.team.id).members[2].sessionId).toBeUndefined();
+    expect(secondSessionId).not.toBe("");
+
+    releasePrepare();
+    await resuming;
+
+    expect(f.abortedSessions).toContain(secondSessionId);
+    expect(forget).toHaveBeenCalledWith(secondSessionId);
+    const state = f.runtime.status(owner, f.team.id);
+    expect(state.status).toBe("active");
+    expect(state.members[2].sessionId).toBeUndefined();
+    expect(state.members[2].delivery).toBeUndefined();
+    // Both reservations are refunded: the unbound delivery and the peer whose
+    // resumed delivery was cancelled because its activity was unconfirmed.
+    expect(state.turns).toBe(0);
   });
 });

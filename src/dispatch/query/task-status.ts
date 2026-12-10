@@ -48,6 +48,9 @@ export function createDispatchStatusTool(manager: DispatchManager): CanonicalToo
       const sessionID = context.sessionID;
 
       if (input.task_id) {
+        if (manager.getTaskOwnership(input.task_id, sessionID) !== "owned") {
+          return notFoundStatus(input.task_id);
+        }
         return getDetailedStatus(manager, input.task_id);
       }
 
@@ -121,19 +124,23 @@ function getSessionSummary(manager: DispatchManager, sessionID: string): string 
 
 // ─── Detailed mode (task_id specified) ──────────────────────────────────────
 
+function notFoundStatus(taskId: string): string {
+  return [
+    `## Task Status: \`${taskId}\``,
+    "",
+    `No active task found with ID: ${taskId}. The task may have been cleaned up or the ID may be incorrect.`,
+    "",
+    "Use dispatch_status() with no arguments to see all active tasks for this session.",
+  ].join("\n");
+}
+
 function getDetailedStatus(manager: DispatchManager, taskId: string): string {
   const task = manager.getTask(taskId);
   const eventState = manager.getEventState();
   const es = eventState.get(taskId);
 
   if (!task) {
-    return [
-      `## Task Status: \`${taskId}\``,
-      "",
-      `No active task found with ID: ${taskId}. The task may have been cleaned up or the ID may be incorrect.`,
-      "",
-      "Use dispatch_status() with no arguments to see all active tasks for this session.",
-    ].join("\n");
+    return notFoundStatus(taskId);
   }
 
   const lines: string[] = [];

@@ -1,5 +1,6 @@
-import { writeFileSync, renameSync } from "node:fs";
 import { defineTool } from "../platform/ports/tool-factory.ts";
+import { writeFileWithinRoot } from "../utils/workspace-path.ts";
+import { errorText } from "../utils/error-text.ts";
 import { z } from "zod";
 import type { DispatchManager } from "./core/manager.ts";
 import type { DispatchInput, DispatchTask } from "./types.ts";
@@ -174,6 +175,14 @@ export function createDispatchOutputTool(manager: DispatchManager): CanonicalToo
     async execute(input, context) {
       const dir = context?.directory ?? getDataDir();
 
+      if (manager.getTaskOwnership(input.task_id, context.sessionID) !== "owned") {
+        return [
+          "Task Not Found",
+          "",
+          `No task found with ID: ${input.task_id}`,
+        ].join("\n");
+      }
+
       const task = manager.getTask(input.task_id);
 
       if (!task) {
@@ -284,7 +293,10 @@ export function createDispatchCancelTool(manager: DispatchManager): CanonicalToo
         .string()
         .describe("The task ID returned by the dispatch tool"),
     },
-    async execute(input) {
+    async execute(input, context) {
+      if (manager.getTaskOwnership(input.task_id, context.sessionID) !== "owned") {
+        return `Task '${input.task_id}' not found.`;
+      }
       const cancelled = await manager.cancelTask(input.task_id);
       if (!cancelled) {
         return `Task '${input.task_id}' not found.`;
@@ -307,18 +319,22 @@ export function createDispatchMetricsTool(): CanonicalToolDef {
       export_path: z
         .string()
         .optional()
-        .describe("Optional file path to write the snapshot JSON atomically. Falls back to ROLEBOX_METRICS_EXPORT env var."),
+        .describe("Optional workspace-relative file path to write the snapshot JSON atomically. Falls back to ROLEBOX_METRICS_EXPORT, also confined to the workspace."),
     },
-    async execute(input) {
+    async execute(input, context) {
       const snap = metrics.snapshot();
       const jsonStr = JSON.stringify(snap, null, 2);
 
-      // Export to file if requested (arg takes precedence over env var)
+      // Export to file if requested (arg takes precedence over env var). Both
+      // sources are caller/operator input and neither may escape the workspace.
       const exportPath = input.export_path || process.env.ROLEBOX_METRICS_EXPORT;
       if (exportPath) {
-        const tmpPath = exportPath + ".tmp";
-        writeFileSync(tmpPath, jsonStr, "utf-8");
-        renameSync(tmpPath, exportPath);
+        const root = context?.worktree || context?.directory || "";
+        try {
+          writeFileWithinRoot(root, exportPath, jsonStr);
+        } catch (error) {
+          return `dispatch_metrics export failed: ${errorText(error)}`;
+        }
       }
 
       if (input.format === "json") {

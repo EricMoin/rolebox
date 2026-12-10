@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -408,4 +408,46 @@ describe("SessionSignalLedger overwrite semantics", () => {
     expect(t!.type).toBe(SIGNAL_TYPE.ANSWER);
     expect(t!.payload).toEqual({ v: 10 });
   });
+describe("SessionSignalLedger store switching and timers", () => {
+  let oldDir: string;
+  let newDir: string;
+  beforeEach(() => {
+    oldDir = mkdtempSync(join(tmpdir(), "signal-old-"));
+    newDir = mkdtempSync(join(tmpdir(), "signal-new-"));
+  });
+  afterEach(() => {
+    rmSync(oldDir, { recursive: true, force: true });
+    rmSync(newDir, { recursive: true, force: true });
+  });
+
+  it("flushes pending state to the old store before switching directories", () => {
+    const ledger = freshLedger();
+    ledger.setStoreDirectory(oldDir);
+    ledger.record("s1", SIGNAL_TYPE.ANSWER, { ok: true });
+    ledger.setStoreDirectory(newDir);
+
+    const oldReader = freshLedger();
+    oldReader.setStoreDirectory(oldDir);
+    oldReader.recover();
+    expect(oldReader.getTerminating("s1")?.payload).toEqual({ ok: true });
+
+    const newReader = freshLedger();
+    newReader.setStoreDirectory(newDir);
+    newReader.recover();
+    expect(newReader.getTerminating("s1")).toBeNull();
+    ledger.resetAll();
+  });
+
+  it("uses an unref'd debounce timer and clears it on flush", () => {
+    const ledger = freshLedger();
+    ledger.setStoreDirectory(oldDir);
+    ledger.record("s1", SIGNAL_TYPE.PROGRESS, { pct: 1 });
+    const timer = (ledger as unknown as { _timer: NodeJS.Timeout })._timer;
+    expect(timer.hasRef()).toBe(false);
+    ledger.flushSync();
+    expect((ledger as unknown as { _timer?: NodeJS.Timeout })._timer).toBeUndefined();
+    expect(existsSync(oldDir)).toBe(true);
+  });
+});
+
 });

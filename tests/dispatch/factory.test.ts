@@ -180,4 +180,23 @@ describe("createDispatchManager primary-role selection", () => {
       DEFAULT_CONFIG.backgroundStaleTimeoutMs,
     );
   });
+  it("applies role-level budget limits to the manager config", async () => {
+    const manager = await createManager([
+      makeResolvedRole({
+        id: "budgeted",
+        mode: RoleMode.Primary,
+        dispatchConfig: {
+          maxInputTokensPerRequest: 1000,
+          maxCostPerRequest: 0.5,
+          budgetSampleIntervalMs: 1000,
+        },
+      }),
+    ]);
+    expect(manager.getConfig()).toMatchObject({
+      maxInputTokensPerRequest: 1000,
+      maxCostPerRequest: 0.5,
+      budgetSampleIntervalMs: 1000,
+    });
+  });
+
 });

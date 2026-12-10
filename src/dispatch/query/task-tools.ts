@@ -119,8 +119,8 @@ export function createTaskSearchTool(
         .default(false)
         .describe("Include a truncated preview of the task result text (first 200 chars)"),
     },
-    async execute(input) {
-      const tasks = dispatchManager.getAllTasks();
+    async execute(input, context: CanonicalToolContext) {
+      const tasks = dispatchManager.getTasksByParent(context.sessionID);
       if (tasks.length === 0) {
         return "No dispatch tasks found.";
       }
@@ -227,19 +227,26 @@ export function createTaskBudgetTool(dispatchManager: DispatchManager) {
       session_id: z
         .string()
         .optional()
-        .describe("Session ID to inspect (defaults to current tool context session ID)"),
+        .describe("Session ID to inspect; only the current tool-context session's own budget is visible (omit to use it)"),
     },
     async execute(input, context: CanonicalToolContext) {
       const sessionID = input.session_id ?? context.sessionID;
+      if (sessionID !== context.sessionID) {
+        return "No budget found for the requested session.";
+      }
       const budgetTracker = dispatchManager.getBudgetTracker();
       const config = dispatchManager.getConfig();
 
       const requestUsage = budgetTracker.getRequestUsage(sessionID);
-      budgetTracker.isRequestBudgetExceeded(sessionID);
+      const requestStatus = budgetTracker.isRequestBudgetExceeded(sessionID);
 
       const lines: string[] = [];
       lines.push(`## Task Budget: \`${sessionID}\``);
       lines.push("");
+      if (requestStatus.exceeded) {
+        lines.push(`**Request budget exceeded:** ${requestStatus.reason}`);
+        lines.push("");
+      }
 
       lines.push("### Request-level Usage (cumulative across all dispatched sessions)");
       lines.push("");
@@ -391,28 +398,32 @@ export function createTaskGraphTool(dispatchManager: DispatchManager) {
         .default(true)
         .describe("Include task status, depth, and agent in each node label (default true)"),
     },
-    async execute(input) {
+    async execute(input, context: CanonicalToolContext) {
       const maxDepth = input.depth ?? 5;
       const showStatus = input.include_status !== false;
 
-      const allTasks = dispatchManager.getAllTasks();
+      const allTasks = dispatchManager.getTasksByParent(context.sessionID);
       if (allTasks.length === 0) {
         return "No dispatch tasks found.";
       }
+      const allowedRoots = new Set([context.sessionID, ...allTasks.map((t) => t.sessionId)]);
 
       // When no root provided, derive forest roots: tasks whose parent session
       // is not itself a known task session (i.e. top-level dispatches).
       const sessionIds = new Set(allTasks.map((t) => t.sessionId));
       const roots =
         input.root_session !== undefined
-          ? [{ sessionId: input.root_session, label: input.root_session }]
+          ? (allowedRoots.has(input.root_session)
+            ? [{ sessionId: input.root_session, label: input.root_session }]
+            : [])
           : allTasks
-              .filter((t) => !sessionIds.has(t.parentSessionId))
+              .filter((t) => !sessionIds.has(t.parentSessionId) || t.parentSessionId === context.sessionID)
               .map((t) => ({ sessionId: t.sessionId, label: t.sessionId }));
 
-      if (roots.length === 0 && input.root_session === undefined) {
-        // Fall back: show the full set as a flat forest rooted at each task.
-        roots.push(...allTasks.map((t) => ({ sessionId: t.sessionId, label: t.sessionId })));
+      if (roots.length === 0) {
+        return input.root_session !== undefined
+          ? `No task tree found for session: ${input.root_session}`
+          : "No dispatch tasks found.";
       }
 
       const sections: string[] = [];
@@ -460,6 +471,9 @@ export function createTaskRetryTool(dispatchManager: DispatchManager) {
     async execute(input, context: CanonicalToolContext) {
       const { task_id, modify_prompt, reset_budget } = input;
 
+      if (dispatchManager.getTaskOwnership(task_id, context.sessionID) !== "owned") {
+        return `Task \`${task_id}\` not found. It may have been cleaned up or never existed.`;
+      }
       const task = dispatchManager.getTask(task_id);
       if (!task) {
         return `Task \`${task_id}\` not found. It may have been cleaned up or never existed.`;
@@ -586,8 +600,8 @@ export function createTaskChronologyTool(manager: DispatchManager) {
         .optional()
         .describe("ISO 8601 — filter tasks started until this date"),
     },
-    async execute(input) {
-      const allTasks = manager.getAllTasks();
+    async execute(input, context: CanonicalToolContext) {
+      const allTasks = manager.getTasksByParent(context.sessionID);
       if (allTasks.length === 0) {
         return "No tasks found.";
       }
@@ -660,6 +674,9 @@ export function createTaskExportTool(
     async execute(input, context: CanonicalToolContext) {
       const taskId = input.task_id;
 
+      if (manager.getTaskOwnership(taskId, context.sessionID) !== "owned") {
+        return `Task not found: ${taskId}`;
+      }
       const task = manager.getTask(taskId);
       const result = await manager.getResult(taskId);
 

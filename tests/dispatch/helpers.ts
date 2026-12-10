@@ -110,7 +110,7 @@ export function createMockClient(overrides?: {
   /** Override for fire-and-forget prompt (notification injection) */
   sessionPromptAsync?: (call: PromptAsyncSdkCall) => unknown;
   sessionPromptSync?: () => unknown;
-  sessionMessages?: () => unknown;
+  sessionMessages?: (id: string) => unknown;
   sessionStatus?: () => unknown;
   sessionAbort?: () => unknown;
   sessionGet?: (id: string) => unknown;

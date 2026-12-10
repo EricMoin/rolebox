@@ -263,12 +263,6 @@ describe("loop coordinator crash recovery", () => {
     await expect(c.onWorkerCompleted("ghost-task")).resolves.toBeUndefined();
   });
 
-  it("onOriginIdle for unknown session does not crash", async () => {
-    const { adapter } = createFakeAdapter();
-    const c = new LoopCoordinator(adapter);
-
-    await expect(c.onOriginIdle("nonexistent")).resolves.toBeUndefined();
-  });
 });
 
 // ─── shouldCancelLoop edge cases ────────────────────────────────────

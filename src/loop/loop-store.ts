@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { atomicWrite, atomicWriteSync } from "../function/fs-util.ts";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { uniqueTmpPath } from "../function/fs-util.ts";
 import { shortHash } from "../utils/state-paths.ts";
 import type { LoopPhase, LoopState } from "./types.ts";
 import { createSubLogger } from "../logger.ts";
@@ -30,15 +31,75 @@ export interface WorkerTaskState {
   exists: boolean;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const LOOP_PHASES: ReadonlySet<string> = new Set([
+  "activating", "dispatching", "awaiting_worker", "summarizing", "finalizing",
+  "complete", "cancelled", "interrupted", "error",
+]);
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isLoopStateShape(value: unknown): value is LoopState {
+  if (!isRecord(value)) return false;
+  if (typeof value.originSessionId !== "string" || value.originSessionId.length === 0) return false;
+  if (typeof value.agent !== "string" || typeof value.basePrompt !== "string") return false;
+  if (value.objective !== undefined && typeof value.objective !== "string") return false;
+  if (value.promptFingerprint !== undefined && typeof value.promptFingerprint !== "string") return false;
+  if (value.mode !== "inherit" && value.mode !== "fresh") return false;
+  if (!isFiniteNumber(value.total) || !isFiniteNumber(value.current)) return false;
+  if (typeof value.phase !== "string" || !LOOP_PHASES.has(value.phase)) return false;
+  if (value.parentLoopId !== undefined && typeof value.parentLoopId !== "string") return false;
+  if (value.activeWorkerTaskId !== undefined && typeof value.activeWorkerTaskId !== "string") return false;
+  if (value.activeWorkerSessionId !== undefined && typeof value.activeWorkerSessionId !== "string") return false;
+  if (value.lastSummary !== undefined && typeof value.lastSummary !== "string") return false;
+  if (value.summaryBoundaryMessageId !== undefined && typeof value.summaryBoundaryMessageId !== "string") return false;
+  if (typeof value.cancelRequested !== "boolean") return false;
+  if (value.errorReason !== undefined && typeof value.errorReason !== "string") return false;
+  if (value.consecutiveStaleRounds !== undefined && !isFiniteNumber(value.consecutiveStaleRounds)) return false;
+  if (!isFiniteNumber(value.startedAt) || !isFiniteNumber(value.updatedAt) || !isFiniteNumber(value.roundStartedAt)) return false;
+  if (!isFiniteNumber(value.schemaVersion)) return false;
+  if (value.rounds !== undefined) {
+    if (!Array.isArray(value.rounds)) return false;
+    if (!value.rounds.every((round) => isRecord(round)
+      && isFiniteNumber(round.round)
+      && typeof round.workerTaskId === "string"
+      && typeof round.workerSessionId === "string"
+      && isFiniteNumber(round.startedAt)
+      && (round.completedAt === undefined || isFiniteNumber(round.completedAt))
+      && (round.durationMs === undefined || isFiniteNumber(round.durationMs))
+      && (round.status === "running" || round.status === "completed" || round.status === "error" || round.status === "cancelled"))) return false;
+  }
+  return true;
+}
+
+function isFileShape(value: unknown): value is FileShape {
+  if (!isRecord(value)) return false;
+  if (typeof value.version !== "number" || !Number.isInteger(value.version)) return false;
+  if (value.version < 1 || value.version > 3) return false;
+  if (!Array.isArray(value.loops)) return false;
+  return value.loops.every((entry) => isRecord(entry)
+    && typeof entry.id === "string"
+    && entry.id.length > 0
+    && isLoopStateShape(entry.state));
+}
+
 export class LoopStore {
   private directory: string;
   private dirHash: string;
 
   // ── Debounce fields ─────────────────────────────────────────────────────
-  private _latestLoops: Map<string, LoopState> | null = null;
+  /** Serialized snapshot of the last requested save (immune to later map mutation). */
+  private _latestContent: string | null = null;
   private _dirty = false;
   private _debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _resolveFns: Array<() => void> = [];
+  private _writeSeq = 0;
+  private _committedSeq = 0;
 
   constructor(directory: string) {
     this.directory = directory;
@@ -62,7 +123,16 @@ export class LoopStore {
    * Multiple rapid calls are coalesced into a single I/O operation.
    */
   async save(loops: Map<string, LoopState>): Promise<void> {
-    this._latestLoops = loops;
+    let content: string;
+    try {
+      // Snapshot at call time: callers may clear or mutate the live map
+      // before the debounced timer fires (notably during shutdown).
+      content = this.toFile(loops);
+    } catch (err) {
+      log.warn("LoopStore.save failed to serialize state", err);
+      return;
+    }
+    this._latestContent = content;
     this._dirty = true;
 
     // Clear any existing timer — restart the 200ms window
@@ -75,16 +145,17 @@ export class LoopStore {
 
       this._debounceTimer = setTimeout(async () => {
         this._debounceTimer = null;
-        if (this._dirty) {
+        if (this._dirty && this._latestContent !== null) {
           this._dirty = false;
           try {
-            await this._doSave(this._latestLoops!);
+            await this._doSave(this._latestContent, ++this._writeSeq);
           } catch {
             // Best-effort — errors are logged inside _doSave
           }
         }
         this._flushResolves();
       }, 200);
+      (this._debounceTimer as unknown as { unref?: () => void }).unref?.();
     });
   }
 
@@ -97,16 +168,54 @@ export class LoopStore {
     }
   }
 
-  private async _doSave(loops: Map<string, LoopState>): Promise<void> {
+  private async _doSave(content: string, seq: number): Promise<void> {
+    let tmp: string | undefined;
     try {
-      await atomicWrite(this.statePath(), this.toFile(loops));
-    } catch (err) { log.warn("LoopStore._doSave failed", err); }
+      const path = this.statePath();
+      mkdirSync(dirname(path), { recursive: true });
+      tmp = uniqueTmpPath(path);
+      await writeFile(tmp, content, "utf-8");
+      if (seq < this._committedSeq) {
+        try { unlinkSync(tmp); } catch {}
+        tmp = undefined;
+        return;
+      }
+      renameSync(tmp, path);
+      tmp = undefined;
+      this._committedSeq = Math.max(this._committedSeq, seq);
+    } catch (err) {
+      if (tmp) { try { unlinkSync(tmp); } catch {} }
+      log.warn("LoopStore._doSave failed", err);
+    }
+  }
+
+  private writeSyncContent(content: string, seq: number): void {
+    let tmp: string | undefined;
+    try {
+      const path = this.statePath();
+      mkdirSync(dirname(path), { recursive: true });
+      tmp = uniqueTmpPath(path);
+      writeFileSync(tmp, content, { encoding: "utf-8", flag: "wx" });
+      renameSync(tmp, path);
+      tmp = undefined;
+      this._committedSeq = Math.max(this._committedSeq, seq);
+    } catch (err) {
+      if (tmp) { try { unlinkSync(tmp); } catch {} }
+      log.warn("LoopStore.saveSync failed", err);
+    }
   }
 
   saveSync(loops: Map<string, LoopState>): void {
+    let content: string;
     try {
-      atomicWriteSync(this.statePath(), this.toFile(loops));
-    } catch (err) { log.warn("LoopStore.saveSync failed", err); }
+      content = this.toFile(loops);
+    } catch (err) {
+      log.warn("LoopStore.saveSync failed to serialize state", err);
+      return;
+    }
+    this._latestContent = content;
+    this._dirty = false;
+    this.writeSyncContent(content, ++this._writeSeq);
   }
 
   load(): Map<string, LoopState> | null {
@@ -118,8 +227,9 @@ export class LoopStore {
     }
 
     try {
-      const parsed = JSON.parse(raw) as FileShape;
-      if (parsed.version < 1 || parsed.version > 3 || !Array.isArray(parsed.loops)) return null;
+      const parsedUnknown = JSON.parse(raw) as unknown;
+      if (!isFileShape(parsedUnknown)) return null;
+      const parsed = parsedUnknown;
       const needsMigration = parsed.version < 3;
       const out = new Map<string, LoopState>();
       for (const entry of parsed.loops) {
@@ -214,7 +324,13 @@ export class LoopStore {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
+    if (this._dirty && this._latestContent !== null) {
+      const content = this._latestContent;
+      this._dirty = false;
+      this.writeSyncContent(content, ++this._writeSeq);
+    }
     this._dirty = false;
+    this._latestContent = null;
     // Resolve any pending saves so callers don't hang.
     this._flushResolves();
   }

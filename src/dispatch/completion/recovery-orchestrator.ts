@@ -4,6 +4,7 @@ import { DISPATCH_RECOVERY_MARKER } from "../notification.ts";
 import { debugLog } from "../core/debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
 import { buildReminder } from "../../prompt/reminder.ts";
+import { addToParentIndex, removeFromParentIndex } from "../core/lifecycle-shared.ts";
 
 export async function recoverOrchestrator(
   deps: CompletionOrchestratorDeps,
@@ -62,6 +63,10 @@ export async function recoverOrchestrator(
   }
 
   for (const id of toRemove) {
+    const pendingTask = deps.tasks.get(id);
+    if (pendingTask) {
+      removeFromParentIndex(deps.parentTasksIndex, pendingTask.parentSessionId, id);
+    }
     deps.tasks.delete(id);
   }
 
@@ -111,6 +116,7 @@ function restoreState(deps: CompletionOrchestratorDeps): void {
   const { tasks: loadedTasks, outbox, eventState: loadedEventState } = loaded;
   for (const [taskId, task] of loadedTasks) {
     deps.tasks.set(taskId, task);
+    addToParentIndex(deps.parentTasksIndex, task.parentSessionId, taskId);
   }
   for (const id of outbox) {
     deps.notifyOutbox.add(id);
@@ -166,8 +172,12 @@ function scheduleCleanupFromRecovery(
     cleanupTaskCb(task.id);
     return;
   }
+  const existing = deps.cleanupTimers.get(task.id);
+  if (existing) clearTimeout(existing);
   const timer = setTimeout(() => {
+    deps.cleanupTimers.delete(task.id);
     cleanupTaskCb(task.id);
   }, remaining);
+  (timer as unknown as { unref?: () => void }).unref?.();
   deps.cleanupTimers.set(task.id, timer);
 }

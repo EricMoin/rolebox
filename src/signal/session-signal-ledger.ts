@@ -3,21 +3,11 @@ import { join } from "node:path";
 import { atomicWrite, atomicWriteSync } from "../function/fs-util.ts";
 import { shortHash } from "../utils/state-paths.ts";
 import { createSubLogger } from "../logger.ts";
-import { SIGNAL_TYPE, TERMINATING_SIGNALS_BY_SEVERITY } from "./signal-constants.ts";
+import { HITL_SIGNALS_BY_PRIORITY, TERMINATING_SIGNALS_BY_SEVERITY } from "./signal-constants.ts";
 
 export { SIGNAL_TYPE } from "./signal-constants.ts";
 
 const log = createSubLogger("session-signal-ledger");
-
-/**
- * HITL (human-in-the-loop) signals in descending priority order.
- * `getHitlSignal` returns the first one present.
- */
-const HITL_PRIORITY = [
-  SIGNAL_TYPE.NEED_APPROVAL,
-  SIGNAL_TYPE.BLOCKED,
-  SIGNAL_TYPE.NEED_CLARIFICATION,
-] as const;
 
 // ── Data shapes ────────────────────────────────────────────────────────────
 
@@ -143,6 +133,9 @@ export class SessionSignalLedger {
 
   /** Set the directory used for persistence (state file path derived from it). */
   setStoreDirectory(dir: string): void {
+    // Flush pending state to the OLD store before switching, otherwise the
+    // debounce timer would write old data through the new store.
+    this.flushSync();
     this.store = new SessionSignalLedgerStore(dir);
   }
 
@@ -207,7 +200,7 @@ export class SessionSignalLedger {
   } | null {
     const sessionSignals = this.signals.get(sessionID);
     if (!sessionSignals) return null;
-    for (const type of HITL_PRIORITY) {
+    for (const type of HITL_SIGNALS_BY_PRIORITY) {
       const record = sessionSignals.get(type);
       if (record) return { type: record.type, payload: record.payload };
     }
@@ -226,6 +219,7 @@ export class SessionSignalLedger {
 
   /** Remove all signals recorded for `sessionID`. */
   clearSession(sessionID: string): void {
+    if (!this.signals.has(sessionID)) return;
     this.signals.delete(sessionID);
     this._persist();
   }
@@ -244,6 +238,7 @@ export class SessionSignalLedger {
         log.warn("Failed to persist session signal ledger", { err });
       });
     }, 500);
+    (this._timer as unknown as { unref?: () => void }).unref?.();
   }
 
   /** Flush any pending debounced persist synchronously. */

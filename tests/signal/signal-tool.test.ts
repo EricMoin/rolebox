@@ -12,6 +12,10 @@ import {
   getSignalPayload,
 } from "../../src/signal/signal-ledger.ts";
 import { SIGNAL_TYPES } from "../../src/signal/signal-constants.ts";
+import { sessionSignalLedger } from "../../src/signal/session-signal-ledger.ts";
+import { roleFunctionsMap } from "../../src/resolver/registry.ts";
+import { ArtifactStore } from "../../src/function/artifact-store.ts";
+import type { ResolvedFunction } from "../../src/types.ts";
 
 // Minimal tool context for isolated tool tests
 const makeContext = (sessionID = "test-session"): CanonicalToolContext => ({
@@ -358,5 +362,63 @@ describe("signal-ledger", () => {
     recordSignal(state, "answer", { v1: true });
     recordSignal(state, "answer", { v2: true });
     expect(getSignalPayload(state, "answer")).toEqual({ v2: true });
+  });
+});
+
+describe("signal tool hardening", () => {
+  it("rejects an invalid direct-call type before touching the session ledger", async () => {
+    const sessionID = "signal-invalid-type";
+    sessionSignalLedger.clearSession(sessionID);
+    const tool = createSignalTool();
+    await expect(tool.execute({ type: "not_a_signal" as never }, makeContext(sessionID))).rejects.toThrow(
+      /Unrecognized signal type/,
+    );
+    expect(sessionSignalLedger.hasSignal(sessionID, "not_a_signal")).toBe(false);
+  });
+
+  it("captures payload artifacts without a full role scan and refreshes after reload", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "signal-artifact-"));
+    const sessionID = "signal-artifact-session";
+    const previous = new Map(roleFunctionsMap);
+    functionRuntime.init(sessionID, "capture-fn", 1);
+    functionSessionState.activate(sessionID, ["capture-fn"]);
+    try {
+      roleFunctionsMap.clear();
+      roleFunctionsMap.set("role-a", [{
+        name: "capture-fn",
+        description: "",
+        content: "",
+        filePath: "",
+        source: "builtin",
+        observe: [{ on: "tool_after", tool: "signal", capture_payload_as: "capture-a" }],
+      } as unknown as ResolvedFunction]);
+
+      const tool = createSignalTool();
+      const context = { ...makeContext(sessionID), directory: tmpDir };
+      await tool.execute({ type: "answer", payload: { first: true } }, context);
+      const artifacts = new ArtifactStore(tmpDir);
+      expect(artifacts.exists(sessionID, "capture-a")).toBe(true);
+      expect(artifacts.read(sessionID, "capture-a")).toContain('"first":true');
+
+      roleFunctionsMap.set("role-a", [{
+        name: "capture-fn",
+        description: "",
+        content: "",
+        filePath: "",
+        source: "builtin",
+        observe: [{ on: "tool_after", tool: "signal", capture_payload_as: "capture-b" }],
+      } as unknown as ResolvedFunction]);
+
+      await tool.execute({ type: "answer", payload: { second: true } }, context);
+      expect(artifacts.exists(sessionID, "capture-b")).toBe(true);
+      expect(artifacts.read(sessionID, "capture-b")).toContain('"second":true');
+    } finally {
+      roleFunctionsMap.clear();
+      for (const [key, value] of previous) roleFunctionsMap.set(key, value);
+      functionRuntime.clearSession(sessionID);
+      functionSessionState.clear(sessionID);
+      sessionSignalLedger.clearSession(sessionID);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

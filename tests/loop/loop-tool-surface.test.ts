@@ -200,7 +200,7 @@ describe("loop tool surface (opencode path)", () => {
     const originId = toolContext().sessionID;
 
     // ── loop_list shows the registered loop ─────────────────────────
-    const listResult = await (tools.loop_list as any).execute({});
+    const listResult = await (tools.loop_list as any).execute({}, toolContext());
     expect(listResult).toContain("Loop List");
     expect(listResult).toContain("sess-loop-surface-test");
 
@@ -257,6 +257,24 @@ describe("loop tool surface (opencode path)", () => {
     expect(state!.total).toBe(5);
     expect(state!.mode).toBe("inherit");
   });
+  it("scopes loop queries and cancellation to the calling origin session", async () => {
+    const coordinator = new LoopCoordinator(makeAdapter());
+    const tools = createLoopTools(coordinator, makeSessionClient());
+    const owner = toolContext();
+    const outsider = { ...owner, sessionID: "sess-outsider" };
+    await (tools.loop_start as any).execute({ prompt: "private loop", iterations: 2 }, owner);
+    const originId = owner.sessionID;
+    expect(await (tools.loop_status as any).execute({ session_id: originId }, outsider)).toContain("No loop found");
+    expect(await (tools.loop_history as any).execute({ session_id: originId }, outsider)).toContain("No loop found");
+    expect(await (tools.loop_output as any).execute({ session_id: originId }, outsider)).toContain("No loop found");
+    expect(await (tools.loop_list as any).execute({}, outsider)).toContain("No loops found");
+    expect(await (tools.loop_cancel as any).execute({ session_id: originId }, outsider)).toContain("No active loop");
+    expect(coordinator.getLoopState(originId)!.phase).not.toBe("cancelled");
+    expect(await (tools.loop_status as any).execute({}, outsider)).toBe("No loops tracked.");
+    expect(await (tools.loop_list as any).execute({}, owner)).toContain(originId);
+    expect(await (tools.loop_cancel as any).execute({ session_id: originId }, owner)).toContain("Loop cancelled");
+  });
+
 });
 
 function hookStateReset() {

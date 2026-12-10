@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { detectCompletion } from "../../src/dispatch/completion/completion-detector.ts";
 import type { SessionMessageSnapshot, TaskEventState } from "../../src/dispatch/types.ts";
 import { TASK_TTL_MS } from "../../src/dispatch/config.ts";
-import { clearSentFinalNotifies, clearParentQueues, hasFinalNotifyBeenSent } from "../../src/dispatch/notification.ts";
+import { clearSentFinalNotifies, clearParentQueues } from "../../src/dispatch/notification.ts";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 
 afterEach(() => {
@@ -725,11 +725,11 @@ describe("integration: outbox resend", () => {
 
       mgr.notifyOutbox.add(task.id);
       expect(mgr.notifyOutbox.has(task.id)).toBe(true);
-      expect(hasFinalNotifyBeenSent(task.id)).toBe(false);
+      expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(false);
 
       const sent = await mgr.notifyCompletion(task, 0);
       expect(sent).toBe(true);
-      expect(hasFinalNotifyBeenSent(task.id)).toBe(true);
+      expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
     },
     15000,
   );

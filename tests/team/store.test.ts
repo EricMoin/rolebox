@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { spawnProcess, sleepSync } from "../../scripts/node-process.ts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -351,4 +351,28 @@ describe("team store", () => {
     expect(() => store.read("team-one")).toThrow("closed");
     expect(() => store.list()).toThrow("closed");
   });
+  it("caches unchanged team snapshots for list and invalidates on updates", async () => {
+    const { directory, store } = await fixture();
+    store.create(state());
+    const other = new TeamStore(directory);
+    stores.push(other);
+    const readSpy = vi.spyOn(store, "read");
+    const first = store.list();
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    const second = store.list();
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(second[0]).toEqual(first[0]);
+    expect(second[0]).not.toBe(first[0]);
+    first[0]!.name = "mutated snapshot";
+    expect(store.list()[0]!.name).toBe("Design and engineering");
+
+    store.update("team-one", team => { team.turns += 1; });
+    expect(store.list()[0]!.turns).toBe(1);
+    expect(readSpy).toHaveBeenCalledTimes(2);
+
+    other.update("team-one", team => { team.turns += 1; });
+    expect(store.list()[0]!.turns).toBe(2);
+    expect(readSpy).toHaveBeenCalledTimes(3);
+  });
+
 });

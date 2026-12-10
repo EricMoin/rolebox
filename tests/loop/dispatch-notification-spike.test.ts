@@ -11,10 +11,8 @@ import {
   DISPATCH_ALL_COMPLETE_MARKER,
   DISPATCH_RECOVERY_MARKER,
   DISPATCH_PROGRESS_MILESTONE_MARKER,
-  GRAPH_COMPLETION_MARKER,
   GRAPH_COMPLETE_MARKER,
   GRAPH_BLOCKED_MARKER,
-  GRAPH_STALL_MARKER,
   PENDING_APPROVALS_MARKER,
   DISPATCH_NOTIFICATION_MARKERS,
   isDispatchNotification,
@@ -61,9 +59,9 @@ describe("T1 Spike — Dispatch notification discriminator", () => {
     expect(final).toContain(DISPATCH_ALL_COMPLETE_MARKER);
   });
 
-  it("isDispatchNotification returns true for graph-stall marker", () => {
-    const text = `<system-reminder>\n${GRAPH_STALL_MARKER}\nNode A stalled\n</system-reminder>`;
-    expect(isDispatchNotification(text)).toBe(true);
+  it("does not treat removed legacy graph markers as dispatch notifications", () => {
+    expect(isDispatchNotification("<system-reminder>\n[GRAPH NODE STALLED]\nNode A stalled\n</system-reminder>")).toBe(false);
+    expect(isDispatchNotification("<system-reminder>\n[GRAPH NODE COMPLETED]\nNode A\n</system-reminder>")).toBe(false);
   });
 
   it("markers array is exhaustive — all const values are in DISPATCH_NOTIFICATION_MARKERS", () => {
@@ -71,12 +69,12 @@ describe("T1 Spike — Dispatch notification discriminator", () => {
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(DISPATCH_ALL_COMPLETE_MARKER);
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(DISPATCH_RECOVERY_MARKER);
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(DISPATCH_PROGRESS_MILESTONE_MARKER);
-    expect(DISPATCH_NOTIFICATION_MARKERS).toContain(GRAPH_COMPLETION_MARKER);
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(GRAPH_COMPLETE_MARKER);
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(GRAPH_BLOCKED_MARKER);
-    expect(DISPATCH_NOTIFICATION_MARKERS).toContain(GRAPH_STALL_MARKER);
     expect(DISPATCH_NOTIFICATION_MARKERS).toContain(PENDING_APPROVALS_MARKER);
-    expect(DISPATCH_NOTIFICATION_MARKERS.length).toBe(9);
+    expect(DISPATCH_NOTIFICATION_MARKERS).not.toContain("[GRAPH NODE COMPLETED]");
+    expect(DISPATCH_NOTIFICATION_MARKERS).not.toContain("[GRAPH NODE STALLED]");
+    expect(DISPATCH_NOTIFICATION_MARKERS.length).toBe(7);
   });
 
   it("completion notification uses noReply:false (assert via text format)", () => {

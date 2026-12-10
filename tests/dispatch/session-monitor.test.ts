@@ -37,12 +37,11 @@ describe("SessionMonitor", () => {
       expect(result).toBe("missing");
     });
 
-    it("returns missing when session.get returns null (not found via adapter)", async () => {
-      // ISessionClient.get() returns null when the session is not found
+    it("returns unknown when session.get returns null (adapter conflates not-found and errors)", async () => {
       const client = createMockClient(() => Promise.resolve(null));
 
       const result = await monitor.verifyExistence(client, SESSION_ID);
-      expect(result).toBe("missing");
+      expect(result).toBe("unknown");
     });
 
     it("returns unknown on network/transport error", async () => {
@@ -53,20 +52,18 @@ describe("SessionMonitor", () => {
       expect(result).toBe("unknown");
     });
 
-    it("returns missing when session.get returns null (no data, handled by adapter)", async () => {
-      // ISessionClient.get() returns null when no session is found
+    it("returns unknown for a transient null response", async () => {
       const client = createMockClient(() => Promise.resolve(null));
 
       const result = await monitor.verifyExistence(client, SESSION_ID);
-      expect(result).toBe("missing");
+      expect(result).toBe("unknown");
     });
 
-    it("returns missing when session.get returns null data (handled by adapter)", async () => {
-      // ISessionClient.get() returns null when no session data is available
+    it("returns unknown when session data is unavailable", async () => {
       const client = createMockClient(() => Promise.resolve(null));
 
       const result = await monitor.verifyExistence(client, SESSION_ID);
-      expect(result).toBe("missing");
+      expect(result).toBe("unknown");
     });
   });
 });

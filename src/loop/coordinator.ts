@@ -26,10 +26,21 @@ function normalizePromptForFingerprint(prompt: string): string {
 }
 
 /**
- * Compute a stable SHA-256 fingerprint of a normalized prompt string.
+ * Compute a stable SHA-256 fingerprint of the loop's dedup-relevant
+ * configuration: normalized base prompt, objective, agent and mode.
  */
-function computePromptFingerprint(prompt: string): string {
-  return createHash("sha256").update(normalizePromptForFingerprint(prompt)).digest("hex");
+function computeLoopFingerprint(input: {
+  prompt: string;
+  objective?: string;
+  agent: string;
+  mode: LoopMode;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    prompt: normalizePromptForFingerprint(input.prompt),
+    objective: input.objective === undefined ? null : normalizePromptForFingerprint(input.objective),
+    agent: input.agent,
+    mode: input.mode,
+  })).digest("hex");
 }
 
 /**
@@ -62,18 +73,30 @@ function countTreeNonTerminal(loops: Map<string, LoopState>, rootId: string): nu
   return count;
 }
 
+interface AdvancingLock {
+  token: number;
+  acquiredAt: number;
+  staleReported: boolean;
+}
+
 export class LoopCoordinator {
   private loops = new Map<string, LoopState>();
-  private _advancing = new Map<string, number>();
+  private _advancing = new Map<string, AdvancingLock>();
+  private _nextLockToken = 0;
   private _workerToOrigin = new Map<string, string>();
   /** Map of workerTaskId → terminated listener callback, for cleanup on cancel/fail */
   private _workerListeners = new Map<string, (taskId: string, status: string) => void>();
   /** Completions that arrived while the _advancing re-entrancy guard was held, keyed by originSessionId. */
   private _pendingCompletions = new Map<string, string[]>();
-  /** Timer reference for the stale-lock sweeper interval, cleared on dispose. */
+  /** cancelNow calls deferred because the same loop's lock was held. */
+  private _pendingCancels = new Set<string>();
+  /** failSession requests deferred while the same loop's lock was held. */
+  private _pendingFailures = new Map<string, string>();
+  /** Timer reference for the lock-age diagnostic sweeper interval, cleared on dispose. */
   private _advancingSweeper: ReturnType<typeof setInterval> | null = null;
-  /** Counter of stale locks detected and swept by the sweeper. */
+  /** Counter of locks observed beyond the diagnostic age threshold. */
   private _staleLockCount = 0;
+  private _disposed = false;
 
   constructor(
     private adapter: IDispatchAdapter,
@@ -90,39 +113,69 @@ export class LoopCoordinator {
   }
 
   private _persist(): void {
+    if (this._disposed) return;
     this.opts?.persist?.(this.loops);
   }
 
   /**
-   * Periodic sweeper that detects and releases stale _advancing locks.
-   * Runs every SWEEPER_INTERVAL_MS. A lock is stale if it has been held
-   * longer than ADVANCING_LOCK_TIMEOUT_MS without being released, which
-   * would indicate an exception escaped the try block without the finally
-   * block executing.
+   * Periodic diagnostic sweep for long-held _advancing locks.
+   *
+   * It deliberately does NOT release a lock: a holder may legitimately await
+   * external host calls longer than ADVANCING_LOCK_TIMEOUT_MS, and evicting a
+   * live holder would let a second mutation enter the same loop state machine.
+   * Every production critical section releases its own token in `finally`.
    */
   private _sweepStaleLocks(): void {
     const now = Date.now();
-    const stale: { sessionId: string; ageMs: number }[] = [];
-    for (const [sessionId, acquiredAt] of this._advancing) {
-      const ageMs = now - acquiredAt;
-      if (ageMs > ADVANCING_LOCK_TIMEOUT_MS) {
-        stale.push({ sessionId, ageMs });
-      }
-    }
-    for (const { sessionId, ageMs } of stale) {
-      this._advancing.delete(sessionId);
+    for (const [sessionId, lock] of this._advancing) {
+      const ageMs = now - lock.acquiredAt;
+      if (ageMs <= ADVANCING_LOCK_TIMEOUT_MS || lock.staleReported) continue;
+      lock.staleReported = true;
       this._staleLockCount++;
       withLogScope({ sessionId }, () =>
         logEvent("coordinator.stale-advancing-lock", { acquiredAgeMs: ageMs }));
-      // Drain any pending completions that were deferred during the abandoned critical section.
-      // Mirror the pattern in _kickoffFromActivating and onWorkerCompleted finally blocks.
-      const pending = this._pendingCompletions.get(sessionId);
-      if (pending && pending.length > 0) {
-        this._pendingCompletions.delete(sessionId);
-        const nextTaskId = pending[pending.length - 1];
-        log.debug("loop-trace: draining deferred completion from stale-lock sweep", { sessionId, taskId: nextTaskId });
-        queueMicrotask(() => { void this.onWorkerCompleted(nextTaskId); });
-      }
+    }
+  }
+
+  /** Acquire the per-origin re-entrancy lock, or null when already held. */
+  private _acquireAdvancing(originSessionId: string): number | null {
+    if (this._advancing.has(originSessionId)) return null;
+    const token = ++this._nextLockToken;
+    this._advancing.set(originSessionId, { token, acquiredAt: Date.now(), staleReported: false });
+    return token;
+  }
+
+  /** Release only our own lock token (never a successor's lock). */
+  private _releaseAdvancing(originSessionId: string, token: number): void {
+    const current = this._advancing.get(originSessionId);
+    if (current?.token !== token) return;
+    this._advancing.delete(originSessionId);
+  }
+
+  private _isAdvancing(originSessionId: string): boolean {
+    return this._advancing.has(originSessionId);
+  }
+
+  private _drainPendingCompletions(originSessionId: string): void {
+    const pending = this._pendingCompletions.get(originSessionId);
+    if (!pending || pending.length === 0) return;
+    const taskIds = [...pending];
+    this._pendingCompletions.delete(originSessionId);
+    for (const taskId of taskIds) {
+      log.debug("loop-trace: draining deferred completion", { originSessionId, taskId });
+      queueMicrotask(() => { void this.onWorkerCompleted(taskId); });
+    }
+  }
+
+  /** Re-run deferred cancellations/failures after a critical section exits. */
+  private _drainDeferredControl(originSessionId: string): void {
+    if (this._pendingCancels.delete(originSessionId)) {
+      queueMicrotask(() => { void this.cancelNow(originSessionId); });
+    }
+    const reason = this._pendingFailures.get(originSessionId);
+    if (reason !== undefined) {
+      this._pendingFailures.delete(originSessionId);
+      queueMicrotask(() => { void this.failSession(originSessionId, reason); });
     }
   }
 
@@ -191,11 +244,16 @@ export class LoopCoordinator {
     );
 
     // If handleSummary dispatched a new round (phase became awaiting_worker),
-    // register its terminated listener to continue the push chain.
-    // If it finalized (complete/cancelled), no listener needed.
-    // Use phase accessor to bypass TS narrowing (handleSummary mutates phase)
+    // register its terminated listener to continue the push chain. A cancel
+    // that arrived while dispatchRound was awaiting host work must not leave
+    // the freshly dispatched round running.
     if ((loop as LoopState).phase === "awaiting_worker" && loop.activeWorkerTaskId) {
-      this._registerWorkerListener(loop);
+      if (loop.cancelRequested) {
+        loop.phase = "finalizing";
+        await finalizeLoop(this.adapter, loop, "cancelled", this._workerToOrigin);
+      } else {
+        this._registerWorkerListener(loop);
+      }
     }
     log.debug("loop-trace: _advanceFromSummarizing exit", { originSessionId, phase: (loop as LoopState).phase, round: (loop as LoopState).current });
   }
@@ -204,38 +262,39 @@ export class LoopCoordinator {
    * Self-kickoff for loops in the activating phase. When register() creates a
    * loop with phase="activating", or reSubscribeListeners() recovers an
    * activating loop after restart, this method transitions it to dispatching
-   * and dispatches the first round. This eliminates the previous dependency on
-   * onOriginIdle for first-round kickoff.
+   * and dispatches the first round. Advancement is push-driven only.
    */
   private async _kickoffFromActivating(originSessionId: string): Promise<void> {
     const loop = this.loops.get(originSessionId);
     if (!loop) return;
     if (loop.phase !== "activating") return;
-    if (this._advancing.has(originSessionId)) return;
+    const token = this._acquireAdvancing(originSessionId);
+    if (token === null) return;
 
-    this._advancing.set(originSessionId, Date.now());
     try {
+      if (loop.cancelRequested) {
+        loop.phase = "finalizing";
+        await finalizeLoop(this.adapter, loop, "cancelled", this._workerToOrigin);
+        return;
+      }
       loop.phase = "dispatching";
       await dispatchRound(this.adapter, loop, this._workerToOrigin, {
         roundTimeoutMs: this.opts?.roundTimeoutMs,
       });
+      if (loop.cancelRequested) {
+        loop.phase = "finalizing";
+        await finalizeLoop(this.adapter, loop, "cancelled", this._workerToOrigin);
+        return;
+      }
       // Register terminated listener on the first worker task,
       // starting the push-driven chain.
       this._registerWorkerListener(loop);
     } catch (err) {
       await failLoop(this.adapter, loop, err instanceof Error ? err.message : String(err), this._workerToOrigin);
     } finally {
-      this._advancing.delete(originSessionId);
-      // Drain any completions that arrived while we held the critical section.
-      {
-        const pending = this._pendingCompletions.get(originSessionId);
-        if (pending && pending.length > 0) {
-          this._pendingCompletions.delete(originSessionId);
-          const nextTaskId = pending[pending.length - 1];
-          log.debug("loop-trace: draining deferred completion", { originSessionId, taskId: nextTaskId });
-          queueMicrotask(() => { void this.onWorkerCompleted(nextTaskId); });
-        }
-      }
+      this._releaseAdvancing(originSessionId, token);
+      this._drainPendingCompletions(originSessionId);
+      this._drainDeferredControl(originSessionId);
       this._persist();
     }
   }
@@ -251,12 +310,28 @@ export class LoopCoordinator {
     objective?: string;
   }): RegisterResult {
     // ── Check: already active for this session ──────────────────
-    if (this.loops.has(input.originSessionId)) {
+    const previous = this.loops.get(input.originSessionId);
+    if (previous && !TERMINAL_PHASES.has(previous.phase)) {
       return err("loop already active for this session");
+    }
+    if (this._isAdvancing(input.originSessionId)) {
+      return err("loop lifecycle operation is still in progress for this session");
+    }
+    if (previous) {
+      // Terminal loops can be replaced by a fresh loop on the same session.
+      this._cleanupWorkerListener(previous.activeWorkerTaskId);
+      for (const round of previous.rounds ?? []) {
+        this._cleanupWorkerListener(round.workerTaskId);
+        this._workerToOrigin.delete(round.workerTaskId);
+      }
+      this._pendingCompletions.delete(input.originSessionId);
+      this._pendingCancels.delete(input.originSessionId);
+      this._pendingFailures.delete(input.originSessionId);
+      this.loops.delete(input.originSessionId);
     }
 
     // ── (a) Compute prompt fingerprint ──────────────────────────
-    const promptFingerprint = computePromptFingerprint(input.prompt);
+    const promptFingerprint = computeLoopFingerprint(input);
 
     // ── (b) Lineage detection: is originSessionId a worker
     //        session of an active (non-terminal) loop? ───────────
@@ -345,25 +420,6 @@ export class LoopCoordinator {
     return ok();
   }
 
-  async onOriginIdle(originSessionId: string): Promise<void> {
-    const loop = this.loops.get(originSessionId);
-    if (!loop) return;
-    if (this._advancing.has(originSessionId)) return;
-
-    this._advancing.set(originSessionId, Date.now());
-    try {
-      switch (loop.phase) {
-        default:
-          break;
-      }
-    } catch (err) {
-      await failLoop(this.adapter, loop, err instanceof Error ? err.message : String(err), this._workerToOrigin);
-    } finally {
-      this._advancing.delete(originSessionId);
-      this._persist();
-    }
-  }
-
   async onWorkerCompleted(workerTaskId: string): Promise<void> {
     const originSessionId = this._workerToOrigin.get(workerTaskId);
     if (!originSessionId) {
@@ -393,7 +449,8 @@ export class LoopCoordinator {
       advancingHeld: this._advancing.has(originSessionId),
     });
 
-    if (this._advancing.has(originSessionId)) {
+    const token = this._acquireAdvancing(originSessionId);
+    if (token === null) {
       // Queue for processing after the current critical section exits.
       let pending = this._pendingCompletions.get(originSessionId);
       if (!pending) { pending = []; this._pendingCompletions.set(originSessionId, pending); }
@@ -402,7 +459,6 @@ export class LoopCoordinator {
       return;
     }
 
-    this._advancing.set(originSessionId, Date.now());
     try {
       const result = await this.adapter.getRoundResult(workerTaskId);
 
@@ -448,19 +504,10 @@ export class LoopCoordinator {
     } catch (err) {
       await failLoop(this.adapter, loop, err instanceof Error ? err.message : String(err), this._workerToOrigin);
     } finally {
-      this._advancing.delete(originSessionId);
+      this._releaseAdvancing(originSessionId, token);
       // Drain any completions that arrived while we held the critical section.
-      {
-        const pending = this._pendingCompletions.get(originSessionId);
-        if (pending && pending.length > 0) {
-          const taskIds = [...pending];  // copy before clearing
-          pending.length = 0;
-          for (const taskId of taskIds) {
-            log.debug("loop-trace: draining deferred completion", { originSessionId, taskId });
-            queueMicrotask(() => { void this.onWorkerCompleted(taskId); });
-          }
-        }
-      }
+      this._drainPendingCompletions(originSessionId);
+      this._drainDeferredControl(originSessionId);
       this._persist();
     }
   }
@@ -488,22 +535,24 @@ export class LoopCoordinator {
       this._persist();
       return;
     }
-    if (this._advancing.has(loop.originSessionId)) {
+    const token = this._acquireAdvancing(loop.originSessionId);
+    if (token === null) {
+      this._pendingCancels.add(loop.originSessionId);
       this._persist();
       return;
     }
-
-    // Clean up the pending terminated listener before cancelling the worker
-    this._cleanupWorkerListener(loop.activeWorkerTaskId);
-
-    this._advancing.set(loop.originSessionId, Date.now());
+    const originSessionId = loop.originSessionId;
     try {
+      // Clean up the pending terminated listener before cancelling the worker
+      this._cleanupWorkerListener(loop.activeWorkerTaskId);
       loop.phase = "finalizing";
       await finalizeLoop(this.adapter, loop, "cancelled", this._workerToOrigin);
     } catch (err) {
       await failLoop(this.adapter, loop, err instanceof Error ? err.message : String(err), this._workerToOrigin);
     } finally {
-      this._advancing.delete(loop.originSessionId);
+      this._releaseAdvancing(originSessionId, token);
+      this._drainPendingCompletions(originSessionId);
+      this._drainDeferredControl(originSessionId);
       this._persist();
     }
 
@@ -627,10 +676,22 @@ export class LoopCoordinator {
       if (originId) loop = this.loops.get(originId);
     }
     if (!loop || TERMINAL_PHASES.has(loop.phase)) return;
-    // Clean up the pending terminated listener before failing the loop
-    this._cleanupWorkerListener(loop.activeWorkerTaskId);
-    await failLoop(this.adapter, loop, reason, this._workerToOrigin);
-    this._persist();
+    const originSessionId = loop.originSessionId;
+    const token = this._acquireAdvancing(originSessionId);
+    if (token === null) {
+      this._pendingFailures.set(originSessionId, reason);
+      return;
+    }
+    try {
+      // Clean up the pending terminated listener before failing the loop
+      this._cleanupWorkerListener(loop.activeWorkerTaskId);
+      await failLoop(this.adapter, loop, reason, this._workerToOrigin);
+    } finally {
+      this._releaseAdvancing(originSessionId, token);
+      this._drainPendingCompletions(originSessionId);
+      this._drainDeferredControl(originSessionId);
+      this._persist();
+    }
   }
 
   restoreState(state: LoopState): void {
@@ -667,15 +728,18 @@ export class LoopCoordinator {
 
       // ── summarizing: advance the push chain ─────────────────────
       if (loop.phase === "summarizing") {
-        if (this._advancing.has(originSessionId)) continue;
-        this._advancing.set(originSessionId, Date.now());
+        const token = this._acquireAdvancing(originSessionId);
+        if (token === null) continue;
         try {
           await this._advanceFromSummarizing(originSessionId);
         } catch (err) {
           withLogScope({ sessionId: originSessionId }, () =>
             logEvent("coordinator.resubscribe-advance-failed", { error: err instanceof Error ? err.message : String(err) }));
         } finally {
-          this._advancing.delete(originSessionId);
+          this._releaseAdvancing(originSessionId, token);
+          this._drainPendingCompletions(originSessionId);
+          this._drainDeferredControl(originSessionId);
+          this._persist();
         }
         continue;
       }
@@ -731,6 +795,7 @@ export class LoopCoordinator {
   }
 
   dispose(): void {
+    this._disposed = true;
     if (this._advancingSweeper !== null) {
       clearInterval(this._advancingSweeper);
       this._advancingSweeper = null;
@@ -744,5 +809,7 @@ export class LoopCoordinator {
     this._workerToOrigin.clear();
     this._advancing.clear();
     this._pendingCompletions.clear();
+    this._pendingCancels.clear();
+    this._pendingFailures.clear();
   }
 }
