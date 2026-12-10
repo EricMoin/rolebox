@@ -450,12 +450,16 @@ function createGraphStatusTool(
         .optional()
         .describe("Return the last max_chars characters of output."),
       export_path: z.string().optional().describe(
-        "Atomically export the selected query rendering to this path. The exported content follows format and filters.",
+        "Atomically export the selected query rendering to a path inside the workspace root. The exported content follows format and filters.",
       ),
     },
     async execute(args, context) {
       try {
-        return toolset.graph_status(args, context?.sessionID);
+        return toolset.graph_status(
+          args,
+          context?.sessionID,
+          context?.worktree || context?.directory,
+        );
       } catch (err) {
         return `graph_status failed: ${errorText(err)}`;
       }

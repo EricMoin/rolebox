@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -101,7 +101,8 @@ it("preserves caller authentication across host restart without storing the bear
   const second = await open();
   expect(JSON.parse(String(await invokeGraphWorkerChannel(grant, "graph_submit_outcome", { value: "after" })))).toEqual({ value: "after", caller: "session-one" });
   second.revoke("session-one");
-  await expect(invokeGraphWorkerChannel(grant, "graph_submit_outcome", { value: "revoked" })).rejects.toThrow("403");
+  expect(existsSync(grant.routeFile!)).toBe(false);
+  await expect(invokeGraphWorkerChannel(grant, "graph_submit_outcome", { value: "revoked" })).rejects.toThrow();
 });
 
 it("rejects unauthorized tools, forged context, malformed arguments and cross-session tokens", async () => {
@@ -213,4 +214,111 @@ it("returns unavailable when its store root can be moved out of the way, and kee
     expect(existsSync(file)).toBe(false);
     expect(() => GraphStore.openFile(storeRoot)).toThrow("bound database is missing");
   }
+});
+
+it("removes route files on revoke and close and refuses unsafe session ids", async () => {
+  const { root, routeDir, open } = fixture();
+  const channel = await open();
+  expect(() => channel.issue("../escape")).toThrow("safe route filename");
+  expect(existsSync(join(root, "escape.channel.json"))).toBe(false);
+  expect(existsSync(join(routeDir, "..escape.channel.json"))).toBe(false);
+  const grant = channel.issue("session-route");
+  expect(existsSync(grant.routeFile!)).toBe(true);
+  channel.revoke("session-route");
+  expect(existsSync(grant.routeFile!)).toBe(false);
+  const other = channel.issue("session-close");
+  expect(existsSync(other.routeFile!)).toBe(true);
+  channel.close();
+  expect(existsSync(other.routeFile!)).toBe(false);
+  expect(readdirSync(routeDir).filter(name => name.endsWith(".channel.json"))).toEqual([]);
+});
+
+it("aborts a session's in-flight invocation when the grant is revoked", async () => {
+  const { root, routeDir } = fixture();
+  let started!: () => void;
+  let aborted!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const cancelled = new Promise<void>(resolve => { aborted = resolve; });
+  const channel = await openGraphWorkerChannel({}, root, join(root, "store"), {
+    routeDir,
+    resolveTool(name) {
+      if (name !== "wait_for_revoke") return undefined;
+      return { description: "wait", args: {}, execute: async (_args, context) => {
+        started();
+        await new Promise<void>(resolve => context.abort.addEventListener("abort", () => { aborted(); resolve(); }, { once: true }));
+        return "stopped";
+      } };
+    },
+  });
+  channels.push(channel);
+  const grant = channel.issue("session-revoke");
+  const call = invokeGraphWorkerChannel(grant, "wait_for_revoke", {}).catch(() => undefined);
+  await entered;
+  channel.revoke("session-revoke");
+  await Promise.race([cancelled, new Promise((_, reject) => setTimeout(() => reject(new Error("not aborted")), 2_000))]);
+  await call;
+  expect(existsSync(grant.routeFile!)).toBe(false);
+});
+
+it("keeps retrying a submit whose first request is still running instead of failing on the duplicate", async () => {
+  const { root } = fixture();
+  let executions = 0;
+  const seenCallIds: string[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { callId?: string };
+    seenCallIds.push(body.callId ?? "");
+    executions++;
+    if (executions === 1) {
+      response.socket?.destroy();
+      return;
+    }
+    if (executions === 2) {
+      response.writeHead(409, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "Duplicate worker invocation" }));
+      return;
+    }
+    response.end(JSON.stringify({ result: "settled once" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/invoke`;
+  const routeFile = join(root, "route-retry.json");
+  writeFileSync(routeFile, JSON.stringify({ endpoint }));
+  try {
+    await expect(invokeGraphWorkerChannel({ endpoint, routeFile, token: "fixture" }, "graph_submit_outcome", {}))
+      .resolves.toBe("settled once");
+    expect(executions).toBe(3);
+    expect(new Set(seenCallIds).size).toBe(1);
+  } finally { server.closeAllConnections(); server.close(); }
+});
+
+it("aborts in-flight invocations without a call id when the grant is revoked", async () => {
+  const { root, routeDir } = fixture();
+  let started!: () => void;
+  let aborted!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  const cancelled = new Promise<void>(resolve => { aborted = resolve; });
+  const channel = await openGraphWorkerChannel({}, root, join(root, "store"), {
+    routeDir,
+    resolveTool(name) {
+      if (name !== "wait_without_call_id") return undefined;
+      return { description: "wait", args: {}, execute: async (_args, context) => {
+        started();
+        await new Promise<void>(resolve => context.abort.addEventListener("abort", () => { aborted(); resolve(); }, { once: true }));
+        return "stopped";
+      } };
+    },
+  });
+  channels.push(channel);
+  const grant = channel.issue("session-no-call-id");
+  const pending = fetch(grant.endpoint, {
+    method: "POST",
+    headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json", connection: "close" },
+    body: JSON.stringify({ tool: "wait_without_call_id", args: {} }),
+  }).catch(() => undefined);
+  await entered;
+  channel.revoke("session-no-call-id");
+  await Promise.race([cancelled, new Promise((_, reject) => setTimeout(() => reject(new Error("not aborted")), 2_000))]);
+  await pending;
 });

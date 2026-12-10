@@ -1,3 +1,4 @@
+import { describeValue, hasExactKeys } from "../domain/reading.ts";
 import type { DatabaseDriver } from "../../memory/db-driver.ts";
 import { errorText } from "../../utils/error-text.ts";
 import {
@@ -25,8 +26,9 @@ import type {
   AcceptedArtifact,
   AcceptedData,
   JsonValue,
-} from "../domain/model.ts";
+} from "../domain/accepted.ts";
 import { malformedRow } from "./format.ts";
+import { asRow, readText, requireIdentifier } from "./row-readers.ts";
 import { GRAPH_STORE_TABLES, STOPPING_CONTROL_COMMAND_SQL } from "./schema.ts";
 import type { AcceptedResultRecord, GraphAcceptanceBatch } from "./records.ts";
 
@@ -34,52 +36,6 @@ import type { AcceptedResultRecord, GraphAcceptanceBatch } from "./records.ts";
 
 function isNoRow(value: unknown): boolean {
   return value === undefined;
-}
-
-/** Name what was received for a diagnostic, without throwing on the value. */
-function describeValue(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (typeof value === "bigint") return `${String(value)}n`;
-  return typeof value;
-}
-
-/** Read one row-shaped answer, or refuse what the driver returned instead. */
-function asRow(
-  value: unknown,
-  path: string,
-  table: string,
-): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw malformedRow(
-      path,
-      table,
-      `the driver answered ${describeValue(value)} instead of a row`,
-    );
-  }
-  return value as Record<string, unknown>;
-}
-
-/** Read one TEXT column as a non-empty string. */
-function readText(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): string {
-  const value = row[column];
-  if (typeof value !== "string" || value.length === 0) {
-    throw malformedRow(
-      path,
-      table,
-      `${column} is ${describeValue(value)}, not a non-empty string`,
-    );
-  }
-  return value;
 }
 
 /** Read one INTEGER column as epoch milliseconds. */
@@ -204,17 +160,6 @@ function readAcceptedData(
     "] with kind " +
     describeValue(kind) +
     ", not the accepted-data envelope this format writes ({\"kind\":\"absent\"} or {\"kind\":\"value\",\"value\":…})",
-  );
-}
-
-/** Whether a record carries exactly the named keys — no more, no fewer. */
-function hasExactKeys(
-  record: Record<string, unknown>,
-  names: readonly string[],
-): boolean {
-  const keys = Object.keys(record);
-  return (
-    keys.length === names.length && keys.every((key) => names.includes(key))
   );
 }
 
@@ -428,21 +373,6 @@ function toAcceptedResult(
 //
 // The JSON representability and size gates this file applies live in
 // `json.ts`; the batch rules below are the port's own record model.
-
-/** Refuse a field that is not a non-empty identifier. */
-function requireIdentifier(
-  value: unknown,
-  field: string,
-  problem: "invalid-batch" | "invalid-graph-state" | "invalid-effect" | "invalid-record" = "invalid-batch",
-  consequence = "the batch was not written",
-): void {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new GraphStoreWriteError(
-      problem,
-      `acceptance-ledger: ${field} is ${describeValue(value)}, not a non-empty identifier — ${consequence}`,
-    );
-  }
-}
 
 /** Refuse a timestamp that is not epoch milliseconds. */
 function requireEpoch(

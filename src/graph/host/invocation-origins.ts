@@ -1,4 +1,6 @@
 import { GraphStore } from "../store/graph-store.ts";
+import type { HostInvocationOrigin } from "../domain/identity.ts";
+export type { HostInvocationOrigin } from "../domain/identity.ts";
 
 // ── Options and format ──────────────────────────────────────────────────────
 
@@ -24,14 +26,6 @@ export interface HostInvocationOriginsOptions {
    * database and one transaction boundary even in memory mode.
    */
   readonly store?: GraphStore;
-}
-
-/** One graph's declaring invocation, as the declaring call saw it. */
-export interface HostInvocationOrigin {
-  /** The declaring session. Never empty: an origin without one names nothing. */
-  readonly sessionId: string;
-  /** The acting agent at declaration, when the platform attributed one. */
-  readonly agent?: string;
 }
 
 // ── The record ──────────────────────────────────────────────────────────────

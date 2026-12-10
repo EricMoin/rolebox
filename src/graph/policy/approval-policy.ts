@@ -1,13 +1,17 @@
+import { compareText } from "../domain/reading.ts";
 import { contractDigest } from "../contracts/contract-definition.ts";
+import {
+  exactKeys,
+  identifier,
+  record,
+  readApprovalGrant,
+  type ApprovalGrant,
+  type ApprovalMode,
+} from "../domain/approval.ts";
+export { readApprovalGrant } from "../domain/approval.ts";
+export type { ApprovalGrant, ApprovalMode } from "../domain/approval.ts";
 
 export const APPROVAL_POLICY_ENV = "ROLEBOX_GRAPH_APPROVAL_POLICY";
-export type ApprovalMode = "independent-review" | "operator-confirmation";
-export interface ApprovalGrant {
-  readonly policyId: string;
-  readonly revision: string;
-  readonly digest: string;
-  readonly mode: ApprovalMode;
-}
 export interface ApprovalPolicy {
   readonly mappings: readonly { readonly graphId: string; readonly nodeId: string }[];
   authorize(graphId: string, nodeId: string, requester: string, approver: string): ApprovalGrant | undefined;
@@ -45,27 +49,4 @@ export function createApprovalPolicy(value: unknown): ApprovalPolicy {
       return Object.freeze({ policyId: id, revision, digest, mode: rule.mode });
     },
   });
-}
-
-export function readApprovalGrant(value: unknown): ApprovalGrant {
-  const grant = record(value);
-  exactKeys(grant, ["policyId", "revision", "digest", "mode"]);
-  if (grant.mode !== "independent-review" && grant.mode !== "operator-confirmation") throw new Error("unknown approval mode");
-  return Object.freeze({ policyId: identifier(grant.policyId), revision: identifier(grant.revision), digest: identifier(grant.digest), mode: grant.mode });
-}
-
-function identifier(value: unknown): string {
-  if (typeof value !== "string" || value.trim().length === 0) throw new Error("approval policy identifier must be non-empty");
-  return value;
-}
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("approval policy must be an object");
-  return value as Record<string, unknown>;
-}
-function exactKeys(value: Record<string, unknown>, allowed: readonly string[]): void {
-  if (Object.keys(value).some((key) => !allowed.includes(key))) throw new Error("unknown approval policy field");
-}
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }

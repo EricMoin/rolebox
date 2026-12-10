@@ -1,3 +1,4 @@
+import { describeValue } from "../domain/reading.ts";
 import { createHash, randomBytes } from "node:crypto";
 
 import type {
@@ -271,15 +272,4 @@ export function attemptEntryHoldingCredential(
  */
 export function isAttemptCredential(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !isAttemptCredentialDigest(value);
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return String(value);
 }

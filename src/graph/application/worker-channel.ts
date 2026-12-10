@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
 import { randomBytes, createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { GraphStore } from "../store/graph-store.ts";
+import { GraphStore, isWorkerChannelSessionId } from "../store/graph-store.ts";
 import { isGraphToolName, type GraphToolName } from "../host/tool-binding.ts";
 import { z } from "zod";
 import type {
@@ -169,6 +169,7 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
 ) {
   const store = GraphStore.openFile(storeRoot);
   const invocations = new Map<string, AbortController>();
+  const active = new Set<{ readonly tokenDigest: string; readonly controller: AbortController }>();
   const server = createServer(async (request, response) => {
     const reply = (status: number, body: unknown) => {
       response.writeHead(status, { "content-type": "application/json" });
@@ -188,6 +189,8 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
       return;
     }
     const controller = new AbortController();
+    const activeEntry = { tokenDigest: caller.tokenDigest, controller };
+    active.add(activeEntry);
     const aborted = () => controller.abort(new Error("Worker invocation disconnected"));
     const closed = () => { if (!response.writableEnded) aborted(); };
     let invocationKey: string | undefined;
@@ -215,7 +218,10 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
       const envelope = z.object({ tool: z.string(), args: z.record(z.string(), z.unknown()), callId: z.string().min(1).max(128).optional() }).strict().parse(input);
       if (envelope.callId) {
         const key = `${caller.tokenDigest}/${envelope.callId}`;
-        if (invocations.has(key)) throw new Error("Duplicate worker invocation");
+        if (invocations.has(key)) {
+          reply(409, { error: "Duplicate worker invocation" });
+          return;
+        }
         invocationKey = key;
         invocations.set(key, controller);
       }
@@ -240,6 +246,7 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
       request.off("aborted", aborted);
       response.off("close", closed);
       if (invocationKey) invocations.delete(invocationKey);
+      active.delete(activeEntry);
     }
   });
   server.requestTimeout = 30_000;
@@ -251,7 +258,13 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
   } catch (error) { store.close(); throw error; }
   server.unref();
   const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}/invoke`;
-  const routeFor = (sessionId: string) => join(options.routeDir, `${sessionId}.channel.json`);
+  const routes = new Set<string>();
+  const routeFor = (sessionId: string) => {
+    if (!isWorkerChannelSessionId(sessionId)) {
+      throw new Error("Worker channel session id is not a safe route filename");
+    }
+    return join(options.routeDir, `${sessionId}.channel.json`);
+  };
   const publishRoute = (sessionId: string) => {
     const path = routeFor(sessionId);
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -259,31 +272,75 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
     try {
       writeFileSync(temporary, JSON.stringify({ endpoint }), { mode: 0o600, flag: "wx" });
       renameSync(temporary, path);
+      routes.add(path);
     } finally { rmSync(temporary, { force: true }); }
     return path;
   };
+  const removeRoute = (path: string | undefined) => {
+    if (path === undefined) return;
+    routes.delete(path);
+    rmSync(path, { force: true });
+  };
+  const abortSessionInvocations = (sessionId: string) => {
+    const digests = new Set(
+      store.workerChannels()
+        .filter(record => record.sessionId === sessionId)
+        .map(record => record.tokenDigest),
+    );
+    if (digests.size === 0) return;
+    for (const entry of active) {
+      if (digests.has(entry.tokenDigest)) {
+        entry.controller.abort(new Error("Worker channel grant was revoked"));
+      }
+    }
+  };
   try { for (const caller of store.workerChannels()) publishRoute(caller.sessionId); }
-  catch (error) { server.close(); store.close(); throw error; }
+  catch (error) {
+    for (const path of routes) rmSync(path, { force: true });
+    server.close();
+    store.close();
+    throw error;
+  }
   let closed = false;
   return {
     issue(sessionID: string, agent = ""): WorkerChannelGrant {
       const token = randomBytes(32).toString("base64url");
       if (closed) throw new Error("Worker channel is closed");
+      const routeFile = routeFor(sessionID);
       store.rememberWorkerChannel({ tokenDigest: tokenDigest(token), sessionId: sessionID, agent });
       return { endpoint, token, routeFile: publishRoute(sessionID) };
     },
     revoke(sessionID: string) {
+      const routeFile = isWorkerChannelSessionId(sessionID) ? routeFor(sessionID) : undefined;
+      abortSessionInvocations(sessionID);
       store.forgetWorkerChannels(sessionID);
+      removeRoute(routeFile);
     },
-    close() { if (closed) return; closed = true; for (const controller of invocations.values()) controller.abort(); invocations.clear(); server.closeAllConnections(); server.close(); store.close(); },
+    close() {
+      if (closed) return;
+      closed = true;
+      for (const entry of active) entry.controller.abort();
+      active.clear();
+      invocations.clear();
+      for (const path of routes) rmSync(path, { force: true });
+      routes.clear();
+      server.closeAllConnections();
+      server.close();
+      store.close();
+    },
   };
 }
 
 export async function invokeGraphWorkerChannel(grant: WorkerChannelGrant, tool: string, args: unknown, signal?: AbortSignal) {
   const callId = randomBytes(16).toString("hex");
-  const currentEndpoint = () => grant.routeFile
-    ? z.object({ endpoint: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+\/invoke$/) }).strict().parse(JSON.parse(readFileSync(grant.routeFile, "utf8"))).endpoint
-    : grant.endpoint;
+  const currentEndpoint = () => {
+    if (grant.routeFile === undefined) return grant.endpoint;
+    if (!existsSync(grant.routeFile)) {
+      throw new Error("Graph worker channel route file is unavailable; the grant may have been revoked");
+    }
+    return z.object({ endpoint: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]+\/invoke$/) }).strict()
+      .parse(JSON.parse(readFileSync(grant.routeFile, "utf8"))).endpoint;
+  };
   const send = async (endpoint: string) => {
     const response = await fetch(endpoint, {
       method: "POST", headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json", connection: "close" },
@@ -302,19 +359,32 @@ export async function invokeGraphWorkerChannel(grant: WorkerChannelGrant, tool: 
   signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    let response: Response;
+    let response: Response | undefined;
     try { response = await send(endpoint); }
     catch (error) {
       if (tool !== "graph_submit_outcome" || !grant.routeFile || signal?.aborted) throw error;
       const deadline = Date.now() + 15_000;
-      while (true) {
+      const retryable = new Error(
+        "Graph host is still executing the worker invocation whose response was lost",
+      );
+      while (response === undefined) {
         signal?.throwIfAborted();
         try {
           endpoint = currentEndpoint();
-          response = await send(endpoint);
-          break;
-        } catch {
-          if (Date.now() >= deadline || signal?.aborted) throw error;
+          const attempt = await send(endpoint);
+          // The FIRST request may still be executing when the retry lands:
+          // the host answers the duplicate call id with 409. That is not a
+          // rejection of the submission, so keep awaiting the same call.
+          if (attempt.status === 409) {
+            if (Date.now() >= deadline) throw retryable;
+            await new Promise(resolve => setTimeout(resolve, 100));
+            continue;
+          }
+          response = attempt;
+        } catch (retryError) {
+          if (retryError === retryable || signal?.aborted || Date.now() >= deadline) {
+            throw retryError === retryable ? retryable : error;
+          }
           await new Promise(resolve => setTimeout(resolve, 100));
         }
       }

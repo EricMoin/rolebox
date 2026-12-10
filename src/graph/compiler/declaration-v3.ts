@@ -1,3 +1,4 @@
+import { isRecord } from "../domain/reading.ts";
 import type { RunBudgetSpec } from "../domain/budget.ts";
 import type { WorkerToolPresentation } from "../domain/worker-tools.ts";
 import type { ContractRef } from "../contracts/contract-definition.ts";
@@ -98,16 +99,6 @@ export interface CompletionPolicyRequestV3 {
 
 // ── Nodes ───────────────────────────────────────────────────────────────────
 
-/**
- * Role-agnostic v3 node: an {agent, prompt} tuple plus the outcomes it may
- * produce, its completion policy, and the resources it may consume.
- *
- * `contractRef` is OPTIONAL in this slice: a node without a contract is
- * structurally legal here, and contracts become mandatory for outcome nodes in
- * a later slice once the load boundary can refuse a missing binding. `join`
- * and `budget` reuse the runtime's own `JoinConfig` /
- * `NodeBudgetSpec` vocabulary rather than restating it.
- */
 /**
  * One DOWNSTREAM INPUT a node consumes (§3.5): a fixed reference to the accepted
  * result of an outcome an UPSTREAM node produced.
@@ -410,11 +401,6 @@ function isLoopGroupDeclarationV3(value: unknown): boolean {
 /** Whether a value is a non-null object container (arrays included). */
 function isObjectContainer(value: unknown): boolean {
   return typeof value === "object" && value !== null;
-}
-
-/** Whether a value is a non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Whether a value is a non-empty string. */

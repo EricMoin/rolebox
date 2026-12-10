@@ -1,3 +1,5 @@
+import { describeValue } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import type { CompiledProgressPolicy } from "../compiler/plan.ts";
 import type { ValidationBinding } from "./acceptance.ts";
 
@@ -483,19 +485,3 @@ function reportOf(
 }
 
 // ── Descriptions ────────────────────────────────────────────────────────────
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

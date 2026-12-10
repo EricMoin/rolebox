@@ -1,4 +1,4 @@
-import type { AcceptedData, JsonValue } from "../domain/model.ts";
+import type { AcceptedData, JsonValue } from "../domain/accepted.ts";
 import type { OutcomeDispatchRequest } from "../outcome/dispatch-effects.ts";
 import type { DeliveredInputView } from "./input-view.ts";
 

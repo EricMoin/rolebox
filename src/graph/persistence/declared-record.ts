@@ -1,3 +1,4 @@
+import { isRecord } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 
 
@@ -12,6 +13,7 @@ import {
   readOutcomeGraphState, type OutcomeGraphState
 } from "../outcome/graph-state.ts";
 import type { GraphStateRecord } from "../ledger/types.ts";
+import type { GraphDefinitionFingerprint } from "../store/records.ts";
 import type { GraphDefinitionRecord } from "../store/records.ts";
 import { loadGraphStoreSync, type GraphStoreLoadResult } from "../store/load.ts";
 import type { GraphStore } from "../store/graph-store.ts";
@@ -43,9 +45,6 @@ function refuse(
   message: string,
 ): StoredDefinitionReading {
   return { kind: "refused", issues: Object.freeze([{ code, path, message }]) };
-}
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function planNodeIds(plan: unknown): ReadonlySet<string> {
   const ids = new Set<string>();
@@ -185,6 +184,46 @@ export type DeclaredGraphStoreReading =
   | { readonly kind: "absent" }
   | { readonly kind: "blocked"; readonly verdict: GraphStoreLoadResult }
   | { readonly kind: "refused"; readonly issues: readonly StoredDefinitionIssue[] };
+/** A stored-definition reading plus the row identity it was decoded from. */
+export interface StoredDefinitionSnapshot {
+  readonly reading: DeclaredGraphStoreReading;
+  readonly fingerprint?: GraphDefinitionFingerprint;
+}
+
+/**
+ * Read one stored definition and its cheap row fingerprint from ONE snapshot,
+ * so a caller that caches the decoded plan can later corroborate the exact row
+ * without decoding the whole plan again on every use.
+ */
+export function readStoredDefinitionSnapshot(
+  storeDirectory: string,
+  graphId: string,
+): StoredDefinitionSnapshot {
+  const loaded = loadGraphStoreSync(storeDirectory);
+  if (loaded.kind !== "valid") return { reading: { kind: "blocked", verdict: loaded } };
+  const store: GraphStore = loaded.value;
+  try {
+    return store.transaction(() => {
+      const fingerprint = store.readDefinitionFingerprint(graphId);
+      const row = store.readDefinition(graphId);
+      if (row === undefined) return { reading: { kind: "absent" } };
+      const decoded = decodeStoredDefinition(row);
+      const originSessionId = store.readInvocationOrigin(graphId)?.sessionId;
+      const reading: DeclaredGraphStoreReading = decoded.kind === "ok"
+        ? {
+          kind: "ok",
+          declared: decoded.declared,
+          ...(originSessionId === undefined ? {} : { originSessionId }),
+        }
+        : { kind: "refused", issues: decoded.issues };
+      return fingerprint === undefined ? { reading } : { reading, fingerprint };
+    });
+  } finally {
+    store.close();
+  }
+}
+
+/** Read one stored definition, or the reason it names no usable definition. */
 export function readStoredDefinition(
   storeDirectory: string,
   graphId: string,

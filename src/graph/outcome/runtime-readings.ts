@@ -1,3 +1,4 @@
+import { isRecord, nonEmptyString } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import type { OutcomeDispatchTarget } from "./dispatch-effects.ts";
 import type {
@@ -10,7 +11,7 @@ import { hostDerivedSubmissionId } from "./host-derived.ts";
 import { readResolvedInputs, type ResolvedInput } from "./inputs.ts";
 import { naturalCompletionSubmissionId } from "./natural-completion.ts";
 import { proposalDigest, readOutcomeProposal } from "./proposal.ts";
-import { describeValue } from "./runtime-refusals.ts";
+import { describeValue } from "../domain/reading.ts";
 import type {
   HostCompletionFact,
   OutcomeArmedNode,
@@ -400,16 +401,6 @@ export function readDispatchRequest(
       ...(inputs === undefined ? {} : { inputs }),
     }),
   };
-}
-
-/** A non-empty string, or `undefined` — the dispatch payload's field rule. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/** Whether a value is a non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**

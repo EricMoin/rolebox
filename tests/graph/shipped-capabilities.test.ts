@@ -562,18 +562,27 @@ describe("the shipped assembly stays total under a broken trusted-command config
 // ── 3. The shipped entries actually wire it (STATIC) ────────────────────────
 
 describe("the shipped entries assemble the capability set (static wiring check)", () => {
-  const entries = ["src/entries/dsh.ts", "src/entries/pi.ts"];
+  const entries = [
+    { source: "src/entries/dsh.ts", assembly: "src/platform/adapters/dsh/execution/graph-runtime.ts" },
+    { source: "src/entries/pi.ts", assembly: "src/entries/pi.ts" },
+  ];
 
   it("calls the one assembly, hands the registry to host and toolset, and constructs no empty registry", () => {
     const repoRoot = join(import.meta.dirname, "..", "..");
-    for (const entry of entries) {
-      const text = readFileSync(join(repoRoot, entry), "utf8");
-      expect(text).toContain("GraphApplication.open({");
-      expect(text).toContain("graphApplication.createTools(");
-      // The frozen gap this package closes: no shipped entry may install an
-      // EMPTY validator registry again.
-      expect(text).not.toContain("createValidatorRegistry([])");
-      expect(text).not.toContain("createValidatorRegistry([");
+    for (const { source, assembly } of entries) {
+      const sourceText = readFileSync(join(repoRoot, source), "utf8");
+      const assemblyText = readFileSync(join(repoRoot, assembly), "utf8");
+      if (assembly !== source) {
+        expect(sourceText).toContain("openDshGraphRuntime(");
+      }
+      expect(assemblyText).toContain("GraphApplication.open({");
+      expect(assemblyText).toContain("graphApplication.createTools(");
+      // The frozen gap this package closes: no shipped source path may install
+      // an EMPTY validator registry again.
+      for (const text of [sourceText, assemblyText]) {
+        expect(text).not.toContain("createValidatorRegistry([])");
+        expect(text).not.toContain("createValidatorRegistry([");
+      }
     }
   });
 });

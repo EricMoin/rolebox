@@ -1,3 +1,5 @@
+import { describeValue, hasExactKeys, isPlainRecord as isRecord, nonEmptyString } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 // ── Identity and refusal codes ──────────────────────────────────────────────
 
 /**
@@ -56,12 +58,8 @@ export interface HostIdentityRefusal {
  * not have a comparable identity — it has no identity, and says so by answering
  * `undefined` from {@link HostIdentityCapability.current}.
  */
-export interface HostInvocationIdentity {
-  /** The invoking session, as the host names it. Never a secret. */
-  readonly sessionId: string;
-  /** The invoking agent, as the host names it. Never a secret. */
-  readonly agentId: string;
-}
+export type { HostInvocationIdentity } from "../domain/identity.ts";
+import type { HostInvocationIdentity } from "../domain/identity.ts";
 
 /**
  * Read one identity value, or `undefined` when it is not one.
@@ -381,10 +379,6 @@ export function hostIdentityCheckRefusal(
 }
 
 // ── The worker principal and the dispatch binding ───────────────────────────
-
-/**
- * THE SECOND IDENTITY QUESTION, AND WHY IT IS NOT THE FIRST ONE.
- */
 
 /**
  * The capability-format version this build reads for the worker binding. An
@@ -968,30 +962,6 @@ export function hostWorkerCallSessionRefusal(
 
 // ── Primitives ──────────────────────────────────────────────────────────────
 
-/** Whether a value is a PLAIN, non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/** A non-empty string, or `undefined`. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/** Whether a record's own enumerable keys are EXACTLY the given set. */
-function hasExactKeys(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  const own = Object.keys(record);
-  if (own.length !== keys.length) return false;
-  return keys.every((key) => own.includes(key));
-}
-
 /**
  * Whether a record's own enumerable keys are EXACTLY the required set plus a
  * subset of the optional one — no missing required key and no unknown key.
@@ -1007,20 +977,4 @@ function hasKeysWithin(
   }
   const allowed = new Set([...required, ...optional]);
   return own.every((key) => allowed.has(key));
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return String(value);
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

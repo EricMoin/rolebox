@@ -1,9 +1,7 @@
-import { mkdirSync, renameSync, writeFileSync, rmSync } from "node:fs";
-import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
 import { STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import type { OutcomeNodeStatus } from "../outcome/state-model.ts";
 import type { GraphNodeView, GraphQueryResult, GraphView } from "./graph-query.ts";
+import { writeFileWithinRoot } from "../../utils/workspace-path.ts";
 
 export interface GraphStatusArgs {
   graph_id?: string;
@@ -126,7 +124,12 @@ function tree(graph: GraphView, args: GraphStatusArgs, view: ReturnType<typeof g
   return lines.join("\n");
 }
 
-export function renderGraphQuery(query: GraphQueryResult, args: GraphStatusArgs, sessionIds: ReadonlySet<string>): string {
+export function renderGraphQuery(
+  query: GraphQueryResult,
+  args: GraphStatusArgs,
+  sessionIds: ReadonlySet<string>,
+  workspaceRoot?: string,
+): string {
   if (query.blocked !== undefined) throw new Error(`Graph store unreadable: ${query.blocked}`);
   if (args.graph_id !== undefined) {
     const refused = query.refused.find((item) => item.graphId === args.graph_id);
@@ -183,13 +186,8 @@ export function renderGraphQuery(query: GraphQueryResult, args: GraphStatusArgs,
     if (query.refused.length) text += `\nUnreadable graphs: ${query.refused.map((item) => `${item.graphId}: ${item.reason}`).join("; ")}`;
   }
   if (args.export_path !== undefined) {
-    mkdirSync(dirname(args.export_path), { recursive: true });
-    const temporary = `${args.export_path}.${randomUUID()}.tmp`;
-    try {
-      writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
-      renameSync(temporary, args.export_path);
-    } finally { rmSync(temporary, { force: true }); }
-    return `Exported graph query to ${args.export_path}`;
+    const written = writeFileWithinRoot(workspaceRoot ?? "", args.export_path, text);
+    return `Exported graph query to ${written}`;
   }
   if (args.max_chars !== undefined && args.max_chars > 0 && args.format !== "json") {
     const start = args.tail ? Math.max(0, text.length - args.max_chars) : Math.max(0, args.offset ?? 0);

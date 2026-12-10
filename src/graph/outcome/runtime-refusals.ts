@@ -1,3 +1,4 @@
+import { describeValue } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import type {
   AcceptanceLedger,
@@ -9,7 +10,7 @@ import { STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import type { SubmissionRefusal } from "./acceptance.ts";
 import { OutcomeStateError, type OutcomeGraphState, describeOutcomeStop } from "./graph-state.ts";
 import type { DownstreamInputRefusal } from "./inputs.ts";
-import type { OutcomeRuntimeRefusal } from "./runtime-contract.ts";
+import type { OutcomeRuntimeRefusal } from "./refusal.ts";
 
 export function readRuntimeClock(
   clock: () => number,
@@ -47,16 +48,6 @@ export function refused(refusals: readonly OutcomeRuntimeRefusal[]): {
   readonly refusals: readonly OutcomeRuntimeRefusal[];
 } {
   return { kind: "refused", refusals };
-}
-
-export function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
 }
 
 /**

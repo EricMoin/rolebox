@@ -45,6 +45,8 @@ export class GraphWait {
       let unsubscribe = () => {};
       let deadline: ReturnType<typeof setTimeout> | undefined;
       let fallback: ReturnType<typeof setInterval> | undefined;
+      let externalVersion = store.externalDataVersion();
+      let executionIds: readonly string[] = [];
       const cleanup = () => {
         settled = true;
         unsubscribe();
@@ -57,6 +59,11 @@ export class GraphWait {
       const check = (ending?: "timeout" | "cancelled") => {
         if (settled) return;
         try {
+          // Capture the external revision BEFORE the read snapshot: a commit
+          // racing this read must leave a newer version for the next probe to
+          // observe, never be folded into the baseline unread.
+          const versionBefore = store.externalDataVersion();
+          let observed: string[] = [];
           const result = store.transaction(() => {
             if (store.readInvocationOrigin(args.graph_id)?.sessionId !== sessionId) {
               throw new Error("Unknown graph in this session");
@@ -65,6 +72,10 @@ export class GraphWait {
             runId ??= graph.current?.runId;
             const run = graph.runs.find(item => item.runId === runId);
             if (!run) throw new Error("Unknown graph run to wait for");
+            observed = run.attempts.flatMap(attempt => {
+              const executionId = attempt.execution?.execution?.executionId;
+              return executionId === undefined ? [] : [executionId];
+            });
             const notices = graphRunNotices(run, run.recordedPhase, id => store.readExecutionObservation(id));
             const notice = notices.at(0);
             const status = ending === "cancelled" ? ending : notice?.kind ??
@@ -80,7 +91,30 @@ export class GraphWait {
             };
           });
           if (result !== undefined) { cleanup(); resolve(result); }
+          else {
+            executionIds = observed;
+            externalVersion = versionBefore;
+          }
         } catch (error) { cleanup(); reject(error); }
+      };
+      /**
+       * The one-second fallback must notice cross-process commits and terminal
+       * execution observations WITHOUT rebuilding the whole graph view every
+       * tick. Graph IDs committed on this connection arrive through the
+       * observer; everything else is cheap to probe.
+       */
+      const probe = () => {
+        if (settled) return;
+        try {
+          if (
+            store.externalDataVersion() !== externalVersion ||
+            executionIds.some(id => store.readExecutionObservation(id) !== undefined)
+          ) {
+            check();
+          }
+        } catch {
+          check();
+        }
       };
       const cancel = () => check("cancelled");
       const schedule = () => {
@@ -97,7 +131,7 @@ export class GraphWait {
         deadline = setTimeout(() => check("timeout"), timeout);
         deadline.unref();
         // Also covers commits from other processes and terminal execution observations.
-        fallback = setInterval(() => check(), 1_000);
+        fallback = setInterval(probe, 1_000);
         fallback.unref();
         this.cancellations.add(cancel);
         signal.addEventListener("abort", cancel, { once: true });

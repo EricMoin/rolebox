@@ -342,6 +342,14 @@ describe("multi-level worker graph delegation", () => {
       const all = queryGraphs(f.storeRoot).graphs;
       expect(all.find(g => g.graphId === "g-eng")?.phase).toBe("stopped");
       expect(all.find(g => g.graphId === "g-lead")?.phase).toBe("stopped");
+      const internals = f.host as unknown as {
+        vault: { size: number };
+        executions: { claimCount: number };
+        runtimes: { pinnedCount: number };
+      };
+      expect(internals.vault.size).toBe(0);
+      expect(internals.executions.claimCount).toBe(0);
+      expect(internals.runtimes.pinnedCount).toBe(0);
     } finally {
       f.close();
     }

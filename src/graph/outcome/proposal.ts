@@ -1,3 +1,5 @@
+import { compareText, describeValue, freezeDeep } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { contractDigest } from "../contracts/contract-definition.ts";
 
 // ── The proposal ────────────────────────────────────────────────────────────
@@ -265,48 +267,4 @@ export function proposalDigest(
 /** The shape rule of an optional string field: absent, or a non-empty string. */
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
-}
-
-/** UTF-16 code-unit order: locale-independent, so refs sort the same everywhere. */
-function compareText(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-/**
- * Freeze a value in place, all the way down.
- *
- * `seen` holds every container already visited, so a cyclic or diamond-shaped
- * payload terminates instead of being followed forever; a cycle is frozen and
- * then refused by the digest, which is where representability belongs.
- */
-function freezeDeep(value: unknown, seen: Set<object>): void {
-  if (typeof value !== "object" || value === null) return;
-  if (seen.has(value)) return;
-  seen.add(value);
-  Object.freeze(value);
-  if (Array.isArray(value)) {
-    for (const item of value) freezeDeep(item, seen);
-    return;
-  }
-  for (const key of Object.keys(value)) {
-    freezeDeep((value as Record<string, unknown>)[key], seen);
-  }
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

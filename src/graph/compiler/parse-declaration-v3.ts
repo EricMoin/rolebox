@@ -1,6 +1,14 @@
+import { compareText, describeValue, freezeDeep, isRecord } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { normalizeWorkerToolPresentation, validateWorkerToolPreload, type WorkerToolPresentation } from "../domain/worker-tools.ts";
 import { readRunBudget } from "../domain/budget.ts";
+import {
+  readV3AcceptanceRequirementField,
+  readV3BudgetField,
+  readV3JoinField,
+  readV3OutcomeDataField,
+  type DeclarationFieldReporter,
+} from "./declaration-fields.ts";
 import {
   isGraphDeclarationV3,
   type AcceptanceRequirementV3,
@@ -580,29 +588,23 @@ function readOutcome(
   };
 }
 
+/** Adapt shared field diagnostics to this front-end's issue log. */
+function fieldReporter(log: IssueLog): DeclarationFieldReporter {
+  return (field) => {
+    log.issues.push(issue(field.code, field.message, field.path));
+  };
+}
+
 /** Read one outcome's optional data contract. */
 function readOutcomeData(
   value: unknown,
   path: string,
   log: IssueLog,
 ): OutcomeDataV3 | undefined {
-  if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
-  if (record === undefined) return undefined;
-  rejectUnknownKeys(record, OUTCOME_DATA_KEYS, path, log);
-
-  const schema = readNonEmptyString(record.schema, `${path}.schema`, log);
-  const version =
-    record.version === undefined
-      ? undefined
-      : readFiniteNumber(record.version, `${path}.version`, log);
-  if (schema === undefined || (record.version !== undefined && version === undefined)) {
-    return undefined;
+  if (isRecord(value)) {
+    rejectUnknownKeys(value, OUTCOME_DATA_KEYS, path, log);
   }
-  return {
-    schema,
-    ...(version === undefined ? {} : { version }),
-  };
+  return readV3OutcomeDataField(value, path, fieldReporter(log));
 }
 
 /**
@@ -621,25 +623,10 @@ function readAcceptanceRequirement(
   path: string,
   log: IssueLog,
 ): AcceptanceRequirementV3 | undefined {
-  const record = readRecord(value, path, log);
-  if (record === undefined) return undefined;
-  rejectUnknownKeys(record, ACCEPTANCE_KEYS, path, log);
-
-  const validator = readNonEmptyString(record.validator, `${path}.validator`, log);
-  const version =
-    record.version === undefined
-      ? undefined
-      : readPositiveSafeInteger(record.version, `${path}.version`, log);
-  if (
-    validator === undefined ||
-    (record.version !== undefined && version === undefined)
-  ) {
-    return undefined;
+  if (isRecord(value)) {
+    rejectUnknownKeys(value, ACCEPTANCE_KEYS, path, log);
   }
-  return {
-    validator,
-    ...(version === undefined ? {} : { version }),
-  };
+  return readV3AcceptanceRequirementField(value, path, fieldReporter(log));
 }
 
 /**
@@ -707,48 +694,10 @@ function readJoin(
   path: string,
   log: IssueLog,
 ): JoinConfig | undefined {
-  if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
-  if (record === undefined) return undefined;
-  rejectUnknownKeys(record, JOIN_KEYS, path, log);
-
-  const strategy = record.strategy;
-  if (strategy === "all" || strategy === "any") {
-    if (record.quorum !== undefined) {
-      log.issues.push(
-        issue(
-          "invalid-value",
-          `${path}.quorum is only meaningful for strategy "quorum", not "${strategy}"`,
-          `${path}.quorum`,
-        ),
-      );
-      return undefined;
-    }
-    return { strategy };
-  }
-  if (strategy === "quorum") {
-    if (record.quorum === undefined) {
-      log.issues.push(
-        issue(
-          "missing-field",
-          `${path}.quorum is required when strategy is "quorum" — a quorum without a count names no fan-in rule`,
-          `${path}.quorum`,
-        ),
-      );
-      return undefined;
-    }
-    const quorum = readPositiveSafeInteger(record.quorum, `${path}.quorum`, log);
-    if (quorum === undefined) return undefined;
-    return { strategy: "quorum", quorum };
-  }
-  log.issues.push(
-    issue(
-      "invalid-value",
-      `${path}.strategy is ${describeValue(strategy)}, not "all", "any" or "quorum"`,
-      `${path}.strategy`,
-    ),
-  );
-  return undefined;
+  if (isRecord(value)) rejectUnknownKeys(value, JOIN_KEYS, path, log);
+  return readV3JoinField(value, path, fieldReporter(log), {
+    rejectQuorumOnSingle: true,
+  });
 }
 
 /**
@@ -774,31 +723,7 @@ function readBudget(
   path: string,
   log: IssueLog,
 ): NodeBudgetSpec | undefined {
-  if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
-  if (record === undefined) return undefined;
-  rejectUnknownKeys(record, BUDGET_KEYS, path, log);
-
-  const budget: NodeBudgetSpec = {};
-  let ok = true;
-  for (const field of BUDGET_KEYS) {
-    if (field === "max_retries" && Object.hasOwn(record, field)) {
-      log.issues.push({ code: "invalid-value", path: `${path}.${field}`, message: "max_retries is not supported: automatic retries are not implemented" });
-      ok = false;
-      continue;
-    }
-    if (record[field] === undefined) continue;
-    const parsed =
-      field === "max_retries"
-        ? readNonNegativeSafeInteger(record[field], `${path}.${field}`, log)
-        : readNonNegativeNumber(record[field], `${path}.${field}`, log);
-    if (parsed === undefined) {
-      ok = false;
-      continue;
-    }
-    budget[field] = parsed;
-  }
-  return ok ? budget : undefined;
+  return readV3BudgetField(value, path, fieldReporter(log));
 }
 
 // ── Edges ───────────────────────────────────────────────────────────────────
@@ -1123,48 +1048,6 @@ function readPositiveSafeInteger(
   return parsed;
 }
 
-/** Read a required finite number that is not negative (a ceiling). */
-function readNonNegativeNumber(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): number | undefined {
-  const parsed = readFiniteNumber(value, path, log);
-  if (parsed === undefined) return undefined;
-  if (parsed < 0) {
-    log.issues.push(
-      issue(
-        "invalid-value",
-        `${path} must be a non-negative number, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return parsed;
-}
-
-/** Read a required non-negative safe integer (a retry count). */
-function readNonNegativeSafeInteger(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): number | undefined {
-  const parsed = readFiniteNumber(value, path, log);
-  if (parsed === undefined) return undefined;
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    log.issues.push(
-      issue(
-        "invalid-value",
-        `${path} must be a non-negative safe integer, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return parsed;
-}
-
 /**
  * Reject every own key the level does not declare. Keys are reported in
  * canonical (sorted) order, so the same content produces the same diagnostics
@@ -1222,59 +1105,7 @@ function parseJsonText(text: string): unknown {
   }
 }
 
-/** Whether a value is a JSON object container (non-null, non-array). */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Whether a value is an array, narrowed without an `any` element type. */
 function isArrayValue(value: unknown): value is readonly unknown[] {
   return Array.isArray(value);
-}
-
-/** UTF-16 code-unit order, so key diagnostics never depend on the locale. */
-function compareText(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-/**
- * Name what was received, without ever throwing on the value being described:
- * the diagnostic for a hostile input must not itself raise.
- */
-function describeValue(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (Array.isArray(value)) return `an array of ${value.length} element(s)`;
-  switch (typeof value) {
-    case "string":
-      return `the string ${JSON.stringify(value)}`;
-    case "number":
-      return `the number ${String(value)}`;
-    case "boolean":
-      return `the boolean ${String(value)}`;
-    case "object":
-      return "an object";
-    default:
-      return `a ${typeof value}`;
-  }
-}
-
-/**
- * Deep-freeze a freshly built declaration. Every container is one this module
- * created, and freezing it is what makes "validated" durable: a caller that
- * mutates its own input afterwards cannot move the declaration handed to the
- * compiler.
- */
-function freezeDeep(value: unknown): void {
-  if (typeof value !== "object" || value === null) return;
-  Object.freeze(value);
-  if (Array.isArray(value)) {
-    for (const item of value) freezeDeep(item);
-    return;
-  }
-  for (const key of Object.keys(value)) {
-    freezeDeep((value as Record<string, unknown>)[key]);
-  }
 }

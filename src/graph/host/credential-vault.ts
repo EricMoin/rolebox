@@ -283,8 +283,9 @@ export class HostCredentialVault {
     });
   }
 
-  /** Close the store connection. Idempotent. */
+  /** Drop this process's credential values and close the store connection. Idempotent. */
   close(): void {
+    this.entries.clear();
     this.graphStore.close();
   }
 

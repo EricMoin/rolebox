@@ -1,7 +1,9 @@
+import { describeValue } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import type { CompiledPlan } from "../compiler/plan.ts";
 import type { CompletionPolicyRef } from "../policy/completion-policy.ts";
 import type { OutcomeProposal } from "./proposal.ts";
-import type { OutcomeRuntimeRefusal } from "./runtime-contract.ts";
+import type { OutcomeRuntimeRefusal } from "./refusal.ts";
 
 // ── The delivery envelope ───────────────────────────────────────────────────
 
@@ -352,19 +354,3 @@ export function naturalCompletionAuthorityOf(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

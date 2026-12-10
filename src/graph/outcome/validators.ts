@@ -1,10 +1,12 @@
+import { describeValue } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { NormalizedOutcomeProposal } from "./proposal.ts";
 import { readValidatorVersion, type CompiledOutcomeData } from "../compiler/plan.ts";
-import type { AcceptedArtifact } from "../domain/model.ts";
+import type { AcceptedArtifact } from "../domain/accepted.ts";
 import { artifactIdOf, putArtifact } from "../store/artifacts.ts";
 
 // ── Validator identity ──────────────────────────────────────────────────────
@@ -283,7 +285,7 @@ export const ARTIFACT_REFERENCE_VALIDATOR_VERSION = 1;
  * What one evidence reference resolved to: the artifact as it was READ.
  *
  * AN ALIAS OF THE DOMAIN'S ONE DECLARATION (F-08): `AcceptedArtifact` in
- * ../domain/model.ts owns the four fields, so the evidence a gate reports and
+ * ../domain/accepted.ts owns the four fields, so the evidence a gate reports and
  * the revision an acceptance retains cannot drift apart.
  */
 export type ArtifactEvidence = AcceptedArtifact;
@@ -505,20 +507,4 @@ function isInside(root: string, candidate: string): boolean {
   if (candidate === root) return true;
   const prefix = root.endsWith(sep) ? root : root + sep;
   return candidate.startsWith(prefix);
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

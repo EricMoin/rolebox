@@ -1,3 +1,4 @@
+import { compareText, freezeDeep } from "../domain/reading.ts";
 import type { RunBudgetSpec } from "../domain/budget.ts";
 import { normalizeWorkerToolPresentation, validateWorkerToolPreload, type WorkerToolPresentation } from "../domain/worker-tools.ts";
 import {
@@ -102,15 +103,6 @@ export type CompiledCompletionPolicy =
   | { readonly mode: "explicit" }
   | { readonly mode: "natural"; readonly outcome: string };
 
-/**
- * One compiled node.
- *
- * `contractRef` is present exactly when the declaration bound a contract AND
- * that contract resolved; the snapshot it names is in
- * `CompiledPlan.contractSnapshots` under `contractRef.digest`. A node without
- * one is legal in this slice — contracts become mandatory for outcome nodes in
- * a later slice, once the load boundary can refuse a missing binding.
- */
 /**
  * One compiled DOWNSTREAM INPUT: the exact upstream node and outcome whose
  * accepted result this node consumes (§3.5).
@@ -1277,13 +1269,6 @@ function ownValue(record: Record<string, unknown>, key: string): unknown {
     : undefined;
 }
 
-/** UTF-16 code-unit order: locale-independent, so ids sort the same everywhere. */
-function compareText(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
 /**
  * Read a validator version: a positive safe integer, or `undefined`.
  *
@@ -1343,18 +1328,6 @@ function describeTopologyValue(value: unknown): string {
  * frozen only at its top level would otherwise leave its body editable, and the
  * body is exactly what the digest claims.
  */
-function freezeDeep(value: unknown): void {
-  if (typeof value !== "object" || value === null) return;
-  Object.freeze(value);
-  if (Array.isArray(value)) {
-    for (const item of value) freezeDeep(item);
-    return;
-  }
-  for (const key of Object.keys(value)) {
-    freezeDeep((value as Record<string, unknown>)[key]);
-  }
-}
-
 export interface PlanBinding {
   readonly planRevision: string;
   readonly contractSnapshots: Readonly<Record<string, ContractContentSnapshot>>;

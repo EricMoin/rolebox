@@ -1,5 +1,5 @@
 import type { ResolvedRole, ResolvedSubAgent } from "../../types.ts";
-import { WORKER_DELEGATION_GRAPH_TOOLS, type GraphToolName } from "../host/tool-binding.ts";
+import { WORKER_DELEGATION_GRAPH_TOOLS, type GraphToolName } from "../domain/worker-tools.ts";
 
 export type WorkerDelegationRole = ResolvedRole | ResolvedSubAgent;
 

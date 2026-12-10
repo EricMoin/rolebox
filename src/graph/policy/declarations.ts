@@ -1,3 +1,4 @@
+import { errorText } from "../../utils/error-text.ts";
 import {
   completionPolicyRefOf,
   createCompletionPolicyRegistry,
@@ -295,9 +296,4 @@ export function describeCompletionPolicyIssue(
         ")"
       );
   }
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

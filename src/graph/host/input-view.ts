@@ -1,15 +1,16 @@
+import { errorText } from "../../utils/error-text.ts";
+import { discardTemporary, isAlreadyPublished } from "../../utils/atomic-publish.ts";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
   linkSync,
   mkdirSync,
   readFileSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-import type { AcceptedArtifact, AcceptedData } from "../domain/model.ts";
+import type { AcceptedArtifact, AcceptedData } from "../domain/accepted.ts";
 import { readResolvedArtifact, type ResolvedInput } from "../outcome/inputs.ts";
 import { artifactIdOf, digestOf, readArtifactById } from "../store/artifacts.ts";
 
@@ -707,31 +708,3 @@ function describeInputOf(refusal: InputDeliveryRefusal): string {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Whether a link failure means the name is already published. */
-function isAlreadyPublished(error: unknown): boolean {
-  return errorCodeOf(error) === "EEXIST";
-}
-
-/** The `code` of a system error, without assuming the value is one. */
-function errorCodeOf(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  const code: unknown = error.code;
-  return typeof code === "string" ? code : undefined;
-}
-
-/** Remove one publication's temporary file; nothing delivered ever names it. */
-function discardTemporary(path: string): void {
-  try {
-    unlinkSync(path);
-  } catch {
-    // The temporary is already gone; it was never readable as a delivered file.
-  }
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

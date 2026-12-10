@@ -1,15 +1,14 @@
-import type { AcceptedResult, GraphDefinition } from "../domain/model.ts";
+import type { GraphDeclarationV3 } from "../compiler/declaration-v3.ts";
+import type { CompiledPlan } from "../compiler/plan.ts";
 import type {
-  HostDispatchExecution,
-  HostExecutionConfirmation,
-  HostExecutionIdentity,
-  HostExecutionNotCreated,
-  HostExecutionRefusal,
-  HostExecutionRefusalKind,
-} from "../host/execution-index.ts";
-import type { HostInvocationOrigin } from "../host/invocation-origins.ts";
-import type { CredentialStoreIdentity } from "../outcome/credential-isolation.ts";
-import type { AcceptanceBatch, CommitResult } from "../ledger/types.ts";
+  CredentialStoreIdentity,
+  HostInvocationOrigin,
+  OutcomeExecutionIdentity,
+} from "../domain/identity.ts";
+import type { CommitResult } from "../ledger/types.ts";
+
+export type { GraphAcceptanceBatch, AcceptedResultRecord } from "../ledger/types.ts";
+export { ACCEPTED_DATA_MAX_BYTES } from "../domain/accepted.ts";
 
 /** The DAO the store addresses host bindings and credentials by. */
 export type StoreEffectKey = {
@@ -18,157 +17,136 @@ export type StoreEffectKey = {
   readonly attemptId: string;
 };
 
-// ── Accepted results ────────────────────────────────────────────────────────
-
-/**
- * The largest accepted-data body this store keeps, in UTF-8 bytes.
- *
- * It bounds the ENCODED `AcceptedData` envelope — the exact text the
- * `payload` column holds — because that is what a reader decodes and what a
- * downstream consumer is handed. An over-limit payload is REFUSED by name with
- * its actual size and this ceiling, never truncated into a smaller, dishonest
- * accepted value: the acceptance path turns it into a structured refusal before
- * anything is written, and the store's own encoder is the second line of
- * defence.
- *
- * DELIBERATELY BELOW `CONTRACT_DIGEST_MAX_BYTES` (1 MiB). The proposal digest
- * refuses a canonical body beyond its own bound, so a ceiling at or above that
- * bound would let the digest's truncation guard answer for a payload this rule
- * is supposed to name — the accepted-data rule must own its own range and say
- * what would actually be stored and delivered.
- */
-export const ACCEPTED_DATA_MAX_BYTES = 262_144;
-
-/**
- * The accepted business result of one settled attempt, as a durable row.
- *
- * It IS the domain's {@link AcceptedResult} plus the acceptance time, so a
- * reader of the row and a reader of the domain model see one shape, not two. At
- * most one row exists per `(graphId, attemptId)` — the same key that carries at
- * most one accepted event — and the row is written INSIDE the acceptance
- * transaction, so a result can never be readable for an attempt whose receipt
- * did not commit.
- */
-export type AcceptedResultRecord = AcceptedResult & {
-  /** Epoch milliseconds, supplied by the caller. */
-  readonly acceptedAt: number;
-};
-
-/**
- * One acceptance batch, extended with the accepted result the SAME transaction
- * commits.
- *
- * `AcceptanceBatch` (the port's shape) still describes the receipt, the event
- * and the pending effects; the result is the store's addition, because the port
- * predates the record. An `AcceptanceBatch` is therefore a valid
- * `GraphAcceptanceBatch` — no existing caller changes — and a caller that
- * holds the accepted payload hands it over here instead of opening a second
- * commit for it.
- */
-export interface GraphAcceptanceBatch extends AcceptanceBatch {
-  readonly acceptedResult?: AcceptedResultRecord;
-}
-
 // ── Graph definition ────────────────────────────────────────────────────────
 
+/** The immutable declaration and compiled plan of one logical graph. */
+export interface GraphDefinition {
+  readonly graphId: string;
+  readonly declaration: GraphDeclarationV3;
+  readonly declarationDigest: string;
+  readonly plan: CompiledPlan;
+}
+
 /**
- * The persisted projection of the domain's {@link GraphDefinition}: the
- * immutable definition content of one logical graph, as the store holds it.
- *
- * `declaration` and `plan` are the JSON bodies of the validated v3
- * declaration and the compiled plan (the store persists their text verbatim;
- * the shape of those objects is the compiler's, not the store's).
- * `declarationDigest` is the ADOPTION key: an unchanged re-declaration is the
- * same definition and is preserved; a changed one is refused, never written
- * over — the same rule the declaration path already enforces by name
- * (`declaration-changed`).
- *
- * ONE row per graph: the definition is content, and a changed content is a
- * different plan revision, not an edit of the stored one.
+ * The persisted projection of the domain's definition: the immutable definition
+ * content of one logical graph, as the store holds it.
  */
 export interface GraphDefinitionRecord {
   readonly graphId: string;
-  /** Content digest of the declaration — the adoption key. */
   readonly declarationDigest: string;
-  /** The compiled plan's own content-addressed revision. */
   readonly planRevision: string;
-  /** The validated v3 declaration, persisted as its JSON text. */
   readonly declaration: unknown;
-  /** The compiled plan (its persisted projection), as its JSON text. */
   readonly plan: unknown;
-  /** Epoch milliseconds, supplied by the caller. */
   readonly recordedAt: number;
 }
 
-/**
- * What writing one definition did.
- *
- * - `recorded` — no definition existed for the graph; the row was written.
- * - `preserved` — the SAME declaration digest and plan revision were already
- *   stored: nothing was written and the stored definition is returned (the B8
- *   "an unchanged declaration preserves it" rule).
- * - `changed` — the graph already names a definition with DIFFERENT content:
- *   nothing was written, and the stored definition is returned so the caller can
- *   refuse with the existing `declaration-changed` reason instead of silently
- *   replacing a plan a run may be executing.
- */
+/** What writing one definition did. */
 export type DefinitionWriteResult =
   | { readonly kind: "recorded" }
   | { readonly kind: "preserved"; readonly definition: GraphDefinitionRecord }
   | { readonly kind: "changed"; readonly definition: GraphDefinitionRecord };
 
-/** The domain shape one definition row hydrates. Names the alias for readers. */
+/** The domain shape one definition row hydrates. */
 export type StoreGraphDefinition = GraphDefinition;
 
-// ── Host records ────────────────────────────────────────────────────────────
+/** A cheap identity reading of one stored definition row. */
+export interface GraphDefinitionFingerprint {
+  readonly graphId: string;
+  readonly declarationDigest: string;
+  readonly planRevision: string;
+  /** SHA-256 over the raw declaration and plan JSON columns. */
+  readonly contentDigest: string;
+}
+
+// ── Host execution records (canonical declarations) ─────────────────────────
+
+/** The three states one dispatch effect can be in. */
+export type HostExecutionState = "pending" | "creating" | "created";
+
+export type HostExecutionRefusalKind =
+  | "stale-confirmation"
+  | "conflicting-execution"
+  | "unproven-failure";
+
+/** The last write one row refused, as the row keeps it. */
+export interface HostExecutionRefusal {
+  readonly kind: HostExecutionRefusalKind;
+  readonly ownerId: string;
+  readonly generation: number;
+  readonly executionId?: string;
+  readonly at: number;
+  readonly count: number;
+}
+
+/** The fields every registry row carries, whatever its state. */
+export interface HostDispatchExecutionBase {
+  readonly graphId: string;
+  readonly effectId: string;
+  readonly attemptId: string;
+  readonly ownerId: string;
+  readonly generation: number;
+  readonly releasedAt?: number;
+  readonly refused?: HostExecutionRefusal;
+  readonly claimedAt: number;
+  readonly updatedAt: number;
+}
 
 /**
- * One execution-binding row, as read back.
- *
- * ALIAS of the host registry's own record (the typed view of the
- * `host_dispatch_executions` row): the store persists it, the registry reads
- * it, and there is exactly one shape.
+ * One effect's registry row, as read back. `created` always names the
+ * execution; the other states never do.
  */
+export type HostDispatchExecution =
+  | (HostDispatchExecutionBase & {
+    readonly state: "created";
+    readonly execution: OutcomeExecutionIdentity;
+  })
+  | (HostDispatchExecutionBase & {
+    readonly state: "pending" | "creating";
+    readonly execution?: never;
+  });
+
+/** A delivery's proof that no execution was created for one effect. */
+export interface HostExecutionNotCreated {
+  readonly kind: "not-created";
+  readonly reason: string;
+}
+
+/** What recording one confirmation did. */
+export type HostExecutionConfirmation =
+  | { readonly kind: "confirmed"; readonly execution: OutcomeExecutionIdentity }
+  | { readonly kind: "replayed"; readonly execution: OutcomeExecutionIdentity }
+  | {
+    readonly kind: "conflict";
+    readonly recorded: OutcomeExecutionIdentity;
+    readonly reported: OutcomeExecutionIdentity;
+  }
+  | {
+    readonly kind: "fenced";
+    readonly reason: string;
+    readonly state: HostExecutionState;
+    readonly ownerId: string;
+    readonly generation: number;
+    readonly attemptedOwnerId: string;
+    readonly attemptedGeneration: number;
+  }
+  | { readonly kind: "absent" };
+
+/** One execution-binding row, as read back. */
 export type ExecutionBindingRecord = HostDispatchExecution;
 
 /** What the host's platform named the execution it started. */
-export type ExecutionIdentity = HostExecutionIdentity;
+export type ExecutionIdentity = OutcomeExecutionIdentity;
 
-/**
- * A delivery's PROOF that no execution was created for one effect (P2 item 4).
- *
- * ALIAS of the host registry's own proof shape: the host adapter mints it (a
- * synchronous delivery refusal, or the platform's execution query answering
- * `absent`) and every release statement this store owns REQUIRES it, so an
- * unproven failure cannot drop a create right even by mistake.
- */
 export type ExecutionNotCreated = HostExecutionNotCreated;
-
-/** What one conditional confirmation did (confirmed / replayed / fenced / ...). */
 export type ExecutionConfirmation = HostExecutionConfirmation;
-
-/** The kind of write one registry row refused (see ExecutionRefusal). */
 export type ExecutionRefusalKind = HostExecutionRefusalKind;
-
-/** The last refused write of one registry row. */
 export type ExecutionRefusal = HostExecutionRefusal;
 
-/**
- * The answer to "may THIS instance create the execution?".
- *
- * `held` is the explicit refusal the create-once rule needs: the effect is
- * owned by another claim or already exists, and this instance must not hand it
- * to the platform again.
- */
+/** The answer to "may THIS instance create the execution?". */
 export type ExecutionClaim =
   | {
     readonly kind: "claimed";
     readonly ownerId: string;
-    /**
-     * WHICH claim of that owner this is. The store mints it with the row and
-     * moves it on every ownership transition; a caller must present it on
-     * every later write, which is what fences a superseded claim out.
-     */
     readonly generation: number;
   }
   | { readonly kind: "held"; readonly row: ExecutionBindingRecord };
@@ -185,7 +163,7 @@ export interface RetainedCredential {
   readonly credential: string;
 }
 
-/** The declaring invocation of one graph. ALIAS of the host's record shape. */
+/** The declaring invocation of one graph. */
 export type InvocationOriginRecord = HostInvocationOrigin;
 
 /** Re-exported so a store reader names the ledger's verdict through one import. */

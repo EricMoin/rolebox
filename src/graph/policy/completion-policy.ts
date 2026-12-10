@@ -1,3 +1,5 @@
+import { compareText, hasExactKeys, isPlainRecord as isRecord, nonEmptyString } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { contractDigest } from "../contracts/contract-definition.ts";
 
 // ── The declaration ─────────────────────────────────────────────────────────
@@ -788,60 +790,3 @@ function mappingKey(mapping: CompletionPolicyMapping): string {
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────
-
-/**
- * Whether a value is a PLAIN, non-array record.
- *
- * Plainness is checked here rather than left to `contractDigest`: a class
- * instance with the right own fields would read as a declaration and then be
- * rejected by the canonical form, so the reader admits only values the digest
- * can represent.
- */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/** A non-empty string, or `undefined`. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/**
- * Whether a record's own enumerable keys are EXACTLY the given set.
- *
- * The strictness the declaration's content address depends on: a key the
- * reader does not copy would still be part of the digest, so admitting it
- * would let a declaration name content the resolver never saw.
- */
-function hasExactKeys(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  const own = Object.keys(record);
-  if (own.length !== keys.length) return false;
-  return keys.every((key) => own.includes(key));
-}
-
-/** UTF-16 code-unit order: locale-independent, so ids sort the same everywhere. */
-function compareText(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-/** The message of a thrown value, for a diagnostic that must not throw itself. */
-function errorText(error: unknown): string {
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const message = (error as { readonly message?: unknown }).message;
-    if (typeof message === "string") return message;
-  }
-  try {
-    return String(error);
-  } catch {
-    return "a thrown value that could not be described";
-  }
-}

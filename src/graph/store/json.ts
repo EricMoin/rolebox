@@ -1,8 +1,8 @@
 import { errorText } from "../../utils/error-text.ts";
 import { GraphStoreWriteError, type GraphStoreWriteProblem } from "./errors.ts";
 import { GRAPH_STATE_MAX_BYTES } from "../ledger/types.ts";
-import { ACCEPTED_DATA_MAX_BYTES } from "./records.ts";
-import type { AcceptedData } from "../domain/model.ts";
+import { ACCEPTED_DATA_MAX_BYTES, type AcceptedData } from "../domain/accepted.ts";
+export { acceptedDataBytes } from "../domain/accepted.ts";
 
 /** Encode one JSON body for its TEXT column, or refuse it by name. */
 export function encodeJsonBody(
@@ -109,21 +109,4 @@ export function encodeAcceptedData(
     );
   }
   return text;
-}
-
-/**
- * The stored size of one accepted-data envelope, in UTF-8 bytes, measured by
- * the SAME encoding the row uses.
- *
- * The acceptance path uses this to refuse an over-limit payload as STRUCTURED
- * data before any transaction is opened; the encoder above remains the store's
- * own gate. `undefined` means JSON cannot represent the value at all — a
- * different problem with its own named refusal, and not this rule's to report.
- */
-export function acceptedDataBytes(payload: AcceptedData): number | undefined {
-  try {
-    return Buffer.byteLength(JSON.stringify(payload), "utf8");
-  } catch {
-    return undefined;
-  }
 }

@@ -64,6 +64,8 @@ export class GraphApplication {
       outcomeArtifactRoot: options.artifactRoot ?? options.workspaceDir,
       onGraphDeclared: (graphId, sessionId, agent) =>
         this.host.startDeclaredGraph(graphId, { sessionId, agent }),
+      onAttemptSettled: (graphId, nodeId, attemptId) =>
+        this.host.releaseSettledAttempt(graphId, nodeId, attemptId),
     });
     this.notifications = options.notifications === undefined ? undefined : new GraphNotifications(options.storeRoot, options.notifications);
   }

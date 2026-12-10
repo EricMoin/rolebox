@@ -111,7 +111,27 @@ export interface HostCompletionBridgeOptions {
    * bearer channel as the only way to settle.
    */
   readonly executions?: HostCompletionExecutionSource;
+  /**
+   * Return the runtime lease to the host once this settlement is finished.
+   * Omitted by a caller that owns its runtime directly (the bridge's tests).
+   */
+  readonly releaseRuntime?: (runtime: HostCompletionRuntime) => void;
+  /**
+   * Release per-attempt host resources after the runtime ACCEPTED the
+   * settlement. Omitted by a caller that owns those resources elsewhere.
+   */
+  readonly onAttemptSettled?: (binding: HostAttemptBinding) => void;
+  /**
+   * Upper bound for this process's binding cache; defaults to
+   * {@link HOST_COMPLETION_BINDING_CACHE_LIMIT}. A durable host re-reads a
+   * pruned binding from its execution record; a memory host's map is its own
+   * record, so pruning is a last-resort bound on replay retention.
+   */
+  readonly maxBindings?: number;
 }
+
+/** Default per-graph completion-binding cache bound. */
+export const HOST_COMPLETION_BINDING_CACHE_LIMIT = 2048;
 
 // ── The report ──────────────────────────────────────────────────────────────
 
@@ -216,6 +236,9 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
   private readonly durableBindings: HostCompletionBindingSource | undefined;
   /** The host's confirmed executions, read to authenticate a completion. */
   private readonly executions: HostCompletionExecutionSource | undefined;
+  private readonly releaseRuntime: ((runtime: HostCompletionRuntime) => void) | undefined;
+  private readonly onAttemptSettled: ((binding: HostAttemptBinding) => void) | undefined;
+  private readonly maxBindings: number;
 
   constructor(options: HostCompletionBridgeOptions) {
     this.runtime = options.runtime;
@@ -223,6 +246,9 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
     this.clock = options.clock ?? (() => Date.now());
     this.durableBindings = options.bindings;
     this.executions = options.executions;
+    this.releaseRuntime = options.releaseRuntime;
+    this.onAttemptSettled = options.onAttemptSettled;
+    this.maxBindings = Math.max(1, options.maxBindings ?? HOST_COMPLETION_BINDING_CACHE_LIMIT);
   }
 
   /**
@@ -231,7 +257,14 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
    * without parsing the attempt id.
    */
   bind(binding: HostAttemptBinding): void {
-    this.bindings.set(attemptCacheKeyOf(binding), binding);
+    const key = attemptCacheKeyOf(binding);
+    this.bindings.delete(key);
+    while (this.bindings.size >= this.maxBindings) {
+      const oldest = this.bindings.keys().next().value;
+      if (oldest === undefined) break;
+      this.bindings.delete(oldest);
+    }
+    this.bindings.set(key, binding);
   }
 
   /**
@@ -321,6 +354,7 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
     const runtime = await (typeof this.runtime === "function"
       ? this.runtime()
       : this.runtime);
+    try {
     // THE HOST'S OWN FACT IS TRIED FIRST (P2 items 6/7, §3.3): a completion the
     // host can authenticate from its durable execution record is settled
     // WITHOUT the worker's bearer value, which is the only way a completion
@@ -336,12 +370,7 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
         }),
         this.clock(),
       );
-      return Object.freeze({
-        kind: "settled" as const,
-        attemptId: binding.attemptId,
-        nodeId: binding.nodeId,
-        settlement: reportSettlement(settlement),
-      });
+      return this.settledReport(binding, settlement);
     }
     const credential = this.credentials.resolve({
       graphId: binding.graphId,
@@ -369,11 +398,26 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
       }),
       this.clock(),
     );
+    return this.settledReport(binding, settlement);
+    } finally {
+      this.releaseRuntime?.(runtime);
+    }
+  }
+
+  /** Project one settlement and release host resources once it was accepted. */
+  private settledReport(
+    binding: HostAttemptBinding,
+    settlement: OutcomeNaturalSettlementResult,
+  ): HostCompletionReport {
+    const projection = reportSettlement(settlement);
+    if (projection.kind === "accepted") {
+      this.onAttemptSettled?.(binding);
+    }
     return Object.freeze({
       kind: "settled" as const,
       attemptId: binding.attemptId,
       nodeId: binding.nodeId,
-      settlement: reportSettlement(settlement),
+      settlement: projection,
     });
   }
 
@@ -507,4 +551,3 @@ function reportSettlement(
       });
   }
 }
-

@@ -3,11 +3,26 @@ import { randomUUID } from "node:crypto";
 import { logEvent, withLogScope } from "../../log/index.ts";
 import type {
   OutcomeDispatchEffectKey,
-  OutcomeExecutionIdentity,
   OutcomeExecutionLookup,
 } from "../outcome/dispatch-effects.ts";
 import { GraphStore } from "../store/graph-store.ts";
 import { GRAPH_STORE_TABLES } from "../store/schema.ts";
+import type { OutcomeExecutionIdentity } from "../domain/identity.ts";
+import type {
+  HostDispatchExecution,
+  HostExecutionConfirmation,
+  HostExecutionNotCreated,
+  HostExecutionState,
+} from "../store/records.ts";
+export type {
+  HostDispatchExecution,
+  HostDispatchExecutionBase,
+  HostExecutionConfirmation,
+  HostExecutionNotCreated,
+  HostExecutionRefusal,
+  HostExecutionRefusalKind,
+  HostExecutionState,
+} from "../store/records.ts";
 
 // ── Options and record shapes ───────────────────────────────────────────────
 
@@ -24,9 +39,6 @@ export type HostExecutionIndexDurability =
    */
   | "memory";
 
-/** The three states one dispatch effect can be in. */
-export type HostExecutionState = "pending" | "creating" | "created";
-
 /**
  * What the HOST's platform named the execution it started.
  *
@@ -39,108 +51,6 @@ export type HostExecutionState = "pending" | "creating" | "created";
  */
 export type HostExecutionIdentity = OutcomeExecutionIdentity;
 
-/** What one registry row refused to do, and who asked. */
-export type HostExecutionRefusalKind =
-  /** A confirmation that did not come from the row's current claim. */
-  | "stale-confirmation"
-  /** A confirmation naming a DIFFERENT execution than the one recorded. */
-  | "conflicting-execution"
-  /** A delivery failure that proved nothing about whether an execution exists. */
-  | "unproven-failure";
-
-/**
- * The last write one row refused, as the row keeps it.
- *
- * Durable and bounded: the kind, the `(ownerId, generation)` that asked, the
- * execution the write named (when it named one), when it was refused and how
- * many times this row has refused a write. Deliberately no free-form text: the
- * refusal must be diagnosable without becoming a channel for host error strings
- * (which may echo the request they were given).
- */
-export interface HostExecutionRefusal {
-  readonly kind: HostExecutionRefusalKind;
-  /** The owner whose write was refused. */
-  readonly ownerId: string;
-  /** The generation it presented; 0 when it held no claim at all. */
-  readonly generation: number;
-  /** The execution id the refused write tried to bind, when it named one. */
-  readonly executionId?: string;
-  /** Epoch milliseconds of the refusal. */
-  readonly at: number;
-  /** How many writes this row has refused, including this one. */
-  readonly count: number;
-}
-
-/** The fields every registry row carries, whatever its state. */
-export interface HostDispatchExecutionBase {
-  readonly graphId: string;
-  readonly effectId: string;
-  readonly attemptId: string;
-  /** The host instance that held (or holds) the create right. */
-  readonly ownerId: string;
-  /**
-   * WHICH CLAIM of that owner this row belongs to (see the module header). Every
-   * conditional write names it; a write that names anything else is refused and
-   * recorded rather than applied.
-   */
-  readonly generation: number;
-  /**
-   * When this row's claim was released after a PROVEN not-created, if it was.
-   * A released row is `pending` and answers `absent` to every reader — nothing
-   * was created and no live claim stands — while keeping its generation, which
-   * is what fences a late confirmation from the claim that was released.
-   */
-  readonly releasedAt?: number;
-  /** The last write this row refused, or `undefined` when it refused none. */
-  readonly refused?: HostExecutionRefusal;
-  readonly claimedAt: number;
-  readonly updatedAt: number;
-}
-
-/**
- * One effect's registry row, as read back.
- *
- * THE STATE CARRIES THE PAYLOAD, so a reader never re-checks the store's own
- * invariant. The DDL relates the two columns with
- * `CHECK ((state = 'created') = (execution_id IS NOT NULL))`, the INSERT writes
- * only `pending` with a NULL execution id, and the one UPDATE that writes
- * `state = 'created'` binds `execution_id` in the same statement — so a
- * `created` row ALWAYS names the execution it records, and a `pending` or
- * `creating` row never does. `GraphStore.readExecution` refuses a row that
- * contradicts its state rather than returning a record this union cannot
- * describe, which is what lets a reader drop its own `execution !== undefined`
- * fallback.
- */
-export type HostDispatchExecution =
-  | (HostDispatchExecutionBase & {
-    readonly state: "created";
-    /** The confirmed host execution this row records. */
-    readonly execution: HostExecutionIdentity;
-  })
-  | (HostDispatchExecutionBase & {
-    readonly state: "pending" | "creating";
-    /**
-     * ABSENT on this arm by the store's own CHECK: only a `created` row names
-     * an execution, so a row that carries one is refused, never read as this
-     * arm with the name silently dropped.
-     */
-    readonly execution?: never;
-  });
-
-/**
- * A delivery's PROOF that no execution was created for one effect.
- *
- * The one value that may release the create right (P2 item 4). It has exactly
- * two producers: the synchronous delivery refusal (the seam's contract is that
- * a delivery throws only BEFORE handing the request to the platform) and the
- * platform's own execution query answering `absent`. An asynchronous rejection
- * or a timeout produces none — the failure is reported and the claim is kept.
- */
-export interface HostExecutionNotCreated {
-  readonly kind: "not-created";
-  /** Why the caller can prove it; host-authored text, never a credential. */
-  readonly reason: string;
-}
 
 /** Mint one not-created proof. */
 export function hostExecutionNotCreated(reason: string): HostExecutionNotCreated {
@@ -152,41 +62,6 @@ export function hostExecutionNotCreated(reason: string): HostExecutionNotCreated
   }
   return Object.freeze({ kind: "not-created" as const, reason });
 }
-
-/**
- * What recording one confirmation did.
- *
- * - `confirmed` — the row was `creating`, the presented claim is the row's
- *   current one, and it is now `created` with the platform's execution id;
- * - `replayed` — the row was already `created` with the SAME execution id and
- *   the presented claim is current: an idempotent re-report, nothing written;
- * - `conflict` — the row is `created` with a DIFFERENT execution id. Two
- *   executions for one stable effect id is exactly what the registry exists to
- *   prevent, so it is REPORTED (and recorded) rather than overwritten;
- * - `fenced` — the presented claim is not the row's current claim, or the row
- *   was not `creating`. Nothing was written; the refusal is recorded on the row;
- * - `absent` — this host holds no row for the effect. Nothing was written and
- *   nothing recorded: there is no row to record it on.
- */
-export type HostExecutionConfirmation =
-  | { readonly kind: "confirmed"; readonly execution: HostExecutionIdentity }
-  | { readonly kind: "replayed"; readonly execution: HostExecutionIdentity }
-  | {
-    readonly kind: "conflict";
-    readonly recorded: HostExecutionIdentity;
-    readonly reported: HostExecutionIdentity;
-  }
-  | {
-    readonly kind: "fenced";
-    /** Host-authored: which claim the row carries versus which one asked. */
-    readonly reason: string;
-    readonly state: HostExecutionState;
-    readonly ownerId: string;
-    readonly generation: number;
-    readonly attemptedOwnerId: string;
-    readonly attemptedGeneration: number;
-  }
-  | { readonly kind: "absent" };
 
 /**
  * The claim one caller OBSERVED, as a release or a report names it.
@@ -271,6 +146,9 @@ export const HOST_EXECUTION_CLAIM_LEASE_MS = 60_000;
  */
 const NO_CLAIM_GENERATION = 0;
 
+/** Upper bound for this process's claim-token cache. */
+const CLAIM_CACHE_LIMIT = 4096;
+
 // ── The registry ────────────────────────────────────────────────────────────
 
 /**
@@ -333,7 +211,14 @@ export class HostExecutionIndex {
       this.leaseMs,
     );
     if (outcome.kind === "held") return heldClaim(outcome.row);
-    this.claims.set(executionCacheKeyOf(effect), outcome.generation);
+    const key = executionCacheKeyOf(effect);
+    this.claims.delete(key);
+    this.claims.set(key, outcome.generation);
+    while (this.claims.size > CLAIM_CACHE_LIMIT) {
+      const oldest = this.claims.keys().next().value;
+      if (oldest === undefined) break;
+      this.claims.delete(oldest);
+    }
     return Object.freeze({
       kind: "claimed" as const,
       ownerId: outcome.ownerId,
@@ -371,6 +256,14 @@ export class HostExecutionIndex {
     // from here is refused rather than applied to somebody else's row.
     if (!marked) this.claims.delete(key);
     return marked;
+  }
+
+  /**
+   * Drop this process's claim token for one effect once the attempt it belongs
+   * to can never be confirmed again (settled, stopped or superseded).
+   */
+  forget(effect: OutcomeDispatchEffectKey): void {
+    this.claims.delete(executionCacheKeyOf(effect));
   }
 
   /**
@@ -577,8 +470,14 @@ export class HostExecutionIndex {
     return this.store.countExecutions();
   }
 
+  /** How many in-process claim tokens this index still holds. Diagnostic count. */
+  get claimCount(): number {
+    return this.claims.size;
+  }
+
   /** Close the underlying store connection. Idempotent. */
   close(): void {
+    this.claims.clear();
     this.store.close();
   }
 }

@@ -1,5 +1,15 @@
 import { z } from "zod";
-import { isWorkerTaskTool, workerPresentationTools, type WorkerToolPresentation } from "../domain/worker-tools.ts";
+import {
+  GRAPH_TOOL_NAMES,
+  WORKER_DELEGATION_GRAPH_TOOLS,
+  isGraphToolName,
+  isWorkerTaskTool,
+  workerPresentationTools,
+  type GraphToolName,
+  type WorkerToolPresentation,
+} from "../domain/worker-tools.ts";
+export { GRAPH_TOOL_NAMES, isGraphToolName, WORKER_DELEGATION_GRAPH_TOOLS } from "../domain/worker-tools.ts";
+export type { GraphToolName } from "../domain/worker-tools.ts";
 
 import type { CanonicalToolDef, CanonicalToolContext } from "../../platform/types.ts";
 import { readAppliedControl } from "../control/contracts.ts";
@@ -12,7 +22,7 @@ import {
   hostInvocationIdentity, type HostInvocationHolder,
   type HostWorkerSessionHolder
 } from "./identity.ts";
-import type { OutcomeHost, OutcomeHostOptions, OutcomeCancelDeliveryReport } from "./outcome-host.ts";
+import type { OutcomeCancelDeliveryReport } from "./cancel-types.ts";
 // ── Tool attribution ────────────────────────────────────────────────────────
 
 /**
@@ -34,24 +44,12 @@ export const WORKER_GRANTED_GRAPH_TOOLS: readonly GraphToolName[] = Object.freez
 ]);
 
 /**
- * Additional graph tools granted only to workers whose role owns private direct subagents
- * and permits delegation. Every read/control entry remains scoped to graphs declared by
- * the worker's own session; parent and sibling graphs stay inaccessible.
- */
-export const WORKER_DELEGATION_GRAPH_TOOLS: readonly GraphToolName[] = Object.freeze([
-  "graph_declare",
-  "graph_wait",
-  "graph_status",
-  "graph_control",
-]);
-
-/**
  * What the host bound one SESSION as: the worker of a dispatched attempt.
  *
  * Every field is a host fact — the platform named the execution
- * ({@link OutcomeHost.confirmExecution}) or the durable execution row carries
+ * (the host execution confirmation) or the durable execution row carries
  * it — and the session is derived from that execution by the platform-specific
- * {@link OutcomeHostOptions.workerSessionOf}. Nothing here comes from the
+ * the host's workerSessionOf option. Nothing here comes from the
  * caller of a tool.
  */
 export interface OutcomeWorkerPrincipal {
@@ -130,54 +128,6 @@ export const GRAPH_TOOL_NAME_PREFIX = "graph_" as const;
  */
 export function isGraphFaceToolName(toolName: string): boolean {
   return toolName.startsWith(GRAPH_TOOL_NAME_PREFIX);
-}
-
-/**
- * THE CLOSED VOCABULARY of graph face tool names: the ONE list every face that
- * grants, exposes or judges a graph tool is written against.
- *
- * Each face used to spell its own membership as a bare string literal, so
- * `includes`/`has` accepted any string: a renamed or newly added tool changed
- * no face's compile, and the in-process boundary, the remote worker channel and
- * the dsh execution guard could disagree silently. Deriving
- * {@link GraphToolName} from this list makes each face's membership a fact the
- * compiler checks, and {@link isGraphToolName} is the one runtime narrowing a
- * face uses to ask whether a name it only knows as a `string` belongs to the
- * namespace at all.
- *
- * THIS IS THE SHIPPED SURFACE, NOT ONE FACE'S GRANT. A face that grants fewer
- * names than the vocabulary (a dispatched worker's baseline) keeps its own list
- * of them, typed by this union.
- */
-export const GRAPH_TOOL_NAMES = Object.freeze([
-  /** The declaration ingress: build and persist a declared graph. */
-  "graph_declare",
-  /** The delivery channel every dispatched worker holds. */
-  "graph_submit_outcome",
-  /** The authoritative store's inventory. */
-  "graph_audit",
-  /** The authoritative store's status query. */
-  "graph_status",
-  "graph_wait",
-  /** The trusted lifecycle control entry. */
-  "graph_control",
-  "graph_worker_tools",
-  "graph_worker_code",
-] as const);
-
-/** One tool name in the graph face's closed vocabulary. */
-export type GraphToolName = (typeof GRAPH_TOOL_NAMES)[number];
-
-/**
- * Whether ONE caller-supplied string is a graph face tool name.
- *
- * The narrowing every face uses before it looks a name up in its own typed
- * membership: a bare `string` is not assignable to {@link GraphToolName}, so an
- * unchecked `includes`/`has` call is exactly what the compiler now refuses. A
- * NAME TEST, not a lookup — it answers for a name no tool definition exists for.
- */
-export function isGraphToolName(toolName: string): toolName is GraphToolName {
-  return GRAPH_TOOL_NAMES.some((name) => name === toolName);
 }
 
 /** Match host authorization or broker allow-lists without exposing orchestration tools. */
@@ -296,7 +246,7 @@ export interface OutcomeToolAttribution {
   /**
    * The holder for the session THIS call arrives from — the worker side of the
    * identity model. Moved with the invocation holder from the same platform
-   * context, and read by {@link OutcomeHost.workerIdentity} SYNCHRONOUSLY: the
+   * context, and read by the host worker identity capability SYNCHRONOUSLY: the
    * submission ingress captures the answer in the call's own prologue (before
    * its first await) and corroborates it with the session the tool face threads
    * from the same context. Omitting it leaves the declared worker binding
@@ -389,7 +339,11 @@ export function reportControlContinuation(graphId: string, result: OutcomeResume
  */
 export function withCancelDelivery<Tools extends Record<string, CanonicalToolDef>>(
   tools: Tools,
-  host: OutcomeHost,
+  host: {
+    deliverCancelIntents(graphId: string): Promise<OutcomeCancelDeliveryReport>;
+    continueAfterControl(graphId: string): Promise<void>;
+    releaseControlTerminatedAttempts(graphId: string): Promise<void>;
+  },
 ): Tools {
   const control = tools["graph_control"];
   if (control === undefined) return tools;
@@ -408,6 +362,7 @@ export function withCancelDelivery<Tools extends Record<string, CanonicalToolDef
         const applied = readAppliedControl(requestedGraphIdOf(args), result);
         if (applied !== undefined) {
           try {
+            await host.releaseControlTerminatedAttempts(applied.graphId);
             reportCancelDelivery(await host.deliverCancelIntents(applied.graphId));
             // ONLY A RETRY LEAVES WORK TO HAND OVER: the effects it just wrote (a
             // superseded attempt's successor) or the order to mint a new run.
@@ -606,4 +561,3 @@ function withInvocation<Args extends z.ZodRawShape>(
     },
   };
 }
-

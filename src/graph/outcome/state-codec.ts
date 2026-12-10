@@ -1,3 +1,4 @@
+import { describeValue, isRecord } from "../domain/reading.ts";
 import type {
   CompiledNode,
   CompiledPlan,
@@ -1356,18 +1357,4 @@ export function stateRecordOf(
     body: state,
     updatedAt,
   });
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function describeValue(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
 }

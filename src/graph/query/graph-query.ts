@@ -5,6 +5,25 @@ import type { GraphStore } from "../store/graph-store.ts";
 import { loadGraphStoreSync } from "../store/load.ts";
 import { errorText } from "../../utils/error-text.ts";
 
+/**
+ * Compare attempt ids by their numeric `#N` ordinal.
+ *
+ * Ids that do not carry an ordinal sort after ordinary attempts by their text,
+ * so a malformed row can never turn the ordering into a NaN comparator.
+ */
+export function compareAttemptIds(a: string, b: string): number {
+  const ordinal = (value: string): number | undefined => {
+    const match = /^.*#([0-9]+)$/.exec(value);
+    return match === null ? undefined : Number(match[1]);
+  };
+  const left = ordinal(a);
+  const right = ordinal(b);
+  if (left !== undefined && right !== undefined && left !== right) return left - right;
+  if (left === undefined && right !== undefined) return 1;
+  if (left !== undefined && right === undefined) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Read inside the caller's snapshot so definition, attempts and results agree. */
 export function readGraphView(store: GraphStore, graphId: string) {
   const row = store.readDefinition(graphId);
@@ -19,7 +38,7 @@ export function readGraphView(store: GraphStore, graphId: string) {
     const record = store.readGraphStateOf(graphId, run.runId);
     const state = record === undefined ? undefined : readOutcomeGraphState(record, plan);
     const control = store.readRunControlOf(graphId, run.runId);
-    const attempts = store.budget.reservationsOf(graphId, run.runId).slice().sort((a, b) => a.reservedAt - b.reservedAt || Number(a.attemptId.slice(a.attemptId.lastIndexOf("#") + 1)) - Number(b.attemptId.slice(b.attemptId.lastIndexOf("#") + 1))).map((reservation) => ({
+    const attempts = store.budget.reservationsOf(graphId, run.runId).slice().sort((a, b) => a.reservedAt - b.reservedAt || compareAttemptIds(a.attemptId, b.attemptId)).map((reservation) => ({
       nodeId: reservation.nodeId,
       attemptId: reservation.attemptId,
       effectId: reservation.effectId,
@@ -110,7 +129,7 @@ export function queryGraphs(storeDirectory: string, sessionId?: string): GraphQu
   if (loaded.kind !== "valid") return { graphs: [], refused: [], blocked: sessionId ? "Graph store unavailable for this session" : describeStoreVerdict(loaded) };
   const store = loaded.value;
   try {
-    return store.transaction(() => {
+    return store.readOnlySnapshot(() => {
       const graphs: GraphView[] = [];
       const refused: { graphId: string; reason: string }[] = [];
       for (const graphId of store.definitionGraphIds()) {

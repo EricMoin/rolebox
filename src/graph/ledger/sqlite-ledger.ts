@@ -13,6 +13,7 @@ import {
   GRAPH_STORE_LEDGER_TABLES,
   GRAPH_STORE_TABLES,
 } from "../store/schema.ts";
+import type { GraphDefinitionFingerprint } from "../store/records.ts";
 import {
   LEDGER_FORMAT_VERSION,
   type AcceptanceBatch,
@@ -235,6 +236,11 @@ export class SqliteAcceptanceLedger implements AcceptanceLedger {
   /** The file this ledger's store owns. */
   get filePath(): string {
     return this.store.path;
+  }
+
+  /** A cheap identity reading of one stored definition row. */
+  readDefinitionFingerprint(graphId: string): GraphDefinitionFingerprint | undefined {
+    return this.store.readDefinitionFingerprint(graphId);
   }
 
   /**

@@ -2,28 +2,20 @@ import { errorText } from "../../utils/error-text.ts";
 import { OutcomeRuntimeBudget } from "./runtime-budget.ts";
 import { completionCapabilityRefusal, protocolCapabilityRefusal } from "./runtime-capabilities.ts";
 import {
-  approvalBlockRefusal,
   controlStopRefusal,
-  controlledInFlightRefusals,
   inputRefusalOf,
   ledgerReadRefusal,
   readRuntimeClock,
-  refusalForStoppingDecision,
   refused,
   runControl,
   stateRefusal,
-  stoppedInFlightRefusals,
-  stoppingDecisionOf,
   toRuntimeRefusal,
 } from "./runtime-refusals.ts";
 import { OutcomeDispatchRecovery } from "./runtime-recovery.ts";
-import { resolveSettlementIdentity } from "./settlement-identity.ts";
 import {
   ReexecutionRacedError,
   armedReading,
-  rawRunPositionOf,
   readHostCompletionFact,
-  reexecutionRunIdentityOf,
   runIdentityOf,
   type OutcomeReading,
   type SettlementSource,
@@ -72,48 +64,33 @@ export type {
   HostCompletionFact,
 } from "./runtime-contract.ts";
 
-import { declaredNodeTools, declaredNodeToolPresentation, type CompiledPlan } from "../compiler/plan.ts";
+import type { CompiledPlan } from "../compiler/plan.ts";
 import type {
   AcceptanceLedger,
-  AcceptanceLedgerTx,
   GraphStateRecord,
-  PendingEffectRecord, RunControlRecord
+  PendingEffectRecord
 } from "../ledger/types.ts";
 import type { ExecutionProtocolRegistry } from "../protocol/execution-protocol.ts";
 import {
   bindingOf,
   commitSubmission,
-  isAcceptedValidation,
   validateSubmission,
-  type AcceptedDecision,
-  type AcceptanceDecision,
   type AcceptanceJoin,
-  type AcceptanceJoinResult,
-  type SubmissionRefusal, type SubmissionResult
+  type SubmissionResult
 } from "./acceptance.ts";
 import {
-  CURRENT_OUTCOME_STATE_BODY,
-  OutcomeAdvanceRefusedError,
   OutcomeStateError,
-  advanceOutcomeGraph,
-  describeOutcomeStop,
   entryNodesOf,
   readOutcomeGraphState,
-  stateRecordOf,
   type OutcomeAdvance,
-  type OutcomeGraphPhase,
-  type OutcomeGraphState,
-  type OutcomeNodeState
+  type OutcomeGraphState
 } from "./graph-state.ts";
 import {
   projectProgress,
-  type OutcomeLoopProgress,
   type ProgressProjection
 } from "./progress.ts";
 import {
   RUNTIME_ATTEMPT_CREDENTIAL_SOURCE,
-  attemptCredentialBinding,
-  attemptCredentialDigest,
   mintAttemptCredential,
   type AttemptCredentialSource,
 } from "./attempt-credential.ts";
@@ -128,35 +105,27 @@ import {
   readCurrentHostIdentity,
   type HostIdentityCapability,
   type HostIdentityReading,
-  type HostInvocationIdentity,
 } from "./host-identity.ts";
 import {
-  blockingReexecutionEffectsOf,
-  dispatchEffectIdOf,
   normalizeOutcomeDispatch,
   type NormalizedOutcomeDispatch,
-  type OutcomeDispatchEffectKey,
   type OutcomeDispatchRequest,
 } from "./dispatch-effects.ts";
 import type { CompletionPolicyRegistry } from "../policy/completion-policy.ts";
-import {
-  acceptedResultReaderOf,
-  assembleDownstreamInput,
-  type DownstreamInputRefusal,
-  type JustAcceptedResult,
-} from "./inputs.ts";
 import { proposalDigest, readOutcomeProposal } from "./proposal.ts";
 import {
   naturalCompletionAuthorityOf,
   naturalCompletionProposalOf,
   naturalCompletionSettlementOf,
-  readNaturalCompletionDelivery
+  readNaturalCompletionDelivery,
+  type NaturalCompletionSettlement
 } from "./natural-completion.ts";
 import {
   hostDerivedProposalOf,
   hostDerivedSettlementOf,
   readHostDerivedCompletionFact
 } from "./host-derived.ts";
+import type { HostDerivedSettlement } from "./host-derived.ts";
 import type { ExecutionIdentity, ValidatorRegistry } from "./validators.ts";
 
 // ── The dispatch seam ───────────────────────────────────────────────────────
@@ -176,178 +145,44 @@ export type {
   OutcomeExecutionLookup,
 } from "./dispatch-effects.ts";
 
-/**
- * The run was refused because a dispatch could not be CLAIMED (P3 item 3).
- *
- * WHY A THROW AND NOT A VERDICT. It is raised from INSIDE the transaction that
- * arms an attempt — `start`'s first snapshot, `reexecute`'s successor run and
- * the acceptance that arms a successor node — so the whole transaction rolls
- * back: no attempt, no state change, no dispatch effect and no credential record
- * survives for a dispatch the budget did not authorize. The caller catches it
- * and answers with the SAME named refusal the store's verdict carries
- * (`budget-exhausted`), so a refusal at the claim and a refusal reported by the
- * store are indistinguishable to the caller.
- */
-class DispatchBudgetExhaustedError extends Error {
-  readonly refusal: OutcomeRuntimeRefusal;
-
-  constructor(refusal: OutcomeRuntimeRefusal) {
-    super(refusal.message);
-    this.name = "DispatchBudgetExhaustedError";
-    this.refusal = refusal;
-  }
-}
-
-/**
- * A dispatch this transaction would have armed has an UNRESOLVABLE input, so the
- * transaction writes nothing at all (D6).
- *
- * WHY A THROW AND NOT A BLOCKED NODE. This is the FIRST-dispatch path: a run
- * whose entry node cannot be given what it declared has nothing to start from,
- * and committing a state that records an attempt nobody may run would be worse
- * than refusing the start. The caller catches it and answers with the named
- * refusals the assembly produced — one per offending input.
- *
- * On the SUCCESSOR path the same refusal does NOT throw: the acceptance is a
- * decision about the producing node and stands, while the successor is left
- * un-armed with its refusals recorded on its own state entry.
- */
-class DispatchInputBlockedError extends Error {
-  readonly refusals: readonly DownstreamInputRefusal[];
-
-  constructor(refusals: readonly DownstreamInputRefusal[]) {
-    super(
-      "outcome-runtime: a dispatch was not armed because its declared inputs could " +
-      "not be resolved (" +
-      refusals.map((refusal) => refusal.code).join(", ") +
-      ")",
-    );
-    this.name = "DispatchInputBlockedError";
-    this.refusals = refusals;
-  }
-}
-
-/** What the join reduced inside the acceptance transaction. */
-interface JoinedReduction {
-  readonly result: AcceptanceJoinResult;
-  readonly advance?: OutcomeAdvance;
-}
-
-/**
- * The run was STOPPED BY A TRUSTED CONTROL COMMAND while this submission was
- * between its two control checks (P3 item 1).
- *
- * WHY A THROW AND NOT A VERDICT. It is raised from INSIDE the acceptance
- * transaction, so it rolls the whole transaction back — the acceptance, the
- * graph state the join reduced and every host record the reducer's credential
- * mint wrote in the same boundary — leaving nothing that could be read as a
- * settlement of a controlled run. The caller catches it below and answers with
- * the SAME named refusal the pre-transaction check produces
- * ({@link OutcomeGraphRuntime.controlStopRefusal}: `control-stopped`), so a
- * command that commits before the gates and one that commits during them are
- * indistinguishable to the caller.
- */
-class ControlStoppedError extends Error {
-  readonly control: RunControlRecord;
-
-  constructor(control: RunControlRecord) {
-    super(
-      "outcome-runtime: graph " +
-      JSON.stringify(control.graphId) +
-      " was stopped by the trusted control command " +
-      JSON.stringify(control.command) +
-      " while this settlement was in flight",
-    );
-    this.name = "ControlStoppedError";
-    this.control = control;
-  }
-}
-
-class StartGuardRefusedError extends Error {
-  readonly refusal: OutcomeRuntimeRefusal;
-
-  constructor(refusal: OutcomeRuntimeRefusal) {
-    super(refusal.message);
-    this.name = "StartGuardRefusedError";
-    this.refusal = refusal;
-  }
-}
-
-export interface OutcomeStartGuardOptions {
-  /**
-   * Synchronous invariant evaluated inside the write transaction (`BEGIN IMMEDIATE`)
-   * immediately before minting a first run or re-execution successor run.
-   * Returning a refusal rolls the transaction back without mutating the ledger.
-   */
-  readonly beforeStartInTransaction?: (tx: AcceptanceLedgerTx) => OutcomeRuntimeRefusal | undefined;
-}
-
-/** Resolve the node restriction on every dispatch path, including recovery, from the executing plan. */
-function withDeclaredNodeTools(
-  dispatch: NormalizedOutcomeDispatch | undefined,
-  plan: CompiledPlan,
-): NormalizedOutcomeDispatch | undefined {
-  if (dispatch === undefined) return undefined;
-  return Object.freeze({
-    create: (request: OutcomeDispatchRequest, effect: OutcomeDispatchEffectKey) => {
-      const declaredTools = declaredNodeTools(plan, request.nodeId);
-      const toolPresentation = declaredNodeToolPresentation(plan, request.nodeId);
-      dispatch.create(
-        declaredTools === undefined && toolPresentation === undefined ? request : Object.freeze({
-          ...request,
-          ...(declaredTools === undefined ? {} : { declaredTools }),
-          ...(toolPresentation === undefined ? {} : { toolPresentation }),
-        }),
-        effect,
-      );
-    },
-    lookup: (effect: OutcomeDispatchEffectKey) => dispatch.lookup(effect),
-  });
-}
-
-/**
- * The decision a REPLAYED receipt answers with.
- *
- * A repeated submission's gates are re-evaluated, but a replay writes nothing:
- * the PERSISTED receipt is the decision, so it selects the ARM while this
- * call's evidence fields stay attached (`requirements` records what this
- * delivery's gates answered, which nothing persisted). The arm is CONSTRUCTED,
- * one literal `kind` per branch — never spread from a computed kind — so the
- * arm each answer carries is the one its own `kind` names.
- */
-function replayedDecision(
-  evaluated: AcceptanceDecision,
-  recorded: AcceptanceDecision["kind"],
-): AcceptanceDecision {
-  const fields = {
-    identity: evaluated.identity,
-    planRevision: evaluated.planRevision,
-    proposalDigest: evaluated.proposalDigest,
-    nodeId: evaluated.nodeId,
-    outcomeId: evaluated.outcomeId,
-    requirements: evaluated.requirements,
-  };
-  return recorded === "accepted"
-    ? Object.freeze({ kind: "accepted" as const, ...fields })
-    : Object.freeze({ kind: "rejected" as const, ...fields });
-}
-
-/**
- * Whether one effect reading answered the inventory rather than a refusal.
- *
- * `OutcomeDispatchRecovery.unsettledEffectReading` still answers the legacy
- * `records | refusal` union, whose type belongs to the recovery owner, so the
- * runtime reads it through this ONE declared guard: a record list IS an array,
- * which no refusal this build produces ever is. That is the value's own nature
- * rather than a field the refusal happens to declare, and the predicate makes
- * both arms explicit — every caller then narrows the {@link OutcomeReading} it
- * produces on `.kind`.
- */
-function isEffectInventory(
-  reading: readonly PendingEffectRecord[] | OutcomeRuntimeRefusal,
-): reading is readonly PendingEffectRecord[] {
-  return Array.isArray(reading);
-}
+import {
+  DispatchBudgetExhaustedError,
+  DispatchInputBlockedError,
+  ControlStoppedError,
+  StartGuardRefusedError,
+  withDeclaredNodeTools,
+  isEffectInventory,
+  OutcomeStartGuardOptions,
+} from "./runtime-internals.ts";
+export type { OutcomeStartGuardOptions };
+import {
+  mintRunInTransaction,
+  type RunMintContext,
+} from "./runtime-run-mint.ts";
+import { reduceInTransaction, type ReduceContext } from "./runtime-reduce.ts";
+import {
+  acceptedSubmissionResult,
+  classifySubmissionVerdict,
+  justAcceptedResultOf,
+  resolveSettlementPreconditions,
+  settlementFailureRefusals,
+} from "./runtime-settlement.ts";
+import type {
+  PreflightReading,
+  StateRecordReading,
+} from "./runtime-settlement.ts";
+import {
+  controlledResumeReport,
+  graphMismatchRefusal,
+  missingStateAfterStartRefusal,
+  reconciledResumeReport,
+  stoppedResumeReport,
+  startedResumeReport,
+} from "./runtime-resume.ts";
+import {
+  mintSuccessorRunInTransaction,
+  prepareReexecution,
+} from "./runtime-reexecution.ts";
 
 /**
  * The run path of one outcome-protocol graph.
@@ -557,7 +392,7 @@ export class OutcomeGraphRuntime {
           const blocked = beforeStart(tx);
           if (blocked !== undefined) throw new StartGuardRefusedError(blocked);
         }
-        return this.mintRunInTransaction(tx, at, {
+        return mintRunInTransaction(this.runMintContext(), tx, at, {
           runId,
           // The identity the run's attempts are armed under (D9). Absent when the
           // host declared none: the absence IS the record, and no later process
@@ -589,201 +424,6 @@ export class OutcomeGraphRuntime {
   }
 
   /**
-   * Mint one run's identity, starting snapshot, dispatch effects and attempt
-   * credentials INSIDE the caller's transaction — the ONE implementation of
-   * "a run begins here" (P3 items 1-2).
-   *
-   * WHY ONE IMPLEMENTATION. A first execution (`start`) and a re-execution
-   * (`reexecute`) publish the same kinds of fact about a run — its identity, the
-   * state that records which attempts are armed, one dispatch effect per armed
-   * attempt, and a credential per attempt adopted by the host's store in the
-   * SAME commit. Two copies of that loop could drift into two different notions
-   * of "a run began", which is exactly the second-authority shape §3.1 forbids.
-   * The differences are ARGUMENTS, not branches: the attempt counter continues
-   * from {@link fromAttemptSeq} when a graph-wide counter already moved, and the
-   * run identity is minted here for a first execution but already minted by
-   * `mintNextRun` for a successor.
-   *
-   * THE RUN IDENTITY IS MINTED FIRST. Every state and effect row is filed under
-   * the graph's CURRENT run by the store, and the run this call mints becomes
-   * current in the same statement sequence, so the rows cannot be filed under
-   * the run they supersede.
-   */
-  private mintRunInTransaction(
-    tx: AcceptanceLedgerTx,
-    at: number,
-    input: {
-      readonly runId: string;
-      readonly dispatchIdentity: HostInvocationIdentity | undefined;
-      readonly fromAttemptSeq: number;
-    },
-  ): { readonly state: OutcomeGraphState; readonly dispatched: readonly OutcomeDispatchRequest[] } {
-    const entries = entryNodesOf(this.plan);
-    // One progress entry per loop group whose plan declares a policy, so the
-    // state's own record is complete from the first snapshot: a body that
-    // carried entries only after the first continuation could not be told from
-    // one whose baseline was lost. A group without a policy gets no entry.
-    const loopProgress: Record<string, OutcomeLoopProgress> = {};
-    for (const group of this.plan.loopGroups) {
-      const policy = group.progress;
-      if (policy === undefined) continue;
-      loopProgress[group.id] = Object.freeze({
-        loopGroupId: group.id,
-        evaluator: policy.evaluator,
-        version: policy.version,
-        subject: policy.subject,
-        unchanged: 0,
-      });
-    }
-    // The run identity commits WITH the snapshot it names. A substrate with no
-    // run/control surface holds no runs, and therefore no control records
-    // either — nothing minted here, and the control entry refuses by name. For
-    // a RE-EXECUTION the successor was already minted by `mintNextRun`, so this
-    // call is the idempotent no-op that answers the run that is current.
-    tx.runs?.mintRun({
-      graphId: this.graphId,
-      runId: input.runId,
-      startedAt: at,
-      planRevision: this.planRevision,
-    });
-    const entryIds = new Set(entries.map((node) => node.id));
-    const nodes: OutcomeNodeState[] = [];
-    const dispatched: OutcomeDispatchRequest[] = [];
-    const effects: PendingEffectRecord[] = [];
-    let attemptSeq = input.fromAttemptSeq;
-    for (const node of this.plan.nodes) {
-      if (!entryIds.has(node.id)) {
-        // No node has settled yet, so every arrival list is empty — which is
-        // exactly the canonical materialization of a state where nothing has
-        // arrived, and what the reader verifies against.
-        nodes.push(
-          Object.freeze({
-            nodeId: node.id,
-            status: "pending" as const,
-            arrivals: Object.freeze([]),
-          }),
-        );
-        continue;
-      }
-      attemptSeq += 1;
-      const attemptId = node.id + "#" + attemptSeq;
-      // THE ENTRY DISPATCH IS BOUND BEFORE ANYTHING IS RECORDED (D6). An entry
-      // node normally declares no inputs — but a plan may declare one whose
-      // producer is reachable only through a loop's back edge, and at a start
-      // NOTHING has settled, so such an input cannot resolve. The refusal aborts
-      // the WHOLE start: a run whose entry node nobody may start has nothing to
-      // begin from, and a state recording an attempt that was never bound would
-      // be worse than no state at all.
-      const entryInputs = assembleDownstreamInput(
-        node.inputs ?? [],
-        () => undefined,
-        acceptedResultReaderOf(this.graphId, tx),
-      );
-      if (entryInputs.kind === "blocked") {
-        throw new DispatchInputBlockedError(entryInputs.refusals);
-      }
-      // THE DISPATCH IS CLAIMED AGAINST THE DECLARED BUDGET BEFORE IT IS ARMED
-      // (P3 item 3). The claim is a conditional row write inside THIS
-      // transaction, so a node whose ceiling has no headroom aborts the whole
-      // start: no attempt, no state, no effect and no credential is left behind
-      // for a dispatch nothing authorized. An entry node with no declared
-      // ceiling claims only the dispatch itself, which is the execution-count
-      // usage fact.
-      const unbudgetedDispatch = this.budget.reserveDispatchIn(
-        tx,
-        input.runId,
-        node.id,
-        attemptId,
-        at,
-      );
-      if (unbudgetedDispatch !== undefined) {
-        throw new DispatchBudgetExhaustedError(unbudgetedDispatch);
-      }
-      // The credential is minted WITH the attempt INSIDE this transaction:
-      // the source adopts it in the host's store, whose write joins the
-      // boundary this snapshot commits in. The binding a later submission is
-      // checked against is therefore the state's — never a credential from
-      // an attempt whose start rolled back.
-      const credential = mintAttemptCredential(
-        this.credentialSource,
-        attemptCredentialBinding({
-          graphId: this.graphId,
-          nodeId: node.id,
-          attemptId,
-          planRevision: this.planRevision,
-        }),
-      );
-      nodes.push(
-        Object.freeze({
-          nodeId: node.id,
-          status: "dispatched" as const,
-          attemptId,
-          attemptSeq,
-          attemptCredentialDigest: attemptCredentialDigest(credential),
-          // The host attribution this attempt is bound to (D9). Absent when the
-          // host declared no identity for this invocation — the absence IS the
-          // record, and no later process back-fills one.
-          ...(input.dispatchIdentity === undefined
-            ? {}
-            : { dispatchIdentity: input.dispatchIdentity }),
-          dispatchedAt: at,
-          arrivals: Object.freeze([]),
-          // The input view this attempt was armed with (D6) — empty for the
-          // ordinary entry node, and written down where it was decided.
-          inputs: entryInputs.entries,
-        }),
-      );
-      dispatched.push(
-        this.recovery.dispatchRequestOf(
-          node.id,
-          attemptId,
-          node.agent,
-          node.prompt,
-          entryInputs.entries,
-          credential,
-        ),
-      );
-      // THE INTENT IS PART OF THE SAME SNAPSHOT (D8). The effect names this
-      // attempt under the stable id its host dedupes and looks up by, so a
-      // process that dies between this commit and the create leaves a row a
-      // recovery can reconcile instead of a state that merely looks armed.
-      effects.push(
-        Object.freeze({
-          graphId: this.graphId,
-          effectId: dispatchEffectIdOf(attemptId),
-          attemptId,
-          kind: "dispatch",
-          payload: this.recovery.dispatchTargetOf(
-            node.id,
-            attemptId,
-            node.agent,
-            node.prompt,
-            entryInputs.entries,
-          ),
-          createdAt: at,
-          status: "pending" as const,
-        }),
-      );
-    }
-    const state: OutcomeGraphState = Object.freeze({
-      bodyVersion: CURRENT_OUTCOME_STATE_BODY,
-      graphId: this.graphId,
-      planRevision: this.planRevision,
-      phase: "executing" as const,
-      nodes: Object.freeze(nodes),
-      loopTraversals: Object.freeze({}),
-      attemptSeq,
-      loopProgress: Object.freeze(loopProgress),
-    });
-    // The store files the row under the graph's CURRENT run, resolved inside
-    // this transaction: the run minted above for a first execution, or the
-    // successor `mintNextRun` already recorded for a re-execution.
-    tx.writeGraphState(stateRecordOf(state, at));
-    for (const effect of effects) tx.writeEffect(effect);
-    return Object.freeze({ state, dispatched: Object.freeze(dispatched) });
-  }
-
-  /**
    * RE-EXECUTE one terminal run as a NEW RUN (P3 item 2; plan §4 "终态图重新执行：
    * 创建新 run，保留旧 run 和回执；修改有效 plan 形成新 revision，不能改写旧 attempt
    * 的语义").
@@ -794,228 +434,29 @@ export class OutcomeGraphRuntime {
     if ("refusal" in preflight) return refused([preflight.refusal]);
     const { at, dispatchIdentity } = preflight;
 
-    const runs = this.ledger.runs;
-    if (runs === undefined) {
-      return refused([
-        {
-          code: "reexecution-not-authorized",
-          path: "$.graphId",
-          message:
-            "outcome-runtime: this substrate holds no run/control surface, so it can hold " +
-            "neither a run identity nor the trusted order a re-execution requires — nothing " +
-            "was re-executed",
-        },
-      ]);
-    }
-    const run = runs.readRun(this.graphId);
-    if (run === undefined) {
-      return refused([
-        {
-          code: "graph-not-started",
-          path: "$.graphId",
-          message:
-            "outcome-runtime: graph " +
-            JSON.stringify(this.graphId) +
-            " holds no run identity, so there is no terminal run to re-execute",
-        },
-      ]);
-    }
-    const order = runs.readReexecution(this.graphId, run.runId);
-    if (order === undefined) {
-      return refused([
-        {
-          code: "reexecution-not-authorized",
-          path: "$.runId",
-          message:
-            "outcome-runtime: run " +
-            JSON.stringify(run.runId) +
-            " of graph " +
-            JSON.stringify(this.graphId) +
-            " carries no trusted order to be re-executed, and a new run is a trusted " +
-            "decision rather than a side effect of reading — apply the run-scoped " +
-            "\"retry\" control command first, and nothing was re-executed",
-        },
-      ]);
-    }
-    if (order.successorRunId !== undefined) {
-      return refused([
-        {
-          code: "reexecution-raced",
-          path: "$.runId",
-          message:
-            "outcome-runtime: run " +
-            JSON.stringify(run.runId) +
-            " was already re-executed as run " +
-            JSON.stringify(order.successorRunId) +
-            " while this call saw it as current — nothing was written; re-read the graph to " +
-            "address the run that stands",
-        },
-      ]);
-    }
-
-    const read = this.readStateRecord();
-    if ("refusal" in read) return refused([read.refusal]);
-    const record = read.record;
-    if (record === undefined) {
-      return refused([
-        {
-          code: "unreadable-state",
-          path: "$.graphId",
-          message:
-            "outcome-runtime: run " +
-            JSON.stringify(run.runId) +
-            " of graph " +
-            JSON.stringify(this.graphId) +
-            " holds no state snapshot, so neither its terminal position nor its attempt " +
-            "counter can be established — nothing was re-executed",
-        },
-      ]);
-    }
-    const position = rawRunPositionOf(record.body);
-    if (position === undefined) {
-      return refused([
-        {
-          code: "unreadable-state",
-          path: "$.body",
-          message:
-            "outcome-runtime: the state snapshot of run " +
-            JSON.stringify(run.runId) +
-            " does not carry a readable phase and attempt counter, so a successor run " +
-            "cannot continue its attempt sequence without risking an attempt id collision " +
-            "— nothing was re-executed",
-        },
-      ]);
-    }
-    // A snapshot THIS plan can verify is read fully, so the terminal check and
-    // the blocking-effect check below use the state's own node entries; a
-    // snapshot of ANOTHER revision is not this plan's state and is read
-    // defensively instead (the plan a re-execution runs may be a new revision).
-    let state: OutcomeGraphState | undefined;
-    try {
-      state = readOutcomeGraphState(record, this.plan);
-    } catch {
-      state = undefined;
-    }
-    const control = runs.readRunControlOf(this.graphId, run.runId);
-    const terminal =
-      control !== undefined || position.phase === "complete" || position.phase === "stopped";
-    if (!terminal) {
-      return refused([
-        {
-          code: "reexecution-not-terminal",
-          path: "$.runId",
-          message:
-            "outcome-runtime: run " +
-            JSON.stringify(run.runId) +
-            " of graph " +
-            JSON.stringify(this.graphId) +
-            " is " +
-            position.phase +
-            " and carries no control fact, so it is still executing — re-executing the " +
-            "graph would run nodes this run has not finished; a node-scoped \"retry\" is " +
-            "the command for a live run, and nothing was re-executed",
-        },
-      ]);
-    }
-
-    let effects: readonly PendingEffectRecord[];
-    try {
-      effects = this.ledger.pendingEffects(this.graphId, run.runId);
-    } catch (error) {
-      return refused([ledgerReadRefusal(this.graphId, error)]);
-    }
-    let confirmedCancellations: readonly string[];
-    try {
-      confirmedCancellations = this.ledger.confirmedCancelAttempts(this.graphId, run.runId);
-    } catch (error) {
-      return refused([ledgerReadRefusal(this.graphId, error)]);
-    }
-    const blocking = blockingReexecutionEffectsOf(effects, {
-      cancelled: new Set(confirmedCancellations),
-      ...(state === undefined
-        ? {}
-        : {
-          inFlight: new Set(
-            state.nodes.flatMap((node) =>
-              node.status === "dispatched" && node.attemptId !== undefined
-                ? [node.attemptId]
-                : [],
-            ),
-          ),
-          settled: new Set(
-            state.nodes.flatMap((node) =>
-              node.status === "settled" && node.attemptId !== undefined
-                ? [node.attemptId]
-                : [],
-            ),
-          ),
-        }),
+    const prepared = prepareReexecution({
+      graphId: this.graphId,
+      plan: this.plan,
+      planRevision: this.planRevision,
+      at,
+      ledger: this.ledger,
+      readStateRecord: () => this.readStateRecord(),
     });
-    if (blocking.length > 0) {
-      return refused([
-        {
-          code: "reexecution-unsettled-effects",
-          path: "$.runId",
-          message:
-            "outcome-runtime: run " +
-            JSON.stringify(run.runId) +
-            " of graph " +
-            JSON.stringify(this.graphId) +
-            " still owes external work whose fate is unknown — " +
-            blocking
-              .map(
-                (effect) =>
-                  effect.effectId +
-                  " (attempt " +
-                  effect.attemptId +
-                  ", " +
-                  effect.status +
-                  ")",
-              )
-              .join(", ") +
-            " — so re-executing the graph could run a side effect that is still live; a " +
-            "platform-confirmed cancellation of those attempts clears them, and nothing " +
-            "was re-executed",
-        },
-      ]);
-    }
+    if (prepared.kind === "refusal") return prepared.result;
+    const { run, position, successorRunId } = prepared;
 
-    const successorRunId = reexecutionRunIdentityOf(this.graphId, at, run.runSeq + 1);
     let started: { state: OutcomeGraphState; dispatched: readonly OutcomeDispatchRequest[] };
     try {
       const beforeStart = options?.beforeStartInTransaction;
-      started = this.ledger.runInTransaction((tx) => {
-        if (beforeStart !== undefined) {
-          const blocked = beforeStart(tx);
-          if (blocked !== undefined) throw new StartGuardRefusedError(blocked);
-        }
-        const successor = tx.runs?.mintNextRun(
-          {
-            graphId: this.graphId,
-            runId: successorRunId,
-            startedAt: at,
-            planRevision: this.planRevision,
-          },
-          run.runId,
-        );
-        if (successor === undefined) throw new ReexecutionRacedError("current-run-moved");
-        const marked = tx.runs?.markReexecutionExecuted(
-          this.graphId,
-          run.runId,
-          successorRunId,
+      started = this.ledger.runInTransaction((tx) =>
+        mintSuccessorRunInTransaction(this.runMintContext(), tx, {
           at,
-        );
-        if (marked !== true) throw new ReexecutionRacedError("order-already-consumed");
-        return this.mintRunInTransaction(tx, at, {
-          runId: successorRunId,
+          successorRunId,
+          run,
           dispatchIdentity,
-          // THE ATTEMPT COUNTER CONTINUES (see the method doc): a successor run
-          // can never mint an attempt id an earlier run already used, so the old
-          // attempt's receipts and accepted events stay addressable and a stale
-          // credential can never resolve to the successor's attempt.
-          fromAttemptSeq: position.attemptSeq,
-        });
-      }, beforeStart !== undefined ? "immediate" : undefined);
+          position,
+          beforeStart,
+        }), beforeStart !== undefined ? "immediate" : undefined);
     } catch (error) {
       if (error instanceof StartGuardRefusedError) return refused([error.refusal]);
       if (error instanceof ReexecutionRacedError) {
@@ -1126,128 +567,32 @@ export class OutcomeGraphRuntime {
     now: number | undefined,
     source: SettlementSource,
     expectedAttemptId?: string,
-    /**
-     * The host-authenticated execution, when this settlement arrives through the
-     * HOST-COMPLETION channel ({@link settleHostCompletion}). Its presence is
-     * what makes the identity resolution below accept the host's own durable
-     * record INSTEAD of a bearer credential; it is never set for a proposal that
-     * carries one.
-     */
     hostCompletion?: HostCompletionExecution,
-    /**
-     * THE CALL'S OWN D9 IDENTITY, when the caller captured it before awaiting
-     * (see {@link submit}). Omitted → the capability is read here, which is only
-     * safe for a caller still inside its own capture window.
-     */
     invocation?: HostIdentityReading,
   ): OutcomeSubmissionResult {
-    // THE RUN PREFLIGHT, in its one order, with THIS CALL's own D9 identity when
-    // the caller captured it (see {@link runPreflight} and {@link submit}).
-    const preflight = this.runPreflight(now, invocation);
-    if ("refusal" in preflight) return refused([preflight.refusal]);
-    const { at, hostIdentity } = preflight;
-    // A RUN-WIDE TRUSTED CONTROL COMMAND ENDS THE RUN (P3 item 1): only a
-    // `cancel` or a `budget-stop` records the run's control fact, and no
-    // submission — the worker's or the host's — advances a run it stopped. A
-    // NODE-SCOPED `failure`/`timeout` does NOT stop the run: it ends one
-    // attempt, so it is checked against the attempt below, after the identity is
-    // resolved. This check runs BEFORE the state is read and before anything is
-    // written, so a late settlement cannot resurrect a run control already
-    // ended, and the refusal names the command, its reason and who decided it.
-    //
-    // IT IS NOT THE ONLY CHECK. The declared gates, the payload read and the
-    // progress projection below all run OUTSIDE the acceptance transaction, so
-    // a command that commits in that window would be followed by a business
-    // success unless the SAME fact is re-read inside the transaction. It is:
-    // see the join below, which refuses with the identical `control-stopped`
-    // refusal and rolls the whole transaction back.
-    const control = runControl(this.ledger, this.graphId);
-    if (control !== undefined) return refused([controlStopRefusal(this.graphId, control)]);
-
-    const read = this.readStateRecord();
-    if ("refusal" in read) return refused([read.refusal]);
-    const record = read.record;
-    if (record === undefined) {
-      return refused([
-        {
-          code: "graph-not-started",
-          path: "$.graphId",
-          message:
-            "outcome-runtime: graph " +
-            JSON.stringify(this.graphId) +
-            " has written no state snapshot, so it has no attempt for this submission to " +
-            "belong to — call start() first",
-        },
-      ]);
-    }
-    const stateReading = this.readPlanState(record);
-    if (stateReading.kind === "refused") return refused([stateReading.refusal]);
-    const state = stateReading.value;
-
-    const identity = resolveSettlementIdentity(
-      {
-        graphId: this.graphId,
-        plan: this.plan,
-        planRevision: this.planRevision,
-      },
+    const preconditions = resolveSettlementPreconditions({
+      graphId: this.graphId,
+      plan: this.plan,
+      planRevision: this.planRevision,
+      ledger: this.ledger,
+      now,
+      invocation,
       proposal,
-      state,
-      hostIdentity,
       source,
       expectedAttemptId,
       hostCompletion,
-    );
-    if (identity.kind === "refused") return refused([identity.refusal]);
-    // A STOPPED ATTEMPT ACCEPTS NOTHING (P3 item 1). A trusted `failure`,
-    // `timeout`, `cancel` or `budget-stop` that names THIS attempt ended it, so
-    // nothing this submission carries can settle it — the attempt's result would
-    // be a second, contradictory terminal fact about an execution a trusted
-    // principal already declared over. The check runs AFTER the attempt is
-    // resolved (the decision is keyed by attempt) and BEFORE the declared gates
-    // are evaluated, so a stopped attempt costs no validation work.
-    //
-    // THE RUN IS NOT WHAT STOPPED — UNLESS IT IS. A node-scoped stop claims no
-    // run fact (see `applyStopCommand`), so siblings keep executing and still
-    // settle; a run-wide `cancel`/`budget-stop` DOES claim it, and the check
-    // above applies first. THE TWO READS ARE NOT ONE TRANSACTION, though, so
-    // the answer is CLASSIFIED against the run fact as it stands NOW, AFTER the
-    // decision was read (`refusalForStoppingDecision`): a run-wide command that
-    // claimed the run between the check above and this one would otherwise be
-    // answered with the attempt-level code and a message saying the run still
-    // executes — false from the instant that command committed. It is NOT the
-    // guarantee either: validation and the progress projection run outside the
-    // acceptance transaction, so the ledger's own guarded INSERT re-reads the
-    // same decision inside it (verdict `attempt-stopped`, classified the same
-    // way) and whichever of a stopping command and an acceptance commits first
-    // is the fact that stands.
-    const stoppedAttempt = stoppingDecisionOf(this.ledger, this.graphId, identity.value.attemptId);
-    if (stoppedAttempt !== undefined) {
-      return refused([
-        refusalForStoppingDecision(
-          this.graphId,
-          stoppedAttempt,
-          runControl(this.ledger, this.graphId),
-        ),
-      ]);
-    }
-    // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL CANNOT SETTLE (P3 item 3). The
-    // durable request row is the ONLY source of this fact — no field of the
-    // submission is read, so an `approved` flag inside the payload reaches
-    // nothing. The check runs AFTER the attempt is resolved (the request is
-    // keyed by attempt) and BEFORE the declared gates are evaluated, so a paused
-    // attempt costs no validation work. It is NOT the guarantee: validation and
-    // the progress projection run outside the acceptance transaction, so the
-    // ledger's own guarded INSERT re-reads the same row inside it (verdict
-    // `approval-blocked`) and whichever of a raising command and an acceptance
-    // commits first is the fact that stands.
-    const paused = this.ledger.approvals?.blockingApproval(this.graphId, identity.value.attemptId);
-    if (paused !== undefined) return refused([approvalBlockRefusal(paused)]);
+      runPreflight: (at, identity) => this.runPreflight(at, identity),
+      readStateRecord: () => this.readStateRecord(),
+      readPlanState: (record) => this.readPlanState(record),
+    });
+    if (preconditions.kind === "refusal") return refused([preconditions.refusal]);
+    const { at, hostIdentity, state, identity } = preconditions;
 
     const submission = {
       plan: this.plan,
       ledger: this.ledger,
       submittedPlanRevision: this.planRevision,
-      identity: identity.value,
+      identity,
       proposal,
       validators: this.validators,
       artifactRoot: this.artifactRoot,
@@ -1266,7 +611,7 @@ export class OutcomeGraphRuntime {
     const validation = validateSubmission(submission);
     let projections: readonly ProgressProjection[] = Object.freeze([]);
     if (validation.kind === "validated" && validation.decision.kind === "accepted") {
-      const projected = this.progressProjections(proposal, identity.value);
+      const projected = this.progressProjections(proposal, identity);
       if ("refusal" in projected) return refused([projected.refusal]);
       projections = projected;
     }
@@ -1276,24 +621,7 @@ export class OutcomeGraphRuntime {
     // acceptance batch is about to write — so the successor's assembly sees
     // exactly what this commit makes durable, IN this commit, instead of a later
     // write filling the gap.
-    //
-    // THE UNION STATES THE CORRELATION, so the ONE guard over the validation is
-    // all this reads: an ACCEPTED validation always carries the record it would
-    // retain (its arm REQUIRES it), and a rejected or refused one carries none.
-    // An absent record therefore means no decision accepted anything, and a
-    // consumer of a value nothing accepted is blocked by name rather than handed
-    // a synthesized one.
-    const justAccepted: JustAcceptedResult | undefined =
-      isAcceptedValidation(validation)
-        ? {
-          attemptId: validation.decision.identity.attemptId,
-          facts: Object.freeze({
-            outcomeId: validation.decision.outcomeId,
-            payload: validation.retained.payload,
-            artifacts: validation.retained.artifacts,
-          }),
-        }
-        : undefined;
+    const justAccepted = justAcceptedResultOf(validation);
 
     let planned: OutcomeAdvance | undefined;
     const join: AcceptanceJoin = (tx, decision) => {
@@ -1317,14 +645,13 @@ export class OutcomeGraphRuntime {
       // the refusal and undo the reducer's own writes.
       const stopped = tx.runs?.readRunControl(this.graphId);
       if (stopped !== undefined) throw new ControlStoppedError(stopped);
-      const joined = this.reduceInTransaction(
-        tx,
+      const joined = reduceInTransaction(this.reduceContext(), tx, {
         decision,
-        at,
-        projections,
-        hostIdentity.kind === "identified" ? hostIdentity.identity : undefined,
+        now: at,
+        progress: projections,
+        dispatchIdentity: hostIdentity.kind === "identified" ? hostIdentity.identity : undefined,
         justAccepted,
-      );
+      });
       planned = joined.advance;
       return joined.result;
     };
@@ -1337,19 +664,8 @@ export class OutcomeGraphRuntime {
       // the structured refusal it is. A storage failure is NOT swallowed: the
       // transaction has already rolled back, and the caller must see that the
       // state could not be stored rather than a benign-looking refusal.
-      if (error instanceof ControlStoppedError) {
-        return refused([controlStopRefusal(this.graphId, error.control)]);
-      }
-      if (error instanceof OutcomeAdvanceRefusedError) {
-        return refused([{ code: error.code, message: error.message }]);
-      }
-      if (error instanceof OutcomeStateError) {
-        return refused([stateRefusal(this.graphId, error)]);
-      }
-      // A successor the declared budget did not authorize (P3 item 3) rolls the
-      // WHOLE acceptance back — receipt, accepted event, accepted result, state
-      // advance and the successor's effect — and is answered the named refusal.
-      if (error instanceof DispatchBudgetExhaustedError) return refused([error.refusal]);
+      const refusals = settlementFailureRefusals(error, this.graphId);
+      if (refusals !== undefined) return refused(refusals);
       throw error;
     }
 
@@ -1359,161 +675,23 @@ export class OutcomeGraphRuntime {
         refusals: result.refusals.map(toRuntimeRefusal),
       };
     }
-    const { decision: evaluated, verdict } = result;
-    // The STORE refused the batch because the run is controlled (see
-    // `LedgerTables.commitAccepted`). Reachable from here for a REJECTED
-    // decision — the join above runs only for an accepted one — and for any
-    // substrate that enforces the rule at the acceptance write itself. It is
-    // answered exactly like the two checks that read the same fact first:
-    // `control-stopped`, never a settlement.
-    if (verdict.kind === "controlled") {
-      return refused([controlStopRefusal(this.graphId, verdict.control)]);
-    }
-    // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL ACCEPTS NOTHING (P3 item 3). The
-    // ledger's own guard refused the batch because the attempt carries an
-    // approval request whose status is not `approved` — or because a raising
-    // command committed while this submission was being validated — so nothing
-    // was accepted and the request is answered by name. This is the INVERSE half
-    // of the rule the fast path below applies before validation: whichever of the
-    // raising command and the acceptance COMMITS first is the fact that stands,
-    // and no field of the submission is consulted either way.
-    // A STOPPED ATTEMPT ACCEPTS NOTHING (P3 item 1). The ledger's own guard
-    // refused the batch because a stopping decision for this attempt committed
-    // while the submission was being decided — after the fast path above read
-    // the attempt's decisions — so nothing was written and the attempt is
-    // answered by name. The RUN itself is not stopped: this is deliberately not
-    // `control-stopped`, and the siblings of this attempt keep executing. The
-    // ledger classified those two facts inside the transaction it rolled back,
-    // so the answer is classified again on the facts that stand NOW (see
-    // `refusalForStoppingDecision`): a run-wide command that claimed the run
-    // since then is answered `control-stopped`, never with a message about a
-    // run that is in fact stopped.
-    if (verdict.kind === "attempt-stopped") {
-      return refused([
-        refusalForStoppingDecision(
-          this.graphId,
-          verdict.decision,
-          runControl(this.ledger, this.graphId),
-        ),
-      ]);
-    }
-    if (verdict.kind === "approval-blocked") {
-      return refused([approvalBlockRefusal(verdict.request)]);
-    }
-    // A SUPERSEDED ATTEMPT ACCEPTS NOTHING (P3 item 2, the retry). The ledger's
-    // own guard refused the batch because a trusted retry replaced this attempt
-    // while the submission was being decided, so the attempt's result would
-    // belong to an execution the node no longer holds. It is answered by name,
-    // exactly like a control stop, and NEVER as a settlement: the successor
-    // attempt carries the node forward, and the superseded attempt's receipt,
-    // accepted event and decisions (if it had any) stay exactly as they were.
-    if (verdict.kind === "superseded") {
-      return refused([
-        {
-          code: "attempt-superseded",
-          path: "$.attemptId",
-          message:
-            "outcome-runtime: attempt " +
-            JSON.stringify(verdict.decision.attemptId) +
-            " of node " +
-            JSON.stringify(verdict.decision.nodeId) +
-            " in graph " +
-            JSON.stringify(this.graphId) +
-            " was SUPERSEDED by the trusted retry decided at " +
-            String(verdict.decision.decidedAt) +
-            " (" +
-            verdict.decision.reason +
-            ") while this submission was being decided, so nothing was accepted: no " +
-            "receipt, no accepted event, no state advance and no successor effect was " +
-            "written for it — the successor attempt " +
-            JSON.stringify(verdict.decision.successorAttemptId ?? "") +
-            " carries the node forward",
-        },
-      ]);
-    }
-    // A CLOSED RUN ACCEPTS NOTHING (P3 item 2, the re-execution). The ledger's
-    // own guard refused the batch because the attempt belongs to a run a
-    // run-scoped retry already superseded: accepting it would write a new
-    // terminal fact about a run whose receipts are the record of what it
-    // accepted. Answered by name, exactly like a control stop, and NEVER as a
-    // settlement.
-    if (verdict.kind === "run-superseded") {
-      return refused([
-        {
-          code: "run-superseded",
-          path: "$.attemptId",
-          message:
-            "outcome-runtime: attempt " +
-            JSON.stringify(evaluated.identity.attemptId) +
-            " of graph " +
-            JSON.stringify(this.graphId) +
-            " belongs to run " +
-            JSON.stringify(verdict.runId) +
-            ", which the graph has SUPERSEDED with a later run, so nothing was accepted: no " +
-            "receipt, no accepted event, no accepted result and no state advance was written " +
-            "for it — re-read the graph to address the run that stands",
-        },
-      ]);
-    }
-    if (verdict.kind === "conflict" || verdict.kind === "settled") {
-      return { kind: "not-committed", decision: evaluated, verdict };
-    }
-    // A REPLAY ANSWERS WITH THE PERSISTED DECISION, NEVER THIS CALL'S
-    // EVALUATION. Validation runs outside the transaction, so a repeated
-    // submission's gates are evaluated again; but a replay writes nothing, and
-    // the receipt is the durable decision. Reporting the fresh evaluation would
-    // claim a settlement the ledger does not hold — an acceptance for a
-    // persisted rejection (no accepted event, no state advance, and the
-    // content-addressed submission key can never be re-decided) or a rejection
-    // for a settlement that did happen. The receipt's decision therefore
-    // selects the result variant and `decision.kind`; `requirements` stays this
-    // delivery's re-evaluation evidence, which nothing persisted. The ARM is
-    // constructed, never spread from a computed kind: each branch names its own
-    // literal `kind`, so a replayed answer is the type it says it is.
-    const decision: AcceptanceDecision =
-      verdict.kind === "replayed" && verdict.receipt.decision !== evaluated.kind
-        ? replayedDecision(evaluated, verdict.receipt.decision)
-        : evaluated;
-    if (decision.kind === "rejected") {
-      return { kind: "rejected", decision, receipt: verdict.receipt };
-    }
-
-    const committed = verdict.kind === "committed";
-    const dispatched =
-      committed && planned !== undefined
-        ? planned.dispatches.map((intent) => this.recovery.requestOf(intent))
-        : [];
-    // The PERSISTED state is what this answer carries. After a commit that is
-    // the state the transaction just wrote, re-read below (a read failure must
-    // not turn a committed acceptance into a thrown error, so the advance the
-    // join computed is the fallback); after a replay it is the state the
-    // settlement actually left behind — NEVER the advance the join computed,
-    // which the transaction did not write.
-    let persisted = committed && planned !== undefined ? planned.state : state;
-    try {
-      persisted = this.state() ?? persisted;
-    } catch {
-      // Keep the state the transaction wrote (a commit) or the state this call
-      // read (a replay).
-    }
-    this.recovery.launch(dispatched);
-    // The comparisons THIS call made. A replay re-runs none (the join is skipped
-    // for an already-settled node) and writes nothing, so it reports none: the
-    // persisted state is the authority, and a replay has already been reported.
-    const progress = committed && planned !== undefined ? planned.progress : [];
-    return {
-      kind: "accepted",
-      decision,
-      receipt: verdict.receipt,
-      state: persisted,
-      dispatched: Object.freeze(dispatched),
-      replayed: !committed,
-      // The stop is reported from the state the transaction just committed (or,
-      // for a replay, from the state it replayed against), never from a second
-      // derivation: `state.stop` IS the durable stop.
-      ...(persisted.stop === undefined ? {} : { stop: persisted.stop }),
-      ...(progress.length === 0 ? {} : { progress }),
-    };
+    const classification = classifySubmissionVerdict({
+      graphId: this.graphId,
+      evaluated: result.decision,
+      verdict: result.verdict,
+      readRunControl: () => runControl(this.ledger, this.graphId),
+    });
+    if (classification.kind === "result") return classification.result;
+    return acceptedSubmissionResult({
+      decision: classification.decision,
+      receipt: classification.receipt,
+      planned,
+      state,
+      committed: classification.committed,
+      requestOf: (intent) => this.recovery.requestOf(intent),
+      readState: () => this.state(),
+      launch: (requests) => this.recovery.launch(requests),
+    });
   }
 
   /**
@@ -1562,14 +740,7 @@ export class OutcomeGraphRuntime {
       proposalDigest: result.decision.proposalDigest,
       policy: authorization.policy,
     });
-    switch (result.kind) {
-      case "accepted":
-        return { ...result, completion };
-      case "rejected":
-        return { ...result, completion };
-      case "not-committed":
-        return { ...result, completion };
-    }
+    return this.withCompletion(result, completion);
   }
 
   /**
@@ -1627,14 +798,7 @@ export class OutcomeGraphRuntime {
       proposalDigest: result.decision.proposalDigest,
       policy: authorization.policy,
     });
-    switch (result.kind) {
-      case "accepted":
-        return { ...result, completion };
-      case "rejected":
-        return { ...result, completion };
-      case "not-committed":
-        return { ...result, completion };
-    }
+    return this.withCompletion(result, completion);
   }
 
   /**
@@ -1768,13 +932,36 @@ export class OutcomeGraphRuntime {
       proposalDigest: result.decision.proposalDigest,
       ...(fact.derivation === undefined ? {} : { derivation: fact.derivation }),
     });
+    return this.withCompletion(result, completion);
+  }
+
+  /**
+   * Attach the channel's provenance record to a non-refused settlement result.
+   *
+   * THE ONE PLACE the completion-bearing result is built: every settlement
+   * channel returns the acceptance core's own variant plus its record, so a new
+   * variant or field cannot be threaded into one channel and forgotten in the
+   * others.
+   */
+  private withCompletion(
+    result: Exclude<OutcomeSubmissionResult, { kind: "refused" }>,
+    completion: NaturalCompletionSettlement,
+  ): OutcomeNaturalSettlementResult;
+  private withCompletion(
+    result: Exclude<OutcomeSubmissionResult, { kind: "refused" }>,
+    completion: HostDerivedSettlement,
+  ): OutcomeHostDerivedSettlementResult;
+  private withCompletion(
+    result: Exclude<OutcomeSubmissionResult, { kind: "refused" }>,
+    completion: NaturalCompletionSettlement | HostDerivedSettlement,
+  ): OutcomeNaturalSettlementResult | OutcomeHostDerivedSettlementResult {
     switch (result.kind) {
       case "accepted":
-        return { ...result, completion };
+        return { ...result, completion } as OutcomeNaturalSettlementResult | OutcomeHostDerivedSettlementResult;
       case "rejected":
-        return { ...result, completion };
+        return { ...result, completion } as OutcomeNaturalSettlementResult | OutcomeHostDerivedSettlementResult;
       case "not-committed":
-        return { ...result, completion };
+        return { ...result, completion } as OutcomeNaturalSettlementResult | OutcomeHostDerivedSettlementResult;
     }
   }
 
@@ -1907,36 +1094,19 @@ export class OutcomeGraphRuntime {
         const effects = this.unsettledEffectsReading();
         if (effects.kind === "refused") return refused([effects.refusal]);
         const reading = armedReading(started.state);
-        return {
-          kind: "started",
+        return startedResumeReport({
           state: started.state,
           dispatched: started.dispatched,
-          // A first execution resolved no crash window: every launch it made is
-          // reported in `dispatched`, and the effects it just wrote are the
-          // same launches.
-          reconciled: Object.freeze([]),
-          // Nothing to diverge from either: a first execution has no earlier
-          // local record and no host fact about one.
-          divergences: Object.freeze([]),
+          effects: effects.value,
           armed: reading.armed,
-          unsettledEffects: effects.value,
           refusals: reading.refusals,
-        };
+        });
       }
       const reread = this.readStateRecord();
       if ("refusal" in reread) return refused([reread.refusal]);
       record = reread.record;
       if (record === undefined) {
-        return refused([
-          {
-            code: "unreadable-state",
-            message:
-              "outcome-runtime: graph " +
-              JSON.stringify(this.graphId) +
-              " was reported already started, but the ledger holds no state snapshot for it — " +
-              "refusing to guess which state to continue",
-          },
-        ]);
+        return refused([missingStateAfterStartRefusal(this.graphId)]);
       }
     }
 
@@ -1944,18 +1114,7 @@ export class OutcomeGraphRuntime {
     // a record for another graph is a different, nameable disagreement than a
     // record bound to another revision of this one.
     if (record.graphId !== this.graphId) {
-      return refused([
-        {
-          code: "graph-mismatch",
-          path: "$.graphId",
-          message:
-            "outcome-runtime: the persisted state of " +
-            JSON.stringify(record.graphId) +
-            " was read for graph " +
-            JSON.stringify(this.graphId) +
-            " — the state names a different graph, so nothing was resumed",
-        },
-      ]);
+      return refused([graphMismatchRefusal(this.graphId, record.graphId)]);
     }
 
     const stateReading = this.readPlanState(record);
@@ -1980,21 +1139,7 @@ export class OutcomeGraphRuntime {
     if (control !== undefined) {
       const stopped = this.unsettledEffectsReading();
       if (stopped.kind === "refused") return refused([stopped.refusal]);
-      return {
-        kind: "resumed",
-        state,
-        dispatched: Object.freeze([]),
-        reconciled: Object.freeze([]),
-        divergences: Object.freeze([]),
-        armed: Object.freeze([]),
-        unsettledEffects: stopped.value,
-        refusals: Object.freeze([
-          ...controlledInFlightRefusals(state, control),
-          ...(state.stop === undefined ? [] : stoppedInFlightRefusals(state)),
-        ]),
-        ...(state.stop === undefined ? {} : { stop: state.stop }),
-        control,
-      };
+      return controlledResumeReport(state, control, stopped.value);
     }
 
     // A STOPPED RUN IS REPORTED, NOT CONTINUED. Nothing is launched — not even a
@@ -2006,20 +1151,7 @@ export class OutcomeGraphRuntime {
     if (state.stop !== undefined) {
       const effects = this.unsettledEffectsReading();
       if (effects.kind === "refused") return refused([effects.refusal]);
-      return {
-        kind: "resumed",
-        state,
-        dispatched: Object.freeze([]),
-        // A stopped run reconciles nothing: resolving an effect could only
-        // report a launch or a question, and no launch is permitted here — so
-        // it asks the host nothing and reports no divergence either.
-        reconciled: Object.freeze([]),
-        divergences: Object.freeze([]),
-        armed: Object.freeze([]),
-        unsettledEffects: effects.value,
-        refusals: stoppedInFlightRefusals(state),
-        stop: state.stop,
-      };
+      return stoppedResumeReport(state, effects.value);
     }
 
     const resolved = this.recovery.reconcile(state, at);
@@ -2044,16 +1176,15 @@ export class OutcomeGraphRuntime {
     // always carries the credential digest its state requires, so every
     // in-flight attempt is reported as armed.
     const readable = armedReading(reported);
-    return {
-      kind: "resumed",
+    return reconciledResumeReport({
       state: reported,
-      dispatched: Object.freeze(resolved.launched),
+      launched: resolved.launched,
       reconciled: resolved.reconciled,
       divergences: resolved.divergences,
+      effects: effects.value,
       armed: readable.armed,
-      unsettledEffects: effects.value,
-      refusals: Object.freeze([...resolved.refusals, ...readable.refusals]),
-    };
+      refusals: [...resolved.refusals, ...readable.refusals],
+    });
   }
 
   /**
@@ -2069,6 +1200,28 @@ export class OutcomeGraphRuntime {
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────
+
+  private runMintContext(): RunMintContext {
+    return {
+      graphId: this.graphId,
+      planRevision: this.planRevision,
+      plan: this.plan,
+      budget: this.budget,
+      credentialSource: this.credentialSource,
+      recovery: this.recovery,
+    };
+  }
+
+  private reduceContext(): ReduceContext {
+    return {
+      graphId: this.graphId,
+      plan: this.plan,
+      planRevision: this.planRevision,
+      budget: this.budget,
+      recovery: this.recovery,
+      credentialSource: this.credentialSource,
+    };
+  }
 
   /**
    * THE RUN PREFLIGHT — the clock, the execution capability, the host's identity
@@ -2089,13 +1242,7 @@ export class OutcomeGraphRuntime {
   private runPreflight(
     now: number | undefined,
     invocation?: HostIdentityReading,
-  ):
-    | {
-      readonly at: number;
-      readonly hostIdentity: HostIdentityReading;
-      readonly dispatchIdentity: HostInvocationIdentity | undefined;
-    }
-    | { readonly refusal: OutcomeRuntimeRefusal } {
+  ): PreflightReading {
     const at = readRuntimeClock(this.clock, now);
     if (typeof at !== "number") return { refusal: at };
     const unavailable = this.executionCapabilityRefusal();
@@ -2123,9 +1270,7 @@ export class OutcomeGraphRuntime {
    * any state is interpreted and before anything is written — and the row it
    * answers is handed back as it stands, `undefined` included.
    */
-  private readStateRecord():
-    | { readonly record: GraphStateRecord | undefined }
-    | { readonly refusal: OutcomeRuntimeRefusal } {
+  private readStateRecord(): StateRecordReading {
     try {
       return { record: this.ledger.readGraphState(this.graphId) };
     } catch (error) {
@@ -2187,171 +1332,6 @@ export class OutcomeGraphRuntime {
 
   budgetReport(runId?: string): OutcomeBudgetReading {
     return this.budget.budgetReport(runId);
-  }
-
-  /**
-   * Arm every successor the advance computed, claiming each one's budget — or
-   * abort the whole transaction by naming the first node that has no headroom.
-   *
-   * The throw is deliberate: the acceptance that would arm this dispatch is
-   * refused WHOLE, so a graph never commits a state whose successor cannot be
-   * started, and the caller is answered the same `budget-exhausted` refusal a
-   * refused claim produces at `start`.
-   */
-  private claimSuccessorDispatches(
-    tx: AcceptanceLedgerTx,
-    runId: string,
-    intents: OutcomeAdvance["dispatches"],
-    at: number,
-  ): void {
-    for (const intent of intents) {
-      const refusal = this.budget.reserveDispatchIn(tx, runId, intent.nodeId, intent.attemptId, at);
-      if (refusal !== undefined) throw new DispatchBudgetExhaustedError(refusal);
-    }
-  }
-
-  /**
-   * Reduce one ACCEPTED decision inside the acceptance transaction.
-   *
-   * The state is re-read from the TRANSACTION (not from the runtime's earlier
-   * read), so the transition is a function of the rows the acceptance is
-   * actually committing against. An already-settled node means this submission
-   * is a replay: the ledger re-decides it, and this join contributes nothing —
-   * which is what keeps a repeated submission from advancing the state twice.
-   */
-  private reduceInTransaction(
-    tx: AcceptanceLedgerTx,
-    decision: AcceptedDecision,
-    now: number,
-    progress: readonly ProgressProjection[],
-    dispatchIdentity: HostInvocationIdentity | undefined,
-    /**
-     * The accepted result THIS transaction commits (see
-     * {@link JustAcceptedResult}). Absent when the validation retained none —
-     * which means no accepted result is written for this attempt at all, so a
-     * consumer of it is blocked by name rather than handed a synthesized value.
-     */
-    justAccepted: JustAcceptedResult | undefined,
-  ): JoinedReduction {
-    const record = tx.readGraphState(this.graphId);
-    if (record === undefined) {
-      throw new OutcomeAdvanceRefusedError(
-        "state-ledger-disagreement",
-        "outcome-runtime: the acceptance transaction sees no state snapshot for graph " +
-        JSON.stringify(this.graphId) +
-        " — nothing was applied",
-      );
-    }
-    const current = readOutcomeGraphState(record, this.plan);
-    const index = this.plan.nodes.findIndex(
-      (node) => node.id === decision.nodeId,
-    );
-    const nodeState = index < 0 ? undefined : current.nodes[index];
-    if (nodeState === undefined) {
-      throw new OutcomeAdvanceRefusedError(
-        "unknown-node",
-        "outcome-runtime: the accepted decision names node " +
-        JSON.stringify(decision.nodeId) +
-        ", which the state does not carry — nothing was applied",
-      );
-    }
-    if (nodeState.status === "settled") {
-      const settled = tx
-        .acceptedEvents(this.graphId)
-        .some((event) => event.attemptId === decision.identity.attemptId);
-      if (!settled) {
-        throw new OutcomeAdvanceRefusedError(
-          "state-ledger-disagreement",
-          "outcome-runtime: node " +
-          JSON.stringify(decision.nodeId) +
-          " is settled in the state, but the ledger holds no accepted event for attempt " +
-          JSON.stringify(decision.identity.attemptId) +
-          " — refusing to advance on a state the ledger does not corroborate",
-        );
-      }
-      return { result: {} };
-    }
-    const advance = advanceOutcomeGraph({
-      plan: this.plan,
-      state: current,
-      decision,
-      now,
-      mintCredential: this.credentialSource,
-      progress,
-      // The invocation identity in effect for THIS submission (D9), written
-      // onto every attempt this advance arms. Absent records nothing, which is
-      // the honest statement for a host that declared no identity.
-      ...(dispatchIdentity === undefined ? {} : { dispatchIdentity }),
-      // THE DURABLE FACTS THE INPUT BINDING IS ASSEMBLED FROM (D6), read
-      // through THIS transaction, with the result this very acceptance commits
-      // overlaid because no read can see it yet.
-      readAcceptedResult: acceptedResultReaderOf(this.graphId, tx, justAccepted),
-    });
-    const effects = advance.dispatches.map((intent) => ({
-      effectId: dispatchEffectIdOf(intent.attemptId),
-      // THE EFFECT IS THE ARMED ATTEMPT'S OWN (P3 item 2). `intent.attemptId` is
-      // the attempt this dispatch is FOR, and it is not the submitting attempt:
-      // accepting `work#1` in a `work -> review` chain arms `review#2`, so the
-      // row must carry `review#2` — the attempt its effect id already names —
-      // or every attempt-scoped fence (the run's unsettled-effect block, a
-      // superseded run's acceptance guard) would join it to the settled feeder
-      // whose acceptance decided to arm it, and the live successor execution
-      // would be exempt from all of them.
-      attemptId: intent.attemptId,
-      kind: "dispatch",
-      // CREDENTIAL-FREE payload: the durable effect names the dispatch target
-      // and nothing else. Neither the effect nor the state carries the
-      // credential itself — the state records its digest and the HOST's store
-      // holds the value the launch is delivered with.
-      payload: this.recovery.dispatchPayloadOf(intent),
-    }));
-    return {
-      result: {
-        effects: Object.freeze(effects),
-        settle: (writeTx) => {
-          // ── The budget moves WITH the settlement (P3 item 3) ─────────────
-          //
-          // THE SETTLED ATTEMPT'S CLAIM IS WITHDRAWN FIRST, in this same
-          // transaction, so a node a loop re-arms is not refused headroom by the
-          // very attempt whose acceptance freed it. It is released, not zeroed:
-          // no usage was reported HERE, so its consumption stays UNKNOWN (a
-          // platform report that arrives later still reconciles it).
-          //
-          // THE RUN COMES FROM THE STATE ROW THIS TRANSACTION READ, not from a
-          // second read: the acceptance is committing against exactly that run,
-          // and a substrate that mints no run identity has no budget rows to
-          // move (its attempts were never claimed).
-          const settledRunId = record.runId;
-          if (settledRunId !== undefined) {
-            this.budget.releaseDispatchClaim(
-              writeTx,
-              settledRunId,
-              decision.nodeId,
-              decision.identity.attemptId,
-              now,
-            );
-            // EVERY SUCCESSOR THIS ACCEPTANCE ARMS IS CLAIMED BEFORE IT IS
-            // WRITTEN. A node with no headroom throws, which rolls the entire
-            // acceptance back: the graph never commits a state whose successor
-            // cannot be dispatched.
-            this.claimSuccessorDispatches(writeTx, settledRunId, advance.dispatches, now);
-          }
-          writeTx.writeGraphState(stateRecordOf(advance.state, now));
-          // THE ATTEMPT'S DISPATCH IS COMPLETE ONCE ITS OUTCOME IS ACCEPTED
-          // (D8). The transition rides the SAME transaction as the settlement,
-          // so an effect can never be left unsettled by an attempt the state
-          // already records as settled. A missing or already-terminal row is
-          // not an error here: a body that predates the effect (or a row a
-          // fixture stripped) must not fail an acceptance, and a terminal row
-          // is exactly what this transition wants it to be.
-          writeTx.markEffectDone(
-            this.graphId,
-            dispatchEffectIdOf(decision.identity.attemptId),
-          );
-        },
-      },
-      advance,
-    };
   }
 
   /**

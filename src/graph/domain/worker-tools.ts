@@ -3,6 +3,37 @@ export interface WorkerToolPresentation {
   readonly preload?: readonly string[];
 }
 
+/**
+ * THE CLOSED VOCABULARY of graph face tool names: the ONE list every face that
+ * grants, exposes or judges a graph tool is written against.
+ */
+export const GRAPH_TOOL_NAMES = Object.freeze([
+  "graph_declare",
+  "graph_submit_outcome",
+  "graph_audit",
+  "graph_status",
+  "graph_wait",
+  "graph_control",
+  "graph_worker_tools",
+  "graph_worker_code",
+] as const);
+
+/** One tool name in the graph face's closed vocabulary. */
+export type GraphToolName = (typeof GRAPH_TOOL_NAMES)[number];
+
+/** Whether one caller-supplied string is a graph face tool name. */
+export function isGraphToolName(toolName: string): toolName is GraphToolName {
+  return GRAPH_TOOL_NAMES.some((name) => name === toolName);
+}
+
+/** The delegation grant a worker role may receive when it owns subagents. */
+export const WORKER_DELEGATION_GRAPH_TOOLS: readonly GraphToolName[] = Object.freeze([
+  "graph_declare",
+  "graph_wait",
+  "graph_status",
+  "graph_control",
+]);
+
 export function isWorkerTaskTool(name: string): boolean {
   const canonical = name.startsWith("rb_") ? name.slice(3) : name;
   return !canonical.startsWith("graph_") && !canonical.startsWith("team_") &&

@@ -1,3 +1,5 @@
+import { describeValue, nonEmptyString } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { APPROVAL_POLICY_ENV, createApprovalPolicy, type ApprovalPolicy } from "./approval-policy.ts";
 import { spawnSync } from "node:child_process";
 
@@ -1422,25 +1424,4 @@ function describeMapping(mapping: {
     " / outcome " +
     JSON.stringify(mapping.outcome)
   );
-}
-
-/** A non-empty string, or `undefined`. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

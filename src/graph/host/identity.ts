@@ -1,3 +1,4 @@
+import { nonEmptyString } from "../domain/reading.ts";
 import type {
   HostIdentityCapability,
   HostInvocationIdentity,
@@ -200,9 +201,4 @@ export function hostWorkerIdentityCapability(
     bindingFor: (attempt: HostWorkerAttemptRef): HostWorkerBinding | undefined =>
       source.bindingFor(attempt),
   });
-}
-
-/** A non-empty string, or `undefined`. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
 }

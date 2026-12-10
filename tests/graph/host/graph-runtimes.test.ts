@@ -109,3 +109,54 @@ describe("host runtime lifecycle", () => {
     }
   });
 });
+
+describe("host runtime cache lifecycle", () => {
+  it("does not re-read and re-verify the immutable definition on cached access", async () => {
+    const { runtimes } = runtimeFixture();
+    const read = vi.spyOn(GraphStore.prototype, "readDefinition");
+    try {
+      const first = await runtimes.get(PLAIN_GRAPH_ID);
+      const callsAfterOpen = read.mock.calls.length;
+      expect(callsAfterOpen).toBeGreaterThan(0);
+      const second = await runtimes.get(PLAIN_GRAPH_ID);
+      expect(second).toBe(first);
+      expect(read.mock.calls.length).toBe(callsAfterOpen);
+    } finally {
+      read.mockRestore();
+      runtimes.close();
+    }
+  });
+
+  it("bounds cached runtimes and releases evicted ledger handles", async () => {
+    const root = mkdtempSync(join(tmpdir(), "host-runtime-limit-"));
+    roots.push(root);
+    for (let i = 0; i < 3; i++) {
+      persistDeclaredGraph(buildDeclaredOutcomeGraph({
+        declaration: { ...plainDeclaration(), name: `graph.runtime.${i}` },
+      }), root);
+    }
+    const runtimes = new HostGraphRuntimes(
+      root,
+      { validators: EMPTY_VALIDATORS, artifactRoot: root, clock: () => NOW },
+      { maxOpen: 2 },
+    );
+    try {
+      const first = await runtimes.get("graph.runtime.0");
+      expect(runtimes.pinnedCount).toBe(1);
+      // The completion bridge releases the runtime (not the entry wrapper).
+      runtimes.release(first.runtime);
+      expect(runtimes.pinnedCount).toBe(0);
+      const second = await runtimes.get("graph.runtime.1");
+      runtimes.release(second);
+      const third = await runtimes.get("graph.runtime.2");
+      expect(runtimes.size).toBe(3);
+      runtimes.release(third);
+      expect(runtimes.size).toBe(2);
+      expect(() => first.ledger.readGraphState("graph.runtime.0")).toThrow("closed");
+      expect(second).toBe(await runtimes.get("graph.runtime.1"));
+    } finally {
+      runtimes.close();
+    }
+    expect(runtimes.size).toBe(0);
+  });
+});

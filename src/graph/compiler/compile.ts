@@ -1,3 +1,12 @@
+import { compareText, describeValue, isRecord } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
+import {
+  ignoreDeclarationFieldIssue,
+  readV3AcceptanceRequirementField,
+  readV3BudgetField,
+  readV3JoinField,
+  readV3OutcomeDataField,
+} from "./declaration-fields.ts";
 import {
   isContractRef,
   type ContractContentSnapshot,
@@ -63,176 +72,44 @@ import {
   type JoinTopology,
 } from "./plan.ts";
 
-// ── Issues ──────────────────────────────────────────────────────────────────
+import type {
+  CompileErrorCode,
+  CompileWarningCode,
+  CompileCode,
+  CompileIssue,
+  SupportedValidatorV3,
+  CompileOptions,
+  CompileResult,
+} from "./compile-types.ts";
+export type {
+  CompileErrorCode,
+  CompileWarningCode,
+  CompileCode,
+  CompileIssue,
+  SupportedValidatorV3,
+  CompileOptions,
+  CompileResult,
+} from "./compile-types.ts";
 
-/**
- * Stable error codes. The later load/refusal slices branch on these strings, so
- * they are part of the contract; message wording is not.
- *
- * The PLAN-LEVEL half of this union is `CompiledTopologyIssueCode`, imported
- * from `plan.ts` rather than restated: the compiler reports the inspector's own
- * codes for a plan-level defect, and the load gate reports the same codes for
- * the same defect, so no rule can acquire two names.
- */
-export type CompileErrorCode =
-  | CompiledTopologyIssueCode
-  | "malformed-declaration"
-  | "duplicate-outcome-id"
-  | "unknown-input-node"
-  | "unknown-input-outcome"
-  | "self-referential-input"
-  | "duplicate-input"
-  | "input-not-upstream"
-  | "input-trigger-not-edge"
-  | "missing-edge-outcome"
-  | "natural-completion-unknown-outcome"
-  | "duplicate-natural-completion"
-  | "duplicate-loop-group-id"
-  | "loop-continuation-outside-group"
-  | "unresolved-contract"
-  | "contract-digest-mismatch"
-  | "unsupported-validator"
-  | "completion-policy-denied"
-  | "unsatisfiable-join";
-
-/**
- * Stable non-blocking warning codes.
- *
- * RETIRED (B9): the one warning was `unused-outcome` — an outcome no edge binds
- * and that is not the natural-completion outcome. That is EXACTLY the case the
- * plan now states positively in `terminalOutcomes`, where an outcome with no
- * outbound edge is a declared EXIT rather than a suspected mistake, so the
- * warning was retired rather than renamed. No warning code is currently
- * defined; the `warnings` list stays in the result so the shape does not churn
- * and a future warning needs no new shape.
- */
-export type CompileWarningCode = never;
-
-/** Every code `compileGraph` can report. */
-export type CompileCode = CompileErrorCode | CompileWarningCode;
-
-/** One machine-readable compilation issue. */
-export interface CompileIssue {
-  /** Stable code; see {@link compileGraph} for the rule each one names. */
-  readonly code: CompileCode;
-  /** Human-readable explanation. Wording is not part of the contract. */
-  readonly message: string;
-  /** Declaration location, e.g. `nodes.review.outcomes[1]`. */
-  readonly path: string;
-}
-
-/**
- * A validator capability the caller declares this build has installed.
- *
- * A VERSIONED capability satisfies a versioned requirement only at that exact
- * version, and pins an unversioned requirement to it. An UNVERSIONED capability
- * can never complete a resolution: it can only cover an unversioned
- * requirement, and because an executable plan must pin an exact version,
- * covering without a version is `unpinned-validator-version`. Matching is
- * identity, never ordering — the same capability-not-membership rule as the
- * storage-format, execution-protocol and contract registries.
- */
-export interface SupportedValidatorV3 {
-  /** Validator name. */
-  readonly validator: string;
-  /** Exact validator version, when the capability is versioned. */
-  readonly version?: number;
-}
-
-/** Inputs the compiler needs beyond the declaration itself. */
-export interface CompileOptions {
-  /**
-   * The installed contract capability. A node's `contractRef` resolves against
-   * it; with no registry supplied, a node that declares a ref fails as
-   * `unresolved-contract`.
-   */
-  readonly contracts?: ContractRegistry;
-  /**
-   * The installed validator capability.
-   *
-   * PROVIDED: every acceptance requirement must resolve to an exact installed
-   * version, or compilation fails — `unsupported-validator` when no capability
-   * has the name, `unpinned-validator-version` when only an unversioned
-   * capability has it. An empty array therefore declares "no validators
-   * installed" and refuses every requirement.
-   *
-   * OMITTED: acceptance requirements cannot be resolved, so compilation answers
-   * a structurally complete but NON-EXECUTABLE DRAFT (`kind: "draft"`)
-   * carrying what is unresolved. It is never silently treated as executable.
-   */
-  readonly supportedValidators?: readonly SupportedValidatorV3[];
-  /**
-   * THE CONCRETE half of the host's acceptance capabilities (A22): the schemas
-   * this host actually installed and the command mappings a trusted policy
-   * actually authorizes.
-   *
-   * An installed validator IDENTITY is not an installed capability. Resolving
-   * only `{ id, version }` let a plan compile `executable` while the schema its
-   * outcome declared was not installed, or while no trusted command policy
-   * authorized a check for its `(graph, node, outcome)` — the gate then answered
-   * a fail-closed `indeterminate` at acceptance, so the plan could never settle
-   * and the operator learned it submission by submission instead of at
-   * declaration.
-   *
-   * This is the SAME description the run path holds (built once by
-   * `assembleHostCapabilities`), not a second compile-time list that could
-   * drift from it.
-   *
-   * OMITTED: no concrete capability is resolved, and the compile behaves exactly
-   * as before (identity resolution only). The shipped tool path always supplies
-   * one.
-   */
-  readonly acceptanceCapabilities?: AcceptanceCapabilitySet;
-  /**
-   * The HOST-INSTALLED completion-policy capability: the exact policy revisions
-   * this process may authorize natural completion against (D6).
-   *
-   * The compiler never reads a policy file — it resolves a declaration's
-   * `completion_policy` REQUEST against this registry, which the host built
-   * from content-pinned authorizations (`loadCompletionPolicies`), so a
-   * declaration that merely names a policy present in the repository (or in a
-   * file a worker wrote) resolves to nothing.
-   *
-   * OMITTED: no request can be resolved, so every natural mapping compiles to a
-   * NON-EXECUTABLE DRAFT naming `completion-policy-unavailable`, never to an
-   * executable plan and never to a silent `explicit` downgrade. A declaration
-   * with no natural completion is unaffected: nothing needed authorizing.
-   */
-  readonly completionPolicies?: CompletionPolicyRegistry;
-}
-
-/**
- * The compilation result: an executable plan, a non-executable DRAFT, or the
- * errors that prevented a plan (with the warnings that were already known).
- *
- * The two success shapes are DELIBERATELY distinct (B9): `kind` is the
- * discriminator, and only `"executable"` licenses persisting or running the
- * plan. A draft carries `unresolved` — the same frozen list the plan body
- * records — so a caller never has to infer executability from the presence of a
- * version somewhere; it carries `unauthorizedCompletions` beside it (D6) for
- * the natural-completion mappings that could not be authorized, so a caller
- * never has to infer an authorization from the absence of a record either.
- */
-export type CompileResult =
-  | {
-    readonly ok: true;
-    readonly kind: "executable";
-    readonly plan: CompiledPlan;
-    readonly warnings: readonly CompileIssue[];
-  }
-  | {
-    readonly ok: true;
-    readonly kind: "draft";
-    readonly plan: CompiledPlan;
-    readonly unresolved: readonly CompiledUnresolvedRequirement[];
-    readonly unauthorizedCompletions: readonly CompiledUnauthorizedCompletion[];
-    readonly warnings: readonly CompileIssue[];
-  }
-  | {
-    readonly ok: false;
-    readonly errors: readonly CompileIssue[];
-    readonly warnings: readonly CompileIssue[];
-  };
+import {
+  dispatchableBefore,
+  unsatisfiableJoinsOf,
+  upstreamOf,
+  snapshotIndex,
+  identityIndex,
+  completionPolicySnapshotIndex,
+  completionPolicyIdentityIndex,
+  succeeded,
+  failed,
+  issue,
+  nodePath,
+  isNonEmptyString,
+  isFiniteNumber,
+  isPositiveSafeInteger,
+  describeRef,
+  describeValidator,
+} from "./compile-support.ts";
+export { unsatisfiableJoinsOf };
 
 // ── Compiler ────────────────────────────────────────────────────────────────
 
@@ -469,121 +346,6 @@ function compileDeclaration(
   return succeeded(createCompiledPlan(body), log.warnings);
 }
 
-/**
- * Every node whose JOIN can never be satisfied, as `unsatisfiable-join` issues.
- *
- * EXPORTED for the same reason `inspectCompiledTopology` is: the rule has one
- * owner, and a reader that needs to re-check a plan against it (a test here, a
- * load gate later) calls this rather than restating the reachability rule.
- * `compileGraph` is still the only WRITER that refuses on it.
- *
- * The runtime's own join reader decides which nodes a consumer waits for
- * (`feederSourcesOf`, imported rather than restated), and this compiler asks the
- * one question the declaration can be WRONG about: can every one of those
- * feeders be dispatched BEFORE it? The closure below is the runtime's own
- * dispatch order — the entry nodes run at start (their joins are never
- * consulted), then a node runs once a predecessor settled AND every feeder its
- * join waits for settled. A feeder outside that closure can only run AFTER the
- * node it feeds, so its arrival can never come, no advance ever arms the node,
- * and the run would hold a pending node that nothing can dispatch. That is a
- * declaration defect, so it is refused at `graph_declare` instead of deadlocking
- * at run time.
- *
- * BENIGN SHAPES KEEP COMPILING. A feeder an entry node or an earlier round can
- * reach is in the closure, so a join that merely waits on a later round still
- * compiles, a loop continuation edge is still not a feeder, and a node with no
- * feeder is never waited for.
- */
-/**
- * The nodes a plan dispatches before `targetId`: its ENTRY nodes, then the
- * transitive closure of the runtime's own arm rule — a node runs once a
- * predecessor OTHER than `targetId` has settled AND its join is satisfied by
- * the nodes that ran before it.
- *
- * `targetId` is excluded from the result, and as a predecessor, because it must
- * run after every feeder it waits for: it can never be the reason one of them
- * ran first. That is the whole question this answers — nothing reachable only
- * THROUGH the node under test is dispatchable before it.
- */
-function dispatchableBefore(
-  plan: JoinTopology,
-  entries: readonly CompiledNode[],
-  targetId: string,
-): Set<string> {
-  const runnable = new Set<string>();
-  const queue: string[] = [];
-  for (const entry of entries) {
-    if (entry.id === targetId || runnable.has(entry.id)) continue;
-    runnable.add(entry.id);
-    queue.push(entry.id);
-  }
-  for (let round = 0; round <= plan.nodes.length; round += 1) {
-    let grew = false;
-    for (const candidate of plan.nodes) {
-      if (candidate.id === targetId || runnable.has(candidate.id)) continue;
-      const reachedBy = plan.edges.some(
-        (edge) => edge.to === candidate.id && edge.from !== targetId && runnable.has(edge.from),
-      );
-      if (!reachedBy) continue;
-      if (
-        !joinSatisfiedBy(
-          candidate,
-          runnable,
-          feederSourcesOf(plan, candidate.id),
-        )
-      ) {
-        continue;
-      }
-      runnable.add(candidate.id);
-      grew = true;
-    }
-    if (!grew) break;
-  }
-  return runnable;
-}
-
-export function unsatisfiableJoinsOf(body: JoinTopology): CompileIssue[] {
-  const entries = entryNodesOf(body);
-  const entryIds = new Set(entries.map((node) => node.id));
-  const issues: CompileIssue[] = [];
-  for (const node of body.nodes) {
-    if (entryIds.has(node.id)) continue;
-    const feeders = feederSourcesOf(body, node.id);
-    if (feeders.length === 0) continue;
-    // The nodes this declaration can DISPATCH BEFORE the node under test — the
-    // closure the runtime's own arm rule computes: the entry nodes run at start,
-    // and a node runs next only once its predecessor has settled AND every
-    // feeder of its join has settled. A feeder outside that closure can never
-    // arrive before the join it feeds, so the join can never be satisfied and
-    // the node can never be armed. This is the declaration-level form of the
-    // runtime's own "nothing is dispatched and a pending node's feeder already
-    // settled" condition, decided BEFORE the run instead of during it.
-    // The node under test is EXCLUDED from the closure, but it is never removed
-    // from the graph: it must run after every feeder its join waits for, so it
-    // cannot be the reason a feeder runs first, and a feeder that only this node
-    // would reach is not dispatchable first either.
-    const runnable = dispatchableBefore(body, entries, node.id);
-    if (joinSatisfiedBy(node, runnable, feeders)) continue;
-    for (const feeder of feeders) {
-      if (runnable.has(feeder)) continue;
-      issues.push(
-        issue(
-          "unsatisfiable-join",
-          `node ${JSON.stringify(node.id)} waits for the accepted result of ` +
-          `${JSON.stringify(feeder)}, but no declared edge reaches that node on a path from ` +
-          `the entry node(s) [${entries.map((entry) => entry.id).join(", ")}] once ` +
-          `${JSON.stringify(node.id)} itself is excluded — the feeder can only run AFTER ` +
-          `this node, so its arrival can never come and the join can never be satisfied; ` +
-          `a loop continuation edge (the group's back-edge) is not a feeder, and a ` +
-          `consumer's join must be satisfied by nodes the graph can dispatch first`,
-          nodePath(node.id) + ".inputs",
-        ),
-      );
-    }
-  }
-  return issues;
-}
-
 // ── Nodes ───────────────────────────────────────────────────────────────────
 
 /**
@@ -804,30 +566,6 @@ function readDeclaredTools(
   return [...names].sort(compareText);
 }
 
-/** Every node a declared edge path can reach `start` FROM (its ancestors). */
-function upstreamOf(
-  edges: readonly CompiledEdge[],
-  start: string,
-): ReadonlySet<string> {
-  const reverse = new Map<string, string[]>();
-  for (const edge of edges) {
-    const list = reverse.get(edge.to);
-    if (list === undefined) reverse.set(edge.to, [edge.from]);
-    else list.push(edge.from);
-  }
-  const seen = new Set<string>();
-  const stack = [...(reverse.get(start) ?? [])];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    if (current === undefined || seen.has(current)) continue;
-    seen.add(current);
-    for (const parent of reverse.get(current) ?? []) {
-      if (!seen.has(parent)) stack.push(parent);
-    }
-  }
-  return seen;
-}
-
 /**
  * Read a node's declared DOWNSTREAM INPUTS and resolve each against the declared
  * graph (§3.5).
@@ -1020,13 +758,7 @@ function compileOutcomes(
 
 /** Read one outcome's optional data contract. */
 function readOutcomeData(raw: unknown): CompiledOutcomeData | null {
-  if (!isRecord(raw)) return null;
-  const schema = raw.schema;
-  if (!isNonEmptyString(schema)) return null;
-  const version = raw.version;
-  if (version === undefined) return { schema };
-  if (!isFiniteNumber(version)) return null;
-  return { schema, version };
+  return readV3OutcomeDataField(raw, "$", ignoreDeclarationFieldIssue) ?? null;
 }
 
 /**
@@ -1233,14 +965,7 @@ function readAcceptance(
 function readAcceptanceRequirement(
   raw: unknown,
 ): AcceptanceRequirementV3 | null {
-  if (!isRecord(raw)) return null;
-  const validator = raw.validator;
-  if (!isNonEmptyString(validator)) return null;
-  const version = raw.version;
-  if (version === undefined) return { validator };
-  const read = readValidatorVersion(version);
-  if (read === undefined) return null;
-  return { validator, version: read };
+  return readV3AcceptanceRequirementField(raw, "$", ignoreDeclarationFieldIssue) ?? null;
 }
 
 /** What one acceptance requirement resolves to against the installed set. */
@@ -1574,82 +1299,14 @@ function authorizeCompletion(
   }
 }
 
-/**
- * Build the plan's completion-policy CONTENT index, keyed by digest in digest
- * order — the same discipline the contract content index follows, so two
- * authorizations that resolved through one body share one entry.
- */
-function completionPolicySnapshotIndex(
-  policies: ReadonlyMap<string, CompletionPolicySnapshot>,
-): Readonly<Record<string, CompletionPolicyBody>> {
-  const index: Record<string, CompletionPolicyBody> = {};
-  for (const digest of [...policies.keys()].sort(compareText)) {
-    const snapshot = policies.get(digest);
-    if (snapshot !== undefined) index[digest] = snapshot.body;
-  }
-  return index;
-}
-
-/**
- * Build the plan's completion-policy IDENTITY index: `id` → `revision` →
- * digest. Inserted in authorization order (nodes are compiled in id order), so
- * the index is deterministic; the order is not load-bearing because
- * `contractDigest` sorts object keys.
- */
-function completionPolicyIdentityIndex(
-  policies: ReadonlyMap<string, CompletionPolicySnapshot>,
-): CompletionPolicyIdentityIndex {
-  const identities = new Map<string, Map<string, string>>();
-  for (const snapshot of policies.values()) {
-    const revisions = identities.get(snapshot.ref.id) ?? new Map<string, string>();
-    revisions.set(snapshot.ref.revision, snapshot.ref.digest);
-    identities.set(snapshot.ref.id, revisions);
-  }
-  return Object.fromEntries(
-    [...identities].map(
-      ([id, revisions]): [string, Readonly<Record<string, string>>] => [
-        id,
-        Object.fromEntries(revisions),
-      ],
-    ),
-  );
-}
-
 // ── Join and budget ─────────────────────────────────────────────────────────
 
 /** Read a node's optional fan-in config, or `null` when it is not one. */
 function readJoin(raw: unknown): JoinConfig | null {
-  if (raw === undefined) return null;
-  if (!isRecord(raw)) return null;
-  if (raw.strategy === "all") return { strategy: "all" };
-  if (raw.strategy === "any") return { strategy: "any" };
-  if (raw.strategy === "quorum") {
-    const quorum = raw.quorum;
-    if (!isPositiveSafeInteger(quorum)) return null;
-    return { strategy: "quorum", quorum };
-  }
-  return null;
+  return readV3JoinField(raw, "$", ignoreDeclarationFieldIssue, {
+    rejectQuorumOnSingle: false,
+  }) ?? null;
 }
-
-/** Budget fields in the runtime vocabulary's declaration order. */
-const BUDGET_FIELDS = [
-  "max_input_tokens",
-  "max_output_tokens",
-  "max_cost_usd",
-  "timeout_ms",
-  "max_retries",
-] as const satisfies readonly (keyof NodeBudgetSpec)[];
-
-/**
- * COMPLETENESS: every field of the runtime budget vocabulary appears in the list
- * above. `satisfies` rejects a name the model does not declare, and this
- * assertion refuses a model field the list omits, so a budget limit cannot be
- * dropped from every compiled plan in silence.
- */
-type AssertNever<T extends never> = T;
-type _EveryBudgetFieldIsCovered = AssertNever<
-  Exclude<keyof NodeBudgetSpec, (typeof BUDGET_FIELDS)[number]>
->;
 
 /**
  * Read a node's optional budget. Only the runtime's five numeric fields are
@@ -1659,16 +1316,7 @@ type _EveryBudgetFieldIsCovered = AssertNever<
  */
 function readBudget(raw: unknown): NodeBudgetSpec | null {
   if (raw === undefined) return null;
-  if (!isRecord(raw)) return null;
-  if (nodeBudgetLimitsOf(raw).kind === "refused") return null;
-  const budget: NodeBudgetSpec = {};
-  for (const field of BUDGET_FIELDS) {
-    const value = raw[field];
-    if (value === undefined) continue;
-    if (!isFiniteNumber(value)) return null;
-    budget[field] = value;
-  }
-  return budget;
+  return readV3BudgetField(raw, "$", ignoreDeclarationFieldIssue) ?? null;
 }
 
 // ── Contracts ───────────────────────────────────────────────────────────────
@@ -2097,190 +1745,4 @@ function membersDeclareOutcome(
 
 // ── Snapshots and result assembly ───────────────────────────────────────────
 
-/**
- * Build the plan's contract CONTENT index, keyed by digest in digest order.
- * Digest keys are SHA-256 hex produced by `contractDigest`, so a
- * prototype-shaped key cannot occur.
- */
-function snapshotIndex(
-  snapshots: ReadonlyMap<string, ContractContentSnapshot>,
-): Readonly<Record<string, ContractContentSnapshot>> {
-  const index: Record<string, ContractContentSnapshot> = {};
-  for (const digest of [...snapshots.keys()].sort(compareText)) {
-    const snapshot = snapshots.get(digest);
-    if (snapshot !== undefined) index[digest] = snapshot;
-  }
-  return index;
-}
-
-/**
- * Build the plan's contract IDENTITY index: `id` → `revision` → digest.
- *
- * Entries are inserted in canonical node order (nodes are compiled in id
- * order), so the index is deterministic for the same declaration; the order is
- * not load-bearing because `contractDigest` sorts object keys, so it never
- * moves the plan revision.
- *
- * Built through `Object.fromEntries` — a data property definition — so an id
- * such as `__proto__` lands in the record instead of on its prototype. The
- * nested shape makes one-identity-one-digest structural, and identity strings
- * are never concatenated into a composite key that could collide.
- */
-function identityIndex(
-  identities: ReadonlyMap<string, ReadonlyMap<string, string>>,
-): ContractIdentityIndex {
-  return Object.fromEntries(
-    [...identities].map(
-      ([id, revisions]): [string, Readonly<Record<string, string>>] => [
-        id,
-        Object.fromEntries(revisions),
-      ],
-    ),
-  );
-}
-
-/**
- * Assemble a successful result with a frozen issue list.
- *
- * The two success shapes are built HERE and nowhere else, so an executable plan
- * and a draft can never be confused for one another at the source: the draft
- * variant carries the plan body's OWN frozen reason lists (the same array
- * instances), and neither shape has the other's discriminant.
- */
-function succeeded(
-  plan: CompiledPlan,
-  warnings: readonly CompileIssue[],
-): CompileResult {
-  const frozenWarnings = Object.freeze([...warnings]);
-  const executability = plan.executability;
-  if (executability.kind === "draft") {
-    return Object.freeze({
-      ok: true as const,
-      kind: "draft" as const,
-      plan,
-      unresolved: executability.unresolved,
-      unauthorizedCompletions: executability.unauthorizedCompletions,
-      warnings: frozenWarnings,
-    });
-  }
-  return Object.freeze({
-    ok: true as const,
-    kind: "executable" as const,
-    plan,
-    warnings: frozenWarnings,
-  });
-}
-
-/** Assemble a failed result with frozen issue lists. */
-function failed(
-  errors: readonly CompileIssue[],
-  warnings: readonly CompileIssue[],
-): CompileResult {
-  return Object.freeze({
-    ok: false as const,
-    errors: Object.freeze([...errors]),
-    warnings: Object.freeze([...warnings]),
-  });
-}
-
-/** Build one frozen issue. */
-function issue(code: CompileCode, message: string, path: string): CompileIssue {
-  return Object.freeze({ code, message, path });
-}
-
 // ── Primitives ──────────────────────────────────────────────────────────────
-
-/** The diagnostic path of a node. */
-function nodePath(id: string): string {
-  return `nodes.${id}`;
-}
-
-/** UTF-16 code-unit order: locale-independent, so ids sort the same everywhere. */
-function compareText(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-/** Whether a value is a non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Whether a value is a non-empty string. */
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-/** Whether a value is a finite number the canonical digest can represent. */
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-/** Whether a value is a positive safe integer (the capability-legality rule). */
-function isPositiveSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value > 0
-  );
-}
-
-/** A contract ref as a diagnostic token: `"id"@"revision"`. */
-function describeRef(ref: ContractRef): string {
-  return `${JSON.stringify(ref.id)}@${JSON.stringify(ref.revision)}`;
-}
-
-/** A validator requirement as a diagnostic token. */
-function describeValidator(requirement: AcceptanceRequirementV3): string {
-  return requirement.version === undefined
-    ? JSON.stringify(requirement.validator)
-    : `${JSON.stringify(requirement.validator)} version ${requirement.version}`;
-}
-
-/** Describe an arbitrary value for a diagnostic without ever throwing or leaking. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null) return "null";
-  if (typeof value === "object") {
-    return Array.isArray(value) ? "an array" : "an object";
-  }
-  try {
-    return String(value);
-  } catch {
-    // A function whose `toString` raises is still describable by its type.
-    return `a ${typeof value}`;
-  }
-}
-
-/**
- * The message of a thrown value, for a diagnostic.
- *
- * TOTALITY: the value reaching this boundary is whatever escaped a declaration
- * read, so it can be hostile itself — a Proxy raises from `getPrototypeOf`,
- * which makes `instanceof` throw, and one that raises from `get` throws on a
- * `.message` read and again when coerced with `String`. Every step is
- * therefore guarded on its own: a diagnostic must never become the exception it
- * is reporting.
- */
-function errorText(error: unknown): string {
-  const message = readStringProperty(error, "message");
-  if (message !== undefined) return message;
-  try {
-    return String(error);
-  } catch {
-    return "a thrown value that could not be described";
-  }
-}
-
-/** Read one string-valued property from a possibly hostile value, or `undefined`. */
-function readStringProperty(value: unknown, key: string): string | undefined {
-  if (typeof value !== "object" && typeof value !== "function") return undefined;
-  if (value === null) return undefined;
-  try {
-    const property: unknown = Reflect.get(value, key);
-    return typeof property === "string" ? property : undefined;
-  } catch {
-    return undefined;
-  }
-}

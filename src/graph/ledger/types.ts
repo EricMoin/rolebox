@@ -1,16 +1,14 @@
-import type { ApprovalGrant } from "../policy/approval-policy.ts";
+import type { ApprovalGrant } from "../domain/approval.ts";
 import type {
   BudgetLimitKind,
   BudgetUsageAmounts,
   NodeBudgetLimits,
 } from "../domain/budget.ts";
-import type { AcceptedArtifact, AcceptedData } from "../domain/model.ts";
+import type { AcceptedArtifact, AcceptedData, AcceptedResultRecord } from "../domain/accepted.ts";
+export type { AcceptedResultRecord } from "../domain/accepted.ts";
 
 // ── Format identity ─────────────────────────────────────────────────────────
 
-/**
- * The ledger layout this build writes.
- */
 /** Format 8 adds storage identity and the approval authority pinned to each request. */
 export const LEDGER_FORMAT_VERSION = 9;
 
@@ -232,26 +230,6 @@ export const CONTROL_COMMAND_NAMES: readonly ControlCommandName[] = Object.freez
   ...CONTROL_COMMAND_LITERALS,
 ]);
 
-/**
- * The control commands that STOP one ATTEMPT — the single owner of the
- * classification (P3 item 1).
- *
- * WHY IT IS A SET AND NOT A SCOPE. A `failure`, a `timeout`, a `cancel` and a
- * `budget-stop` are the four commands that end the attempt they name: the
- * attempt accepts nothing afterwards, because its execution was already
- * declared over. `retry` is deliberately ABSENT — it is a SUCCESSOR command
- * recorded BESIDE a stopping decision, never a competitor — and so are the
- * approval commands, which pause and resolve an attempt rather than end it.
- *
- * WHY ONE OWNER. The store's own conditional INSERT refuses a second STOPPING
- * command on one attempt with exactly this set (the store's SQL list is
- * GENERATED from this constant, so the two cannot drift), the acceptance guard
- * refuses a
- * batch for an attempt the set names, and the launch decision refuses to
- * (re-)create a stopped attempt's execution. Three readers of one rule, so the
- * classification is stated once and cannot drift: an attempt carries at most
- * one stopping fact, whichever of a command and an acceptance commits first.
- */
 /**
  * The STOPPING commands as CLOSED LITERALS — the one list both the export below
  * and the completeness assertion under it are derived from.
@@ -1265,6 +1243,11 @@ export interface AcceptanceBatch {
   readonly effects?: readonly PendingEffectRecord[];
 }
 
+/** One acceptance batch plus the accepted result the same transaction commits. */
+export interface GraphAcceptanceBatch extends AcceptanceBatch {
+  readonly acceptedResult?: AcceptedResultRecord;
+}
+
 /**
  * The verdict of one `commitAccepted`, encoding the protocol's idempotency
  * rules verbatim:
@@ -1412,19 +1395,10 @@ export type EffectTransition =
 // ── Port ────────────────────────────────────────────────────────────────────
 
 /**
- * The ledger's write surface, as seen INSIDE a transaction.
- *
- * A caller's `runInTransaction` callback receives this object instead of the
- * ledger itself, and it deliberately exposes every read and write the port
- * has — reads see the transaction's own uncommitted writes, and the engine
- * state write that lands with the reducer joins the same transaction through
- * this surface.
- */
-/**
  * One artifact revision an acceptance RETAINED, as a consumer sees it.
  *
  * AN ALIAS OF THE DOMAIN'S ONE DECLARATION (F-08): `AcceptedArtifact` in
- * ../domain/model.ts owns the shape, so a substrate answers what it retained
+ * ../domain/accepted.ts owns the shape, so a substrate answers what it retained
  * without the port growing a second spelling that could drift.
  */
 export type RetainedArtifactRef = AcceptedArtifact;

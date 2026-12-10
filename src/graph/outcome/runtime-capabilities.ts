@@ -5,7 +5,7 @@ import {
   classifyExecutionProtocol, isOutcomeProtocolHandler, type ExecutionProtocolRegistry,
 } from "../protocol/execution-protocol.ts";
 import type { OutcomeRuntimeRefusal } from "./runtime-contract.ts";
-import { describeValue } from "./runtime-refusals.ts";
+import { describeValue } from "../domain/reading.ts";
 
 export function completionCapabilityRefusal(
   plan: CompiledPlan,

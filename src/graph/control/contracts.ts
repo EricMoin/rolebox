@@ -1,3 +1,4 @@
+import { isRecord } from "../domain/reading.ts";
 import type { ApprovalPolicy } from "../policy/approval-policy.ts";
 import type { BudgetReport } from "../domain/budget.ts";
 import type { AttemptCredentialSource } from "../outcome/attempt-credential.ts";
@@ -601,11 +602,6 @@ export type GraphControlResult =
   };
 
 // ── Reading an applied answer ───────────────────────────────────────────────
-
-/** Whether a value is a non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
  * Whether ONE value is a member of the control vocabulary

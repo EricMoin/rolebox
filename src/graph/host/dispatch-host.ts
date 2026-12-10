@@ -431,6 +431,20 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
     return this.platformExecutions.get(executionCacheKeyOf(effect));
   }
 
+  /** Forget this process's platform reading and diagnostics for one effect. */
+  forget(effect: OutcomeDispatchEffectKey): void {
+    const key = executionCacheKeyOf(effect);
+    this.platformExecutions.delete(key);
+    this.unboundReports.delete(key);
+    this.executions.forget(effect);
+  }
+
+  /** Drop every process-local cache this adapter holds. */
+  close(): void {
+    this.platformExecutions.clear();
+    this.unboundReports.clear();
+  }
+
   /**
    * Refresh the platform's readings for these probes (the port's `prime`).
    *

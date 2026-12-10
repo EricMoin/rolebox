@@ -1,3 +1,4 @@
+import { describeValue } from "../domain/reading.ts";
 import type { DatabaseDriver } from "../../memory/db-driver.ts";
 import {
   NO_BUDGET_LIMITS,
@@ -19,10 +20,20 @@ import type {
 } from "../ledger/types.ts";
 import { GraphStoreWriteError } from "./errors.ts";
 import { malformedRow } from "./format.ts";
+import { asRow, readText, requireIdentifier as requireIdentifierValue } from "./row-readers.ts";
 import {
   GRAPH_STORE_TABLES,
   type BudgetReservationColumnName,
 } from "./schema.ts";
+
+const requireBudgetIdentifier = (value: unknown, field: string): string =>
+  requireIdentifierValue(
+    value,
+    field,
+    "invalid-record",
+    "the budget row was refused and nothing was written",
+    "graph-store",
+  );
 
 /**
  * Every status a reservation row can carry, as the table's CHECK declares.
@@ -281,31 +292,6 @@ export function reserveDispatchStatement(
   return Object.freeze({ sql, params: Object.freeze(params) });
 }
 
-/** Name what was received for a diagnostic, without throwing on the value. */
-function describeValue(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (typeof value === "bigint") return `${String(value)}n`;
-  return typeof value;
-}
-
-/** A non-empty identifier, or a refused write. */
-function requireIdentifier(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new GraphStoreWriteError(
-      "invalid-record",
-      "graph-store: " +
-      field +
-      " is " +
-      describeValue(value) +
-      ", not a non-empty identifier — the budget row was refused and nothing was written",
-    );
-  }
-  return value;
-}
-
 /** A non-negative safe integer, or a refused write. */
 function requireCount(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
@@ -343,36 +329,6 @@ function optionalAmount(value: unknown, field: string): number | undefined {
 }
 
 // ── Row readers ─────────────────────────────────────────────────────────────
-
-/** One row-shaped answer, or a refusal of what the driver returned instead. */
-function asRow(value: unknown, filePath: string, table: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw malformedRow(
-      filePath,
-      table,
-      `the driver answered ${describeValue(value)} instead of a row`,
-    );
-  }
-  return value as Record<string, unknown>;
-}
-
-/** One TEXT column as a non-empty string. */
-function readText(
-  row: Record<string, unknown>,
-  column: string,
-  filePath: string,
-  table: string,
-): string {
-  const value = row[column];
-  if (typeof value !== "string" || value.length === 0) {
-    throw malformedRow(
-      filePath,
-      table,
-      `${column} is ${describeValue(value)}, not a non-empty string`,
-    );
-  }
-  return value;
-}
 
 /** One INTEGER column as a non-negative safe integer. */
 function readCount(
@@ -544,11 +500,11 @@ export class BudgetTables {
    * loses at the database, not in a comparison performed beside it.
    */
   reserveDispatch(input: BudgetReserveInput): BudgetReserveResult {
-    const graphId = requireIdentifier(input.graphId, "budget.graphId");
-    const runId = requireIdentifier(input.runId, "budget.runId");
-    const nodeId = requireIdentifier(input.nodeId, "budget.nodeId");
-    const attemptId = requireIdentifier(input.attemptId, "budget.attemptId");
-    const effectId = requireIdentifier(input.effectId, "budget.effectId");
+    const graphId = requireBudgetIdentifier(input.graphId, "budget.graphId");
+    const runId = requireBudgetIdentifier(input.runId, "budget.runId");
+    const nodeId = requireBudgetIdentifier(input.nodeId, "budget.nodeId");
+    const attemptId = requireBudgetIdentifier(input.attemptId, "budget.attemptId");
+    const effectId = requireBudgetIdentifier(input.effectId, "budget.effectId");
     const at = requireCount(input.at, "budget.at");
     const limits = this.normalizedLimits(input.limits);
     const maxExecutions = input.maxExecutions === undefined
@@ -702,11 +658,11 @@ export class BudgetTables {
    * only case in which "never reserved here" is a fact this store can know.
    */
   reconcileUsage(input: BudgetUsageInput): BudgetUsageResult {
-    const graphId = requireIdentifier(input.graphId, "budget.graphId");
-    const runId = requireIdentifier(input.runId, "budget.runId");
-    const nodeId = requireIdentifier(input.nodeId, "budget.nodeId");
-    const attemptId = requireIdentifier(input.attemptId, "budget.attemptId");
-    const effectId = requireIdentifier(input.effectId, "budget.effectId");
+    const graphId = requireBudgetIdentifier(input.graphId, "budget.graphId");
+    const runId = requireBudgetIdentifier(input.runId, "budget.runId");
+    const nodeId = requireBudgetIdentifier(input.nodeId, "budget.nodeId");
+    const attemptId = requireBudgetIdentifier(input.attemptId, "budget.attemptId");
+    const effectId = requireBudgetIdentifier(input.effectId, "budget.effectId");
     const at = requireCount(input.at, "budget.at");
     const executions =
       input.usage.executions === undefined
@@ -864,10 +820,10 @@ export class BudgetTables {
    * node's remaining budget forever.
    */
   releaseReservation(input: BudgetReleaseInput): BudgetReleaseResult {
-    const graphId = requireIdentifier(input.graphId, "budget.graphId");
-    const runId = requireIdentifier(input.runId, "budget.runId");
-    const nodeId = requireIdentifier(input.nodeId, "budget.nodeId");
-    const attemptId = requireIdentifier(input.attemptId, "budget.attemptId");
+    const graphId = requireBudgetIdentifier(input.graphId, "budget.graphId");
+    const runId = requireBudgetIdentifier(input.runId, "budget.runId");
+    const nodeId = requireBudgetIdentifier(input.nodeId, "budget.nodeId");
+    const attemptId = requireBudgetIdentifier(input.attemptId, "budget.attemptId");
     const at = requireCount(input.at, "budget.at");
     const table = GRAPH_STORE_TABLES.budgetReservations;
     return this.join(() => {

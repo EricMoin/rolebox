@@ -1,6 +1,8 @@
+import { errorText } from "../../utils/error-text.ts";
+import { discardTemporary, isAlreadyPublished } from "../../utils/atomic-publish.ts";
 import { createHash, randomBytes } from "node:crypto";
-import type { AcceptedArtifact } from "../domain/model.ts";
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import type { AcceptedArtifact } from "../domain/accepted.ts";
+import { linkSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** The directory holding retained artifacts, under the graph store root. */
@@ -210,31 +212,3 @@ export function readArtifactById(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Whether a link failure means the identity is already published. */
-function isAlreadyPublished(error: unknown): boolean {
-  return errorCodeOf(error) === "EEXIST";
-}
-
-/** The `code` of a system error, without assuming the value is one. */
-function errorCodeOf(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error)) {
-    return undefined;
-  }
-  const code: unknown = error.code;
-  return typeof code === "string" ? code : undefined;
-}
-
-/** Remove one deposit's temporary file; nothing published ever names it. */
-function discardTemporary(path: string): void {
-  try {
-    unlinkSync(path);
-  } catch {
-    // The temporary is already gone; it was never readable as an object.
-  }
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

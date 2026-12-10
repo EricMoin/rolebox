@@ -74,6 +74,9 @@ export interface GraphToolSetDeps {
     invokingSessionId?: string,
     agent?: string,
   ) => Promise<OutcomeResumeResult> | OutcomeResumeResult | void;
+
+  /** Host hook after an accepted settlement — releases per-attempt resources. */
+  onAttemptSettled?: (graphId: string, nodeId: string, attemptId: string) => void;
 }
 
 export class GraphToolSet {
@@ -202,7 +205,7 @@ export class GraphToolSet {
     invokingSessionId?: string,
     _agent?: string,
   ): Promise<GraphSubmitOutcomeResult> {
-    return submitDeclaredOutcome(
+    const result = await submitDeclaredOutcome(
       {
         workspaceDir: this.deps.stateDir,
         graphId: args.graph_id,
@@ -232,6 +235,14 @@ export class GraphToolSet {
           : { now: this.deps.outcomeNow }),
       },
     );
+    if ("attempt_id" in result && result.decision === "accepted") {
+      try {
+        this.deps.onAttemptSettled?.(args.graph_id, args.node_id, result.attempt_id);
+      } catch {
+        // Resource cleanup is best-effort and must not change a committed answer.
+      }
+    }
+    return result;
   }
 
   graph_control(
@@ -257,12 +268,17 @@ export class GraphToolSet {
     );
   }
 
-  graph_status(args: GraphStatusArgs, invokingSessionId?: string): string {
+  graph_status(args: GraphStatusArgs, invokingSessionId?: string, workspaceRoot?: string): string {
     const query = queryGraphs(this.storeDirectory() ?? engineStateDir(process.cwd()), invokingSessionId);
     const sessionGraphs = invokingSessionId
       ? new Set([...query.graphs, ...query.refused].map(graph => graph.graphId))
       : new Set(this.declaredGraphs.keys());
-    return renderGraphQuery(query, args, sessionGraphs);
+    return renderGraphQuery(
+      query,
+      args,
+      sessionGraphs,
+      workspaceRoot ?? this.deps.directory ?? this.deps.stateDir,
+    );
   }
   private storeDirectory(): string | undefined {
     const isolation = readCredentialIsolationAdapter(this.deps.credentialIsolation);

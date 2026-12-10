@@ -1,13 +1,14 @@
+import { hasExactKeys, isRecord } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import type { CompiledInputRef } from "../compiler/plan.ts";
-import type { OutcomeArrival } from "./state-model.ts";
+import type { OutcomeArrival } from "./arrival.ts";
 import type { AcceptanceLedgerTx, AcceptedResultEvidence } from "../ledger/types.ts";
 import type { ArtifactObjectRead } from "../store/artifacts.ts";
 import type {
   AcceptedArtifact,
   AcceptedData,
   JsonValue,
-} from "../domain/model.ts";
+} from "../domain/accepted.ts";
 
 /** What one settled attempt accepted, as the caller can observe it. */
 export interface AcceptedResultFacts {
@@ -315,27 +316,7 @@ export function readResolvedArtifact(
 
 // ── The persisted shape of a bound input view ───────────────────────────────
 
-/**
- * Whether a value is a non-array record.
- *
- * The state body carries the bound input view as JSON and the dispatch effect
- * payload carries it as JSON too, so BOTH readers below live here, beside the
- * type they materialize: one spelling of the wire shape means a body the state
- * reader accepts is exactly a payload the dispatch reader accepts.
- */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Whether a record carries exactly the named keys — no more, no fewer. */
-function hasExactKeys(
-  record: Record<string, unknown>,
-  names: readonly string[],
-): boolean {
-  const keys = Object.keys(record);
-  return keys.length === names.length && keys.every((key) => names.includes(key));
-}
-
 type AssertNever<T extends never> = T;
 
 /** The fields one {@link ResolvedInput} defines, exactly. */

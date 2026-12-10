@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GraphApplication } from "../../../src/graph/application/graph-application.ts";
+import { GraphStore } from "../../../src/graph/store/graph-store.ts";
 import { GraphWait } from "../../../src/graph/application/graph-wait.ts";
 import { queryGraphs } from "../../../src/graph/query/graph-query.ts";
 import type { OutcomeDispatchRequest, OutcomeDispatchEffectKey } from "../../../src/graph/outcome/dispatch-effects.ts";
@@ -160,6 +161,47 @@ describe("graph wait", () => {
     expect(result.run_id).not.toBe(old.run_id);
   });
 
+  it("does not swallow a cross-process commit racing the wait snapshot", async () => {
+    const f = await fixture(); vi.useFakeTimers();
+    const controller = new AbortController();
+    const script = `import { GraphStore } from ${JSON.stringify(new URL("../../../src/graph/store/graph-store.ts", import.meta.url).href)};
+      import { applyGraphControl } from ${JSON.stringify(new URL("../../../src/graph/control/application.ts", import.meta.url).href)};
+      const store = GraphStore.openFile(process.argv[1]);
+      try {
+        const result = applyGraphControl(store, { graphId: "flow", command: "cancel", reason: "Racing stop",
+          principal: { sessionId: "parent", agentId: "orchestrator" }, at: Date.now() });
+        if (result.kind !== "applied") process.exitCode = 1;
+      } finally { store.close(); }`;
+    let child: ReturnType<typeof spawnSync> | undefined;
+    const original = GraphStore.prototype.transaction;
+    const spy = vi.spyOn(GraphStore.prototype, "transaction").mockImplementation(function (this: GraphStore, ...args: unknown[]) {
+      const result = (original as (...inner: unknown[]) => unknown).apply(this, args);
+      if (child === undefined) {
+        child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script, f.storeRoot], { encoding: "utf8", timeout: 10_000 });
+      }
+      return result;
+    } as never);
+    let resolved: Awaited<ReturnType<typeof f.wait>> | undefined;
+    let rejected: unknown;
+    const waiting = f.wait({}, controller.signal);
+    waiting.then(result => { resolved = result; }, error => { rejected = error; });
+    try {
+      expect(child?.status).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await Promise.resolve();
+      expect(rejected).toBeUndefined();
+      expect(resolved?.status).toBe("stopped");
+      expect(resolved?.reason).toContain("Racing stop");
+    } finally {
+      spy.mockRestore();
+      if (resolved === undefined && rejected === undefined) {
+        controller.abort();
+        await waiting.catch(() => undefined);
+      }
+      vi.useRealTimers();
+    }
+  });
+
   it("observes a control committed by another process", async () => {
     const f = await fixture(); vi.useFakeTimers();
     const waiting = f.wait();
@@ -178,4 +220,24 @@ describe("graph wait", () => {
     expect(result.status).toBe("stopped");
     expect(result.reason).toContain("External stop");
   });
+});
+
+it("does not rebuild the graph view on an unchanged fallback tick", async () => {
+  const f = await fixture();
+  const read = vi.spyOn(GraphStore.prototype, "readDefinition");
+  try {
+    vi.useFakeTimers();
+    const waiting = f.wait();
+    const afterInitial = read.mock.calls.length;
+    expect(afterInitial).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(read.mock.calls.length).toBe(afterInitial);
+    vi.useRealTimers();
+    await f.settle(0);
+    await f.settle(1);
+    expect((await waiting).status).toBe("complete");
+  } finally {
+    read.mockRestore();
+    vi.useRealTimers();
+  }
 });

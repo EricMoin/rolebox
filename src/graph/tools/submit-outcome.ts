@@ -1,3 +1,4 @@
+import { errorText } from "../../utils/error-text.ts";
 import type { CompiledPlan } from "../compiler/plan.ts";
 import type { CompletionPolicyRegistry } from "../policy/completion-policy.ts";
 import { engineStateDir } from "../persistence/paths.ts";
@@ -1174,9 +1175,4 @@ function toDiagnostic(refusal: OutcomeRuntimeRefusal): SubmitOutcomeDiagnostic {
     message: refusal.message,
     ...(refusal.path === undefined ? {} : { path: refusal.path }),
   };
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

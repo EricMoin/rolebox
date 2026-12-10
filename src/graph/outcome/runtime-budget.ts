@@ -6,7 +6,8 @@ import {
 import type { AcceptanceLedger, AcceptanceLedgerTx, BudgetUsageResult } from "../ledger/types.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { dispatchEffectIdOf } from "./dispatch-effects.ts";
-import { describeValue, ledgerReadRefusal, readRuntimeClock, refused } from "./runtime-refusals.ts";
+import { ledgerReadRefusal, readRuntimeClock, refused } from "./runtime-refusals.ts";
+import { describeValue, isRecord } from "../domain/reading.ts";
 import type {
   OutcomeAttemptUsage,
   OutcomeBudgetReading, OutcomeBudgetUsageEntry, OutcomeBudgetUsageOutcome,
@@ -23,11 +24,6 @@ import type {
 type OutcomeBudgetUsageReading =
   | { readonly kind: "ok"; readonly attempts: readonly OutcomeAttemptUsage[]; readonly now: number | undefined }
   | { readonly kind: "malformed"; readonly refusal: OutcomeRuntimeRefusal };
-
-/** Whether a value is a non-null, non-array object (a report's own container). */
-function isRecordValue(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** Budget claims join the caller's transaction; usage reconciliation owns its transaction. */
 export class OutcomeRuntimeBudget {
@@ -303,7 +299,7 @@ export class OutcomeRuntimeBudget {
         detail +
         ", so nothing was recorded",
     });
-    if (!isRecordValue(report)) {
+    if (!isRecord(report)) {
       return { kind: "malformed", refusal: fail("$", "the report is not an object") };
     }
     const rawAttempts = report["attempts"];
@@ -319,7 +315,7 @@ export class OutcomeRuntimeBudget {
     for (let index = 0; index < rawAttempts.length; index += 1) {
       const attempt = rawAttempts[index];
       const path = "$.attempts[" + index + "]";
-      if (!isRecordValue(attempt)) {
+      if (!isRecord(attempt)) {
         return { kind: "malformed", refusal: fail(path, "the entry is not an object") };
       }
       const nodeId = attempt["nodeId"];

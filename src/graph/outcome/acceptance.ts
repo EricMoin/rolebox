@@ -1,9 +1,7 @@
-import {
-  ACCEPTED_DATA_MAX_BYTES,
-  type GraphAcceptanceBatch,
-} from "../store/records.ts";
-import { acceptedDataBytes } from "../store/json.ts";
-import type { AcceptedData, JsonValue } from "../domain/model.ts";
+import { describeValue } from "../domain/reading.ts";
+import { errorText } from "../../utils/error-text.ts";
+import { ACCEPTED_DATA_MAX_BYTES, acceptedDataBytes, type AcceptedData, type JsonValue } from "../domain/accepted.ts";
+import type { GraphAcceptanceBatch } from "../ledger/types.ts";
 import {
   readPlanExecutability,
   readValidatorVersion,
@@ -1124,20 +1122,4 @@ function describeUnauthorizedCompletions(
 function describeKeys(keys: readonly ValidatorKey[]): string {
   if (keys.length === 0) return "none";
   return keys.map((key) => validatorKeyText(key)).join(", ");
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describeValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
-}
-
-/** The message of a caught value, without assuming it is an Error. */
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

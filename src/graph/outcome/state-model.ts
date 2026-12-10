@@ -1,4 +1,6 @@
-import type { HostInvocationIdentity } from "./host-identity.ts";
+import type { HostInvocationIdentity } from "../domain/identity.ts";
+import type { OutcomeArrival } from "./arrival.ts";
+export type { OutcomeArrival } from "./arrival.ts";
 import type { OutcomeLoopProgress } from "./progress.ts";
 import type { DownstreamInputRefusal, ResolvedInput } from "./inputs.ts";
 
@@ -124,14 +126,7 @@ export interface SettledNodeState {
  */
 export type OutcomeNodeState = PendingNodeState | DispatchedNodeState | SettledNodeState;
 
-export interface OutcomeArrival {
 
-  readonly from: string;
-
-  readonly outcome: string;
-
-  readonly attemptId: string;
-}
 
 export type OutcomeGraphPhase =
   | "ready"
@@ -287,4 +282,3 @@ export const OUTCOME_STATE_BODY_V9 = 9 as const;
 export const OUTCOME_STATE_BODY_V10 = 10 as const;
 
 export const CURRENT_OUTCOME_STATE_BODY = OUTCOME_STATE_BODY_V10;
-

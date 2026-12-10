@@ -998,7 +998,9 @@ describe("retry — a command commits whole or not at all", () => {
       expect(readRows(fixture).decisions.map((decision) => decision.successorAttemptId)).toEqual([
         "work#2",
       ]);
-      expect(credentialRows(fixture)).toBe(2);
+      // The applied control released the superseded attempt's credential
+      // record, so only the successor attempt's record remains.
+      expect(credentialRows(fixture)).toBe(1);
     } finally {
       fixture.host.close();
     }

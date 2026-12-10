@@ -38,7 +38,7 @@
  */
 import { errorText } from "../../utils/error-text.ts";
 import type { OutcomeProposal } from "./proposal.ts";
-import { describeValue } from "./runtime-refusals.ts";
+import { describeValue } from "../domain/reading.ts";
 
 // ── The delivery envelope ───────────────────────────────────────────────────
 

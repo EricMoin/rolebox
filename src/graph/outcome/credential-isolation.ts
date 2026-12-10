@@ -1,3 +1,4 @@
+import { hasExactKeys, isPlainRecord as isRecord, nonEmptyString } from "../domain/reading.ts";
 // ── Identity and refusal code ───────────────────────────────────────────────
 
 /**
@@ -91,19 +92,8 @@ export interface CredentialIsolationAdapter {
 
 // ── The store half (version 2) ──────────────────────────────────────────────
 
-/**
- * The attempt one stored credential belongs to. Runtime provenance only:
- * every component is minted or compiled by the runtime, never supplied by a
- * worker or a submission.
- */
-export interface CredentialStoreIdentity {
-  /** The graph the attempt belongs to. */
-  readonly graphId: string;
-  /** The plan node the attempt executes. */
-  readonly nodeId: string;
-  /** The runtime-minted attempt the credential names. */
-  readonly attemptId: string;
-}
+export type { CredentialStoreIdentity } from "../domain/identity.ts";
+import type { CredentialStoreIdentity } from "../domain/identity.ts";
 
 /**
  * The host's own store for the credential ITSELF — the half a declaration
@@ -607,28 +597,4 @@ function readGuarantees(raw: unknown): CredentialIsolationGuarantees | undefined
     protectedCredentialStore: true as const,
     perAttemptDelivery: true as const,
   });
-}
-
-/** Whether a value is a PLAIN, non-array record. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-/** A non-empty string, or `undefined`. */
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/** Whether a record's own enumerable keys are EXACTLY the given set. */
-function hasExactKeys(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): boolean {
-  const own = Object.keys(record);
-  if (own.length !== keys.length) return false;
-  return keys.every((key) => own.includes(key));
 }

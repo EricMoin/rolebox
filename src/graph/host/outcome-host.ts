@@ -19,8 +19,6 @@ export {
 export type { OutcomeWorkerPrincipal, OutcomeWorkerToolGrant, OutcomeWorkerToolBoundary, OutcomeToolAttribution } from "./tool-binding.ts";
 
 
-import { join } from "node:path";
-
 import type { CanonicalToolDef } from "../../platform/types.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { createLogger, logEvent, withLogScope } from "../../log/index.ts";
@@ -40,8 +38,9 @@ import {
   parentAttemptInactiveRefusal,
 } from "./attempt-lifecycle.ts";
 import { SqliteAcceptanceLedger } from "../ledger/sqlite-ledger.ts";
+import type { OutcomeCancelDeliveryReport } from "./cancel-types.ts";
+export type { OutcomeCancelDeliveryEntry, OutcomeCancelDeliveryReport } from "./cancel-types.ts";
 import {
-  STOPPING_CONTROL_COMMANDS,
   type AcceptedEventRecord,
   type ControlDecisionRecord,
   type PendingEffectRecord,
@@ -50,7 +49,6 @@ import {
 import {
   OutcomeGraphRuntime,
   type AttemptCredentialReissueFence,
-  type HostCompletionAttemptRef,
   type HostCompletionAuthority,
   type OutcomeBudgetReading,
   type OutcomeBudgetUsageOutcome,
@@ -59,11 +57,9 @@ import {
   type OutcomeResumeResult,
   type OutcomeStartGuardOptions,
 } from "../outcome/runtime.ts";
-import type { HostDerivedSettlement } from "../outcome/host-derived.ts";
 import type {
   CredentialIsolationCapability,
   CredentialStoreIdentity,
-  DurableCredentialStore,
 } from "../outcome/credential-isolation.ts";
 import type {
   HostIdentityCapability,
@@ -72,49 +68,26 @@ import type {
   HostWorkerIdentityCapability,
 } from "../outcome/host-identity.ts";
 import {
-  createValidatorRegistry,
   validatorKeyText,
-  type ValidatorRegistry,
 } from "../outcome/validators.ts";
-import type { CompletionPolicyRegistry } from "../policy/completion-policy.ts";
 import type {
   HostAttemptBinding,
-  HostDispatchDelivery,
   HostDispatchInvocation,
 } from "./dispatch-host.ts";
-import type { HostDispatchExecution } from "./execution-index.ts";
 import type {
   OutcomeDispatchEffectKey, OutcomeDispatchTarget, OutcomeExecutionProbe,
   OutcomeExecutionQuery
 } from "../outcome/dispatch-effects.ts";
-import {
-  cancelEffectIdOf,
-  confirmCancelIntent,
-  markCancelRequested,
-  recordCancelIntent,
-  type OutcomeCancelIntentInput,
-  type OutcomeCancelRequestStep,
-  type OutcomeExecutionCancelAnswer,
-  type OutcomeExecutionCancelProbe,
-  type OutcomeExecutionCancellation,
-} from "../outcome/cancel.ts";
+import type { OutcomeExecutionCancellation } from "../outcome/cancel.ts";
 import {
   dispatchEffectIdOf,
   dispatchEffectKeyOf,
 } from "../outcome/dispatch-effects.ts";
 import { readDispatchRequest } from "../outcome/runtime-readings.ts";
-import type {
-  OutcomeEffectDivergence,
-  OutcomeRuntimeRefusal,
-} from "../outcome/runtime.ts";
 import { HostOutcomeDispatch } from "./dispatch-host.ts";
-import {
-  INPUT_DELIVERY_DIR,
-  type InputDeliveryLocation,
-} from "./input-view.ts";
+import type { InputDeliveryLocation } from "./input-view.ts";
 import {
   HostExecutionIndex,
-  hostExecutionNotCreated,
   type HostExecutionIdentity,
 } from "./execution-index.ts";
 import { HostCredentialVault } from "./credential-vault.ts";
@@ -125,7 +98,6 @@ import {
   HostDispatchCompletionBridge,
   type HostCompletionAttempt,
   type HostCompletionReport,
-  type HostCompletionSettlement,
 } from "./completion-bridge.ts";
 import {
   createHostInvocationHolder,
@@ -135,6 +107,78 @@ import {
   type HostInvocationHolder,
   type HostWorkerSessionHolder,
 } from "./identity.ts";
+import {
+  createCompletionAuthority,
+  createCredentialReading,
+  createDispatchOptions,
+  createInputDeliveryLocation,
+  createReissueFence,
+  createRuntimeOptions,
+} from "./outcome-host-assembly.ts";
+import {
+  createRecoveryReportAccumulator,
+  reconcileRecoveredArmedAttempts,
+  unconfirmedExecutionsOf,
+} from "./outcome-host-recovery.ts";
+import {
+  blockedCancelDeliveryReport,
+  cancelTargetDecisionsOf,
+  completedCancelDeliveryReport,
+  deliverPreparedCancels,
+  emptyCancelDeliveryReport,
+  prepareCancelDeliveries,
+} from "./outcome-host-cancel.ts";
+
+import type {
+  HostCredentialReading,
+  HostCompletionWatchPort,
+  HostDerivedOutcomePort,
+  HostExecutionObservation,
+  HostExecutionObservationPort,
+  HostFinishedAttemptReport,
+  OutcomeCancelDeliveryOptions,
+  OutcomeHostAwaitingCompletion,
+  OutcomeHostDurability,
+  OutcomeHostExpiredApproval,
+  OutcomeHostInvocation,
+  OutcomeHostOptions,
+  OutcomeHostRecoveryReport,
+  OutcomeHostUnwatchedExecution,
+  OutcomeHostWatchOptions,
+  OutcomeHostWatchReport,
+} from "./outcome-host-types.ts";
+export type {
+  OutcomeHostDurability,
+  HostCredentialReading,
+  OutcomeHostOptions,
+  HostExecutionObservation,
+  HostExecutionObservationPort,
+  HostDerivedOutcome,
+  HostDerivedOutcomePort,
+  HostCompletionWatchVerdict,
+  HostCompletionWatchPort,
+  OutcomeHostUnwatchedExecution,
+  OutcomeHostWatchReport,
+  OutcomeHostWatchOptions,
+  HostFinishedAttemptReport,
+  OutcomeHostInvocation,
+  OutcomeHostEffectRefusal,
+  OutcomeHostAwaitingCompletion,
+  OutcomeHostUnconfirmedExecution,
+  OutcomeCancelDeliveryOptions,
+  OutcomeHostExpiredApproval,
+  OutcomeHostRecoveryReport,
+} from "./outcome-host-types.ts";
+
+import {
+  describeUnwatched,
+  unfinishedAttempt,
+  boundNodeIdOf,
+  describeCompletionMiss,
+  readDerivedOutcome,
+  describeFinishedAttempt,
+  describeWatchFailure,
+} from "./outcome-host-diagnostics.ts";
 
 interface WorkerGraphBindings {
   readonly dispatch: ReadonlyMap<string, OutcomeDispatchTarget>;
@@ -166,767 +210,6 @@ const BASELINE_WORKER_GRANT: OutcomeWorkerToolGrant = Object.freeze({ inheritedT
  * never break the code it observes.
  */
 const log = createLogger("graph:host");
-
-// ── Options and result shapes ───────────────────────────────────────────────
-
-/** How long the host's vault and execution index outlive the process. */
-export type OutcomeHostDurability = "file" | "memory";
-
-/**
- * THE CREDENTIAL SURFACE THE HOST PUBLISHES — reading only, and scoped to the
- * identity the CALLER owns.
- *
- * WHY IT IS NOT THE VAULT. {@link OutcomeHost} is handed to the tool face, the
- * completion bridge and (as `readonly host`) to the exported
- * {@link GraphApplication}, so its public type is a capability statement. The
- * whole `HostCredentialVault` includes `mint`/`remember`/`forget`/`close` and
- * the runtime's `{remember, resolve}` store — none of which a diagnostic caller
- * needs — and its `resolve(identity)` answers the bearer for ANY identity the
- * caller names. The host therefore publishes this reading instead: the three
- * reads, and no write, no minting and no store.
- *
- * SCOPED BY THE HOST'S OWN BINDING, NOT BY THE CALLER. While a call is in
- * flight from a session this host bound as a DISPATCHED WORKER
- * ({@link OutcomeHost.workerPrincipalOf}), only the attempt that session is the
- * worker of is readable; every other identity answers
- * `undefined`/`false`/`undefined` exactly as an absent record would. A caller
- * that is not a bound worker — the declaring principal, and every host-internal
- * or out-of-invocation read — is unaffected.
- */
-export interface HostCredentialReading {
-  /**
-   * The credential this host holds for exactly that attempt, or `undefined`.
-   * The runtime reports an effect it cannot resolve instead of launching it.
-   */
-  resolve(identity: CredentialStoreIdentity): string | undefined;
-  /** Whether this host holds a credential for exactly that attempt. */
-  has(identity: CredentialStoreIdentity): boolean;
-  /**
-   * What the durable store records for one attempt: `"retained"` (the value is
-   * on disk), `"not-retained"` (the attempt is recorded, the value is not), or
-   * `undefined` (no record at all). A DIAGNOSTIC — it never returns the value.
-   */
-  durableRecord(
-    identity: CredentialStoreIdentity,
-  ): "retained" | "not-retained" | undefined;
-}
-
-/** Inputs to {@link OutcomeHost.open}. */
-export interface OutcomeHostOptions {
-  /**
-   * The workspace whose `.rolebox/state` store holds the declared graphs'
-   * persisted plans. Also the default artifact root.
-   */
-  readonly workspaceDir: string;
-  /**
-   * The HOST-owned root the vault, the execution index and the acceptance
-   * ledger live under. Deliberately NOT the workspace by default — see
-   * `credential-vault.ts` for the boundary this root can and cannot give.
-   */
-  readonly storeRoot: string;
-  /** How the platform starts one attempt. See `dispatch-host.ts`. */
-  readonly deliver: HostDispatchDelivery;
-  /** Resolve task tools for the compiled worker role in the declaring host invocation. */
-  readonly workerTaskToolsOf?: (invocation: HostDispatchInvocation, workerAgent: string) => readonly string[] | undefined;
-  /** Resolve graph delegation tools for workers whose role owns private direct subagents. */
-  readonly workerDelegationToolsOf?: (
-    invocation: HostDispatchInvocation,
-    workerAgent: string,
-  ) => readonly GraphToolName[] | undefined;
-  /** A preset can own worker presentation. Returning undefined keeps the node's declared mode. */
-  readonly workerToolPresentationOf?: (
-    invocation: HostDispatchInvocation, workerAgent: string, inheritedTools: readonly string[] | undefined,
-  ) => WorkerToolPresentation | undefined;
-  readonly defaultWorkerToolPresentation?: WorkerToolPresentation;
-  /** The validator capabilities this host installs (defaults to none). */
-  readonly validators?: ValidatorRegistry;
-  /** The completion policies this host authorized (defaults to none). */
-  readonly completionPolicies?: CompletionPolicyRegistry;
-  /** Root every evidence reference resolves inside. Defaults to `workspaceDir`. */
-  readonly artifactRoot?: string;
-  /**
-   * Where a dispatch publishes the input files its worker reads (D7). Defaults
-   * to `<storeRoot>/input-deliveries`.
-   *
-   * THE RETAINED OBJECTS ARE READ FROM THE HOST'S OWN STORE ROOT, not from
-   * {@link OutcomeHostOptions.artifactRoot}: that option is the root evidence
-   * REFERENCES resolve inside (the workspace), while the content the acceptance
-   * deposited lives in the immutable store the shipped assembly roots at
-   * `storeRoot` (`createShippedAcceptanceValidators`, which is handed the same
-   * value). A host whose assembly roots the content store elsewhere passes
-   * `inputDelivery` to its dispatch adapter directly.
-   *
-   * The delivery root is deliberately under the host's OWN root and outside the
-   * workspace, and each consumer gets a directory of its own inside it: a worker
-   * is handed paths into that one directory and never a path into the store.
-   */
-  readonly inputDeliveryRoot?: string;
-  /** The clock reported to settlements; defaults to `Date.now`. */
-  readonly clock?: () => number;
-  /** Vault/index durability. Defaults to `"file"` (restart-recoverable). */
-  readonly durability?: OutcomeHostDurability;
-  /**
-   * What the durable credential store holds — see
-   * `HostCredentialVaultOptions.durableCredentialStore`. Defaults to `"none"`:
-   * the durable store records each attempt and no credential value, so a
-   * same-account reader obtains nothing and a recovery that needs a lost
-   * credential reports the effect as unsettled. A host that provides a real
-   * platform boundary (a different OS account, a container or mount namespace
-   * the worker is not in) may declare `"platform-isolated"` to keep values
-   * durable so a crash-window attempt can be re-delivered after a restart.
-   */
-  readonly durableCredentialStore?: DurableCredentialStore;
-  /**
-   * Whether this host DECLARES the invocation-identity capability (D9) to the
-   * run path. Defaults to `true`.
-   *
-   * DECLARE IT ONLY WHEN THE HOST CAN SUBSTANTIATE IT. The capability's
-   * contract is that a submission settling an attempt is attributed to the
-   * SAME invocation the dispatch armed it under. A host whose dispatched
-   * workers submit from their OWN invocations (the shipped dsh and Pi entries:
-   * a worker is a separate agent session, not the declaring one) cannot
-   * substantiate that, and declaring it would refuse exactly the submissions
-   * the delivery handoff asks the worker to make. Such a host passes `false`
-   * and uses {@link workerSessionOf} instead: the DECLARING invocation stays
-   * attribution/notification, while the worker is bound by the child session
-   * the platform created ({@link OutcomeHost.workerIdentity}), which is the
-   * subject a worker's own tool call actually arrives from.
-   */
-  readonly declareInvocationIdentity?: boolean;
-  /**
-   * How this host derives the CHILD SESSION the platform created for one
-   * confirmed execution.
-   *
-   * This is the one platform-specific fact the generic host layer cannot read
-   * for itself: dsh publishes the child session as the run id it returns
-   * ({@link HostExecutionIdentity.executionId} for a local run), and Pi returns
-   * a dispatch task whose `sessionId` is the worker's session. The host calls
-   * this with the CONFIRMED execution identity — never with a caller-supplied
-   * value — the moment a submission is judged, and answers `undefined` when the
-   * platform cannot name the session (an unknown task, a run this host did not
-   * start): the attempt is then unbound and nothing settles it through the
-   * worker path.
-   *
-   * OMITTED for a host that cannot substantiate the child session: the worker
-   * binding is then not enabled for it, exactly as omitting the capability
-   * leaves the D9 binding unenabled.
-   */
-  readonly workerSessionOf?: (execution: HostExecutionIdentity) => string | undefined;
-  /**
-   * THE PLATFORM'S OWN ANSWER ABOUT A CONFIRMED EXECUTION (P2 item 6).
-   *
-   * §3.3: a restart rebuilds the completion binding from the persisted
-   * execution/child-session binding and RE-SUBSCRIBES OR READS THE TERMINAL
-   * STATE. Re-subscribing is the platform's callback (already wired); this port
-   * is the read: asked about an execution the host confirmed, the platform
-   * answers whether that execution has already reached its end — and, when it
-   * has, whether it reached the outcome its plan authorized.
-   *
-   * WHY IT MATTERS. An execution that finished while no process was listening
-   * will never announce itself again. Without this port the attempt would wait
-   * forever for a callback that is not coming — the silent strand the plan
-   * forbids — so the boot sweep asks, and a `completed` answer settles the
-   * attempt idempotently through the same acceptance core an announced
-   * completion uses.
-   *
-   * A FAILED END IS NOT A COMPLETION (plan §3.4). An execution the platform
-   * reports over WITHOUT reaching its authorized outcome (`failed`) is NEVER
-   * settled on this channel: the durable failure write is P3's command, and
-   * inventing a successful outcome for a run that crashed is exactly the
-   * fabrication the plan forbids. The attempt is reported unsettled instead.
-   *
-   * INSTALLED BY BOTH SHIPPED ENTRIES (F3). dsh cannot read a run's outcome
-   * after the process that held it exited (its child listing encodes no durable
-   * outcome), so the dsh port answers `unknown` with that reason; Pi reads the
-   * dispatch manager's own task record. A host that installs no port at all
-   * still gets the honest `unknown` and a per-effect refusal — never
-   * "resumed-and-fine" while an execution's fate is unknown.
-   */
-  readonly observeExecution?: HostExecutionObservationPort;
-  /**
-   * THE PLATFORM'S READING OF A FINISHED EXECUTION'S OWN LAST TURN (DEFECT 2).
-   *
-   * The sweep and the watch path both end at "this execution is over". A
-   * completion settles the attempt through the plan's pinned authorization; an
-   * execution that ended WITHOUT one leaves the attempt in flight unless the
-   * WORKER'S OWN LAST TURN declared an outcome. That declaration is read by the
-   * PLATFORM (it holds the child session's events) and handed over here as a
-   * total, credential-free reading.
-   *
-   * A HOST WITH NO PORT STILL REPORTS: the attempt is answered `unsettled` with
-   * "this host installs no last-turn reading port" and nothing is written, so a
-   * deployment that cannot read the worker's turn says so instead of inventing
-   * an outcome. The host never chooses the outcome: the reading names it, the
-   * plan decides whether it exists and its declared gates decide acceptance, and
-   * the settlement is authenticated against the host's own durable execution
-   * record through the credential-free host-derived channel.
-   *
-   * INSTALLED BY THE SHIPPED dsh ENTRY, which fills it from the points where it
-   * already reads the child's events (the execution-query prime and the
-   * completion watch) and answers `unavailable` for an execution it has not
-   * read — the honest answer, never a guess.
-   */
-  readonly derivedOutcomeOf?: HostDerivedOutcomePort;
-  /**
-   * THE PLATFORM'S OWN ANSWER ABOUT ONE DISPATCH EFFECT (P2 item 5).
-   *
-   * The question the runtime's crash-window reconciliation asks: whether an
-   * execution exists for a stable effect id whose create outcome was never
-   * confirmed — and, when one does, WHICH execution (F2). The port is reached
-   * through {@link OutcomeHost.dispatch}, joined with the host's own registry,
-   * and its `prime` phase is awaited by this host's asynchronous entry points
-   * before the synchronous run path asks.
-   *
-   * A platform that cannot answer says `unknown` and the effect stays BLOCKED:
-   * only a PROOF of non-existence may release a stranded create right, and
-   * neither shipped platform can prove it.
-   */
-  readonly query?: OutcomeExecutionQuery;
-  /**
-   * WHERE THE HOST RE-SUBSCRIBES TO AN EXECUTION IT IS STILL WAITING ON (F4).
-   *
-   * The boot sweep names every confirmed execution whose completion has not
-   * arrived in `awaitingCompletion`; this port is how the host turns that
-   * inventory into a LIVE observation again. The entry installs the platform's
-   * own notification channel (Pi: `dispatchManager.onTaskTerminated`); the
-   * callback fires when the platform says the execution ended, and the host then
-   * VERIFIES that end against {@link OutcomeHostOptions.observeExecution} —
-   * settling only a `completed` read, through the SAME completion bridge an
-   * announced in-process completion uses. Never a second listener mechanism, and
-   * never a settlement on the announcement alone: a platform announces ends that
-   * are not completions (failed, cancelled, timed out) too.
-   *
-   * A platform that cannot subscribe after the process that held the run exited
-   * answers `"unsupported"` (dsh), and the host reports those executions as
-   * unwatched rather than pretending they are covered.
-   */
-  readonly watchCompletion?: HostCompletionWatchPort;
-  /**
-   * THE PLATFORM'S CANCEL SURFACE (P3 cancel).
-   *
-   * A trusted cancel command is persisted by the control application service as a
-   * `ControlDecision` per in-flight attempt — the durable INTENT — and this port is how the host
-   * then hands each of those intents to the platform. It is separate from
-   * {@link OutcomeHostOptions.query} on purpose: a platform may be able to ANSWER whether an
-   * execution exists and still be unable to STOP it, and the two facts must not be conflated.
-   *
-   * A HOST WITH NO PORT STILL RECORDS THE INTENT and reports every attempt `unsupported`: nothing
-   * is handed to a platform it does not have, and no cancel is ever reported as confirmed. An
-   * unconfirmed cancel stays a `started` effect row — visible, unsettled, re-delivered by the next
-   * window — exactly as the plan requires ("未确认的外部任务必须仍可见").
-   */
-  readonly cancelExecution?: OutcomeExecutionCancellation;
-}
-
-/**
- * What the platform can say about one CONFIRMED execution.
- *
- * A CLOSED four-way answer. "Still running" and "cannot tell" must never be
- * rounded into an end, and — the distinction that keeps a crash from being
- * settled as a success — the two ways an execution can END are separate:
- *
- * - `completed` — the execution reached the outcome its plan authorized. A
- *   COMPLETION fact, settled through the acceptance core;
- * - `failed` — it ended WITHOUT reaching that outcome (failed, cancelled,
- *   timed out, aborted), with the platform's own reason. It is reported as an
- *   unsettled attempt and is NEVER settled as a completion: P3 owns the durable
- *   failure write, and fabricating a successful outcome would be exactly the
- *   §3.4 violation the plan forbids;
- * - `running` — still in flight;
- * - `unknown` — the platform cannot tell. Keeps the attempt in flight and is
- *   REPORTED, exactly as an unanswerable execution query keeps a dispatch effect
- *   unsettled.
- */
-export type HostExecutionObservation =
-  | { readonly kind: "completed" }
-  | { readonly kind: "failed"; readonly reason: string }
-  | { readonly kind: "running" }
-  | { readonly kind: "unknown"; readonly reason: string };
-
-/**
- * How the host asks the platform about a confirmed execution. Receives the
- * host's own confirmed identity — never a caller-supplied value — so the
- * question is always about the execution the host actually created.
- */
-export type HostExecutionObservationPort = (
-  execution: HostExecutionIdentity,
-) => HostExecutionObservation;
-
-/**
- * WHAT THE PLATFORM READ FROM ONE FINISHED EXECUTION'S OWN LAST TURN (DEFECT 2).
- *
- * The SECOND question the "the execution ended" entry asks. An execution can
- * end WITHOUT settling its attempt — a worker that answered in prose, a run
- * whose tool call never arrived, a process that died between the turn and the
- * submission — and the run path must not strand it. The outcome such an attempt
- * settles with is the one the WORKER ITSELF declared in its final turn, read by
- * the platform's own reader (dsh: the fenced block of the last completed turn);
- * the host never chooses it, and no announcement or completion fact invents one.
- *
- * A CLOSED, TOTAL five-way answer, and only ONE of them may settle anything:
- *
- * - `declared` — the last turn carried exactly one well-formed declaration: the
- *   outcome id the worker named, its optional payload and evidence references,
- *   and where the reader found them. It is handed to the runtime's host-derived
- *   channel, which authenticates it against the host's own CONFIRMED execution
- *   and then lets the PLAN decide: an outcome the plan does not declare is
- *   refused, and the outcome's declared acceptance gates decide acceptance;
- * - `absent` — there is no such declaration (no owned execution, no completed
- *   final turn, no fenced block). REPORTED, never repaired into a guess;
- * - `ambiguous` — more than one candidate. REPORTED: choosing one would be the
- *   host picking an outcome the worker did not;
- * - `malformed` — a candidate that is not a well-formed declaration (an unknown
- *   key, a missing or non-string outcome id). REPORTED, never repaired;
- * - `unavailable` — the reading could not be taken at all (no reader is
- *   installed for this execution in this process, or the reader threw). REPORTED.
- *
- * THE PORT IS TOTAL. A port that THROWS has not answered, so it is treated as
- * `unavailable` carrying the thrown text — never as a settlement — and a
- * platform that cannot read the worker's turn can never be rounded into an
- * outcome.
- */
-export type HostDerivedOutcome =
-  | {
-    readonly kind: "declared";
-    readonly outcomeId: string;
-    readonly data?: unknown;
-    readonly evidenceRefs?: readonly string[];
-    /** Where the reader found it: the message event and the closing turn event. */
-    readonly derivation: { readonly eventIndex: number; readonly turnIndex: number };
-  }
-  | { readonly kind: "absent"; readonly reason: string }
-  | { readonly kind: "ambiguous"; readonly reason: string }
-  | { readonly kind: "malformed"; readonly reason: string }
-  | { readonly kind: "unavailable"; readonly reason: string };
-
-/**
- * How the host asks the platform what ONE confirmed execution's own last turn
- * declared. It receives the host's own confirmed identity — never a
- * caller-supplied value, and never a credential — and answers
- * {@link HostDerivedOutcome}.
- */
-export type HostDerivedOutcomePort = (
-  execution: HostExecutionIdentity,
-) => HostDerivedOutcome;
-
-/**
- * The platform's own notification channel for one execution the host is still
- * waiting on (F4).
- *
- * `watch` asks the platform to announce the end of ONE execution the sweep
- * named in `awaitingCompletion`; `onEnded` is invoked at most once, when the
- * platform says it is over (a platform that already knows it ended must deliver
- * that immediately). `"watching"` means the announcement is established — the
- * host then settles the attempt through the SAME completion bridge an in-process
- * announcement uses. `"unsupported"` means this platform cannot re-establish
- * the observation for that execution, and the host REPORTS it as unwatched
- * instead of pretending it is covered.
- *
- * IT IS NOT A SECOND LISTENER MECHANISM: the callback carries no outcome, no
- * payload and no credential — it only says "look again". THE LOOK IS REAL: the
- * host re-reads the execution through {@link HostExecutionObservationPort} and
- * settles only when that read reports `completed`, so an announced end that is
- * not a completion is REPORTED as an unsettled attempt rather than fabricated
- * into one, and the settlement that does run goes through the one completion
- * bridge the delivery path already feeds.
- */
-export type HostCompletionWatchVerdict = "watching" | "unsupported";
-
-/** How the host re-subscribes to one awaited execution (F4). */
-export type HostCompletionWatchPort = (
-  entry: OutcomeHostAwaitingCompletion,
-  onEnded: () => void,
-) => HostCompletionWatchVerdict;
-
-/**
- * One confirmed execution the host could NOT re-establish a watch on (F4).
- *
- * Reported, never silent: the execution is still in flight (or its fate is
- * unknown), no platform announcement is established for it in this process, and
- * the next recovery window is the only thing that will look at it again.
- */
-export interface OutcomeHostUnwatchedExecution {
-  readonly graphId: string;
-  readonly attemptId: string;
-  /** The platform's own id for the execution, as the sweep reported it. */
-  readonly executionId: string;
-  readonly reason: string;
-}
-
-/**
- * What re-establishing observation over the sweep's `awaitingCompletion`
- * inventory did (F4).
- *
- * `watched` is the platform's announcement ESTABLISHED for a named execution
- * (the settlement it triggers is idempotent and goes through the one completion
- * bridge); `settled` is an execution this call itself resolved from a
- * `completed` read; `unwatched` is every execution this process cannot keep
- * observing, with the reason.
- */
-export interface OutcomeHostWatchReport {
-  /** `graph:attempt:executionId` for each execution the platform now watches. */
-  readonly watched: readonly string[];
-  /** `graph:attempt:report` for each execution settled from a terminal read. */
-  readonly settled: readonly string[];
-  readonly unwatched: readonly OutcomeHostUnwatchedExecution[];
-}
-
-/** Inputs to {@link OutcomeHost.retainAwaitingCompletions}. */
-export interface OutcomeHostWatchOptions {
-  /**
-   * Called after a settlement this call performed — or the watch it
-   * established — actually finished, so the entry can refresh its own views
-   * (the web console, a log line). Optional: the settlement itself does not
-   * depend on it.
-   */
-  readonly onSettled?: (graphId: string, attemptId: string) => void;
-}
-
-/**
- * WHAT THE ONE "THE EXECUTION ENDED" ENTRY ESTABLISHED (DEFECT 2).
- *
- * `already-settled` — an ACCEPTED event already exists for the attempt, so this
- * call is a no-op that names the settlement the ledger persisted. It writes
- * nothing, which is what makes the entry idempotent under a repeated
- * announcement or a second sweep of the same window.
- *
- * `settled` — a settlement RAN and the ledger accepted it. `channel` says which
- * one, and the two records are kept apart so neither can claim the other's
- * provenance: `completion` is the plan's OWN pinned authorization (the natural
- * completion the runtime authenticates from the host's confirmed execution),
- * `derived` is the outcome the WORKER'S OWN LAST TURN declared, carried through
- * the credential-free host-derived channel. (The report is a union of the two
- * pairings rather than one variant with a union settlement, so the channel and
- * the record it carries cannot disagree.)
- *
- * `unsettled` — NOTHING was written and the attempt is still open, with the
- * reason and — when a channel refused BY NAME — the runtime's own refusals. It
- * is the answer for every negative reading of the worker's last turn, for a
- * missing confirmed execution or reader, for a rejection by a declared gate and
- * for a refusal: reported, never fabricated into an outcome.
- */
-export type HostFinishedAttemptReport =
-  | {
-    readonly kind: "already-settled";
-    readonly attemptId: string;
-    /** The submission key the persisted accepted event carries. */
-    readonly submissionId: string;
-  }
-  | {
-    readonly kind: "settled";
-    readonly attemptId: string;
-    readonly nodeId: string;
-    readonly channel: "completion";
-    readonly settlement: HostCompletionSettlement;
-  }
-  | {
-    readonly kind: "settled";
-    readonly attemptId: string;
-    readonly nodeId: string;
-    readonly channel: "derived";
-    readonly settlement: HostDerivedSettlement;
-  }
-  | {
-    readonly kind: "unsettled";
-    readonly attemptId: string;
-    readonly nodeId?: string;
-    readonly reason: string;
-    readonly refusals: readonly OutcomeRuntimeRefusal[];
-  };
-
-/** One host invocation's attribution, as the declaring tool call saw it. */
-export interface OutcomeHostInvocation {
-  readonly sessionId?: string;
-  readonly agent?: string;
-}
-
-/**
- * One per-effect refusal a sweep reports.
- *
- * Mostly the run path's own refusals, each tagged with the graph it came from.
- * The sweep ALSO reports conditions the run path cannot name — an in-flight
- * attempt the platform could not be asked about, or one the platform reports
- * TERMINAL that the host could not settle — so the vocabulary carries one code
- * of the sweep's own: `completion-unsettled` says "this attempt is still
- * unsettled and here is why", which is exactly the observable block P2 item 6
- * requires where a silent strand would otherwise be.
- */
-export interface OutcomeHostEffectRefusal {
-  readonly code: OutcomeRuntimeRefusal["code"] | "completion-unsettled";
-  readonly message: string;
-  readonly path?: string;
-  readonly graphId: string;
-}
-
-/**
- * ONE CONFIRMED HOST EXECUTION THE SWEEP IS STILL WAITING ON (P2 item 6).
- *
- * The execution id is the PLATFORM's own, read from the host's durable record —
- * never a caller-supplied value and never parsed out of an attempt id — so a
- * host adapter can re-subscribe to that execution or keep querying it.
- */
-export interface OutcomeHostAwaitingCompletion {
-  readonly graphId: string;
-  readonly nodeId: string;
-  readonly attemptId: string;
-  /**
-   * The platform's own id for the execution: the host's confirmed record when
-   * it has one, and otherwise the execution the PLATFORM's query named for the
-   * same stable effect id (F2 — the create whose confirmation never arrived).
-   */
-  readonly executionId: string;
-  /** The platform's task id, when it names the execution and the task apart. */
-  readonly taskId?: string;
-  /**
-   * What the platform said: `running` (it answered that the execution has not
-   * finished) or `unknown` (it could not be asked, or did not answer). Never
-   * `terminal`: a terminal execution is settled, not awaited.
-   */
-  readonly status: "running" | "unknown";
-  /** Why it is still awaited — the platform's own reason for `unknown`. */
-  readonly reason: string;
-}
-
-/**
- * ONE EXECUTION OF A CONTROLLED RUN THE HOST HAS NOT CONFIRMED (P3 item 1).
- *
- * `creating` is the case that matters: the create request was handed to the
- * platform and the result is unknown, so an external task may exist although no
- * execution id was ever bound. It is REPORTED, never hidden and never rounded
- * into "nothing is running": the plan forbids declaring convergence by dropping
- * the effects a stop left behind.
- */
-export interface OutcomeHostUnconfirmedExecution {
-  readonly graphId: string;
-  /** The node the effect names, read from the effect's own target record. */
-  readonly nodeId?: string;
-  readonly attemptId: string;
-  readonly effectId: string;
-  readonly state: "pending" | "creating";
-}
-
-/**
- * ONE ATTEMPT'S CANCEL DELIVERY (P3 cancel).
- *
- * THE TWO FACTS, KEPT APART. `requested` means the host handed the cancel to the platform and the
- * platform has NOT confirmed it: the execution stays visible and unsettled, and a later window asks
- * again. `confirmed` means the platform SUBSTANTIATED the cancellation — and it is the only state
- * that may be read as a cancellation. `unsupported` means the platform offers no cancel surface for
- * that execution, and `blocked` means the host could not even record the intent. Neither of the
- * last two is a cancellation, and neither hides the execution.
- */
-export interface OutcomeCancelDeliveryEntry {
-  readonly graphId: string;
-  readonly nodeId: string;
-  readonly attemptId: string;
-  /** The durable cancel effect this delivery recorded beside the intent. */
-  readonly effectId: string;
-  readonly state: "confirmed" | "requested" | "unsupported" | "blocked";
-  /** The platform's own execution id, when the host could name one. */
-  readonly executionId?: string;
-  /** The platform's task id, when it names the task apart from the execution. */
-  readonly taskId?: string;
-  /** What happened, in the platform's or the store's own words. Never a credential. */
-  readonly reason: string;
-}
-
-/** What delivering one graph's cancel intents did. */
-export interface OutcomeCancelDeliveryReport {
-  readonly graphId: string;
-  /** The current run identity, when the store holds one. */
-  readonly runId?: string;
-  /** One entry per attempt the run's cancel decisions name, in decision order. */
-  readonly entries: readonly OutcomeCancelDeliveryEntry[];
-  /** Set when NOTHING could be delivered because the graph's run path is unreadable. */
-  readonly blocked?: string;
-}
-
-/** Inputs to {@link OutcomeHost.deliverCancelIntents}. */
-export interface OutcomeCancelDeliveryOptions {
-  /** Epoch milliseconds the intent is recorded at; defaults to this host's clock. */
-  readonly at?: number;
-}
-
-/**
- * One approval request the host's boot sweep EXPIRED (P3 item 3).
- *
- * CREDENTIAL-FREE and payload-free, like every other host report: it names the
- * graph, the node, the attempt and the deadline that passed, and nothing else —
- * the request row itself stays the authority.
- */
-export interface OutcomeHostExpiredApproval {
-  readonly graphId: string;
-  readonly nodeId: string;
-  readonly attemptId: string;
-  /** The deadline that had passed when the sweep ran. */
-  readonly expiresAt: number;
-}
-
-/**
- * What a boot sweep over the declared graphs did.
- *
- * A STARTED OR RESUMED GRAPH STILL CARRIES ITS PER-EFFECT DIAGNOSTICS. A
- * graph's own `resume` reports every effect it could not launch and every
- * effect whose persisted row contradicted the host's fact; the sweep is the
- * caller that owns those effects, so it AGGREGATES them instead of reporting
- * only that the graph was visited. `refused` stays what it always was — the
- * graphs the sweep could not open or run AT ALL.
- */
-export interface OutcomeHostRecoveryReport {
-  /** `graph:revision` for each graph this sweep gave a FIRST EXECUTION. */
-  readonly started: readonly string[];
-  /** `graph:phase` for each graph continued from persisted state. */
-  readonly resumed: readonly string[];
-  /** `graph:reason` for each protocol-2 record this sweep could not open. */
-  readonly refused: readonly string[];
-  /**
-   * Every per-effect refusal the graphs' own resumes reported, each tagged with
-   * the graph it came from: an effect the runtime would not launch (an
-   * unreadable payload, a credential the host cannot produce, a create the
-   * platform refused) stays `pending` and is named here rather than dropped.
-   */
-  readonly effectRefusals: readonly OutcomeHostEffectRefusal[];
-  /**
-   * Every restart DIVERGENCE the graphs' own resumes reported, each tagged with
-   * its graph: the persisted local effect status and the host's fact about the
-   * same stable id disagree, and the resolution says what the resume did about
-   * it — never a blind re-dispatch and never a silent drop.
-   */
-  readonly divergences: readonly (OutcomeEffectDivergence & {
-    readonly graphId: string;
-  })[];
-  /**
-   * `graph:attempt:verdict` for each in-flight attempt this sweep settled from
-   * a TERMINAL host execution (P2 item 6). `accepted` means the completion was
-   * applied (or replayed) through the same acceptance core an announced
-   * completion uses; `rejected` and `not-committed` mean the settlement ran
-   * and the ledger decided — never that a completion was fabricated.
-   */
-  readonly completed: readonly string[];
-  /**
-   * EVERY HOST EXECUTION THIS SWEEP IS STILL WAITING ON (P2 item 6).
-   *
-   * A graph is resumed as soon as its own state is continued, but an attempt
-   * whose platform execution has NOT finished cannot be settled from a terminal
-   * read: it is settled by the platform's LATER announcement, through the
-   * durable binding the resume re-established. That only works while the host
-   * keeps listening — and after a restart the process that held the platform's
-   * subscription is gone. This is the inventory such a host re-subscribes to,
-   * or keeps re-querying, named by the platform's own execution id: item 6's
-   * "rebuild the binding AND the listening" does not stop at the binding.
-   *
-   * THE EXECUTION MAY BE ONE THE LOCAL ROW NEVER CONFIRMED (F2). An attempt
-   * whose create confirmation was lost is named here by the execution the
-   * PLATFORM's query answered for the same stable effect id — the same
-   * execution, found rather than created a second time. The durable row stays
-   * exactly as the fence left it (`creating`), and the platform's name is what
-   * the host observes and authenticates a completion against.
-   *
-   * IT IS NOT A CLAIM THAT A SUBSCRIPTION HAPPENED. The sweep asked and the
-   * platform answered `running` (or could not answer), so the attempt stays in
-   * flight and is named here. An attempt the platform reported TERMINAL that
-   * the host could not settle is deliberately ABSENT — there is nothing left to
-   * listen to; the `completion-unsettled` refusal names that one instead. So is
-   * an attempt whose own host execution record could not be read: there is no
-   * execution id to subscribe to, and the refusal names it.
-   */
-  readonly awaitingCompletion: readonly OutcomeHostAwaitingCompletion[];
-  /**
-   * `graph:command` for each graph a TRUSTED CONTROL COMMAND stopped (P3 item
-   * 1), read from the run's durable control fact through the resume that visited
-   * it. A controlled graph is still reported in `resumed` — it has a persisted
-   * position — and this list is what says WHY it will not move: a restart never
-   * clears a control stop, and a sweep that reported only "resumed" would let a
-   * cancelled graph read as merely quiet.
-   *
-   * ONLY A RUN-WIDE COMMAND STANDS HERE (`cancel`, `budget-stop`), because only
-   * those claim the run's control fact. A node-scoped `failure`/`timeout` ends
-   * ONE ATTEMPT and leaves the run executing, so it is reported in
-   * {@link OutcomeHostRecoveryReport.failedAttempts} instead: reporting it here
-   * would tell every reader the whole run had stopped.
-   */
-  readonly controlled: readonly string[];
-  /** `graph:reason` for each declaration-driven stop, independent of control commands. */
-  readonly stopped: readonly string[];
-  /**
-   * EVERY EXECUTION OF A CONTROLLED GRAPH THE HOST HAS NOT CONFIRMED (P3 item 1):
-   * the `pending` and `creating` rows behind the effects a control stop left
-   * unsettled. A `creating` row may name a task the platform really started, so
-   * hiding it would be exactly the false convergence the plan forbids.
-   */
-  readonly unconfirmedExecutions: readonly OutcomeHostUnconfirmedExecution[];
-  /**
-   * `graph:node:attempt:command` for every attempt this sweep ENDED through a
-   * NODE-SCOPED stop — a `failure` (and, by the same predicate, a `timeout`) —
-   * that claimed NO run control fact (DEFECT 2).
-   *
-   * WHY IT IS SEPARATE FROM `controlled`. A `failure` ends the attempt it names
-   * and nothing else: the run keeps executing, its siblings stay in flight,
-   * their results still settle and the successors they arm are still dispatched.
-   * A sweep that folded it into `controlled` conflated "one attempt is over"
-   * with "the run is stopped", which is exactly the report the plan forbids. So
-   * the run's own fact is reported in `controlled` **exactly when one stands**
-   * (an earlier run-wide `cancel`/`budget-stop`, which is never replaced), and
-   * an attempt-scoped stop is named HERE — with the node, the attempt and the
-   * command that ended it — so the fact is neither hidden nor promoted.
-   */
-  readonly failedAttempts: readonly string[];
-  /**
-   * WHAT THE SWEEP'S CANCEL DELIVERIES ESTABLISHED (P3 cancel), one entry per
-   * attempt a run's trusted cancel intents name.
-   *
-   * The REPLAY half of the cancel capability: a process that died between the
-   * durable decision and the platform call leaves a `pending` cancel effect
-   * (the intent is visible), and this sweep is what hands it over — and a
-   * `started` effect the platform has not confirmed is asked AGAIN, because a
-   * cancel is idempotent and an unanswered request must not be presented as
-   * done. Every entry states which of the two facts it established.
-   */
-  readonly cancellations: readonly OutcomeCancelDeliveryEntry[];
-  /**
-   * `graph:reason` for each graph whose cancel intents could NOT be delivered
-   * at all — an unreadable run path, a store that refused the intent write. The
-   * intent and every unconfirmed execution stay visible; nothing was confirmed.
-   */
-  readonly cancelBlocked: readonly string[];
-  /**
-   * `graph:node:attempt` for every approval request this sweep EXPIRED (P3 item
-   * 3). THE BOOT IS ONE OF THE DRIVERS OF EXPIRY: a deadline is a durable fact,
-   * and a workspace that restarts after a pause's deadline passed must record
-   * that outcome instead of leaving the row `pending` until someone happens to
-   * issue a control command. Each entry names the row whose status changed, so
-   * the transition is reported rather than applied silently.
-   */
-  readonly expiredApprovals: readonly string[];
-  /**
-   * `graph:fromRunId->runId` for each graph this sweep RE-EXECUTED as a NEW RUN
-   * (P3 item 2): a run-scoped `retry` recorded the trusted order, and this sweep
-   * is one of the windows that honours it. The graph is NOT in `started`
-   * (nothing was started for the first time) and not in `resumed` (the run that
-   * was continued is a different one): a sweep that folded a re-execution into
-   * either bucket would hide that the previous run is over and a new identity
-   * carries the graph forward.
-   */
-  readonly reexecuted: readonly string[];
-  /**
-   * Set when the workspace's store could not be read AT ALL, so the sweep had no
-   * inventory to visit. A store the format gate refuses must not read as "no
-   * graphs exist" — that is the same disagreement between the boot sweep, the
-   * audit and the status surface that G14 names, one level up. A store that
-   * simply does not exist yet is an empty sweep and sets nothing.
-   */
-  readonly storeBlocked?: string;
-}
-
-type PreparedCancelDelivery =
-  | { readonly kind: "reported"; readonly entry: OutcomeCancelDeliveryEntry }
-  | {
-    readonly kind: "ready";
-    readonly decision: ControlDecisionRecord;
-    readonly execution: HostExecutionIdentity | undefined;
-    readonly step: OutcomeCancelRequestStep;
-    readonly port: OutcomeExecutionCancellation;
-  };
 
 // ── The host ────────────────────────────────────────────────────────────────
 
@@ -1033,17 +316,16 @@ export class OutcomeHost {
   private readonly bridges = new Map<string, HostDispatchCompletionBridge>();
   /** One open runtime (and ledger) per graph, for settlements and resumes. */
   private readonly runtimes: HostGraphRuntimes;
+  private readonly durability: OutcomeHostDurability;
   private closed = false;
 
   private constructor(options: OutcomeHostOptions) {
     this.workspaceDir = options.workspaceDir;
     this.storeRoot = options.storeRoot;
-    this.inputDelivery = Object.freeze({
-      contentStoreRoot: options.storeRoot,
-      deliveryRoot: options.inputDeliveryRoot ?? join(options.storeRoot, INPUT_DELIVERY_DIR),
-    });
+    this.inputDelivery = createInputDeliveryLocation(options);
     this.clock = options.clock ?? (() => Date.now());
     const durability = options.durability ?? "file";
+    this.durability = durability;
     const shared = durability === "memory" ? GraphStore.openMemory() : undefined;
     this.sharedStore = shared;
     this.vault = HostCredentialVault.open({
@@ -1059,27 +341,7 @@ export class OutcomeHost {
       durability,
       ...(shared === undefined ? {} : { store: shared }),
     });
-    this.reissueFence = Object.freeze({
-      claim: (effect: OutcomeDispatchEffectKey) => {
-        const claim = this.executions.claim(effect);
-        if (claim.kind === "claimed") {
-          return { kind: "claimed" as const, ownerId: claim.ownerId };
-        }
-        const reason =
-          claim.state === "created"
-            ? "a host execution for this effect already exists"
-            : claim.state === "creating"
-              ? "the create request was already handed to the platform and its result is unknown"
-              : "another claim owns the create right for this effect";
-        return {
-          kind: "held" as const,
-          reason: reason + " (claim " + String(claim.generation) + ")",
-        };
-      },
-      abandon: (effect: OutcomeDispatchEffectKey, ownerId: string, reason: string) => {
-        this.executions.release(effect, ownerId, hostExecutionNotCreated(reason));
-      },
-    });
+    this.reissueFence = createReissueFence(this.executions);
     this.origins = HostInvocationOrigins.open({
       root: options.storeRoot,
       durability,
@@ -1087,16 +349,10 @@ export class OutcomeHost {
     });
     this.holder = createHostInvocationHolder();
     this.workerSessions = createHostWorkerSessionHolder();
-    this.credentialReading = Object.freeze({
-      resolve: (identity: CredentialStoreIdentity): string | undefined =>
-        this.credentialIsCallersToRead(identity) ? this.vault.resolve(identity) : undefined,
-      has: (identity: CredentialStoreIdentity): boolean =>
-        this.credentialIsCallersToRead(identity) && this.vault.has(identity),
-      durableRecord: (identity: CredentialStoreIdentity) =>
-        this.credentialIsCallersToRead(identity)
-          ? this.vault.durableRecord(identity)
-          : undefined,
-    });
+    this.credentialReading = createCredentialReading(
+      this.vault,
+      (identity) => this.credentialIsCallersToRead(identity),
+    );
     this.workerSessionOf = options.workerSessionOf;
     this.workerTaskToolsOf = options.workerTaskToolsOf;
     this.workerDelegationPolicy = options.workerDelegationToolsOf;
@@ -1110,54 +366,34 @@ export class OutcomeHost {
     // The authority is the host's own durable record, read through the SAME
     // accessor the worker binding uses: one source of truth for "which
     // execution did this attempt get", never a second copy.
-    this.completionAuthority = Object.freeze({
-      executionFor: (attempt: HostCompletionAttemptRef) =>
-        this.executionBindingOf(attempt),
-    });
+    this.completionAuthority = createCompletionAuthority(
+      (attempt) => this.executionBindingOf(attempt),
+    );
     this.workerCapability = hostWorkerIdentityCapability("host:worker-identity", {
       current: () => this.holder.current(),
       currentSession: () => this.workerSessions.currentSession(),
       bindingFor: (attempt) => this.workerBindingOf(attempt),
     });
     this.declareInvocationIdentity = options.declareInvocationIdentity ?? true;
-    this.dispatchAdapter = new HostOutcomeDispatch({
+    this.dispatchAdapter = new HostOutcomeDispatch(createDispatchOptions({
+      options,
       executions: this.executions,
-      deliver: (request, effect, invocation, inputView) => {
-        const tools = this.hostWorkerTools(invocation, request.agent, request.toolPresentation);
-        options.deliver({ ...request, ...tools }, effect, invocation, inputView);
-      },
-      invocation: () => this.holder.current(),
-      // The graph's own declaring invocation, not the ambient one: this is what
-      // lets a successor armed out of band (and a boot sweep) name the same
-      // parent as the entry attempt. The SAME value is what the platform query
-      // port is asked with, so the child it correlates is the one this graph
-      // dispatched under this parent.
-      dispatchInvocation: (graphId) => this.originOf(graphId),
-      // THE INPUT VIEW'S TWO ROOTS (D7): the content store the acceptance gate
-      // deposited into (this host's own store root), and the tree each consumer's
-      // isolated directory is published under.
       inputDelivery: this.inputDelivery,
-      // THE PLATFORM'S OWN ANSWER, PLUMBED TO THE DISPATCH ADAPTER (F3): the
-      // host's option is the one seam the entries install, and the adapter is
-      // where the run path's crash-window questions are actually asked.
-      ...(options.query === undefined ? {} : { query: options.query }),
-      completions: {
-        bind: (binding) => {
-          this.bridgeFor(binding.graphId).bind(binding);
-        },
-      },
-    });
-    this.runtimes = new HostGraphRuntimes(this.storeRoot, {
+      holder: this.holder,
+      hostWorkerTools: (invocation, agent, presentation, principal) =>
+        this.hostWorkerTools(invocation, agent, presentation, principal),
+      originOf: (graphId) => this.originOf(graphId),
+      bridgeFor: (graphId) => this.bridgeFor(graphId),
+    }));
+    this.runtimes = new HostGraphRuntimes(this.storeRoot, createRuntimeOptions({
+      options,
       dispatch: this.dispatchAdapter,
       reissueFence: this.reissueFence,
-      validators: options.validators ?? createValidatorRegistry([]),
-      artifactRoot: options.artifactRoot ?? options.workspaceDir,
       clock: this.clock,
       credentialIsolation: this.credentialIsolation,
-      ...(this.declareInvocationIdentity ? { hostIdentity: this.hostIdentity } : {}),
-      ...(options.completionPolicies === undefined ? {} : { completionPolicies: options.completionPolicies }),
-      hostCompletions: this.completionAuthority,
-    });
+      hostIdentity: this.declareInvocationIdentity ? this.hostIdentity : undefined,
+      completionAuthority: this.completionAuthority,
+    }));
   }
 
   static open(options: OutcomeHostOptions): OutcomeHost {
@@ -1375,12 +611,9 @@ export class OutcomeHost {
     attemptId: string,
   ): Promise<HostFinishedAttemptReport> {
     // (1) THE GRAPH MUST OPEN. An unopenable graph is a REPORT, not a throw.
-    let runtime: OutcomeGraphRuntime;
-    let ledger: SqliteAcceptanceLedger;
+    let running: RunningGraphRuntime;
     try {
-      const running = await this.runtimeFor(graphId);
-      runtime = running.runtime;
-      ledger = running.ledger;
+      running = await this.runtimeFor(graphId);
     } catch (error) {
       return unfinishedAttempt(attemptId, {
         reason:
@@ -1393,6 +626,9 @@ export class OutcomeHost {
           ") — nothing was written and no outcome was fabricated",
       });
     }
+    const runtime = running.runtime;
+    const ledger = running.ledger;
+    try {
     // (2) ALREADY SETTLED, and it WRITES NOTHING. The ledger's own accepted
     // event is the record of a committed settlement, so a repeated announcement
     // (or a second sweep over the same window) answers with the settlement that
@@ -1538,6 +774,7 @@ export class OutcomeHost {
       });
     }
     if (settlement.kind === "accepted") {
+      this.releaseAttemptResources(graphId, nodeId, attemptId);
       return Object.freeze({
         kind: "settled" as const,
         attemptId,
@@ -1592,6 +829,9 @@ export class OutcomeHost {
           settlement.verdict +
           "): the settlement that stands is another one and this delivery wrote no accepted event",
     });
+    } finally {
+      this.runtimes.release(running);
+    }
   }
 
   /**
@@ -1647,48 +887,53 @@ export class OutcomeHost {
         });
       }
     }
-    const { runtime, ledger } = await this.runtimeFor(graphId);
-    this.rememberOrigin(graphId, invocation);
-    const pendingReexecution = this.pendingReexecutionOf(graphId, ledger);
-    if (pendingReexecution === undefined) {
-      await this.primePlatformReadings(graphId, runtime, ledger, invocation);
-    }
-    const startGuard: OutcomeStartGuardOptions | undefined =
-      parentPrincipal === undefined
-        ? undefined
-        : {
-            beforeStartInTransaction: (tx) =>
-              isAttemptActiveInLedger(tx, parentPrincipal)
-                ? undefined
-                : parentAttemptInactiveRefusal(parentPrincipal, graphId),
-          };
-    if (parentPrincipal !== undefined) {
-      const postAwaitPending = this.pendingReexecutionOf(graphId, ledger);
-      const childLifecycle = classifyChildGraphLifecycle(ledger, graphId);
-      const terminalWithoutReexec =
-        postAwaitPending === undefined &&
-        (childLifecycle === "complete" || childLifecycle === "stopped");
-      if (!terminalWithoutReexec && !isAttemptActiveInLedger(ledger, parentPrincipal)) {
-        return Object.freeze({
-          kind: "refused" as const,
-          refusals: Object.freeze([parentAttemptInactiveRefusal(parentPrincipal, graphId)]),
-        });
-      }
-    }
-    this.setInvocation(invocation);
+    const running = await this.runtimeFor(graphId);
+    const { runtime, ledger } = running;
     try {
-      // A PENDING RE-EXECUTION ORDER IS HONOURED HERE (P3 item 2). The order is a
-      // durable trusted decision — a run-scoped retry recorded it — and it is
-      // consumed exactly once, inside the transaction that mints the successor
-      // run. Every continuation entry reaches this method (the graph-control
-      // follow-up, the boot sweep, a restart), so an order survives the process
-      // that decided it instead of being a command nothing would finish.
-      if (this.pendingReexecutionOf(graphId, ledger) !== undefined) {
-        return this.reexecuteDeclaredGraph(graphId, runtime, ledger, startGuard);
+      this.rememberOrigin(graphId, invocation);
+      const pendingReexecution = this.pendingReexecutionOf(graphId, ledger);
+      if (pendingReexecution === undefined) {
+        await this.primePlatformReadings(graphId, runtime, ledger, invocation);
       }
-      return runtime.resume(this.clock(), startGuard);
+      const startGuard: OutcomeStartGuardOptions | undefined =
+        parentPrincipal === undefined
+          ? undefined
+          : {
+              beforeStartInTransaction: (tx) =>
+                isAttemptActiveInLedger(tx, parentPrincipal)
+                  ? undefined
+                  : parentAttemptInactiveRefusal(parentPrincipal, graphId),
+            };
+      if (parentPrincipal !== undefined) {
+        const postAwaitPending = this.pendingReexecutionOf(graphId, ledger);
+        const childLifecycle = classifyChildGraphLifecycle(ledger, graphId);
+        const terminalWithoutReexec =
+          postAwaitPending === undefined &&
+          (childLifecycle === "complete" || childLifecycle === "stopped");
+        if (!terminalWithoutReexec && !isAttemptActiveInLedger(ledger, parentPrincipal)) {
+          return Object.freeze({
+            kind: "refused" as const,
+            refusals: Object.freeze([parentAttemptInactiveRefusal(parentPrincipal, graphId)]),
+          });
+        }
+      }
+      this.setInvocation(invocation);
+      try {
+        // A PENDING RE-EXECUTION ORDER IS HONOURED HERE (P3 item 2). The order is a
+        // durable trusted decision — a run-scoped retry recorded it — and it is
+        // consumed exactly once, inside the transaction that mints the successor
+        // run. Every continuation entry reaches this method (the graph-control
+        // follow-up, the boot sweep, a restart), so an order survives the process
+        // that decided it instead of being a command nothing would finish.
+        if (this.pendingReexecutionOf(graphId, ledger) !== undefined) {
+          return this.reexecuteDeclaredGraph(graphId, runtime, ledger, startGuard);
+        }
+        return runtime.resume(this.clock(), startGuard);
+      } finally {
+        this.holder.clear();
+      }
     } finally {
-      this.holder.clear();
+      this.runtimes.release(running);
     }
   }
 
@@ -1951,21 +1196,8 @@ export class OutcomeHost {
     const expiredReports = expiredApprovals.map(
       (entry) => entry.graphId + ":" + entry.nodeId + ":" + entry.attemptId,
     );
-    const started: string[] = [];
-    const resumed: string[] = [];
-    const refused: string[] = [];
-    const effectRefusals: OutcomeHostEffectRefusal[] = [];
-    const divergences: (OutcomeEffectDivergence & { graphId: string })[] = [];
-    const completed: string[] = [];
-    const awaiting: OutcomeHostAwaitingCompletion[] = [];
-    const controlled: string[] = [];
-    const stoppedReasons = new Set<string>();
-    const failedAttempts: string[] = [];
-    const unconfirmed: OutcomeHostUnconfirmedExecution[] = [];
-    const cancellations: OutcomeCancelDeliveryEntry[] = [];
-    const cancelBlocked: string[] = [];
-    const reexecuted: string[] = [];
     const inventory = this.declaredGraphInventory();
+    const accumulator = createRecoveryReportAccumulator();
     for (const graphId of inventory.graphIds) {
       await new Promise<void>(resolve => setImmediate(resolve));
       try {
@@ -1976,94 +1208,42 @@ export class OutcomeHost {
         // refusal that follows is reported — not guessed away.
         const origin = this.origins.get(graphId);
         const result = await this.startDeclaredGraph(graphId, origin ?? {});
-        if (result.kind === "refused") {
-          refused.push(
-            graphId + ": " + result.refusals.map((r) => r.code).join(","),
-          );
-          continue;
-        }
-        if (result.kind === "started") {
-          started.push(graphId + ":" + result.state.planRevision);
-        } else if (result.reexecuted !== undefined) {
-          // A NEW RUN, minted from a durable trusted order (P3 item 2): the
-          // previous run is untouched and still readable by its own id.
-          reexecuted.push(
-            graphId +
-            ":" +
-            result.reexecuted.fromRunId +
-            "->" +
-            result.reexecuted.runId,
-          );
-        } else {
-          resumed.push(graphId + ":" + result.state.phase);
-        }
-        const stop = result.kind === "resumed" ? result.stop ?? result.state.stop : result.state.stop;
-        if (stop !== undefined) stoppedReasons.add(graphId + ":" + stop.reason);
+        if (!accumulator.recordGraphResult(graphId, result) || result.kind === "refused") continue;
         // A VISITED GRAPH STILL OWES ITS PER-EFFECT FACTS. Every effect the
         // resume would not launch and every row that contradicted the host is
         // carried into the report (and the log below), so "resumed" never hides
         // work that is still pending.
-        for (const refusal of result.refusals) {
-          effectRefusals.push(Object.freeze({ graphId, ...refusal }));
-        }
-        for (const divergence of result.divergences) {
-          divergences.push(Object.freeze({ graphId, ...divergence }));
-        }
-        // ── A RUN A TRUSTED CONTROL COMMAND STOPPED (P3 item 1) ─────────────
-        //
-        // The resume reported the run's durable control fact and dispatched
-        // nothing, so this sweep does not re-dispatch, does not settle and does
-        // not clear the stop. What it DOES do is name the stop and every
-        // execution the stop left unconfirmed: the effects are still `pending`
-        // or `started` in the ledger, and an execution row that is not
-        // `created` may name a task the platform really started — so it stays
-        // visible instead of being dropped to make the graph look converged.
         if (result.kind === "resumed" && result.control !== undefined) {
-          controlled.push(graphId + ":" + result.control.command);
-          for (const effect of result.unsettledEffects) {
-            if (effect.kind !== "dispatch") continue;
-            let row: HostDispatchExecution | undefined;
-            try {
-              row = this.executions.read(
-                dispatchEffectKeyOf(graphId, effect.attemptId),
-              );
-            } catch {
-              row = undefined;
-            }
-            if (row === undefined || row.state === "created") continue;
-            const reading = readDispatchRequest(effect.payload, {
-              graphId,
-              planRevision: result.state.planRevision,
-            });
-            const nodeId =
-              reading.kind === "ok" ? effectNodeIdOf(reading.target) : undefined;
-            unconfirmed.push(
-              Object.freeze({
-                graphId,
-                ...(nodeId === undefined ? {} : { nodeId }),
-                attemptId: effect.attemptId,
-                effectId: effect.effectId,
-                state: row.state,
-              }),
-            );
-          }
+          accumulator.recordControlled(graphId, result.control.command);
+          // ── A RUN A TRUSTED CONTROL COMMAND STOPPED (P3 item 1) ───────────
+          //
+          // The resume reported the run's durable control fact and dispatched
+          // nothing, so this sweep does not re-dispatch, does not settle and
+          // does not clear the stop. What it DOES do is name the stop and every
+          // execution the stop left unconfirmed: the effects are still `pending`
+          // or `started` in the ledger, and an execution row that is not
+          // `created` may name a task the platform really started — so it stays
+          // visible instead of being dropped to make the graph look converged.
+          accumulator.recordUnconfirmed(unconfirmedExecutionsOf({
+            graphId,
+            planRevision: result.state.planRevision,
+            unsettledEffects: result.unsettledEffects,
+            readExecution: (effect) => this.executions.read(effect),
+          }));
           // HAND THE CANCEL INTENTS OVER (P3 cancel). The stop is durable before any platform
           // call, and this is the window that replays what a dead process left `pending` — and
           // re-asks what it left `started` and unconfirmed. IT DISPATCHES NOTHING: the run is
           // controlled, the resume above armed nothing, and this call writes cancel effects and
           // asks the platform about the executions they name.
           const deliveries = await this.deliverCancelIntents(graphId);
-          for (const entry of deliveries.entries) cancellations.push(entry);
-          if (deliveries.blocked !== undefined) {
-            cancelBlocked.push(graphId + ":" + deliveries.blocked);
-          }
+          accumulator.recordControlDeliveries(graphId, deliveries);
         } else if (result.kind === "resumed" && this.workerSessionOf !== undefined) {
           // Even when the parent run itself is still executing (e.g., an attempt-scoped
           // failure, timeout, or retry), reclaim any child graphs owned by ended/superseded
           // attempts whose cascade was interrupted before restart.
           await this.reclaimChildrenForGraph(graphId);
         }
-        // ── RE-READ THE HOST'S TERMINAL STATE (P2 item 6) ───────────────────
+        // ── RE-READ THE HOST'S TERMINAL STATE (P2 item 6) ─────────────────
         //
         // A resume re-establishes the binding for every attempt still in
         // flight, so a completion the platform announces LATER settles. An
@@ -2076,282 +1256,40 @@ export class OutcomeHost {
         // question is REPORTED: never resumed-and-fine, never waited on
         // forever, and an execution that ENDED without its outcome is reported,
         // not fabricated into one.
-        let settledDuringRecovery = false;
-        for (const node of result.armed) {
-          const attemptId = node.attemptId;
-          let execution: HostExecutionIdentity | undefined;
-          try {
-            execution = this.executionBindingOf({ graphId, attemptId });
-          } catch (error) {
-            effectRefusals.push(
-              Object.freeze({
-                graphId,
-                code: "completion-unsettled" as const,
-                path: "$.attemptId",
-                message:
-                  "outcome-host: the host's execution record for node " +
-                  JSON.stringify(node.nodeId) +
-                  " attempt " +
-                  JSON.stringify(attemptId) +
-                  " could not be read (" +
-                  errorText(error) +
-                  "), so whether that execution finished cannot be established — the attempt " +
-                  "stays in flight and is reported rather than silently stranded",
-              }),
-            );
-            continue;
-          }
-          if (execution === undefined) {
-            // NO EXECUTION ANYBODY CAN NAME. `executionBindingOf` already asked
-            // the platform's query port for the same stable effect id (F2), so
-            // this is the case where the row never got the confirmation AND the
-            // platform did not name one either: the resume above already
-            // reported the effect (unsettled, credential-missing, divergence …),
-            // and an attempt no fact names cannot be observed, settled, or
-            // guessed about. The attempt stays in flight and is reported.
-            continue;
-          }
-          const observation = this.observeExecutionOf(execution);
-          if (observation.kind === "failed") {
-            // A FAILED END IS NOT A RUN-LEVEL STOP (P3 item 1 / DEFECT 2). The
-            // durable failure decision is NODE-SCOPED: it ends ONE attempt. What
-            // the RUN's control fact says afterwards is the store's own answer —
-            // `runControl` is read back inside the write and reports whatever
-            // fact STANDS (absent when this command claimed none) — so ONLY a
-            // standing run fact may be reported in `controlled`. Pushing
-            // `graph:failure` unconditionally told every reader the whole run had
-            // stopped, which is the conflation this branch now ends: an
-            // attempt-scoped stop is reported in `failedAttempts`, down to the
-            // command that ended it.
-            const failure = await this.failObservedExecution(graphId, node.nodeId, attemptId);
-            if (failure?.kind === "applied") {
-              const runControl = failure.runControl;
-              if (runControl === undefined) {
-                failedAttempts.push(
-                  graphId + ":" + node.nodeId + ":" + attemptId + ":" + failure.command,
-                );
-              } else {
-                controlled.push(graphId + ":" + runControl.command);
-              }
-            } else {
-              effectRefusals.push({
-                graphId, code: "completion-unsettled", path: "$.executionId",
-                message: "The failed execution has no confirmed binding for a durable failure decision"
-              });
-            }
-            continue;
-          }
-          if (observation.kind === "running") {
-            // STILL RUNNING, SO STILL LISTENED FOR (P2 item 6). The durable
-            // binding above survives the restart, but nothing subscribes to the
-            // execution the dead process was watching: naming it here is what
-            // lets a host adapter re-subscribe (or keep re-querying) the
-            // platform's own execution instead of waiting for an announcement
-            // this process can no longer receive.
-            awaiting.push(
-              Object.freeze({
-                graphId,
-                nodeId: node.nodeId,
-                attemptId,
-                executionId: execution.executionId,
-                ...(execution.taskId === undefined ? {} : { taskId: execution.taskId }),
-                status: "running" as const,
-                reason:
-                  "the platform reports host execution " +
-                  JSON.stringify(execution.executionId) +
-                  " still running, so its completion is awaited rather than settled",
-              }),
-            );
-            continue;
-          }
-          if (observation.kind === "unknown") {
-            // The fate of a CONFIRMED execution is unknown: it is reported as
-            // unsettled AND named for the host to re-subscribe to, because
-            // "cannot tell now" must not be rounded into "nothing to watch".
-            awaiting.push(
-              Object.freeze({
-                graphId,
-                nodeId: node.nodeId,
-                attemptId,
-                executionId: execution.executionId,
-                ...(execution.taskId === undefined ? {} : { taskId: execution.taskId }),
-                status: "unknown" as const,
-                reason: observation.reason,
-              }),
-            );
-            effectRefusals.push(
-              Object.freeze({
-                graphId,
-                code: "completion-unsettled" as const,
-                path: "$.executionId",
-                message:
-                  "outcome-host: confirmed host execution " +
-                  JSON.stringify(execution.executionId) +
-                  " for node " +
-                  JSON.stringify(node.nodeId) +
-                  " attempt " +
-                  JSON.stringify(attemptId) +
-                  " could not be observed (" +
-                  observation.reason +
-                  ") — whether it already finished is UNKNOWN, so the attempt stays in " +
-                  "flight and is reported instead of being settled on a guess",
-              }),
-            );
-            continue;
-          }
-          // THE ONE ENTRY FOR "THE EXECUTION ENDED" (DEFECT 2): the plan's own
-          // pinned completion first, then the outcome the WORKER'S OWN LAST TURN
-          // declared. A settlement that RAN and was accepted — through either
-          // channel — names the attempt here; anything else is reported below
-          // with the entry's own reason, which carries BOTH channels' answers (a
-          // refusal, a rejection, a missing reader, a negative last-turn
-          // reading), so the block is diagnosable without re-running the sweep.
-          const settlement = await this.settleFinishedAttempt(graphId, attemptId);
-          if (settlement.kind === "settled") {
-            settledDuringRecovery = true;
-            completed.push(
-              graphId + ":" + attemptId + ":" + describeFinishedAttempt(settlement),
-            );
-            continue;
-          }
-          if (settlement.kind === "already-settled") {
-            settledDuringRecovery = true;
-            // The ledger already holds an accepted event for this attempt: the
-            // attempt IS settled, so this is a settlement the sweep REPLAYED, not
-            // a block. It is named as such instead of being reported unsettled.
-            completed.push(graphId + ":" + attemptId + ":already-settled");
-            continue;
-          }
-          effectRefusals.push(
-            Object.freeze({
-              graphId,
-              code: "completion-unsettled" as const,
-              path: "$.attemptId",
-              message:
-                "outcome-host: the platform reports host execution " +
-                JSON.stringify(execution.executionId) +
-                " of node " +
-                JSON.stringify(node.nodeId) +
-                " attempt " +
-                JSON.stringify(attemptId) +
-                " TERMINAL, but this host could not settle it (" +
-                settlement.reason +
-                (settlement.refusals.length === 0
-                  ? ""
-                  : " [refusals: " +
-                  settlement.refusals.map((refusal) => refusal.code).join(",") +
-                  "]") +
-                ") — the attempt stays unsettled and is reported",
-            }),
-          );
-        }
+        const settledDuringRecovery = await reconcileRecoveredArmedAttempts(
+          graphId,
+          result.armed,
+          {
+            bindingOf: (attempt) => this.executionBindingOf(attempt),
+            observe: (execution) => this.observeExecutionOf(execution),
+            fail: (targetGraphId, nodeId, attemptId) =>
+              this.failObservedExecution(targetGraphId, nodeId, attemptId),
+            settle: (targetGraphId, attemptId) =>
+              this.settleFinishedAttempt(targetGraphId, attemptId),
+            recorder: accumulator,
+          },
+        );
         if (settledDuringRecovery) {
-          const { runtime } = await this.runtimeFor(graphId);
-          const finalStop = runtime.state()?.stop;
-          if (finalStop !== undefined) stoppedReasons.add(graphId + ":" + finalStop.reason);
+          const running = await this.runtimeFor(graphId);
+          try {
+            const finalStop = running.runtime.state()?.stop;
+            if (finalStop !== undefined) {
+              accumulator.recordSettledRecoveryStop(graphId, finalStop.reason);
+            }
+          } finally {
+            this.runtimes.release(running);
+          }
         }
       } catch (err) {
-        refused.push(graphId + ": " + errorText(err));
+        accumulator.recordGraphFailure(graphId, err);
       }
     }
     if (inventory.blocked !== undefined) {
       logEvent("sweep.store-blocked", { reason: inventory.blocked });
     }
-    const stopped = [...stoppedReasons];
-    const needsAttention =
-      stopped.length > 0 ||
-      refused.length > 0 ||
-      effectRefusals.some(refusal => refusal.code !== "control-stopped") ||
-      divergences.length > 0 ||
-      failedAttempts.length > 0 ||
-      awaiting.some(entry => entry.status === "unknown") ||
-      unconfirmed.length > 0 ||
-      cancelBlocked.length > 0 ||
-      cancellations.some(entry => entry.state !== "confirmed");
-    if (
-      started.length > 0 ||
-      resumed.length > 0 ||
-      refused.length > 0 ||
-      effectRefusals.length > 0 ||
-      divergences.length > 0 ||
-      completed.length > 0 ||
-      awaiting.length > 0 ||
-      controlled.length > 0 ||
-      stopped.length > 0 ||
-      failedAttempts.length > 0 ||
-      cancellations.length > 0 ||
-      cancelBlocked.length > 0 ||
-      unconfirmed.length > 0
-    ) {
-      logEvent(needsAttention ? "sweep.attention" : "sweep.summary", {
-        started,
-        resumed,
-        refused,
-        effectRefusals: effectRefusals.map((refusal) => refusal.graphId + ":" + refusal.code),
-        divergences: divergences.map(
-          (divergence) =>
-            divergence.graphId +
-            ":" +
-            divergence.effectId +
-            ":" +
-            divergence.local +
-            "->" +
-            divergence.host,
-        ),
-        completed,
-        awaiting: awaiting.map(
-          (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.status,
-        ),
-        controlled,
-        stopped,
-        failedAttempts,
-        cancellations: cancellations.map(
-          (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.state,
-        ),
-        cancelBlocked,
-        unconfirmed: unconfirmed.map(
-          (entry) => entry.graphId + ":" + entry.attemptId + ":" + entry.state,
-        ),
-      });
-    }
-    return Object.freeze({
-      started: Object.freeze(started),
-      resumed: Object.freeze(resumed),
-      refused: Object.freeze(refused),
-      effectRefusals: Object.freeze(effectRefusals),
-      divergences: Object.freeze(divergences),
-      completed: Object.freeze(completed),
-      // THE EXECUTIONS THE HOST MUST KEEP LISTENING TO (P2 item 6): confirmed
-      // and named by the platform's own id, so a host adapter can re-subscribe
-      // or re-query instead of waiting for an announcement a restarted process
-      // can no longer receive.
-      awaitingCompletion: Object.freeze(awaiting),
-      // WHAT A TRUSTED CONTROL COMMAND STOPPED (P3 item 1), and the external
-      // work that stop leaves unconfirmed: both are reported, so a restart
-      // neither re-starts a cancelled graph nor presents it as quiet.
-      controlled: Object.freeze(controlled),
-      stopped: Object.freeze(stopped),
-      // WHAT A NODE-SCOPED STOP ENDED (DEFECT 2): `graph:node:attempt:command`
-      // for every attempt this sweep failed WITHOUT the run being stopped. The
-      // run's own control fact is in `controlled`, exactly when one stands.
-      failedAttempts: Object.freeze(failedAttempts),
-      unconfirmedExecutions: Object.freeze(unconfirmed),
-      // WHAT THE SWEEP'S CANCEL DELIVERIES ESTABLISHED (P3 cancel): confirmed /
-      // requested / unsupported / blocked, per attempt. Nothing here is a
-      // cancellation unless the platform substantiated it.
-      cancellations: Object.freeze(cancellations),
-      cancelBlocked: Object.freeze(cancelBlocked),
-      expiredApprovals: Object.freeze(expiredReports),
-      // WHAT THE SWEEP RE-EXECUTED AS A NEW RUN (P3 item 2). These graphs are in
-      // neither `started` nor `resumed`: a NEW run identity carries them, and
-      // the run it replaced is over and still readable by its own id.
-      reexecuted: Object.freeze(reexecuted),
-      // A store the format gate refuses is a BLOCK, never an empty sweep: the
-      // audit and the status surface already refuse it, and the boot sweep must
-      // not answer "nothing to do" for the same workspace. A store that simply
-      // does not exist yet is an empty sweep and sets nothing.
-      ...(inventory.blocked === undefined ? {} : { storeBlocked: inventory.blocked }),
-    });
+    const sweep = accumulator.sweepLog();
+    if (sweep !== undefined) logEvent(sweep.event, sweep.fields);
+    return accumulator.report(expiredReports, inventory.blocked);
   }
 
   /**
@@ -2458,254 +1396,74 @@ export class OutcomeHost {
     this.assertOpen();
     visited.add(graphId);
     const at = options.at ?? this.clock();
-    let ledger: SqliteAcceptanceLedger;
+    let running: RunningGraphRuntime;
     try {
-      ledger = (await this.runtimeFor(graphId)).ledger;
+      running = await this.runtimeFor(graphId);
     } catch (error) {
-      return Object.freeze({
-        graphId,
-        entries: Object.freeze([]),
-        blocked: errorText(error),
-      });
+      return blockedCancelDeliveryReport(graphId, error);
     }
-    let runId: string | undefined;
-    let targets: readonly ControlDecisionRecord[];
-    let childReclaimDecisions: readonly ControlDecisionRecord[];
+    const ledger = running.ledger;
     try {
-      runId = ledger.runs.readRun(graphId)?.runId;
-      // Platform cancel intents cover run stops and attempt timeouts; child-graph
-      // reclamation additionally covers attempt failures and retries that supersede
-      // a parent attempt and revoke its worker grant.
-      const runDecisions = ledger.runs
-        .controlDecisions(graphId)
-        .filter((decision) => runId === undefined || decision.runId === runId);
-      targets = runDecisions.filter(
-        (decision) =>
-          STOPPING_CONTROL_COMMANDS.includes(decision.command) &&
-          decision.command !== "failure",
-      );
-      childReclaimDecisions = runDecisions.filter((decision) =>
-        CHILD_RECLAIM_CONTROL_COMMANDS.includes(decision.command),
-      );
-    } catch (error) {
-      return Object.freeze({
-        graphId,
-        entries: Object.freeze([]),
-        blocked: errorText(error),
-      });
-    }
-    if (targets.length === 0) {
-      if (childReclaimDecisions.length > 0) {
-        await this.cascadeCancelForAttempts(
-          graphId,
-          childReclaimDecisions.map(decision => ({
-            execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
-            reason: decision.reason,
-          })),
-          options,
-          visited,
-        );
-      }
-      return Object.freeze({
-        graphId,
-        ...(runId === undefined ? {} : { runId }),
-        entries: Object.freeze([]),
-      });
-    }
-    const port = this.cancelExecution;
-    const prepared: PreparedCancelDelivery[] = [];
-    for (const decision of targets) {
-      const execution = this.executionBindingOf({
-        graphId,
-        attemptId: decision.attemptId,
-      });
-      // NO PORT, NO EFFECT ROW. A host that cannot hand the cancel to any platform records
-      // nothing on the effect ledger: there is no delivery to resume, the trusted INTENT is
-      // already durable as the control decision, and the execution stays visible through its
-      // dispatch effect. The report says so per attempt.
-      if (port === undefined) {
-        prepared.push(
-          Object.freeze({
-            kind: "reported" as const,
-            entry: cancelDeliveryEntry(
-              graphId,
-              decision,
-              execution,
-              "unsupported",
-              "this host installs no platform cancel port " +
-              "(OutcomeHostOptions.cancelExecution), so the cancel intent was NOT handed to " +
-              "any platform and NO cancel effect was recorded: the execution stays visible " +
-              "and is not reported as cancelled",
-            ),
-          }),
-        );
-        continue;
-      }
-      const intent: OutcomeCancelIntentInput = Object.freeze({
-        graphId,
-        nodeId: decision.nodeId,
-        attemptId: decision.attemptId,
-        reason: decision.reason,
-        requestedAt: at,
-        ...(execution === undefined ? {} : { execution }),
-      });
+      let decisions;
       try {
-        // STEP 1 — the durable intent, committed before any platform call.
-        ledger.runInTransaction((tx) => {
-          recordCancelIntent(tx, intent);
-        });
+        decisions = cancelTargetDecisionsOf(ledger, graphId);
       } catch (error) {
-        prepared.push(
-          Object.freeze({
-            kind: "reported" as const,
-            entry: cancelDeliveryEntry(
-              graphId,
-              decision,
-              execution,
-              "blocked",
-              "the durable cancel intent could NOT be recorded, so nothing was handed to the " +
-              "platform for this attempt and no cancellation was substantiated (" +
-              errorText(error) +
-              ")",
-            ),
-          }),
-        );
-        continue;
+        return blockedCancelDeliveryReport(graphId, error);
       }
-      let step: OutcomeCancelRequestStep;
-      try {
-        // STEP 2 — the request transition, and the durable-state probe.
-        step = ledger.runInTransaction((tx) =>
-          markCancelRequested(tx, graphId, decision.attemptId),
-        );
-      } catch (error) {
-        prepared.push(
-          Object.freeze({
-            kind: "reported" as const,
-            entry: cancelDeliveryEntry(
-              graphId,
-              decision,
-              execution,
-              "blocked",
-              "the cancel intent could not be moved to its request step, so the platform was " +
-              "not asked and nothing was substantiated (" +
-              errorText(error) +
-              ")",
-            ),
-          }),
-        );
-        continue;
+      const { runId, targets, childReclaimDecisions } = decisions;
+      if (targets.length === 0) {
+        if (childReclaimDecisions.length > 0) {
+          await this.cascadeCancelForAttempts(
+            graphId,
+            childReclaimDecisions.map(decision => ({
+              execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
+              reason: decision.reason,
+            })),
+            options,
+            visited,
+          );
+        }
+        return emptyCancelDeliveryReport(graphId, runId);
       }
-      prepared.push(Object.freeze({ kind: "ready" as const, decision, execution, step, port }));
+      const prepared = prepareCancelDeliveries({
+        ledger,
+        graphId,
+        at,
+        port: this.cancelExecution,
+        targets,
+        executionOf: (attemptId) => this.executionBindingOf({ graphId, attemptId }),
+      });
+      const entries = await deliverPreparedCancels({
+        ledger,
+        graphId,
+        prepared,
+        originOf: (targetGraphId) => this.originOf(targetGraphId),
+      });
+      await this.cascadeCancelForAttempts(
+        graphId,
+        childReclaimDecisions.map(decision => ({
+          execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
+          reason: decision.reason,
+        })),
+        options,
+        visited,
+      );
+      return completedCancelDeliveryReport(graphId, runId, entries);
+    } finally {
+      this.runtimes.release(running);
     }
-    // STEPS 3/4 — ask the platform for every attempt whose cancel is not already confirmed, and
-    // record ONLY a substantiated confirmation. The asks overlap; the entries keep decision order.
-    const entries = await Promise.all(
-      prepared.map(async (item): Promise<OutcomeCancelDeliveryEntry> => {
-        if (item.kind === "reported") return item.entry;
-        const ask = item.port;
-        if (item.step.kind === "already-confirmed") {
-          return cancelDeliveryEntry(
-            graphId,
-            item.decision,
-            item.execution,
-            "confirmed",
-            "the durable cancel effect is done: a previous delivery recorded the platform's " +
-            "confirmation for this attempt, so the platform was not asked again and the fact " +
-            "was not rewound",
-          );
-        }
-        const foreign =
-          item.step.kind === "unexpected-terminal"
-            ? " (the durable cancel effect is terminal '" +
-            item.step.status +
-            "', a state this build never writes for a cancel — it is NOT read as a confirmation)"
-            : "";
-        const invocation = this.originOf(graphId);
-        const probe: OutcomeExecutionCancelProbe = Object.freeze({
-          effect: dispatchEffectKeyOf(graphId, item.decision.attemptId),
-          nodeId: item.decision.nodeId,
-          reason: item.decision.reason,
-          ...(invocation === undefined ? {} : { invocation }),
-          ...(item.execution === undefined ? {} : { execution: item.execution }),
-        });
-        let answer: OutcomeExecutionCancelAnswer;
-        try {
-          answer = await ask.cancel(probe);
-        } catch (error) {
-          answer = Object.freeze({
-            kind: "unsupported" as const,
-            reason:
-              "the platform cancel port threw, so nothing was substantiated and the execution " +
-              "stays visible (" +
-              errorText(error) +
-              ")",
-          });
-        }
-        if (answer.kind !== "confirmed") {
-          return cancelDeliveryEntry(
-            graphId,
-            item.decision,
-            item.execution,
-            answer.kind,
-            (answer.kind === "requested"
-              ? "the platform was handed the cancel and has NOT confirmed it: "
-              : "the platform offers no cancellation surface for this execution: ") +
-            answer.reason +
-            foreign +
-            (answer.kind === "requested"
-              ? "; the execution stays visible and unsettled"
-              : ""),
-          );
-        }
-        let durability = "";
-        try {
-          const verdict = ledger.runInTransaction((tx) =>
-            confirmCancelIntent(tx, graphId, item.decision.attemptId),
-          );
-          if (verdict.kind === "refused" || verdict.kind === "missing") {
-            durability =
-              " (the durable cancel effect answered '" + verdict.kind + "' to the confirmation)";
-          }
-        } catch (error) {
-          durability =
-            " (recording the confirmation on the cancel effect failed: " +
-            errorText(error) +
-            ")";
-        }
-        return cancelDeliveryEntry(
-          graphId,
-          item.decision,
-          item.execution,
-          "confirmed",
-          "the platform substantiated the cancellation: " + answer.reason + durability,
-        );
-      }),
-    );
-    await this.cascadeCancelForAttempts(
-      graphId,
-      childReclaimDecisions.map(decision => ({
-        execution: this.executionBindingOf({ graphId, attemptId: decision.attemptId }),
-        reason: decision.reason,
-      })),
-      options,
-      visited,
-    );
-    return Object.freeze({
-      graphId,
-      ...(runId === undefined ? {} : { runId }),
-      entries: Object.freeze(entries),
-    });
   }
 
   private async reclaimChildrenForGraph(graphId: string): Promise<void> {
     if (this.closed || !this.workerSessionOf) return;
-    let ledger: SqliteAcceptanceLedger;
+    let running: RunningGraphRuntime;
     try {
-      ledger = (await this.runtimeFor(graphId)).ledger;
+      running = await this.runtimeFor(graphId);
     } catch {
       return;
     }
+    const ledger = running.ledger;
+    try {
     let decisions: readonly ControlDecisionRecord[];
     try {
       const runId = ledger.runs.readRun(graphId)?.runId;
@@ -2729,6 +1487,9 @@ export class OutcomeHost {
       {},
       new Set([graphId]),
     );
+    } finally {
+      this.runtimes.release(running);
+    }
   }
 
   /**
@@ -2794,6 +1555,7 @@ export class OutcomeHost {
     }
     for (const childGraphId of cascaded) {
       try {
+        await this.releaseControlTerminatedAttempts(childGraphId);
         await this.deliverCancelIntents(childGraphId, options, visited);
       } catch (error) {
         log.warn("outcome-host: cascade cancel delivery for child graph failed", {
@@ -2928,6 +1690,26 @@ export class OutcomeHost {
     return answer.kind === "created" ? answer.execution : undefined;
   }
 
+  /** Record a trusted failure for an attempt whose observed execution failed. */
+  async failObservedExecution(graphId: string, nodeId: string, attemptId: string): Promise<GraphControlResult | undefined> {
+    this.assertOpen();
+    const execution = this.executionBindingOf({ graphId, attemptId });
+    if (execution === undefined) return undefined;
+    const observation = this.observeExecutionOf(execution);
+    if (observation.kind !== "failed") return undefined;
+    const store = this.sharedStore ?? GraphStore.openFile(this.storeRoot);
+    try {
+      const result = applyGraphControl(store, {
+        graphId, nodeId, attemptId, command: "failure", reason: observation.reason,
+        principal: { sessionId: "host-execution:" + execution.executionId },
+        hostFailure: execution, at: this.clock(),
+      });
+      if (result.kind === "applied") this.releaseAttemptResources(graphId, nodeId, attemptId);
+      await this.deliverCancelIntents(graphId);
+      return result;
+    } finally { if (store !== this.sharedStore) store.close(); }
+  }
+
   /**
    * Record the PLATFORM's measured usage for attempts that already ran (P3 item 3).
    *
@@ -2947,32 +1729,19 @@ export class OutcomeHost {
    * refusal shape, never thrown; the durable rows the next window reads are
    * unchanged.
    */
-  async failObservedExecution(graphId: string, nodeId: string, attemptId: string): Promise<GraphControlResult | undefined> {
-    this.assertOpen();
-    const execution = this.executionBindingOf({ graphId, attemptId });
-    if (execution === undefined) return undefined;
-    const observation = this.observeExecutionOf(execution);
-    if (observation.kind !== "failed") return undefined;
-    const store = this.sharedStore ?? GraphStore.openFile(this.storeRoot);
-    try {
-      const result = applyGraphControl(store, {
-        graphId, nodeId, attemptId, command: "failure", reason: observation.reason,
-        principal: { sessionId: "host-execution:" + execution.executionId },
-        hostFailure: execution, at: this.clock(),
-      });
-      await this.deliverCancelIntents(graphId);
-      return result;
-    } finally { if (store !== this.sharedStore) store.close(); }
-  }
-
   async recordBudgetUsage(
     graphId: string,
     report: OutcomeBudgetUsageReport,
   ): Promise<OutcomeBudgetUsageOutcome> {
     this.assertOpen();
+    let running: RunningGraphRuntime | undefined;
     try {
-      const { runtime } = await this.runtimeFor(graphId);
-      return runtime.recordUsage(report);
+      running = await this.runtimeFor(graphId);
+      try {
+        return running.runtime.recordUsage(report);
+      } finally {
+        this.runtimes.release(running);
+      }
     } catch (error) {
       return Object.freeze({
         kind: "refused" as const,
@@ -3001,9 +1770,14 @@ export class OutcomeHost {
    */
   async budgetReportOf(graphId: string, runId?: string): Promise<OutcomeBudgetReading> {
     this.assertOpen();
+    let running: RunningGraphRuntime | undefined;
     try {
-      const { runtime } = await this.runtimeFor(graphId);
-      return runtime.budgetReport(runId);
+      running = await this.runtimeFor(graphId);
+      try {
+        return running.runtime.budgetReport(runId);
+      } finally {
+        this.runtimes.release(running);
+      }
     } catch (error) {
       return Object.freeze({
         kind: "refused" as const,
@@ -3048,6 +1822,74 @@ export class OutcomeHost {
       },
       ...(getEffectiveAgent === undefined ? {} : { getEffectiveAgent }),
     });
+  }
+
+  /**
+   * Drop the per-attempt resources a settlement leaves behind.
+   *
+   * Called by the shipped host wiring after an accepted settlement, including
+   * one committed by the submission ingress. Idempotent.
+   */
+  releaseSettledAttempt(graphId: string, nodeId: string, attemptId: string): void {
+    this.releaseAttemptResources(graphId, nodeId, attemptId);
+  }
+
+  /**
+   * Release every attempt that a durable trusted control command has ended
+   * (failure/timeout/cancel/budget-stop) or superseded (retry).
+   *
+   * Called after an applied `graph_control`; total and idempotent — an
+   * unreadable graph simply has no process resources left to release.
+   */
+  async releaseControlTerminatedAttempts(graphId: string): Promise<void> {
+    if (this.closed) return;
+    let running: RunningGraphRuntime;
+    try {
+      running = await this.runtimeFor(graphId);
+    } catch {
+      return;
+    }
+    try {
+      let decisions: readonly ControlDecisionRecord[] = [];
+      try {
+        decisions = running.ledger.runs?.controlDecisions(graphId) ?? [];
+      } catch {
+        return;
+      }
+      for (const decision of decisions) {
+        if (
+          decision.command === "approval-request" ||
+          decision.command === "approve" ||
+          decision.command === "reject"
+        ) {
+          continue;
+        }
+        this.releaseAttemptResources(graphId, decision.nodeId, decision.attemptId);
+      }
+    } finally {
+      this.runtimes.release(running);
+    }
+  }
+
+  private releaseAttemptResources(graphId: string, nodeId: string, attemptId: string): void {
+    if (this.closed) return;
+    try {
+      this.vault.forget({ graphId, nodeId, attemptId });
+    } catch (error) {
+      withLogScope({ graphId, nodeId, attemptId }, () =>
+        log.warn("outcome-host: dropping a settled credential failed", {
+          failure: errorText(error),
+        }),
+      );
+    }
+    if (this.durability === "file") {
+      const bridge = this.bridges.get(graphId);
+      if (bridge !== undefined) {
+        bridge.forget({ graphId, attemptId });
+        if (bridge.bound === 0) this.bridges.delete(graphId);
+      }
+    }
+    this.dispatchAdapter.forget(dispatchEffectKeyOf(graphId, attemptId));
   }
 
   /**
@@ -3096,43 +1938,26 @@ export class OutcomeHost {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    const failures: Array<{ capability: string; failure: string }> = [];
+    const closeCapability = (capability: string, close: () => void) => {
+      try {
+        close();
+      } catch (error) {
+        failures.push({ capability, failure: errorText(error) });
+      }
+    };
     this.runtimes.close();
     this.bridges.clear();
+    this.dispatchAdapter.close();
     this.releaseWorkerReadStore();
-    // The host is the ONLY owner of these three long-lived capabilities, and
-    // EACH holds a borrow on the same GraphStore connection: the store's shared
-    // connection map closes the database only when the LAST borrow returns, so
-    // a host that released fewer than all three would leave the file open for
-    // the life of the process. That is invisible where unlinking an open file
-    // succeeds, and an observable leak where it does not (Windows: EBUSY on
-    // every teardown), so releasing all three here is exactly this call's job.
-    // No callee is reachable from anywhere else once the host is closed.
-    //
-    // One guard per capability, in the file's own style: a release failure
-    // cannot replace the caller's own outcome, and closing an already-closed
-    // store is not a host failure.
-    try {
-      this.vault.close();
-    } catch {
-      // The vault's borrow stays outstanding; that is not a close failure.
-    }
-    try {
-      this.executions.close();
-    } catch {
-      // The index's borrow stays outstanding; that is not a close failure.
-    }
-    try {
-      this.origins.close();
-    } catch {
-      // The origin record's borrow stays outstanding; not a close failure.
-    }
-    // The memory-mode capabilities share ONE private store; releasing it here
-    // is what keeps the host's process-only records from outliving the host.
-    // In file mode it is undefined and the three releases above are the whole job.
-    try {
-      this.sharedStore?.close();
-    } catch {
-      // Closing an already-closed store is not a host failure.
+    closeCapability("vault", () => this.vault.close());
+    closeCapability("execution-index", () => this.executions.close());
+    closeCapability("invocation-origins", () => this.origins.close());
+    closeCapability("shared-store", () => this.sharedStore?.close());
+    if (failures.length > 0) {
+      log.warn("outcome-host: one or more capabilities failed to close", {
+        failures: failures.map(({ capability, failure }) => capability + ": " + failure).join("; "),
+      });
     }
   }
 
@@ -3645,6 +2470,9 @@ export class OutcomeHost {
     if (existing !== undefined) return existing;
     const bridge = new HostDispatchCompletionBridge({
       runtime: () => this.runtimeFor(graphId).then(({ runtime }) => runtime),
+      releaseRuntime: (runtime) => this.runtimes.release(runtime),
+      onAttemptSettled: (binding) =>
+        this.releaseAttemptResources(binding.graphId, binding.nodeId, binding.attemptId),
       credentials: this.vault,
       clock: this.clock,
       // THE DURABLE HALF OF THE BINDING (P2 item 6). This process's map holds
@@ -3888,206 +2716,4 @@ export class OutcomeHost {
       throw new Error("outcome-host: this host has been closed");
     }
   }
-}
-
-/**
- * One cancel delivery entry, shaped so no field is ever invented (P3 cancel).
- *
- * The execution id is the platform's own, present exactly when the host could name one; the reason
- * never quotes a credential (no cancel probe carries one).
- */
-function cancelDeliveryEntry(
-  graphId: string,
-  decision: ControlDecisionRecord,
-  execution: HostExecutionIdentity | undefined,
-  state: OutcomeCancelDeliveryEntry["state"],
-  reason: string,
-): OutcomeCancelDeliveryEntry {
-  return Object.freeze({
-    graphId,
-    nodeId: decision.nodeId,
-    attemptId: decision.attemptId,
-    effectId: cancelEffectIdOf(decision.attemptId),
-    state,
-    ...(execution === undefined ? {} : { executionId: execution.executionId }),
-    ...(execution?.taskId === undefined ? {} : { taskId: execution.taskId }),
-    reason,
-  });
-}
-
-/**
- * The node one unsettled DISPATCH effect names, taken from the READ dispatch
- * TARGET the caller decoded with the runtime's own reader (P3 item 1, F-05).
- *
- * The parameter is the target, not the effect: a payload is read ONCE, by
- * `readDispatchRequest`, and everything downstream answers from that reading —
- * so no second, laxer parse of the same row can disagree with it. The sweep
- * only needs the node a controlled run's unconfirmed execution belongs to, and
- * a payload the reader refused contributes no node id — the attempt and the
- * effect still name the external work, so nothing is hidden by the absence. The
- * node is never inferred from an attempt id.
- */
-function effectNodeIdOf(target: OutcomeDispatchTarget): string {
-  return target.nodeId;
-}
-
-/**
- * Why one awaited execution could not be watched (F4), in the platform's own
- * words when it has any: a running execution has nothing more to say, a failed
- * one says how it ended, and an unanswerable one carries its reason.
- */
-function describeUnwatched(
-  entry: OutcomeHostAwaitingCompletion,
-  observation: HostExecutionObservation,
-): string {
-  if (observation.kind === "failed") {
-    return (
-      "the platform reports this execution ENDED without reaching its authorized outcome (" +
-      observation.reason +
-      "), so there is nothing left to watch and the durable failure decision belongs to the " +
-      "control path"
-    );
-  }
-  if (observation.kind === "running") {
-    return (
-      "the platform reports this execution still running and offers no watch to re-establish " +
-      "for it in this process, so it stays in the sweep's awaiting inventory"
-    );
-  }
-  if (observation.kind === "completed") {
-    // Unreachable through retainAwaitingCompletions (a completed read settles),
-    // kept total so the wording never falls through to the unknown branch.
-    return "the platform reports this execution COMPLETE";
-  }
-  return (
-    "the platform cannot say whether this execution has ended (" +
-    observation.reason +
-    "), so no observation is established and the attempt stays unsettled"
-  );
-}
-
-/**
- * A NEGATIVE finished-attempt report, shaped so no field is ever invented: the
- * attempt is named, the reason says what stands in the way, and the refusals
- * are the runtime's own words when a channel refused BY NAME (never a
- * synthesized code).
- */
-function unfinishedAttempt(
-  attemptId: string,
-  input: {
-    readonly nodeId?: string;
-    readonly reason: string;
-    readonly refusals?: readonly OutcomeRuntimeRefusal[];
-  },
-): HostFinishedAttemptReport {
-  return Object.freeze({
-    kind: "unsettled" as const,
-    attemptId,
-    ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
-    reason: input.reason,
-    refusals: Object.freeze([...(input.refusals ?? [])]),
-  });
-}
-
-/**
- * The node the PLAN'S OWN channel got far enough to name, or `undefined`.
- *
- * A completion report names the node exactly when it resolved a binding
- * (`settled`) or resolved one and could not authenticate it
- * (`unauthenticated`); `unbound` deliberately names none, because there was no
- * record to read a node from and parsing one out of an attempt id is exactly
- * what that report refuses to do.
- */
-function boundNodeIdOf(report: HostCompletionReport): string | undefined {
-  return report.kind === "settled" || report.kind === "unauthenticated"
-    ? report.nodeId
-    : undefined;
-}
-
-/**
- * WHY THE PLAN'S OWN COMPLETION CHANNEL DID NOT SETTLE, in that channel's own
- * words — the reason a derived-channel report carries beside its own answer, so
- * a reader never sees "no outcome" without seeing why the pinned authorization
- * did not apply.
- */
-function describeCompletionMiss(report: HostCompletionReport): string {
-  if (report.kind === "unbound") {
-    return (
-      "the completion channel holds no delivery binding for the attempt: " +
-      report.reason
-    );
-  }
-  if (report.kind === "unauthenticated") {
-    return "the completion could not be authenticated: " + report.reason;
-  }
-  switch (report.settlement.kind) {
-    case "refused":
-      return (
-        "the completion was REFUSED before anything was written [" +
-        report.settlement.refusals.map((refusal) => refusal.code).join(",") +
-        "]"
-      );
-    case "rejected":
-      return (
-        "the completion of the pinned outcome " +
-        JSON.stringify(report.settlement.completion.outcomeId) +
-        " was REJECTED by a declared acceptance gate"
-      );
-    case "not-committed":
-      return (
-        "the completion was NOT COMMITTED (" + report.settlement.verdict + ")"
-      );
-    case "accepted":
-      // Unreachable through the entry that asks (an accepted completion IS the
-      // report), kept total so the wording never falls through.
-      return "the completion was accepted";
-  }
-}
-
-/**
- * Read the platform's last-turn answer TOTALLY: a port that THROWS has not
- * answered, so it becomes `unavailable` carrying the thrown text — never a
- * settlement, and never a repaired reading.
- */
-function readDerivedOutcome(
-  port: HostDerivedOutcomePort,
-  execution: HostExecutionIdentity,
-): HostDerivedOutcome {
-  try {
-    return port(execution);
-  } catch (error) {
-    return Object.freeze({
-      kind: "unavailable" as const,
-      reason:
-        "the platform's last-turn reading port threw for execution " +
-        JSON.stringify(execution.executionId) +
-        " (" +
-        errorText(error) +
-        ")",
-    });
-  }
-}
-
-/**
- * WHAT ONE SETTLED "THE EXECUTION ENDED" REPORT ESTABLISHED, as the sweep's own
- * report word: the plan's completion channel keeps the decision word it always
- * had (`accepted`, the only completion outcome reported as settled), and the
- * worker-declared channel is named `derived` so a reader can tell WHICH channel
- * settled the attempt without reading the receipt.
- */
-function describeFinishedAttempt(
-  report: Extract<HostFinishedAttemptReport, { kind: "settled" }>,
-): string {
-  return report.channel === "completion" ? report.settlement.kind : "derived";
-}
-
-/**
- * One caught value from the watch channel, described without quoting a platform
- * message wholesale: the watch port is handed an execution id and no
- * credential, and its failure is a diagnostic — not a channel for arbitrary
- * host text.
- */
-function describeWatchFailure(error: unknown): string {
-  if (error instanceof Error) return error.name;
-  return typeof error;
 }

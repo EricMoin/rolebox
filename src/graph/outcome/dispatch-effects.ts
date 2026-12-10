@@ -1,7 +1,11 @@
 import type { PendingEffectRecord } from "../ledger/types.ts";
 import type { CompiledNode } from "../compiler/plan.ts";
 import type { WorkerToolPresentation } from "../domain/worker-tools.ts";
+import { dispatchEffectIdOf } from "../domain/dispatch-effect.ts";
+import type { OutcomeExecutionIdentity } from "../domain/identity.ts";
 import type { ResolvedInput } from "./inputs.ts";
+export { dispatchEffectIdOf } from "../domain/dispatch-effect.ts";
+export type { OutcomeExecutionIdentity } from "../domain/identity.ts";
 
 // ── The dispatch request ────────────────────────────────────────────────────
 
@@ -99,26 +103,6 @@ export interface OutcomeDispatchEffectKey {
   readonly graphId: string;
   readonly effectId: string;
   readonly attemptId: string;
-}
-
-/**
- * The PLATFORM'S OWN NAME for one started execution.
- *
- * A dsh subagent run's id (which the dsh type contract makes equal to the
- * published child session id), a Pi dispatch task's id — the token a recovery
- * can ask the platform about, re-subscribe to, or observe. Declared here
- * STRUCTURALLY rather than imported from the host registry: this module is the
- * outcome-side contract and stays a dependency leaf, and the host's own
- * `HostExecutionIdentity` satisfies this shape. Declared ONCE (F-08): the host
- * registry's `HostExecutionIdentity` and the runtime contract's
- * `HostCompletionExecution` are ALIASES of this type rather than restatements,
- * so a field added here reaches both consumers and neither can drift.
- */
-export interface OutcomeExecutionIdentity {
-  /** The platform's own id for the started execution. */
-  readonly executionId: string;
-  /** The platform's task id, when it names the execution and the task apart. */
-  readonly taskId?: string;
 }
 
 /**
@@ -269,17 +253,6 @@ export function normalizeOutcomeDispatch(
 }
 
 // ── Stable identities ───────────────────────────────────────────────────────
-
-/**
- * The effect id one attempt's dispatch is recorded under.
- *
- * THE ONE SPELLING. The first dispatch, a successor dispatch and a recovery all
- * name the same row with this function, so an effect written by one path is the
- * effect another path reconciles — never a second row for the same attempt.
- */
-export function dispatchEffectIdOf(attemptId: string): string {
-  return "dispatch:" + attemptId;
-}
 
 /** The stable identity a host dedupes and looks up by. */
 export function dispatchEffectKeyOf(
