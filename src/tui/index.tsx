@@ -27,30 +27,18 @@
  * the plugin (or a later plugin that outranks this one) removes them cleanly.
  * The layer claims the Logs keys and NOTHING else — `ctrl+l` (view toggle),
  * `ctrl+p` (pause), `ctrl+up` / `ctrl+down` (level), `ctrl+n` (channel),
- * `ctrl+g` (follow) — so the host's own navigation and the panel's bare-key
- * overlays (r refresh, m metrics, f filter, ? help) stay exactly as they were:
- * this plugin registered no keymap layer before the Logs view, and every Logs
+ * `ctrl+g` (follow) — so the host's own navigation and bare-key bindings stay
+ * exactly as they are: this plugin registers no other key layer, and every Logs
  * key is inert in the Activity view. `logic.ts` owns their spelling, and the
  * pane's own copy names the same constants.
  */
 
 /** @jsxImportSource @opentui/solid */
 import type { TuiPlugin, TuiPluginModule, TuiKeymap } from "@opencode-ai/plugin/tui";
-import {
-  createSidebarRenderer,
-  setEventBridgeRef,
-  triggerRefresh,
-  triggerToggleMetrics,
-  triggerToggleFilter,
-  triggerToggleHelp,
-  triggerLogsToggle,
-  triggerLogsPause,
-  triggerLogsLevel,
-  triggerLogsChannel,
-  triggerLogsFollow,
-} from "./state";
+import { createSidebarRenderer } from "./state";
+import { createTuiPanelHub, type TuiPanelHub } from "./controller.ts";
 import { createEventBridge } from "./events";
-import { resolveProjectRoot } from "../cli/commands/monitor/monitor-reader.ts";
+import { resolveProjectRoot } from "../utils/project-root.ts";
 import {
   LOGS_CHANNEL_KEY,
   LOGS_FOLLOW_KEY,
@@ -74,10 +62,9 @@ export const LOGS_TOGGLE_BINDING = LOGS_TOGGLE_KEY;
  * rather than a sequence of literals buried in a registration call: the set of
  * keys the plugin claims is part of its contract with the host.
  *
- * ONLY THESE KEYS ARE CLAIMED. The panel's other controls (`r` refresh, `m`
- * metrics, `f` filter, `?` help) are bare keys a reader expects the host to own,
- * and this plugin registered no keymap layer before the Logs view — binding them
- * would shadow host actions instead of restoring a control.
+ * ONLY THESE KEYS ARE CLAIMED. Every other bare key belongs to the host; the
+ * removed metrics/filter/help overlays registered nothing else, so this layer
+ * cannot shadow a host action outside the Logs controls.
  */
 export const LOGS_KEY_BINDINGS: ReadonlyArray<readonly [string, string]> = [
   [LOGS_TOGGLE_KEY, "rolebox.logs.toggle"],
@@ -100,15 +87,45 @@ export const LOGS_COMMANDS: readonly string[] = LOGS_KEY_BINDINGS.map(([, comman
  * can never stop the panel from mounting — the pane is simply unreachable by
  * key until the layer is fixed.
  */
-export function registerLogsKeymap(keymap: TuiKeymap, onRefresh: () => void = triggerRefresh): () => void {
+export interface LogsKeymapTargets {
+  toggle(): void;
+  pause(): void;
+  level(direction: number): void;
+  channel(): void;
+  follow(): void;
+}
+
+const NOOP_TARGETS: LogsKeymapTargets = {
+  toggle() {},
+  pause() {},
+  level() {},
+  channel() {},
+  follow() {},
+};
+
+function targetsOf(hub: TuiPanelHub): LogsKeymapTargets {
+  return {
+    toggle: () => hub.toggleLogs(),
+    pause: () => hub.pauseLogs(),
+    level: direction => hub.levelLogs(direction),
+    channel: () => hub.channelLogs(),
+    follow: () => hub.followLogs(),
+  };
+}
+
+export function registerLogsKeymap(
+  keymap: TuiKeymap,
+  onRefresh: () => void = () => {},
+  targets: LogsKeymapTargets = NOOP_TARGETS,
+): () => void {
   const handlers: Readonly<Record<string, () => void>> = {
-    "rolebox.logs.toggle": () => triggerLogsToggle(),
-    "rolebox.logs.pause": () => triggerLogsPause(),
-    "rolebox.logs.level-stricter": () => triggerLogsLevel(1),
-    "rolebox.logs.level-looser": () => triggerLogsLevel(-1),
-    "rolebox.logs.channel-next": () => triggerLogsChannel(),
+    "rolebox.logs.toggle": () => targets.toggle(),
+    "rolebox.logs.pause": () => targets.pause(),
+    "rolebox.logs.level-stricter": () => targets.level(1),
+    "rolebox.logs.level-looser": () => targets.level(-1),
+    "rolebox.logs.channel-next": () => targets.channel(),
     "rolebox.logs.follow": () => {
-      triggerLogsFollow();
+      targets.follow();
       // A follow is a request to see the newest records NOW rather than at the
       // next tick, so it refreshes through the same path the refresh key uses
       // (the pane's poll rides the panel's own cycle).
@@ -125,25 +142,29 @@ export function registerLogsKeymap(keymap: TuiKeymap, onRefresh: () => void = tr
 const roleboxTuiPlugin: TuiPlugin = async (api, _options, _meta) => {
   const workspaceDir = resolveProjectRoot(api.state.path.directory);
 
+  // One hub per plugin instance; mounted sidebar renderers register their own
+  // actions and unmounting one never clears another panel's controls.
+  const hub = createTuiPanelHub();
+
   // Create live event bridge for sub-250ms UI updates.
   // Subscribes to opencode host events + fast-polls rolebox state files,
-  // and emits attention notifications on error/timeout.
+  // and emits attention notifications on error/timeout. The bridge owns its
+  // own lifecycle cleanup; the plugin disposer only tears down keymap + hub.
   const eventBridge = createEventBridge(api, workspaceDir);
-  setEventBridgeRef(eventBridge);
+  hub.setEventBridge(eventBridge);
 
   // The panel's key controls, in one disposable layer.
-  const unregisterKeymap = registerLogsKeymap(api.keymap);
+  const unregisterKeymap = registerLogsKeymap(api.keymap, () => hub.refresh(), targetsOf(hub));
 
   api.lifecycle.onDispose(() => {
     unregisterKeymap();
-    eventBridge.dispose();
-    setEventBridgeRef(null);
+    hub.dispose();
   });
 
   // Register the sidebar content slot renderer.
   api.slots.register({
     slots: {
-      sidebar_content: createSidebarRenderer(workspaceDir),
+      sidebar_content: createSidebarRenderer(workspaceDir, hub),
     },
   });
 };

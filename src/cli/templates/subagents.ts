@@ -9,6 +9,8 @@
 
 import type { Template, InitConfig } from "./types.ts";
 import { skillsReadme, functionsReadme, subagentsReadme, referencesReadme } from "./shared-readme.ts";
+import { dumpRoleYaml, dumpSubagentRoleYaml } from "./role-yaml.ts";
+import type { TemplateRenderContext } from "./types.ts";
 
 export const subagentsTemplate: Template = {
   type: 'subagents',
@@ -19,28 +21,7 @@ export const subagentsTemplate: Template = {
   files: [
     {
       relativePath: 'role.yaml',
-      content: (config: InitConfig) => {
-        const names = config.subagentNames ?? [];
-        const lines = [
-          `name: ${config.name}`,
-          `description: ${config.description}`,
-          `prompt_file: PROMPT.md`,
-          `skills: []`,
-          `functions:`,
-          `  - plan`,
-          `  - execute`,
-          `subagents:`,
-        ];
-        for (const n of names) {
-          lines.push(`  - name: ${n}`);
-          lines.push(`    description: Sub-agent handling ${n} tasks`);
-          lines.push(`    prompt_file: PROMPT.md`);
-        }
-        if (config.model) lines.push(`model: ${config.model}`);
-        if (config.temperature !== undefined)
-          lines.push(`temperature: ${config.temperature}`);
-        return lines.join('\n') + '\n';
-      },
+      content: (config: InitConfig) => dumpRoleYaml(config, 'subagents'),
     },
     {
       relativePath: 'PROMPT.md',
@@ -91,27 +72,19 @@ export const subagentsTemplate: Template = {
     },
     {
       relativePath: 'subagents/{name}/role.yaml',
-      content: (config: InitConfig) => {
-        const lines = [
-          `name: {name}`,
-          `description: Sub-agent of ${config.name}`,
-          `prompt_file: PROMPT.md`,
-        ];
-        if (config.model) lines.push(`model: ${config.model}`);
-        if (config.temperature !== undefined)
-          lines.push(`temperature: ${config.temperature}`);
-        return lines.join('\n') + '\n';
-      },
+      content: (config: InitConfig, context?: TemplateRenderContext) =>
+        dumpSubagentRoleYaml(config, context?.subagentName ?? ''),
     },
     {
       relativePath: 'subagents/{name}/PROMPT.md',
-      content: (config: InitConfig) =>
-        [
-          `# {name}`,
+      content: (config: InitConfig, context?: TemplateRenderContext) => {
+        const displayName = context?.subagentName ?? '';
+        return [
+          `# ${displayName}`,
           '',
           `You are a sub-agent of **${config.name}**.`,
           '',
-          `Role: Sub-agent — {name}`,
+          `Role: Sub-agent — ${displayName}`,
           '',
           'TODO: Write your specialised system prompt here.',
           '',
@@ -121,7 +94,8 @@ export const subagentsTemplate: Template = {
           '- Report results clearly to the orchestrator.',
           '- Ask for clarification when the task is ambiguous.',
           '',
-        ].join('\n'),
+        ].join('\n');
+      },
     },
   ],
 };

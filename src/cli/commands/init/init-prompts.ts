@@ -1,6 +1,8 @@
 import * as clack from '@clack/prompts';
+import { templates } from '../../templates/index.ts';
 import type { InitConfig, TemplateType } from '../../templates/index.ts';
-import { validateInitRoleId } from './init-utils.ts';
+import { validateInitRoleId, validateInitSubagentName } from './init-utils.ts';
+import { escapeForDisplay } from '../../display-safety.ts';
 
 /**
  * Interactive wizard for `rolebox init` — collects role configuration via
@@ -20,25 +22,14 @@ export async function runInteractiveWizard(
 
   clack.intro('rolebox init');
 
+  const templateOrder: TemplateType[] = ['standard', 'minimal', 'subagents'];
   const template = await clack.select({
     message: 'Select a template:',
-    options: [
-      {
-        value: 'standard' as TemplateType,
-        label: 'Standard Role',
-        hint: 'YAML + prompt file + skills & functions dirs',
-      },
-      {
-        value: 'minimal' as TemplateType,
-        label: 'Minimal Role',
-        hint: 'Just YAML config + prompt file',
-      },
-      {
-        value: 'subagents' as TemplateType,
-        label: 'Role with Subagents',
-        hint: 'Parent role + child sub-agents',
-      },
-    ],
+    options: templateOrder.map((type) => ({
+      value: type,
+      label: templates[type].label,
+      hint: templates[type].description,
+    })),
     initialValue: 'standard',
   });
 
@@ -149,10 +140,14 @@ export async function runInteractiveWizard(
         placeholder: `Subagent ${i + 1}`,
         defaultValue: defaults.subagentNames?.[i],
         validate(value = "") {
-          if (value.trim().length === 0) {
-            return 'Name must not be empty.';
+          const result = validateInitSubagentName(value);
+          if (!result.ok) return result.error;
+          for (const existing of subagentNames ?? []) {
+            const previous = validateInitSubagentName(existing);
+            if (previous.ok && previous.value.normalized === result.value.normalized) {
+              return `Duplicate subagent name (normalizes to '${result.value.normalized}').`;
+            }
           }
-          if (value.length > 50) return 'Name too long (max 50 characters).';
         },
       });
 
@@ -160,18 +155,32 @@ export async function runInteractiveWizard(
         clack.cancel('Operation cancelled.');
         return null;
       }
-      subagentNames.push(subName.trim());
+      const validated = validateInitSubagentName(subName);
+      if (!validated.ok) {
+        throw new Error(`Invalid subagent name '${escapeForDisplay(subName)}': ${escapeForDisplay(validated.error)}`);
+      }
+      if (
+        subagentNames.some((existing) => {
+          const previous = validateInitSubagentName(existing);
+          return previous.ok && previous.value.normalized === validated.value.normalized;
+        })
+      ) {
+        throw new Error(
+          `Duplicate subagent name '${escapeForDisplay(validated.value.display)}' (normalizes to '${validated.value.normalized}')`,
+        );
+      }
+      subagentNames.push(validated.value.display);
     }
   }
 
   const previewLines = [
     `Template:     ${template}`,
-    `Name:         ${name}`,
-    `Role ID:      ${roleId}`,
-    `Description:  ${description}`,
-    model ? `Model:        ${model}` : null,
+    `Name:         ${escapeForDisplay(name)}`,
+    `Role ID:      ${escapeForDisplay(roleId)}`,
+    `Description:  ${escapeForDisplay(description)}`,
+    model ? `Model:        ${escapeForDisplay(model)}` : null,
     subagentNames?.length
-      ? `Subagents:    ${subagentNames.join(', ')}`
+      ? `Subagents:    ${subagentNames.map(escapeForDisplay).join(', ')}`
       : null,
   ].filter(Boolean) as string[];
 

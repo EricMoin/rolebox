@@ -339,6 +339,214 @@ describe("install", () => {
   });
 });
 
+describe("install integrity transaction", () => {
+  it("rejects a mismatched integrity, reports verifying, cleans the temp tree and leaves no lock", async () => {
+    const extracted = createMockExtractedDir("software-architect");
+    const manifestWithIntegrity = {
+      ...sampleManifest,
+      roles: {
+        ...sampleManifest.roles,
+        "software-architect": {
+          ...sampleManifest.roles["software-architect"]!,
+          integrity: "sha256-expected",
+        },
+      },
+    };
+    mockFetchManifest.mockImplementation(async () => manifestWithIntegrity);
+    mockResolveVersion.mockImplementation(() => "1.0.0");
+    mockDownloadRole.mockImplementation(async () => extracted);
+    mockComputeIntegrity.mockImplementation(async () => "sha256-actual");
+
+    const writes: string[] = [];
+    const originalWrite = process.stdout.write;
+    process.stdout.write = ((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    const { install } = await importInstall();
+    try {
+      await expect(install("software-architect")).rejects.toThrow(/refusing to install/);
+    } finally {
+      process.stdout.write = originalWrite;
+    }
+
+    expect(existsSync(extracted)).toBe(false);
+    expect(existsSync(join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0"))).toBe(false);
+    expect(existsSync(join(tmpConfigDir, "rolebox", "rolebox.lock"))).toBe(false);
+    const rendered = writes.join("");
+    expect(rendered).toContain("verifying");
+    expect(rendered).toMatch(/✗|FAILED/);
+    expect(rendered).toContain("integrity check failed");
+  });
+});
+
+describe("install display safety (H4)", () => {
+  it("keeps ordinary composite registry:role@version labels byte-identical", async () => {
+    setupBasicMocks();
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      dump({
+        registries: [
+          { name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" },
+          { name: "custom-registry", url: "https://github.com/custom/registry" },
+        ],
+      }),
+      "utf-8",
+    );
+    const writes: string[] = [];
+    const logs: string[] = [];
+    const originalWrite = process.stdout.write;
+    const originalLog = console.log;
+    process.stdout.write = ((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    try {
+      const { install } = await importInstall();
+      await install("custom-registry:code-reviewer@2.0.0");
+    } finally {
+      process.stdout.write = originalWrite;
+      console.log = originalLog;
+    }
+    const rendered = writes.join("");
+    expect(rendered).not.toContain("***@");
+    expect(rendered).toContain("code-reviewer");
+    expect(logs.join("\n")).not.toContain("***@");
+    expect(logs.join("\n")).toContain(
+      "Installed code-reviewer@2.0.0 from custom-registry",
+    );
+  });
+
+  it("redacts URL-shaped specs in progress and error paths", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    for (const spec of [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a\u001b\u2028",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+      "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a\u0007\u2029",
+      "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+    ]) {
+      mockFetchManifest.mockClear();
+      const writes: string[] = [];
+      const originalWrite = process.stdout.write;
+      process.stdout.write = ((chunk: unknown) => {
+        writes.push(String(chunk));
+        return true;
+      }) as typeof process.stdout.write;
+      const { install } = await importInstall();
+      let error: unknown;
+      try {
+        await install(spec, { noProgress: true });
+      } catch (caught) {
+        error = caught;
+      } finally {
+        process.stdout.write = originalWrite;
+      }
+
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("Registry 'https' not found");
+
+      const rendered = writes.join("");
+      expect(RAW_CONTROL_RE.test(rendered), spec).toBe(false);
+      expect(rendered, spec).not.toContain("EXAMPLE_USER");
+      expect(rendered, spec).not.toContain("EXAMPLE_SECRET");
+      expect(rendered, spec).toContain("resolving");
+      expect(rendered, spec).toContain("https://***@");
+      expect(mockFetchManifest, spec).not.toHaveBeenCalled();
+      expect(existsSync(join(tmpDataDir, "rolebox", "roles")), spec).toBe(false);
+    }
+  });
+
+  it("redacts scheme-less credential specs after parseRoleSpec splits them", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    for (const spec of [
+      "EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+      "EXAMPLE USER:EXAMPLE_SECRET@host/a\u001b",
+    ]) {
+      mockFetchManifest.mockClear();
+      const writes: string[] = [];
+      const originalWrite = process.stdout.write;
+      process.stdout.write = ((chunk: unknown) => {
+        writes.push(String(chunk));
+        return true;
+      }) as typeof process.stdout.write;
+      const { install } = await importInstall();
+      let error: unknown;
+      try {
+        await install(spec);
+      } catch (caught) {
+        error = caught;
+      } finally {
+        process.stdout.write = originalWrite;
+      }
+
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("***@host/a");
+      expect(message, spec).toContain("not found");
+      expect(String((error as Error).stack), spec).not.toContain("EXAMPLE_SECRET");
+      expect(String((error as Error).stack), spec).not.toContain("EXAMPLE_USER");
+
+      const rendered = writes.join("");
+      expect(RAW_CONTROL_RE.test(rendered), spec).toBe(false);
+      expect(rendered, spec).not.toContain("EXAMPLE_USER");
+      expect(rendered, spec).not.toContain("EXAMPLE_SECRET");
+      expect(rendered, spec).toContain("resolving");
+      expect(rendered, spec).toContain("***@host/a");
+      expect(mockFetchManifest, spec).not.toHaveBeenCalled();
+      expect(existsSync(join(tmpDataDir, "rolebox", "roles")), spec).toBe(false);
+    }
+  });
+
+  it("keeps composite spec labels with pre-release and build metadata byte-identical", async () => {
+    setupBasicMocks();
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      dump({
+        registries: [
+          { name: "custom-registry", url: "https://github.com/custom/registry" },
+        ],
+      }),
+      "utf-8",
+    );
+    const writes: string[] = [];
+    const logs: string[] = [];
+    const originalWrite = process.stdout.write;
+    const originalLog = console.log;
+    process.stdout.write = ((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    try {
+      const { install } = await importInstall();
+      await install("custom-registry:code-reviewer@1.2.3-alpha+build.5");
+    } finally {
+      process.stdout.write = originalWrite;
+      console.log = originalLog;
+    }
+    const rendered = writes.join("");
+    const logged = logs.join("\n");
+    expect(rendered).not.toContain("***@");
+    expect(logged).not.toContain("***@");
+    expect(rendered).toContain("code-reviewer");
+    expect(logged).toContain(
+      "Installed code-reviewer@1.2.3-alpha+build.5 from custom-registry",
+    );
+  });
+});
+
 describe("install across sources", () => {
   function writeRegistries(
     registries: Array<{ name: string; url: string; default?: boolean; ref?: string }>,

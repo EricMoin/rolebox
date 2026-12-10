@@ -4,10 +4,16 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import yaml from "js-yaml";
 import { loadLock, findInLock, findAllInLock } from "../config.ts";
-import { parseRoleSpec } from "../role-spec.ts";
+import { displayRoleSpecPart, formatRoleSpec, parseRoleSpec } from "../role-spec.ts";
 import type { LockEntry } from "../types.ts";
 import { getSyncTarget, getRolePath, getTargetConfigDir } from "../paths.ts";
 import { computeIntegrity } from "../registry-client.ts";
+import {
+  escapeErrorForDisplay,
+  escapeForDisplay,
+  sanitizeErrorForDisplay,
+  stringifyJsonForDisplay,
+} from "../display-safety.ts";
 import { assertInteractiveContext, pickInstalledRole } from "../pick.ts";
 import type { PromptApi } from "../pick.ts";
 import { DEFAULT_FUNCTIONS, RoleMode, ROLE_YAML } from "../../constants.ts";
@@ -74,6 +80,7 @@ interface InfoJson {
 export async function info(spec: string, jsonOutput: boolean, checkIntegrity: boolean): Promise<void> {
   const parsed = parseRoleSpec(spec);
   const roleId = parsed.roleId;
+  const roleLabel = displayRoleSpecPart(spec, roleId);
 
   // A `registry:role` spec selects that source's copy; a bare role selects the
   // only installed copy and refuses to guess when several sources provide one.
@@ -82,26 +89,38 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
     : findAllInLock(roleId);
 
   if (entries.length === 0) {
-    throw new Error(`Role "${roleId}" is not installed. Run \`rolebox list\` to see installed roles.`);
+    throw new Error(`Role "${roleLabel}" is not installed. Run \`rolebox list\` to see installed roles.`);
   }
 
   if (entries.length > 1) {
     throw new Error(
-      `Role '${roleId}' is installed from more than one source: ${entries.map((e) => e.registry).join(", ")} — specify one, e.g. 'rolebox info ${entries[0].registry}:${roleId}'`,
+      `Role '${roleLabel}' is installed from more than one source: ${entries.map((e) => escapeForDisplay(e.registry)).join(", ")} — specify one, e.g. 'rolebox info ${escapeForDisplay(formatRoleSpec({ registry: entries[0]!.registry, roleId }))}'`,
     );
   }
 
   const entry = entries[0];
 
-  const rolePath = getRolePath(entry.registry, entry.role, entry.version);
+  let rolePath: string;
+  let rolePathUnavailable = false;
+  try {
+    rolePath = getRolePath(entry.registry, entry.role, entry.version);
+  } catch (err) {
+    // A damaged lock can carry an unusable path segment; still show its
+    // metadata (escaped) instead of failing the whole command.
+    rolePath = "(invalid role path)";
+    rolePathUnavailable = true;
+    console.warn(
+      `Warning: cannot resolve the installed path for ${escapeForDisplay(entry.registry)}:${escapeForDisplay(entry.role)}@${escapeForDisplay(entry.version)}: ${escapeErrorForDisplay(err)}`,
+    );
+  }
   const roleYamlPath = join(rolePath, ROLE_YAML);
 
   let roleConfig: RoleYaml = {};
-  if (existsSync(roleYamlPath)) {
+  if (!rolePathUnavailable && existsSync(roleYamlPath)) {
     try {
       roleConfig = yaml.load(readFileSync(roleYamlPath, "utf-8")) as RoleYaml || {};
-    } catch {
-      console.warn("Warning: Failed to load role YAML:", roleYamlPath);
+    } catch (err) {
+      console.warn("Warning: Failed to load role YAML:", escapeForDisplay(roleYamlPath), escapeErrorForDisplay(err));
       roleConfig = {};
     }
   }
@@ -132,12 +151,17 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
   const allFunctions = roleConfig.functions || [...DEFAULT_FUNCTIONS];
   const subagents = [
     ...(roleConfig.subagents || []).map((s) => ({ name: s.name || "unnamed", description: s.description })),
-    ...discoverFileSubagents(rolePath),
+    ...(rolePathUnavailable ? [] : discoverFileSubagents(rolePath)),
   ];
 
   let integrityResult: { passed: boolean; expected: string; actual: string } | undefined;
-  if (checkIntegrity && existsSync(rolePath)) {
-    const actual = await computeIntegrity(rolePath);
+  if (checkIntegrity && !rolePathUnavailable && existsSync(rolePath)) {
+    let actual: string;
+    try {
+      actual = await computeIntegrity(rolePath);
+    } catch (error) {
+      throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
+    }
     integrityResult = {
       passed: actual === entry.integrity,
       expected: entry.integrity,
@@ -172,32 +196,32 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
       })),
       ...(integrityResult ? { integrityCheck: integrityResult } : {}),
     };
-    console.log(JSON.stringify(output, null, 2));
+    console.log(stringifyJsonForDisplay(output));
     return;
   }
 
   // Role header
   console.log("");
-  console.log(`${bold(entry.role)}`);
+  console.log(`${bold(escapeForDisplay(entry.role))}`);
 
   // Basic info
   printHeader("Details");
-  if (roleConfig.name) printField("Name", roleConfig.name);
-  if (roleConfig.description) printField("Description", roleConfig.description);
-  printField("Version", entry.version);
-  printField("Registry", entry.registry);
-  printField("Installed", entry.installedAt);
-  printField("Integrity", dim(entry.integrity));
-  printField("Path", shortenPath(rolePath));
+  if (roleConfig.name) printField("Name", escapeForDisplay(roleConfig.name));
+  if (roleConfig.description) printField("Description", escapeForDisplay(roleConfig.description));
+  printField("Version", escapeForDisplay(entry.version));
+  printField("Registry", escapeForDisplay(entry.registry));
+  printField("Installed", escapeForDisplay(entry.installedAt));
+  printField("Integrity", dim(escapeForDisplay(entry.integrity)));
+  printField("Path", escapeForDisplay(shortenPath(rolePath)));
 
   // Model config
   if (roleConfig.model || roleConfig.mode || roleConfig.temperature) {
     printHeader("Model");
-    if (roleConfig.model) printField("Model", roleConfig.model);
-    printField("Mode", roleConfig.mode || RoleMode.Primary);
-    if (roleConfig.temperature != null) printField("Temperature", String(roleConfig.temperature));
-    if (roleConfig.top_p != null) printField("Top P", String(roleConfig.top_p));
-    if (roleConfig.variant) printField("Variant", roleConfig.variant);
+    if (roleConfig.model) printField("Model", escapeForDisplay(roleConfig.model));
+    printField("Mode", escapeForDisplay(roleConfig.mode || RoleMode.Primary));
+    if (roleConfig.temperature != null) printField("Temperature", escapeForDisplay(String(roleConfig.temperature)));
+    if (roleConfig.top_p != null) printField("Top P", escapeForDisplay(String(roleConfig.top_p)));
+    if (roleConfig.variant) printField("Variant", escapeForDisplay(roleConfig.variant));
   }
 
   // Skills
@@ -206,7 +230,7 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
     const maxShow = 10;
     const shown = allSkills.slice(0, maxShow);
     for (const skill of shown) {
-      console.log(`    ${dim("•")} ${skill}`);
+      console.log(`    ${dim("•")} ${escapeForDisplay(skill)}`);
     }
     if (allSkills.length > maxShow) {
       console.log(`    ${dim(`... and ${allSkills.length - maxShow} more`)}`);
@@ -215,17 +239,17 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
 
   // Functions
   printHeader(`Functions (${allFunctions.length})`);
-  console.log(`    ${allFunctions.join(", ")}`);
+  console.log(`    ${allFunctions.map(escapeForDisplay).join(", ")}`);
   if (roleConfig.disable_functions && roleConfig.disable_functions.length > 0) {
-    console.log(`    ${dim("disabled:")} ${roleConfig.disable_functions.join(", ")}`);
+    console.log(`    ${dim("disabled:")} ${roleConfig.disable_functions.map(escapeForDisplay).join(", ")}`);
   }
 
   // Subagents
   if (subagents.length > 0) {
     printHeader(`Subagents (${subagents.length})`);
     for (const sub of subagents) {
-      const desc = sub.description ? dim(` — ${sub.description}`) : "";
-      console.log(`    ${dim("•")} ${sub.name}${desc}`);
+      const desc = sub.description ? dim(` — ${escapeForDisplay(sub.description)}`) : "";
+      console.log(`    ${dim("•")} ${escapeForDisplay(sub.name)}${desc}`);
     }
   }
 
@@ -234,11 +258,11 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
   for (const t of syncTargets) {
     const label = t.label.padEnd(9);
     if (t.symlinkValid) {
-      console.log(`  ${SYM_OK} ${label} Symlinked to ${dim(shortenPath(t.linkPath))}`);
+      console.log(`  ${SYM_OK} ${label} Symlinked to ${dim(escapeForDisplay(shortenPath(t.linkPath)))}`);
     } else if (t.synced) {
       console.log(`  ${SYM_WARN} ${label} symlink exists but target is ${red("missing")}`);
     } else {
-      const hint = t.present ? cyan(`rolebox sync ${t.target}`) : dim(`${t.label} not detected`);
+      const hint = t.present ? cyan(`rolebox sync ${t.target}`) : dim(escapeForDisplay(`${t.label} not detected`));
       console.log(`  ${SYM_FAIL} ${label} Not synced ${dim("—")} ${hint}`);
     }
   }
@@ -250,8 +274,8 @@ export async function info(spec: string, jsonOutput: boolean, checkIntegrity: bo
       console.log(`  ${SYM_OK} Integrity check ${green("passed")}`);
     } else {
       console.log(`  ${SYM_FAIL} Integrity check ${red("FAILED")}`);
-      console.log(`    Expected: ${dim(integrityResult.expected)}`);
-      console.log(`    Actual:   ${dim(integrityResult.actual)}`);
+      console.log(`    Expected: ${dim(escapeForDisplay(integrityResult.expected))}`);
+      console.log(`    Actual:   ${dim(escapeForDisplay(integrityResult.actual))}`);
       process.exitCode = 1;
     }
   }
@@ -275,14 +299,15 @@ function discoverFileSubagents(rolePath: string): Array<{ name: string; descript
         try {
           const config = yaml.load(readFileSync(subRoleYaml, "utf-8")) as { name?: string; description?: string } || {};
           results.push({ name: config.name || entry.name, description: config.description });
-        } catch {
-          console.warn("Warning: Failed to load subagent YAML:", subRoleYaml);
+        } catch (err) {
+          console.warn("Warning: Failed to load subagent YAML:", escapeForDisplay(subRoleYaml), escapeErrorForDisplay(err));
           results.push({ name: entry.name });
         }
       }
     }
-  } catch {
-    // Best-effort — subagent discovery should not crash info
+  } catch (err) {
+    // Best-effort — subagent discovery should not crash info.
+    console.warn("Warning: Failed to list subagent directories:", escapeForDisplay(subagentsDir), escapeErrorForDisplay(err));
   }
   return results;
 }
@@ -291,8 +316,8 @@ function discoverFileSubagents(rolePath: string): Array<{ name: string; descript
 
 /**
  * Interactive flow for `rolebox info` without a role: pick an installed role
- * and return its roleId, or undefined when the user cancels. `prompts` is
- * injectable for tests.
+ * and return its composite spec (`registry:role`), or undefined when cancelled.
+ * `prompts` is injectable for tests.
  */
 export async function infoInteractive(prompts: PromptApi = clack): Promise<string | undefined> {
   assertInteractiveContext(

@@ -10,6 +10,9 @@ import {
   getTargetSkillsDir,
 } from "../paths.ts";
 import { fetchRegistryManifest } from "../registry-client.ts";
+import { escapeErrorForDisplay, escapeForDisplay, redactUrlForDisplay, stringifyJsonForDisplay } from "../display-safety.ts";
+import { linkPointsAtPath } from "../fs-utils.ts";
+import { formatRoleSpec } from "../role-spec.ts";
 import { effectiveRegistries } from "../sources.ts";
 import type { ResolvedRegistry } from "../sources.ts";
 import { compareVersions } from "./update.ts";
@@ -41,7 +44,7 @@ interface TargetStatus {
   label: string;
   present: boolean;
   syncTarget: string;
-  roles: Array<{ role: string; synced: boolean; symlinkValid: boolean }>;
+  roles: Array<{ role: string; registry: string; version: string; synced: boolean; symlinkValid: boolean }>;
   syncedCount: number;
   totalCount: number;
   skillSymlinks: Array<{ name: string; valid: boolean }>;
@@ -87,11 +90,26 @@ function computeTargetStatus(
 
   const roles = lock.roles.map((entry) => {
     const linkPath = join(syncTarget, entry.role);
+    let rolePath: string | undefined;
+    try {
+      rolePath = getRolePath(entry.registry, entry.role, entry.version);
+    } catch (err) {
+      // A damaged lock can carry an unusable path segment; status still shows
+      // the entry (escaped) instead of failing the whole report.
+      rolePath = undefined;
+      console.warn(
+        `Warning: cannot resolve the installed path for ${escapeForDisplay(entry.registry)}:${escapeForDisplay(entry.role)}@${escapeForDisplay(entry.version)}: ${escapeErrorForDisplay(err)}`,
+      );
+    }
     const sym = checkSymlink(linkPath, entry.role);
+    const pointsAtTarget = rolePath !== undefined && linkPointsAtPath(linkPath, rolePath);
+    const isLink = sym.exists && sym.isSymlink;
     return {
       role: entry.role,
-      synced: sym.exists && sym.isSymlink,
-      symlinkValid: sym.exists && sym.isSymlink && sym.targetExists,
+      registry: entry.registry,
+      version: entry.version,
+      synced: isLink && pointsAtTarget,
+      symlinkValid: isLink && pointsAtTarget && sym.targetExists,
     };
   });
 
@@ -140,8 +158,8 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
   // target reports it, not just opencode.
   const roleStatuses = lock.roles.map((entry) => {
     const perTarget = targetStatuses
-      .map((t) => t.roles.find((r) => r.role === entry.role))
-      .filter((r): r is { role: string; synced: boolean; symlinkValid: boolean } => r !== undefined);
+      .map((t) => t.roles.find((r) => r.role === entry.role && r.registry === entry.registry))
+      .filter((r): r is { role: string; registry: string; version: string; synced: boolean; symlinkValid: boolean } => r !== undefined);
     return {
       ...entry,
       synced: perTarget.some((r) => r.synced),
@@ -158,7 +176,7 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
     const output: StatusJson = {
       version: pkg.version,
       config: { path: configPath, exists: existsSync(configPath) },
-      registries,
+      registries: registries.map((r) => ({ ...r, url: redactUrlForDisplay(r.url) })),
       roles: roleStatuses.map((r) => ({
         role: r.role,
         registry: r.registry,
@@ -166,7 +184,9 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
         installedAt: r.installedAt,
         synced: r.synced,
         symlinkValid: r.symlinkValid,
-        ...(latestVersions[r.role] ? { latestVersion: latestVersions[r.role] } : {}),
+        ...(latestVersions[roleIdentity(r.registry, r.role)]
+          ? { latestVersion: latestVersions[roleIdentity(r.registry, r.role)] }
+          : {}),
       })),
       targets: targetStatuses,
       opencode: {
@@ -175,7 +195,7 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
         skillSymlinks: opencodeStatus?.skillSymlinks ?? [],
       },
     };
-    console.log(JSON.stringify(output, null, 2));
+    console.log(stringifyJsonForDisplay(output));
     return;
   }
 
@@ -185,8 +205,13 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
 
   // Configuration
   printHeader("Configuration");
-  printField("Config", shortenPath(configPath));
-  printField("Registries", registries.map((r) => r.name + (r.default ? dim(" (default)") : "")).join(", "));
+  printField("Config", escapeForDisplay(shortenPath(configPath)));
+  printField(
+    "Registries",
+    registries
+      .map((r) => escapeForDisplay(r.name) + (r.default ? dim(" (default)") : ""))
+      .join(", "),
+  );
 
   // Installed Roles
   printHeader("Installed Roles");
@@ -202,16 +227,16 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
           ? yellow("broken link")
           : dim("not synced");
 
-      const namePart = role.role.padEnd(24);
-      const versionPart = role.version.padEnd(8);
-      const registryPart = dim(`(${role.registry})`);
+      const namePart = escapeForDisplay(role.role).padEnd(24);
+      const versionPart = escapeForDisplay(role.version).padEnd(8);
+      const registryPart = dim(`(${escapeForDisplay(role.registry)})`);
 
       let line = `  ${statusIcon} ${namePart} ${versionPart} ${registryPart}  ${SYM_ARROW} ${syncLabel}`;
 
-      if (checkUpdates && latestVersions[role.role]) {
-        const latest = latestVersions[role.role];
+      const latest = latestVersions[roleIdentity(role.registry, role.role)];
+      if (checkUpdates && latest) {
         if (compareVersions(latest, role.version) > 0) {
-          line += `  ${yellow("↑ " + latest + " available")}`;
+          line += `  ${yellow("↑ " + escapeForDisplay(latest) + " available")}`;
         }
       }
 
@@ -229,14 +254,14 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
     // (integration === null) simply omit this line rather than guessing.
     if (ts.integration) {
       printField(
-        ts.integration.mechanism,
+        escapeForDisplay(ts.integration.mechanism),
         ts.integration.registered
-          ? `${SYM_OK} ${ts.integration.detail}`
-          : `${SYM_FAIL} ${red(ts.integration.detail)}`,
+          ? `${SYM_OK} ${escapeForDisplay(ts.integration.detail)}`
+          : `${SYM_FAIL} ${red(escapeForDisplay(ts.integration.detail))}`,
       );
     }
 
-    printField("Sync target", shortenPath(ts.syncTarget));
+    printField("Sync target", escapeForDisplay(shortenPath(ts.syncTarget)));
 
     if (ts.totalCount > 0) {
       const syncSummary = ts.syncedCount === ts.totalCount
@@ -255,7 +280,7 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
       } else {
         console.log(`    ${SYM_OK} ${valid.length} valid`);
         for (const b of broken) {
-          console.log(`    ${SYM_FAIL} ${b.name} ${red("(broken)")}`);
+          console.log(`    ${SYM_FAIL} ${escapeForDisplay(b.name)} ${red("(broken)")}`);
         }
       }
     }
@@ -274,7 +299,7 @@ export async function status(checkUpdates: boolean, jsonOutput: boolean): Promis
     }
     // Surface the platform's own registration hint when detected but unregistered.
     if (ts.present && ts.integration && !ts.integration.registered && ts.integration.hint) {
-      hints.push(ts.integration.hint);
+      hints.push(escapeForDisplay(ts.integration.hint));
     }
   }
 
@@ -300,6 +325,10 @@ function findPackageJson(): string {
   throw new Error("Could not find package.json");
 }
 
+function roleIdentity(registry: string, role: string): string {
+  return formatRoleSpec({ registry, roleId: role });
+}
+
 async function fetchLatestVersions(
   registries: ResolvedRegistry[],
   roles: Array<{ role: string; registry: string }>,
@@ -319,11 +348,12 @@ async function fetchLatestVersions(
         if (role.registry !== registryName) continue;
         const roleManifest = manifest.roles[role.role];
         if (roleManifest) {
-          result[role.role] = roleManifest.version;
+          result[roleIdentity(role.registry, role.role)] = roleManifest.version;
         }
       }
-    } catch {
-      // Non-fatal: skip version check for this registry
+    } catch (err) {
+      // Non-fatal for the report, but the skipped check must be diagnosable.
+      console.warn(`Warning: could not check ${escapeForDisplay(registryName)} for role updates: ${escapeErrorForDisplay(err)}`);
     }
   }
 

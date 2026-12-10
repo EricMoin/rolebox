@@ -4,12 +4,11 @@ import { defineTool } from "../platform/ports/tool-factory.ts";
 import type { ToolResult } from "../platform/types.ts";
 import { createSubLogger } from "../logger.ts";
 import {
-  TokenBucket,
-  fetchWithRetry,
   fetchWithCloudflareRetry,
   buildBrowserHeaders,
+  WebRequestSecurityError,
 } from "./http-utils.ts";
-import { detectBlockSignal, isJinaErrorBody } from "./bot-detection.ts";
+import { detectBlockSignal } from "./bot-detection.ts";
 import { decodeText, readBodyCapped, toArrayBuffer } from "./response-body.ts";
 import { convertHtmlToMarkdown } from "./html-to-markdown.ts";
 import { detectBrowserCapabilities } from "./browser-detect.ts";
@@ -20,12 +19,11 @@ import type { ContentTypeInfo } from "./mime-detect.ts";
 import { extractMetadata } from "./metadata-extract.ts";
 import type { PageMetadata } from "./metadata-extract.ts";
 import { extractArticle } from "./readability-backend.ts";
-import { validateUrl } from "./ssrf-guard.ts";
+import { validateUrl, validateResolvedUrl } from "./ssrf-guard.ts";
+import { fetchJinaReader } from "./jina.ts";
+import { truncateByBytes } from "./text-truncate.ts";
 
 const log = createSubLogger("web:fetch");
-
-// Rate limiter for Jina Reader (conservative 15 RPM for anonymous)
-const jinaBucket = new TokenBucket(15);
 
 // ── Internal types ───────────────────────────────────────────────────────────
 
@@ -163,6 +161,7 @@ async function fetchDefault(
       block: signal.blocked ? { provider: signal.provider, reason: signal.reason } : null,
     };
   } catch (error) {
+    if (error instanceof WebRequestSecurityError) throw error;
     log.warn("Default fetch failed", {
       url,
       error: error instanceof Error ? error.message : String(error),
@@ -192,52 +191,31 @@ async function fetchViaJina(
   timeoutSec: number,
   budget: JinaBudget,
 ): Promise<FetchResult> {
-  try {
-    await jinaBucket.acquire();
+  const result = await fetchJinaReader({
+    targetUrl: url,
+    timeoutSec,
+    maxRetries: budget.maxRetries,
+    baseDelayMs: budget.baseDelayMs,
+    selector,
+  });
 
-    const headers: Record<string, string> = {
-      Accept: "text/markdown",
-      "X-Timeout": String(timeoutSec),
-    };
-
-    if (selector) {
-      headers["X-Target-Selector"] = selector;
-    }
-
-    // Jina Reader: prepend r.jina.ai/ to the target URL
-    const jinaUrl = `https://r.jina.ai/${url}`;
-    const response = await fetchWithRetry(
-      jinaUrl,
-      { headers },
-      budget.maxRetries,
-      budget.baseDelayMs,
-      timeoutSec * 1000,
-    );
-
-    const { bytes } = await readBodyCapped(response);
-    const { text, charset } = decodeText(bytes, response.headers.get("content-type"));
-
-    if (isJinaErrorBody(text)) {
-      log.warn("Jina Reader returned an error body", { url, status: response.status, charset });
-      return { body: new ArrayBuffer(0), contentType: "", statusCode: 0, block: null };
-    }
-
-    const encoded = new TextEncoder().encode(text);
-
-    log.info("Jina Reader succeeded", { url, bytes: encoded.byteLength, charset });
-    return {
-      body: toArrayBuffer(encoded),
-      contentType: "text/markdown",
-      statusCode: response.status,
-      block: null,
-    };
-  } catch (error) {
+  if (!result.ok) {
     log.warn("Jina Reader failed", {
       url,
-      error: error instanceof Error ? error.message : String(error),
+      kind: result.kind,
+      error: result.message,
     });
     return { body: new ArrayBuffer(0), contentType: "", statusCode: 0, block: null };
   }
+
+  const encoded = new TextEncoder().encode(result.text);
+  log.info("Jina Reader succeeded", { url, bytes: encoded.byteLength, charset: result.charset });
+  return {
+    body: toArrayBuffer(encoded),
+    contentType: "text/markdown",
+    statusCode: result.status,
+    block: null,
+  };
 }
 
 /**
@@ -546,38 +524,14 @@ function resolveFormat(format: string, ct: ContentTypeInfo): string {
 }
 
 /**
- * Smartly truncate text at a paragraph/newline boundary within maxBytes.
- * Appends a truncated marker if the text was cut.
- * If text fits within maxBytes, returns it unchanged.
+ * Truncate text at a preferred boundary within maxBytes. The marker counts
+ * against the budget and a multi-byte character is never split.
  */
 function smartTruncate(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, "utf-8") <= maxBytes) return text;
-
-  // A cut at a byte boundary can leave a dangling multi-byte character as a
-  // U+FFFD replacement character; drop it instead of printing a broken glyph.
-  const cut = Buffer.from(text, "utf-8").subarray(0, maxBytes).toString("utf-8");
-  const truncated = cut.endsWith("\uFFFD") ? cut.slice(0, -1) : cut;
-  const marker = "\n\n... (truncated)";
-
-  // Try to break at a paragraph boundary (double newline)
-  const paraBreak = truncated.lastIndexOf("\n\n");
-  if (paraBreak > maxBytes * 0.5) {
-    return truncated.slice(0, paraBreak) + marker;
-  }
-
-  // Fallback to single newline boundary
-  const lineBreak = truncated.lastIndexOf("\n");
-  if (lineBreak > maxBytes * 0.3) {
-    return truncated.slice(0, lineBreak) + marker;
-  }
-
-  // Last resort: break at word boundary
-  const spaceBreak = truncated.lastIndexOf(" ");
-  if (spaceBreak > 0) {
-    return truncated.slice(0, spaceBreak) + marker;
-  }
-
-  return truncated + marker;
+  return truncateByBytes(text, maxBytes, {
+    marker: "\n\n... (truncated)",
+    boundary: ["paragraph", "newline", "space"],
+  }).text;
 }
 
 // ── Error formatting ─────────────────────────────────────────────────────────
@@ -701,6 +655,11 @@ export function createWebFetchTool() {
         log.warn("SSRF guard blocked URL", { url, reason: urlCheck.error });
         return formatError(url, `Blocked: ${urlCheck.error}`);
       }
+      const resolvedCheck = await validateResolvedUrl(url);
+      if (!resolvedCheck.ok) {
+        log.warn("SSRF guard blocked resolved URL", { url, reason: resolvedCheck.error });
+        return formatError(url, `Blocked: ${resolvedCheck.error}`);
+      }
 
       // 1b. Build format-aware Accept header
       const acceptHeader = buildAcceptHeader(effectiveFormat);
@@ -742,7 +701,16 @@ export function createWebFetchTool() {
 
       for (const engineId of attempts) {
         attempted.push(engineId);
-        const outcome = await runEngine(engineId, attemptContext);
+        let outcome: AttemptOutcome;
+        try {
+          outcome = await runEngine(engineId, attemptContext);
+        } catch (error) {
+          if (error instanceof WebRequestSecurityError) {
+            log.warn("Request blocked during fetch", { url, reason: error.message });
+            return formatError(url, `Blocked: ${error.message}`);
+          }
+          throw error;
+        }
         lastBlock = outcome.result.block ?? lastBlock;
         if (outcome.result.statusCode > 0) lastStatus = outcome.result.statusCode;
 
@@ -843,10 +811,14 @@ export function createWebFetchTool() {
       }
 
       // ── LAYER 8: Post-Processing ─────────────────────────────────────────
-      // Truncate first, then append the note so it is never cut off.
-      output = smartTruncate(output, effectiveMaxSize);
+      // Reserve the note (plus separator) inside the max_size budget so the
+      // final output never exceeds it.
       if (browserNote !== null) {
-        output = `${output}\n\n${browserNote}`;
+        const noteBudget = Buffer.byteLength(browserNote, "utf8") + 2;
+        const bodyBudget = Math.max(0, effectiveMaxSize - noteBudget);
+        output = `${smartTruncate(output, bodyBudget)}\n\n${browserNote}`;
+      } else {
+        output = smartTruncate(output, effectiveMaxSize);
       }
 
       // Metadata injection

@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import {
   wirePiNotifications,
   getPiNotificationManager,
+  releasePiNotificationManager,
   extractSessionId,
   extractEventAgent,
 } from "../../../src/entries/pi.ts";
@@ -433,4 +434,28 @@ describe("Pi notification wiring", () => {
     expect(extractEventAgent({ info: { agent: "z" } })).toBe("z");
     expect(extractEventAgent({})).toBeUndefined();
   });
+
+  it("re-exposes the wired manager and clears the singleton after release", async () => {
+    const bridge = new PiEventBridge();
+    const wiring = wire(bridge);
+    expect(getPiNotificationManager()).toBe(wiring.manager);
+    releasePiNotificationManager(wiring.manager);
+    expect(getPiNotificationManager()).toBeUndefined();
+    wiring.unsubscribe();
+    await wiring.manager.dispose();
+  });
+
+  it("forgets only the matching instance when release receives an argument", async () => {
+    const bridge = new PiEventBridge();
+    const first = wire(bridge).manager;
+    const second = wire(new PiEventBridge()).manager;
+    expect(getPiNotificationManager()).toBe(second);
+    releasePiNotificationManager(first);
+    expect(getPiNotificationManager()).toBe(second);
+    releasePiNotificationManager(second);
+    expect(getPiNotificationManager()).toBeUndefined();
+    await first.dispose();
+    await second.dispose();
+  });
+
 });

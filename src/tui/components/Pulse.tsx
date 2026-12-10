@@ -7,7 +7,7 @@
 /** @jsxImportSource @opentui/solid */
 import type { RGBA } from "@opentui/core";
 import type { ThemeColors, HealthState } from "../helpers.ts";
-import { rgbaToCSS, BOLD, DIM, DIM_ITALIC, G_RUNNING, G_PENDING, G_ERROR, G_SUB } from "../helpers.ts";
+import { rgbaToCSS, BOLD, DIM, DIM_ITALIC, G_RUNNING, G_PENDING, G_ERROR, G_SUB, truncate } from "../helpers.ts";
 import { INDENT } from "../layout.ts";
 import { scopeHintLines } from "../logic.ts";
 import type { SessionScopeProblem } from "../../utils/session-scope.ts";
@@ -68,10 +68,35 @@ export function renderPulse(props: {
 
 // ── Render: Stale hint ──────────────────────────────────────────────────
 
-export function renderStaleHint(props: { c: ThemeColors; isStale: boolean }) {
+function firstLine(value: string | undefined, max = 120): string | undefined {
+  const line = value?.split(/\r?\n/, 1)[0]?.trim();
+  if (line === undefined || line === "") return undefined;
+  return truncate(line, max);
+}
+
+export function renderStaleHint(props: { c: ThemeColors; isStale: boolean; reason?: string }) {
   if (!props.isStale) return null;
   const c = props.c;
-  return <text fg={rgbaToCSS(c.textMuted)} attributes={DIM_ITALIC}>{"data may be outdated"}</text>;
+  const reason = firstLine(props.reason);
+  return (
+    <>
+      <text fg={rgbaToCSS(c.textMuted)} attributes={DIM_ITALIC}>{"data may be outdated"}</text>
+      {reason !== undefined && (
+        <text fg={rgbaToCSS(c.textMuted)} attributes={DIM_ITALIC}>{truncate(reason, 38)}</text>
+      )}
+    </>
+  );
+}
+
+/** Show why the last refresh failed when no snapshot is available. */
+export function renderRefreshError(props: { c: ThemeColors; reason: string }) {
+  const reason = firstLine(props.reason);
+  if (reason === undefined) return null;
+  return (
+    <text fg={rgbaToCSS(props.c.error)} attributes={DIM_ITALIC}>
+      {"refresh failed: " + truncate(reason, 26)}
+    </text>
+  );
 }
 
 // ── Render: Scope-incomplete hint ───────────────────────────────────────

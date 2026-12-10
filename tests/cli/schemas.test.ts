@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { inspect } from "node:util";
 import {
   parseRegistryManifest,
   parseConfig,
@@ -6,7 +7,30 @@ import {
   parseRegistryManifestFromYaml,
   parseConfigFromYaml,
   parseLockFileFromYaml,
+  parseYamlDocument,
 } from "../../src/cli/schemas.ts";
+
+const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+
+function visibleErrorText(error: unknown): string {
+  const inspected = inspect(error, { depth: 20, breakLength: Infinity, maxStringLength: Infinity });
+  const stack = error instanceof Error ? String(error.stack ?? "") : "";
+  return `${inspected}\n${stack}`;
+}
+
+/** A parse failure whose js-yaml snippet windows a URL password out of context. */
+const HOSTILE_YAML =
+  `x: [https://${"a".repeat(40)}:EXAMPLE_SECRET@example.com/\u001b[31m\u2028\n`;
+
+function thrownError(fn: () => unknown): Error {
+  try {
+    fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+  throw new Error("expected the call to throw");
+}
 
 // ── parseRegistryManifest ─────────────────────────────────────────
 
@@ -374,6 +398,40 @@ roles:
   it("propagates parse errors from YAML input", () => {
     const yaml = `name: 123`; // name should be a string but YAML still loads
     expect(() => parseRegistryManifestFromYaml(yaml)).toThrow();
+  });
+});
+
+describe("parseYamlDocument display safety (H4)", () => {
+  it("drops the js-yaml snippet and keeps only the reason and position", () => {
+    const error = thrownError(() => parseYamlDocument(HOSTILE_YAML));
+    const text = visibleErrorText(error);
+
+    expect(RAW_CONTROL_RE.test(text)).toBe(false);
+    expect(text).not.toContain("EXAMPLE_SECRET");
+    expect(text).not.toContain("x: [https://");
+    expect(error.message).toContain("invalid YAML: ");
+    expect(error.message).toContain("the stream contains non-printable characters");
+    expect(error.message).toMatch(/\(line \d+, column \d+\)/);
+    expect(error.name).toBe("YAMLException");
+    // The original parser exception (mark/buffer/snippet) is not retained.
+    expect(error.cause).toBeUndefined();
+    expect(error).not.toHaveProperty("mark");
+    expect(error).not.toHaveProperty("reason");
+  });
+
+  it.each([
+    ["registry manifest", (yaml: string) => parseRegistryManifestFromYaml(yaml)],
+    ["config", (yaml: string) => parseConfigFromYaml(yaml)],
+    ["lock file", (yaml: string) => parseLockFileFromYaml(yaml)],
+  ])("sanitizes parse failures through the %s wrapper", (_label, parse) => {
+    const error = thrownError(() => parse(HOSTILE_YAML));
+    const text = visibleErrorText(error);
+
+    expect(RAW_CONTROL_RE.test(text)).toBe(false);
+    expect(text).not.toContain("EXAMPLE_SECRET");
+    expect(error.message).toContain("invalid YAML: ");
+    expect(error.message).toContain("the stream contains non-printable characters");
+    expect(error.message).toMatch(/\(line 1, column \d+\)/);
   });
 });
 

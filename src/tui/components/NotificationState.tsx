@@ -15,7 +15,7 @@ import {
 } from "../helpers.ts";
 import type {
   MonitorSnapshot,
-} from "../../cli/commands/monitor/monitor-reader.ts";
+} from "../../platform/state/types.ts";
 
 // ── Glyphs ───────────────────────────────────────────────────────────
 

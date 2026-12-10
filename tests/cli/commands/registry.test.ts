@@ -3,7 +3,10 @@ import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from "vites
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { inspect } from "node:util";
 import { dump, load } from "js-yaml";
+import { spawnProcessSync } from "../../../scripts/node-process.ts";
 import type { RegistryManifest } from "../../../src/cli/types.ts";
 
 const regConfigDir = mkdtempSync(join(tmpdir(), "rolebox-reg-mod-config-"));
@@ -41,23 +44,6 @@ beforeEach(() => {
 
   vi.doMock("../../../src/cli/registry-client", () => ({
     fetchRegistryManifest: mockFetchManifest,
-    // The real helpers the command prints through; the stub mirrors them so the
-    // assertions see the same output the shipped code produces.
-    redactUrlForDisplay: (url: string) => {
-      try {
-        const parsed = new URL(url);
-        if (parsed.username === "" && parsed.password === "") return url;
-        parsed.username = "***";
-        parsed.password = "";
-        return parsed.toString();
-      } catch {
-        return url;
-      }
-    },
-    escapeForDisplay: (value: unknown) =>
-      String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) =>
-        `\\x${ch.codePointAt(0)!.toString(16).padStart(2, "0").toUpperCase()}`,
-      ),
   }));
 });
 
@@ -105,6 +91,24 @@ function capture(
       }
     },
   };
+}
+
+const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+
+function visibleErrorText(error: unknown): string {
+  const inspected = inspect(error, { depth: 20, breakLength: Infinity, maxStringLength: Infinity });
+  const stack = error instanceof Error ? String(error.stack ?? "") : "";
+  return `${inspected}\n${stack}`;
+}
+
+async function rejectionErrorOf(fn: () => Promise<void>): Promise<Error> {
+  try {
+    await fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(Error);
+    return error as Error;
+  }
+  throw new Error("expected the call to reject");
 }
 
 /** The rejection message of `fn`; fails the test when the call resolves instead. */
@@ -761,3 +765,342 @@ describe("registry remove (built-in and leftover roles)", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+
+// ── H4: URLs and registry fields are display-safe ─────────────────
+
+describe("registry display safety", () => {
+  const SECRET_URL = "https://user:s3cret@github.com/owner/repo";
+
+  function writeHostileConfig(registries: unknown[]): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(configPath(), dump({ registries }), "utf-8");
+  }
+
+  it("redacts URLs and escapes names in human list output", async () => {
+    writeHostileConfig([{
+      name: "bad\u001b[31mname",
+      url: SECRET_URL,
+      ref: "main\u0007",
+    }]);
+    const { registryListFn } = await import("../../../src/cli/commands/registry.ts");
+    const c = capture(async () => registryListFn(false));
+    await c.run();
+    const output = c.out.join("\n");
+    expect(output).not.toContain("s3cret");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).toContain("bad\\x1B[31mname");
+    expect(output).toContain("main\\x07");
+    expect(output).toContain("***@github.com/owner/repo");
+  });
+
+  it("redacts URLs in JSON list output and stays parseable", async () => {
+    writeHostileConfig([{
+      name: "bad\u001b[31mname",
+      url: SECRET_URL,
+      ref: "main",
+      default: true,
+    }]);
+    const { registryListFn } = await import("../../../src/cli/commands/registry.ts");
+    const c = capture(async () => registryListFn(true));
+    await c.run();
+    const raw = c.out.join("\n");
+    expect(raw).not.toContain("s3cret");
+    const parsed = JSON.parse(raw);
+    const entry = parsed.find((r: any) => r.name === "bad\u001b[31mname");
+    expect(entry).toBeDefined();
+    expect(entry.url).toBe("https://***@github.com/owner/repo");
+    expect(entry.ref).toBe("main");
+    expect(entry.default).toBe(true);
+  });
+
+  it("redacts unparseable configured URLs in human and JSON list output", async () => {
+    const normalUrl = "https://github.com/acme/normal";
+    writeHostileConfig([
+      { name: "space-host", url: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/path" },
+      { name: "broken-ipv6", url: "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/path" },
+      {
+        name: "control",
+        url: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa\u001bmple.com/path\u2028",
+      },
+      { name: "space-username", url: "https://EXAMPLE_USER NAME@exa mple.com/path" },
+      {
+        name: "leading-authority-space",
+        url: "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/path",
+      },
+      {
+        name: "bracket-slash",
+        url: "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/path",
+      },
+      { name: "normal", url: normalUrl, ref: "main" },
+    ]);
+    const { registryListFn } = await import("../../../src/cli/commands/registry.ts");
+
+    const human = capture(() => Promise.resolve(registryListFn(false)));
+    await human.run();
+    const text = human.out.join("\n");
+    expect(RAW_CONTROL_RE.test(text)).toBe(false);
+    expect(text).not.toContain("EXAMPLE_USER");
+    expect(text).not.toContain("EXAMPLE_SECRET");
+    expect(text).toContain("https://***@exa mple.com/path");
+    expect(text).toContain("https://***@[bad]/path");
+    expect(text).toContain("\\x1B");
+    expect(text).toContain("\\x2028");
+    expect(text).toContain(normalUrl);
+    expect(text).toContain("(ref: main)");
+
+    const json = capture(() => Promise.resolve(registryListFn(true)));
+    await json.run();
+    const raw = json.out.join("\n");
+    expect(RAW_CONTROL_RE.test(raw)).toBe(false);
+    expect(raw).not.toContain("EXAMPLE_USER");
+    expect(raw).not.toContain("EXAMPLE_SECRET");
+    const parsed = JSON.parse(raw) as any[];
+    const byName = (name: string) => {
+      const found = parsed.find((entry) => entry.name === name);
+      if (!found) throw new Error(`missing JSON registry entry ${name}`);
+      return found;
+    };
+    for (const name of [
+      "space-host",
+      "broken-ipv6",
+      "control",
+      "space-username",
+      "leading-authority-space",
+      "bracket-slash",
+    ]) {
+      const entry = byName(name);
+      expect(entry.url, name).not.toContain("EXAMPLE_USER");
+      expect(entry.url, name).not.toContain("EXAMPLE_SECRET");
+      expect(entry.url, name).toContain("***@");
+      expect(RAW_CONTROL_RE.test(entry.url), name).toBe(false);
+    }
+    expect(byName("space-host").url).toContain("exa mple.com/path");
+    expect(byName("broken-ipv6").url).toContain("[bad]/path");
+    expect(byName("control").url).toContain("\\x1B");
+    expect(byName("space-username").url).toContain("https://***@exa mple.com/path");
+    expect(byName("leading-authority-space").url).toContain("exa mple.com/path");
+    expect(byName("bracket-slash").url).toContain("host/path");
+    expect(text).toContain("https://***@host/path");
+    expect(byName("normal").url).toBe(normalUrl);
+    expect(byName("normal").ref).toBe("main");
+  });
+
+  it("redacts URLs in add warnings and escapes manifest names", async () => {
+    writeHostileConfig([{ name: "existing", url: SECRET_URL }]);
+    mockFetchManifest.mockReset();
+    mockFetchManifest.mockResolvedValue({ ...sampleManifest, name: "declared\u001b[31mname" });
+    const { registryAddFn } = await import("../../../src/cli/commands/registry.ts");
+    const c = capture(() => registryAddFn(SECRET_URL, { name: "fresh" }));
+    await c.run();
+    const output = c.out.join("\n");
+    expect(output).not.toContain("s3cret");
+    expect(output).not.toContain("\u001b");
+    expect(output).toContain("declared\\x1B[31mname");
+    expect(output).toContain("***@github.com");
+    // The stored config keeps the original URL for requests.
+    const saved = load(readFileSync(configPath(), "utf-8")) as any;
+    expect(saved.registries.some((r: any) => r.url === SECRET_URL)).toBe(true);
+  });
+
+  it("redacts the URL in validation failures and escapes the upstream error", async () => {
+    mockFetchManifest.mockReset();
+    mockFetchManifest.mockRejectedValue(new Error("boom\u001b[31m\n"));
+    const { registryAddFn } = await import("../../../src/cli/commands/registry.ts");
+    const message = await rejectionOf(() => registryAddFn(SECRET_URL, { name: "fresh" }));
+    expect(message).not.toContain("s3cret");
+    expect(message).not.toContain("\u001b");
+    expect(message).toContain("***@github.com");
+    expect(message).toContain("boom\\x1B[31m");
+  });
+
+  it("keeps the full cause chain and stack display-safe for an invalid URL", async () => {
+    const hostileUrl = "https://user:EXAMPLE_SECRET@example.com/a/../b\u001b[31m\u2028";
+    const error = await rejectionErrorOf(() =>
+      (async () => {
+        const { registryAddFn } = await import("../../../src/cli/commands/registry.ts");
+        await registryAddFn(hostileUrl, { name: "fresh" });
+      })(),
+    );
+    const text = visibleErrorText(error);
+
+    expect(RAW_CONTROL_RE.test(text)).toBe(false);
+    expect(text).not.toContain("EXAMPLE_SECRET");
+    expect(text).toContain("invalid registry URL");
+    expect(text).toContain("***@example.com");
+    expect(text).toContain("contains a '.' or '..' segment");
+    expect(error.cause).toBeInstanceOf(Error);
+    const causeText = visibleErrorText(error.cause);
+    expect(RAW_CONTROL_RE.test(causeText)).toBe(false);
+    expect(causeText).not.toContain("EXAMPLE_SECRET");
+    expect(existsSync(configPath())).toBe(false);
+  });
+
+  it("renders the error through the real CLI entrypoint without credentials or raw controls", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rolebox-h4-cli-"));
+    try {
+      const entry = fileURLToPath(new URL("../../../src/cli/main.ts", import.meta.url));
+      const root = fileURLToPath(new URL("../../../", import.meta.url));
+      const hostileUrl = "https://user:EXAMPLE_SECRET@example.com/a/../b\u001b[31m\u2028";
+      const result = spawnProcessSync(["node", entry, "registry", "add", hostileUrl], {
+        cwd: root,
+        env: {
+          ...process.env,
+          ROLEBOX_CONFIG_DIR: join(tmp, "config"),
+          ROLEBOX_DATA_DIR: join(tmp, "data"),
+          XDG_CONFIG_HOME: join(tmp, "xdg-config"),
+          XDG_DATA_HOME: join(tmp, "xdg-data"),
+          HOME: join(tmp, "home"),
+          TSX_DISABLE_CACHE: "1",
+        },
+        timeout: 30_000,
+      });
+      const stderr = result.stderr.toString("utf-8");
+      expect(result.exitCode).toBe(1);
+      expect(stderr).not.toContain("EXAMPLE_SECRET");
+      expect(RAW_CONTROL_RE.test(stderr)).toBe(false);
+      expect(stderr).toContain("invalid registry URL");
+      expect(stderr).toContain("***@example.com");
+      // citty's top-level console.error(error) inspects the cause chain.
+      expect(stderr).toContain("[cause]");
+      expect(result.stdout.toString("utf-8")).not.toContain("EXAMPLE_SECRET");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the full error graph display-safe for unparseable URLs", async () => {
+    mockFetchManifest.mockReset();
+    const { registryAddFn } = await import("../../../src/cli/commands/registry.ts");
+    for (const hostileUrl of [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@[not-ipv6]/a",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@[::1/a\u001b\u2028\u0085",
+      "https://EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a",
+      "https://EXAMPLE_USER NAME@exa mple.com/a",
+      "https:// EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+      "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a",
+      "https:// EXAMPLE_USER NAME@exa mple.com/a",
+      "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+    ]) {
+      const error = await rejectionErrorOf(() => registryAddFn(hostileUrl, { name: "fresh" }));
+      const text = visibleErrorText(error);
+      expect(RAW_CONTROL_RE.test(text), hostileUrl).toBe(false);
+      expect(text, hostileUrl).not.toContain("EXAMPLE_USER");
+      expect(text, hostileUrl).not.toContain("EXAMPLE_SECRET");
+      expect(text, hostileUrl).toContain("invalid registry URL");
+      expect(text, hostileUrl).toContain("***@");
+      expect(text, hostileUrl).toContain(
+        "expected an absolute http(s) URL or git@host:owner/repo",
+      );
+      if (hostileUrl.includes("exa mple.com")) {
+        expect(text, hostileUrl).toContain("exa mple.com");
+      }
+      if (hostileUrl.includes("[not-ipv6]")) {
+        expect(text, hostileUrl).toContain("[not-ipv6]");
+      }
+      expect(error.cause, hostileUrl).toBeInstanceOf(Error);
+      const causeText = visibleErrorText(error.cause);
+      expect(RAW_CONTROL_RE.test(causeText), hostileUrl).toBe(false);
+      expect(causeText, hostileUrl).not.toContain("EXAMPLE_SECRET");
+      expect(causeText, hostileUrl).not.toContain("EXAMPLE_USER");
+      expect(existsSync(configPath()), hostileUrl).toBe(false);
+    }
+    expect(mockFetchManifest).not.toHaveBeenCalled();
+  });
+
+  it("renders unparseable URL failures through the real CLI without secrets or raw controls", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rolebox-h4-cli-unparseable-"));
+    try {
+      const entry = fileURLToPath(new URL("../../../src/cli/main.ts", import.meta.url));
+      const root = fileURLToPath(new URL("../../../", import.meta.url));
+      const cases = [
+        {
+          url: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a\u001b[31m\u2028\u2029\u0085",
+          keep: ["\\x1B", "\\x2028", "\\x2029", "\\x85", "exa mple.com"],
+        },
+        {
+          url: "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/a",
+          keep: ["[bad]"],
+        },
+        {
+          url: "https://EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a",
+          keep: ["exa mple.com"],
+        },
+        {
+          url: "https:// EXAMPLE_USER NAME@exa mple.com/a\u0007\u2029",
+          keep: ["\\x07", "\\x2029", "exa mple.com"],
+        },
+        {
+          url: "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a\u001b\u2028",
+          keep: ["host/a", "\\x1B", "\\x2028"],
+        },
+      ];
+      for (const { url, keep } of cases) {
+        const result = spawnProcessSync(["node", entry, "registry", "add", url], {
+          cwd: root,
+          env: {
+            ...process.env,
+            ROLEBOX_CONFIG_DIR: join(tmp, "config"),
+            ROLEBOX_DATA_DIR: join(tmp, "data"),
+            XDG_CONFIG_HOME: join(tmp, "xdg-config"),
+            XDG_DATA_HOME: join(tmp, "xdg-data"),
+            HOME: join(tmp, "home"),
+            TSX_DISABLE_CACHE: "1",
+          },
+          timeout: 30_000,
+        });
+        const stderr = result.stderr.toString("utf-8");
+        const stdout = result.stdout.toString("utf-8");
+        expect(result.exitCode, url).toBe(1);
+        expect(RAW_CONTROL_RE.test(stderr), url).toBe(false);
+        expect(stderr, url).not.toContain("EXAMPLE_SECRET");
+        expect(stderr, url).not.toContain("EXAMPLE_USER");
+        expect(stderr, url).toContain("invalid registry URL");
+        expect(stderr, url).toContain("***@");
+        expect(stderr, url).toContain(
+          "expected an absolute http(s) URL or git@host:owner/repo",
+        );
+        expect(stderr, url).toContain("[cause]");
+        for (const fragment of keep) expect(stderr, url).toContain(fragment);
+        expect(stdout, url).not.toContain("EXAMPLE_SECRET");
+        expect(stdout, url).not.toContain("EXAMPLE_USER");
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("escapes unknown registry names in remove/default errors", async () => {
+    writeHostileConfig([{ name: "existing", url: "https://example.com/r" }]);
+    const { registryRemoveFn, registryDefaultFn } = await import("../../../src/cli/commands/registry.ts");
+    expect(() => registryRemoveFn("bad\u001b[31m")).toThrow(/bad\\x1B\[31m/);
+    expect(() => registryDefaultFn("bad\u001b[31m")).toThrow(/bad\\x1B\[31m/);
+  });
+
+  it("redacts URL-shaped unknown registry names in remove/default errors", async () => {
+    writeHostileConfig([{ name: "existing", url: "https://example.com/r" }]);
+    const { registryRemoveFn, registryDefaultFn } = await import("../../../src/cli/commands/registry.ts");
+    for (const name of [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a\u001b",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+    ]) {
+      for (const fn of [registryRemoveFn, registryDefaultFn]) {
+        let error: unknown;
+        try {
+          fn(name);
+        } catch (caught) {
+          error = caught;
+        }
+        expect(error, name).toBeInstanceOf(Error);
+        const text = visibleErrorText(error);
+        expect(RAW_CONTROL_RE.test(text), name).toBe(false);
+        expect(text, name).not.toContain("EXAMPLE_USER");
+        expect(text, name).not.toContain("EXAMPLE_SECRET");
+        expect(text, name).toContain("Registry 'https://***@");
+        expect(text, name).toContain("not found");
+      }
+    }
+  });
+});

@@ -1,9 +1,11 @@
 import { createSubLogger } from "../logger.ts";
+import { readBodyCapped as readBodyCappedShared } from "../utils/http-body.ts";
+import type { ReadBodyCappedOptions, ReadBodyCappedResult } from "../utils/http-body.ts";
 
 const log = createSubLogger("web:body");
 
-/** Hard cap on how many bytes of a response body are read into memory (20 MiB). */
-export const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
+export { MAX_RESPONSE_BYTES, readBodyCapped } from "../utils/http-body.ts";
+export type { ReadBodyCappedOptions, ReadBodyCappedResult } from "../utils/http-body.ts";
 
 /** How many leading bytes are scanned for a declared charset. */
 const CHARSET_SNIFF_BYTES = 4096;
@@ -24,99 +26,20 @@ function normalizeCharset(label: string): string {
   return CHARSET_ALIASES[stripped] ?? stripped;
 }
 
-/** Concatenate the accepted chunks into one exact-length view. */
-function joinChunks(chunks: Uint8Array[], total: number): Uint8Array {
-  if (chunks.length === 0) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0];
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-
 /**
- * Read at most `maxBytes` from a response body.
+ * Read a response body with the shared byte cap and decode it.
  *
- * Reads through a stream reader, stops (and cancels the reader) as soon as the
- * cap is reached, and reports whether bytes were dropped. A Content-Length
- * already above the cap is used as a fast path; a body without a stream falls
- * back to `response.arrayBuffer()`. A failing body stream propagates its
- * error rather than silently returning partial bytes.
- *
- * @param response - Response to read.
- * @param maxBytes - Byte cap (default {@link MAX_RESPONSE_BYTES}).
- * @returns The accepted bytes and whether the body was truncated.
+ * Returns `truncated: true` when the body exceeded `maxBytes`; callers that
+ * need a complete body (search providers, manifests) must treat that as a
+ * failure. Page tools may render the truncated text.
  */
-export async function readBodyCapped(
+export async function readTextCapped(
   response: Response,
-  maxBytes: number = MAX_RESPONSE_BYTES,
-): Promise<{ bytes: Uint8Array; truncated: boolean }> {
-  const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
-  const declaredLength = Number(response.headers.get("content-length"));
-  const declaredOverCap = Number.isFinite(declaredLength) && declaredLength > cap;
-
-  const body = response.body;
-  if (body === null || typeof body.getReader !== "function") {
-    const view = new Uint8Array(await response.arrayBuffer());
-    if (view.byteLength > cap) {
-      return { bytes: view.subarray(0, cap), truncated: true };
-    }
-    return { bytes: view, truncated: false };
-  }
-
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let truncated = false;
-
-  try {
-    for (;;) {
-      // A Content-Length above the cap already proves truncation, so stop as
-      // soon as the cap is reached instead of reading one chunk more.
-      if (declaredOverCap && total >= cap) {
-        truncated = true;
-        break;
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value === undefined || value.byteLength === 0) continue;
-      const remaining = cap - total;
-      if (remaining <= 0) {
-        truncated = true;
-        break;
-      }
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total = cap;
-        truncated = true;
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    if (truncated) {
-      try {
-        await reader.cancel();
-      } catch (error) {
-        log.debug("Response body cancel failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-    try {
-      reader.releaseLock();
-    } catch (error) {
-      log.debug("Response body releaseLock failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  return { bytes: joinChunks(chunks, total), truncated };
+  options?: ReadBodyCappedOptions | number,
+): Promise<{ text: string; charset: string; truncated: boolean }> {
+  const { bytes, truncated } = await readBodyCappedShared(response, options);
+  const { text, charset } = decodeText(bytes, response.headers.get("content-type"));
+  return { text, charset, truncated };
 }
 
 /**

@@ -1,4 +1,5 @@
-import { load } from "js-yaml";
+import { load, YAMLException } from "js-yaml";
+import { escapeErrorForDisplay, sanitizeTextForDisplay } from "./display-safety.ts";
 import type {
   RegistryManifest,
   RegistryManifestRole,
@@ -66,23 +67,23 @@ export function parseRegistryManifest(data: unknown): RegistryManifest {
   for (const [roleId, roleEntry] of Object.entries(data.roles)) {
     if (roleId === "__proto__" || roleId === "constructor" || roleId === "prototype") {
       throw new Error(
-        `Registry manifest: role id '${roleId}' is reserved; refusing to publish a role under a prototype key`,
+        `Registry manifest: role id '${sanitizeTextForDisplay(roleId)}' is reserved; refusing to publish a role under a prototype key`,
       );
     }
     if (!isRecord(roleEntry)) {
-      throw new Error(`Registry manifest: role '${roleId}' must be an object`);
+      throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' must be an object`);
     }
 
     if (!isString(roleEntry.version)) {
-      throw new Error(`Registry manifest: role '${roleId}' must have a string 'version'`);
+      throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' must have a string 'version'`);
     }
 
     if (!isString(roleEntry.description)) {
-      throw new Error(`Registry manifest: role '${roleId}' must have a string 'description'`);
+      throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' must have a string 'description'`);
     }
 
     if (!isStringArray(roleEntry.tags)) {
-      throw new Error(`Registry manifest: role '${roleId}' must have an array of strings 'tags'`);
+      throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' must have an array of strings 'tags'`);
     }
 
     // Optional manifest-declared integrity digest (e.g. "sha256-<hex>"). When
@@ -95,7 +96,7 @@ export function parseRegistryManifest(data: unknown): RegistryManifest {
     };
     if (roleEntry.integrity !== undefined) {
       if (!isString(roleEntry.integrity)) {
-        throw new Error(`Registry manifest: role '${roleId}' 'integrity' must be a string if present`);
+        throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' 'integrity' must be a string if present`);
       }
       role.integrity = roleEntry.integrity;
     }
@@ -105,7 +106,7 @@ export function parseRegistryManifest(data: unknown): RegistryManifest {
     // `roles/<roleId>@<version>.tar.gz` path.
     if (roleEntry.archive !== undefined) {
       if (!isString(roleEntry.archive)) {
-        throw new Error(`Registry manifest: role '${roleId}' 'archive' must be a string if present`);
+        throw new Error(`Registry manifest: role '${sanitizeTextForDisplay(roleId)}' 'archive' must be a string if present`);
       }
       role.archive = roleEntry.archive;
     }
@@ -215,17 +216,50 @@ export function parseLockFile(data: unknown): LockFile {
   return { version: 1, roles };
 }
 
+/**
+ * Parse one YAML document, replacing js-yaml's exception with a display-safe
+ * error.
+ *
+ * js-yaml embeds a windowed copy of the offending source line in
+ * `YAMLException.message` (see its `snippet` helper). That snippet can expose
+ * URL userinfo credentials from role.yaml/config files and — because the
+ * window is truncated — may not even contain the URL scheme, so display-layer
+ * redaction cannot reliably catch it. Keep the parser's reason and position,
+ * drop the snippet and the original mark/buffer entirely.
+ */
+export function parseYamlDocument(yaml: string): unknown {
+  try {
+    return load(yaml);
+  } catch (error) {
+    throw yamlParseErrorForDisplay(error);
+  }
+}
+
+function yamlParseErrorForDisplay(error: unknown): Error {
+  if (error instanceof YAMLException) {
+    const reason = sanitizeTextForDisplay(error.reason);
+    const mark = error.mark;
+    const where = mark && typeof mark.line === "number" && typeof mark.column === "number"
+      ? ` (line ${mark.line + 1}, column ${mark.column + 1})`
+      : "";
+    const safe = new Error(`invalid YAML: ${reason}${where}`);
+    safe.name = "YAMLException";
+    return safe;
+  }
+  return new Error(`invalid YAML: ${escapeErrorForDisplay(error)}`);
+}
+
 export function parseRegistryManifestFromYaml(yaml: string): RegistryManifest {
-  const data = load(yaml);
+  const data = parseYamlDocument(yaml);
   return parseRegistryManifest(data);
 }
 
 export function parseConfigFromYaml(yaml: string): RoleboxConfig {
-  const data = load(yaml);
+  const data = parseYamlDocument(yaml);
   return parseConfig(data);
 }
 
 export function parseLockFileFromYaml(yaml: string): LockFile {
-  const data = load(yaml);
+  const data = parseYamlDocument(yaml);
   return parseLockFile(data);
 }

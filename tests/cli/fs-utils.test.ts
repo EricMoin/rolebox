@@ -13,7 +13,8 @@ import {
   readdirSync,
 } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
+import { normalizeWorkspaceDir } from "../../src/utils/state-paths.ts";
 import * as realFs from "node:fs";
 
 
@@ -127,9 +128,10 @@ describe("ensureWritableDir", () => {
 // two suites above keep their real behaviour, and vi.restoreAllMocks() in afterAll
 // drops the mock again when the suite runs in a shared process.
 
-const faults: { exdev: boolean; mkdirCode: string | undefined } = {
+const faults: { exdev: boolean; mkdirCode: string | undefined; rmFailures: number } = {
   exdev: false,
   mkdirCode: undefined,
+  rmFailures: 0,
 };
 
 // Captured before vi.doMock() replaces the namespace exports (calling
@@ -137,6 +139,7 @@ const faults: { exdev: boolean; mkdirCode: string | undefined } = {
 const realRenameSync = realFs.renameSync;
 const realMkdirSync = realFs.mkdirSync;
 const realCpSync = realFs.cpSync;
+const realRmSync = realFs.rmSync;
 
 function errnoError(
   message: string,
@@ -185,8 +188,21 @@ vi.doMock("node:fs", () => ({
     realCpSync(src, dest, options);
     if (options?.verbatimSymlinks !== true) emulateNodeSymlinkDefault(src, dest);
   },
+  rmSync: (target: string, options?: unknown): void => {
+    if (faults.rmFailures > 0) {
+      faults.rmFailures--;
+      throw errnoError("EACCES: injected removal failure", "EACCES", -1);
+    }
+    (realRmSync as (...args: unknown[]) => void)(target, options);
+  },
 }));
-const { moveDir, ensureWritableDir } = await import("../../src/cli/fs-utils.ts");
+const {
+  moveDir,
+  ensureWritableDir,
+  resolveProjectRoot,
+  removeTreeBestEffort,
+  linkPointsAtPath,
+} = await import("../../src/cli/fs-utils.ts");
 
 const EXDEV_MODULE = "../../src/cli/fs-utils.ts?exdev";
 const exdevFsUtils: typeof import("../../src/cli/fs-utils.ts") = await import(EXDEV_MODULE);
@@ -409,3 +425,232 @@ describe("ensureWritableDir (errno classification)", () => {
   );
 });
 
+
+
+// ── M13: unified project root and cleanup ─────────────────────────
+
+describe("resolveProjectRoot (M13)", () => {
+  function mkTmp(prefix: string): string {
+    return realFs.mkdtempSync(join(tmpdir(), prefix));
+  }
+
+  it("returns the nearest ancestor containing a .rolebox marker", () => {
+    const root = mkTmp("rolebox-root-marker-");
+    try {
+      mkdirSync(join(root, "a", "b", ".rolebox", "state"), { recursive: true });
+      mkdirSync(join(root, "a", ".rolebox"), { recursive: true });
+      const start = join(root, "a", "b", "c", "d");
+      mkdirSync(start, { recursive: true });
+      expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(join(root, "a", "b")));
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes a .rolebox file marker and a state directory", () => {
+    const root = mkTmp("rolebox-root-file-");
+    try {
+      const project = join(root, "project");
+      mkdirSync(project, { recursive: true });
+      writeFileSync(join(project, ".rolebox"), "marker\n");
+      mkdirSync(join(project, "nested"), { recursive: true });
+      expect(resolveProjectRoot(join(project, "nested"))).toBe(normalizeWorkspaceDir(project));
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes a project with only .rolebox/memory.db", () => {
+    const root = mkTmp("rolebox-root-memory-");
+    try {
+      const project = join(root, "project");
+      mkdirSync(join(project, ".rolebox"), { recursive: true });
+      writeFileSync(join(project, ".rolebox", "memory.db"), "");
+      expect(resolveProjectRoot(project)).toBe(normalizeWorkspaceDir(project));
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("returns the normalized start when no marker exists", () => {
+    const root = mkTmp("rolebox-root-none-");
+    try {
+      const start = join(root, "missing", "deep");
+      expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(start));
+      expect(resolveProjectRoot("/")).toBe("/");
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("normalizes a symlinked start to the physical project", () => {
+    const root = mkTmp("rolebox-root-link-");
+    try {
+      const project = join(root, "real-project");
+      mkdirSync(join(project, ".rolebox", "state"), { recursive: true });
+      const link = join(root, "linked");
+      symlinkSync(project, link, "dir");
+      expect(resolveProjectRoot(link)).toBe(normalizeWorkspaceDir(project));
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes the shared role-memory directory from root detection", () => {
+    const root = mkTmp("rolebox-root-memguard-");
+    const saved = process.env.ROLEBOX_ROLE_MEMORY_DIR;
+    try {
+      const home = join(root, "home");
+      const marker = join(home, ".rolebox");
+      const start = join(home, "projects", "demo");
+      mkdirSync(marker, { recursive: true });
+      mkdirSync(start, { recursive: true });
+      process.env.ROLEBOX_ROLE_MEMORY_DIR = marker;
+      expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(start));
+    } finally {
+      if (saved === undefined) delete process.env.ROLEBOX_ROLE_MEMORY_DIR;
+      else process.env.ROLEBOX_ROLE_MEMORY_DIR = saved;
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("excludes the user's home directory from root detection", () => {
+    const root = mkTmp("rolebox-root-homeguard-");
+    const savedHome = process.env.HOME;
+    try {
+      const home = join(root, "home");
+      mkdirSync(join(home, ".rolebox"), { recursive: true });
+      const start = join(home, "projects", "demo");
+      mkdirSync(start, { recursive: true });
+      process.env.HOME = home;
+      if (normalizeWorkspaceDir(homedir()) !== normalizeWorkspaceDir(home)) {
+        // Platform resolved homedir independently; fall back to the memory guard
+        // seam so this path is still exercised meaningfully.
+        process.env.ROLEBOX_ROLE_MEMORY_DIR = join(home, ".rolebox");
+      }
+      expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(start));
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedHome;
+      delete process.env.ROLEBOX_ROLE_MEMORY_DIR;
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("is the same function re-exported by memory and monitor readers", async () => {
+    const memory = await import("../../src/cli/commands/memory/memory-helpers.ts");
+    const monitorReader = await import("../../src/cli/commands/monitor/monitor-reader.ts");
+    expect(memory.resolveProjectRoot).toBe(resolveProjectRoot);
+    expect(monitorReader.resolveProjectRoot).toBe(resolveProjectRoot);
+  });
+});
+
+describe("removeTreeBestEffort (M13)", () => {
+  it("removes a normal tree and is a no-op for a missing path", () => {
+    const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-rtbe-"));
+    const tree = join(root, "tree");
+    mkdirSync(join(tree, "nested"), { recursive: true });
+    writeFileSync(join(tree, "nested", "file.txt"), "x");
+    removeTreeBestEffort(tree);
+    expect(existsSync(tree)).toBe(false);
+    expect(() => removeTreeBestEffort(join(root, "missing"))).not.toThrow();
+    realFs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "repairs restrictive directory modes before removal",
+    () => {
+      const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-rtbe-mode-"));
+      const tree = join(root, "tree");
+      try {
+        mkdirSync(join(tree, "nested"), { recursive: true });
+        writeFileSync(join(tree, "nested", "file.txt"), "x");
+        chmodSync(join(tree, "nested"), 0o000);
+        chmodSync(tree, 0o500);
+        removeTreeBestEffort(tree);
+        expect(existsSync(tree)).toBe(false);
+      } finally {
+        try { chmodSync(tree, 0o700); } catch { /* gone */ }
+        try { chmodSync(join(tree, "nested"), 0o700); } catch { /* gone */ }
+        realFs.rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")("never follows a symlink inside the tree", () => {
+    const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-rtbe-link-"));
+    try {
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "keep.txt"), "keep");
+      const tree = join(root, "tree");
+      mkdirSync(tree);
+      symlinkSync(outside, join(tree, "link"), "dir");
+      removeTreeBestEffort(tree);
+      expect(existsSync(tree)).toBe(false);
+      expect(readFileSync(join(outside, "keep.txt"), "utf-8")).toBe("keep");
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("never throws when both removal attempts fail", () => {
+    const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-rtbe-fail-"));
+    const tree = join(root, "tree");
+    mkdirSync(tree);
+    writeFileSync(join(tree, "file.txt"), "x");
+    try {
+      faults.rmFailures = 2;
+      expect(() => removeTreeBestEffort(tree)).not.toThrow();
+      expect(existsSync(tree)).toBe(true);
+    } finally {
+      faults.rmFailures = 0;
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("linkPointsAtPath (M14 shared helper)", () => {
+  it.skipIf(process.platform === "win32")("attributes live links inside the target and rejects others", () => {
+    const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-link-target-"));
+    try {
+      const target = join(root, "roles", "r@1");
+      mkdirSync(join(target, "skills"), { recursive: true });
+      const link = join(root, "role-link");
+      symlinkSync(target, link, "dir");
+      expect(linkPointsAtPath(link, target)).toBe(true);
+      const inside = join(root, "inside-link");
+      symlinkSync(join(target, "skills"), inside, "dir");
+      expect(linkPointsAtPath(inside, target)).toBe(true);
+
+      const outside = join(root, "outside");
+      mkdirSync(outside);
+      const other = join(root, "other-link");
+      symlinkSync(outside, other, "dir");
+      expect(linkPointsAtPath(other, target)).toBe(false);
+      expect(linkPointsAtPath(link, outside)).toBe(false);
+      expect(linkPointsAtPath(join(root, "missing"), target)).toBe(false);
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("attributes dangling absolute and relative links by stored target", () => {
+    const root = realFs.mkdtempSync(join(tmpdir(), "rolebox-link-dangling-"));
+    try {
+      const target = join(root, "roles", "gone@1");
+      const absolute = join(root, "absolute-link");
+      symlinkSync(target, absolute, "dir");
+      expect(linkPointsAtPath(absolute, target)).toBe(true);
+
+      const relativeLink = join(root, "relative-link");
+      symlinkSync(join("roles", "gone@1"), relativeLink, "dir");
+      expect(linkPointsAtPath(relativeLink, target)).toBe(true);
+
+      const otherTarget = join(root, "roles", "other@1");
+      expect(linkPointsAtPath(absolute, otherTarget)).toBe(false);
+    } finally {
+      realFs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

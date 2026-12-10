@@ -16,32 +16,27 @@
  * @module
  */
 
-import { readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { getDataDir } from "../cli/paths.ts";
+import { roleboxDataDir } from "../platform/paths.ts";
 import { graphStoreRoot } from "../graph/store/schema.ts";
 import {
   createCodexMcpServer,
   type CodexMcpServer,
 } from "../platform/adapters/codex/mcp/server.ts";
-import { installProtocolStdoutGuard } from "../platform/adapters/codex/mcp/stdout-guard.ts";
-import { resolveRoleboxDirectories, initializeRoleboxRuntime } from "../platform/factory.ts";
 import {
   createAntigravityRuntime,
   type AntigravityRuntimeOptions,
 } from "../platform/adapters/antigravity/runtime.ts";
 import { syncAntigravityAgents } from "../platform/adapters/antigravity/installation/agents.ts";
-import { applyProjectConfig, loadProjectConfig } from "../project-config.ts";
-import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
-import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
-import { buildComputerContext } from "../computer/context.ts";
-import { buildBrowseContext } from "../browse/context.ts";
 import type { CanonicalToolContext } from "../platform/types.ts";
-import { roleFunctionsMap } from "../resolver/registry.ts";
-import { syncSkillSymlinks } from "../sync/skill-symlinks.ts";
-import { configureLogDirectory, createSubLogger, formatError } from "../logger.ts";
+import { createSubLogger } from "../logger.ts";
+import {
+  bootRoleboxMcp,
+  buildMcpToolInstructions,
+  resolveMcpPackageVersion,
+  runDirectEntry,
+  serveMcpStdio,
+} from "./shared/mcp-entry.ts";
 
 /** Environment variable Antigravity sets for the active conversation ID. */
 export const ANTIGRAVITY_CONVERSATION_ID_ENV = "ANTIGRAVITY_CONVERSATION_ID";
@@ -102,16 +97,6 @@ export function resolveAntigravitySessionId(
   return DEFAULT_ANTIGRAVITY_SESSION_ID;
 }
 
-function resolvePackageVersion(): string {
-  try {
-    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { version?: unknown };
-    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-
 /**
  * Build the MCP `instructions` string matching only the tool families actually
  * registered on this Antigravity server.
@@ -120,7 +105,6 @@ export function buildAntigravityInstructions(
   tools: Record<string, unknown>,
   options: { conversationServiceConfigured?: boolean } = {},
 ): string {
-  const names = Object.keys(tools);
   const graphExecutionGuidance = options.conversationServiceConfigured
     ? "Workers launch as Antigravity conversations via ConversationService and settle explicit outcomes with graph_submit_outcome. " +
       ("graph_wait" in tools
@@ -132,15 +116,13 @@ export function buildAntigravityInstructions(
       "Launch each ready worker with Antigravity's native define_subagent (when present) and invoke_subagent tools; workers settle outcomes via graph_submit_outcome. " +
       "Wait for worker notifications (or call graph_wait / graph_status) to collect downstream dispatches (status=dispatch_required) or final outcomes (status=complete), and use graph_control for lifecycle changes.";
 
-  return [
-    buildComputerContext({ tools: names }),
-    buildBrowseContext({ tools: names }),
+  return buildMcpToolInstructions(tools, [
     ...("role_switch" in tools
       ? [
           "## Antigravity rolebox roles\n" +
             "Public roles are registered as native Antigravity custom agents named rolebox--<role-id>. " +
             "Use role_list to view installed roles, role_current to check the active role, and role_switch to activate or clear a role for this conversation. " +
-            "Active role tool policies are enforced by both the PreToolUse lifecycle hook and this MCP server.",
+            "Active role tool policies are enforced by the PreToolUse lifecycle hook and this MCP server.",
         ]
       : []),
     ...("graph_declare" in tools
@@ -150,9 +132,7 @@ export function buildAntigravityInstructions(
             graphExecutionGuidance,
         ]
       : []),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  ]);
 }
 
 export interface StartAntigravityMcpServerOptions {
@@ -176,39 +156,23 @@ export async function startAntigravityMcpServer(
   options: StartAntigravityMcpServerOptions = {},
 ): Promise<CodexMcpServer> {
   const workingDir = options.directory ?? process.cwd();
-  configureLogDirectory(workingDir);
-
-  const dirs = resolveRoleboxDirectories({ workingDir, platformId: "antigravity" });
-  const { resolvedRoles, discovered, resolved, skipped } = await initializeRoleboxRuntime({
-    directories: dirs,
-    roleFunctionsMap,
+  const boot = await bootRoleboxMcp({
+    workingDir,
+    platformId: "antigravity",
+    computerUse: options.computerUse,
+    browseUse: options.browseUse,
+    log,
+    syncNativeAgents: ({ resolvedRoles, directories, projectDir }) => syncAntigravityAgents(resolvedRoles, {
+      configDir: directories.configDir,
+      ...(projectDir ? { projectDir: workingDir } : {}),
+    }),
   });
-
-  const projectConfig = loadProjectConfig(workingDir);
-  if (projectConfig) {
-    applyProjectConfig(resolvedRoles, projectConfig);
-  }
-
-  syncSkillSymlinks(resolvedRoles, dirs.globalSkillsDir);
-  const native = syncAntigravityAgents(resolvedRoles, {
-    configDir: dirs.configDir,
-    ...(dirs.roleboxDir === join(workingDir, "rolebox") ? { projectDir: workingDir } : {}),
-  });
-  for (const warning of native.warnings) log.warn(warning);
-
-  const computerUseGate = resolveComputerUseGate({
-    hostOverride: options.computerUse,
-    workspaceDir: workingDir,
-  });
-  const browseUseGate = resolveBrowseUseGate({
-    hostOverride: options.browseUse,
-    workspaceDir: workingDir,
-  });
+  const { directories, resolvedRoles, discovered, resolved, skipped, computerUseGate, browseUseGate } = boot;
 
   const runtime = createAntigravityRuntime({
     roles: resolvedRoles,
     directory: workingDir,
-    storeRoot: graphStoreRoot(getDataDir(), workingDir),
+    storeRoot: graphStoreRoot(roleboxDataDir(), workingDir),
     computerUse: computerUseGate.enabled,
     browseUse: browseUseGate.enabled,
     env: options.env,
@@ -276,7 +240,7 @@ export async function startAntigravityMcpServer(
     instructions: buildAntigravityInstructions(tools, {
       conversationServiceConfigured: runtime.sessions.client.configured,
     }),
-    serverVersion: resolvePackageVersion(),
+    serverVersion: resolveMcpPackageVersion(),
     input: options.input,
     output: options.output,
     contextFactory,
@@ -295,8 +259,8 @@ export async function startAntigravityMcpServer(
     computerUseReason: computerUseGate.reason,
     browseUse: browseUseGate.enabled,
     browseUseReason: browseUseGate.reason,
-    roleboxDir: dirs.roleboxDir,
-    globalSkillsDir: dirs.globalSkillsDir,
+    roleboxDir: directories.roleboxDir,
+    globalSkillsDir: directories.globalSkillsDir,
   });
 
   return server;
@@ -304,45 +268,14 @@ export async function startAntigravityMcpServer(
 
 /** Boot the Antigravity MCP server and serve until stdin closes. */
 export async function main(): Promise<void> {
-  const guard = installProtocolStdoutGuard();
-  const server = await startAntigravityMcpServer({ output: guard.stream });
-  const interrupt = () => {
-    server.close();
-    process.stdin.destroy();
-    process.exitCode = 130;
-  };
-  const terminate = () => {
-    server.close();
-    process.stdin.destroy();
-    process.exitCode = 143;
-  };
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", terminate);
-  try {
-    await server.serve();
-  } finally {
-    process.removeListener("SIGINT", interrupt);
-    process.removeListener("SIGTERM", terminate);
-    server.close();
-  }
+  await serveMcpStdio(output => startAntigravityMcpServer({ output }));
 }
 
-function isDirectEntryPoint(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectEntryPoint()) {
-  void main().catch((err: unknown) => {
-    process.stderr.write("[rolebox antigravity] fatal: " + formatError(err).message + "\n");
-    process.exitCode = 1;
-  });
-}
+runDirectEntry({
+  metaUrl: import.meta.url,
+  label: "antigravity",
+  main,
+});
 
 /** Default export for parity with the other harness entries. */
 export default { startAntigravityMcpServer, main };

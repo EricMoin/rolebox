@@ -1,5 +1,6 @@
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { escapeForDisplay } from "./display-safety.ts";
+import { roleboxConfigDir, roleboxDataDir } from "../platform/paths.ts";
 import type { PlatformPaths } from "../platform/paths.ts";
 import { PLATFORM_REGISTRY } from "../platform/registry.ts";
 import { currentPlatform, setPlatformForTest as setSystemPlatformForTest } from "../platform/system/index.ts";
@@ -13,7 +14,7 @@ function resolveSyncTargetPaths(target: string): PlatformPaths {
   const platform = PLATFORM_REGISTRY.find((p) => p.id === target);
   if (!platform) {
     throw new Error(
-      `Unknown sync target: "${target}". Supported targets: ${PLATFORM_REGISTRY.map((p) => p.id).join(", ")}`,
+      `Unknown sync target: "${escapeForDisplay(target)}". Supported targets: ${PLATFORM_REGISTRY.map((p) => p.id).join(", ")}`,
     );
   }
   return platform.paths();
@@ -48,31 +49,7 @@ export function setPlatformForTest(platform: string | undefined): void {
  * then %LOCALAPPDATA%/rolebox on Windows, then ~/.local/share/rolebox on Unix.
  */
 export function getDataDir(): string {
-  const override = process.env.ROLEBOX_DATA_DIR;
-  if (override) return override;
-
-  // XDG_DATA_HOME is honored on ALL platforms (including win32) so the data dir
-  // can be isolated consistently on Windows too. This sits below the
-  // ROLEBOX_DATA_DIR override and above the platform-specific branches.
-  const xdgData = process.env.XDG_DATA_HOME;
-  if (xdgData) return join(xdgData, "rolebox");
-
-  if (getPlatform() === "win32") {
-    return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "rolebox");
-  }
-
-  // Darwin (macOS): deliberate parity with opencode's config location
-  // (~/.local/share / ~/.config), NOT ~/Library/Application Support.
-  // Relocating would orphan existing installs, so keep the XDG-style layout.
-  if (getPlatform() === "darwin") {
-    const xdg = process.env.XDG_DATA_HOME;
-    if (xdg) return join(xdg, "rolebox");
-    return join(homedir(), ".local", "share", "rolebox");
-  }
-
-  const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return join(xdg, "rolebox");
-  return join(homedir(), ".local", "share", "rolebox");
+  return roleboxDataDir();
 }
 
 /**
@@ -81,31 +58,7 @@ export function getDataDir(): string {
  * then %APPDATA%/rolebox on Windows, then ~/.config/rolebox on Unix.
  */
 export function getConfigDir(): string {
-  const override = process.env.ROLEBOX_CONFIG_DIR;
-  if (override) return override;
-
-  // XDG_CONFIG_HOME is honored on ALL platforms (including win32) so the config
-  // dir can be isolated consistently on Windows too. This sits below the
-  // ROLEBOX_CONFIG_DIR override and above the platform-specific branches.
-  const xdgConfig = process.env.XDG_CONFIG_HOME;
-  if (xdgConfig) return join(xdgConfig, "rolebox");
-
-  if (getPlatform() === "win32") {
-    return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "rolebox");
-  }
-
-  // Darwin (macOS): deliberate parity with opencode's config location
-  // (~/.config / ~/.local/share), NOT ~/Library/Application Support.
-  // Relocating would orphan existing installs, so keep the XDG-style layout.
-  if (getPlatform() === "darwin") {
-    const xdg = process.env.XDG_CONFIG_HOME;
-    if (xdg) return join(xdg, "rolebox");
-    return join(homedir(), ".config", "rolebox");
-  }
-
-  const xdg = process.env.XDG_CONFIG_HOME;
-  if (xdg) return join(xdg, "rolebox");
-  return join(homedir(), ".config", "rolebox");
+  return roleboxConfigDir();
 }
 
 /**
@@ -186,27 +139,27 @@ const WIN_RESERVED_NAMES = new Set<string>([
 export function assertSafePathSegment(value: string, label: string): void {
   if (value.includes("/") || value.includes("\\")) {
     throw new Error(
-      `${label} '${value}' contains a path separator; refusing to use it in a filesystem path`,
+      `${label} '${escapeForDisplay(value)}' contains a path separator; refusing to use it in a filesystem path`,
     );
   }
   if (value.includes("..")) {
     throw new Error(
-      `${label} '${value}' contains '..' (path traversal); refusing to use it in a filesystem path`,
+      `${label} '${escapeForDisplay(value)}' contains '..' (path traversal); refusing to use it in a filesystem path`,
     );
   }
   if (value.startsWith(".")) {
     throw new Error(
-      `${label} '${value}' starts with a dot; refusing to use it in a filesystem path`,
+      `${label} '${escapeForDisplay(value)}' starts with a dot; refusing to use it in a filesystem path`,
     );
   }
   if (WIN_INVALID_CHARS.test(value)) {
     throw new Error(
-      `${label} '${value}' contains a Windows-invalid character (one of : * ? " < > |); refusing to use it in a filesystem path`,
+      `${label} '${escapeForDisplay(value)}' contains a Windows-invalid character (one of : * ? " < > |); refusing to use it in a filesystem path`,
     );
   }
   if (WIN_RESERVED_NAMES.has(value.toUpperCase())) {
     throw new Error(
-      `${label} '${value}' is a Windows reserved device name; refusing to use it in a filesystem path`,
+      `${label} '${escapeForDisplay(value)}' is a Windows reserved device name; refusing to use it in a filesystem path`,
     );
   }
   if (value.trim() === "") {

@@ -97,7 +97,7 @@ export type BrowseToolName = (typeof BROWSE_TOOL_NAMES)[number];
  * imports Playwright nor launches a browser.
  */
 export function createBrowseTools(options: BrowseToolsOptions = {}): Record<string, CanonicalToolDef> {
-  const runtime = createBrowseRuntime(options);
+  const runtime = options.runtime ?? createBrowseRuntime(options);
   const recorder = options.recorder ?? recordings;
   return {
     ...withRecording(recorder, {

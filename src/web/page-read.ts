@@ -1,12 +1,14 @@
 import { z } from "zod";
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { createSubLogger } from "../logger.ts";
-import { TokenBucket, fetchWithRetry, fetchWithTimeout, buildBrowserHeaders } from "./http-utils.ts";
-import { detectBlockSignal, isJinaErrorBody } from "./bot-detection.ts";
+import { fetchWithTimeout, buildBrowserHeaders, WebRequestSecurityError } from "./http-utils.ts";
+import { detectBlockSignal } from "./bot-detection.ts";
 import { decodeText, readBodyCapped } from "./response-body.ts";
 import { convertHtmlToMarkdown } from "./html-to-markdown.ts";
 import { detectBrowserCapabilities } from "./browser-detect.ts";
-import { validateUrl } from "./ssrf-guard.ts";
+import { validateUrl, validateResolvedUrl } from "./ssrf-guard.ts";
+import { fetchJinaReader } from "./jina.ts";
+import { truncateByBytes } from "./text-truncate.ts";
 import { fetchWithPlaywright } from "./playwright-backend.ts";
 import { fetchWithCrawlee } from "./crawlee-backend.ts";
 
@@ -16,9 +18,6 @@ const MAX_OUTPUT_BYTES = 30 * 1024;
 
 /** How many leading body characters are inspected for an interstitial. */
 const BLOCK_INSPECT_CHARS = 8192;
-
-// Rate limiter for Jina Reader (conservative 15 RPM for anonymous)
-const jinaBucket = new TokenBucket(15);
 
 /**
  * Mutable slot the local fetch fills in when it sees a bot-protection block,
@@ -58,46 +57,60 @@ export function createPageReadTool() {
       const { url, selector, engine } = args;
       log.info("Reading page", { url, selector, engine });
 
-      // SSRF protection
+      // SSRF protection: initial literal check plus a DNS preflight before any
+      // request is made. A security refusal is terminal for every engine.
       const urlCheck = validateUrl(url);
       if (!urlCheck.ok) {
         log.warn("SSRF guard blocked URL", { url, reason: urlCheck.error });
         return formatError(url, `Blocked: ${urlCheck.error}`);
       }
-
-      // Try Jina Reader first
-      const jinaResult = await tryJinaReader(url, selector, engine);
-      if (jinaResult) return jinaResult;
-      // Browser fallback: try Playwright/Crawlee when JS rendering is needed
-      // or when Jina failed and a browser engine is requested
-      const caps = await detectBrowserCapabilities();
-      const needsBrowser = engine === "browser";
-
-      if (needsBrowser && caps.crawlee) {
-        log.info("Jina failed, falling back to Crawlee PlaywrightCrawler", { url });
-        const crawleeResult = await fetchWithCrawlee(url, selector);
-        if (crawleeResult) return crawleeResult;
-      } else if (needsBrowser && caps.playwright) {
-        log.info("Jina failed, falling back to raw Playwright", { url });
-        const pwResult = await fetchWithPlaywright(url, { selector });
-        if (pwResult) return pwResult;
+      const resolvedCheck = await validateResolvedUrl(url);
+      if (!resolvedCheck.ok) {
+        log.warn("SSRF guard blocked resolved URL", { url, reason: resolvedCheck.error });
+        return formatError(url, `Blocked: ${resolvedCheck.error}`);
       }
 
-      // Final fallback: local fetch + Turndown
-      log.info("All browser backends exhausted, falling back to local fetch", { url });
-      const block: BlockContext = { reason: null };
-      const localResult = await tryLocalFetch(url, block);
-      if (localResult) return localResult;
+      try {
+        // Try Jina Reader first
+        const jinaResult = await tryJinaReader(url, selector, engine);
+        if (jinaResult) return jinaResult;
+        // Browser fallback: try Playwright/Crawlee when JS rendering is needed
+        // or when Jina failed and a browser engine is requested
+        const caps = await detectBrowserCapabilities();
+        const needsBrowser = engine === "browser";
 
-      // All failed
-      if (block.reason !== null) {
-        return formatError(
-          url,
-          `All sources failed. The site appears to be blocking automated access (${block.reason}). ` +
-            'Try engine: "browser" to render the page with a real browser, or retry later.',
-        );
+        if (needsBrowser && caps.crawlee) {
+          log.info("Jina failed, falling back to Crawlee PlaywrightCrawler", { url });
+          const crawleeResult = await fetchWithCrawlee(url, selector);
+          if (crawleeResult) return crawleeResult;
+        } else if (needsBrowser && caps.playwright) {
+          log.info("Jina failed, falling back to raw Playwright", { url });
+          const pwResult = await fetchWithPlaywright(url, { selector });
+          if (pwResult) return pwResult;
+        }
+
+        // Final fallback: local fetch + Turndown
+        log.info("All browser backends exhausted, falling back to local fetch", { url });
+        const block: BlockContext = { reason: null };
+        const localResult = await tryLocalFetch(url, block);
+        if (localResult) return localResult;
+
+        // All failed
+        if (block.reason !== null) {
+          return formatError(
+            url,
+            `All sources failed. The site appears to be blocking automated access (${block.reason}). ` +
+              'Try engine: "browser" to render the page with a real browser, or retry later.',
+          );
+        }
+        return formatError(url, "All sources failed. The URL may be inaccessible or blocking automated access.");
+      } catch (error) {
+        if (error instanceof WebRequestSecurityError) {
+          log.warn("Request blocked during read", { url, reason: error.message });
+          return formatError(url, `Blocked: ${error.message}`);
+        }
+        throw error;
       }
-      return formatError(url, "All sources failed. The URL may be inaccessible or blocking automated access.");
     },
   });
 }
@@ -107,51 +120,32 @@ async function tryJinaReader(
   selector: string | undefined,
   engine: string,
 ): Promise<string | null> {
-  try {
-    await jinaBucket.acquire();
+  const result = await fetchJinaReader({
+    targetUrl: url,
+    timeoutSec: 15,
+    maxRetries: 2,
+    baseDelayMs: 2000,
+    selector,
+    ...(engine === "browser" ? { engine: "browser" as const } : {}),
+  });
 
-    const headers: Record<string, string> = {
-      Accept: "text/markdown",
-      "X-Timeout": "15",
-    };
-
-    if (engine === "browser") {
-      headers["X-Engine"] = "browser";
-    }
-
-    if (selector) {
-      headers["X-Target-Selector"] = selector;
-    }
-
-    // Jina Reader: prepend r.jina.ai/ to the target URL
-    const jinaUrl = `https://r.jina.ai/${url}`;
-    const response = await fetchWithRetry(jinaUrl, { headers }, 2, 2000);
-
-    const { bytes } = await readBodyCapped(response);
-    let content = decodeText(bytes, response.headers.get("content-type")).text;
-
-    if (isJinaErrorBody(content)) {
-      log.warn("Jina Reader returned an error body", { url, status: response.status });
-      return null;
-    }
-
-    // Truncate if too long
-    if (Buffer.byteLength(content, "utf-8") > MAX_OUTPUT_BYTES) {
-      const buf = Buffer.from(content, "utf-8").subarray(0, MAX_OUTPUT_BYTES);
-      content = buf.toString("utf-8");
-      const lastNewline = content.lastIndexOf("\n");
-      if (lastNewline > MAX_OUTPUT_BYTES * 0.8) {
-        content = content.slice(0, lastNewline);
-      }
-      content += "\n\n... (truncated to 30KB)";
-    }
-
-    log.info("Jina Reader succeeded", { url, bytes: Buffer.byteLength(content) });
-    return content;
-  } catch (error) {
-    log.warn("Jina Reader failed", { url, error: error instanceof Error ? error.message : String(error) });
+  if (!result.ok) {
+    log.warn("Jina Reader failed", {
+      url,
+      kind: result.kind,
+      error: result.message,
+    });
     return null;
   }
+
+  const content = truncateByBytes(result.text, MAX_OUTPUT_BYTES, {
+    marker: "\n\n... (truncated to 30KB)",
+    boundary: "newline",
+    minBoundaryRatio: 0.8,
+  }).text;
+
+  log.info("Jina Reader succeeded", { url, bytes: Buffer.byteLength(content) });
+  return content;
 }
 
 /**
@@ -212,6 +206,7 @@ async function tryLocalFetch(url: string, block: BlockContext): Promise<string |
     log.info("Local fetch succeeded", { url, bytes: Buffer.byteLength(markdown) });
     return markdown;
   } catch (error) {
+    if (error instanceof WebRequestSecurityError) throw error;
     log.warn("Local fetch failed", { url, error: error instanceof Error ? error.message : String(error) });
     return null;
   }

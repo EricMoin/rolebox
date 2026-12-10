@@ -2,6 +2,7 @@ import type { CheerioAPI } from "cheerio";
 import { createSubLogger } from "../logger.ts";
 import { buildBrowserHeaders } from "./http-utils.ts";
 import { convertHtmlToMarkdown } from "./html-to-markdown.ts";
+import { parseDuckDuckGoResults } from "./duckduckgo.ts";
 
 const log = createSubLogger("web:crawlee");
 
@@ -127,20 +128,7 @@ export async function searchWithCrawlee(
     const router = createCheerioRouter();
 
     router.addDefaultHandler(({ $ }) => {
-      $(".result").each((_i, el) => {
-        if (results.length >= maxResults) return false;
-        const $el = $(el);
-        const titleEl = $el.find("h2 a");
-        const title = titleEl.text().trim();
-        const href = titleEl.attr("href") || "";
-        const urlMatch = href.match(/uddg=([^&]+)/);
-        const url = urlMatch ? decodeURIComponent(urlMatch[1]) : href;
-        const snippet = $el.find(".result__snippet").text().trim();
-
-        if (title && url && url.startsWith("http")) {
-          results.push({ title, url, snippet: snippet || "(no snippet)" });
-        }
-      });
+      results.push(...parseDuckDuckGoResults($, maxResults).slice(0, Math.max(0, maxResults - results.length)));
     });
 
     const crawler = new CheerioCrawler({

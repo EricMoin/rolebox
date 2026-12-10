@@ -32,7 +32,9 @@ function createFakePrompts() {
     select: async (opts) => {
       const picked = await select(opts);
       if (isCancel(picked)) return picked;
-      const offered = opts.options.find((o) => String(o.value) === picked);
+      const offered =
+        opts.options.find((o) => String(o.value) === picked) ??
+        opts.options.find((o) => String(o.value).endsWith(`:${String(picked)}`));
       if (offered === undefined) throw new Error(`fake select: option "${String(picked)}" was not offered`);
       return offered.value;
     },
@@ -250,16 +252,19 @@ describe("pickRegistryAndRole", () => {
 // ── pickInstalledRole / pickSyncedRole ───────────────────────────
 
 describe("pickInstalledRole", () => {
-  it("offers installed roles with version + registry hints and returns the picked roleId", async () => {
+  it("offers installed roles with composite specs and returns the picked spec", async () => {
     writeLock([installedRoleEntry("software-architect"), installedRoleEntry("code-reviewer", "oh-my-role", "2.0.0")]);
     const { prompts, select } = createFakePrompts();
     select.mockImplementation(async () => "code-reviewer");
 
     const { pickInstalledRole } = await import(cacheBust("../../../src/cli/pick.ts"));
-    expect(await pickInstalledRole("Select a role:", prompts)).toBe("code-reviewer");
+    expect(await pickInstalledRole("Select a role:", prompts)).toBe("oh-my-role:code-reviewer");
 
     const selectOpts = select.mock.calls[0][0];
-    expect(selectOpts.options.map((o) => o.value)).toEqual(["software-architect", "code-reviewer"]);
+    expect(selectOpts.options.map((o) => o.value)).toEqual([
+      "oh-my-role:software-architect",
+      "oh-my-role:code-reviewer",
+    ]);
     expect(selectOpts.options[1].hint).toContain("2.0.0");
   });
 
@@ -401,7 +406,7 @@ describe("rolebox info (interactive)", () => {
       const { prompts } = createFakePrompts();
       const { infoInteractive, info } = await import(cacheBust("../../../src/cli/commands/info.ts"));
       const roleId = await infoInteractive(prompts);
-      expect(roleId).toBe("software-architect");
+      expect(roleId).toBe("oh-my-role:software-architect");
       await info(roleId, false, false);
     } finally {
       console.log = origLog;
@@ -450,6 +455,194 @@ describe("rolebox config (interactive)", () => {
 
     const { configInteractive } = await import(cacheBust("../../../src/cli/commands/config.ts"));
     expect(await configInteractive(prompts, "hint")).toBeUndefined();
+  });
+});
+
+
+// ── M14: multi-source picker / interactive flows + H4 escaping ────
+
+describe("pickInstalledRole across sources (M14)", () => {
+  it("offers unique composite values with registry labels and version hints", async () => {
+    writeLock([
+      installedRoleEntry("shared-role", "a", "1.0.0"),
+      installedRoleEntry("shared-role", "b", "2.0.0"),
+    ]);
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async (opts) => opts.options[1]!.value as string);
+    const { pickInstalledRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+    expect(await pickInstalledRole("Select:", prompts)).toBe("b:shared-role");
+    const offered = select.mock.calls[0]![0].options;
+    expect(offered.map((o) => o.value)).toEqual(["a:shared-role", "b:shared-role"]);
+    expect(new Set(offered.map((o) => o.value)).size).toBe(2);
+    expect(offered[0]!.label).toContain("shared-role");
+    expect(offered[0]!.label).toContain("a");
+    expect(offered[1]!.label).toContain("b");
+    expect(offered[0]!.hint).toContain("1.0.0");
+    expect(offered[1]!.hint).toContain("2.0.0");
+  });
+
+  it("escapes hostile lock fields in options and the prompt message", async () => {
+    writeLock([
+      installedRoleEntry("role\u001b[31m", "reg\u0007", "1\n2"),
+    ]);
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async (opts) => opts.options[0]!.value as string);
+    const { pickInstalledRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+    await pickInstalledRole("Pick\u001b[31m", prompts);
+    const call = select.mock.calls[0]![0];
+    expect(call.message).not.toContain("\u001b");
+    expect(call.message).toContain("Pick\\x1B[31m");
+    expect(call.options[0]!.label).not.toContain("\u001b");
+    expect(call.options[0]!.label).toContain("role\\x1B[31m");
+    expect(call.options[0]!.label).toContain("reg\\x07");
+    expect(call.options[0]!.hint).not.toContain("\n2");
+    expect(call.options[0]!.hint).toContain("1\\x0A2");
+  });
+
+  it("uninstalls only the selected second copy and its link", async () => {
+    const roleA = join(dataDir(), "roles", "a", "shared-role@1.0.0");
+    const roleB = join(dataDir(), "roles", "b", "shared-role@2.0.0");
+    for (const [dir, name] of [[roleA, "A"], [roleB, "B"]] as const) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "role.yaml"), `name: ${name}\n`);
+    }
+    writeLock([
+      installedRoleEntry("shared-role", "a", "1.0.0"),
+      installedRoleEntry("shared-role", "b", "2.0.0"),
+    ]);
+    const syncDir = join(tmpConfigDir, "opencode", "rolebox");
+    mkdirSync(syncDir, { recursive: true });
+    const { createDirSymlink } = await import("../../../src/utils/symlink.ts");
+    createDirSymlink(roleB, join(syncDir, "shared-role"));
+
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async () => "b:shared-role");
+    const { uninstallInteractive } = await import(cacheBust("../../../src/cli/commands/uninstall.ts"));
+    expect(await uninstallInteractive(prompts)).toBe(true);
+    expect(existsSync(roleB)).toBe(false);
+    expect(existsSync(roleA)).toBe(true);
+    expect(existsSync(join(syncDir, "shared-role"))).toBe(false);
+    expect(readLock().roles.map((r) => r.registry)).toEqual(["a"]);
+  });
+
+  it("inspects the selected second copy interactively", async () => {
+    const roleA = join(dataDir(), "roles", "a", "shared-role@1.0.0");
+    const roleB = join(dataDir(), "roles", "b", "shared-role@2.0.0");
+    mkdirSync(roleA, { recursive: true });
+    mkdirSync(roleB, { recursive: true });
+    writeFileSync(join(roleA, "role.yaml"), "name: A Copy\nmodel: a/model\n");
+    writeFileSync(join(roleB, "role.yaml"), "name: B Copy\nmodel: b/model\n");
+    writeLock([
+      installedRoleEntry("shared-role", "a", "1.0.0"),
+      installedRoleEntry("shared-role", "b", "2.0.0"),
+    ]);
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async () => "b:shared-role");
+    const { infoInteractive, info } = await import(cacheBust("../../../src/cli/commands/info.ts"));
+    const spec = await infoInteractive(prompts);
+    expect(spec).toBe("b:shared-role");
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      await info(spec!, false, false);
+    } finally {
+      console.log = origLog;
+    }
+    const output = logs.join("\n");
+    expect(output).toContain("B Copy");
+    expect(output).toContain("2.0.0");
+    expect(output).not.toContain("A Copy");
+  });
+});
+
+describe("pickRegistryAndRole display safety (H4)", () => {
+  it("escapes registry/role fields and redacts the registry URL hint", async () => {
+    addRegistry("bad\u001b[31mreg", "https://user:s3cret@github.com/owner/repo");
+    mockFetchManifest.mockImplementation(async () => ({
+      ...sampleManifest,
+      roles: {
+        "role\u0007": { version: "1\u001b[31m", description: "desc\nline", tags: [] },
+      },
+    }));
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async (opts) => {
+      const values = opts.options.map((o) => String(o.value));
+      if (values.includes("bad\u001b[31mreg")) return "bad\u001b[31mreg";
+      return opts.options[0]!.value as string;
+    });
+    const { pickRegistryAndRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+    const result = await pickRegistryAndRole("Select\u001b:", prompts);
+    expect(result).toEqual({ registry: "bad\u001b[31mreg", roleId: "role\u0007" });
+    expect(select).toHaveBeenCalledTimes(2);
+    const registryOpts = select.mock.calls[0]![0];
+    expect(registryOpts.message).not.toContain("\u001b");
+    const hostile = registryOpts.options.find((o: any) => o.value === "bad\u001b[31mreg");
+    if (!hostile) throw new Error("expected the hostile registry option to be present");
+    expect(hostile.label).not.toContain("\u001b");
+    expect(hostile.label).toContain("bad\\x1B[31mreg");
+    expect(hostile.hint).not.toContain("s3cret");
+    expect(hostile.hint).toContain("***@github.com");
+    expect(hostile.hint).not.toContain("\u001b");
+    const roleOpts = select.mock.calls[1]![0];
+    const roleOpt = roleOpts.options[0];
+    expect(roleOpt.value).toBe("role\u0007");
+    expect(roleOpt.label).not.toContain("\u0007");
+    expect(roleOpt.label).toContain("role\\x07");
+    expect(roleOpt.hint).not.toContain("\u001b");
+    expect(roleOpt.hint).not.toContain("\n");
+    expect(roleOpt.hint).toContain("1\\x1B[31m");
+  });
+});
+
+describe("pickRegistryAndRole malformed registry hints (H4 fix2)", () => {
+  it("redacts unparseable URL hints and keeps normal hints byte-identical", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    const normalUrl = "https://github.com/acme/normal";
+    addRegistry("normal", normalUrl);
+    addRegistry("space-host", "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/path");
+    addRegistry("broken-ipv6", "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/path");
+    addRegistry("control", "https://EXAMPLE_USER:EXAMPLE_SECRET@exa\u001bmple.com/path\u2028");
+    addRegistry("space-username", "https://EXAMPLE_USER NAME@exa mple.com/path");
+    addRegistry(
+      "leading-authority-space",
+      "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/path",
+    );
+    const { prompts, select } = createFakePrompts();
+    select.mockImplementation(async (opts) => {
+      const values = opts.options.map((o) => String(o.value));
+      if (values.includes("normal")) return "normal";
+      return opts.options[0]!.value as string;
+    });
+    const { pickRegistryAndRole } = await import(cacheBust("../../../src/cli/pick.ts"));
+    const result = await pickRegistryAndRole(undefined, prompts);
+    expect(result?.roleId).toBe("software-architect");
+    const registryOpts = select.mock.calls[0]![0];
+    const hintFor = (value: string) => {
+      const option = registryOpts.options.find((o: any) => o.value === value);
+      if (!option) throw new Error(`missing registry option ${value}`);
+      return String(option.hint ?? "");
+    };
+    expect(hintFor("normal")).toBe(normalUrl);
+    for (const name of [
+      "space-host",
+      "broken-ipv6",
+      "control",
+      "space-username",
+      "leading-authority-space",
+    ]) {
+      const hint = hintFor(name);
+      expect(RAW_CONTROL_RE.test(hint), name).toBe(false);
+      expect(hint, name).not.toContain("EXAMPLE_USER");
+      expect(hint, name).not.toContain("EXAMPLE_SECRET");
+      expect(hint, name).toContain("***@");
+    }
+    expect(hintFor("space-host")).toContain("exa mple.com/path");
+    expect(hintFor("broken-ipv6")).toContain("[bad]/path");
+    expect(hintFor("control")).toContain("\\x1B");
+    expect(hintFor("control")).toContain("\\x2028");
+    expect(hintFor("space-username")).toContain("https://***@exa mple.com/path");
+    expect(hintFor("leading-authority-space")).toContain("exa mple.com/path");
   });
 });
 

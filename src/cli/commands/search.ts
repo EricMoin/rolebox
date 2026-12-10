@@ -1,6 +1,8 @@
 import { defineCommand } from "citty";
 import { loadConfig } from "../config.ts";
-import { fetchRegistryManifest, escapeForDisplay } from "../registry-client.ts";
+import { fetchRegistryManifest } from "../registry-client.ts";
+import { escapeErrorForDisplay, escapeForDisplay } from "../display-safety.ts";
+import { formatRoleSpec } from "../role-spec.ts";
 import { effectiveRegistries } from "../sources.ts";
 import type { RegistryManifest } from "../types.ts";
 
@@ -18,8 +20,8 @@ export async function search(
     const names = registryFilter.split(",").map((n) => n.trim()).filter((n) => n !== "");
     for (const name of names) {
       if (!allSources.some((r) => r.name === name)) {
-        const configured = allSources.map((r) => r.name).join(", ") || "(none)";
-        throw new Error(`Registry '${name}' not found. Configured sources: ${configured}`);
+        const configured = allSources.map((r) => escapeForDisplay(r.name)).join(", ") || "(none)";
+        throw new Error(`Registry '${escapeForDisplay(name)}' not found. Configured sources: ${configured}`);
       }
     }
     sources = allSources.filter((r) => names.includes(r.name));
@@ -38,7 +40,7 @@ export async function search(
     } catch (err) {
       failed.push(registry.name);
       console.warn(
-        `Warning: could not fetch registry "${registry.name}": ${(err as Error).message}`,
+        `Warning: could not fetch registry "${escapeForDisplay(registry.name)}": ${escapeErrorForDisplay(err)}`,
       );
       continue;
     }
@@ -61,7 +63,7 @@ export async function search(
     if (filtered.length === 0) continue;
 
     foundAny = true;
-    console.log(`Results from ${registry.name}:`);
+    console.log(`Results from ${escapeForDisplay(registry.name)}:`);
     for (const [roleId, info] of filtered) {
       displayed.add(roleId);
       const padded = escapeForDisplay(roleId).padEnd(24);
@@ -73,8 +75,9 @@ export async function search(
   // unprefixed `rolebox install <role>` — name the candidates.
   for (const [roleId, names] of publishers) {
     if (names.length < 2 || !displayed.has(roleId)) continue;
+    const example = formatRoleSpec({ registry: names[0]!, roleId });
     console.log(
-      `Note: '${roleId}' is published by ${names.length} sources (${names.join(", ")}) — choose one with 'rolebox install ${names[0]}:${roleId}'.`,
+      `Note: '${escapeForDisplay(roleId)}' is published by ${names.length} sources (${names.map(escapeForDisplay).join(", ")}) — choose one with 'rolebox install ${escapeForDisplay(example)}'.`,
     );
   }
 
@@ -85,7 +88,9 @@ export async function search(
       );
     }
     if (normalizedQuery) {
-      console.log(`No roles matching '${normalizedQuery}'. Try a different search term.`);
+      console.log(
+        `No roles matching '${escapeForDisplay(normalizedQuery)}'. Try a different search term.`,
+      );
     } else {
       console.log("No roles found in any registry.");
     }

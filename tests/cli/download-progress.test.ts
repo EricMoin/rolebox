@@ -242,3 +242,66 @@ describe("failure rendering", () => {
     expect(joined).not.toContain("retrying");
   });
 });
+
+
+// ── H4: progress output escaping ─────────────────────────────────
+
+describe("progress display escaping", () => {
+  it("escapes hostile detail text in phase start/complete/update lines", () => {
+    const { chunks, progress } = makeHarness(true, { NO_COLOR: "1" });
+    progress.phaseStart("downloading", "asset\u001b[31m\nforged");
+    progress.update({ received: 1, total: 10 });
+    progress.phaseComplete("downloading", "done\u0007line");
+    const output = chunks.join("");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).toContain("asset\\x1B[31m\\x0Aforged");
+    expect(output).toContain("done\\x07line");
+    // The injected newline must not create a second output line.
+    const firstLine = chunks[0]!;
+    expect(firstLine.trimEnd().split("\n").filter(Boolean)).toHaveLength(1);
+  });
+
+  it("escapes asset and reason in phaseFail lines including quiet mode", () => {
+    const chunks: string[] = [];
+    const progress = new DownloadProgress({
+      write: (s) => chunks.push(s),
+      now: () => 0,
+      isTTY: true,
+      quiet: true,
+      env: { NO_COLOR: "1" },
+    });
+    progress.phaseFail("downloading", failure({
+      asset: "role\u001b[31m@1\n2",
+      reason: "remote\u0007reason\u001b[0m\nline",
+      attempt: 2,
+      maxAttempts: 2,
+    }));
+    const output = chunks.join("");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("1\n2");
+    expect(output).toContain("role\\x1B[31m@1\\x0A2");
+    expect(output).toContain("remote\\x07reason\\x1B[0m\\x0Aline");
+    expect(output.trimEnd().split("\n")).toHaveLength(1);
+  });
+
+  it("escapes verbose phase detail and failure reason", () => {
+    const chunks: string[] = [];
+    const progress = new DownloadProgress({
+      write: (s) => chunks.push(s),
+      now: () => 0,
+      isTTY: false,
+      verbose: true,
+      env: {},
+    });
+    progress.phaseStart("resolving", "detail\u001b");
+    progress.phaseComplete("resolving", "ok\u001b");
+    progress.phaseFail("verifying", failure({ reason: "bad\u001b" }));
+    const output = chunks.join("");
+    expect(output).not.toContain("\u001b");
+    expect(output).toContain("detail\\x1B");
+    expect(output).toContain("ok\\x1B");
+    expect(output).toContain("bad\\x1B");
+  });
+});

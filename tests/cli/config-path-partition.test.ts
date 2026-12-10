@@ -36,10 +36,14 @@ const WINDOWS_ENTRIES: RoleModelEntry[] = [
 // `runNonInteractive` can be driven with the same Windows-shaped entries a
 // win32 `scanRoleModels` would produce. Mirrors the seam at
 // tests/cli/commands/sync.test.ts:53. `--isolate` keeps this process-local.
-vi.doMock("../../src/cli/role-models", () => ({
-  scanRoleModels: (roleDir: string) =>
-    roleDir === WIN_ROLE_DIR ? WINDOWS_ENTRIES : [],
-}));
+vi.doMock("../../src/cli/role-models", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/cli/role-models.ts")>();
+  return {
+    ...actual,
+    scanRoleModels: (roleDir: string) =>
+      roleDir === WIN_ROLE_DIR ? WINDOWS_ENTRIES : [],
+  };
+});
 
 // Import AFTER mock.module registration (same pattern as
 // tests/platform/adapters/pi/session/rc-c-sidecar-reread.test.ts:62-64).

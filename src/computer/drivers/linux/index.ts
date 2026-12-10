@@ -21,7 +21,19 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../../../platform/system/types.ts";
-import { BACKGROUND_FAILURE_MARKER, backgroundRefusal, isComputerPlan, shellQuote, usableWindowId } from "../shared.ts";
+import {
+  BACKGROUND_FAILURE_MARKER,
+  SCREENSHOT_STALE_MARKER,
+  backgroundRefusal,
+  isComputerPlan,
+  normalizeClickInput,
+  normalizeDragInput,
+  normalizeMoveInput,
+  normalizeScrollInput,
+  shellQuote,
+  usableWindowId,
+  validateComputerInputRequest,
+} from "../shared.ts";
 import { linuxDisplayScript, linuxGeometryJson, linuxGeometryScript, linuxTargetRefusal } from "./geometry.ts";
 import {
   LINUX_BACKGROUND_CAPTURE_SCRIPT, LINUX_CAPTURE_GUARD_SCRIPT, LINUX_CAPTURE_SCRIPT, LINUX_DRAG_SCRIPT, LINUX_FOCUS_CHECK_SCRIPT,
@@ -187,28 +199,25 @@ function operationPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       };
     }
     case "scroll": {
-      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
-      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
-      const buttons = { up: 4, down: 5, left: 6, right: 7 };
-      const button = buttons[request.direction];
-      if (button === undefined) return "scroll direction must be up, down, left or right.";
+      const normalized = normalizeScrollInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { direction, amount, point } = normalized.value;
+      const buttons = { up: 4, down: 5, left: 6, right: 7 } as const;
       const argv = [XDOTOOL];
-      if (request.x !== undefined && request.y !== undefined) {
-        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
-        argv.push("mousemove", "--sync", "--", String(Math.round(request.x)), String(Math.round(request.y)));
+      if (point !== null) {
+        argv.push("mousemove", "--sync", "--", String(point.x), String(point.y));
       }
-      argv.push("click", "--repeat", String(request.amount), "--delay", "20", String(button));
+      argv.push("click", "--repeat", String(amount), "--delay", "20", String(buttons[direction]));
       return { argv, windowsVerbatimArguments: false, requires: [XDOTOOL], driver: "xdotool" };
     }
     case "drag": {
-      const points = [request.fromX, request.fromY, request.toX, request.toY];
-      if (!points.every(Number.isFinite)) return "drag coordinates must be finite numbers.";
-      if (!Number.isInteger(request.durationMs) || request.durationMs < 100 || request.durationMs > 5000) return "drag duration must be an integer from 100 to 5000 milliseconds.";
-      const [fromX, fromY, toX, toY] = points.map(Math.round);
-      const steps = Math.min(100, Math.ceil(request.durationMs / 20));
+      const normalized = normalizeDragInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { fromX, fromY, toX, toY, durationMs } = normalized.value;
+      const steps = Math.min(100, Math.ceil(durationMs / 20));
       const movement: string[] = [];
       for (let step = 1; step <= steps; step++) {
-        movement.push("sleep", String(request.durationMs / steps / 1000), "mousemove", "--", String(Math.round(fromX + (toX - fromX) * step / steps)), String(Math.round(fromY + (toY - fromY) * step / steps)));
+        movement.push("sleep", String(durationMs / steps / 1000), "mousemove", "--", String(Math.round(fromX + (toX - fromX) * step / steps)), String(Math.round(fromY + (toY - fromY) * step / steps)));
       }
       const script = [
         "set -e",
@@ -238,24 +247,22 @@ function operationPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       };
     }
     case "click": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
+      const normalized = normalizeClickInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { x, y, clicks, button } = normalized.value;
       const argv = [XDOTOOL, "mousemove", "--sync", "--"];
       argv.push(String(x), String(y), "click");
-      if (request.clicks === 2) argv.push("--repeat", "2", "--delay", "100");
-      argv.push(String(BUTTONS[request.button]));
+      if (clicks === 2) argv.push("--repeat", "2", "--delay", "100");
+      argv.push(String(BUTTONS[button]));
       return { argv, windowsVerbatimArguments: false, requires: [XDOTOOL], driver: "xdotool" };
     }
     case "move": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "pointer coordinates must be finite numbers.";
-      const argv = [XDOTOOL, "mousemove", "--sync", "--", String(x), String(y)];
+      const normalized = normalizeMoveInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const argv = [XDOTOOL, "mousemove", "--sync", "--", String(normalized.value.x), String(normalized.value.y)];
       return { argv, windowsVerbatimArguments: false, requires: [XDOTOOL], driver: "xdotool" };
     }
     case "type": {
-      if (request.text.length === 0) return "computer_type needs non-empty text.";
       const argv = [XDOTOOL, "type"];
       argv.push("--delay", "12", "--", request.text);
       return { argv, windowsVerbatimArguments: false, requires: [XDOTOOL], driver: "xdotool" };
@@ -285,7 +292,6 @@ function backgroundInputPlan(
   let plan: ComputerPlan;
   switch (request.action) {
     case "type":
-      if (request.text.length === 0) return "computer_type needs non-empty text.";
       plan = {
         argv: [XDOTOOL, "type", "--window", String(request.windowId), "--delay", "12", "--", request.text],
         windowsVerbatimArguments: false,
@@ -305,16 +311,14 @@ function backgroundInputPlan(
       break;
     }
     case "scroll": {
-      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
-      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
-      if (request.x !== undefined || request.y !== undefined) {
+      const normalized = normalizeScrollInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      if (normalized.value.point !== null) {
         return backgroundRefusal('Linux X11 background scroll cannot move the shared pointer to x,y; omit x/y, use an isolated Xvfb virtual display, or pass delivery="auto".');
       }
-      const buttons = { up: 4, down: 5, left: 6, right: 7 };
-      const button = buttons[request.direction];
-      if (button === undefined) return "scroll direction must be up, down, left or right.";
+      const buttons = { up: 4, down: 5, left: 6, right: 7 } as const;
       plan = {
-        argv: [XDOTOOL, "click", "--window", String(request.windowId), "--repeat", String(request.amount), "--delay", "20", String(button)],
+        argv: [XDOTOOL, "click", "--window", String(request.windowId), "--repeat", String(normalized.value.amount), "--delay", "20", String(buttons[normalized.value.direction])],
         windowsVerbatimArguments: false,
         requires: [XDOTOOL],
         driver: "xdotool",
@@ -336,7 +340,7 @@ function backgroundInputPlan(
   ].join("\n");
   return {
     ...plan,
-    inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE",
+    inputGuardFailureMarker: SCREENSHOT_STALE_MARKER,
     argv: [SH, "-c", script, "rolebox-computer", ...plan.argv],
     script,
     requires: [...new Set([SH, XDOTOOL, ...plan.requires, "xrandr", "awk"])],
@@ -348,6 +352,8 @@ function inputPlan(request: ComputerInputRequest, env: NodeJS.ProcessEnv): Compu
   if (wayland !== null) return wayland;
   const windowId = request.action !== "focus" && "windowId" in request ? request.windowId : undefined;
   if (windowId !== undefined && !usableWindowId(windowId)) return "a window id must be a positive whole number.";
+  const commonRefusal = validateComputerInputRequest(request);
+  if (commonRefusal !== undefined) return commonRefusal;
   if (request.action !== "windows" && request.action !== "displays" && request.action !== "focus" && request.delivery === "background") {
     return backgroundInputPlan(request, env);
   }
@@ -369,7 +375,7 @@ function inputPlan(request: ComputerInputRequest, env: NodeJS.ProcessEnv): Compu
   ].join("\n");
   return {
     ...plan,
-    ...(guard === undefined ? {} : { inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE" }),
+    ...(guard === undefined ? {} : { inputGuardFailureMarker: SCREENSHOT_STALE_MARKER }),
     argv: [SH, "-c", script, "rolebox-computer", ...plan.argv],
     script,
     requires: [...new Set([SH, XDOTOOL, ...plan.requires, ...(guard === undefined ? [] : ["xrandr", "awk"])])],

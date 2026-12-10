@@ -13,13 +13,22 @@
  * Nothing here throws: an I/O failure becomes an error result.
  */
 
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { hasPngSignature, readPngSize } from "../computer/png.ts";
 import type { ToolAttachment, ToolResult } from "../platform/types.ts";
 import { browseErrorResult, browseMetadata, type BrowseResultContext } from "./results.ts";
 import { browseError, isBrowseError, type ScreenshotResult } from "./types.ts";
 import { checkedArtifactPath } from "./artifact-path.ts";
+import {
+  CAPTURE_ATTACHMENT_LIMIT_BYTES,
+  CAPTURE_ATTACHMENT_LIMIT_MIB,
+  InsecureCaptureFileError,
+  buildFileAttachment,
+  captureTimestamp as formatCaptureTimestamp,
+  createCaptureSequence,
+  ensurePrivateDirectory,
+  writePrivateFile,
+} from "../utils/capture-artifacts.ts";
 
 /** The worktree-relative directory browse captures are written under. */
 export const BROWSE_CAPTURE_DIRECTORY = join(".rolebox", "browse");
@@ -28,18 +37,13 @@ export const BROWSE_CAPTURE_DIRECTORY = join(".rolebox", "browse");
 export const BROWSE_DOWNLOAD_DIRECTORY = join(".rolebox", "browse", "downloads");
 
 /** The largest attachment this family will build (32 MiB, as in computer-use). */
-export const BROWSE_ATTACHMENT_LIMIT_BYTES = 32 * 1024 * 1024;
+export const BROWSE_ATTACHMENT_LIMIT_BYTES = CAPTURE_ATTACHMENT_LIMIT_BYTES;
 
-/** Owner-only: a page capture is no more public than the page it shows. */
-const DIRECTORY_MODE = 0o700;
-const FILE_MODE = 0o600;
-
-let sequence = 0;
+const nextSequence = createCaptureSequence();
 
 /** The next capture number for this process, so two captures cannot collide. */
 export function nextBrowseCaptureSequence(): number {
-  sequence += 1;
-  return sequence;
+  return nextSequence();
 }
 
 /** The directory captures are written to, under a worktree. */
@@ -54,7 +58,7 @@ export function browseDownloadsDirectory(worktree: string): string {
 
 /** A filesystem-safe UTC stamp: `20261025T012805123Z`. */
 export function browseCaptureTimestamp(date: Date): string {
-  return date.toISOString().replace(/[-:]/g, "").replace(".", "");
+  return formatCaptureTimestamp(date);
 }
 
 /** The file extension for a screenshot mime type. */
@@ -75,24 +79,14 @@ export function browseCaptureFilePath(
 
 /** Create (or tighten) the capture directory before writing into it. */
 export function ensureBrowseDirectory(directory: string, worktree: string): void {
-  checkedArtifactPath(worktree, directory);
-  mkdirSync(directory, { recursive: true, mode: DIRECTORY_MODE });
-  checkedArtifactPath(worktree, directory);
-  try {
-    chmodSync(directory, DIRECTORY_MODE);
-  } catch {
-    // Windows has no POSIX mode bits; the inherited ACL still applies.
-  }
+  ensurePrivateDirectory(directory, {
+    validate: () => { checkedArtifactPath(worktree, directory); },
+  });
 }
 
 /** Build the canonical file attachment for one screenshot. */
 export function buildBrowseAttachment(bytes: Uint8Array, mime: string, filename: string): ToolAttachment {
-  return {
-    type: "file",
-    mime,
-    url: `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`,
-    filename,
-  };
+  return buildFileAttachment(bytes, mime, filename);
 }
 
 /**
@@ -119,7 +113,7 @@ export function browseScreenshotResult(input: {
   if (bytes.byteLength > BROWSE_ATTACHMENT_LIMIT_BYTES) {
     return browseErrorResult(context, browseError(
       "too_large",
-      `the screenshot is ${bytes.byteLength} bytes, over the 32 MiB attachment limit`,
+      `the screenshot is ${bytes.byteLength} bytes, over the ${CAPTURE_ATTACHMENT_LIMIT_MIB} MiB attachment limit`,
       "Capture a smaller region or use a lower-quality JPEG.",
     ));
   }
@@ -136,22 +130,18 @@ export function browseScreenshotResult(input: {
     path = input.path ?? browseCaptureFilePath(worktree, screenshot.mime);
     checkedArtifactPath(worktree, path);
     ensureBrowseDirectory(browseCaptureDirectory(worktree), worktree);
-    mkdirSync(dirname(path), { recursive: true, mode: DIRECTORY_MODE });
-    checkedArtifactPath(worktree, path);
-    const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), FILE_MODE);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.nlink !== 1) {
-        throw browseError("invalid_arguments", "the screenshot destination is not a private regular file", "Choose a new file path.");
-      }
-      checkedArtifactPath(worktree, path);
-      if (process.platform !== "win32") fchmodSync(fd, FILE_MODE);
-      ftruncateSync(fd, 0);
-      writeFileSync(fd, bytes);
-    } finally {
-      closeSync(fd);
-    }
+    writePrivateFile(path, bytes, {
+      createParent: true,
+      validate: () => { checkedArtifactPath(worktree, path); },
+    });
   } catch (error) {
+    if (error instanceof InsecureCaptureFileError) {
+      return browseErrorResult(context, browseError(
+        "invalid_arguments",
+        error.message,
+        "Choose a new file path.",
+      ));
+    }
     if (isBrowseError(error)) return browseErrorResult(context, error);
     const message = error instanceof Error ? error.message : String(error);
     return browseErrorResult(context, browseError(

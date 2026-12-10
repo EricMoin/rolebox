@@ -182,6 +182,12 @@ interface FakeContext {
    * the host declares the `options` parameter the entry checks for.
    */
   subscribeSignal?: AbortSignal;
+  /** True once the host iterator's `return()` begins. */
+  returnStarted: boolean;
+  /** True after the host iterator's `return()` settles successfully. */
+  returnSettled: boolean;
+  /** The declared arity of the fake event subscription function. */
+  subscribeArity: number;
 }
 
 function registration(onDispose: () => void): Registration {
@@ -198,7 +204,12 @@ function registration(onDispose: () => void): Registration {
  * `Plugin.Context` exactly once, at the `as unknown as` below, because the fake
  * only carries the domains this entry touches.
  */
-function makeContext(options: { failToolTransform?: boolean; failEventSubscribe?: boolean } = {}): {
+function makeContext(options: {
+  failToolTransform?: boolean;
+  failEventSubscribe?: boolean;
+  returnRejects?: boolean;
+  returnGate?: Promise<void>;
+} = {}): {
   ctx: Opencode2Plugin.Context;
   fake: FakeContext;
 } {
@@ -212,6 +223,9 @@ function makeContext(options: { failToolTransform?: boolean; failEventSubscribe?
     sessionCreateCalls: [],
     disposed: 0,
     pushEvent: () => {},
+    returnStarted: false,
+    returnSettled: false,
+    subscribeArity: -1,
   };
   let push: ((event: unknown) => void) | undefined;
   const queue: unknown[] = [];
@@ -281,15 +295,10 @@ function makeContext(options: { failToolTransform?: boolean; failEventSubscribe?
     return registration(() => { fake.disposed += 1; });
   };
 
-  const subscribe = ((
-    // 1-arity ON PURPOSE: the entry passes its AbortSignal only when
-    // `subscribe.length > 0` (src/entries/opencode2.ts:676-678), so the fake
-    // has to declare the parameter to see the signal the relay registers on.
-    subscribeOptions?: { signal?: AbortSignal },
-  ) => {
+  const subscribe = ((...args: [{ signal?: AbortSignal }?]) => {
     fake.calls.push("event.subscribe");
     if (options.failEventSubscribe) throw new Error("event.subscribe rejected by the host");
-    fake.subscribeSignal = subscribeOptions?.signal;
+    fake.subscribeSignal = args[0]?.signal;
     return {
       [Symbol.asyncIterator]() {
         return {
@@ -298,13 +307,20 @@ function makeContext(options: { failToolTransform?: boolean; failEventSubscribe?
             const value = await new Promise<unknown>((resolve) => waiters.push(resolve));
             return { done: false, value };
           },
-          async return(): Promise<IteratorResult<unknown>> {
-            return { done: true, value: undefined };
-          },
         };
+      },
+      async return(): Promise<IteratorResult<unknown>> {
+        fake.returnStarted = true;
+        if (options.returnGate !== undefined) await options.returnGate;
+        if (options.returnRejects) throw new Error("iterator return rejected");
+        fake.returnSettled = true;
+        return { done: true, value: undefined };
       },
     };
   }) as unknown as Opencode2Plugin.Context["event"]["subscribe"];
+  // A REST parameter gives the real host arity 0: the old probe compared
+  // `subscribe.length`, so a zero-arity host lost its options and its signal.
+  fake.subscribeArity = subscribe.length;
 
   push = (event: unknown) => {
     const waiter = waiters.shift();
@@ -523,7 +539,12 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
-function makeContextInTmp(options: { failToolTransform?: boolean; failEventSubscribe?: boolean } = {}) {
+function makeContextInTmp(options: {
+  failToolTransform?: boolean;
+  failEventSubscribe?: boolean;
+  returnRejects?: boolean;
+  returnGate?: Promise<void>;
+} = {}) {
   const built = makeContext(options);
   (built.ctx as unknown as { location: { directory: string } }).location.directory = tmpDir;
   return built;
@@ -1270,6 +1291,91 @@ describe("opencode v2 entry — setup wiring", () => {
     // one instead of holding a listener and a pending resolver for the
     // plugin's whole lifetime.
     expect(getEventListeners(signal, "abort").length).toBe(0);
+  });
+
+  it("passes the abort options to a zero-arity host subscribe", async () => {
+    const { deps } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+    expect(fake.subscribeArity).toBe(0);
+    expect(fake.subscribeSignal).toBeInstanceOf(AbortSignal);
+    await cleanup();
+  });
+
+  it("isolates one throwing handler and keeps relaying later events", async () => {
+    const { deps, calls, afterOutputs } = makeDeps(role);
+    const handlers = makeHandlers(calls, afterOutputs);
+    const isolated: Opencode2EntryDeps = {
+      ...deps,
+      createHooks: (async () => ({
+        ...handlers,
+        event: async (input: { event: { type: string } }) => {
+          calls.push(`event:${input.event.type}`);
+          if (calls.filter(call => call.startsWith("event:")).length === 1) {
+            throw new Error("handler rejected one event");
+          }
+        },
+      })) as unknown as Opencode2EntryDeps["createHooks"],
+    };
+    const { ctx, fake } = makeContextInTmp();
+    const cleanup = await runSetup(createOpencode2Plugin(isolated).setup, ctx);
+    fake.pushEvent({ type: "session.status", data: { sessionID: "ses_1", status: "busy" } });
+    fake.pushEvent({ type: "session.status", data: { sessionID: "ses_1", status: "idle" } });
+    for (let i = 0; i < 100 && calls.filter(call => call.startsWith("event:")).length < 2; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(calls.filter(call => call.startsWith("event:"))).toHaveLength(2);
+    await cleanup();
+  });
+
+  it("awaits the host iterator return during cleanup", async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { deps } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp({ returnGate: gate });
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+    const cleaning = cleanup();
+    for (let i = 0; i < 100 && !fake.returnStarted; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    expect(fake.returnStarted).toBe(true);
+    expect(fake.returnSettled).toBe(false);
+    release?.();
+    await cleaning;
+    expect(fake.returnSettled).toBe(true);
+  });
+
+  it("contains a rejecting iterator return and makes cleanup idempotent", async () => {
+    const { deps, calls } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp({ returnRejects: true });
+    const cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+    await expect(cleanup()).resolves.toBeUndefined();
+    const disposed = fake.disposed;
+    await cleanup();
+    expect(fake.disposed).toBe(disposed);
+    expect(calls.filter(call => call === "handlers.dispose")).toHaveLength(1);
+  });
+
+  it("rejects malformed present handlers but accepts absent optional hooks", async () => {
+    const { deps } = makeDeps(role);
+    const malformed: Opencode2EntryDeps = {
+      ...deps,
+      createHooks: (async () => ({ tool: {}, event: "not a function" })) as unknown as Opencode2EntryDeps["createHooks"],
+    };
+    const { ctx } = makeContextInTmp();
+    await expect(createOpencode2Plugin(malformed).setup(ctx)).rejects.toThrow(
+      "rolebox hook handler event is not a function",
+    );
+  });
+
+  it("routes cleanup flush through the public composition API", async () => {
+    const source = readFileSync(path.join(import.meta.dirname, "../../../src/entries/opencode2.ts"), "utf-8");
+    expect(source).toContain("flushRoleboxStateSync");
+    expect(source).not.toMatch(/hookState\.(?:loopManagerMap|loopStoreMap|managerMap)/);
+    expect(source).not.toContain("as unknown as");
+    expect(source).not.toContain("as never");
+    const composition = await import("../../../src/core/composition.ts");
+    expect(typeof composition.flushRoleboxStateSync).toBe("function");
   });
 
   it("contains a failing registration instead of taking the host down", async () => {

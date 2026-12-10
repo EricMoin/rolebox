@@ -9,6 +9,7 @@
 
 import type { Template, InitConfig } from "./types.ts";
 import { skillsReadme, functionsReadme, referencesReadme } from "./shared-readme.ts";
+import { dumpRoleYaml } from "./role-yaml.ts";
 
 export const standardTemplate: Template = {
   type: 'standard',
@@ -19,21 +20,7 @@ export const standardTemplate: Template = {
   files: [
     {
       relativePath: 'role.yaml',
-      content: (config: InitConfig) => {
-        const lines = [
-          `name: ${config.name}`,
-          `description: ${config.description}`,
-          `prompt_file: PROMPT.md`,
-          `skills: []`,
-          `functions:`,
-          `  - plan`,
-          `  - execute`,
-        ];
-        if (config.model) lines.push(`model: ${config.model}`);
-        if (config.temperature !== undefined)
-          lines.push(`temperature: ${config.temperature}`);
-        return lines.join('\n') + '\n';
-      },
+      content: (config: InitConfig) => dumpRoleYaml(config, 'standard'),
     },
     {
       relativePath: 'PROMPT.md',

@@ -11,7 +11,7 @@ import {
   opencodeSessionStatusState,
 } from "../platform/adapters/opencode/graph-host.ts";
 import { graphStoreRoot } from "../graph/store/schema.ts";
-import { getDataDir } from "../cli/paths.ts";
+import { roleboxDataDir } from "../platform/paths.ts";
 export { loopManagerMap, activeLoopManager } from "../core/composition.js";
 import { roleFunctionsMap } from "../resolver/registry.ts";
 export { roleFunctionsMap } from "../resolver/registry.ts";
@@ -88,7 +88,7 @@ const RoleboxPlugin: Plugin = async (ctx: PluginInput) => {
   try {
     graphHost = OpencodeGraphHost.open({
       workspaceDir: ctx.directory,
-      storeRoot: graphStoreRoot(getDataDir(), ctx.directory),
+      storeRoot: graphStoreRoot(roleboxDataDir(), ctx.directory),
       session: opencodeGraphSessionPort(sessionAdapter),
       workerTools,
       notifyClient: sessionAdapter,

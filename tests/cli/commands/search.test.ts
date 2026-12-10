@@ -74,12 +74,6 @@ beforeEach(() => {
 
   vi.doMock("../../../src/cli/registry-client", () => ({
     fetchRegistryManifest: mockFetchManifest,
-    // The real helper the command prints through; the stub mirrors it so the
-    // assertions see the same output the shipped code produces.
-    escapeForDisplay: (value: unknown) =>
-      String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) =>
-        `\\x${ch.codePointAt(0)!.toString(16).padStart(2, "0").toUpperCase()}`,
-      ),
   }));
 
   mockFetchManifest.mockImplementation(async () => sampleManifest);
@@ -376,3 +370,139 @@ describe("search source selection", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+
+// ── H4: display escaping in search output ─────────────────────────
+
+describe("search display safety", () => {
+  function writeHostileConfig(): void {
+    const configDir = join(tmpConfigDir, "rolebox");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      join(configDir, "config.yaml"),
+      dump({
+        registries: [
+          { name: "evil\u001b[31mreg", url: "https://github.com/example/evil", default: true },
+          { name: "other\u2028reg", url: "https://github.com/example/other" },
+        ],
+      }),
+      "utf-8",
+    );
+  }
+
+  it("escapes manifest, registry and note fields", async () => {
+    writeHostileConfig();
+    mockFetchManifest.mockResolvedValue({
+      ...sampleManifest,
+      name: "manifest\u001b",
+      roles: {
+        "role\u001b[31m": {
+          version: "1\u0007.0",
+          description: "line1\nline2\u001b",
+          tags: ["tag"],
+        },
+      },
+    });
+    const { search } = await importSearch();
+    const c = captureOutput(() => search(undefined, true));
+    await c.run();
+    const output = [...c.logs, ...c.warnings].join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("line1\nline2");
+    expect(output).toContain("role\\x1B[31m");
+    expect(output).toContain("1\\x07.0");
+    expect(output).toContain("line1\\x0Aline2\\x1B");
+    expect(output).toContain("evil\\x1B[31mreg");
+    expect(output).toContain("other\\x2028reg");
+    expect(output).toContain("rolebox install");
+    expect(output).toContain("\\x2028reg");
+  });
+
+  it("redacts URL-shaped --registry filters and keeps the diagnostic reason", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    for (const filter of [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a\u001b\u2028",
+    ]) {
+      mockFetchManifest.mockClear();
+      const { search } = await importSearch();
+      let error: unknown;
+      try {
+        await search(undefined, false, filter);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, filter).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), filter).toBe(false);
+      expect(message, filter).not.toContain("EXAMPLE_USER");
+      expect(message, filter).not.toContain("EXAMPLE_SECRET");
+      expect(message, filter).toContain("Registry 'https://***@");
+      expect(message, filter).toContain("not found. Configured sources: oh-my-role");
+      expect(mockFetchManifest, filter).not.toHaveBeenCalled();
+    }
+  });
+
+  it("redacts malformed URL filters and split credential fragments", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    const filters: Array<{ filter: string; host: string; https: boolean }> = [
+      {
+        filter: "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a\u001b\u2029",
+        host: "exa mple.com/a",
+        https: true,
+      },
+      {
+        filter: "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+        host: "host/a",
+        https: true,
+      },
+      {
+        filter: "https:\\\\EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+        host: "host/a",
+        https: true,
+      },
+      {
+        filter: "EXAMPLE_USER:EXAMPLE_SECRET@host/a",
+        host: "host/a",
+        https: false,
+      },
+    ];
+    for (const { filter, host, https } of filters) {
+      mockFetchManifest.mockClear();
+      const { search } = await importSearch();
+      let error: unknown;
+      try {
+        await search(undefined, false, filter);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, filter).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      const stack = String((error as Error).stack ?? "");
+      expect(RAW_CONTROL_RE.test(message), filter).toBe(false);
+      expect(RAW_CONTROL_RE.test(stack), filter).toBe(false);
+      expect(message, filter).not.toContain("EXAMPLE_USER");
+      expect(message, filter).not.toContain("EXAMPLE_SECRET");
+      expect(stack, filter).not.toContain("EXAMPLE_USER");
+      expect(stack, filter).not.toContain("EXAMPLE_SECRET");
+      expect(message, filter).toContain("***@");
+      expect(message, filter).toContain(host);
+      expect(message, filter).toContain("not found. Configured sources: oh-my-role");
+      if (https) expect(message, filter).toContain("Registry 'https");
+      expect(mockFetchManifest, filter).not.toHaveBeenCalled();
+    }
+  });
+
+  it("escapes a fetch error and the normalized query", async () => {
+    mockFetchManifest.mockRejectedValue(new Error("upstream\u001b[31m\nfailure"));
+    const { search } = await importSearch();
+    const c = captureOutput(() => search("No\u001bMatch\nHere", true));
+    await c.run();
+    const output = [...c.logs, ...c.warnings].join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("upstream\u001b");
+    expect(output).toContain("upstream\\x1B[31m\\x0Afailure");
+    expect(output).toContain("no\\x1Bmatch\\x0Ahere");
+  });
+});

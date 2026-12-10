@@ -1,5 +1,6 @@
 import { bold, dim, red, green, cyan, yellow, border, white, stripAnsi } from "../../format.ts";
 import type { MonitorSnapshot, TaskSnapshot } from "../monitor/monitor-reader.ts";
+import { computeSnapshotHealth } from "../../../platform/state/health.ts";
 import { formatDuration, truncate, statusGlyph, statusColor, statusCell, contentWidth, isNarrow } from "../monitor/monitor-helpers.ts";
 
 // ── Layout helper ──────────────────────────────────────────────────
@@ -210,12 +211,8 @@ export function renderTasks(
 }
 
 export function computeHealthState(snapshot: MonitorSnapshot): { state: string; color: (s: string) => string } {
-  const ds = snapshot.dispatchSummary;
-  const hasError = ds.error > 0 || snapshot.loops.some((l) => l.phase === "error") || snapshot.tasks.some((t) => t.status === "error");
-  if (hasError) return { state: "ERROR", color: red };
-
-  const hasActive = ds.running > 0 || ds.pending > 0 || snapshot.loops.length > 0 || snapshot.activeFunctions.length > 0 || snapshot.graphSessions.some((g) => g.status === "active");
-  if (hasActive) return { state: "ACTIVE", color: green };
-
-  return { state: "IDLE", color: yellow };
+  const state = computeSnapshotHealth(snapshot);
+  if (state === "ERROR") return { state, color: red };
+  if (state === "ACTIVE") return { state, color: green };
+  return { state, color: yellow };
 }

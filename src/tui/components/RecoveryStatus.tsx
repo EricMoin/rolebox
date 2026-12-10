@@ -17,7 +17,7 @@ import {
 import { SIDEBAR_WIDTH, INDENT, VALUE_BUDGET, valueBudget } from "../layout.ts";
 import type {
   MonitorSnapshot,
-} from "../../cli/commands/monitor/monitor-reader.ts";
+} from "../../platform/state/types.ts";
 
 // ── Render: recovery status panel ───────────────────────────────────
 

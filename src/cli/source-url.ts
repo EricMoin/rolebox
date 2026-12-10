@@ -1,4 +1,5 @@
 import { DEFAULT_GIT_BRANCH } from "../constants.ts";
+import { escapeForDisplay, formatUrlForDisplay, sanitizeTextForDisplay } from "./display-safety.ts";
 
 /**
  * Role source URLs: the single owner of "which hosting backend does this URL
@@ -64,7 +65,7 @@ interface SourceTarget {
 }
 
 function invalidUrl(url: string, reason: string): Error {
-  return new Error(`invalid registry URL "${url}": ${reason}`);
+  return new Error(`invalid registry URL "${formatUrlForDisplay(url)}": ${escapeForDisplay(reason)}`);
 }
 
 /**
@@ -74,7 +75,7 @@ function invalidUrl(url: string, reason: string): Error {
  */
 function unrecognizedSource(url: string): Error {
   return new Error(
-    `unrecognized source URL "${url}": expected a GitHub or GitLab project URL, or a registry.yaml URL (for example https://host/path/registry.yaml)`,
+    `unrecognized source URL "${formatUrlForDisplay(url)}": expected a GitHub or GitLab project URL, or a registry.yaml URL (for example https://host/path/registry.yaml)`,
   );
 }
 
@@ -192,7 +193,7 @@ function toHttpUrl(value: string): URL | undefined {
 export function parseRegistryUrl(url: string): ParsedRegistryUrl {
   if (typeof url !== "string" || url.trim() === "") {
     throw new Error(
-      `invalid registry URL "${url}": expected a non-empty http(s) URL or git@host:owner/repo`,
+      `invalid registry URL "${escapeForDisplay(url)}": expected a non-empty http(s) URL or git@host:owner/repo`,
     );
   }
 
@@ -296,7 +297,9 @@ export function archiveUrlCandidates(
     // manifest — and can be recorded in the lock file.
     if (version.trim() === "") {
       throw new Error(
-        `a version is required to use the versionless archive ${versionless}: the archive name carries no version`,
+        sanitizeTextForDisplay(
+          `a version is required to use the versionless archive ${versionless}: the archive name carries no version`,
+        ),
       );
     }
     return [`${base}/roles/${encodedRole}@${encodeURIComponent(version)}.tar.gz`, versionless];
@@ -353,7 +356,7 @@ function resolveArchiveUrl(archivePath: string, manifestUrl: string): string {
 
   if (resolved.origin !== manifest.origin) {
     throw new Error(
-      `refusing archive path "${archivePath}": a manifest-declared archive must stay on the manifest's own origin (${manifest.origin})`,
+      `refusing archive path "${formatUrlForDisplay(archivePath)}": a manifest-declared archive must stay on the manifest's own origin (${formatUrlForDisplay(manifest.origin)})`,
     );
   }
   return resolved.toString();

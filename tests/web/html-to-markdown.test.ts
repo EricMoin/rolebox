@@ -200,3 +200,36 @@ describe("convertHtmlToMarkdown", () => {
   });
 });
 
+
+
+describe("convertHtmlToMarkdown byte limits (M8)", () => {
+  let convert: (html: string, url?: string) => string;
+  beforeAll(async () => {
+    const mod = await import("../../src/web/html-to-markdown.ts");
+    convert = mod.convertHtmlToMarkdown;
+  });
+
+  it("keeps a large CJK document within 30 KiB including the marker and never cuts a character", () => {
+    const html = `<main><p>${"中文段落😀".repeat(8000)}</p></main>`;
+    const result = convert(html, "https://example.com/large");
+    const bytes = Buffer.byteLength(result, "utf-8");
+    expect(bytes).toBeLessThanOrEqual(30 * 1024);
+    expect(result).toContain("(truncated to 30KB)");
+    expect(result.includes("\uFFFD")).toBe(false);
+    expect(Buffer.from(result, "utf-8").toString("utf-8")).toBe(result);
+    expect(() => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(result))).not.toThrow();
+  });
+
+  it("counts the source attribution inside the 30 KiB budget", () => {
+    const html = `<main><p>${"A".repeat(60_000)}</p></main>`;
+    const result = convert(html, "https://example.com/source");
+    expect(Buffer.byteLength(result, "utf-8")).toBeLessThanOrEqual(30 * 1024);
+    expect(result.startsWith("> Source: https://example.com/source")).toBe(true);
+  });
+
+  it("leaves short documents untouched", () => {
+    const result = convert("<main><p>short 中文</p></main>");
+    expect(result).toContain("short 中文");
+    expect(result).not.toContain("truncated");
+  });
+});

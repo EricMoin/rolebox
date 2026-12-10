@@ -12,24 +12,27 @@
  * mapping, including a separate ratio for each axis on mixed-scale desktops.
  */
 
-import { chmodSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { ToolResult } from "../platform/types.ts";
 import type { ComputerCaptureGeometry, ComputerCaptureRequest } from "../platform/system/types.ts";
 import { hasPngSignature, readPngResolution, readPngSize } from "./png.ts";
+import {
+  CAPTURE_ATTACHMENT_LIMIT_BYTES,
+  buildFileAttachment,
+  captureTimestamp as formatCaptureTimestamp,
+  createCaptureSequence,
+  ensurePrivateDirectory,
+} from "../utils/capture-artifacts.ts";
 
 /** The worktree-relative directory every capture is written under. */
 export const CAPTURE_DIRECTORY = ".rolebox/computer";
 
-/** Owner-only: a screen capture is no more readable than the screen itself. */
-const CAPTURE_DIRECTORY_MODE = 0o700;
-
-let sequence = 0;
+const nextSequence = createCaptureSequence();
 
 /** The next capture number for this process, so two captures cannot collide. */
 export function nextCaptureSequence(): number {
-  sequence += 1;
-  return sequence;
+  return nextSequence();
 }
 
 /** The directory captures are written to, under a worktree. */
@@ -39,7 +42,7 @@ export function captureDirectory(worktree: string): string {
 
 /** A filesystem-safe UTC stamp: `20261009T121255123Z`. */
 export function captureTimestamp(date: Date): string {
-  return date.toISOString().replace(/[-:]/g, "").replace(".", "");
+  return formatCaptureTimestamp(date);
 }
 
 /** The path one capture is written to. */
@@ -54,13 +57,7 @@ export function captureFilePath(
 
 /** Create (or tighten) the capture directory before a helper writes into it. */
 export function ensureCaptureDirectory(directory: string, tightenExisting = true): void {
-  mkdirSync(directory, { recursive: true, mode: CAPTURE_DIRECTORY_MODE });
-  if (!tightenExisting) return;
-  try {
-    chmodSync(directory, CAPTURE_DIRECTORY_MODE);
-  } catch {
-    // Windows has no POSIX mode bits; the ACL it inherited still applies.
-  }
+  ensurePrivateDirectory(directory, { tightenExisting });
 }
 
 /**
@@ -129,7 +126,7 @@ export function captureResult(
 ): ToolResult {
   let bytes: Buffer;
   try {
-    if (statSync(path).size > 32 * 1024 * 1024) {
+    if (statSync(path).size > CAPTURE_ATTACHMENT_LIMIT_BYTES) {
       return screenshotFailure(driver, platform, "the screenshot exceeds the 32 MiB attachment limit; capture a smaller region.");
     }
     bytes = readFileSync(path);
@@ -192,13 +189,6 @@ export function captureResult(
     title: `Image: ${path}`,
     output: output.join("\n"),
     metadata,
-    attachments: [
-      {
-        type: "file",
-        mime: "image/png",
-        url: `data:image/png;base64,${bytes.toString("base64")}`,
-        filename: basename(path),
-      },
-    ],
+    attachments: [buildFileAttachment(bytes, "image/png", basename(path))],
   };
 }

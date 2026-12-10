@@ -1,12 +1,13 @@
 import { defineCommand } from "citty";
 import * as clack from "@clack/prompts";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
 import { getSyncTarget } from "../paths.ts";
 import { samePath } from "../../utils/paths.ts";
 import { SyncTarget, SYNC_TARGET_VALUES } from "../../constants.ts";
 import { scanModelsForTarget } from "../../platform/model-catalog/index.ts";
-import { scanRoleModels } from "../role-models.ts";
+import { scanRoleModels, updateRoleModelFiles, validateModelId } from "../role-models.ts";
+import { escapeForDisplay } from "../display-safety.ts";
 import { assertInteractiveContext, pickSyncedRole, pickTarget } from "../pick.ts";
 import type { PromptApi } from "../pick.ts";
 import type { ModelOption } from "../../platform/model-catalog/index.ts";
@@ -27,45 +28,33 @@ function modelLabel(m: ModelOption): string {
   return m.provider.length > 0 ? `${m.name} (${m.provider})` : m.name;
 }
 
-/**
- * Update the `model:` line in a YAML file using regex replacement.
- * Preserves all other content, formatting, and comments.
- * Returns true when a change was made.
- */
-function updateModelInFile(filePath: string, newModel: string): boolean {
-  const content = readFileSync(filePath, "utf-8");
-  const updated = content.replace(/^(model\s*:).*$/m, `$1 ${newModel}`);
-  if (updated === content) {
-    // Model line not found — append it before the first blank line or at EOF
-    const appended = content.trimEnd() + `\nmodel: ${newModel}\n`;
-    writeFileSync(filePath, appended);
-    return true;
-  }
-  writeFileSync(filePath, updated);
-  return true;
+interface ModelSelectOption {
+  value: string;
+  label: string;
+  hint?: string;
 }
 
 /**
  * Build select options from available models, adding "Keep current" and
- * "Custom" options where appropriate.
+ * "Custom" options where appropriate. Display text is escaped; values stay raw.
  */
 function buildModelOptions(
   available: ModelOption[],
   currentModel: string,
-): Array<{ value: string; label: string; hint?: string }> {
-  const options: Array<{ value: string; label: string; hint?: string }> = [];
+  includeKeep = currentModel.trim().length > 0,
+): ModelSelectOption[] {
+  const options: ModelSelectOption[] = [];
 
-  // Keep current — first option for quick skip
-  if (currentModel && currentModel.trim().length > 0) {
+  if (includeKeep && currentModel.trim().length > 0) {
     options.push({
       value: KEEP_CURRENT,
-      label: `Keep current`,
-      hint: currentModel,
+      label: "Keep current",
+      hint: escapeForDisplay(currentModel),
     });
   }
 
   for (const m of available) {
-    options.push({ value: m.id, label: modelLabel(m) });
+    options.push({ value: m.id, label: escapeForDisplay(modelLabel(m)) });
   }
 
   options.push({
@@ -75,6 +64,53 @@ function buildModelOptions(
   });
 
   return options;
+}
+
+export type ModelChoice =
+  | { kind: "cancel" }
+  | { kind: "keep" }
+  | { kind: "set"; model: string };
+
+/**
+ * Single select/KEEP/CUSTOM/validate flow shared by primary, apply-all and
+ * per-subagent configuration.
+ */
+async function promptForModel(opts: {
+  message: string;
+  customMessage?: string;
+  available: ModelOption[];
+  currentModel: string;
+  prompts: ConfigPrompts;
+  includeKeep: boolean;
+}): Promise<ModelChoice> {
+  const chosen = await opts.prompts.select({
+    message: escapeForDisplay(opts.message),
+    options: buildModelOptions(opts.available, opts.currentModel, opts.includeKeep),
+  });
+  if (opts.prompts.isCancel(chosen)) return { kind: "cancel" };
+  if (chosen === KEEP_CURRENT) return { kind: "keep" };
+
+  let model: string;
+  if (chosen === CUSTOM) {
+    const custom = await opts.prompts.text({
+      message: escapeForDisplay(opts.customMessage ?? "Enter custom model identifier:"),
+      placeholder: "e.g. provider/model-name",
+      validate(value = "") {
+        const result = validateModelId(value);
+        return result.ok ? undefined : result.error;
+      },
+    });
+    if (opts.prompts.isCancel(custom)) return { kind: "cancel" };
+    model = typeof custom === "string" ? custom : String(custom);
+  } else {
+    model = typeof chosen === "string" ? chosen : String(chosen);
+  }
+
+  const validation = validateModelId(model);
+  if (!validation.ok) {
+    throw new Error(`Invalid model identifier '${escapeForDisplay(model)}': ${escapeForDisplay(validation.error)}`);
+  }
+  return { kind: "set", model: validation.value };
 }
 
 /**
@@ -106,16 +142,26 @@ export type ConfigPrompts = Omit<PromptApi, "log"> & {
   log: typeof clack.log;
 };
 
+interface ModelUpdate {
+  name: string;
+  path: string;
+  oldModel: string;
+  newModel: string;
+}
+
+function displayPath(path: string, projectDir: string): string {
+  const rel = relative(projectDir, path);
+  return escapeForDisplay(rel === "" ? "." : rel);
+}
+
 // ── Interactive Flow ──────────────────────────────────────────────
 
 /**
  * Interactive model configuration for one role.
  *
- * `projectDir` selects the directory whose project-level opencode documents
- * contribute models; it is a parameter (not an ambient `process.cwd()` read at
- * the call sites below) so a test can exercise a project config without
- * `process.chdir()`, which is process-global and unsafe during concurrent
- * tests.
+ * `projectDir` selects the directory whose project-level documents contribute
+ * models and whose relative paths are displayed; it is a parameter (not an
+ * ambient `process.cwd()` read) so tests do not need `process.chdir()`.
  */
 export async function runInteractive(
   roleDir: string,
@@ -128,68 +174,47 @@ export async function runInteractive(
 
   if (allEntries.length === 0) {
     prompts.log.error(
-      `No role.yaml files found in ${relative(process.cwd(), roleDir)}`,
+      `No role.yaml files found in ${displayPath(roleDir, projectDir)}`,
     );
     return;
   }
 
-  // Separate primary (root role.yaml) from subagents
   const { primary, subagents } = partitionRoleEntries(allEntries, roleDir);
-
-  const updated: Array<{ name: string; path: string; oldModel: string; newModel: string }> = [];
+  const updated: ModelUpdate[] = [];
 
   prompts.intro("rolebox config");
 
-  // ── 1. Configure primary role ──────────────────────────────────────
-
-  if (primary) {
-    const primaryOptions = buildModelOptions(available, primary.model);
-    const chosen = await prompts.select({
-      message: `Select model for ${primary.name}:`,
-      options: primaryOptions,
-    });
-
-    if (prompts.isCancel(chosen)) {
-      prompts.cancel("Operation cancelled.");
-      return;
-    }
-
-    let newModel: string;
-    if (chosen === KEEP_CURRENT) {
-      newModel = primary.model;
-    } else if (chosen === CUSTOM) {
-      const custom = await prompts.text({
-        message: "Enter custom model identifier:",
-        placeholder: "e.g. provider/model-name",
-        validate(value = "") {
-          if (value.trim().length === 0) return "Model identifier cannot be empty.";
-        },
-      });
-      if (prompts.isCancel(custom)) {
-        prompts.cancel("Operation cancelled.");
-        return;
-      }
-      newModel = custom.trim();
-    } else {
-      newModel = chosen as string;
-    }
-
-    if (newModel !== primary.model) {
-      updateModelInFile(primary.path, newModel);
+  const record = (entry: RoleModelEntry, newModel: string): void => {
+    if (newModel !== entry.model) {
       updated.push({
-        name: primary.name,
-        path: primary.path,
-        oldModel: primary.model,
+        name: entry.name,
+        path: entry.path,
+        oldModel: entry.model,
         newModel,
       });
     }
+  };
+
+  // ── 1. Configure primary role ──────────────────────────────────────
+  if (primary) {
+    const choice = await promptForModel({
+      message: `Select model for ${primary.name}:`,
+      available,
+      currentModel: primary.model,
+      prompts,
+      includeKeep: primary.model.trim().length > 0,
+    });
+    if (choice.kind === "cancel") {
+      prompts.cancel("Operation cancelled.");
+      return;
+    }
+    if (choice.kind === "set") record(primary, choice.model);
   }
 
   // ── 2. Configure subagents ────────────────────────────────────────
-
   if (subagents.length > 0) {
     const mode = await prompts.select({
-      message: "Configure subagents individually or apply one model to all?",
+      message: escapeForDisplay("Configure subagents individually or apply one model to all?"),
       options: [
         {
           value: APPLY_ALL,
@@ -209,115 +234,55 @@ export async function runInteractive(
     }
 
     if (mode === APPLY_ALL) {
-      // Show a combined label for multi-selection context
-      const subOptions = buildModelOptions(
-        available,
-        subagents.some((s) => s.model && s.model.trim().length > 0)
-          ? subagents[0].model
-          : "",
-      );
-
-      const chosen = await prompts.select({
+      const models = new Set(subagents.map((s) => s.model));
+      const sharedModel = models.size === 1 ? subagents[0]!.model : "";
+      const includeKeep = sharedModel.trim().length > 0;
+      const choice = await promptForModel({
         message: `Select model for all ${subagents.length} subagent(s):`,
-        options: subOptions,
+        customMessage: "Enter custom model identifier for all subagents:",
+        available,
+        currentModel: sharedModel,
+        prompts,
+        includeKeep,
       });
-
-      if (prompts.isCancel(chosen)) {
+      if (choice.kind === "cancel") {
         prompts.cancel("Operation cancelled.");
         return;
       }
-
-      let newModel: string;
-      if (chosen === KEEP_CURRENT) {
-        newModel = subagents[0].model;
-      } else if (chosen === CUSTOM) {
-        const custom = await prompts.text({
-          message: "Enter custom model identifier for all subagents:",
-          placeholder: "e.g. provider/model-name",
-          validate(value = "") {
-            if (value.trim().length === 0) return "Model identifier cannot be empty.";
-          },
-        });
-        if (prompts.isCancel(custom)) {
-          prompts.cancel("Operation cancelled.");
-          return;
-        }
-        newModel = custom.trim();
-      } else {
-        newModel = chosen as string;
-      }
-
-      for (const sub of subagents) {
-        if (newModel !== sub.model) {
-          updateModelInFile(sub.path, newModel);
-          updated.push({
-            name: sub.name,
-            path: sub.path,
-            oldModel: sub.model,
-            newModel,
-          });
-        }
+      if (choice.kind === "set") {
+        for (const sub of subagents) record(sub, choice.model);
       }
     } else {
-      // Configure each subagent individually
       for (const sub of subagents) {
-        const subOptions = buildModelOptions(available, sub.model);
-
-        const chosen = await prompts.select({
+        const choice = await promptForModel({
           message: `Select model for subagent "${sub.name}":`,
-          options: subOptions,
+          customMessage: `Enter custom model identifier for "${sub.name}":`,
+          available,
+          currentModel: sub.model,
+          prompts,
+          includeKeep: sub.model.trim().length > 0,
         });
-
-        if (prompts.isCancel(chosen)) {
+        if (choice.kind === "cancel") {
           prompts.cancel("Operation cancelled.");
           return;
         }
-
-        let newModel: string;
-        if (chosen === KEEP_CURRENT) {
-          newModel = sub.model;
-        } else if (chosen === CUSTOM) {
-          const custom = await prompts.text({
-            message: `Enter custom model identifier for "${sub.name}":`,
-            placeholder: "e.g. provider/model-name",
-            validate(value = "") {
-              if (value.trim().length === 0) return "Model identifier cannot be empty.";
-            },
-          });
-          if (prompts.isCancel(custom)) {
-            prompts.cancel("Operation cancelled.");
-            return;
-          }
-          newModel = custom.trim();
-        } else {
-          newModel = chosen as string;
-        }
-
-        if (newModel !== sub.model) {
-          updateModelInFile(sub.path, newModel);
-          updated.push({
-            name: sub.name,
-            path: sub.path,
-            oldModel: sub.model,
-            newModel,
-          });
-        }
+        if (choice.kind === "set") record(sub, choice.model);
       }
     }
   }
 
-  // ── 3. Summary ────────────────────────────────────────────────────
-
+  // ── 3. Apply atomically and summarize ─────────────────────────────
   if (updated.length === 0) {
     prompts.outro("No changes made.");
     return;
   }
 
+  updateRoleModelFiles(updated.map((u) => ({ path: u.path, model: u.newModel })));
+
   prompts.log.success(`Updated ${updated.length} role.yaml file(s):`);
   for (const u of updated) {
-    const relPath = relative(process.cwd(), u.path);
     prompts.log.message(
-      `  ${u.name}: ${u.oldModel || "(none)"} → ${u.newModel}`,
+      `  ${escapeForDisplay(u.name)} (${displayPath(u.path, projectDir)}): ${escapeForDisplay(u.oldModel || "(none)")} → ${escapeForDisplay(u.newModel)}`,
     );
   }
   prompts.log.step(`Files: ${updated.length}`);
@@ -340,19 +305,6 @@ export async function configInteractive(
 
 /**
  * Resolve which sync target `rolebox config` should operate on.
- *
- * Behavior (registry-driven — the picker derives its choices from
- * `PLATFORM_REGISTRY`, with no per-platform branches):
- *   - An explicit `--target`/`-t` always wins and never prompts.
- *   - Interactive mode (no `--model`) with `--target` omitted prompts for a
- *     target. When the role is already known, targets where it is synced are
- *     surfaced first — falling back to every valid target when none have it —
- *     so the user is not led to a target where `config` would immediately
- *     fail with "no roles synced".
- *   - Non-interactive mode (`--model` given) with `--target` omitted keeps the
- *     historical opencode default and never blocks on a prompt.
- *
- * Returns the target id, or undefined when the user cancels the menu.
  */
 export async function resolveConfigTarget(opts: {
   explicitTarget?: string;
@@ -379,11 +331,17 @@ export async function runNonInteractive(
   roleDir: string,
   model: string,
   primaryOnly: boolean,
+  projectDir: string = process.cwd(),
 ): Promise<void> {
+  const validation = validateModelId(model);
+  if (!validation.ok) {
+    throw new Error(`Invalid model identifier '${escapeForDisplay(model)}': ${escapeForDisplay(validation.error)}`);
+  }
+  const normalizedModel = validation.value;
   const allEntries = scanRoleModels(roleDir);
 
   if (allEntries.length === 0) {
-    console.error(`No role.yaml files found in ${roleDir}.`);
+    console.error(`No role.yaml files found in ${escapeForDisplay(roleDir)}.`);
     process.exitCode = 1;
     return;
   }
@@ -393,7 +351,7 @@ export async function runNonInteractive(
   if (primaryOnly) {
     const { primary } = partitionRoleEntries(allEntries, roleDir);
     if (!primary) {
-      console.error(`No primary role.yaml found at ${join(roleDir, "role.yaml")}.`);
+      console.error(`No primary role.yaml found at ${escapeForDisplay(join(roleDir, "role.yaml"))}.`);
       process.exitCode = 1;
       return;
     }
@@ -402,24 +360,22 @@ export async function runNonInteractive(
     targets = allEntries;
   }
 
-  const updated: Array<{ name: string; path: string; oldModel: string }> = [];
+  const updates = targets
+    .filter((entry) => entry.model !== normalizedModel)
+    .map((entry) => ({ entry, path: entry.path, model: normalizedModel }));
 
-  for (const entry of targets) {
-    if (entry.model !== model) {
-      updateModelInFile(entry.path, model);
-      updated.push({ name: entry.name, path: entry.path, oldModel: entry.model });
-    }
-  }
-
-  if (updated.length === 0) {
-    console.log(`All role.yaml files already using model "${model}".`);
+  if (updates.length === 0) {
+    console.log(`All role.yaml files already using model "${escapeForDisplay(normalizedModel)}".`);
     return;
   }
 
-  console.log(`Updated ${updated.length} role.yaml file(s) to model "${model}":`);
-  for (const u of updated) {
-    const relPath = relative(process.cwd(), u.path);
-    console.log(`  ${u.name} (${relPath}): ${u.oldModel || "(none)"} → ${model}`);
+  updateRoleModelFiles(updates.map((u) => ({ path: u.path, model: u.model })));
+
+  console.log(`Updated ${updates.length} role.yaml file(s) to model "${escapeForDisplay(normalizedModel)}":`);
+  for (const { entry } of updates) {
+    console.log(
+      `  ${escapeForDisplay(entry.name)} (${displayPath(entry.path, projectDir)}): ${escapeForDisplay(entry.model || "(none)")} → ${escapeForDisplay(normalizedModel)}`,
+    );
   }
 }
 
@@ -455,9 +411,6 @@ export default defineCommand({
   async run({ args }) {
     let role: string | undefined = args.role;
 
-    // Explicit --target wins; otherwise prompt only in the interactive path.
-    // `--model` marks the non-interactive path, where an omitted target keeps
-    // the opencode default and must not block on a prompt.
     const target = await resolveConfigTarget({
       explicitTarget: args.target,
       role,
@@ -478,9 +431,6 @@ export default defineCommand({
     const roleDir = join(syncTarget, role);
 
     if (!existsSync(roleDir)) {
-      // Sweep every supported target (opencode / pi / dsh) so a role synced to
-      // a different target gets an actionable cross-target hint instead of a
-      // bare "run sync first" dead end.
       const syncedElsewhere: SyncTarget[] = [];
       for (const candidate of SYNC_TARGET_VALUES) {
         if (candidate === target) continue;
@@ -489,14 +439,14 @@ export default defineCommand({
             syncedElsewhere.push(candidate);
           }
         } catch {
-          // Best-effort — a broken target path must not mask the not-found error
+          // Best-effort — a broken target path must not mask the not-found error.
         }
       }
 
-      const base = `Role '${role}' not found in target '${target}' at ${syncTarget}.`;
+      const base = `Role '${escapeForDisplay(role)}' not found in target '${escapeForDisplay(target)}' at ${escapeForDisplay(syncTarget)}.`;
       const hint =
         syncedElsewhere.length > 0
-          ? ` It is synced to: ${syncedElsewhere.join(", ")}. Retry with \`rolebox config ${role} --target ${syncedElsewhere[0]}\`.`
+          ? ` It is synced to: ${syncedElsewhere.join(", ")}. Retry with \`rolebox config ${escapeForDisplay(role)} --target ${syncedElsewhere[0]}\`.`
           : " Run `rolebox sync` first.";
       console.error(base + hint);
       process.exitCode = 1;
@@ -504,7 +454,7 @@ export default defineCommand({
     }
 
     if (args.model) {
-      await runNonInteractive(roleDir, args.model, args["primary-only"] ?? false);
+      await runNonInteractive(roleDir, args.model, args["primary-only"] ?? false, process.cwd());
     } else {
       if (!process.stdin.isTTY) {
         console.error(
@@ -513,7 +463,7 @@ export default defineCommand({
         process.exitCode = 1;
         return;
       }
-      await runInteractive(roleDir, target);
+      await runInteractive(roleDir, target, undefined, process.cwd());
     }
   },
 });

@@ -27,7 +27,7 @@ import type {
   LoopSnapshot,
   GraphSessionSnapshot,
   EngineGraphSnapshot,
-} from "../../cli/commands/monitor/monitor-reader.ts";
+} from "../../platform/state/types.ts";
 import { deriveEnginePhase } from "../logic.ts";
 import { renderProgressIndicator } from "./ProgressIndicator.tsx";
 

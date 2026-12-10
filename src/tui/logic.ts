@@ -18,7 +18,8 @@ import type {
   LoopSnapshot,
   GraphSessionSnapshot,
   EngineGraphSnapshot,
-} from "../cli/commands/monitor/monitor-reader-types";
+} from "../platform/state/types.ts";
+import { computeSnapshotHealth } from "../platform/state/health.ts";
 import { buildSessionScope, type SessionScopeProblem } from "../utils/session-scope";
 
 // ── View tabs ────────────────────────────────────────────────────────────
@@ -104,6 +105,8 @@ export interface HealthParams {
   snapshot: MonitorSnapshot | null;
   sessionScope: Set<string>;
   currentSessionId: string;
+  /** A live dispatch error event seen before the next snapshot refresh. */
+  liveError?: boolean;
 }
 
 export interface FilteredActivityData {
@@ -124,6 +127,10 @@ export interface FilterParams {
   sessionScope: Set<string>;
   currentSessionId: string;
   filterText: string;
+  /** Restrict rows to one dispatch session id, for an embedding view. */
+  filterSessionId?: string | null;
+  /** Non-empty means only tasks with one of these statuses are returned. */
+  activeStatuses?: ReadonlySet<string> | readonly string[];
 }
 
 // ── Session scope assembly ──────────────────────────────────────────────
@@ -205,49 +212,28 @@ export function scopeHintLines(problems: readonly SessionScopeProblem[]): string
 /**
  * Compute the health state from raw inputs.
  *
- * Mirrors the health memo in state.tsx but as a pure function.
- *
- * Returns `null` only when phase is "loading" (no determination possible yet).
+ * Snapshot row semantics come from the shared monitor/TUI evaluator; this
+ * wrapper only adds the view's availability layer (loading / absent state
+ * directory / stale or failed refresh / a live error seen before the poll).
  */
 export function computeHealth(params: HealthParams): HealthState | null {
-  const { phase, stateDirPresent, consecutiveFailures, snapshot, sessionScope, currentSessionId } = params;
+  const {
+    phase,
+    stateDirPresent,
+    consecutiveFailures,
+    snapshot,
+    sessionScope,
+    currentSessionId,
+    liveError,
+  } = params;
 
   if (phase === "loading") return null;
   if (!stateDirPresent) return "NO_STATE";
-  if (phase === "error" || consecutiveFailures > 0) return "STALE";
+  if (phase === "error") return "ERROR";
+  if (consecutiveFailures > 0) return snapshot ? "STALE" : "ERROR";
   if (!snapshot) return "IDLE";
-
-  // Filter to current session scope
-  const myTasks = snapshot.tasks.filter(
-    (t) => t.sessionId && (sessionScope.has(t.sessionId) || t.sessionId === currentSessionId),
-  );
-  const myFns = snapshot.activeFunctions.filter((fn) => sessionScope.has(fn.sessionId));
-  const myLoops = snapshot.loops.filter(
-    (l) => sessionScope.has(l.originSessionId) || l.originSessionId === currentSessionId,
-  );
-  const myGraphs = snapshot.graphSessions.filter((g) => sessionScope.has(g.sessionId));
-
-  // Check for errors first — ERROR takes priority over ACTIVE
-  if (
-    myTasks.some((t) => t.status === "error" || t.status === "timeout") ||
-    myLoops.some((l) => l.errorReason)
-  ) {
-    return "ERROR";
-  }
-
-  // Check for ongoing activity
-  if (
-    snapshot.concurrency.active > 0 ||
-    snapshot.dispatchSummary.pending > 0 ||
-    snapshot.dispatchSummary.running > 0 ||
-    myLoops.length > 0 ||
-    myFns.length > 0 ||
-    myGraphs.some((g) => g.status === "active")
-  ) {
-    return "ACTIVE";
-  }
-
-  return "IDLE";
+  if (liveError === true) return "ERROR";
+  return computeSnapshotHealth(snapshot, { sessionScope, currentSessionId });
 }
 
 // ── Engine-graph phase derivation ─────────────────────────────────────────
@@ -334,9 +320,18 @@ export function computeFilteredActivity(params: FilterParams): FilteredActivityD
   const ft = filterText.toLowerCase();
   const filterMatch = (name: string | null | undefined): boolean =>
     ft === "" || (name?.toLowerCase().includes(ft) ?? false);
+  const filterSessionId = params.filterSessionId ?? null;
+  const activeStatuses: ReadonlySet<string> | undefined = params.activeStatuses === undefined
+    ? undefined
+    : params.activeStatuses instanceof Set
+      ? params.activeStatuses
+      : new Set(params.activeStatuses);
 
   const fns = [...snapshot.activeFunctions]
-    .filter((fn) => sessionScope.has(fn.sessionId) && filterMatch(fn.name ?? fn.agentId ?? fn.sessionId))
+    .filter((fn) =>
+      sessionScope.has(fn.sessionId) &&
+      (filterSessionId === null || fn.sessionId === filterSessionId) &&
+      filterMatch(fn.name ?? fn.agentId ?? fn.sessionId))
     .sort((a, b) => {
       const aAgent = a.agentId !== null && a.agentId !== undefined;
       const bAgent = b.agentId !== null && b.agentId !== undefined;
@@ -348,17 +343,23 @@ export function computeFilteredActivity(params: FilterParams): FilteredActivityD
       return (a.name ?? "").localeCompare(b.name ?? "");
     });
 
-  const tasks = getActiveTasks(snapshot, sessionScope, currentSessionId).filter(
-    (t) => filterMatch(t.agent),
-  );
+  const tasks = getActiveTasks(snapshot, sessionScope, currentSessionId)
+    .filter((t) =>
+      (filterSessionId === null || t.sessionId === filterSessionId) &&
+      (activeStatuses === undefined || activeStatuses.size === 0 || activeStatuses.has(t.status)) &&
+      filterMatch(t.agent));
 
   const graphs = snapshot.graphSessions.filter(
-    (g) => sessionScope.has(g.sessionId) && filterMatch(g.sessionId),
+    (g) =>
+      sessionScope.has(g.sessionId) &&
+      (filterSessionId === null || g.sessionId === filterSessionId) &&
+      filterMatch(g.sessionId),
   );
 
   const loops = snapshot.loops.filter(
     (l) =>
       (sessionScope.has(l.originSessionId) || l.originSessionId === currentSessionId) &&
+      (filterSessionId === null || l.originSessionId === filterSessionId) &&
       filterMatch((l as { fnName?: string }).fnName),
   );
 

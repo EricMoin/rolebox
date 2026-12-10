@@ -1,7 +1,7 @@
 import { bold, dim, red, green, cyan, yellow, soft, border, stripAnsi, shortenPath } from "../../format.ts";
 import { readTaskDetail } from "../monitor/monitor-reader.ts";
 import type { MonitorSnapshot, TaskSnapshot, DispatchSummary } from "../monitor/monitor-reader.ts";
-import { formatDuration, truncate, statusGlyph, statusColor, statusCell, shortSessionId, contentWidth, isNarrow, parseMetricKey, formatPromLabels, histogramPercentile } from "../monitor/monitor-helpers.ts";
+import { formatDuration, statusGlyph, parseMetricKey, formatPromLabels, mergeLabels, contentWidth } from "../monitor/monitor-helpers.ts";
 import { renderTasks } from "./table-helpers.ts";
 import { renderSystemPulse, renderOrchestration, renderGraphs, renderActiveFunctions, renderRecovery, renderMetrics, renderNotifications } from "./status-format.ts";
 
@@ -125,8 +125,31 @@ export function renderTaskDetail(projectDir: string, taskId: string, offset: num
 
 // ── Diff Renderer ──────────────────────────────────────────────────
 
+/**
+ * Stable display-relevant signature of a task. Fields that change every frame
+ * (duration, last-activity age, result preview text) are deliberately excluded
+ * so a live diff is not noise; output growth is captured by resultTotalChars.
+ */
+export function taskSignature(t: TaskSnapshot): string {
+  return JSON.stringify([
+    t.status,
+    t.agent,
+    t.description ?? null,
+    t.mode,
+    t.depth,
+    t.completedAt ?? null,
+    t.error ?? null,
+    t.resultTotalChars ?? null,
+    t.lastProgressUpdate ?? null,
+    t.lastEventAt ?? null,
+    t.hasProducedOutput ?? null,
+    t.toolCalls ?? null,
+    t.consecutiveFetchFailures ?? null,
+  ]);
+}
+
 export class DiffRenderer {
-  private prevTaskIds = new Set<string>();
+  private prevById = new Map<string, string>();
   private firstRender = true;
 
   beginFrame(): void {
@@ -138,12 +161,14 @@ export class DiffRenderer {
   }
 
   endFrame(currentTasks: TaskSnapshot[], fullRedrawForced: boolean): void {
-    const currentIds = new Set(currentTasks.map((t) => t.id));
+    const currentById = new Map(currentTasks.map((t) => [t.id, taskSignature(t)]));
 
     if (!this.firstRender && !fullRedrawForced) {
-      const added = currentTasks.filter((t) => !this.prevTaskIds.has(t.id));
-      const removed = [...this.prevTaskIds].filter((id) => !currentIds.has(id));
-      const changed = currentTasks.filter((t) => this.prevTaskIds.has(t.id));
+      const added = [...currentById.keys()].filter((id) => !this.prevById.has(id));
+      const removed = [...this.prevById.keys()].filter((id) => !currentById.has(id));
+      const changed = [...currentById.entries()].filter(
+        ([id, signature]) => this.prevById.has(id) && this.prevById.get(id) !== signature,
+      );
 
       if (added.length > 0 || removed.length > 0 || changed.length > 0) {
         const parts: string[] = [];
@@ -154,7 +179,7 @@ export class DiffRenderer {
       }
     }
 
-    this.prevTaskIds = currentIds;
+    this.prevById = currentById;
     this.firstRender = false;
   }
 
@@ -165,72 +190,90 @@ export class DiffRenderer {
 
 // ── Export Formats ─────────────────────────────────────────────────
 
-export function renderPrometheus(snapshot: MonitorSnapshot): string {
-  const lines: string[] = [];
+const KNOWN_METRICS: Record<string, { help: string; type: "counter" | "gauge" | "histogram" }> = {
+  dispatch_total: { help: "Total tasks dispatched", type: "counter" },
+  dispatch_completed_total: { help: "Total tasks completed", type: "counter" },
+  dispatch_error_total: { help: "Total tasks errored", type: "counter" },
+  dispatch_cancelled_total: { help: "Total tasks cancelled", type: "counter" },
+  dispatch_timeout_total: { help: "Total tasks timed out", type: "counter" },
+  dispatch_rejected_total: { help: "Total tasks rejected", type: "counter" },
+  dispatch_backpressure_retry_total: { help: "Total backpressure retries", type: "counter" },
+  inflight_tasks: { help: "Currently in-flight tasks", type: "gauge" },
+  concurrency_queued: { help: "Tasks queued for concurrency slot", type: "gauge" },
+  concurrency_active: { help: "Active concurrency slots", type: "gauge" },
+  concurrency_limit: { help: "Concurrency limit per slot", type: "gauge" },
+  task_duration_ms: { help: "Task duration in milliseconds", type: "histogram" },
+  queue_wait_ms: { help: "Queue wait time in milliseconds", type: "histogram" },
+};
 
+interface PromFamily {
+  name: string;
+  info?: { help: string; type: string };
+  lines: string[];
+}
+
+/**
+ * Render metrics in Prometheus text exposition format.
+ *
+ * Samples are aggregated per metric family: HELP/TYPE are emitted once (using
+ * the base name for histograms) and labels are escaped so a hostile sidecar
+ * value cannot break the exposition grammar.
+ */
+export function renderPrometheus(snapshot: MonitorSnapshot): string {
   const metrics = snapshot.metrics;
   if (!metrics) {
     return "# No metrics data available.\n";
   }
 
-  const knownMetrics: Record<string, { help: string; type: string }> = {
-    dispatch_total: { help: "Total tasks dispatched", type: "counter" },
-    dispatch_completed_total: { help: "Total tasks completed", type: "counter" },
-    dispatch_error_total: { help: "Total tasks errored", type: "counter" },
-    dispatch_cancelled_total: { help: "Total tasks cancelled", type: "counter" },
-    dispatch_timeout_total: { help: "Total tasks timed out", type: "counter" },
-    dispatch_rejected_total: { help: "Total tasks rejected", type: "counter" },
-    dispatch_backpressure_retry_total: { help: "Total backpressure retries", type: "counter" },
-    inflight_tasks: { help: "Currently in-flight tasks", type: "gauge" },
-    concurrency_queued: { help: "Tasks queued for concurrency slot", type: "gauge" },
-    concurrency_active: { help: "Active concurrency slots", type: "gauge" },
-    concurrency_limit: { help: "Concurrency limit per slot", type: "gauge" },
-    task_duration_ms: { help: "Task duration in milliseconds", type: "histogram" },
-    queue_wait_ms: { help: "Queue wait time in milliseconds", type: "histogram" },
+  const families = new Map<string, PromFamily>();
+  const familyFor = (name: string): PromFamily => {
+    let family = families.get(name);
+    if (family === undefined) {
+      family = { name, info: KNOWN_METRICS[name], lines: [] };
+      families.set(name, family);
+    }
+    return family;
   };
 
   for (const [key, cs] of Object.entries(metrics.counters)) {
     const { name, labels } = parseMetricKey(key);
-    const info = knownMetrics[name];
-    if (info) {
-      lines.push(`# HELP ${name} ${info.help}`);
-      lines.push(`# TYPE ${name} ${info.type}`);
-    }
-    const labelStr = formatPromLabels(labels);
-    lines.push(`${name}${labelStr} ${cs.value}`);
+    familyFor(name).lines.push(`${name}${formatPromLabels(labels)} ${cs.value}`);
   }
 
   for (const [key, gs] of Object.entries(metrics.gauges)) {
     const { name, labels } = parseMetricKey(key);
-    const info = knownMetrics[name];
-    if (info) {
-      lines.push(`# HELP ${name} ${info.help}`);
-      lines.push(`# TYPE ${name} ${info.type}`);
-    }
-    const labelStr = formatPromLabels(labels);
-    lines.push(`${name}${labelStr} ${gs.value}`);
+    familyFor(name).lines.push(`${name}${formatPromLabels(labels)} ${gs.value}`);
   }
 
   for (const [key, hs] of Object.entries(metrics.histograms)) {
     const { name, labels } = parseMetricKey(key);
-    const info = knownMetrics[name];
-    if (info) {
-      lines.push(`# HELP ${name} ${info.help}`);
-      lines.push(`# TYPE ${name} ${info.type}`);
-    }
-    const labelStr = formatPromLabels(labels);
-
+    const family = familyFor(name);
     const sortedBuckets = Object.entries(hs.buckets)
       .map(([k, v]) => [Number(k), v] as const)
+      .filter(([boundary]) => Number.isFinite(boundary))
       .sort((a, b) => a[0] - b[0]);
 
     for (const [boundary, count] of sortedBuckets) {
-      lines.push(`${name}_bucket${labelStr}{le="${boundary}"} ${count}`);
+      const bucketLabels = mergeLabels(labels, { le: String(boundary) });
+      family.lines.push(`${name}_bucket${formatPromLabels(bucketLabels)} ${count}`);
     }
-    lines.push(`${name}_bucket${labelStr}{le="+Inf"} ${hs.count}`);
-    lines.push(`${name}_sum${labelStr} ${hs.sum}`);
-    lines.push(`${name}_count${labelStr} ${hs.count}`);
+    const infLabels = mergeLabels(labels, { le: "+Inf" });
+    family.lines.push(`${name}_bucket${formatPromLabels(infLabels)} ${hs.count}`);
+    family.lines.push(`${name}_sum${formatPromLabels(labels)} ${hs.sum}`);
+    family.lines.push(`${name}_count${formatPromLabels(labels)} ${hs.count}`);
   }
 
+  if (families.size === 0) {
+    return "# No metrics data available.\n";
+  }
+
+  const lines: string[] = [];
+  for (const family of families.values()) {
+    if (family.info !== undefined) {
+      lines.push(`# HELP ${family.name} ${family.info.help}`);
+      lines.push(`# TYPE ${family.name} ${family.info.type}`);
+    }
+    lines.push(...family.lines);
+  }
   return lines.join("\n") + "\n";
 }

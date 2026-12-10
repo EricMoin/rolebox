@@ -40,6 +40,20 @@ describe("TUI plugin module", () => {
     expect(source).not.toContain("server:");
   });
 
+  it("keeps plugin actions in the instance hub instead of module globals", () => {
+    const stateSource = readFileSync(
+      resolve(import.meta.dirname, "../../src/tui/state.tsx"),
+      "utf-8",
+    );
+    const indexSource = readFileSync(indexPath, "utf-8");
+    expect(stateSource).not.toMatch(/_(?:refresh|eventBridge|filterPersist|setFilterText|toggleMetrics)Ref/);
+    expect(stateSource).toContain("TuiPanelHub");
+    expect(indexSource).toContain("createTuiPanelHub");
+    expect(indexSource).toContain("hub.dispose()");
+    expect(indexSource).not.toContain("triggerToggle");
+    expect(stateSource).not.toContain("showHelp");
+  });
+
   it("has no imports from @opentui/solid or solid-js in logic.ts", () => {
     // Logic.ts should be pure — check source for forbidden imports
     const logicSource = readFileSync(

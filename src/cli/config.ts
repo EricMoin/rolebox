@@ -1,7 +1,8 @@
 import { dump, load } from "js-yaml";
-import { join } from "node:path";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { getConfigDir } from "./paths.ts";
+import { roleboxConfigPath } from "../platform/paths.ts";
 import { ensureWritableDir } from "./fs-utils.ts";
 import { parseConfigFromYaml, parseLockFileFromYaml } from "./schemas.ts";
 import { BUILTIN_REGISTRY } from "./sources.ts";
@@ -11,9 +12,8 @@ const DEFAULT_CONFIG: RoleboxConfig = {
   registries: [{ ...BUILTIN_REGISTRY }],
 };
 
-export function getConfigPath(): string {
-  return join(getConfigDir(), "config.yaml");
-}
+export const getConfigPath = roleboxConfigPath;
+
 
 export function getLockPath(): string {
   return join(getConfigDir(), "rolebox.lock");

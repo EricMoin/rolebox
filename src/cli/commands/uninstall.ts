@@ -1,7 +1,9 @@
 import { defineCommand } from "citty";
 import * as clack from "@clack/prompts";
 import { findInLock, findAllInLock, removeFromLock } from "../config.ts";
-import { parseRoleSpec } from "../role-spec.ts";
+import { displayRoleSpecPart, formatRoleSpec, parseRoleSpec } from "../role-spec.ts";
+import { linkPointsAtPath } from "../fs-utils.ts";
+import { escapeErrorForDisplay, escapeForDisplay, sanitizeErrorForDisplay } from "../display-safety.ts";
 import type { LockEntry } from "../types.ts";
 import { getRolePath, getSyncTarget } from "../paths.ts";
 import {
@@ -10,10 +12,8 @@ import {
   lstatSync,
   unlinkSync,
   readdirSync,
-  readlinkSync,
-  realpathSync,
 } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { SYNC_TARGET_VALUES } from "../../constants.ts";
 import { assertInteractiveContext, pickInstalledRole } from "../pick.ts";
 import type { PromptApi } from "../pick.ts";
@@ -30,14 +30,14 @@ export async function uninstallInteractive(prompts: PromptApi = clack): Promise<
   );
 
   prompts.intro("rolebox uninstall");
-  const roleId = await pickInstalledRole("Select a role to uninstall:", prompts);
-  if (!roleId) {
+  const spec = await pickInstalledRole("Select a role to uninstall:", prompts);
+  if (!spec) {
     prompts.cancel("Operation cancelled.");
     return false;
   }
 
   const confirmed = await prompts.confirm({
-    message: `Uninstall "${roleId}"?`,
+    message: `Uninstall "${escapeForDisplay(spec)}"?`,
   });
   if (prompts.isCancel(confirmed) || !confirmed) {
     prompts.cancel("Operation cancelled.");
@@ -45,75 +45,8 @@ export async function uninstallInteractive(prompts: PromptApi = clack): Promise<
   }
 
   prompts.outro("Uninstalling…");
-  await uninstall(roleId);
+  await uninstall(spec);
   return true;
-}
-
-/**
- * Whether `candidate` is `parent` itself or lies inside it. Both arguments must
- * be of the same kind (both realpath-resolved, or both absolute-normalized):
- * an equal-or-inside test on two different normalizations would compare apples
- * to oranges and could attribute a link to the wrong copy.
- */
-function isSameOrInside(candidate: string, parent: string): boolean {
-  return candidate === parent || candidate.startsWith(parent + sep);
-}
-
-/** Strip the `\\?\` prefix Windows junctions store in front of an absolute target. */
-function stripWindowsPrefix(target: string): string {
-  return target.startsWith("\\\\?\\") ? target.slice(4) : target;
-}
-
-/**
- * Whether the link at `linkPath` belongs to the role copy installed at
- * `rolePath` — i.e. whether its destination IS that directory or lies inside it.
- *
- * Identity is the destination, never the link's name: each sync target holds one
- * link per installed role, and the same role id can be installed from several
- * sources, so two links may share a name while pointing at different copies.
- * Resolving both sides first also keeps this honest on Windows, where
- * `createDirSymlink` creates a junction that stores an absolute native target
- * (see src/utils/symlink.ts): realpath reports where such a link actually points,
- * whereas the stored string alone would not be a reliable identity.
- *
- * Only a link that no longer resolves — its destination is already gone — falls
- * back to the target it stores, with the `\\?\` prefix junctions carry stripped,
- * so a dangling link still attributable to the removed copy is cleaned up
- * instead of being left behind.
- *
- * Every fs call is guarded: an unreadable link is left alone, never thrown on.
- */
-function linkPointsAtRole(linkPath: string, rolePath: string): boolean {
-  let linkReal: string | undefined;
-  let roleReal: string | undefined;
-  try {
-    linkReal = realpathSync(linkPath);
-  } catch {
-    linkReal = undefined;
-  }
-  try {
-    roleReal = realpathSync(rolePath);
-  } catch {
-    roleReal = undefined;
-  }
-
-  if (linkReal !== undefined) {
-    // A live link is attributable only when the role directory it would have to
-    // belong to is still there. A live link to another role — or to another
-    // source's still-installed copy of the same role id — must survive.
-    if (roleReal === undefined) return false;
-    return isSameOrInside(linkReal, roleReal);
-  }
-
-  // Dangling link: compare the target it stores, resolved against the link's own
-  // directory, with the (no longer existing) role directory.
-  let stored: string;
-  try {
-    stored = readlinkSync(linkPath);
-  } catch {
-    return false;
-  }
-  return isSameOrInside(resolve(dirname(linkPath), stripWindowsPrefix(stored)), rolePath);
 }
 
 /**
@@ -155,7 +88,7 @@ function collectRoleLinks(rolePath: string): string[] {
         // Unreadable entry — leave it alone.
         continue;
       }
-      if (linkPointsAtRole(linkPath, rolePath)) {
+      if (linkPointsAtPath(linkPath, rolePath)) {
         links.push(linkPath);
       }
     }
@@ -167,6 +100,7 @@ function collectRoleLinks(rolePath: string): string[] {
 export async function uninstall(spec: string): Promise<void> {
   const parsed = parseRoleSpec(spec);
   const roleId = parsed.roleId;
+  const roleLabel = displayRoleSpecPart(spec, roleId);
 
   // A `registry:role` spec selects that source's copy; a bare role selects the
   // only installed copy and refuses to guess when several sources provide one.
@@ -175,19 +109,24 @@ export async function uninstall(spec: string): Promise<void> {
     : findAllInLock(roleId);
 
   if (entries.length === 0) {
-    throw new Error(`Role '${roleId}' is not installed`);
+    throw new Error(`Role '${roleLabel}' is not installed`);
   }
 
   if (entries.length > 1) {
     throw new Error(
-      `Role '${roleId}' is installed from more than one source: ${entries.map((e) => e.registry).join(", ")} — specify one, e.g. 'rolebox uninstall ${entries[0].registry}:${roleId}'`,
+      `Role '${roleLabel}' is installed from more than one source: ${entries.map((e) => escapeForDisplay(e.registry)).join(", ")} — specify one, e.g. 'rolebox uninstall ${escapeForDisplay(formatRoleSpec({ registry: entries[0]!.registry, roleId }))}'`,
     );
   }
 
   const entry = entries[0];
 
   const { registry, version } = entry;
-  const rolePath = getRolePath(registry, roleId, version);
+  let rolePath: string;
+  try {
+    rolePath = getRolePath(registry, roleId, version);
+  } catch (error) {
+    throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
+  }
 
   // Resolve the links belonging to THIS copy while it is still on disk — a
   // destination can only be attributed reliably while it exists — across every
@@ -204,13 +143,13 @@ export async function uninstall(spec: string): Promise<void> {
     try {
       unlinkSync(linkPath);
     } catch {
-      console.warn("Warning: Failed to clean up symlink:", linkPath);
+      console.warn("Warning: Failed to clean up symlink:", escapeForDisplay(linkPath));
     }
   }
 
   removeFromLock(roleId, registry);
 
-  console.log(`✓ Uninstalled ${roleId}@${version}`);
+  console.log(`✓ Uninstalled ${roleLabel}@${escapeForDisplay(version)}`);
 }
 
 export default defineCommand({

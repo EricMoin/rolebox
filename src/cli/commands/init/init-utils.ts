@@ -1,4 +1,5 @@
 import { existsSync, readdirSync } from "node:fs";
+import { assertSafePathSegment } from "../../paths.ts";
 import { ROLE_YAML } from "../../../constants.ts";
 import { err, ok, type Result } from "../../../utils/result.ts";
 
@@ -42,6 +43,28 @@ export function validateInitRoleId(input: string): Result<{ normalized: string }
   }
 
   return ok({ normalized });
+}
+
+/**
+ * Validate a subagent display name and derive its normalized directory ID.
+ * Reuses the role-ID rules (lowercase, whitespace -> hyphen, ascii/hyphen/
+ * underscore only, no `--`, 1–100 chars) plus path-segment safety so the name
+ * can never escape `subagents/`.
+ */
+export function validateInitSubagentName(
+  input: string,
+): Result<{ normalized: string; display: string }, string> {
+  const display = typeof input === "string" ? input.trim() : "";
+  if (display === "") return err("Subagent name must not be empty");
+  const roleResult = validateInitRoleId(display);
+  if (!roleResult.ok) return err(roleResult.error);
+  const normalized = roleResult.value.normalized;
+  try {
+    assertSafePathSegment(normalized, "subagent name");
+  } catch (error) {
+    return err(error instanceof Error ? error.message : String(error));
+  }
+  return ok({ normalized, display });
 }
 
 /**

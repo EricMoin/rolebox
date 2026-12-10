@@ -332,3 +332,209 @@ describe("info across sources", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+
+// ── H4: display escaping of manifest/lock fields ───────────────────
+
+describe("info display safety", () => {
+  it("redacts URL-shaped specs in not-installed errors", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    createLockFile([]);
+    for (const spec of [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a\u001b\u2028",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+    ]) {
+      const { info } = await importInfo();
+      let error: unknown;
+      try {
+        await info(spec, false, false);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain('Role "https://***@');
+      expect(message, spec).toContain("is not installed");
+    }
+  });
+
+  it("redacts whitespace-bearing username-only userinfo in URL-shaped specs", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    createLockFile([]);
+    for (const spec of [
+      "https://EXAMPLE_USER NAME@example.com/a",
+      "https:// EXAMPLE_USER@example.com/a",
+      "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a\u001b\u2029",
+      "// EXAMPLE_USER@example.com/a",
+    ]) {
+      const { info } = await importInfo();
+      let error: unknown;
+      try {
+        await info(spec, false, false);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("***@");
+      expect(message, spec).toContain("is not installed");
+    }
+  });
+
+  it("redacts malformed URL specs and scheme-less credential fragments in errors", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    createLockFile([]);
+    const specs: Array<{ spec: string; host: string }> = [
+      { spec: "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "https:\\\\EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "https:/EXAMPLE_USER:EXAMPLE_SECRET@host/a\u001b\u2029", host: "host/a" },
+      { spec: "EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "EXAMPLE USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+    ];
+    for (const { spec, host } of specs) {
+      const { info } = await importInfo();
+      let error: unknown;
+      try {
+        await info(spec, false, false);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      const stack = String((error as Error).stack ?? "");
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(RAW_CONTROL_RE.test(stack), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(stack, spec).not.toContain("EXAMPLE_USER");
+      expect(stack, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain('Role "');
+      expect(message, spec).toContain("***@");
+      expect(message, spec).toContain(host);
+      expect(message, spec).toContain("is not installed");
+    }
+  });
+
+  it("keeps ordinary composite registry:role@version specs in errors", async () => {
+    createLockFile([]);
+    const { info } = await importInfo();
+    let error: unknown;
+    try {
+      await info("my-registry:my-role@2.0.0", false, false);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain('Role "my-role" is not installed');
+    expect(message).not.toContain("***@");
+  });
+
+  it("escapes manifest and lock fields in human output", async () => {
+    const roleDir = createRoleDir("oh-my-role", "evil-info", "1.0.0", {
+      name: "Bad\u001b[31mName",
+      description: "line1\nline2",
+      model: "model\u0007name",
+      mode: "primary\u001b[2J",
+      skills: ["skill\u001b"],
+      functions: ["fn\u0007"],
+      disable_functions: ["disabled\u001b"],
+      subagents: [{ name: "sub\u001b", description: "sub\ndesc" }],
+    });
+    const subDir = join(roleDir, "subagents", "child");
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, "role.yaml"), dump({ name: "Child\u001b", description: "child\ndesc" }), "utf-8");
+    createLockFile([{
+      role: "evil-info",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z\u001b[31m",
+      integrity: "sha256-a",
+    }]);
+
+    const { info } = await importInfo();
+    const { logs, run } = captureLogs(() => info("evil-info", false, false));
+    await run();
+    const output = logs.join("\n");
+
+    const unstyled = output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(unstyled).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("line1\nline2");
+    expect(output).toContain("Bad\\x1B[31mName");
+    expect(output).toContain("line1\\x0Aline2");
+    expect(output).toContain("model\\x07name");
+    expect(output).toContain("primary\\x1B[2J");
+    expect(output).toContain("skill\\x1B");
+    expect(output).toContain("fn\\x07");
+    expect(output).toContain("disabled\\x1B");
+    expect(output).toContain("sub\\x1B");
+    expect(output).toContain("child\\x0Adesc");
+    expect(output).toContain("2024-01-01T00:00:00Z\\x1B[31m");
+  });
+
+  it("keeps manifest values unmodified in JSON output", async () => {
+    createRoleDir("oh-my-role", "json-unsafe", "1.0.0", {
+      name: "Bad\u001bName",
+      description: "desc\nline",
+      model: "m\u0007",
+      skills: ["s\u001b"],
+    });
+    createLockFile([{
+      role: "json-unsafe",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { info } = await importInfo();
+    const { logs, run } = captureLogs(() => info("json-unsafe", true, false));
+    await run();
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.name).toBe("Bad\u001bName");
+    expect(parsed.description).toBe("desc\nline");
+    expect(parsed.model).toBe("m\u0007");
+    expect(parsed.skills).toEqual(["s\u001b"]);
+  });
+});
+
+
+describe("info damaged lock handling (H4)", () => {
+  it("shows escaped metadata instead of failing for an unusable role path", async () => {
+    createLockFile([{
+      role: "../evil",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { info } = await importInfo();
+    const { logs, run } = captureLogs(() => info("../evil", false, false));
+    await run();
+    const output = logs.join("\n");
+    expect(output).toContain("(invalid role path)");
+    expect(output).toContain("../evil");
+  });
+
+  it("keeps JSON for an unusable role path parseable", async () => {
+    createLockFile([{
+      role: "../evil",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { info } = await importInfo();
+    const { logs, run } = captureLogs(() => info("../evil", true, false));
+    await run();
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.path).toBe("(invalid role path)");
+    expect(parsed.role).toBe("../evil");
+  });
+});

@@ -20,29 +20,25 @@
  * @module
  */
 
-import { readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { getDataDir } from "../cli/paths.ts";
+import { roleboxDataDir } from "../platform/paths.ts";
 import { graphStoreRoot } from "../graph/store/schema.ts";
 import {
   createCodexMcpServer,
   type CodexMcpServer,
 } from "../platform/adapters/codex/mcp/server.ts";
-import { installProtocolStdoutGuard } from "../platform/adapters/codex/mcp/stdout-guard.ts";
-import { resolveRoleboxDirectories, initializeRoleboxRuntime } from "../platform/factory.ts";
 import { createCodexRuntime } from "../platform/adapters/codex/runtime.ts";
 import { syncCodexAgents } from "../platform/adapters/codex/installation/agents.ts";
 import type { CodexSessionOptions } from "../platform/adapters/codex/session.ts";
-import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
-import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
-import { buildComputerContext } from "../computer/context.ts";
-import { buildBrowseContext } from "../browse/context.ts";
 import type { CanonicalToolContext } from "../platform/types.ts";
-import { roleFunctionsMap } from "../resolver/registry.ts";
-import { syncSkillSymlinks } from "../sync/skill-symlinks.ts";
-import { configureLogDirectory, createSubLogger, formatError } from "../logger.ts";
+import { createSubLogger } from "../logger.ts";
+import {
+  bootRoleboxMcp,
+  buildMcpToolInstructions,
+  resolveMcpPackageVersion,
+  runDirectEntry,
+  serveMcpStdio,
+} from "./shared/mcp-entry.ts";
 
 /** Legacy session attribution override for clients without per-call thread metadata. */
 export const CODEX_SESSION_ID_ENV = "ROLEBOX_SESSION_ID";
@@ -74,17 +70,6 @@ export function resolveCodexSessionId(
   return DEFAULT_CODEX_SESSION_ID;
 }
 
-/** Read the package version for MCP serverInfo; never fails the boot. */
-function resolvePackageVersion(): string {
-  try {
-    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "package.json");
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf-8")) as { version?: unknown };
-    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
-  } catch {
-    return "0.0.0";
-  }
-}
-
 /**
  * The MCP `instructions` string: the workflow blocks for the tool families this
  * server actually registered. Each builder returns `""` when none of its names
@@ -92,28 +77,24 @@ function resolvePackageVersion(): string {
  * it — the tool list and the instructions cannot disagree.
  */
 export function buildCodexInstructions(tools: Record<string, unknown>): string {
-  const names = Object.keys(tools);
-  return [
-    buildComputerContext({ tools: names }),
-    buildBrowseContext({ tools: names }),
-    ...("graph_declare" in tools ? [
-      "## Codex rolebox execution\n" +
-      "Public roles are native agents named rolebox--<role-id>; private children are canonical graph targets available only to their owning role. " +
-      "graph_declare starts Codex workers whose native tools run in a sandboxed exec-server; model requests stay in app-server. Only accepted graph_submit_outcome submissions settle explicit outcomes. " +
-      ("graph_wait" in tools
-        ? "After graph_declare, inspect parent_notification.available. If true, the shared host can notify this parent after its current turn ends: " +
-          "tell the user work is running in the background and end the turn; do not poll graph_status or call graph_wait. " +
-          "A committed graph completion or attention notification will continue this session through a new turn. " +
-          "If parent_notification.available is false, use graph_wait with the graph_id as a fallback instead of repeatedly polling graph_status. " +
-          "It returns when the selected run completes, stops, or needs attention, with the committed snapshot and accepted output. " +
-          "On timeout, call graph_wait again with the returned graph_id and run_id. Continue dependent work only after status=complete; handle attention, stopped, or cancelled results explicitly. " +
-          "Cancellation only ends the wait; use graph_control for lifecycle changes. "
-        : "Use graph_status to collect results and graph_control for lifecycle changes. ") +
-      "An external UI-owned chat can only be woken through its own shared app-server; do not assume this capability without parent_notification.available=true. " +
-      "Graph workers use native Codex task tools and role-scoped resource loaders; recursive agents and graph control remain unavailable. " +
-      "Execution and session forks require Codex's host-supplied thread and sandbox metadata; never supply or invent these as tool arguments.",
-    ] : []),
-  ].filter(Boolean).join("\n\n");
+  const graphSection = "graph_declare" in tools ? [
+    "## Codex rolebox execution\n" +
+    "Public roles are native agents named rolebox--<role-id>; private children are canonical graph targets available only to their owning role. " +
+    "graph_declare starts Codex workers whose native tools run in a sandboxed exec-server; model requests stay in app-server. Only accepted graph_submit_outcome submissions settle explicit outcomes. " +
+    ("graph_wait" in tools
+      ? "After graph_declare, inspect parent_notification.available. If true, the shared host can notify this parent after its current turn ends: " +
+        "tell the user work is running in the background and end the turn; do not poll graph_status or call graph_wait. " +
+        "A committed graph completion or attention notification will continue this session through a new turn. " +
+        "If parent_notification.available is false, use graph_wait with the graph_id as a fallback instead of repeatedly polling graph_status. " +
+        "It returns when the selected run completes, stops, or needs attention, with the committed snapshot and accepted output. " +
+        "On timeout, call graph_wait again with the returned graph_id and run_id. Continue dependent work only after status=complete; handle attention, stopped, or cancelled results explicitly. " +
+        "Cancellation only ends the wait; use graph_control for lifecycle changes. "
+      : "Use graph_status to collect results and graph_control for lifecycle changes. ") +
+    "An external UI-owned chat can only be woken through its own shared app-server; do not assume this capability without parent_notification.available=true. " +
+    "Graph workers use native Codex task tools and role-scoped resource loaders; recursive agents and graph control remain unavailable. " +
+    "Execution and session forks require Codex's host-supplied thread and sandbox metadata; never supply or invent these as tool arguments.",
+  ] : [];
+  return buildMcpToolInstructions(tools, graphSection);
 }
 
 /**
@@ -140,37 +121,24 @@ export async function startCodexMcpServer(
   } = {},
 ): Promise<CodexMcpServer> {
   const workingDir = options.directory ?? process.cwd();
-  configureLogDirectory(workingDir);
-
-  const dirs = resolveRoleboxDirectories({ workingDir, platformId: "codex" });
-
-  const { resolvedRoles, discovered, resolved, skipped } = await initializeRoleboxRuntime({
-    directories: dirs,
-    roleFunctionsMap,
+  const boot = await bootRoleboxMcp({
+    workingDir,
+    platformId: "codex",
+    computerUse: options.computerUse,
+    browseUse: options.browseUse,
+    log,
+    syncNativeAgents: ({ resolvedRoles, directories, projectDir }) => syncCodexAgents(resolvedRoles, {
+      codexHome: directories.configDir,
+      ...(projectDir ? { projectDir: workingDir } : {}),
+    }),
   });
-
-  syncSkillSymlinks(resolvedRoles, dirs.globalSkillsDir);
-  const native = syncCodexAgents(resolvedRoles, {
-    codexHome: dirs.configDir,
-    ...(dirs.roleboxDir === join(workingDir, "rolebox") ? { projectDir: workingDir } : {}),
-  });
-  for (const warning of native.warnings) log.warn(warning);
-
-  // Global availability gates remain independent of the acting role's policy.
-  const computerUseGate = resolveComputerUseGate({
-    hostOverride: options.computerUse,
-    workspaceDir: workingDir,
-  });
-  const browseUseGate = resolveBrowseUseGate({
-    hostOverride: options.browseUse,
-    workspaceDir: workingDir,
-  });
+  const { directories, resolvedRoles, discovered, resolved, skipped, computerUseGate, browseUseGate } = boot;
 
   const runtime = createCodexRuntime({
     roles: resolvedRoles,
     directory: workingDir,
-    storeRoot: graphStoreRoot(getDataDir(), workingDir),
-    codexHome: dirs.configDir,
+    storeRoot: graphStoreRoot(roleboxDataDir(), workingDir),
+    codexHome: directories.configDir,
     rpcFactory: options.rpcFactory,
     computerUse: computerUseGate.enabled,
     browseUse: browseUseGate.enabled,
@@ -211,7 +179,7 @@ export async function startCodexMcpServer(
     sandboxState: true,
     onClose: () => runtime.close(),
     instructions: buildCodexInstructions(tools),
-    serverVersion: resolvePackageVersion(),
+    serverVersion: resolveMcpPackageVersion(),
     output: options.output,
     contextFactory,
     onError(message: string): void {
@@ -229,8 +197,8 @@ export async function startCodexMcpServer(
     computerUseReason: computerUseGate.reason,
     browseUse: browseUseGate.enabled,
     browseUseReason: browseUseGate.reason,
-    roleboxDir: dirs.roleboxDir,
-    globalSkillsDir: dirs.globalSkillsDir,
+    roleboxDir: directories.roleboxDir,
+    globalSkillsDir: directories.globalSkillsDir,
   });
 
   return server;
@@ -238,44 +206,14 @@ export async function startCodexMcpServer(
 
 /** Boot the server and serve it until stdin ends. */
 export async function main(): Promise<void> {
-  // Install before booting anything that might log: fd 1 is the protocol
-  // channel on this transport, so stdout is diverted to stderr and the server
-  // gets the captured writer for its own responses. That writer also carries
-  // asynchronous stdout failures (EPIPE), so the server stops writing instead
-  // of crashing. Never restored — the process serves until stdin closes.
-  const guard = installProtocolStdoutGuard();
-  const server = await startCodexMcpServer({ output: guard.stream });
-  const interrupt = () => { server.close(); process.stdin.destroy(); process.exitCode = 130; };
-  const terminate = () => { server.close(); process.stdin.destroy(); process.exitCode = 143; };
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", terminate);
-  try { await server.serve(); }
-  finally {
-    process.removeListener("SIGINT", interrupt);
-    process.removeListener("SIGTERM", terminate);
-    server.close();
-  }
+  await serveMcpStdio(output => startCodexMcpServer({ output }));
 }
 
-/** Whether this module was launched as the process entry (not imported). */
-function isDirectEntryPoint(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isDirectEntryPoint()) {
-  void main().catch((err: unknown) => {
-    // A boot failure must be visible: report it on stderr and exit non-zero
-    // instead of vanishing silently.
-    process.stderr.write("[rolebox codex] fatal: " + formatError(err).message + "\n");
-    process.exitCode = 1;
-  });
-}
+runDirectEntry({
+  metaUrl: import.meta.url,
+  label: "codex",
+  main,
+});
 
 /** Default export for parity with the other harness entries. */
 export default { startCodexMcpServer, main };

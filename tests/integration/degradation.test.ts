@@ -236,20 +236,14 @@ describe("degradation integration", () => {
 
         // ── Assertions ────────────────────────────────────────
         //
-        // PluginCore.init() runs StartupChecker.checkAll() FIRST as a
-        // defense-in-depth layer. This happens BEFORE RecoveryService.init()
-        // fires. So the corrupt files are already quarantined by the time
-        // RecoveryService runs its own second-pass StartupChecker.
-        //
-        // Therefore RecoveryService's startupHealth shows clean (post-cleanup),
-        // which is the CORRECT behavior for the second-pass defense layer.
-        // We verify the quarantine happened via filesystem inspection.
-
+        // PluginCore.init() runs StartupChecker.checkAll() once and passes the
+        // result to services through the context; RecoveryService does not
+        // repeat the side-effecting scan. Its health therefore reflects the
+        // actual quarantines instead of a clean second pass.
         const startupHealth = recoveryService.getStartupHealth();
         expect(startupHealth).toBeDefined();
-        // Files already cleaned by PluginCore's first pass → healthy
-        expect(startupHealth!.healthy).toBe(true);
-        expect(startupHealth!.quarantined).toHaveLength(0);
+        expect(startupHealth!.healthy).toBe(false);
+        expect(startupHealth!.quarantined.length).toBeGreaterThanOrEqual(2);
 
         // ── Filesystem: corrupt files were moved to quarantine/ ──
         const quarantineDir = path.join(stateDir, "quarantine");
@@ -268,10 +262,10 @@ describe("degradation integration", () => {
         const stateEntries = readdirSync(stateDir);
         expect(stateEntries).toContain("loops-valid.json");
 
-        // ── health(): RecoveryService sees clean post-cleanup state ─
+        // ── health(): RecoveryService reports the quarantines ─
         const health = recoveryService.health();
-        // After second pass, StartupHealth is clean; no degraded report needed
-        expect(health.status).toBe("healthy");
+        expect(health.status).toBe("degraded");
+        expect(health.detail).toContain("quarantined");
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }

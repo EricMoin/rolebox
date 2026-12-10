@@ -18,13 +18,16 @@
  * @module
  */
 
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   tryReadJson,
   listStateFiles,
   listNDJSONFiles,
-} from "../cli/commands/monitor/monitor-reader-utils.ts";
+} from "../platform/state/reader-utils.ts";
+import { parseDispatchFile, parseFunctionStateFile } from "../platform/state/validation.ts";
+import { parseGraphEventLine } from "../platform/state/graph.ts";
+import type { GraphEvent } from "../platform/state/types.ts";
 import { createLogger } from "../log/index.ts";
 import { stateDirFor } from "../utils/state-paths.ts";
 import type { TuiPluginApi } from "@opencode-ai/plugin/tui";
@@ -194,89 +197,6 @@ export class EventBuffer {
   }
 }
 
-// ── Raw file types (subset of dispatch-*.json / fnstate-*.json) ───────────
-
-interface RawDispatchTask {
-  id: string;
-  sessionId: string;
-  status: string;
-  agent: string;
-  description?: string;
-  startedAt: string;
-  completedAt?: string;
-  error?: string;
-}
-
-interface RawDispatchFile {
-  version: number;
-  tasks: RawDispatchTask[];
-}
-
-interface RawFnEntry {
-  name: string;
-  state: {
-    phase: string;
-    continuationCount?: number;
-  };
-}
-
-interface RawFnSession {
-  sessionId: string;
-  fns: RawFnEntry[];
-}
-
-interface RawFnStateFile {
-  version: number;
-  sessions: RawFnSession[];
-}
-
-// ── Graph event NDJSON (raw subset of graph-events-*.ndjson lines) ───────
-
-/** The subset of a `graph-events-*.ndjson` line this bridge surfaces. */
-interface RawGraphEventLine {
-  ts: number;
-  graphId: string;
-  nodeId?: string;
-  event: string;
-  status?: string;
-  signalType?: string;
-  agent?: string;
-}
-
-/**
- * Parse a single NDJSON line into a {@link RawGraphEventLine}, or null when
- * the line is malformed (not valid JSON, or missing the required `ts` /
- * `graphId` / `event` fields). Never throws.
- */
-function parseGraphEventLine(line: string): RawGraphEventLine | null {
-  const trimmed = line.trim();
-  if (trimmed === "") return null;
-
-  let record: unknown;
-  try {
-    record = JSON.parse(trimmed);
-  } catch {
-    return null; // malformed line — skip
-  }
-  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
-
-  const rec = record as Record<string, unknown>;
-  if (typeof rec.ts !== "number") return null;
-  if (typeof rec.graphId !== "string") return null;
-  if (typeof rec.event !== "string") return null;
-
-  const out: RawGraphEventLine = {
-    ts: rec.ts,
-    graphId: rec.graphId,
-    event: rec.event,
-  };
-  if (typeof rec.nodeId === "string") out.nodeId = rec.nodeId;
-  if (typeof rec.status === "string") out.status = rec.status;
-  if (typeof rec.signalType === "string") out.signalType = rec.signalType;
-  if (typeof rec.agent === "string") out.agent = rec.agent;
-  return out;
-}
-
 /**
  * Map a parsed graph-event line onto the TUI {@link RoleboxEvent} vocabulary.
  *
@@ -287,8 +207,10 @@ function parseGraphEventLine(line: string): RawGraphEventLine | null {
  * `budget_update` and any unknown event kinds have no TUI surface and are
  * skipped (null). Node events missing a `nodeId` are dropped.
  */
-function toGraphEvent(record: RawGraphEventLine): RoleboxEvent | null {
-  const ts = new Date(record.ts).toISOString();
+function toGraphEvent(record: GraphEvent): RoleboxEvent | null {
+  const date = new Date(record.ts);
+  if (Number.isNaN(date.getTime())) return null;
+  const ts = date.toISOString();
   switch (record.event) {
     case "node_dispatched":
       if (record.nodeId === undefined) return null;
@@ -401,8 +323,13 @@ export class GraphEventPoll {
       let content: string;
       try {
         content = readFileSync(path, "utf-8");
-      } catch {
-        continue; // unreadable / vanished file — skip this poll
+      } catch (err) {
+        if (err instanceof Error && "code" in err && err.code === "ENOENT") continue;
+        log.debug("the graph-event file could not be read, so this poll skipped it", {
+          path,
+          reason: describeFailure(err),
+        });
+        continue;
       }
 
       if (offset > content.length) {
@@ -480,6 +407,9 @@ export function createEventBridge(
   const graphEventsPoll = new GraphEventPoll(stateDir);
   const FAST_POLL_MS = 250;
   const ATTENTION_THROTTLE_MS = 1_000;
+  const attentionEnabled =
+    typeof api.attention?.notify === "function" &&
+    api.tuiConfig?.attention?.enabled !== false;
 
   // ── Delta tracking ──
   const knownTasks = new Map<string, TaskState>();
@@ -496,17 +426,29 @@ export function createEventBridge(
     try {
       for (const dispatchPath of listStateFiles(stateDir, "dispatch-")) {
         const raw = tryReadJson(dispatchPath);
-        if (!raw || typeof raw !== "object" || !("tasks" in raw)) continue;
-        const file = raw as RawDispatchFile;
-        if (!Array.isArray(file.tasks)) continue;
+        if (raw === null) continue;
+        const file = parseDispatchFile(raw);
+        if (file === null) {
+          log.warn("a dispatch state file was ignored because it has no tasks array", {
+            path: dispatchPath,
+          });
+          continue;
+        }
+        if (file.rejectedTasks > 0) {
+          log.warn("malformed dispatch task rows were skipped", {
+            path: dispatchPath,
+            rejected: file.rejectedTasks,
+          });
+        }
 
         for (const st of file.tasks) {
+          const sessionId = st.sessionId ?? "";
           const prev = knownTasks.get(st.id);
           const now: TaskState = {
             status: st.status,
             agent: st.agent,
             description: st.description,
-            sessionId: st.sessionId,
+            sessionId,
           };
 
           if (!prev) {
@@ -520,7 +462,7 @@ export function createEventBridge(
                 taskId: st.id,
                 agent: st.agent,
                 description: st.description,
-                sessionId: st.sessionId,
+                sessionId,
               });
             }
             // If it already terminal, emit error immediately
@@ -545,7 +487,7 @@ export function createEventBridge(
                 taskId: st.id,
                 agent: st.agent,
                 description: st.description,
-                sessionId: st.sessionId,
+                sessionId,
               });
             } else if (st.status === "completed" || st.status === "cancelled") {
               events.push({
@@ -568,8 +510,12 @@ export function createEventBridge(
           }
         }
       }
-    } catch {
-      // State directory may not exist yet — silent
+    } catch (err) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+        log.warn("dispatch state polling failed; this tick skipped task transitions", {
+          reason: describeFailure(err),
+        });
+      }
     }
     return events;
   }
@@ -579,12 +525,23 @@ export function createEventBridge(
     try {
       for (const fnstatePath of listStateFiles(stateDir, "fnstate-")) {
         const raw = tryReadJson(fnstatePath);
-        if (!raw || typeof raw !== "object" || !("sessions" in raw)) continue;
-        const file = raw as RawFnStateFile;
-        if (!Array.isArray(file.sessions)) continue;
+        if (raw === null) continue;
+        const file = parseFunctionStateFile(raw);
+        if (file === null) {
+          log.warn("a function state file was ignored because it has no sessions array", {
+            path: fnstatePath,
+          });
+          continue;
+        }
+        if (file.rejectedSessions > 0 || file.rejectedFunctions > 0) {
+          log.warn("malformed function state rows were skipped", {
+            path: fnstatePath,
+            rejectedSessions: file.rejectedSessions,
+            rejectedFunctions: file.rejectedFunctions,
+          });
+        }
 
         for (const session of file.sessions) {
-          if (!session.sessionId || !Array.isArray(session.fns)) continue;
           for (const fn of session.fns) {
             const key = `${session.sessionId}\u0000${fn.name}`;
             const prev = knownFunctions.get(key);
@@ -610,7 +567,7 @@ export function createEventBridge(
                   name: fn.name,
                   sessionId: session.sessionId,
                 });
-              } else if (prev.phase === "complete" && fn.state.phase !== "complete") {
+              } else if (prev.phase === "complete") {
                 // Reactivation
                 events.push({
                   type: "function_activate",
@@ -624,8 +581,12 @@ export function createEventBridge(
           }
         }
       }
-    } catch {
-      // Silent
+    } catch (err) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+        log.warn("function state polling failed; this tick skipped function transitions", {
+          reason: describeFailure(err),
+        });
+      }
     }
     return events;
   }
@@ -641,6 +602,7 @@ export function createEventBridge(
   }
 
   async function handleErrorEvent(evt: DispatchErrorEvent): Promise<void> {
+    if (!attentionEnabled) return;
     if (shouldThrottleNotification(evt.agent)) return;
     try {
       await api.attention.notify({
@@ -665,12 +627,13 @@ export function createEventBridge(
 
   // ── Poll tick ──
 
-  function tick(): void {
+  function tick(emit = true): void {
     if (!polling) return;
 
     const dispatchEvents = readDispatchEvents();
     const functionEvents = readFunctionEvents();
     const graphEvents = graphEventsPoll.poll();
+    if (!emit) return;
     const allEvents = [...dispatchEvents, ...functionEvents, ...graphEvents];
 
     if (allEvents.length === 0) return;
@@ -680,7 +643,12 @@ export function createEventBridge(
     // Fire attention notifications for error/timeout events
     for (const evt of allEvents) {
       if (evt.type === "dispatch_error") {
-        handleErrorEvent(evt);
+        void handleErrorEvent(evt).catch(err => {
+          log.warn("a dispatch error event could not be processed", {
+            taskId: evt.taskId,
+            reason: describeFailure(err),
+          });
+        });
       }
     }
   }
@@ -733,22 +701,36 @@ export function createEventBridge(
 
   // ── Start fast-poll ──
 
-  if (existsSync(stateDir)) {
-    // Pre-populate known state so first tick only emits deltas
-    tick();
-  }
-  pollTimer = setInterval(tick, FAST_POLL_MS);
+  // Prime the delta baseline even when the directory is absent: historical
+  // state must never turn into a burst of live events or notifications.
+  tick(false);
+  pollTimer = setInterval(() => tick(), FAST_POLL_MS);
 
   // ── Cleanup ──
 
+  let disposed = false;
+  let lifecycleRegistered = false;
+  let abortFallback: (() => void) | undefined;
   const dispose = () => {
+    if (disposed) return;
+    disposed = true;
     polling = false;
+    if (abortFallback !== undefined) {
+      api.lifecycle.signal.removeEventListener("abort", abortFallback);
+      abortFallback = undefined;
+    }
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
-    for (const cleanup of opencodeCleanups) {
-      try { cleanup(); } catch { /* ignore */ }
+    for (const cleanup of opencodeCleanups.splice(0)) {
+      try {
+        cleanup();
+      } catch (err) {
+        log.warn("an event subscription cleanup failed during TUI dispose", {
+          reason: describeFailure(err),
+        });
+      }
     }
     buffer.clear();
     knownTasks.clear();
@@ -757,28 +739,31 @@ export function createEventBridge(
     lastErrorNotify.clear();
   };
 
-  // Register lifecycle cleanup via api.lifecycle.onDispose
+  // ONE lifecycle registration: the host disposer is authoritative. The abort
+  // signal is only a fallback for hosts that expose no disposer, so a normal
+  // shutdown never invokes the cleanup twice.
   try {
     api.lifecycle.onDispose(dispose);
-  } catch {
-    // Fallback: also register on the AbortSignal
-    try {
-      api.lifecycle.signal.addEventListener("abort", dispose, { once: true });
-    } catch {
-      // No lifecycle available — caller must call dispose() manually
-    }
+    lifecycleRegistered = true;
+  } catch (err) {
+    log.warn("the TUI lifecycle disposer could not be registered", {
+      reason: describeFailure(err),
+    });
   }
-
-  // Also clean up on signal abort
-  try {
-    api.lifecycle.signal.addEventListener("abort", dispose, { once: true });
-  } catch {
-    // Signal not available — ok
+  if (!lifecycleRegistered) {
+    try {
+      abortFallback = dispose;
+      api.lifecycle.signal.addEventListener("abort", abortFallback, { once: true });
+    } catch (err) {
+      log.warn("the TUI lifecycle abort fallback could not be registered; call dispose() manually", {
+        reason: describeFailure(err),
+      });
+    }
   }
 
   return {
     buffer,
     dispose,
-    attentionEnabled: true,
+    attentionEnabled,
   };
 }

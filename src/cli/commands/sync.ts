@@ -6,6 +6,8 @@ import { SyncTarget } from "../../constants.ts";
 import { scanModelsForTarget } from "../../platform/model-catalog/index.ts";
 import { PLATFORM_REGISTRY } from "../../platform/registry.ts";
 import { findPlaceholderRoles } from "../role-models.ts";
+import { formatRoleSpec } from "../role-spec.ts";
+import { escapeErrorForDisplay, escapeForDisplay, sanitizeErrorForDisplay } from "../display-safety.ts";
 import type { RoleModelEntry } from "../role-models.ts";
 import {
   existsSync,
@@ -50,11 +52,29 @@ function makeBackupPath(syncTarget: string, role: string): string {
  */
 export async function sync(target: string, relink = false): Promise<void> {
   const syncTarget = getSyncTarget(target);
+  const lock = loadLock();
+
+  // One harness target can only hold one directory per role ID. Several
+  // registry copies of the same role ID cannot be deployed at once without
+  // silently overwriting one another, so refuse before touching the target.
+  const byRole = new Map<string, typeof lock.roles>();
+  for (const entry of lock.roles) {
+    const list = byRole.get(entry.role);
+    if (list) list.push(entry);
+    else byRole.set(entry.role, [entry]);
+  }
+  for (const [role, entries] of byRole) {
+    if (entries.length < 2) continue;
+    const specs = entries
+      .map((entry) => escapeForDisplay(formatRoleSpec({ registry: entry.registry, roleId: role })))
+      .join(", ");
+    throw new Error(
+      `Role '${escapeForDisplay(role)}' is installed from more than one source (${specs}); sync can only deploy one copy per role ID. Remove one with e.g. \`rolebox uninstall ${escapeForDisplay(formatRoleSpec({ registry: entries[0]!.registry, roleId: role }))}\`.`,
+    );
+  }
 
   mkdirSync(syncTarget, { recursive: true });
   syncBuiltinSkills(getTargetSkillsDir(target));
-
-  const lock = loadLock();
 
   let synced = 0;
   let skipped = 0;
@@ -63,12 +83,17 @@ export async function sync(target: string, relink = false): Promise<void> {
 
   for (const entry of lock.roles) {
     const { role, registry, version } = entry;
-    const sourcePath = getRolePath(registry, role, version);
+    let sourcePath: string;
+    try {
+      sourcePath = getRolePath(registry, role, version);
+    } catch (error) {
+      throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
+    }
     const targetPath = join(syncTarget, role);
 
     if (!existsSync(sourcePath)) {
       console.warn(
-        `Warning: source for '${role}' not found at ${sourcePath}, skipping. Try reinstalling: rolebox install ${role}`,
+        `Warning: source for '${escapeForDisplay(role)}' not found at ${escapeForDisplay(sourcePath)}, skipping. Try reinstalling: rolebox install ${escapeForDisplay(role)}`,
       );
       skipped++;
       continue;
@@ -93,7 +118,7 @@ export async function sync(target: string, relink = false): Promise<void> {
       if (!relink) {
         // Default behavior: report only, never mutate a divergent directory.
         console.warn(
-          `Warning: '${targetPath}' is a regular directory, skipping`,
+          `Warning: '${escapeForDisplay(targetPath)}' is a regular directory, skipping`,
         );
         unlinkedDirs.push({ role, path: targetPath });
         skipped++;
@@ -110,7 +135,7 @@ export async function sync(target: string, relink = false): Promise<void> {
       }
     } else {
       console.warn(
-        `Warning: '${targetPath}' is a regular file, skipping`,
+        `Warning: '${escapeForDisplay(targetPath)}' is a regular file, skipping`,
       );
       skipped++;
     }
@@ -139,7 +164,7 @@ export async function sync(target: string, relink = false): Promise<void> {
     // target dir might not exist or be unreadable — non-fatal
   }
 
-  const parts: string[] = [`Synced ${synced} roles to ${target}`];
+  const parts: string[] = [`Synced ${synced} roles to ${escapeForDisplay(target)}`];
   if (skipped > 0) parts.push(`${skipped} skipped`);
   if (cleaned > 0) parts.push(`${cleaned} cleaned`);
   console.log(parts.join(", "));
@@ -151,8 +176,9 @@ export async function sync(target: string, relink = false): Promise<void> {
   // the descriptor for the target and calls the hook when one is declared.
   const descriptor = PLATFORM_REGISTRY.find((p) => p.id === target);
   const report = (line: string, level: "info" | "warn" = "info"): void => {
-    if (level === "warn") console.warn(line);
-    else console.log(line);
+    const safeLine = escapeForDisplay(line);
+    if (level === "warn") console.warn(safeLine);
+    else console.log(safeLine);
   };
   await descriptor?.postSync?.({ syncTarget, report });
 
@@ -164,8 +190,8 @@ export async function sync(target: string, relink = false): Promise<void> {
     console.log("");
     console.log("↻ Relinked divergent role directories:");
     for (const { role, target: tPath, backup } of relinkedDirs) {
-      console.log(`   ${role}: backup → ${backup}`);
-      console.log(`   ${role}: symlink → ${tPath}`);
+      console.log(`   ${escapeForDisplay(role)}: backup → ${escapeForDisplay(backup)}`);
+      console.log(`   ${escapeForDisplay(role)}: symlink → ${escapeForDisplay(tPath)}`);
     }
   }
 
@@ -177,7 +203,7 @@ export async function sync(target: string, relink = false): Promise<void> {
     console.log("");
     console.warn("⚠  Role directories not tracked by rolebox detected:");
     for (const { role, path } of unlinkedDirs) {
-      console.warn(`   ${role}: ${path}`);
+      console.warn(`   ${escapeForDisplay(role)}: ${escapeForDisplay(path)}`);
     }
     console.log("");
     console.log(
@@ -216,8 +242,8 @@ export async function sync(target: string, relink = false): Promise<void> {
     console.log("");
     console.warn("⚠  Roles with unconfigured models detected:");
     for (const { role, entries } of rolesWithPlaceholders) {
-      const models = [...new Set(entries.map((e) => e.model))].join(", ");
-      console.warn(`   ${role}: ${models}`);
+      const models = [...new Set(entries.map((e) => e.model))].map(escapeForDisplay).join(", ");
+      console.warn(`   ${escapeForDisplay(role)}: ${models}`);
     }
     console.log("");
     console.log("   Run `rolebox config <role-name>` to configure models interactively.");

@@ -1,25 +1,7 @@
-import { renameSync, rmSync, cpSync, mkdirSync, accessSync, constants, lstatSync, chmodSync, readdirSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, dirname } from "node:path";
-import { normalizeWorkspaceDir, roleMemoryDbPath, ROLEBOX_DIR } from "../utils/state-paths.ts";
-
-/** Find a workspace marker without treating the role memory directory as an enclosing project. */
-export function resolveProjectRoot(start: string): string {
-  const roleMemoryDir = normalizeWorkspaceDir(dirname(roleMemoryDbPath()));
-  const userHome = normalizeWorkspaceDir(homedir());
-  let dir = start;
-  for (let i = 0; i < 64; i++) {
-    const marker = join(dir, ROLEBOX_DIR);
-    if (existsSync(marker)) {
-      if (normalizeWorkspaceDir(dir) === userHome || normalizeWorkspaceDir(marker) === roleMemoryDir) return start;
-      return dir;
-    }
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return start;
-}
+import { renameSync, rmSync, cpSync, mkdirSync, accessSync, constants, lstatSync, chmodSync, readdirSync, existsSync, realpathSync, readlinkSync } from "node:fs";
+import { join, dirname, resolve, sep } from "node:path";
+export { resolveProjectRoot } from "../utils/project-root.ts";
+import { sanitizeErrorForDisplay, sanitizeTextForDisplay } from "./display-safety.ts";
 
 /**
  * Make a tree removable by its owner. A tree that came out of an archive can
@@ -27,11 +9,16 @@ export function resolveProjectRoot(start: string): string {
  * `rmSync` fail with EACCES while it is walking the tree.
  */
 function makeTreeRemovable(dir: string): void {
-  let entries: string[];
   try {
     // chmod first: a 0500 directory cannot be listed by its owner, so the
-    // entries have to be made reachable before they can be walked.
+    // entries have to be made reachable before they can be walked. A failed
+    // chmod does not stop the walk; listing is still attempted.
     chmodSync(dir, 0o700);
+  } catch {
+    // Continue: the directory may still be listable/removable.
+  }
+  let entries: string[];
+  try {
     entries = readdirSync(dir);
   } catch {
     return;
@@ -69,15 +56,15 @@ export function removeTreeBestEffort(dir: string): void {
 }
 
 function notWritableHint(dir: string): string {
-  return `directory ${dir} is not writable; set ROLEBOX_CONFIG_DIR / ROLEBOX_DATA_DIR or fix permissions`;
+  return sanitizeTextForDisplay(`directory ${dir} is not writable; set ROLEBOX_CONFIG_DIR / ROLEBOX_DATA_DIR or fix permissions`);
 }
 
 function notADirectoryHint(dir: string): string {
-  return `path ${dir} exists but is not a directory`;
+  return sanitizeTextForDisplay(`path ${dir} exists but is not a directory`);
 }
 
 function componentNotADirectoryHint(dir: string): string {
-  return `cannot create ${dir}: a path component is not a directory`;
+  return sanitizeTextForDisplay(`cannot create ${dir}: a path component is not a directory`);
 }
 
 // A Map, not an object literal: err.code is an arbitrary string carried by an
@@ -105,7 +92,7 @@ function fsErrorCode(err: unknown): string | undefined {
 function dirError(dir: string, err: unknown): Error | undefined {
   const code = fsErrorCode(err);
   const hint = code === undefined ? undefined : DIR_ERROR_HINTS.get(code);
-  return hint === undefined ? undefined : new Error(hint(dir), { cause: err });
+  return hint === undefined ? undefined : new Error(hint(dir), { cause: sanitizeErrorForDisplay(err) });
 }
 
 /**
@@ -128,12 +115,55 @@ export function ensureWritableDir(dir: string): void {
   }
 }
 
+function isSameOrInside(candidate: string, parent: string): boolean {
+  return candidate === parent || candidate.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+
+/** Strip the `\\?\` prefix Windows junctions store in front of an absolute target. */
+function stripWindowsPrefix(target: string): string {
+  return target.startsWith("\\\\?\\") ? target.slice(4) : target;
+}
+
+/**
+ * Whether the link at `linkPath` belongs to the role copy installed at
+ * `targetPath` — its destination is that directory or lies inside it. A
+ * dangling link is attributed through the target it stores. Every fs call is
+ * guarded; an unreadable link is not attributed, never thrown on.
+ */
+export function linkPointsAtPath(linkPath: string, targetPath: string): boolean {
+  let linkReal: string | undefined;
+  let targetReal: string | undefined;
+  try {
+    linkReal = realpathSync(linkPath);
+  } catch {
+    linkReal = undefined;
+  }
+  try {
+    targetReal = realpathSync(targetPath);
+  } catch {
+    targetReal = undefined;
+  }
+
+  if (linkReal !== undefined) {
+    if (targetReal === undefined) return false;
+    return isSameOrInside(linkReal, targetReal);
+  }
+
+  let stored: string;
+  try {
+    stored = readlinkSync(linkPath);
+  } catch {
+    return false;
+  }
+  return isSameOrInside(resolve(dirname(linkPath), stripWindowsPrefix(stored)), targetPath);
+}
+
 function assertDestinationAbsent(src: string, dest: string): void {
   // lstatSync does not follow the final path component, so a dangling symlink
   // still counts as an existing destination; existsSync follows it, reports the
   // destination as absent, and lets the rename or copy destroy the link.
   if (lstatSync(dest, { throwIfNoEntry: false }) !== undefined) {
-    throw new Error(`moveDir refuses to move ${src} onto ${dest}: the destination already exists`);
+    throw new Error(sanitizeTextForDisplay(`moveDir refuses to move ${src} onto ${dest}: the destination already exists`));
   }
 }
 

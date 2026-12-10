@@ -29,11 +29,11 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import initExtension from "../../../src/entries/pi.ts";
+import initExtension, { getPiNotificationManager } from "../../../src/entries/pi.ts";
 
 // ── Fixture role definitions ────────────────────────────────────────────────
 //
@@ -272,4 +272,23 @@ describe("pi-extension skill path registration", () => {
     // No duplicate entries across all agents either.
     expect(new Set(skillPaths).size).toBe(skillPaths.length);
   });
+
+  it("merges the entry's stop-loop and prompt work into one before_agent_start registration", () => {
+    const entrySource = readFileSync(
+      join(import.meta.dirname, "../../../src/entries/pi.ts"),
+      "utf-8",
+    );
+    expect(entrySource.match(/pi\.on\("before_agent_start"/g)).toHaveLength(1);
+    // The role switcher may add its own injection handler; the entry owns one.
+    expect(mockPi.allHandlers.get("before_agent_start")?.length ?? 0).toBeGreaterThanOrEqual(1);
+  });
+
+  it("awaits shutdown from session_shutdown and clears the notification singleton", async () => {
+    expect(getPiNotificationManager()).toBeDefined();
+    const shutdownHandlers = mockPi.allHandlers.get("session_shutdown") ?? [];
+    expect(shutdownHandlers.length).toBeGreaterThan(0);
+    await shutdownHandlers[0]!({}, {});
+    expect(getPiNotificationManager()).toBeUndefined();
+  });
+
 });

@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineCommand, runMain } from "citty";
+import type { CommandDef, Resolvable, SubCommandsDef } from "citty";
+import { sanitizeErrorForDisplay, sanitizeTextForDisplay } from "./display-safety.ts";
 import { checkForUpdate } from "./version-check.ts";
 import { installBrokenPipeGuard } from "./stdio-guard.ts";
 
@@ -50,4 +52,73 @@ const main = defineCommand({
   },
 });
 
-runMain(main);
+/**
+ * Last-resort display boundary for errors thrown out of any command.
+ *
+ * Individual commands sanitize the values they interpolate, but an unexpected
+ * filesystem/network error can still carry a hostile path or URL in its message
+ * and stack. citty prints the raw object (including causes) on failure, so wrap
+ * every runnable command and hand it a rebuilt display-safe error instead.
+ * Lazy sub-command loaders stay lazy.
+ */
+function withDisplaySafeErrors(command: CommandDef): CommandDef {
+  const wrapped: CommandDef = { ...command };
+  const run = command.run;
+  if (run) {
+    wrapped.run = async (context) => {
+      try {
+        return await run(context as Parameters<typeof run>[0]);
+      } catch (error) {
+        throw sanitizeErrorForDisplay(error);
+      }
+    };
+  }
+  const subCommands = command.subCommands;
+  if (subCommands !== undefined) {
+    if (typeof subCommands === "function") {
+      wrapped.subCommands = async () =>
+        wrapSubCommands(await (subCommands as () => Promise<SubCommandsDef> | SubCommandsDef)());
+    } else if (typeof (subCommands as PromiseLike<SubCommandsDef>).then === "function") {
+      wrapped.subCommands = Promise.resolve(subCommands).then(wrapSubCommands);
+    } else {
+      wrapped.subCommands = wrapSubCommands(subCommands as SubCommandsDef);
+    }
+  }
+  return wrapped;
+}
+
+async function resolveCommand(value: Resolvable<CommandDef>): Promise<CommandDef> {
+  return typeof value === "function" ? await value() : await value;
+}
+
+function wrapSubCommands(subCommands: SubCommandsDef): SubCommandsDef {
+  const wrapped: SubCommandsDef = {};
+  for (const [name, value] of Object.entries(subCommands)) {
+    wrapped[name] = async () => withDisplaySafeErrors(await resolveCommand(value));
+  }
+  return wrapped;
+}
+
+/**
+ * citty prints parse errors (unknown command, invalid enum value, missing
+ * argument) itself instead of throwing them through our command wrappers, and
+ * those messages embed the raw argument. Keep one stderr boundary for error
+ * objects and text so such a message can never print URL credentials or raw
+ * control characters either.
+ */
+const originalConsoleError = console.error.bind(console);
+function sanitizeConsoleErrorArgument(value: unknown): unknown {
+  if (value instanceof Error) return sanitizeErrorForDisplay(value);
+  if (typeof value === "string") {
+    // Whitespace-only separators are citty's own formatting; everything else
+    // goes through the same redact+escape contract as command output.
+    return /^[\r\n\t ]*$/.test(value) ? value : sanitizeTextForDisplay(value);
+  }
+  return value;
+}
+console.error = ((...args: unknown[]) =>
+  originalConsoleError(...args.map(sanitizeConsoleErrorArgument))) as typeof console.error;
+
+void runMain(withDisplaySafeErrors(main)).finally(() => {
+  console.error = originalConsoleError;
+});

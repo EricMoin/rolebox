@@ -1,6 +1,8 @@
-import * as cheerio from "cheerio";
 import { z } from "zod";
 import { defineTool } from "../platform/ports/tool-factory.ts";
+import { readTextCapped } from "./response-body.ts";
+import { acquireJinaSlot } from "./jina.ts";
+import { parseDuckDuckGoHtml } from "./duckduckgo.ts";
 import { createSubLogger } from "../logger.ts";
 import { TokenBucket, fetchWithRetry, buildBrowserHeaders } from "./http-utils.ts";
 import { detectBrowserCapabilities } from "./browser-detect.ts";
@@ -15,12 +17,22 @@ interface SearchResult {
   source: string;
 }
 
-// Rate limiters
-const jinaBucket = new TokenBucket(15); // 15 RPM for Jina (shared anonymous limit)
+// Rate limiter for DuckDuckGo. Jina uses the shared cross-tool bucket.
 const ddgBucket = new TokenBucket(25); // 25 RPM for DuckDuckGo
 
 /** Accept header for the DuckDuckGo HTML endpoint. */
 const DDG_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
+
+/** Read a provider response body under the shared cap; oversized bodies fail the provider. */
+async function readProviderText(response: Response, provider: string): Promise<string> {
+  const { text, truncated } = await readTextCapped(response);
+  if (truncated) throw new Error(`${provider} response is larger than the response size limit`);
+  return text;
+}
+
+async function readProviderJson<T>(response: Response, provider: string): Promise<T> {
+  return JSON.parse(await readProviderText(response, provider)) as T;
+}
 
 export function createWebSearchTool() {
   return defineTool({
@@ -98,7 +110,7 @@ async function searchJina(
   maxResults: number,
 ): Promise<SearchResult[]> {
   try {
-    await jinaBucket.acquire();
+    await acquireJinaSlot();
     const url = `https://s.jina.ai/${encodeURIComponent(query)}`;
     const response = await fetchWithRetry(
       url,
@@ -106,7 +118,7 @@ async function searchJina(
       1,
       500,
     );
-    const text = await response.text();
+    const text = await readProviderText(response, "Jina");
     return parseJinaResults(text, maxResults);
   } catch (error) {
     log.warn("Jina search failed", {
@@ -181,34 +193,11 @@ async function searchDuckDuckGo(
       1,
       500,
     );
-    const html = await response.text();
-    const $ = cheerio.load(html);
-    const results: SearchResult[] = [];
-
-    $(".result").each((_i, el) => {
-      if (results.length >= maxResults) {
-        return false; // break out of each loop
-      }
-      const $el = $(el);
-      const titleEl = $el.find("h2 a");
-      const title = titleEl.text().trim();
-      const href = titleEl.attr("href") || "";
-      // Unwrap DuckDuckGo redirect URL
-      const urlMatch = href.match(/uddg=([^&]+)/);
-      const url = urlMatch ? decodeURIComponent(urlMatch[1]) : href;
-      const snippet = $el.find(".result__snippet").text().trim();
-
-      if (title && url && url.startsWith("http")) {
-        results.push({
-          title,
-          url,
-          snippet: snippet || "(no snippet)",
-          source: "DuckDuckGo",
-        });
-      }
-    });
-
-    return results;
+    const html = await readProviderText(response, "DuckDuckGo");
+    return parseDuckDuckGoHtml(html, maxResults).map((result) => ({
+      ...result,
+      source: "DuckDuckGo",
+    }));
   } catch (error) {
     log.warn("DuckDuckGo search failed", {
       query,
@@ -229,7 +218,7 @@ async function searchWikipedia(
   try {
     const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=${maxResults}&origin=*`;
     const response = await fetchWithRetry(url, {}, 1, 500);
-    const data = (await response.json()) as {
+    const data = await readProviderJson<{
       query?: {
         search?: Array<{
           title: string;
@@ -237,7 +226,7 @@ async function searchWikipedia(
           pageid: number;
         }>;
       };
-    };
+    }>(response, "Wikipedia");
     const items = data.query?.search || [];
     return items.map((item) => ({
       title: item.title,
@@ -265,7 +254,7 @@ async function searchNpm(
   try {
     const url = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(query)}&size=${maxResults}`;
     const response = await fetchWithRetry(url, {}, 1, 500);
-    const data = (await response.json()) as {
+    const data = await readProviderJson<{
       objects?: Array<{
         package: {
           name: string;
@@ -274,7 +263,7 @@ async function searchNpm(
           links?: { npm?: string };
         };
       }>;
-    };
+    }>(response, "npm");
     const objects = data.objects || [];
     return objects.map((obj) => ({
       title: `${obj.package.name}@${obj.package.version}`,
@@ -304,7 +293,7 @@ async function searchHackerNews(
   try {
     const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(query)}&tags=story&hitsPerPage=${maxResults}`;
     const response = await fetchWithRetry(url, {}, 1, 500);
-    const data = (await response.json()) as {
+    const data = await readProviderJson<{
       hits?: Array<{
         title: string;
         url?: string;
@@ -312,7 +301,7 @@ async function searchHackerNews(
         points?: number;
         num_comments?: number;
       }>;
-    };
+    }>(response, "Hacker News");
     const hits = data.hits || [];
     return hits.map((hit) => ({
       title: hit.title,

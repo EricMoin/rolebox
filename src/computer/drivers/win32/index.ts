@@ -27,7 +27,20 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../../../platform/system/types.ts";
-import { BACKGROUND_FAILURE_MARKER, REGION_REFUSAL, backgroundRefusal, powerShellQuote, usableWindowId, wholeRegion } from "../shared.ts";
+import {
+  BACKGROUND_FAILURE_MARKER,
+  SCREENSHOT_STALE_MARKER,
+  REGION_REFUSAL,
+  backgroundRefusal,
+  normalizeClickInput,
+  normalizeDragInput,
+  normalizeMoveInput,
+  normalizeScrollInput,
+  powerShellQuote,
+  usableWindowId,
+  validateComputerInputRequest,
+  wholeRegion,
+} from "../shared.ts";
 import {
   WIN32_DPI_SCRIPT as DPI_API,
   WIN32_MOUSE_SCRIPT as MOUSE_API,
@@ -187,10 +200,8 @@ function powerShellPlan(script: string): ComputerPlan {
   };
 }
 
-const INPUT_GUARD_FAILURE_MARKER = "ROLEBOX_SCREENSHOT_STALE";
-
 function pointerPlan(script: string, guard: ComputerCaptureGuard | undefined): ComputerPlan {
-  return { ...powerShellPlan(script), ...(guard === undefined ? {} : { inputGuardFailureMarker: INPUT_GUARD_FAILURE_MARKER }) };
+  return { ...powerShellPlan(script), ...(guard === undefined ? {} : { inputGuardFailureMarker: SCREENSHOT_STALE_MARKER }) };
 }
 
 type CaptureTarget = Omit<ComputerCaptureRequest, "path">;
@@ -368,40 +379,35 @@ function backgroundInputPlan(
   ];
   switch (request.action) {
     case "click": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
-      if (request.clicks !== 1 && request.clicks !== 2) return "clicks must be 1 or 2.";
-      const msgs = BACKGROUND_BUTTON_MESSAGES[request.button];
-      if (msgs === undefined) return "click button must be left, right or middle.";
+      const normalized = normalizeClickInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { x, y, clicks, button } = normalized.value;
+      const msgs = BACKGROUND_BUTTON_MESSAGES[button];
       return backgroundPlan([
         ...prefix,
-        `$bgX = ${x}; $bgY = ${y}; $bgClicks = ${request.clicks}`,
+        `$bgX = ${x}; $bgY = ${y}; $bgClicks = ${clicks}`,
         `$bgDownMsg = ${msgs.down}; $bgUpMsg = ${msgs.up}; $bgDblClkMsg = ${msgs.dblclk}; $bgDownWParam = ${msgs.wParam}`,
         WIN32_BACKGROUND_CLICK_SCRIPT,
       ].join("\n"), guard);
     }
     case "move": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "pointer coordinates must be finite numbers.";
+      const normalized = normalizeMoveInput(request);
+      if (!normalized.ok) return normalized.refusal;
       return backgroundPlan([
         ...prefix,
-        `$bgX = ${x}; $bgY = ${y}`,
+        `$bgX = ${normalized.value.x}; $bgY = ${normalized.value.y}`,
         WIN32_BACKGROUND_MOVE_SCRIPT,
       ].join("\n"), guard);
     }
     case "scroll": {
-      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
-      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
-      if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
-      let coordLines = ["$bgX = $null; $bgY = $null"];
-      if (request.x !== undefined && request.y !== undefined) {
-        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
-        coordLines = [`$bgX = ${Math.round(request.x)}; $bgY = ${Math.round(request.y)}`];
-      }
-      const horizontal = request.direction === "left" || request.direction === "right";
-      const delta = request.amount * 120 * (request.direction === "down" || request.direction === "left" ? -1 : 1);
+      const normalized = normalizeScrollInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { point, direction, amount } = normalized.value;
+      const coordLines = point === null
+        ? ["$bgX = $null; $bgY = $null"]
+        : [`$bgX = ${point.x}; $bgY = ${point.y}`];
+      const horizontal = direction === "left" || direction === "right";
+      const delta = amount * 120 * (direction === "down" || direction === "left" ? -1 : 1);
       return backgroundPlan([
         ...prefix,
         ...coordLines,
@@ -410,26 +416,23 @@ function backgroundInputPlan(
       ].join("\n"), guard);
     }
     case "drag": {
-      const points = [request.fromX, request.fromY, request.toX, request.toY];
-      if (!points.every(Number.isFinite)) return "drag coordinates must be finite numbers.";
-      if (!Number.isInteger(request.durationMs) || request.durationMs < 100 || request.durationMs > 5000) return "drag duration must be an integer from 100 to 5000 milliseconds.";
-      const [fromX, fromY, toX, toY] = points.map(Math.round);
-      const steps = Math.min(100, Math.ceil(request.durationMs / 20));
+      const normalized = normalizeDragInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { fromX, fromY, toX, toY, durationMs } = normalized.value;
+      const steps = Math.min(100, Math.ceil(durationMs / 20));
       return backgroundPlan([
         ...prefix,
         `$dragFromX = ${fromX}; $dragFromY = ${fromY}; $dragToX = ${toX}; $dragToY = ${toY}`,
-        `$dragSteps = ${steps}; $dragDelay = ${Math.round(request.durationMs / steps)}`,
+        `$dragSteps = ${steps}; $dragDelay = ${Math.round(durationMs / steps)}`,
         WIN32_BACKGROUND_DRAG_SCRIPT,
       ].join("\n"), guard);
     }
-    case "type": {
-      if (request.text.length === 0) return "computer_type needs non-empty text.";
+    case "type":
       return backgroundPlan([
         ...prefix,
         `$bgText = ${powerShellQuote(request.text)}`,
         WIN32_BACKGROUND_TYPE_SCRIPT,
       ].join("\n"), undefined);
-    }
     case "key": {
       const spec = backgroundKeySpec(request.keys);
       if ("refusal" in spec) {
@@ -451,6 +454,8 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
   if ("windowId" in request && request.windowId !== undefined && !usableWindowId(request.windowId)) {
     return "a window id must be a positive whole number.";
   }
+  const commonRefusal = validateComputerInputRequest(request);
+  if (commonRefusal !== undefined) return commonRefusal;
   const captureGuard = "captureGuard" in request ? request.captureGuard : undefined;
   if (captureGuard !== undefined) {
     const refusal = captureTargetRefusal(captureGuard.target);
@@ -476,16 +481,15 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       ].join("\n"));
     }
     case "scroll": {
-      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be an integer from 1 to 100 wheel ticks.";
-      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates x and y must be supplied together.";
-      if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
+      const normalized = normalizeScrollInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { point, direction, amount } = normalized.value;
       const movement: string[] = [];
-      if (request.x !== undefined && request.y !== undefined) {
-        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
-        movement.push(`if (-not [RoleboxMouse]::SetCursorPos(${Math.round(request.x)}, ${Math.round(request.y)})) { throw 'could not move the pointer' }`);
+      if (point !== null) {
+        movement.push(`if (-not [RoleboxMouse]::SetCursorPos(${point.x}, ${point.y})) { throw 'could not move the pointer' }`);
       }
-      const horizontal = request.direction === "left" || request.direction === "right";
-      const delta = request.amount * 120 * (request.direction === "down" || request.direction === "left" ? -1 : 1);
+      const horizontal = direction === "left" || direction === "right";
+      const delta = amount * 120 * (direction === "down" || direction === "left" ? -1 : 1);
       return pointerPlan([
         "$ErrorActionPreference = 'Stop'",
         DPI_API,
@@ -497,11 +501,10 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       ].join("\n"), request.captureGuard);
     }
     case "drag": {
-      const points = [request.fromX, request.fromY, request.toX, request.toY];
-      if (!points.every(Number.isFinite)) return "drag coordinates must be finite numbers.";
-      if (!Number.isInteger(request.durationMs) || request.durationMs < 100 || request.durationMs > 5000) return "drag duration must be an integer from 100 to 5000 milliseconds.";
-      const [fromX, fromY, toX, toY] = points.map(Math.round);
-      const steps = Math.min(100, Math.ceil(request.durationMs / 20));
+      const normalized = normalizeDragInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { fromX, fromY, toX, toY, durationMs } = normalized.value;
+      const steps = Math.min(100, Math.ceil(durationMs / 20));
       const drag = pointerPlan([
         "$ErrorActionPreference = 'Stop'",
         DPI_API,
@@ -510,7 +513,7 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
         ...captureGuardStatements(request.captureGuard, request.windowId !== undefined),
         `if (-not [RoleboxMouse]::SetCursorPos(${fromX}, ${fromY})) { throw 'could not move the pointer to the drag origin' }`,
         `$dragFromX = ${fromX}; $dragFromY = ${fromY}; $dragToX = ${toX}; $dragToY = ${toY}`,
-        `$dragSteps = ${steps}; $dragDelay = ${Math.round(request.durationMs / steps)}`,
+        `$dragSteps = ${steps}; $dragDelay = ${Math.round(durationMs / steps)}`,
         WIN32_DRAG_SCRIPT,
       ].join("\n"), request.captureGuard);
       return {
@@ -537,16 +540,16 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       );
     }
     case "click": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
-      const flags = BUTTON_FLAGS[request.button];
+      const normalized = normalizeClickInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { x, y, button } = normalized.value;
+      const flags = BUTTON_FLAGS[button];
       const press = [
         `[RoleboxMouse]::mouse_event(${flags.down}, 0, 0, 0, [UIntPtr]::Zero)`,
         "Start-Sleep -Milliseconds 30",
         `[RoleboxMouse]::mouse_event(${flags.up}, 0, 0, 0, [UIntPtr]::Zero)`,
       ];
-      const clicks = request.clicks === 2 ? [...press, "Start-Sleep -Milliseconds 40", ...press] : press;
+      const clicks = normalized.value.clicks === 2 ? [...press, "Start-Sleep -Milliseconds 40", ...press] : press;
       return pointerPlan(
         [
           "$ErrorActionPreference = 'Stop'",
@@ -562,9 +565,9 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       );
     }
     case "move": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "pointer coordinates must be finite numbers.";
+      const normalized = normalizeMoveInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { x, y } = normalized.value;
       return pointerPlan(
         [
           "$ErrorActionPreference = 'Stop'",
@@ -578,7 +581,6 @@ function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
       );
     }
     case "type": {
-      if (request.text.length === 0) return "computer_type needs non-empty text.";
       return powerShellPlan(
         [
           "$ErrorActionPreference = 'Stop'",

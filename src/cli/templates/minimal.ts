@@ -8,6 +8,7 @@
  */
 
 import type { Template, InitConfig } from "./types.ts";
+import { dumpRoleYaml } from "./role-yaml.ts";
 
 export const minimalTemplate: Template = {
   type: 'minimal',
@@ -18,17 +19,7 @@ export const minimalTemplate: Template = {
   files: [
     {
       relativePath: 'role.yaml',
-      content: (config: InitConfig) => {
-        const lines = [
-          `name: ${config.name}`,
-          `description: ${config.description}`,
-          `prompt_file: PROMPT.md`,
-        ];
-        if (config.model) lines.push(`model: ${config.model}`);
-        if (config.temperature !== undefined)
-          lines.push(`temperature: ${config.temperature}`);
-        return lines.join('\n') + '\n';
-      },
+      content: (config: InitConfig) => dumpRoleYaml(config, 'minimal'),
     },
     {
       relativePath: 'PROMPT.md',

@@ -19,7 +19,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { load as parseYaml } from "js-yaml";
-import { getConfigPath } from "../cli/config.ts";
+import { roleboxConfigPath } from "../platform/paths.ts";
 import type { ComputerDeliveryMode } from "../platform/system/types.ts";
 
 export const COMPUTER_DELIVERY_CONFIG_KEY = "computerDelivery";
@@ -149,7 +149,7 @@ export function resolveComputerDelivery(sources: ComputerDeliverySources = {}): 
   if (project.kind === "invalid") return { ok: false, error: project.error };
   if (project.kind === "value") return { ok: true, mode: project.mode, source: "project" };
 
-  const globalConfigPath = sources.globalConfigPath ?? getConfigPath();
+  const globalConfigPath = sources.globalConfigPath ?? roleboxConfigPath();
   const global = readConfigDelivery(globalConfigPath, parseYaml, sources.globalConfigPath === undefined);
   if (global.kind === "invalid") return { ok: false, error: global.error };
   if (global.kind === "value") return { ok: true, mode: global.mode, source: "global" };

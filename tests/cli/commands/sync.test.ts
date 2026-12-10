@@ -23,6 +23,7 @@ let dataTmp: string;
 let logs: string[];
 let warns: string[];
 let errors: string[];
+let mockedPlaceholderRoles: Array<{ path: string; name: string; model: string }> = [];
 
 let origLog: typeof console.log;
 let origWarn: typeof console.warn;
@@ -57,8 +58,9 @@ beforeEach(() => {
   vi.doMock("../../../src/platform/model-catalog/index", () => ({
     scanModelsForTarget: () => [],
   }));
+  mockedPlaceholderRoles = [];
   vi.doMock("../../../src/cli/role-models", () => ({
-    findPlaceholderRoles: () => [],
+    findPlaceholderRoles: () => mockedPlaceholderRoles,
   }));
 
   logs = [];
@@ -463,6 +465,115 @@ describe("sync", () => {
       e.startsWith("already-linked.backup-"),
     );
     expect(backups).toHaveLength(0);
+  });
+});
+
+
+// ── H4: display escaping in sync output ───────────────────────────
+
+describe("sync display safety", () => {
+  it("escapes control characters in path-validation errors", async () => {
+    setupLock([{
+      role: "../../evil\u001b[31m",
+      registry: "hub",
+      version: "1.0.0",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { sync } = await importSync();
+    const err = await sync("opencode").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toContain("\u001b");
+    expect((err as Error).message).toContain("\\x1B");
+    expect((err as Error).message).toMatch(/path separator|traversal/);
+  });
+
+  it("escapes role/source paths in missing-source warnings", async () => {
+    setupLock([{
+      role: "role\u2028bad",
+      registry: "hub",
+      version: "1.0\u2029bad",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { sync } = await importSync();
+    await sync("opencode");
+    const warnings = warns.join("\n");
+    expect(warnings).not.toContain("\u2028");
+    expect(warnings).not.toContain("\u2029");
+    expect(warnings).toContain("role\\x2028bad");
+    expect(warnings).toContain("1.0\\x2029bad");
+    expect(warnings).toContain("source for");
+  });
+
+  it("escapes placeholder model values", async () => {
+    setupLock([{
+      role: "placeholder-role",
+      registry: "hub",
+      version: "1.0.0",
+      installedAt: "2025-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    setupRoleSource("hub", "placeholder-role", "1.0.0");
+    mockedPlaceholderRoles = [
+      { path: "/tmp/x", name: "x", model: "bad\u001b[31m\nmodel" },
+    ];
+    const { sync } = await importSync();
+    await sync("opencode");
+    const output = warns.join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\nmodel");
+    expect(output).toContain("bad\\x1B[31m\\x0Amodel");
+  });
+});
+
+
+describe("sync multi-source conflicts (M14)", () => {
+  it("refuses before touching targets or built-in skills when a role has two sources", async () => {
+    setupLock([
+      { role: "shared-role", registry: "a", version: "1.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-a" },
+      { role: "shared-role", registry: "b", version: "2.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-b" },
+    ]);
+    const sourceA = setupRoleSource("a", "shared-role", "1.0.0");
+    setupRoleSource("b", "shared-role", "2.0.0");
+    const target = syncTarget();
+    mkdirSync(target, { recursive: true });
+    createDirSymlink(sourceA, join(target, "shared-role"));
+    const before = readlinkSync(join(target, "shared-role"));
+
+    const { sync } = await importSync();
+    const err = await sync("opencode").catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    const message = (err as Error).message;
+    expect(message).toContain("installed from more than one source");
+    expect(message).toContain("a:shared-role");
+    expect(message).toContain("b:shared-role");
+    expect(message).toContain("rolebox uninstall");
+    expect(readlinkSync(join(target, "shared-role"))).toBe(before);
+    expect(readdirSync(target)).toEqual(["shared-role"]);
+    expect(existsSync(join(configTmp, "opencode", "skills", "rolebox-config"))).toBe(false);
+    expect(logs.join("\n")).not.toContain("Synced");
+  });
+
+  it("rejects a corrupt lock with duplicate same-source entries without creating the target", async () => {
+    setupLock([
+      { role: "shared-role", registry: "a", version: "1.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-a" },
+      { role: "shared-role", registry: "a", version: "2.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-b" },
+    ]);
+    const { sync } = await importSync();
+    await expect(sync("opencode")).rejects.toThrow(/installed from more than one source/);
+    expect(existsSync(syncTarget())).toBe(false);
+  });
+
+  it("escapes hostile role names in the conflict error", async () => {
+    setupLock([
+      { role: "shared\u001b[31m", registry: "a", version: "1.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-a" },
+      { role: "shared\u001b[31m", registry: "b", version: "2.0.0", installedAt: "2025-01-01T00:00:00Z", integrity: "sha256-b" },
+    ]);
+    const { sync } = await importSync();
+    const err = await sync("opencode").catch((e: Error) => e);
+    expect((err as Error).message).not.toContain("\u001b");
+    expect((err as Error).message).toContain("\\x1B");
   });
 });
 

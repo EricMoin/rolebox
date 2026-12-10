@@ -471,3 +471,66 @@ describe("ref encoding and GitLab host recognition", () => {
     expect(parseRegistryUrl("https://notgitlab.example.com/group/repo/registry.yaml").kind).toBe("http");
   });
 });
+
+// ── display safety (H4) ──────────────────────────────────────────
+describe("source URL error display safety", () => {
+  const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+
+  it("redacts credentials for unparseable and malformed URLs", () => {
+    const cases = [
+      {
+        input: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+        reason: /expected an absolute http\(s\) URL or git@host:owner\/repo/,
+      },
+      {
+        input: "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/a",
+        reason: /expected an absolute http\(s\) URL or git@host:owner\/repo/,
+      },
+      {
+        input: "ssh://EXAMPLE_USER:EXAMPLE_SECRET@example.com/repo\u001b\u2028",
+        reason: /unsupported scheme "ssh"/,
+      },
+    ];
+    for (const { input, reason } of cases) {
+      let error: unknown;
+      try {
+        parseRegistryUrl(input);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, input).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), input).toBe(false);
+      expect(message, input).not.toContain("EXAMPLE_USER");
+      expect(message, input).not.toContain("EXAMPLE_SECRET");
+      expect(message, input).toContain("invalid registry URL");
+      expect(message, input).toContain("***@");
+      expect(message, input).toMatch(reason);
+    }
+  });
+
+  it("redacts credentials in archive-path errors without changing normal paths", () => {
+    const manifest = { url: "https://roles.example.com/acme/registry.yaml" };
+    let error: unknown;
+    try {
+      archiveUrlCandidates(
+        manifest,
+        "role-a",
+        "1.0.0",
+        "https://EXAMPLE_USER:EXAMPLE_SECRET@evil.example.com/a.tar.gz",
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).not.toContain("EXAMPLE_USER");
+    expect(message).not.toContain("EXAMPLE_SECRET");
+    expect(message).toContain("***@evil.example.com/a.tar.gz");
+    expect(message).toContain("must stay on the manifest's own origin");
+    // A normal relative archive still resolves byte-identically.
+    expect(archiveUrlCandidates(manifest, "role-a", "1.0.0", "dist/role-a.tar.gz")).toEqual([
+      "https://roles.example.com/acme/dist/role-a.tar.gz",
+    ]);
+  });
+});

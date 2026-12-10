@@ -1,14 +1,12 @@
 import { defineCommand } from "citty";
-import { loadConfig, loadLock, addToLock, findInLock, findAllInLock } from "../config.ts";
-import { fetchRegistryManifest, downloadRole, computeIntegrity, escapeForDisplay } from "../registry-client.ts";
-import { parseRoleSpec } from "../role-spec.ts";
+import { loadConfig, loadLock, findInLock, findAllInLock } from "../config.ts";
+import { fetchRegistryManifest } from "../registry-client.ts";
+import { escapeErrorForDisplay, escapeForDisplay } from "../display-safety.ts";
+import { installVerifiedRole } from "../install-role.ts";
+import { displayRoleSpecPart, parseRoleSpec } from "../role-spec.ts";
 import { effectiveRegistries } from "../sources.ts";
 import { DownloadProgress } from "../download-progress.ts";
-import { getRolePath } from "../paths.ts";
 import type { LockEntry } from "../types.ts";
-import { existsSync, rmSync } from "node:fs";
-import { moveDir, ensureWritableDir, removeTreeBestEffort } from "../fs-utils.ts";
-import { join } from "node:path";
 
 export interface UpdateOptions {
   quiet?: boolean;       // suppress non-error output
@@ -54,8 +52,8 @@ export async function update(specificRole: string | undefined, noCache: boolean,
     : lock.roles;
 
   if (rolesToUpdate.length === 0) {
-    if (parsed) {
-      out(`Role '${parsed.roleId}' is not installed.`);
+    if (parsed && specificRole) {
+      out(`Role '${displayRoleSpecPart(specificRole, parsed.roleId)}' is not installed.`);
     } else {
       out("No roles installed. Nothing to update.");
     }
@@ -65,24 +63,35 @@ export async function update(specificRole: string | undefined, noCache: boolean,
   for (const entry of rolesToUpdate) {
     const registryConfig = sources.get(entry.registry);
     if (!registryConfig) {
-      console.warn(`Warning: registry '${entry.registry}' not found in config, skipping '${entry.role}'`);
+      console.warn(
+        `Warning: registry '${escapeForDisplay(entry.registry)}' not found in config, skipping '${escapeForDisplay(entry.role)}'`,
+      );
       continue;
     }
 
     let manifest;
-    progress.phaseStart("resolving", entry.role);
+    progress.phaseStart("resolving", escapeForDisplay(entry.role));
     try {
       manifest = await fetchRegistryManifest(registryConfig, registryConfig.ref, { noCache });
     } catch (err) {
-      progress.phaseFail("resolving", { asset: `${entry.role}@${entry.version}`, reason: (err as Error).message, attempt: 1, maxAttempts: 1 });
-      console.warn(`Warning: could not fetch registry '${entry.registry}': ${(err as Error).message}. Check your network connection, or verify the registry URL with: rolebox registry list`);
+      progress.phaseFail("resolving", {
+        asset: `${escapeForDisplay(entry.role)}@${escapeForDisplay(entry.version)}`,
+        reason: escapeErrorForDisplay(err),
+        attempt: 1,
+        maxAttempts: 1,
+      });
+      console.warn(
+        `Warning: could not fetch registry '${escapeForDisplay(entry.registry)}': ${escapeErrorForDisplay(err)}. Check your network connection, or verify the registry URL with: rolebox registry list`,
+      );
       continue;
     }
     progress.phaseComplete("resolving");
 
     const roleInfo = manifest.roles[entry.role];
     if (!roleInfo) {
-      console.warn(`Warning: role '${entry.role}' not found in registry '${entry.registry}', skipping`);
+      console.warn(
+        `Warning: role '${escapeForDisplay(entry.role)}' not found in registry '${escapeForDisplay(entry.registry)}', skipping`,
+      );
       continue;
     }
 
@@ -94,76 +103,42 @@ export async function update(specificRole: string | undefined, noCache: boolean,
     }
 
     try {
-      // Download + extract + verify into a TEMP location FIRST. The existing
-      // version is never removed until the new artifact is fully downloaded,
-      // extracted, integrity-checked, and atomically swapped into place
-      // (rollback safety). On failure, the previously-installed version stays.
-      const extractedDir = await downloadRole(registryConfig, entry.role, latestVersion, undefined, undefined, {
-        progress,
-        // A manifest may declare where the role archive lives (HTTP sources).
+      // Download + verify + place through the shared transaction; the lock
+      // entry is written by the helper and the old version directory is
+      // cleaned after the swap succeeds.
+      const placed = await installVerifiedRole({
+        registry: registryConfig,
+        registryName: entry.registry,
+        roleId: entry.role,
+        version: latestVersion,
+        expectedIntegrity: roleInfo.integrity,
         archivePath: roleInfo.archive,
+        existing: entry,
+        progress,
+        operation: "update",
       });
-
-      // Compute + verify integrity on the temp artifact BEFORE swapping it in.
-      const integrity = await computeIntegrity(extractedDir);
-      const expectedIntegrity = roleInfo.integrity;
-      if (expectedIntegrity) {
-        // Manifest-declared digest available: the computed digest MUST match.
-        if (integrity !== expectedIntegrity) {
-          throw new Error(`integrity check failed for role "${entry.role}@${latestVersion}": expected ${expectedIntegrity}, computed ${integrity}; refusing to update`);
-        }
-      } else {
-        // No expected integrity value exists in the manifest. The computed
-        // digest is recorded in the lock as a best-effort pin; it cannot be
-        // verified against anything without a declared value.
-        if (opts.verbose) {
-          out(`Computed integrity for ${entry.role}@${latestVersion} (no expected value in manifest): ${integrity}`);
-        }
-      }
-
-      const targetDir = getRolePath(entry.registry, entry.role, latestVersion);
-      progress.phaseStart("installing", targetDir);
-      ensureWritableDir(join(targetDir, ".."));
-
-      // Atomic swap: stage into a sibling dir, then rename over the target so
-      // the previously-installed version is replaced atomically rather than
-      // deleted before the new one is ready.
-      const staging = join(join(targetDir, ".."), `.${entry.role}@${latestVersion}.staging-${process.pid}-${Date.now()}`);
-      try {
-        moveDir(extractedDir, staging);
-        if (existsSync(targetDir)) {
-          rmSync(targetDir, { recursive: true, force: true });
-        }
-        moveDir(staging, targetDir);
-      } catch (err) {
-        // The previously-installed version (if any) is left intact; report
-        // partial state clearly. The downloaded tree belongs to this call until
-        // it lands in the roles directory, so a failure to place it must not
-        // leave it (or the staging copy) behind in the temp directory.
-        try { rmSync(staging, { recursive: true, force: true }); } catch { /* best-effort */ }
-        removeTreeBestEffort(extractedDir);
-        throw new Error(
-          `failed to place the updated version for "${entry.role}@${latestVersion}"; the previously-installed version is left intact: ${(err as Error).message}`,
+      if (opts.verbose && !roleInfo.integrity) {
+        out(
+          `Computed integrity for ${escapeForDisplay(entry.role)}@${escapeForDisplay(latestVersion)} (no expected value in manifest): ${escapeForDisplay(placed.integrity)}`,
         );
       }
-      progress.phaseComplete("installing");
+      if (placed.oldVersionRemovalFailed) {
+        console.warn(
+          `Warning: could not remove the previous version directory ${escapeForDisplay(placed.oldVersionRemovalFailed)}; remove it manually.`,
+        );
+      }
 
-      addToLock({
-        role: entry.role,
-        registry: entry.registry,
-        version: latestVersion,
-        installedAt: new Date().toISOString(),
-        integrity,
-      });
-
-      progress.phaseStart("done", `${entry.role}@${latestVersion}`);
-      progress.phaseComplete("done", `${entry.role}@${latestVersion}`);
+      const doneLabel = `${escapeForDisplay(entry.role)}@${escapeForDisplay(latestVersion)}`;
+      progress.phaseStart("done", doneLabel);
+      progress.phaseComplete("done", doneLabel);
       out(
         `✓ Updated ${escapeForDisplay(entry.role)} (${escapeForDisplay(entry.registry)}) from ${escapeForDisplay(entry.version)} to ${escapeForDisplay(latestVersion)}`,
       );
       updated++;
     } catch (err) {
-      console.warn(`Warning: failed to update '${entry.role}': ${(err as Error).message}`);
+      console.warn(
+        `Warning: failed to update '${escapeForDisplay(entry.role)}': ${escapeErrorForDisplay(err)}`,
+      );
     }
   }
 

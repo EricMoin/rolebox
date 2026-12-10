@@ -1,5 +1,6 @@
 import { defineCommand } from "citty";
 import { loadLock } from "../config.ts";
+import { escapeForDisplay, stringifyJsonForDisplay } from "../display-safety.ts";
 
 /**
  * List installed roles from the lock file.
@@ -8,7 +9,7 @@ export function list(json: boolean): void {
   const lock = loadLock();
 
   if (json) {
-    console.log(JSON.stringify(lock.roles, null, 2));
+    console.log(stringifyJsonForDisplay(lock.roles));
     return;
   }
 
@@ -19,8 +20,10 @@ export function list(json: boolean): void {
 
   console.log("Installed roles:");
   for (const entry of lock.roles) {
-    const padded = entry.role.padEnd(22);
-    console.log(`  ${padded} ${entry.version}  (${entry.registry})`);
+    const padded = escapeForDisplay(entry.role).padEnd(22);
+    console.log(
+      `  ${padded} ${escapeForDisplay(entry.version)}  (${escapeForDisplay(entry.registry)})`,
+    );
   }
 }
 

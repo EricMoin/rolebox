@@ -30,6 +30,7 @@ import { BrowseSessionManager } from "./session.ts";
 import { browseError, type BrowseError, type BrowseViewport } from "./types.ts";
 import { checkedArtifactPath } from "./artifact-path.ts";
 import type { OperationRecorder } from "../recording/recorder.ts";
+import { createLogger } from "../log/index.ts";
 
 // ── Defaults ─────────────────────────────────────────────────────────────────
 
@@ -115,32 +116,84 @@ export interface BrowseToolsOptions {
    * browser session across them.
    */
   manager?: BrowseSessionManager;
+  /**
+   * Host-owned runtime (from {@link createBrowseRuntime}) so the caller can
+   * dispose it; takes precedence over `manager`.
+   */
+  runtime?: BrowseRuntime;
+  /** Upper bound on cached per-worktree managers (default 8). */
+  maxCachedManagers?: number;
 }
 
 /** How a tool reaches a session manager. */
 export interface BrowseRuntime {
   manager(worktree: string): BrowseSessionManager;
+  /** Close every manager this runtime created; later calls refuse. */
+  dispose(): Promise<void>;
 }
 
-const managersByWorktree = new Map<string, BrowseSessionManager>();
+/** Default upper bound on cached per-worktree managers in one runtime. */
+export const BROWSE_MAX_CACHED_MANAGERS = 8;
+
+const log = createLogger("browse");
 
 /** Build the manager resolver one tool record shares. */
 export function createBrowseRuntime(options: BrowseToolsOptions = {}): BrowseRuntime {
   const injected = options.manager;
   if (injected !== undefined) {
-    return { manager: () => injected };
+    return {
+      manager: () => injected,
+      async dispose() {},
+    };
   }
+  const maxCached = Math.max(1, options.maxCachedManagers ?? BROWSE_MAX_CACHED_MANAGERS);
+  let disposed = false;
+  const managers = new Map<string, BrowseSessionManager>();
+
+  const disposeManager = (manager: BrowseSessionManager, reason: string) => {
+    void manager.dispose().catch(error => {
+      log.warn("browse session manager dispose failed", {
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+
   return {
     manager(worktree: string) {
+      if (disposed) {
+        throw browseError(
+          "protocol_error",
+          "the browse runtime was disposed",
+          "Create a new browse tool record for this host lifetime.",
+        );
+      }
       const key = worktree.trim() === "" ? process.cwd() : worktree;
-      let manager = managersByWorktree.get(key);
-      if (manager === undefined) {
-        // Same viewport default as browse_open, so a session whose first call is
-        // browse_tabs action=new gets the documented 1440x900 frame.
-        manager = new BrowseSessionManager({ worktree: key, viewport: BROWSE_DEFAULT_VIEWPORT });
-        managersByWorktree.set(key, manager);
+      const existing = managers.get(key);
+      if (existing !== undefined) {
+        // Refresh LRU position.
+        managers.delete(key);
+        managers.set(key, existing);
+        return existing;
+      }
+      // Same viewport default as browse_open, so a session whose first call is
+      // browse_tabs action=new gets the documented 1440x900 frame.
+      const manager = new BrowseSessionManager({ worktree: key, viewport: BROWSE_DEFAULT_VIEWPORT });
+      managers.set(key, manager);
+      while (managers.size > maxCached) {
+        const oldest = managers.entries().next().value as [string, BrowseSessionManager] | undefined;
+        if (oldest === undefined) break;
+        managers.delete(oldest[0]);
+        disposeManager(oldest[1], "evicted");
       }
       return manager;
+    },
+    async dispose() {
+      if (disposed) return;
+      disposed = true;
+      const closing = [...managers.values()];
+      managers.clear();
+      await Promise.allSettled(closing.map(manager => manager.dispose()));
     },
   };
 }

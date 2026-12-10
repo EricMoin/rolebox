@@ -1070,23 +1070,27 @@ describe("DiffRenderer", () => {
     expect(stdout.join("")).toContain("\x1b[2J\x1b[H");
   });
 
-  it("--full-redraw flag uses clear-screen behavior", async () => {
-    const stdout: string[] = [];
-    const origWrite = process.stdout.write;
-    process.stdout.write = (chunk: any) => { stdout.push(String(chunk)); return true; };
-
+  it("fullRedrawForced updates the baseline so the next frame starts clean", async () => {
+    const { DiffRenderer } = await importMonitor();
+    const renderer = new DiffRenderer();
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: any[]) => logs.push(args.join(" "));
     try {
-      // We can test through the monitor function watch mode with fullRedraw
-      // But watch mode is async with a loop. Instead, let's test renderHuman
-      // with --no-metrics via the monitor() function with fullRedraw
-      // Actually, let's just verify the escape code used for full-redraw
-      // The code uses \x1b[2J\x1b[H for full redraw
-      process.stdout.write("\x1b[2J\x1b[H");
+      renderer.endFrame([makeTaskSnapshot({ id: "t1", status: "running" })], false);
+      logs.length = 0;
+      // A forced full redraw suppresses the diff even though status changed…
+      renderer.endFrame([makeTaskSnapshot({ id: "t1", status: "completed" })], true);
+      expect(logs).toEqual([]);
+      // …and that frame is the new baseline: repeating it emits no diff…
+      renderer.endFrame([makeTaskSnapshot({ id: "t1", status: "completed" })], false);
+      expect(logs).toEqual([]);
+      // …while a later real change is compared against the forced frame.
+      renderer.endFrame([makeTaskSnapshot({ id: "t1", status: "error" })], false);
+      expect(logs.join("\n")).toContain("∼1");
     } finally {
-      process.stdout.write = origWrite;
+      console.log = origLog;
     }
-
-    expect(stdout.join("")).toContain("\x1b[2J\x1b[H");
   });
 });
 
@@ -1550,6 +1554,252 @@ describe("monitor CLI arg parsing", () => {
 
     const output = logs.join("\n");
     expect(output).toContain("no tasks match filters");
+  });
+});
+
+// ── M1: Prometheus exposition correctness ───────────────────────
+
+describe("metric key parsing and Prometheus escaping (M1)", () => {
+  it("parses quoted label values containing commas, equals and escapes", async () => {
+    const { parseMetricKey } = await importMonitor();
+    const parsed = parseMetricKey(
+      'metric{a="x,y=z",b="q\\"z",c="line\\nnext",d="back\\\\slash",e=legacy}',
+    );
+    expect(parsed).toEqual({
+      name: "metric",
+      labels: {
+        a: "x,y=z",
+        b: 'q"z',
+        c: "line\nnext",
+        d: "back\\slash",
+        e: "legacy",
+      },
+    });
+  });
+
+  it("handles empty braces and a missing closing brace without throwing", async () => {
+    const { parseMetricKey } = await importMonitor();
+    expect(parseMetricKey("metric{}")).toEqual({ name: "metric", labels: {} });
+    expect(parseMetricKey('metric{a="x",b=y')).toEqual({
+      name: "metric",
+      labels: { a: "x", b: "y" },
+    });
+    const malformed = parseMetricKey('metric{a="unterminated,b=z');
+    expect(malformed.name).toBe("metric");
+    expect(malformed.labels.a).toBeTypeOf("string");
+  });
+
+  it("escapes label values for the exposition grammar", async () => {
+    const { escapePromLabelValue, formatPromLabels } = await importMonitor();
+    const hostile = 'x"y\\z\nq\u0001';
+    expect(escapePromLabelValue(hostile)).toBe('x\\"y\\\\z\\nq\\x01');
+    expect(formatPromLabels({ a: hostile })).toBe('{a="x\\"y\\\\z\\nq\\x01"}');
+    expect(formatPromLabels({})).toBe("");
+    expect(formatPromLabels({ z: "1", a: "2" })).toBe('{z="1",a="2"}');
+  });
+
+  it("merges labels without mutating either input", async () => {
+    const { mergeLabels } = await importMonitor();
+    const base = { agent: "a" };
+    const extra = { le: "100" };
+    const merged = mergeLabels(base, extra);
+    expect(merged).toEqual({ agent: "a", le: "100" });
+    expect(Object.keys(merged)).toEqual(["agent", "le"]);
+    expect(base).toEqual({ agent: "a" });
+    expect(extra).toEqual({ le: "100" });
+    expect(mergeLabels({ a: "1", b: "2" }, { a: "x" })).toEqual({ a: "x", b: "2" });
+  });
+
+  it("emits HELP/TYPE once per family for multiple labeled series", async () => {
+    const { renderPrometheus } = await importMonitor();
+    const output = renderPrometheus(makeMonitorSnapshot({
+      metrics: {
+        counters: {
+          'dispatch_total{agent=a}': { value: 1 },
+          'dispatch_total{agent=b}': { value: 2 },
+        },
+        gauges: {
+          'inflight_tasks{agent=a}': { value: 3 },
+          'inflight_tasks{agent=b}': { value: 4 },
+        },
+        histograms: {},
+      },
+    }));
+    const lines = output.trimEnd().split("\n");
+    expect(lines.filter((line) => line === "# HELP dispatch_total Total tasks dispatched")).toHaveLength(1);
+    expect(lines.filter((line) => line === "# TYPE dispatch_total counter")).toHaveLength(1);
+    expect(lines.filter((line) => line === "# HELP inflight_tasks Currently in-flight tasks")).toHaveLength(1);
+    expect(lines.filter((line) => line === "# TYPE inflight_tasks gauge")).toHaveLength(1);
+    expect(output).toContain('dispatch_total{agent="a"} 1');
+    expect(output).toContain('dispatch_total{agent="b"} 2');
+    expect(output).toContain('inflight_tasks{agent="a"} 3');
+  });
+
+  it("emits a labeled histogram with one label group and base-name metadata", async () => {
+    const { renderPrometheus } = await importMonitor();
+    const output = renderPrometheus(makeMonitorSnapshot({
+      metrics: {
+        counters: {},
+        gauges: {},
+        histograms: {
+          'task_duration_ms{agent=chancellor}': {
+            buckets: { "500": 4, "100": 2 },
+            sum: 1200,
+            count: 7,
+          },
+        },
+      },
+    }));
+    expect(output).not.toContain("}{");
+    expect(output).toContain('# TYPE task_duration_ms histogram');
+    expect(output).toContain("# HELP task_duration_ms Task duration in milliseconds");
+    expect(output).not.toContain("# TYPE task_duration_ms_bucket");
+    expect(output).not.toContain("# HELP task_duration_ms_bucket");
+    expect(output).toContain('task_duration_ms_bucket{agent="chancellor",le="100"} 2');
+    expect(output).toContain('task_duration_ms_bucket{agent="chancellor",le="500"} 4');
+    expect(output).toContain('task_duration_ms_bucket{agent="chancellor",le="+Inf"} 7');
+    expect(output).toContain('task_duration_ms_sum{agent="chancellor"} 1200');
+    expect(output).toContain('task_duration_ms_count{agent="chancellor"} 7');
+    const bucketLines = output.split("\n").filter((line) => line.includes("_bucket"));
+    expect(bucketLines.map((line) => line.match(/le="([^"]+)"/)?.[1])).toEqual(["100", "500", "+Inf"]);
+  });
+
+  it("keeps hostile label values on a single valid sample line", async () => {
+    const { renderPrometheus } = await importMonitor();
+    const output = renderPrometheus(makeMonitorSnapshot({
+      metrics: {
+        counters: {
+          'dispatch_total{agent="line1\\nline2\\"quote"}': { value: 1 },
+          'custom_metric{note="a\u001Bb"}': { value: 2 },
+        },
+        gauges: {},
+        histograms: {},
+      },
+    }));
+    expect(output).toContain('# HELP dispatch_total');
+    expect(output).toContain('dispatch_total{agent="line1\\nline2\\"quote"} 1');
+    expect(output).not.toContain("line1\nline2");
+    // No sample line may contain a raw newline inside its label value.
+    for (const line of output.trimEnd().split("\n")) {
+      expect(line).not.toMatch(/\u001b/);
+    }
+    expect(output).toContain('custom_metric{note="a\\x1Bb"} 2');
+  });
+
+  it("renders unknown metrics as samples without invented metadata and no-data when empty", async () => {
+    const { renderPrometheus } = await importMonitor();
+    const unknown = renderPrometheus(makeMonitorSnapshot({
+      metrics: {
+        counters: { 'custom_total{a=b}': { value: 9 } },
+        gauges: {},
+        histograms: {},
+      },
+    }));
+    expect(unknown).toContain('custom_total{a="b"} 9');
+    expect(unknown).not.toContain("# HELP custom_total");
+    expect(unknown).not.toContain("# TYPE custom_total");
+
+    const empty = renderPrometheus(makeMonitorSnapshot({
+      metrics: { counters: {}, gauges: {}, histograms: {} },
+    }));
+    expect(empty).toBe("# No metrics data available.\n");
+  });
+
+  it("never throws on a malformed persisted metric key", async () => {
+    const { renderPrometheus } = await importMonitor();
+    const output = renderPrometheus(makeMonitorSnapshot({
+      metrics: {
+        counters: { 'weird{a="unterminated': { value: 1 } },
+        gauges: {},
+        histograms: {},
+      },
+    }));
+    expect(output).toContain("weird");
+    expect(output).toContain(" 1");
+  });
+});
+
+// ── M2: DiffRenderer display-state signatures ───────────────────
+
+describe("DiffRenderer state semantics (M2)", () => {
+  function renderFrame(
+    renderer: { endFrame: (tasks: TaskSnapshot[], forced: boolean) => void },
+    tasks: TaskSnapshot[],
+    forced = false,
+  ): string {
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: any[]) => logs.push(args.join(" "));
+    try {
+      renderer.endFrame(tasks, forced);
+    } finally {
+      console.log = origLog;
+    }
+    return logs.join("\n");
+  }
+
+  it("first frame prints no diff and establishes the baseline", async () => {
+    const { DiffRenderer } = await importMonitor();
+    const renderer = new DiffRenderer();
+    expect(renderer.isFirstRender).toBe(true);
+    expect(renderFrame(renderer, [makeTaskSnapshot({ id: "a" })])).toBe("");
+    expect(renderer.isFirstRender).toBe(false);
+    expect(renderFrame(renderer, [makeTaskSnapshot({ id: "a" })])).toBe("");
+  });
+
+  it("does not report a diff when display-relevant state is unchanged", async () => {
+    const { DiffRenderer } = await importMonitor();
+    const renderer = new DiffRenderer();
+    renderer.endFrame([makeTaskSnapshot({ id: "a", durationMs: 1 })], false);
+    expect(renderFrame(renderer, [
+      makeTaskSnapshot({
+        id: "a",
+        durationMs: 99999,
+        lastActivityAgoMs: 1234,
+        resultPreview: "changed preview",
+        staleTimeoutMs: 42,
+      }),
+    ])).toBe("");
+  });
+
+  it.each([
+    ["status", { status: "completed" as const }],
+    ["error", { error: "boom" }],
+    ["agent", { agent: "other" }],
+    ["description", { description: "changed" }],
+    ["toolCalls", { toolCalls: 9 }],
+    ["resultTotalChars", { resultTotalChars: 500 }],
+    ["lastProgressUpdate", { lastProgressUpdate: "2025-01-01T00:00:01.000Z" }],
+    ["hasProducedOutput", { hasProducedOutput: true }],
+    ["consecutiveFetchFailures", { consecutiveFetchFailures: 2 }],
+  ])("reports a display-relevant change in %s as changed", async (_field, patch) => {
+    const { DiffRenderer } = await importMonitor();
+    const renderer = new DiffRenderer();
+    renderer.endFrame([makeTaskSnapshot({ id: "a", status: "running" })], false);
+    const output = renderFrame(renderer, [makeTaskSnapshot({ id: "a", ...patch } as any)]);
+    expect(output).toContain("~".length ? "∼1" : "");
+    expect(output).not.toContain("+1");
+    expect(output).not.toContain("-1");
+  });
+
+  it("mixes added, removed and changed counts", async () => {
+    const { DiffRenderer } = await importMonitor();
+    const renderer = new DiffRenderer();
+    renderer.endFrame([
+      makeTaskSnapshot({ id: "keep", status: "running" }),
+      makeTaskSnapshot({ id: "gone" }),
+    ], false);
+    const output = renderFrame(renderer, [
+      makeTaskSnapshot({ id: "keep", status: "error" }),
+      makeTaskSnapshot({ id: "new" }),
+    ]);
+    expect(output).toContain("+1");
+    expect(output).toContain("-1");
+    expect(output).toContain("∼1");
+    expect(renderFrame(renderer, [
+      makeTaskSnapshot({ id: "keep", status: "error" }),
+      makeTaskSnapshot({ id: "new" }),
+    ])).toBe("");
   });
 });
 

@@ -40,10 +40,17 @@ import type {
 } from "../../../platform/system/types.ts";
 import {
   BACKGROUND_FAILURE_MARKER,
+  SCREENSHOT_STALE_MARKER,
   REGION_REFUSAL,
   backgroundRefusal,
   isComputerPlan,
+  normalizeClickInput,
+  normalizeDragInput,
+  normalizeMoveInput,
+  normalizeScrollInput,
   usableWindowId,
+  validateComputerInputRequest,
+  validateTypeText,
   wholeRegion,
 } from "../shared.ts";
 import { DARWIN_GEOMETRY_SCRIPT, darwinCaptureGuardScript, darwinCaptureScript } from "./geometry.ts";
@@ -257,49 +264,38 @@ function mouseReleasePlan(button: string, up: string): ComputerPlan {
 }
 
 function clickPlan(request: Extract<ComputerInputRequest, { action: "click" }>): ComputerPlanOrRefusal {
-  const x = Math.round(request.x);
-  const y = Math.round(request.y);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
-  if (request.clicks !== 1 && request.clicks !== 2) return "clicks must be 1 or 2.";
+  const normalized = normalizeClickInput(request);
+  if (!normalized.ok) return normalized.refusal;
+  const { x, y, clicks, button } = normalized.value;
   const buttons = {
     left: ["kCGMouseButtonLeft", "kCGEventLeftMouseDown", "kCGEventLeftMouseUp"],
     right: ["kCGMouseButtonRight", "kCGEventRightMouseDown", "kCGEventRightMouseUp"],
     middle: ["kCGMouseButtonCenter", "kCGEventOtherMouseDown", "kCGEventOtherMouseUp"],
   } as const;
-  const events = buttons[request.button];
-  if (events === undefined) return "click button must be left, right or middle.";
-  const [button, down, up] = events;
+  const [jsButton, down, up] = buttons[button];
   const click = javaScriptPlan([
     QUARTZ_INPUT_SCRIPT,
-    `var x = ${x}, y = ${y}, clicks = ${request.clicks};`,
-    `var mouseButton = $.${button}, mouseDownType = $.${down}, mouseUpType = $.${up};`,
+    `var x = ${x}, y = ${y}, clicks = ${clicks};`,
+    `var mouseButton = $.${jsButton}, mouseDownType = $.${down}, mouseUpType = $.${up};`,
     DARWIN_CLICK_SCRIPT,
   ].join("\n"), QUARTZ_PERMISSION_HINT);
-  return { ...click, cleanupPlan: mouseReleasePlan(button, up) };
+  return { ...click, cleanupPlan: mouseReleasePlan(jsButton, up) };
 }
 
 function movePlan(request: Extract<ComputerInputRequest, { action: "move" }>): ComputerPlanOrRefusal {
-  const x = Math.round(request.x);
-  const y = Math.round(request.y);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return "pointer coordinates must be finite numbers.";
+  const normalized = normalizeMoveInput(request);
+  if (!normalized.ok) return normalized.refusal;
   return javaScriptPlan([
     QUARTZ_INPUT_SCRIPT,
-    `var x = ${x}, y = ${y};`,
+    `var x = ${normalized.value.x}, y = ${normalized.value.y};`,
     DARWIN_MOVE_SCRIPT,
   ].join("\n"), QUARTZ_PERMISSION_HINT);
 }
 
 function scrollPlan(request: Extract<ComputerInputRequest, { action: "scroll" }>): ComputerPlanOrRefusal {
-  if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
-  if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be a whole number from 1 to 100 wheel ticks.";
-  if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates must include both x and y.";
-  let point: { x: number; y: number } | null = null;
-  if (request.x !== undefined && request.y !== undefined) {
-    if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
-    point = { x: Math.round(request.x), y: Math.round(request.y) };
-  }
-  const vertical = request.direction === "up" ? request.amount : request.direction === "down" ? -request.amount : 0;
-  const horizontal = request.direction === "left" ? request.amount : request.direction === "right" ? -request.amount : 0;
+  const normalized = normalizeScrollInput(request);
+  if (!normalized.ok) return normalized.refusal;
+  const { point, vertical, horizontal } = normalized.value;
   return javaScriptPlan([
     QUARTZ_INPUT_SCRIPT,
     `var scrollPoint = ${JSON.stringify(point)};`,
@@ -309,15 +305,14 @@ function scrollPlan(request: Extract<ComputerInputRequest, { action: "scroll" }>
 }
 
 function dragPlan(request: Extract<ComputerInputRequest, { action: "drag" }>): ComputerPlanOrRefusal {
-  const coordinates = [request.fromX, request.fromY, request.toX, request.toY];
-  if (!coordinates.every(Number.isFinite)) return "drag coordinates must be finite numbers.";
-  if (!Number.isInteger(request.durationMs) || request.durationMs < 100 || request.durationMs > 5000) return "drag duration_ms must be a whole number from 100 to 5000 milliseconds.";
-  const [fromX, fromY, toX, toY] = coordinates.map(Math.round);
+  const normalized = normalizeDragInput(request);
+  if (!normalized.ok) return normalized.refusal;
+  const { fromX, fromY, toX, toY, durationMs } = normalized.value;
   const drag = javaScriptPlan([
     QUARTZ_INPUT_SCRIPT,
     `var fromX = ${fromX}, fromY = ${fromY}, toX = ${toX}, toY = ${toY};`,
-    `var steps = ${Math.ceil(request.durationMs / 16)};`,
-    `var interval = ${request.durationMs / 1000} / steps;`,
+    `var steps = ${Math.ceil(durationMs / 16)};`,
+    `var interval = ${durationMs / 1000} / steps;`,
     DARWIN_DRAG_SCRIPT,
   ].join("\n"), QUARTZ_PERMISSION_HINT);
   return {
@@ -327,7 +322,6 @@ function dragPlan(request: Extract<ComputerInputRequest, { action: "drag" }>): C
 }
 
 function textSegments(text: string): Array<string | number> | string {
-  if (text.length === 0) return "computer_type needs non-empty text.";
   const segments: Array<string | number> = [];
   for (const part of text.split(/(\r\n|\r|\n|\t)/)) {
     if (part === "\t") {
@@ -354,6 +348,8 @@ function textSegments(text: string): Array<string | number> | string {
 }
 
 function typePlan(text: string): ComputerPlanOrRefusal {
+  const refusal = validateTypeText({ action: "type", text });
+  if (refusal !== undefined) return refusal;
   const segments = textSegments(text);
   if (typeof segments === "string") return segments;
   return javaScriptPlan([
@@ -382,7 +378,7 @@ function backgroundWindowPlan(
   const combined = javaScriptPlan(scripts.join("\n"), QUARTZ_PERMISSION_HINT);
   return {
     ...combined,
-    ...(guard === undefined ? {} : { inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE" }),
+    ...(guard === undefined ? {} : { inputGuardFailureMarker: SCREENSHOT_STALE_MARKER }),
     backgroundFailureMarker: BACKGROUND_FAILURE_MARKER,
   };
 }
@@ -392,22 +388,18 @@ function backgroundInputPlan(
 ): ComputerPlanOrRefusal {
   switch (request.action) {
     case "click": {
-      const x = Math.round(request.x);
-      const y = Math.round(request.y);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return "click coordinates must be finite numbers.";
-      if (request.clicks !== 1 && request.clicks !== 2) return "clicks must be 1 or 2.";
-      if (request.button !== "left" && request.button !== "right" && request.button !== "middle") {
-        return "click button must be left, right or middle.";
-      }
-      if (request.clicks !== 1) {
+      const normalized = normalizeClickInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { x, y, clicks, button } = normalized.value;
+      if (clicks !== 1) {
         return backgroundRefusal("macOS background click supports single clicks via Accessibility; double clicks require a virtual display session or foreground delivery.");
       }
-      if (request.button !== "left" && request.button !== "right") {
+      if (button !== "left" && button !== "right") {
         return backgroundRefusal("macOS background click supports left (AXPress) and right (AXShowMenu) buttons; middle click requires a virtual display session or foreground delivery.");
       }
       return backgroundWindowPlan(
         request.windowId,
-        [`var x = ${x}, y = ${y}, buttonName = ${JSON.stringify(request.button)};`, DARWIN_BACKGROUND_CLICK_SCRIPT],
+        [`var x = ${x}, y = ${y}, buttonName = ${JSON.stringify(button)};`, DARWIN_BACKGROUND_CLICK_SCRIPT],
         request.captureGuard,
       );
     }
@@ -416,16 +408,9 @@ function backgroundInputPlan(
     case "drag":
       return backgroundRefusal("macOS cannot perform background pointer drag on a host window without moving the shared cursor; use a virtual display session or delivery=\"auto\" / \"foreground\".");
     case "scroll": {
-      if (!["up", "down", "left", "right"].includes(request.direction)) return "scroll direction must be up, down, left or right.";
-      if (!Number.isInteger(request.amount) || request.amount < 1 || request.amount > 100) return "scroll amount must be a whole number from 1 to 100 wheel ticks.";
-      if ((request.x === undefined) !== (request.y === undefined)) return "scroll coordinates must include both x and y.";
-      let point: { x: number; y: number } | null = null;
-      if (request.x !== undefined && request.y !== undefined) {
-        if (!Number.isFinite(request.x) || !Number.isFinite(request.y)) return "scroll coordinates must be finite numbers.";
-        point = { x: Math.round(request.x), y: Math.round(request.y) };
-      }
-      const vertical = request.direction === "up" ? request.amount : request.direction === "down" ? -request.amount : 0;
-      const horizontal = request.direction === "left" ? request.amount : request.direction === "right" ? -request.amount : 0;
+      const normalized = normalizeScrollInput(request);
+      if (!normalized.ok) return normalized.refusal;
+      const { point, vertical, horizontal } = normalized.value;
       return backgroundWindowPlan(
         request.windowId,
         [
@@ -437,6 +422,8 @@ function backgroundInputPlan(
       );
     }
     case "type": {
+      const refusal = validateTypeText(request);
+      if (refusal !== undefined) return refusal;
       const segments = textSegments(request.text);
       if (typeof segments === "string") return segments;
       return backgroundWindowPlan(
@@ -474,7 +461,7 @@ function windowInputPlan(windowId: number | undefined, input: ComputerPlanOrRefu
   const combined = javaScriptPlan(scripts.join("\n"), windowId === undefined ? input.permissionHint : INPUT_PERMISSION_HINT);
   return {
     ...combined,
-    ...(guard === undefined ? {} : { inputGuardFailureMarker: "ROLEBOX_SCREENSHOT_STALE" }),
+    ...(guard === undefined ? {} : { inputGuardFailureMarker: SCREENSHOT_STALE_MARKER }),
     ...(input.cleanupPlan === undefined ? {} : { cleanupPlan: input.cleanupPlan }),
   };
 }
@@ -557,6 +544,8 @@ function windowListingPlan(app: string | null): ComputerPlan {
 }
 
 function inputPlan(request: ComputerInputRequest): ComputerPlanOrRefusal {
+  const commonRefusal = validateComputerInputRequest(request);
+  if (commonRefusal !== undefined) return commonRefusal;
   if (request.action !== "windows" && request.action !== "displays" && request.action !== "focus" && request.delivery === "background") {
     return backgroundInputPlan(request);
   }

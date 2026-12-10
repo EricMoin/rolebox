@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveProjectRoot, truncate, relevanceLevels } from "../../../src/cli/commands/memory/memory-helpers.ts";
+import { normalizeWorkspaceDir } from "../../../src/utils/state-paths.ts";
 
 let tmpDir: string;
 
@@ -22,8 +23,8 @@ describe("resolveProjectRoot", () => {
     mkdirSync(project, { recursive: true });
     vi.stubEnv("ROLEBOX_ROLE_MEMORY_DIR", roleMemoryDir);
     try {
-      expect(resolveProjectRoot(project)).toBe(project);
-      expect(resolveProjectRoot(tmpDir)).toBe(tmpDir);
+      expect(resolveProjectRoot(project)).toBe(normalizeWorkspaceDir(project));
+      expect(resolveProjectRoot(tmpDir)).toBe(normalizeWorkspaceDir(tmpDir));
     } finally {
       vi.unstubAllEnvs();
     }
@@ -32,18 +33,18 @@ describe("resolveProjectRoot", () => {
   it("returns the directory containing .rolebox when found above the start path", () => {
     mkdirSync(join(tmpDir, "a", "b", ".rolebox"), { recursive: true });
     const start = join(tmpDir, "a", "b", "c", "d");
-    expect(resolveProjectRoot(start)).toBe(join(tmpDir, "a", "b"));
+    expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(join(tmpDir, "a", "b")));
   });
 
   it("returns the start path when .rolebox is not found anywhere", () => {
     const start = join(tmpDir, "some", "deep", "path");
     mkdirSync(start, { recursive: true });
-    expect(resolveProjectRoot(start)).toBe(start);
+    expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(start));
   });
 
   it("returns start path when .rolebox is not found and start is a temp dir", () => {
     // tmpDir itself has no .rolebox, walking up hits root boundary or 64-iteration limit
-    expect(resolveProjectRoot(tmpDir)).toBe(tmpDir);
+    expect(resolveProjectRoot(tmpDir)).toBe(normalizeWorkspaceDir(tmpDir));
   });
 
   it("handles filesystem root boundary without infinite loop", () => {
@@ -56,7 +57,7 @@ describe("resolveProjectRoot", () => {
     mkdirSync(join(tmpDir, "a", "b", ".rolebox"), { recursive: true });
     const start = join(tmpDir, "a", "b", "c", "d");
     // Should return tmpDir/a/b (nearest ancestor), not tmpDir/a
-    expect(resolveProjectRoot(start)).toBe(join(tmpDir, "a", "b"));
+    expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(join(tmpDir, "a", "b")));
   });
 });
 

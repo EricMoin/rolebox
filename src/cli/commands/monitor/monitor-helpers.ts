@@ -25,6 +25,28 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/**
+ * Sleep that wakes early when `signal` aborts; removes its timer/listener on
+ * every exit path so watch mode leaves no handles behind.
+ */
+export function sleepInterruptible(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
 export function statusColor(status: string): (s: string) => string {
   switch (status) {
     case "running": return cyan;
@@ -49,25 +71,114 @@ export function statusCell(status: string): string {
 
 // ── Metric name parser ─────────────────────────────────────────────
 
+/**
+ * Parse a persisted metric key `<name>{k=v,...}`.
+ *
+ * The writer persists unquoted `k=v` labels, so legacy bare values stay
+ * supported; quoted values follow the Prometheus label grammar with escaped
+ * `\\`, `\"` and `\n`. Malformed input yields the name and the labels parsed
+ * so far instead of throwing.
+ */
 export function parseMetricKey(key: string): { name: string; labels: Record<string, string> } {
   const braceIdx = key.indexOf("{");
   if (braceIdx === -1) return { name: key, labels: {} };
 
   const name = key.slice(0, braceIdx);
-  const labelsPart = key.slice(braceIdx + 1, key.length - 1);
+  const endBrace = key.lastIndexOf("}");
+  const labelsPart = key.slice(braceIdx + 1, endBrace > braceIdx ? endBrace : key.length);
   const labels: Record<string, string> = {};
-  for (const part of labelsPart.split(",")) {
-    const eqIdx = part.indexOf("=");
-    if (eqIdx === -1) continue;
-    labels[part.slice(0, eqIdx)] = part.slice(eqIdx + 1);
+
+  let i = 0;
+  while (i < labelsPart.length) {
+    while (i < labelsPart.length && (/[\s,]/.test(labelsPart[i]!))) i++;
+    if (i >= labelsPart.length) break;
+    const keyStart = i;
+    while (i < labelsPart.length && labelsPart[i] !== "=" && labelsPart[i] !== ",") i++;
+    if (i >= labelsPart.length || labelsPart[i] === ",") {
+      i++;
+      continue;
+    }
+    const labelKey = labelsPart.slice(keyStart, i).trim();
+    i++; // consume '='
+    while (i < labelsPart.length && /\s/.test(labelsPart[i]!)) i++;
+    let value = "";
+    if (labelsPart[i] === '"' || labelsPart[i] === "'") {
+      const quote = labelsPart[i]!;
+      i++;
+      let closed = false;
+      while (i < labelsPart.length) {
+        const ch = labelsPart[i]!;
+        if (ch === "\\") {
+          const next = labelsPart[i + 1];
+          if (next === undefined) {
+            i++;
+            break;
+          }
+          if (next === "n") value += "\n";
+          else if (next === "r") value += "\r";
+          else if (next === "t") value += "\t";
+          else value += next;
+          i += 2;
+          continue;
+        }
+        if (ch === quote) {
+          closed = true;
+          i++;
+          break;
+        }
+        value += ch;
+        i++;
+      }
+      if (!closed) {
+        // Malformed unterminated quote: keep the parsed prefix.
+      }
+      while (i < labelsPart.length && labelsPart[i] !== ",") i++;
+    } else {
+      const valueStart = i;
+      while (i < labelsPart.length && labelsPart[i] !== ",") i++;
+      value = labelsPart.slice(valueStart, i).trim();
+    }
+    if (labelKey !== "") labels[labelKey] = value;
+    if (i < labelsPart.length && labelsPart[i] === ",") i++;
   }
+
   return { name, labels };
+}
+
+/** Escape a label value per the Prometheus text exposition format. */
+export function escapePromLabelValue(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    if (ch === "\\") out += "\\\\";
+    else if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else {
+      const code = ch.codePointAt(0)!;
+      if (code < 0x20 || code === 0x7f) {
+        out += `\\x${code.toString(16).padStart(2, "0").toUpperCase()}`;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  return out;
+}
+
+/** Merge label records without mutating either input, preserving key order. */
+export function mergeLabels(
+  labels: Record<string, string>,
+  extra: Record<string, string>,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const [key, value] of Object.entries(labels)) merged[key] = value;
+  for (const [key, value] of Object.entries(extra)) merged[key] = value;
+  return merged;
 }
 
 export function formatPromLabels(labels: Record<string, string>): string {
   const keys = Object.keys(labels);
   if (keys.length === 0) return "";
-  const parts = keys.map((k) => `${k}="${labels[k]}"`);
+  const parts = keys.map((k) => `${k}="${escapePromLabelValue(labels[k] ?? "")}"`);
   return `{${parts.join(",")}}`;
 }
 

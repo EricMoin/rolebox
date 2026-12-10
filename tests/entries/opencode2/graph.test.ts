@@ -47,6 +47,7 @@ import { createPluginHooks } from "../../../src/core/composition.ts";
 import { initializeRoleboxRuntime } from "../../../src/platform/factory.ts";
 import { openOpencode2GraphHost } from "../../../src/platform/adapters/opencode2/index.ts";
 import type { ISessionClient } from "../../../src/platform/ports/session-client.ts";
+import type { CanonicalToolDef } from "../../../src/platform/types.ts";
 import type { OutcomeDispatchRequest } from "../../../src/graph/outcome/dispatch-effects.ts";
 import type { Opencode2AgentEditor, Opencode2MutableAgentInfo, Opencode2HostMutableAgentInfo } from "../../../src/platform/adapters/opencode2/agents.ts";
 import { PLUGIN_ID } from "../../../src/constants.ts";
@@ -268,7 +269,7 @@ interface OpenOptions {
 interface SpyHost {
   readonly host: { workerPrincipalOf(sessionID: string): object | undefined };
   /** The ONE tool the spy host binds — proves the host's face is what registers. */
-  readonly createTools: () => Record<string, never>;
+  readonly createTools: () => Record<string, CanonicalToolDef>;
   readonly noteSessionEnded: (sessionID: string, kind?: "ended" | "errored") => void;
   readonly noteSessionStatus: (sessionID: string, state: "idle" | "busy" | "retry") => void;
   readonly close: () => void;
@@ -306,7 +307,13 @@ function makeHostSpy(options: { throws?: Error } = {}): HostSpy {
     if (options.throws !== undefined) throw options.throws;
     last = {
       host: { workerPrincipalOf: sessionID => sessionID === "ses_worker" ? { workerSessionId: sessionID } : undefined },
-      createTools: () => ({ spy_graph_tool: {} as never }),
+      createTools: () => ({
+        spy_graph_tool: {
+          description: "Spy graph tool",
+          args: {},
+          execute: async () => "spy",
+        },
+      }),
       noteSessionEnded: (sessionID: string, kind: "ended" | "errored" = "ended") => {
         noted.push({ sessionID, kind });
       },

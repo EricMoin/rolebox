@@ -375,3 +375,103 @@ describe("uninstall symlink scoping", () => {
     expect(existsSync(rolePath)).toBe(false);
   });
 });
+
+
+describe("uninstall display safety (H4)", () => {
+  it("redacts URL-shaped role specs and their split fragments in errors", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    const specs = [
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a\u001b\u2028",
+      "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+    ];
+    for (const spec of specs) {
+      const { uninstall } = await importUninstall();
+      let error: unknown;
+      try {
+        await uninstall(spec);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("Role 'https://***@");
+      expect(message, spec).toContain("is not installed");
+    }
+    // Nothing was installed or removed by the failed lookups.
+    expect(existsSync(dataDir())).toBe(false);
+  });
+
+  it("redacts malformed and scheme-less URL-shaped specs in not-installed errors", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    const specs: Array<{ spec: string; host: string }> = [
+      {
+        spec: "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/a\u001b\u2028",
+        host: "exa mple.com/a",
+      },
+      { spec: "https://[bad/EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "https:\\\\EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "EXAMPLE_USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+      { spec: "EXAMPLE USER:EXAMPLE_SECRET@host/a", host: "host/a" },
+    ];
+    for (const { spec, host } of specs) {
+      const { uninstall } = await importUninstall();
+      let error: unknown;
+      try {
+        await uninstall(spec);
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error, spec).toBeInstanceOf(Error);
+      const message = (error as Error).message;
+      const stack = String((error as Error).stack ?? "");
+      expect(RAW_CONTROL_RE.test(message), spec).toBe(false);
+      expect(RAW_CONTROL_RE.test(stack), spec).toBe(false);
+      expect(message, spec).not.toContain("EXAMPLE_USER");
+      expect(message, spec).not.toContain("EXAMPLE_SECRET");
+      expect(stack, spec).not.toContain("EXAMPLE_USER");
+      expect(stack, spec).not.toContain("EXAMPLE_SECRET");
+      expect(message, spec).toContain("Role '");
+      expect(message, spec).toContain("***@");
+      expect(message, spec).toContain(host);
+      expect(message, spec).toContain("is not installed");
+    }
+    expect(existsSync(dataDir())).toBe(false);
+  });
+
+  it("keeps ordinary composite specs byte-identical in the success line", async () => {
+    await installRole("my-role", "custom", "2.0.0");
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      const { uninstall } = await importUninstall();
+      await uninstall("custom:my-role@2.0.0");
+    } finally {
+      console.log = origLog;
+    }
+    const output = logs.join("\n");
+    expect(output).toContain("Uninstalled my-role@2.0.0");
+    expect(output).not.toContain("***@");
+  });
+
+  it("escapes control characters in the success line", async () => {
+    const role = "weird\u2028role";
+    const rolePath = await installRole(role, "my-registry", "1.0.0");
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      const { uninstall } = await importUninstall();
+      await uninstall(role);
+    } finally {
+      console.log = origLog;
+    }
+    expect(existsSync(rolePath)).toBe(false);
+    const output = logs.join("\n");
+    expect(output).not.toContain("\u2028");
+    expect(output).toContain("weird\\x2028role");
+  });
+});

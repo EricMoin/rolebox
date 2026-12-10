@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { __configureHostPacing } from "../../src/web/http-utils.ts";
 import type { CanonicalToolContext } from "../../src/platform/types.ts";
+import { __configureSsrfResolverForTests } from "../../src/web/ssrf-guard.ts";
 
 // The per-origin pacing gate defaults to a 1000 ms gap (plus jitter) between
 // request starts to the same origin. This suite is offline and reuses the same
@@ -45,6 +46,7 @@ const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  __configureSsrfResolverForTests(null);
   __configureHostPacing({ minIntervalMs: 0, jitterMs: 0 });
 });
 
@@ -280,5 +282,152 @@ describe("page-read tool", () => {
 
     expect(result).toContain("Bot detection explained");
     expect(result).not.toContain("All sources failed");
+  });
+});
+
+
+// -----------------------------------------------------------------------
+// H1: security refusals are terminal for the tool and every engine
+// -----------------------------------------------------------------------
+
+function publicDns(): void {
+  __configureSsrfResolverForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+}
+
+describe("page-read security refusal is terminal", () => {
+  it("blocks a hostname that resolves private before Jina or local fetch", async () => {
+    __configureSsrfResolverForTests(async () => [{ address: "192.168.1.5", family: 4 }]);
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("unexpected", { status: 200 }));
+    });
+
+    const { createPageReadTool } = await import("../../src/web/page-read.ts");
+    const tool = createPageReadTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://internal.example.test/page",
+      engine: "browser",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Blocked");
+    expect(calls).toBe(0);
+  });
+
+  it("treats a Jina security refusal as terminal (no local/browser fallback)", async () => {
+    __configureSsrfResolverForTests(async (hostname) =>
+      hostname === "r.jina.ai"
+        ? [{ address: "fd00::1", family: 6 }]
+        : [{ address: "93.184.216.34", family: 4 }],
+    );
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("unexpected", { status: 200 }));
+    });
+
+    const { createPageReadTool } = await import("../../src/web/page-read.ts");
+    const tool = createPageReadTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/page",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Blocked");
+    expect(calls).toBe(0);
+  });
+
+  it("blocks a local-fetch redirect to a private address without requesting it", async () => {
+    publicDns();
+    const calls: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.startsWith("https://r.jina.ai/")) {
+        return Promise.resolve(new Response("Warning: Target URL returned error 403", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }));
+      }
+      return Promise.resolve(new Response(null, {
+        status: 302,
+        headers: { location: "http://169.254.169.254/latest/meta-data" },
+      }));
+    });
+
+    const { createPageReadTool } = await import("../../src/web/page-read.ts");
+    const tool = createPageReadTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/page",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Blocked");
+    expect(result as string).toContain("redirect target");
+    expect(calls).toHaveLength(2);
+    expect(calls.some((url) => url.includes("169.254.169.254"))).toBe(false);
+  });
+});
+
+
+// -----------------------------------------------------------------------
+// M8: output byte budget on both content paths
+// -----------------------------------------------------------------------
+
+describe("page-read output byte budget", () => {
+  it("keeps a large Jina response within 30 KiB including the marker", async () => {
+    publicDns();
+    const huge = "中文段落😀".repeat(12_000);
+    globalThis.fetch = fetchDouble((input) => {
+      if (String(input).startsWith("https://r.jina.ai/")) {
+        return Promise.resolve(new Response(huge, {
+          status: 200,
+          headers: { "content-type": "text/markdown; charset=utf-8" },
+        }));
+      }
+      return Promise.reject(new Error("unexpected URL"));
+    });
+
+    const { createPageReadTool } = await import("../../src/web/page-read.ts");
+    const tool = createPageReadTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/huge",
+    }), ctx());
+
+    const text = result as string;
+    expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(30 * 1024);
+    expect(text).toContain("(truncated to 30KB)");
+    expect(text.includes("\uFFFD")).toBe(false);
+    expect(() => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(text))).not.toThrow();
+  });
+
+  it("keeps a large local HTML fallback within 30 KiB", async () => {
+    publicDns();
+    const hugeHtml = `<html><body><main><p>${"中文段落😀".repeat(12_000)}</p></main></body></html>`;
+    globalThis.fetch = fetchDouble((input) => {
+      if (String(input).startsWith("https://r.jina.ai/")) {
+        return Promise.resolve(new Response("Warning: Target URL returned error 403", {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }));
+      }
+      return Promise.resolve(new Response(hugeHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }));
+    });
+
+    const { createPageReadTool } = await import("../../src/web/page-read.ts");
+    const tool = createPageReadTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/huge-html",
+    }), ctx());
+
+    const text = result as string;
+    expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(30 * 1024);
+    expect(text).toContain("(truncated to 30KB)");
+    expect(text).toContain("> Source: https://example.com/huge-html");
+    expect(text.includes("\uFFFD")).toBe(false);
   });
 });

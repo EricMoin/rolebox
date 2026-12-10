@@ -1406,3 +1406,16 @@ describe("readTaskDetail (extended)", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+
+describe("resolveProjectRoot re-export (M13)", () => {
+  it("uses the same implementation as fs-utils and resolves .rolebox markers", async () => {
+    const reader = await importReader();
+    const fsUtils = await import("../../../src/cli/fs-utils.ts");
+    expect(reader.resolveProjectRoot).toBe(fsUtils.resolveProjectRoot);
+    mkdirSync(join(tmpDir, ".rolebox"), { recursive: true });
+    expect(reader.resolveProjectRoot(tmpDir)).toBe(
+      (await import("../../../src/utils/state-paths.ts")).normalizeWorkspaceDir(tmpDir),
+    );
+  });
+});

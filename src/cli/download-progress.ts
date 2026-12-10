@@ -1,6 +1,7 @@
 import { bar, SYM_ARROW, SYM_OK, SYM_FAIL } from "./format.ts";
 import { formatDuration } from "../utils/display-helpers.ts";
 import { formatBytes as formatBytesText } from "../utils/text-format.ts";
+import { escapeForDisplay } from "./display-safety.ts";
 
 /**
  * Self-contained progress reporting for the role download/install pipeline.
@@ -147,11 +148,12 @@ export class DownloadProgress {
   phaseStart(phase: Phase, detail = ""): void {
     if (this.quiet) return;
     this.endProgressLine();
+    const safeDetail = escapeForDisplay(detail);
     this.progressPhase = phase;
-    this.progressDetail = detail;
+    this.progressDetail = safeDetail;
     if (phase === "downloading") this.downloadStartMs = this.now();
-    this.writeLine(this.phaseLine(phase, detail));
-    this.verboseLine(`${phase}: begin${detail ? ` — ${detail}` : ""}`);
+    this.writeLine(this.phaseLine(phase, safeDetail));
+    this.verboseLine(`${phase}: begin${safeDetail ? ` — ${safeDetail}` : ""}`);
   }
 
   /** Emit the completion status line for a phase. */
@@ -161,7 +163,7 @@ export class DownloadProgress {
     this.progressPhase = null;
     this.progressDetail = "";
     const mark = this.useColor ? SYM_OK : "✓";
-    let line = this.phaseLine(phase, detail);
+    let line = this.phaseLine(phase, escapeForDisplay(detail));
     line += `  ${mark}`;
     if (this.verbose) {
       if (phase === "downloading") {
@@ -182,19 +184,21 @@ export class DownloadProgress {
     this.progressPhase = null;
     this.progressDetail = "";
     const mark = this.useColor ? SYM_FAIL : "✗";
+    const safeAsset = escapeForDisplay(failure.asset);
+    const safeReason = escapeForDisplay(failure.reason);
     const isFinal = failure.attempt >= failure.maxAttempts;
     const attemptInfo = isFinal
       ? `  attempt ${failure.attempt}/${failure.maxAttempts}`
       : "";
     this.writeLine(
-      `  ${phase.padEnd(PHASE_WIDTH)}${this.arrow()} ${failure.asset}  ${mark} ${failure.reason}${attemptInfo}`,
+      `  ${phase.padEnd(PHASE_WIDTH)}${this.arrow()} ${safeAsset}  ${mark} ${safeReason}${attemptInfo}`,
     );
     if (!isFinal) {
       this.writeLine(
-        `  ${"retrying".padEnd(PHASE_WIDTH)}${this.arrow()} ${failure.asset}  attempt ${failure.attempt}/${failure.maxAttempts}`,
+        `  ${"retrying".padEnd(PHASE_WIDTH)}${this.arrow()} ${safeAsset}  attempt ${failure.attempt}/${failure.maxAttempts}`,
       );
     }
-    this.verboseLine(`${phase}: failed — ${failure.reason}`);
+    this.verboseLine(`${phase}: failed — ${safeReason}`);
   }
 
   /**

@@ -1,310 +1,344 @@
 /**
- * File-generation core engine for `rolebox init`.
+ * File-generation and transactional write core for `rolebox init`.
  *
- * Produces role.yaml and PROMPT.md (plus subagent scaffolding) for all 4
- * built-in template types. Uses js-yaml `dump()` for all YAML generation —
- * never hand-written YAML strings.
+ * The template definitions in `src/cli/templates/` are the single source of
+ * generated file content. This module renders a template into an in-memory file
+ * map, validates every path, then publishes it atomically: a new target is
+ * renamed into place, an existing target is updated file-by-file with backups
+ * and rollback.
  *
  * @module
  */
 
-import { dump } from "js-yaml";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { templates, type InitConfig, type TemplateType } from "../../templates/index.ts";
-import { DEFAULT_FUNCTIONS } from "../../../constants.ts";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import { templates } from "../../templates/index.ts";
+import type { InitConfig, TemplateFile, TemplateRenderContext, TemplateType } from "../../templates/index.ts";
+import { validateInitSubagentName } from "./init-utils.ts";
+import { removeTreeBestEffort } from "../../fs-utils.ts";
+import { escapeErrorForDisplay, sanitizeErrorForDisplay, sanitizeTextForDisplay } from "../../display-safety.ts";
 
-// ---------------------------------------------------------------------------
-// YAML helpers
-// ---------------------------------------------------------------------------
-
-/** Shared js-yaml dump options to avoid automatic line wrapping. */
-const YAML_OPTS = {
-  lineWidth: -1,
-  noRefs: true,
-  sortKeys: false,
-} as const;
-
-// ---------------------------------------------------------------------------
-// getReadmeContentFromTemplate
-// ---------------------------------------------------------------------------
-
-/** Extract a template's static README content, or undefined when it doesn't exist or is dynamic. */
-function getReadmeContentFromTemplate(
-  templateType: TemplateType,
-  relPath: string,
-): string | undefined {
+function templateFile(templateType: TemplateType, relativePath: string): TemplateFile {
   const template = templates[templateType];
-  const file = template?.files.find((f) => f.relativePath === relPath);
-  return file && typeof file.content === "string"
-    ? (file.content as string)
-    : undefined;
+  const file = template?.files.find((entry) => entry.relativePath === relativePath);
+  if (!file) throw new Error(`Template '${templateType}' has no ${relativePath}`);
+  return file;
 }
 
-// ---------------------------------------------------------------------------
-// generateRoleYaml
-// ---------------------------------------------------------------------------
+function renderContent(
+  file: TemplateFile,
+  config: InitConfig,
+  context?: TemplateRenderContext,
+): string {
+  return typeof file.content === "string" ? file.content : file.content(config, context);
+}
 
 /**
- * Build a role.yaml object per template type, then serialise it with js-yaml.
- *
- * | Template      | Includes                                           |
- * |---------------|----------------------------------------------------|
- * | minimal       | name, description, prompt_file                     |
- * | standard      | + skills: [], functions: [plan, execute]           |
- * | subagents     | standard + subagents array (inline)                |
+ * Render a template's role.yaml (compatibility wrapper over the template
+ * definition; there is no second generator).
  */
-export function generateRoleYaml(
+export function generateRoleYaml(config: InitConfig, templateType: TemplateType): string {
+  return renderContent(templateFile(templateType, "role.yaml"), config);
+}
+
+/** Render a template's PROMPT.md (compatibility wrapper over the template). */
+export function generatePromptFile(config: InitConfig, templateType: TemplateType): string {
+  return renderContent(templateFile(templateType, "PROMPT.md"), config);
+}
+
+interface RenderedFile {
+  relativePath: string;
+  content: string;
+}
+
+interface NamedSubagent {
+  normalized: string;
+  display: string;
+}
+
+function validateSubagentNames(config: InitConfig): NamedSubagent[] {
+  const raw = config.subagentNames ?? [];
+  if (raw.length > 10) {
+    throw new Error("A role may define at most 10 subagents");
+  }
+  const seen = new Map<string, string>();
+  const result: NamedSubagent[] = [];
+  for (const name of raw) {
+    const validation = validateInitSubagentName(name);
+    if (!validation.ok) {
+      throw new Error(
+        `Invalid subagent name '${sanitizeTextForDisplay(name)}': ${sanitizeTextForDisplay(validation.error)}`,
+      );
+    }
+    const { normalized, display } = validation.value;
+    const previous = seen.get(normalized);
+    if (previous !== undefined) {
+      throw new Error(
+        `Duplicate subagent name '${sanitizeTextForDisplay(display)}' (normalizes to '${sanitizeTextForDisplay(normalized)}')`,
+      );
+    }
+    seen.set(normalized, display);
+    result.push({ normalized, display });
+  }
+  return result;
+}
+
+function validateRelativePath(relativePath: string, targetDir: string): string[] {
+  if (relativePath === "" || relativePath.includes("\\") || relativePath.includes("\0")) {
+    throw new Error(`Unsafe template file path '${sanitizeTextForDisplay(relativePath)}'`);
+  }
+  if (relativePath.startsWith("/") || /^[A-Za-z]:/.test(relativePath)) {
+    throw new Error(`Absolute template file path '${sanitizeTextForDisplay(relativePath)}' is not allowed`);
+  }
+  const segments = relativePath.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new Error(`Unsafe template file path '${sanitizeTextForDisplay(relativePath)}'`);
+  }
+  const root = resolve(targetDir);
+  const destination = resolve(root, ...segments);
+  if (destination !== root && !destination.startsWith(root.endsWith(sep) ? root : root + sep)) {
+    throw new Error(`Template file path '${sanitizeTextForDisplay(relativePath)}' escapes the target directory`);
+  }
+  return segments;
+}
+
+function renderTemplateFiles(
+  targetDir: string,
   config: InitConfig,
   templateType: TemplateType,
-): string {
-  const base = {
-    name: config.name,
-    description: config.description,
-    prompt_file: "PROMPT.md" satisfies string,
+): Map<string, string> {
+  const template = templates[templateType];
+  if (!template) throw new Error(`Unknown template type: ${templateType}`);
+  const subagents = validateSubagentNames(config);
+  const files = new Map<string, string>();
+
+  const add = (relativePath: string, content: string): void => {
+    validateRelativePath(relativePath, targetDir);
+    if (files.has(relativePath)) {
+      throw new Error(`Template renders duplicate file path '${sanitizeTextForDisplay(relativePath)}'`);
+    }
+    files.set(relativePath, content);
   };
 
-  // model and temperature are optional extras
-  const extras: Record<string, unknown> = {};
-  if (config.model) extras.model = config.model;
-  if (config.temperature !== undefined) extras.temperature = config.temperature;
-
-  switch (templateType) {
-    // ── minimal ──────────────────────────────────────────────────────────
-    case "minimal":
-      return dump({ ...base, ...extras }, YAML_OPTS);
-
-    // ── standard ─────────────────────────────────────────────────────────
-    case "standard":
-      return dump(
-        {
-          ...base,
-          ...extras,
-          skills: [] as string[],
-          functions: [...DEFAULT_FUNCTIONS],
-        },
-        YAML_OPTS,
-      );
-
-    // ── subagents ────────────────────────────────────────────────────────
-    case "subagents": {
-      const names = config.subagentNames ?? [];
-      const subagents = names.map((s) => ({
-        name: s,
-        description: `Sub-agent: ${s}`,
-        prompt_file: "PROMPT.md" satisfies string,
-      }));
-      return dump(
-        {
-          ...base,
-          ...extras,
-          skills: [] as string[],
-          functions: [...DEFAULT_FUNCTIONS],
-          subagents,
-        },
-        YAML_OPTS,
-      );
+  for (const file of template.files) {
+    if (file.relativePath.includes("{name}")) {
+      for (const subagent of subagents) {
+        const relativePath = file.relativePath.replace(/\{name\}/g, subagent.normalized);
+        add(
+          relativePath,
+          renderContent(file, config, {
+            subagentName: subagent.display,
+            subagentId: subagent.normalized,
+          }),
+        );
+      }
+      continue;
     }
-
-    default: {
-      // Exhaustiveness check — should never happen at runtime
-      const _exhaustive: never = templateType;
-      throw new Error(`Unknown template type: ${_exhaustive}`);
-    }
+    add(file.relativePath, renderContent(file, config));
   }
+
+  return files;
 }
 
-// ---------------------------------------------------------------------------
-// generatePromptFile
-// ---------------------------------------------------------------------------
-
-/**
- * Build the content of PROMPT.md for a given template type.
- *
- * The content is meaningful (not a bare "PLACEHOLDER") and varies by template:
- *
- * - **minimal** — generic TODO skeleton
- * - **standard** — structured skeleton with role positioning and behaviour
- *   constraints
- * - **subagents** — team-coordination prompt skeleton
- */
-export function generatePromptFile(
-  config: InitConfig,
-  templateType: TemplateType,
-): string {
-  const name = config.name;
-  const desc = config.description;
-
-  switch (templateType) {
-    // ── minimal ──────────────────────────────────────────────────────────
-    case "minimal":
-      return [
-        `# ${name}`,
-        "",
-        `TODO: Write your system prompt here.`,
-        "",
-        desc,
-        "",
-      ].join("\n");
-
-    // ── standard ─────────────────────────────────────────────────────────
-    case "standard":
-      return [
-        `# ${name}`,
-        "",
-        `You are ${desc}.`,
-        "",
-        "## Instructions",
-        "",
-        "TODO: Define your role behaviour, constraints, and output format.",
-        "",
-        "## Code of Conduct",
-        "",
-        "- Be precise and actionable.",
-        "- Verify assumptions before acting.",
-        "- Communicate clearly and concisely.",
-        "",
-      ].join("\n");
-
-    // ── subagents ────────────────────────────────────────────────────────
-    case "subagents": {
-      const subagentList =
-        (config.subagentNames ?? []).length > 0
-          ? config.subagentNames!
-              .map((s) => `  - ${s}`)
-              .join("\n")
-          : "  - TODO: add sub-agent names";
-      return [
-        `# ${name}`,
-        "",
-        `You coordinate a team of sub-agents to accomplish complex tasks.`,
-        "",
-        `Your role: ${desc}`,
-        "",
-        "## Team",
-        "",
-        subagentList,
-        "",
-        "## Coordination",
-        "",
-        "TODO: Define how you delegate work and integrate results.",
-        "",
-        "- Use `task()` to dispatch work to sub-agents.",
-        "- Collect and reconcile outputs before responding.",
-        "- Escalate only when the team is blocked.",
-        "",
-      ].join("\n");
-    }
-
-    default: {
-      const _exhaustive: never = templateType;
-      throw new Error(`Unknown template type: ${_exhaustive}`);
-    }
+function ensureParentDirectory(parent: string): { createdRoot?: string } {
+  if (existsSync(parent)) return {};
+  let createdRoot = parent;
+  for (;;) {
+    const next = dirname(createdRoot);
+    if (next === createdRoot || existsSync(next)) break;
+    createdRoot = next;
   }
+  mkdirSync(parent, { recursive: true });
+  return { createdRoot };
 }
 
-// ---------------------------------------------------------------------------
-// scaffoldRole
-// ---------------------------------------------------------------------------
+interface BackupMove {
+  destination: string;
+  backupPath: string;
+}
 
 /**
- * Collect all template files in memory, then write them atomically to
- * `targetDir`.  Creates any missing parent directories.
+ * Create all template files under `targetDir` transactionally.
  *
- * For the `subagents` template a `subagents/{name}/`
- * directory is created for each sub-agent, each containing its own
- * `role.yaml` and `PROMPT.md`.
+ * A missing target is published with one rename; an existing target is
+ * updated file by file with a backup and rollback, so a failure never leaves a
+ * half-written role.
  */
 export async function scaffoldRole(
   targetDir: string,
   config: InitConfig,
   templateType: TemplateType,
 ): Promise<void> {
-  // Phase 1 — collect all files in memory
-  const files = new Map<string, string>();
-
-  // Main role.yaml
-  files.set("role.yaml", generateRoleYaml(config, templateType));
-
-  // Main PROMPT.md
-  files.set("PROMPT.md", generatePromptFile(config, templateType));
-
-  // Extra directories for non-minimal templates — use rich content from templates
-  if (templateType !== "minimal") {
-    const skillsReadme = getReadmeContentFromTemplate(
-      templateType,
-      "skills/README.md",
-    );
-    const functionsReadme = getReadmeContentFromTemplate(
-      templateType,
-      "functions/README.md",
-    );
-    files.set(
-      "skills/README.md",
-      skillsReadme ??
-        "<!-- Add skill files (.md) or directories (with SKILL.md) here. -->\n",
-    );
-    files.set(
-      "functions/README.md",
-      functionsReadme ??
-        "<!-- Add function .md files here. -->\n",
+  let rendered: Map<string, string>;
+  try {
+    rendered = renderTemplateFiles(targetDir, config, templateType);
+  } catch (error) {
+    throw new Error(
+      `Cannot scaffold role at ${sanitizeTextForDisplay(targetDir)}: ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
     );
   }
 
-  // Sub-agent scaffolding for the subagents template
-  if (templateType === "subagents") {
-    // Extra READMEs only present in the subagents template
-    const subagentsReadme = getReadmeContentFromTemplate(
-      templateType,
-      "subagents/README.md",
-    );
-    const referencesReadme = getReadmeContentFromTemplate(
-      templateType,
-      "references/README.md",
-    );
-    if (subagentsReadme) files.set("subagents/README.md", subagentsReadme);
-    if (referencesReadme) files.set("references/README.md", referencesReadme);
+  const parent = dirname(resolve(targetDir));
+  let createdRoot: string | undefined;
+  let staging: string | undefined;
+  try {
+    const creation = ensureParentDirectory(parent);
+    createdRoot = creation.createdRoot;
+    staging = mkdtempSync(join(parent, ".rolebox-init-"));
 
-    const names = config.subagentNames ?? [];
-    for (const name of names) {
-      const dir = `subagents/${name}`;
-      files.set(
-        join(dir, "role.yaml"),
-        dump(
-          {
-            name,
-            description: `Sub-agent: ${name}`,
-            prompt_file: "PROMPT.md" satisfies string,
-          },
-          YAML_OPTS,
-        ),
-      );
-      files.set(
-        join(dir, "PROMPT.md"),
-        [
-          `# ${name}`,
-          "",
-          `You are a sub-agent of **${config.name}**.`,
-          "",
-          `Role: Sub-agent — ${name}`,
-          "",
-          "TODO: Write your specialised system prompt here.",
-          "",
-          "## Behaviour",
-          "",
-          "- Focus on your assigned domain.",
-          "- Report results clearly to the orchestrator.",
-          "- Ask for clarification when the task is ambiguous.",
-          "",
-        ].join("\n"),
+    for (const [relativePath, content] of rendered) {
+      const destination = join(staging, ...relativePath.split("/"));
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, content, "utf-8");
+    }
+
+    const targetExists = lstatSync(targetDir, { throwIfNoEntry: false }) !== undefined;
+    if (!targetExists) {
+      try {
+        renameSync(staging, targetDir);
+        staging = undefined;
+        return;
+      } catch (error) {
+        if (lstatSync(targetDir, { throwIfNoEntry: false }) !== undefined) {
+          throw new Error(`Target directory ${sanitizeTextForDisplay(targetDir)} appeared while scaffolding; refusing to overwrite it`);
+        }
+        throw error;
+      }
+    }
+
+    await commitIntoExistingTarget(targetDir, parent, staging, rendered);
+    removeTreeBestEffort(staging);
+    staging = undefined;
+  } catch (error) {
+    if (staging !== undefined) removeTreeBestEffort(staging);
+    if (createdRoot !== undefined && lstatSync(targetDir, { throwIfNoEntry: false }) === undefined) {
+      removeTreeBestEffort(createdRoot);
+    }
+    if (error instanceof Error && error.message.startsWith("Cannot scaffold role at")) throw error;
+    throw new Error(
+      `Cannot scaffold role at ${sanitizeTextForDisplay(targetDir)}: ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
+    );
+  }
+}
+
+async function commitIntoExistingTarget(
+  targetDir: string,
+  parent: string,
+  staging: string,
+  rendered: Map<string, string>,
+): Promise<void> {
+  const targetStat = lstatSync(targetDir);
+  if (!targetStat.isDirectory()) {
+    throw new Error(`${sanitizeTextForDisplay(targetDir)} exists but is not a directory`);
+  }
+
+  const originalModes = new Map<string, number>();
+  for (const relativePath of rendered.keys()) {
+    const segments = relativePath.split("/");
+    let current = targetDir;
+    for (let i = 0; i < segments.length - 1; i++) {
+      current = join(current, segments[i]!);
+      const stat = lstatSync(current, { throwIfNoEntry: false });
+      if (stat !== undefined && !stat.isDirectory()) {
+        throw new Error(
+          `Cannot create '${sanitizeTextForDisplay(relativePath)}': '${sanitizeTextForDisplay(current)}' is not a directory`,
+        );
+      }
+    }
+    const destination = join(targetDir, ...segments);
+    const stat = lstatSync(destination, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) {
+      throw new Error(
+        `Cannot write file '${sanitizeTextForDisplay(relativePath)}': a directory exists at the destination`,
       );
     }
+    if (stat !== undefined) originalModes.set(relativePath, stat.mode);
   }
 
-  // Phase 2 — write atomically (ensure parent dirs exist first)
-  for (const [relPath, content] of files) {
-    const fullPath = join(targetDir, relPath);
-    mkdirSync(join(fullPath, ".."), { recursive: true });
-    writeFileSync(fullPath, content, "utf-8");
+  let backupDir: string;
+  try {
+    backupDir = mkdtempSync(join(parent, ".rolebox-init-backup-"));
+  } catch (error) {
+    throw new Error(
+      `Cannot create a backup directory for ${sanitizeTextForDisplay(targetDir)}: ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
+    );
+  }
+
+  const createdDirs: string[] = [];
+  const placed: string[] = [];
+  const backups: BackupMove[] = [];
+  let currentRelative = "";
+  let preserveBackup = false;
+
+  try {
+    for (const relativePath of rendered.keys()) {
+      currentRelative = relativePath;
+      const segments = relativePath.split("/");
+      let current = targetDir;
+      for (let i = 0; i < segments.length - 1; i++) {
+        current = join(current, segments[i]!);
+        const existing = lstatSync(current, { throwIfNoEntry: false });
+        if (existing === undefined) {
+          mkdirSync(current);
+          createdDirs.push(current);
+        }
+      }
+
+      const destination = join(targetDir, ...segments);
+      const stagedFile = join(staging, ...segments);
+      const mode = originalModes.get(relativePath);
+      if (mode !== undefined) {
+        try {
+          chmodSync(stagedFile, mode);
+        } catch {
+          // Mode preservation is best-effort; the write itself still succeeds.
+        }
+      }
+
+      if (lstatSync(destination, { throwIfNoEntry: false }) !== undefined) {
+        const backupPath = join(backupDir, ...segments);
+        mkdirSync(dirname(backupPath), { recursive: true });
+        renameSync(destination, backupPath);
+        backups.push({ destination, backupPath });
+      }
+      renameSync(stagedFile, destination);
+      placed.push(destination);
+    }
+  } catch (error) {
+    for (const destination of placed.reverse()) {
+      try {
+        rmSync(destination, { force: true });
+      } catch {
+        // Rollback is best-effort and must not mask the primary error.
+      }
+    }
+    for (const { destination, backupPath } of backups.reverse()) {
+      try {
+        if (lstatSync(destination, { throwIfNoEntry: false }) !== undefined) {
+          rmSync(destination, { force: true, recursive: true });
+        }
+        renameSync(backupPath, destination);
+      } catch {
+        // Leave the backup for manual recovery; the primary error still wins.
+        preserveBackup = true;
+      }
+    }
+    for (const directory of createdDirs.reverse()) {
+      try {
+        mkdirSync(directory, { recursive: true });
+        rmdirSync(directory);
+      } catch {
+        // Not empty (or already gone): leave it.
+      }
+    }
+    throw new Error(
+      `Cannot write '${sanitizeTextForDisplay(currentRelative)}' under ${sanitizeTextForDisplay(targetDir)}: ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
+    );
+  } finally {
+    if (!preserveBackup) removeTreeBestEffort(backupDir);
   }
 }

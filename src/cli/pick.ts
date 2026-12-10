@@ -3,7 +3,14 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, loadLock } from "./config.ts";
 import { defaultRegistry, effectiveRegistries } from "./sources.ts";
-import { fetchRegistryManifest, escapeForDisplay, redactUrlForDisplay } from "./registry-client.ts";
+import { fetchRegistryManifest } from "./registry-client.ts";
+import {
+  escapeErrorForDisplay,
+  escapeForDisplay,
+  formatUrlForDisplay,
+  sanitizeErrorForDisplay,
+} from "./display-safety.ts";
+import { formatRoleSpec } from "./role-spec.ts";
 import { getSyncTarget } from "./paths.ts";
 import { PLATFORM_REGISTRY } from "../platform/registry.ts";
 
@@ -35,7 +42,7 @@ export const realPrompts: PromptApi = clack;
 export function assertInteractiveContext(command: string, hint: string): void {
   if (!process.stdin.isTTY) {
     throw new Error(
-      `Interactive role selection for \`rolebox ${command}\` requires a TTY. ${hint}`,
+      escapeForDisplay(`Interactive role selection for \`rolebox ${command}\` requires a TTY. ${hint}`),
     );
   }
 }
@@ -46,7 +53,7 @@ function isCancelled(value: unknown, prompts: PromptApi): value is symbol {
 
 /**
  * Pick an installed role from the lock file.
- * Returns the chosen roleId, or null when the user cancels.
+ * Returns a composite `registry:roleId` spec, or null when the user cancels.
  */
 export async function pickInstalledRole(
   message: string,
@@ -61,11 +68,11 @@ export async function pickInstalledRole(
   }
 
   const picked = await prompts.select({
-    message,
+    message: escapeForDisplay(message),
     options: roles.map((entry) => ({
-      value: entry.role,
-      label: entry.role,
-      hint: `${escapeForDisplay(entry.version)} · ${escapeForDisplay(entry.registry)}`,
+      value: formatRoleSpec({ registry: entry.registry, roleId: entry.role }),
+      label: `${escapeForDisplay(entry.role)} (${escapeForDisplay(entry.registry)})`,
+      hint: `${escapeForDisplay(entry.version)}`,
     })),
     maxItems: 12,
   });
@@ -100,14 +107,14 @@ export async function pickSyncedRole(
 
   if (roles.length === 0) {
     prompts.log.error(
-      `No roles synced to "${target}". Run \`rolebox sync ${target}\` first.`,
+      `No roles synced to "${escapeForDisplay(target)}". Run \`rolebox sync ${escapeForDisplay(target)}\` first.`,
     );
     return null;
   }
 
   const picked = await prompts.select({
-    message,
-    options: roles.map((role) => ({ value: role, label: role })),
+    message: escapeForDisplay(message),
+    options: roles.map((role) => ({ value: role, label: escapeForDisplay(role) })),
     maxItems: 12,
   });
 
@@ -142,10 +149,10 @@ export async function pickTarget(
       : [...PLATFORM_REGISTRY];
 
   const picked = await prompts.select({
-    message,
+    message: escapeForDisplay(message),
     options: candidates.map((p) => ({
       value: p.id,
-      label: p.label,
+      label: escapeForDisplay(p.label),
       hint: role ? (syncedIds.has(p.id) ? "synced" : "not synced") : undefined,
     })),
     maxItems: PLATFORM_REGISTRY.length,
@@ -181,8 +188,8 @@ export async function pickRegistryAndRole(
       message: "Select a registry:",
       options: registries.map((r) => ({
         value: r.name,
-        label: r.name,
-        hint: redactUrlForDisplay(r.url),
+        label: escapeForDisplay(r.name),
+        hint: formatUrlForDisplay(r.url),
       })),
       initialValue: registry.name,
       maxItems: 12,
@@ -192,27 +199,27 @@ export async function pickRegistryAndRole(
   }
 
   const spinner = prompts.spinner();
-  spinner.start(`Fetching roles from ${registry.name}…`);
+  spinner.start(`Fetching roles from ${escapeForDisplay(registry.name)}…`);
   let manifest;
   try {
     manifest = await fetchRegistryManifest(registry, registry.ref);
-  } catch (err) {
+  } catch (error) {
     spinner.stop("Fetch failed");
-    throw err;
+    throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
   }
   spinner.stop("Done");
 
   const entries = Object.entries(manifest.roles);
   if (entries.length === 0) {
-    prompts.log.error(`Registry "${registry.name}" has no roles.`);
+    prompts.log.error(`Registry "${escapeForDisplay(registry.name)}" has no roles.`);
     return null;
   }
 
   const picked = await prompts.select({
-    message,
+    message: escapeForDisplay(message),
     options: entries.map(([roleId, info]) => ({
       value: roleId,
-      label: roleId,
+      label: escapeForDisplay(roleId),
       hint: [info.version, info.description].filter(Boolean).map(escapeForDisplay).join(" · ") || undefined,
     })),
     maxItems: 12,

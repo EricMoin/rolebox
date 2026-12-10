@@ -24,8 +24,6 @@ import { inheritedWorkerTaskTools } from "../graph/domain/worker-tools.ts";
  */
 
 import { dirname, join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
-import { load as loadYaml } from "js-yaml";
 import { PiLightweightServiceStack } from "../platform/adapters/pi/service-stack.ts";
 import { PiEventBridge } from "../platform/adapters/pi/hooks/event-bridge.ts";
 import type { PiEventType } from "../platform/adapters/pi/hooks/event-bridge.ts";
@@ -44,6 +42,7 @@ import { createActiveAgentRef } from "../platform/adapters/pi/roles/active-agent
 import type { ToolInterceptorHooks } from "../platform/adapters/pi/tools/tool-interceptor.ts";
 import { createComputerTools } from "../computer/index.ts";
 import { createBrowseTools } from "../browse/tools.ts";
+import { disposeTerminalSessions } from "../terminal/session-registry.ts";
 import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
 import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
 import { piCapabilities } from "../platform/capabilities.ts";
@@ -54,13 +53,15 @@ import type {
   ResolvedSkill,
   ResolvedSubAgent,
 } from "../types.ts";
-import { NotificationManager } from "../notifications/manager.ts";
-import type { NotificationConfig } from "../notifications/types.ts";
+import type { NotificationManager } from "../notifications/manager.ts";
+import { createNotificationManager } from "../notifications/setup.ts";
 import {
-  DEFAULT_NOTIFICATION_CONFIG,
-  parseNotificationConfig,
-  resolveEnvVarsInConfig,
-} from "../notifications/config.ts";
+  extensionContext,
+  extensionSessionId,
+  extensionString,
+  type PiExtensionApi,
+  type PiExtensionContext,
+} from "../platform/adapters/pi/extension-api.ts";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
 import { PiProcessSessionAdapter } from "../platform/adapters/pi/session/process-session.ts";
 import { PiNotificationSessionClient } from "../platform/adapters/pi/session/notification-session.ts";
@@ -80,17 +81,13 @@ import {
   loadNotifyDedup,
   persistNotifyDedupSync,
 } from "../platform/adapters/pi/session/sidecar-persister.ts";
-import {
-  seedSentFinalNotifies,
-  getSentFinalNotifies
-} from "../dispatch/notification.ts";
 import { resolveRoleboxDirectories, initializeRoleboxRuntime } from "../platform/factory.ts";
 import {
   OutcomeHost,
   WORKER_GRANTED_GRAPH_TOOLS
 } from "../graph/host/outcome-host.ts";
 import { graphStoreRoot } from "../graph/store/schema.ts";
-import { getDataDir } from "../cli/paths.ts";
+import { roleboxDataDir } from "../platform/paths.ts";
 import { PiOutcomeDelivery } from "../platform/adapters/pi/execution/outcome-dispatch.ts";
 import { GraphApplication } from "../graph/application/graph-application.ts";
 import {
@@ -168,6 +165,14 @@ export function getPiNotificationManager(): NotificationManager | undefined {
   return piNotificationManager;
 }
 
+/** Forget a wired manager after disposal so reloads never see a dead instance. */
+export function releasePiNotificationManager(manager?: NotificationManager): void {
+  if (piNotificationManager === undefined) return;
+  if (manager === undefined || piNotificationManager === manager) {
+    piNotificationManager = undefined;
+  }
+}
+
 // ── Canonical event property helpers ──────────────────────────────────────
 //
 // Shared by the PiEventBridge → DispatchManager wiring (in the default
@@ -239,46 +244,7 @@ export function wirePiNotifications(
   options: PiNotificationWireOptions,
 ): PiNotificationWireResult {
   const { eventBridge, resolvedRoles, client, dir } = options;
-
-  // ── Global config: env file path + enable/disable toggle ────────────
-  let globalNotifConfig: NotificationConfig = {
-    ...DEFAULT_NOTIFICATION_CONFIG,
-  };
-  const notifConfigPath = process.env.ROLEBOX_NOTIFICATIONS_CONFIG;
-  if (notifConfigPath && existsSync(notifConfigPath)) {
-    try {
-      const raw = readFileSync(notifConfigPath, "utf-8");
-      const parsed = loadYaml(raw);
-      globalNotifConfig = resolveEnvVarsInConfig(
-        parseNotificationConfig(parsed),
-      );
-    } catch (err) {
-      log.warn("Failed to parse notification config file", {
-        path: notifConfigPath,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-  const enabledFlag = process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
-  if (enabledFlag === "false" || enabledFlag === "0") {
-    globalNotifConfig = { ...globalNotifConfig, enabled: false };
-  }
-
-  // ── Per-role configs from role.yaml `notifications:` blocks ─────────
-  const roleNotifConfigs = new Map<string, NotificationConfig>();
-  for (const role of resolvedRoles) {
-    if (role.config.notifications) {
-      const parsed = parseNotificationConfig(role.config.notifications);
-      roleNotifConfigs.set(role.id, resolveEnvVarsInConfig(parsed));
-    }
-  }
-
-  const manager = new NotificationManager({
-    globalConfig: globalNotifConfig,
-    roleConfigs: roleNotifConfigs,
-    client,
-    dir,
-  });
+  const manager = createNotificationManager({ resolvedRoles, client, dir });
   piNotificationManager = manager;
 
   const unsubs: Array<() => void> = [
@@ -363,7 +329,7 @@ export function wirePiNotifications(
 // (completion-evaluator.ts handleSessionStatus) from being double-handled.
 
 export interface PiStatusWireOptions {
-  pi: any;
+  pi: PiExtensionApi;
   eventBridge: PiEventBridge;
   /** Retained for signature compatibility — the pipeline owns routing now. */
   dispatchManager: {
@@ -439,6 +405,28 @@ export function wirePiSessionStatusEvents(
 
 // ── Pi Extension entry point ──────────────────────────────────────────────
 
+type RawPiEventHandler = (event: unknown, ctx: unknown) => Promise<void>;
+
+/**
+ * Subscribe a dynamic (union-typed) event name through the host's literal
+ * overloads, so the compiler checks every subscribed vocabulary member.
+ */
+function subscribePiEvent(pi: PiExtensionApi, event: PiEventType, handler: RawPiEventHandler): void {
+  switch (event) {
+    case "session_start": pi.on("session_start", handler); break;
+    case "session_shutdown": pi.on("session_shutdown", handler); break;
+    case "agent_start": pi.on("agent_start", handler); break;
+    case "agent_end": pi.on("agent_end", handler); break;
+    case "tool_call": pi.on("tool_call", handler); break;
+    case "tool_result": pi.on("tool_result", handler); break;
+    case "message_start": pi.on("message_start", handler); break;
+    case "message_update": pi.on("message_update", handler); break;
+    case "message_end": pi.on("message_end", handler); break;
+    default: break;
+  }
+}
+
+
 /**
  * Pi Extension entry point.
  *
@@ -451,7 +439,7 @@ export function wirePiSessionStatusEvents(
  * @param pi - Pi ExtensionAPI instance (loosely typed since it is an
  *             optional peer dependency).
  */
-export default async function(pi: any): Promise<void> {
+export default async function(pi: PiExtensionApi): Promise<void> {
   if (registerPiGraphWorker(pi)) return;
   try {
     // ── 1. Resolve directories (delegates to R5's PlatformPaths) ─────────
@@ -533,7 +521,7 @@ export default async function(pi: any): Promise<void> {
 
     const eventBridge = new PiEventBridge();
     // Pass sessionDir from Pi extension context if available.
-    const piSessionDir = (pi as any)?.ctx?.sessionDir ?? (pi as any)?.sessionDir;
+    const piSessionDir = pi.ctx?.sessionDir ?? pi.sessionDir;
     const capabilities = piCapabilities();
 
     log.info("Platform adapters created", {
@@ -575,7 +563,7 @@ export default async function(pi: any): Promise<void> {
     function resolveChildModel(raw: string): string {
       try {
         const slash = raw.indexOf("/");
-        const ctx = (pi as any)?.ctx;
+        const ctx = pi.ctx;
         if (slash > 0 && slash < raw.length - 1) {
           const provider = raw.slice(0, slash);
           const id = raw.slice(slash + 1);
@@ -638,12 +626,9 @@ export default async function(pi: any): Promise<void> {
     // Wrap sessionAdapter to support parent notification via pi.sendUserMessage.
     const notifyClient = new PiNotificationSessionClient(sessionAdapter, pi, log, eventBridge);
 
-    // Seed notification dedup from persistent storage to prevent duplicates after restart.
+    // Seed notification dedup from persistent storage to prevent duplicates
+    // after restart. The state lives on the manager (seeded after creation).
     const dedup = loadNotifyDedup();
-    if (dedup.size > 0) {
-      seedSentFinalNotifies(dedup);
-      log.debug("Loaded notification dedup from disk", { count: dedup.size });
-    }
 
     /** Event bridge subscription cleanup functions. Populated after dispatch. */
     const bridgeUnsubscribers: Array<() => void> = [];
@@ -656,65 +641,111 @@ export default async function(pi: any): Promise<void> {
     let lspClientManager!: LspClientManager;
     let lspDocManager!: LspDocumentManager;
 
-    // ── Hook pipeline reference (assigned after the notification wiring) ──
+    // ── Hook pipeline / notification references ─────────────────────────
     let piHookPipeline: Awaited<ReturnType<typeof createPiHookPipeline>> | undefined;
+    let piNotification: NotificationManager | undefined;
 
     // ── Shutdown hooks ──────────────────────────────────────────────────
     //
     // Register process-level handlers to clean up child processes and
     // persist notification dedup on exit/SIGINT/SIGTERM.
-    let shutdown = false;
     let disposeDispatch: (() => Promise<void>) | undefined;
     let dispatchDisposal: Promise<void> | undefined;
-    const shutdownHandler = (): void => {
-      if (shutdown) return;
-      shutdown = true;
+    let notifiedTaskIds: (() => Set<string>) | undefined;
+    let shutdownPromise: Promise<void> | undefined;
+
+    async function performShutdown(): Promise<void> {
       process.off("SIGINT", interruptHandler);
       process.off("SIGTERM", terminateHandler);
       process.off("exit", shutdownHandler);
-      dispatchDisposal = disposeDispatch?.();
+      const pending: Promise<unknown>[] = [];
+      try {
+        dispatchDisposal = Promise.resolve(disposeDispatch?.()).catch((error: unknown) => {
+          log.warn("dispatch disposal failed during Pi shutdown", { error: formatError(error) });
+        });
+        pending.push(dispatchDisposal);
+      } catch (error) {
+        log.warn("dispatch disposal could not start during Pi shutdown", { error: formatError(error) });
+      }
       log.debug("Pi extension shutdown — persisting notification dedup");
-      persistNotifyDedupSync(getSentFinalNotifies());
-      for (const unsub of bridgeUnsubscribers) unsub();
-      // Dispose the custom-hook registry owned by the hook pipeline (fires
-      // onDispose lifecycle hooks best-effort).
-      void piHookPipeline?.dispose();
-      // Dispose the NotificationManager: scheduler idle timers and throttle
-      // prune interval are cleared synchronously at the start of dispose(),
-      // then cached channels are released. Safe to call on shutdown paths.
-      void getPiNotificationManager()?.dispose();
-      // Dispose the LSP managers (subtask S10): close every open document
-      // (didClose notifications), then shut down all language-server child
-      // processes. Mirrors LspService.dispose() — best-effort, never throw
-      // during teardown.
+      persistNotifyDedupSync(notifiedTaskIds?.() ?? new Set());
+      for (const unsub of bridgeUnsubscribers.splice(0)) {
+        try {
+          unsub();
+        } catch (error) {
+          log.debug("bridge cleanup failed during Pi shutdown", { error: formatError(error) });
+        }
+      }
+      // Custom-hook registry + onDispose lifecycle hooks owned by the pipeline.
+      try {
+        const disposal = piHookPipeline?.dispose();
+        if (disposal !== undefined) pending.push(disposal);
+      } catch (error) {
+        log.warn("hook pipeline disposal failed during Pi shutdown", { error: formatError(error) });
+      }
+      // NotificationManager: scheduler idle timers/throttle clear synchronously,
+      // cached channels are released asynchronously. Forget the instance only
+      // after its disposal settles.
+      if (piNotification !== undefined) {
+        const manager = piNotification;
+        piNotification = undefined;
+        pending.push(manager.dispose().finally(() => releasePiNotificationManager(manager)));
+      }
+      // LSP managers: close documents, then shut down language-server children.
       if (lspClientManager && lspDocManager) {
         try {
           lspDocManager.closeAll(lspClientManager);
-        } catch {
-          // best effort — never throw during teardown
+        } catch (error) {
+          log.warn("LSP document close failed during Pi shutdown", { error: formatError(error) });
         }
-        void lspClientManager.shutdownAll().catch(() => {
-          // best effort — never throw during teardown
-        });
+        try {
+          pending.push(lspClientManager.shutdownAll());
+        } catch (error) {
+          log.warn("LSP shutdown could not start during Pi shutdown", { error: formatError(error) });
+        }
       }
-      // Persist loop state synchronously and dispose coordinator.
-      if (loopCoordinator) {
-        loopCoordinator.dispose();
+      // Interactive terminal children belong to this plugin lifetime.
+      pending.push(disposeTerminalSessions());
+      // Persist loop state synchronously BEFORE clearing the coordinator's map.
+      try {
+        if (loopStore && loopCoordinator) {
+          loopStore.saveSync(loopCoordinator.getAllLoopStates());
+        }
+        loopCoordinator?.dispose();
+        loopStore?.dispose();
+      } catch (error) {
+        log.warn("loop state persistence failed during Pi shutdown", { error: formatError(error) });
       }
-      if (loopStore) {
-        loopStore.saveSync(loopCoordinator?.getAllLoopStates() ?? new Map());
-        loopStore.dispose();
+      const results = await Promise.allSettled(pending);
+      for (const result of results) {
+        if (result.status === "rejected") {
+          log.warn("an async Pi teardown step rejected", { error: formatError(result.reason) });
+        }
       }
-    };
+    }
 
-    const interruptHandler = () => { shutdownHandler(); process.exit(130); };
-    const terminateHandler = () => { shutdownHandler(); process.exit(143); };
+    const shutdownHandler = (): Promise<void> => {
+      shutdownPromise ??= performShutdown();
+      return shutdownPromise;
+    };
+    const exitAfterShutdown = (code: number) => {
+      void shutdownHandler()
+        .catch((error: unknown) => {
+          log.warn("Pi shutdown failed", { error: formatError(error) });
+        })
+        .finally(() => process.exit(code));
+    };
+    const interruptHandler = () => { exitAfterShutdown(130); };
+    const terminateHandler = () => { exitAfterShutdown(143); };
     process.once("SIGINT", interruptHandler);
     process.once("SIGTERM", terminateHandler);
-    process.on("exit", shutdownHandler);
+    process.on("exit", () => { void shutdownHandler(); });
     if (typeof pi.on === "function") pi.on("session_shutdown", async () => {
-      shutdownHandler();
-      await dispatchDisposal;
+      try {
+        await shutdownHandler();
+      } catch (error) {
+        log.warn("Pi shutdown failed on session_shutdown", { error: formatError(error) });
+      }
     });
 
     // Construct DispatchManager via shared factory.
@@ -738,6 +769,11 @@ export default async function(pi: any): Promise<void> {
       storeDirectory: resolveChildDispatchStoreDir(process.pid, isPiChildProcess()),
     });
     const dispatchManager = result.manager;
+    if (dedup.size > 0) {
+      dispatchManager.seedSentFinalNotifies(dedup);
+      log.debug("Loaded notification dedup from disk", { count: dedup.size });
+    }
+    notifiedTaskIds = () => dispatchManager.getNotifiedTaskIds();
     disposeDispatch = () => dispatchManager.dispose();
 
     // Graceful degradation: recover() failure → log error + use empty state.
@@ -895,7 +931,7 @@ export default async function(pi: any): Promise<void> {
     // the one path-shaped part of the boundary — `credential-vault.ts` states
     // why it is not isolation by itself and what the vault does NOT put on
     // disk.
-    const outcomeStoreRoot = graphStoreRoot(getDataDir(), process.cwd());
+    const outcomeStoreRoot = graphStoreRoot(roleboxDataDir(), process.cwd());
     // THE SHIPPED CAPABILITY SET IS BUILT ONCE AND SHARED (P4 items 1, 3, 4).
     //
     // ONE validator registry and ONE completion-policy registry are handed to
@@ -931,7 +967,7 @@ export default async function(pi: any): Promise<void> {
       storeRoot: outcomeStoreRoot,
       deliver: outcomeDelivery.deliver,
       defaultWorkerToolPresentation: { mode: "native" },
-      workerTaskToolsOf: invocation => inheritedWorkerTaskTools(pi.getAllTools().map((tool: { name: string }) => tool.name),
+      workerTaskToolsOf: invocation => inheritedWorkerTaskTools((pi.getAllTools?.() ?? []).map((tool: { name: string }) => tool.name),
         findGraphWorkerRole(resolvedRoles, invocation.agent ?? activeAgent.get() ?? "")?.config.tools),
       // THE SHIPPED ACCEPTANCE PRIMITIVES (P4 items 2 and 4): schema, artifact,
       // command exit and human approval are installed here, each with a real
@@ -972,7 +1008,7 @@ export default async function(pi: any): Promise<void> {
     bridgeUnsubscribers.push(() => { outcomeDelivery.close(); graphApplication.close(); });
     let workerToolDefinitions: Readonly<Record<string, CanonicalToolDef>> = {};
     const workerToolConfigs = new Map<string, PiWorkerToolConfig>();
-    const graphWorkerChannel = await openGraphWorkerChannel(graphApplication.createTools(), process.cwd(), graphStoreRoot(getDataDir(), process.cwd()), {
+    const graphWorkerChannel = await openGraphWorkerChannel(graphApplication.createTools(), process.cwd(), graphStoreRoot(roleboxDataDir(), process.cwd()), {
       // Pi owns its native session layout, so the entry — not the neutral graph
       // layer — places the channel's route files beside the native sessions.
       routeDir: join(process.cwd(), ".rolebox", "pi-sessions", "native"),
@@ -1169,12 +1205,12 @@ export default async function(pi: any): Promise<void> {
     // ROLEBOX_NOTIFICATIONS_CONFIG / ROLEBOX_NOTIFICATIONS_ENABLED and each
     // role's `notifications:` block) and subscribe it to the canonical
     // session lifecycle events. The instance is exposed via
-    // getPiNotificationManager() and consumed by the hook pipeline below;
-    // the bridge subscriptions are torn down by the shutdown handler
-    // through bridgeUnsubscribers, and the manager itself is disposed there
-    // too. (Its per-event subscriptions coexist with the pipeline's
-    // notificationManager calls — the scheduler/throttle guards make the
-    // redundant path a no-op, exactly like opencode's notification-service.)
+    // getPiNotificationManager() and also passed to the hook pipeline for the
+    // chat-message activity sink (chat.message is not a bridge lifecycle
+    // event). Lifecycle notifications have this single owner; event-handler
+    // no longer calls the manager inline. The bridge subscriptions are torn
+    // down by the shutdown handler through bridgeUnsubscribers, and the
+    // manager itself is disposed there too.
 
     const notifWiring = wirePiNotifications({
       eventBridge,
@@ -1183,6 +1219,7 @@ export default async function(pi: any): Promise<void> {
       dir: process.cwd(),
     });
     bridgeUnsubscribers.push(notifWiring.unsubscribe);
+    piNotification = notifWiring.manager;
 
     log.info("NotificationManager wired", {
       subscriptions: 4, // session.idle / session.error / session.deleted / message.updated
@@ -1349,7 +1386,7 @@ export default async function(pi: any): Promise<void> {
       roleFunctionsMap,
       dispatchManager,
       loopManager: loopCoordinator,
-      notificationManager: getPiNotificationManager(),
+      notificationManager: notifWiring.manager,
       // Resolved subagent registry retained for host adapters that
       // assemble it; the turn-end pipeline no longer consumes it.
       resolvedSubagents,
@@ -1465,10 +1502,12 @@ export default async function(pi: any): Promise<void> {
     /** Wrap a Pi event handler so errors are logged but never thrown to Pi. */
     function wireEvent(piEventName: PiEventType): void {
       if (typeof pi.on !== "function") return;
-      pi.on(piEventName, async (event: unknown, _ctx: unknown) => {
+      subscribePiEvent(pi, piEventName, async (event: unknown, ctx: unknown) => {
         try {
-          const context = _ctx as { sessionManager?: { getSessionId?(): string } } | undefined;
-          if (context?.sessionManager?.getSessionId) graphSessionId = () => context.sessionManager?.getSessionId?.();
+          const context = extensionContext(ctx);
+          if (context?.sessionManager?.getSessionId) {
+            graphSessionId = () => extensionSessionId(ctx);
+          }
           const canonical = eventBridge.normalize(event);
           await eventBridge.emit(canonical);
         } catch (err) {
@@ -1509,9 +1548,9 @@ export default async function(pi: any): Promise<void> {
     if (typeof pi.registerCommand === "function") {
       pi.registerCommand("stop-loop", {
         description: "Cancel the active loop for the current session",
-        handler: async (_args: string, ctx: any) => {
+        handler: async (_args: string, ctx: PiExtensionContext) => {
           try {
-            const sessionId = ctx?.sessionManager?.getSessionId?.();
+            const sessionId = extensionSessionId(ctx);
             if (sessionId) {
               await loopCoordinator.cancelNow(sessionId);
               log.info("stop-loop: cancelled loop", { sessionId });
@@ -1552,9 +1591,9 @@ export default async function(pi: any): Promise<void> {
       // (quit, reload, new session, resume, fork). Cancel any active loop
       // bound to this session, then dispose the coordinator to release
       // all resources.
-      pi.on("session_shutdown" satisfies PiEventType, async (_event: unknown, ctx: any) => {
+      pi.on("session_shutdown" satisfies PiEventType, async (_event: unknown, ctx: unknown) => {
         try {
-          const sessionId = ctx?.sessionManager?.getSessionId?.();
+          const sessionId = extensionSessionId(ctx);
           if (sessionId) {
             await loopCoordinator.cancelNow(sessionId);
             log.debug("session_shutdown: cancelled loop", { sessionId });
@@ -1562,26 +1601,6 @@ export default async function(pi: any): Promise<void> {
           loopCoordinator.dispose();
         } catch (err) {
           log.debug("session_shutdown loop handler error", { error: formatError(err) });
-        }
-      });
-
-      // before_agent_start: fires before each LLM call. Scan the system
-      // prompt and user prompt for the [rolebox:stop-loop] marker. When
-      // found, cancel the active loop for this session.
-      pi.on("before_agent_start" satisfies PiEventType, async (event: any, ctx: any) => {
-        try {
-          const marker = "[rolebox:stop-loop]";
-          const systemPrompt = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
-          const userPrompt = typeof event?.prompt === "string" ? event.prompt : "";
-          if (systemPrompt.includes(marker) || userPrompt.includes(marker)) {
-            const sessionId = ctx?.sessionManager?.getSessionId?.();
-            if (sessionId) {
-              await loopCoordinator.cancelNow(sessionId);
-              log.info("stop-loop detected via before_agent_start marker", { sessionId });
-            }
-          }
-        } catch (err) {
-          log.debug("before_agent_start loop handler error", { error: formatError(err) });
         }
       });
 
@@ -1598,8 +1617,23 @@ export default async function(pi: any): Promise<void> {
     // available_functions on top of it would duplicate the parent-side
     // prompt machinery.
     if (!isChildProcess && typeof pi.on === "function") {
-      pi.on("before_agent_start" satisfies PiEventType, async (event: any, ctx: unknown) => {
+      pi.on("before_agent_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
         try {
+          const eventRecord: Record<string, unknown> =
+            typeof event === "object" && event !== null ? event as Record<string, unknown> : {};
+          // The single before_agent_start registration handles both concerns
+          // in the historical order: stop-loop marker first, then prompt
+          // augmentation. A second registration would make ordering implicit.
+          const marker = "[rolebox:stop-loop]";
+          const systemPrompt = extensionString(eventRecord, "systemPrompt") ?? "";
+          const userPrompt = extensionString(eventRecord, "prompt") ?? "";
+          if (systemPrompt.includes(marker) || userPrompt.includes(marker)) {
+            const sessionId = extensionSessionId(ctx);
+            if (sessionId) {
+              await loopCoordinator.cancelNow(sessionId);
+              log.info("stop-loop detected via before_agent_start marker", { sessionId });
+            }
+          }
           if (resolvedRoles.length === 0) return;
 
           // ── Loop tool availability ────────────────────────────────────
@@ -1635,7 +1669,7 @@ export default async function(pi: any): Promise<void> {
             renderInjectBlock({ title: "Loop tool", instruction: loopToolGuidance }),
             "",
           ].join("\n");
-          const currentPrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
+          const currentPrompt = extensionString(eventRecord, "systemPrompt") ?? "";
 
           // ── S7: opencode system-transform pipeline (Pi adapter) ──────
           //
@@ -1651,10 +1685,13 @@ export default async function(pi: any): Promise<void> {
           // prompt unchanged.
           let augmentedPrompt: string | undefined;
           if (piHookPipeline) {
+            const ctxRecord = typeof ctx === "object" && ctx !== null
+              ? ctx as Record<string, unknown>
+              : undefined;
             augmentedPrompt = await runPiSystemTransform(
               {
-                event,
-                ctx: (ctx ?? undefined) as Record<string, unknown> | undefined,
+                event: eventRecord,
+                ctx: ctxRecord,
                 baseSection: agentSection,
                 activeAgent,
               },

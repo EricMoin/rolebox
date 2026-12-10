@@ -1,7 +1,7 @@
 import { defineCommand } from "citty";
 import { bold, dim, red, soft } from "../format.ts";
 import { readMonitorSnapshot, resolveProjectRoot } from "./monitor/monitor-reader.ts";
-import { sleep } from "./monitor/monitor-helpers.ts";
+import { sleepInterruptible } from "./monitor/monitor-helpers.ts";
 import { DiffRenderer, renderHuman, renderJson, renderPrometheus, renderTaskDetail } from "./monitor/monitor-renderer.ts";
 
 // ── Monitor options interface ──────────────────────────────────────
@@ -81,38 +81,44 @@ export async function monitor(
 
   // ── Watch mode ──
   const diffRenderer = new DiffRenderer();
-  let exiting = false;
+  const abort = new AbortController();
+  const onSigint = () => abort.abort();
 
-  // Enter alternate screen buffer to preserve user's terminal history
-  process.stdout.write("\x1b[?1049h");
+  process.on("SIGINT", onSigint);
 
-  process.on("SIGINT", () => {
-    if (exiting) process.exit(0);
-    exiting = true;
-    // Exit alternate screen buffer — restores original terminal content
-    process.stdout.write("\x1b[?1049l");
-    diffRenderer.dispose();
-    console.log(dim("Monitor stopped."));
-    process.exit(0);
-  });
+  try {
+    // Enter alternate screen buffer to preserve user's terminal history
+    process.stdout.write("\x1b[?1049h");
+    const refreshLabel = interval >= 1000 ? `${interval / 1000}s` : `${interval}ms`;
 
-  const refreshLabel = interval >= 1000 ? `${interval / 1000}s` : `${interval}ms`;
+    while (!abort.signal.aborted) {
+      const snapshot = readMonitorSnapshot(projectDir, tailChars);
 
-  while (true) {
-    const snapshot = readMonitorSnapshot(projectDir, tailChars);
+      if (json || opts.export === "json") {
+        process.stdout.write("\x1b[2J\x1b[H");
+        renderJson(snapshot, true);
+      } else {
+        diffRenderer.beginFrame();
+        renderHuman(snapshot, all, tailChars, opts);
+        diffRenderer.endFrame(snapshot.tasks, opts.fullRedraw === true);
+      }
 
-    if (json || opts.export === "json") {
-      process.stdout.write("\x1b[2J\x1b[H");
-      renderJson(snapshot, true);
-    } else {
-      diffRenderer.beginFrame();
-      renderHuman(snapshot, all, tailChars, opts);
-      diffRenderer.endFrame(snapshot.tasks, false);
+      console.log(soft(`refreshing every ${refreshLabel} \u00b7 Ctrl+C to exit`));
+
+      await sleepInterruptible(interval, abort.signal);
     }
+  } finally {
+    process.off("SIGINT", onSigint);
+    try {
+      process.stdout.write("\x1b[?1049l");
+    } catch {
+      // Restoring the alternate screen is best-effort; never mask the real cause.
+    }
+    diffRenderer.dispose();
+  }
 
-    console.log(soft(`refreshing every ${refreshLabel} \u00b7 Ctrl+C to exit`));
-
-    await sleep(interval);
+  if (abort.signal.aborted) {
+    console.log(dim("Monitor stopped."));
   }
 }
 

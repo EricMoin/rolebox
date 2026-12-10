@@ -1,5 +1,13 @@
 export type ComputerPermission = "accessibility" | "screen_capture" | "automation" | "desktop";
 
+/** The one machine token a token-printing probe prints for a grant. */
+export const PROBE_GRANTED_TOKEN = "granted";
+
+/** Read a token-printing probe's own answer, fail closed. */
+export function permissionVerdict(output: string): boolean {
+  return output.trim().toLowerCase() === PROBE_GRANTED_TOKEN;
+}
+
 export const PERMISSION_REQUEST_GUIDANCE =
   "Call computer_permissions({request:true}) to request missing OS permissions where supported. Wait for user approval and recheck before retrying. This tool verifies Accessibility and Screen Recording on macOS; Automation for System Events requires separate user approval and is not verified by these probes.";
 

@@ -351,4 +351,320 @@ describe("status", () => {
   });
 });
 
+
+// ── M14: multi-source identity, latest versions and link attribution ──
+
+describe("status across sources (M14)", () => {
+  function writeTwoSources(): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(
+      join(configDir(), "config.yaml"),
+      dump({
+        registries: [
+          { name: "source-a", url: "https://github.com/example/a", default: true },
+          { name: "source-b", url: "https://github.com/example/b" },
+        ],
+      }),
+      "utf-8",
+    );
+  }
+
+  function manifestFor(name: string, version: string) {
+    return {
+      name,
+      description: "d",
+      url: "https://example.com",
+      roles: {
+        "shared-role": { version, description: "shared", tags: [] },
+      },
+    };
+  }
+
+  it("reports each copy's own latest version and link ownership", async () => {
+    writeTwoSources();
+    const dirA = createRoleDir("source-a", "shared-role", "1.0.0");
+    createRoleDir("source-b", "shared-role", "2.5.0");
+    createLockFile([
+      { role: "shared-role", registry: "source-a", version: "1.0.0", installedAt: "2024-01-01T00:00:00Z", integrity: "sha256-a" },
+      { role: "shared-role", registry: "source-b", version: "2.5.0", installedAt: "2024-01-01T00:00:00Z", integrity: "sha256-b" },
+    ]);
+    createSyncSymlink("shared-role", dirA);
+
+    const fetchManifest = vi.fn(async (registry: { name: string }) =>
+      registry.name === "source-a"
+        ? manifestFor("source-a", "2.0.0")
+        : manifestFor("source-b", "3.0.0"),
+    );
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: fetchManifest,
+    }));
+    try {
+      const { status } = await importStatus();
+      const { logs, run } = captureLogs(() => status(true, true));
+      await run();
+      const parsed = JSON.parse(logs.join("\n"));
+
+      expect(parsed.roles).toHaveLength(2);
+      const a = parsed.roles.find((r: any) => r.registry === "source-a");
+      const b = parsed.roles.find((r: any) => r.registry === "source-b");
+      expect(a.latestVersion).toBe("2.0.0");
+      expect(b.latestVersion).toBe("3.0.0");
+      expect(a.synced).toBe(true);
+      expect(a.symlinkValid).toBe(true);
+      expect(b.synced).toBe(false);
+      expect(b.symlinkValid).toBe(false);
+
+      const opencode = parsed.targets.find((t: any) => t.target === "opencode");
+      expect(opencode.roles.filter((r: any) => r.role === "shared-role")).toHaveLength(2);
+      const targetA = opencode.roles.find((r: any) => r.registry === "source-a");
+      const targetB = opencode.roles.find((r: any) => r.registry === "source-b");
+      expect(targetA).toMatchObject({ version: "1.0.0", synced: true, symlinkValid: true });
+      expect(targetB).toMatchObject({ version: "2.5.0", synced: false, symlinkValid: false });
+
+      expect(fetchManifest.mock.calls.map((call: any[]) => call[0].name)).toEqual(["source-a", "source-b"]);
+    } finally {
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+  });
+
+  it("shows both sources and their own update notices in human output", async () => {
+    writeTwoSources();
+    const dirA = createRoleDir("source-a", "shared-role", "1.0.0");
+    createRoleDir("source-b", "shared-role", "2.5.0");
+    createLockFile([
+      { role: "shared-role", registry: "source-a", version: "1.0.0", installedAt: "2024-01-01T00:00:00Z", integrity: "sha256-a" },
+      { role: "shared-role", registry: "source-b", version: "2.5.0", installedAt: "2024-01-01T00:00:00Z", integrity: "sha256-b" },
+    ]);
+    createSyncSymlink("shared-role", dirA);
+
+    vi.doMock("../../../src/cli/registry-client", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../../../src/cli/registry-client.ts")>()),
+      fetchRegistryManifest: vi.fn(async (registry: { name: string }) =>
+        registry.name === "source-a" ? manifestFor("source-a", "2.0.0") : manifestFor("source-b", "3.0.0"),
+      ),
+    }));
+    try {
+      const { status } = await importStatus();
+      const { logs, run } = captureLogs(() => status(true, false));
+      await run();
+      const lines = logs.join("\n").split("\n").filter((line) => line.includes("shared-role"));
+      // One installed-row per lock entry (plus maybe target hints avoid role names here).
+      const installed = lines.filter((line) => line.includes("↑") || line.includes("not synced") || line.includes("synced"));
+      expect(installed).toHaveLength(2);
+      const aLine = installed.find((line) => line.includes("(source-a)"))!;
+      const bLine = installed.find((line) => line.includes("(source-b)"))!;
+      expect(aLine).toContain("1.0.0");
+      expect(aLine).toContain("2.0.0 available");
+      expect(bLine).toContain("2.5.0");
+      expect(bLine).toContain("3.0.0 available");
+    } finally {
+      vi.doUnmock("../../../src/cli/registry-client");
+    }
+  });
+});
+
 resetBeforeEach(() => vi.resetModules());
+
+
+// ── H4: display escaping and URL redaction ─────────────────────────
+
+describe("status display safety", () => {
+  function writeConfigWithHostileRegistry(): void {
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(
+      join(configDir(), "config.yaml"),
+      dump({
+        registries: [
+          {
+            name: "private\u001b[31mreg",
+            url: "https://user:s3cret@example.com/roles",
+          },
+        ],
+      }),
+      "utf-8",
+    );
+  }
+
+  function createHostileLock(): void {
+    createLockFile([{
+      role: "evil\u001b[31mrole",
+      registry: "private\u001b[31mreg",
+      version: "1.0\u0007",
+      installedAt: "2024-01-01\u001bT00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+  }
+
+  it("escapes lock/config fields in human output without raw controls", async () => {
+    writeConfigWithHostileRegistry();
+    createHostileLock();
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, false));
+    await run();
+    const output = logs.join("\n");
+
+    // Strip the CLI's own ANSI styling before checking for injected controls.
+    const unstyled = output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(unstyled).not.toContain("\u001b");
+    expect(unstyled).not.toContain("\u0007");
+    expect(output).toContain("evil\\x1B[31mrole");
+    expect(output).toContain("private\\x1B[31mreg");
+    expect(output).toContain("1.0\\x07");
+  });
+
+  it("redacts registry URLs in JSON while keeping lock fields parseable", async () => {
+    writeConfigWithHostileRegistry();
+    createHostileLock();
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, true));
+    await run();
+    const raw = logs.join("\n");
+    expect(raw).not.toContain("s3cret");
+    const parsed = JSON.parse(raw);
+    const privateRegistry = parsed.registries.find((r: any) => r.name === "private\u001b[31mreg");
+    expect(privateRegistry).toBeDefined();
+    expect(privateRegistry.url).not.toContain("s3cret");
+    expect(privateRegistry.url).toContain("***@example.com");
+    expect(parsed.roles[0].role).toBe("evil\u001b[31mrole");
+    expect(parsed.roles[0].version).toBe("1.0\u0007");
+  });
+
+  it("redacts unparseable registry URLs in JSON and escapes their controls", async () => {
+    const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+    mkdirSync(configDir(), { recursive: true });
+    writeFileSync(
+      join(configDir(), "config.yaml"),
+      dump({
+        registries: [
+          { name: "space-host", url: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/path" },
+          { name: "broken-ipv6", url: "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/path" },
+          {
+            name: "control",
+            url: "https://EXAMPLE_USER:EXAMPLE_SECRET@exa\u001bmple.com/path\u2028",
+          },
+          { name: "space-username", url: "https://EXAMPLE_USER NAME@exa mple.com/path" },
+          {
+            name: "leading-authority-space",
+            url: "https:// EXAMPLE_USER NAME:EXAMPLE_SECRET@exa mple.com/path",
+          },
+          { name: "normal", url: "https://github.com/acme/normal" },
+        ],
+      }),
+      "utf-8",
+    );
+    createLockFile([]);
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, true));
+    await run();
+    const raw = logs.join("\n");
+    expect(RAW_CONTROL_RE.test(raw)).toBe(false);
+    expect(raw).not.toContain("EXAMPLE_USER");
+    expect(raw).not.toContain("EXAMPLE_SECRET");
+    const parsed = JSON.parse(raw);
+    const byName = (name: string) => {
+      const found = parsed.registries.find((r: any) => r.name === name);
+      if (!found) throw new Error(`missing registry ${name}`);
+      return found;
+    };
+    for (const name of [
+      "space-host",
+      "broken-ipv6",
+      "control",
+      "space-username",
+      "leading-authority-space",
+    ]) {
+      const entry = byName(name);
+      expect(entry.url, name).not.toContain("EXAMPLE_USER");
+      expect(entry.url, name).not.toContain("EXAMPLE_SECRET");
+      expect(entry.url, name).toContain("***@");
+      expect(RAW_CONTROL_RE.test(entry.url), name).toBe(false);
+    }
+    expect(byName("space-host").url).toContain("exa mple.com/path");
+    expect(byName("broken-ipv6").url).toContain("[bad]/path");
+    expect(byName("control").url).toContain("\\x1B");
+    expect(byName("control").url).toContain("\\x2028");
+    expect(byName("space-username").url).toContain("https://***@exa mple.com/path");
+    expect(byName("leading-authority-space").url).toContain("exa mple.com/path");
+    expect(byName("normal").url).toBe("https://github.com/acme/normal");
+  });
+
+  it("redacts embedded URL credentials in non-URL JSON fields and keeps ordinary values", async () => {
+    createLockFile([{
+      role: "normal-role",
+      registry: "https://EXAMPLE_USER:EXAMPLE_SECRET@example.com/a",
+      version: "1.0.0",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, true));
+    await run();
+    const raw = logs.join("\n");
+    expect(raw).not.toContain("EXAMPLE_USER");
+    expect(raw).not.toContain("EXAMPLE_SECRET");
+    const parsed = JSON.parse(raw);
+    expect(parsed.roles[0].role).toBe("normal-role");
+    expect(parsed.roles[0].version).toBe("1.0.0");
+    expect(parsed.roles[0].registry).toContain("***@example.com/a");
+    for (const target of parsed.targets) {
+      expect(target.roles[0].registry).toContain("***@example.com/a");
+      expect(target.roles[0].role).toBe("normal-role");
+    }
+  });
+});
+
+describe("status damaged lock handling (H4 advisory)", () => {
+  const hostileRole = "../evil\u001b[31mrole";
+  const hostileRegistry = "private\u0007reg";
+  const hostileVersion = "1.0.0\u2028";
+  const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+
+  function createUnusablePathLock(): void {
+    createLockFile([{
+      role: hostileRole,
+      registry: hostileRegistry,
+      version: hostileVersion,
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+  }
+
+  it("does not fail on an invalid role path segment and escapes human fields", async () => {
+    createUnusablePathLock();
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, false));
+    await run();
+    const output = logs.join("\n");
+    const unstyled = output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    expect(RAW_CONTROL_RE.test(unstyled)).toBe(false);
+    expect(output).toContain("../evil\\x1B[31mrole");
+    expect(output).toContain("private\\x07reg");
+    expect(output).toContain("1.0.0\\x2028");
+    expect(output).toContain("not synced");
+  });
+
+  it("keeps JSON output parseable with raw fields for an invalid role path segment", async () => {
+    createUnusablePathLock();
+    const { status } = await importStatus();
+    const { logs, run } = captureLogs(() => status(false, true));
+    await run();
+    const parsed = JSON.parse(logs.join("\n"));
+    expect(parsed.roles).toHaveLength(1);
+    expect(parsed.roles[0]).toMatchObject({
+      role: hostileRole,
+      registry: hostileRegistry,
+      version: hostileVersion,
+    });
+    expect(parsed.targets.length).toBeGreaterThan(0);
+    for (const target of parsed.targets) {
+      expect(target.roles[0]).toMatchObject({
+        role: hostileRole,
+        registry: hostileRegistry,
+        version: hostileVersion,
+        synced: false,
+        symlinkValid: false,
+      });
+    }
+  });
+});

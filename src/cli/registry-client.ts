@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, chmodSync, rmSync, renameSync, realpathSync, lstatSync, readlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, renameSync, realpathSync, lstatSync, readlinkSync } from "node:fs";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync } from "node:fs";
@@ -10,7 +10,18 @@ import type { RegistryEntry, RegistryManifest } from "./types.ts";
 import { DEFAULT_GIT_BRANCH, REGISTRY_CACHE_TTL_MS } from "../constants.ts";
 import type { DownloadProgress, Phase } from "./download-progress.ts";
 import { archiveUrlCandidates, manifestUrlFor, parseRegistryUrl } from "./source-url.ts";
+import type { ParsedRegistryUrl } from "./source-url.ts";
 import type { SourceKind } from "./source-url.ts";
+import {
+  escapeForDisplay,
+  escapeErrorForDisplay,
+  formatUrlForDisplay,
+  sanitizeErrorForDisplay,
+} from "./display-safety.ts";
+import { removeTreeBestEffort } from "./fs-utils.ts";
+import { readBodyCapped } from "../utils/http-body.ts";
+
+export { escapeForDisplay, redactUrlForDisplay } from "./display-safety.ts";
 
 // Defaults for the hardened download path. Both are overridable per-call via
 // {@link DownloadRoleOptions} so tests can exercise timeout / retry cheaply.
@@ -26,6 +37,7 @@ const DEFAULT_MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
 const DEFAULT_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
 const EXTRACT_SIZE_POLL_MS = 100;
+const TAR_STDERR_MAX_BYTES = 8 * 1024;
 
 function delay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -36,6 +48,20 @@ function delay(ms: number): Promise<void> {
 /** Exponential backoff between retry attempts: attempt 1 → 300ms, 2 → 600ms. */
 function backoffMs(attempt: number): number {
   return 300 * Math.pow(2, attempt - 1);
+}
+
+/**
+ * Parse a source URL without echoing credentials or control characters when it
+ * is invalid.
+ */
+function parseRegistryUrlSafe(url: string): ParsedRegistryUrl {
+  try {
+    return parseRegistryUrl(url);
+  } catch (error) {
+    const message = escapeErrorForDisplay(error);
+    const safe = url === "" ? message : message.split(url).join(formatUrlForDisplay(url));
+    throw new Error(escapeForDisplay(safe), { cause: sanitizeErrorForDisplay(error) });
+  }
 }
 
 // ── Source Headers ────────────────────────────────────────────────
@@ -65,38 +91,6 @@ function sourceRequestHeaders(kind: SourceKind): Record<string, string> {
  */
 function sanitizeEnvValue(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
-}
-
-/**
- * Text from a remote manifest, made safe to print.
- *
- * A manifest supplies role ids, versions and descriptions, and a raw newline or
- * ESC in one of them can forge a CLI line or drive the terminal. Control
- * characters are rendered as `\xNN` escapes instead of being emitted, so the
- * output still says what arrived.
- */
-export function escapeForDisplay(value: unknown): string {
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (ch) => {
-    const code = ch.codePointAt(0)!.toString(16).padStart(2, "0").toUpperCase();
-    return `\\x${code}`;
-  });
-}
-
-/**
- * A URL as it may appear in output: the userinfo section is replaced by
- * `***@`, so a password embedded in a source URL is never echoed into a
- * terminal or a CI log. The URL itself is used unchanged everywhere else.
- */
-export function redactUrlForDisplay(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.username === "" && parsed.password === "") return url;
-    parsed.username = "***";
-    parsed.password = "";
-    return parsed.toString();
-  } catch {
-    return url;
-  }
 }
 
 /** The `Accept` header an `http` source sends: it has no API, only a file server. */
@@ -149,12 +143,12 @@ async function fetchSourceUrl(
       target = new URL(location, currentUrl);
     } catch {
       throw new Error(
-        `source URL ${redactUrlForDisplay(currentUrl)} redirected to an invalid location "${location}"`,
+        `source URL ${formatUrlForDisplay(currentUrl)} redirected to an invalid location "${escapeForDisplay(location)}"`,
       );
     }
     if (target.protocol !== "http:" && target.protocol !== "https:") {
       throw new Error(
-        `source URL ${redactUrlForDisplay(currentUrl)} redirected to unsupported scheme "${target.protocol.replace(/:$/, "")}"`,
+        `source URL ${formatUrlForDisplay(currentUrl)} redirected to unsupported scheme "${target.protocol.replace(/:$/, "")}"`,
       );
     }
     if (target.origin !== origin) currentHeaders = withoutCredentials(currentHeaders);
@@ -162,55 +156,8 @@ async function fetchSourceUrl(
   }
 
   throw new Error(
-    `too many redirects (more than ${MAX_SOURCE_REDIRECTS}) fetching ${redactUrlForDisplay(url)}`,
+    `too many redirects (more than ${MAX_SOURCE_REDIRECTS}) fetching ${formatUrlForDisplay(url)}`,
   );
-}
-
-/**
- * Read a response body with a hard byte cap. Content-Length is checked first
- * when the server declares one, and the streamed bytes are counted whatever it
- * declares, so a chunked or lying server cannot make the client buffer an
- * unbounded body.
- */
-async function readBodyWithCap(response: Response, maxBytes: number, what: string): Promise<Buffer> {
-  const declared = Number(response.headers.get("content-length")) || 0;
-  if (declared > maxBytes) {
-    throw new Error(
-      `${what} is larger than the ${maxBytes}-byte limit (Content-Length: ${declared}); refusing to read it`,
-    );
-  }
-
-  if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > maxBytes) {
-      throw new Error(
-        `${what} is larger than the ${maxBytes}-byte limit (received ${buffer.byteLength} bytes); refusing to read it`,
-      );
-    }
-    return buffer;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    received += value.byteLength;
-    if (received > maxBytes) {
-      try {
-        await reader.cancel();
-      } catch {
-        // The cap refusal below is the error that matters.
-      }
-      throw new Error(
-        `${what} is larger than the ${maxBytes}-byte limit (received ${received} bytes); refusing to read it`,
-      );
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks);
 }
 
 // ── Version Resolution ────────────────────────────────────────────
@@ -221,7 +168,9 @@ async function readBodyWithCap(response: Response, maxBytes: number, what: strin
 export function resolveVersion(manifest: RegistryManifest, roleId: string): string {
   const role = manifest.roles[roleId];
   if (!role) {
-    throw new Error(`role "${roleId}" not found in registry "${manifest.name}"`);
+    throw new Error(
+      `role "${escapeForDisplay(roleId)}" not found in registry "${escapeForDisplay(manifest.name)}"`,
+    );
   }
   return role.version;
 }
@@ -244,10 +193,18 @@ function safeCacheName(name: string): string {
 function registryCacheDir(registry: RegistryEntry, branch: string): string {
   // The source URL is validated before it becomes a cache key: a non-http(s)
   // value must fail here rather than be hashed into a path.
-  const scheme = new URL(registry.url).protocol;
+  let scheme: string;
+  try {
+    scheme = new URL(registry.url).protocol;
+  } catch (error) {
+    throw new Error(
+      `invalid registry URL "${formatUrlForDisplay(registry.url)}": ${escapeErrorForDisplay(error)}`,
+      { cause: sanitizeErrorForDisplay(error) },
+    );
+  }
   if (scheme !== "http:" && scheme !== "https:") {
     throw new Error(
-      `invalid registry URL "${registry.url}": unsupported scheme "${scheme.replace(/:$/, "")}" (expected http or https)`,
+      `invalid registry URL "${formatUrlForDisplay(registry.url)}": unsupported scheme "${scheme.replace(/:$/, "")}" (expected http or https)`,
     );
   }
   const digest = createHash("sha256").update(`${registry.url}\n${branch}`).digest("hex").slice(0, 8);
@@ -294,7 +251,7 @@ export async function fetchRegistryManifest(
 
   // Build the URL and headers for this source's kind (github | gitlab | http).
   // Parsing here validates the URL before it is ever used to build a request.
-  const parsed = parseRegistryUrl(registry.url);
+  const parsed = parseRegistryUrlSafe(registry.url);
   const url = manifestUrlFor(registry, branch);
   const headers = sourceRequestHeaders(parsed.kind);
 
@@ -304,9 +261,11 @@ export async function fetchRegistryManifest(
   const timeoutMs = options?.timeoutMs ?? DEFAULT_MANIFEST_TIMEOUT_MS;
   const maxBytes = options?.maxBytes ?? DEFAULT_MANIFEST_MAX_BYTES;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const registryLabel = escapeForDisplay(registry.name);
+  const urlLabel = formatUrlForDisplay(url);
   const timedOut = () =>
     new Error(
-      `timed out fetching registry "${registry.name}" from ${url} after ${Math.round(timeoutMs / 1000)}s`,
+      `timed out fetching registry "${registryLabel}" from ${urlLabel} after ${Math.round(timeoutMs / 1000)}s`,
     );
 
   let response: Response;
@@ -314,48 +273,63 @@ export async function fetchRegistryManifest(
     response = await fetchSourceUrl(url, headers, timeoutSignal);
   } catch (err) {
     if (timeoutSignal.aborted) throw timedOut();
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = escapeErrorForDisplay(err);
     if (msg.toLowerCase().includes("network") || msg.toLowerCase().includes("connection") || msg.toLowerCase().includes("fetch")) {
-      throw new Error(`network error fetching registry "${registry.name}": ${msg}`);
+      throw new Error(`network error fetching registry "${registryLabel}": ${msg}`);
     }
-    throw new Error(`failed to fetch registry "${registry.name}": ${msg}`);
+    throw new Error(`failed to fetch registry "${registryLabel}": ${msg}`);
   }
 
   // HTTP status handling. GitHub keeps its historical messages; GitLab and
   // plain HTTP sources name the credential that actually helps (a GitLab
   // project is private, not "rate limited", and an HTTP server has no token).
   if (response.status === 404) {
-    throw new Error(`registry "${registry.name}" not found at ${redactUrlForDisplay(url)}`);
+    throw new Error(`registry "${registryLabel}" not found at ${urlLabel}`);
   }
 
   if (response.status === 403 && parsed.kind === "github") {
-    throw new Error(`rate limited fetching registry "${registry.name}". Set GITHUB_TOKEN for higher rate limits.`);
+    throw new Error(`rate limited fetching registry "${registryLabel}". Set GITHUB_TOKEN for higher rate limits.`);
   }
 
   if ((response.status === 401 || response.status === 403) && parsed.kind === "gitlab") {
     throw new Error(
-      `failed to fetch registry "${registry.name}": HTTP ${response.status}. Set GITLAB_TOKEN if the project is private.`,
+      `failed to fetch registry "${registryLabel}": HTTP ${response.status}. Set GITLAB_TOKEN if the project is private.`,
     );
   }
 
   if (!response.ok) {
-    throw new Error(`failed to fetch registry "${registry.name}": HTTP ${response.status}`);
+    throw new Error(`failed to fetch registry "${registryLabel}": HTTP ${response.status}`);
   }
 
-  let yaml: string;
+  const what = `registry "${registryLabel}" manifest`;
+  const declaredLength = Number(response.headers.get("content-length")) || 0;
+  if (declaredLength > maxBytes) {
+    throw new Error(
+      `${what} is larger than the ${maxBytes}-byte limit (Content-Length: ${declaredLength}); refusing to read it`,
+    );
+  }
+  let result: { bytes: Uint8Array; truncated: boolean; received: number };
   try {
-    yaml = (await readBodyWithCap(response, maxBytes, `registry "${registry.name}" manifest`)).toString("utf-8");
+    result = await readBodyCapped(response, { maxBytes });
   } catch (err) {
     if (timeoutSignal.aborted) throw timedOut();
-    throw err;
+    throw new Error(escapeErrorForDisplay(err), { cause: sanitizeErrorForDisplay(err) });
   }
+  if (result.truncated) {
+    throw new Error(
+      `${what} is larger than the ${maxBytes}-byte limit (received ${result.received} bytes); refusing to read it`,
+    );
+  }
+  const yaml = Buffer.from(result.bytes).toString("utf-8");
 
   // Parse
   let manifest: RegistryManifest;
   try {
     manifest = parseRegistryManifestFromYaml(yaml);
   } catch (err) {
-    throw new Error(`invalid registry.yaml from "${registry.name}": ${(err as Error).message}`);
+    throw new Error(
+      `invalid registry.yaml from "${registryLabel}": ${escapeErrorForDisplay(err)}`,
+    );
   }
 
   // Cache
@@ -449,54 +423,6 @@ function treeSizeBytes(dir: string, limit: number): number {
 }
 
 /**
- * Make a tree removable by its owner: a hostile archive can leave a directory
- * at mode 0500 (or worse), which makes a plain recursive `rmSync` fail with
- * EACCES while it is walking the tree.
- */
-function makeTreeRemovable(dir: string): void {
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Best-effort: removal below reports what is left.
-  }
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = join(dir, entry);
-    try {
-      if (lstatSync(full).isDirectory()) makeTreeRemovable(full);
-    } catch {
-      // A vanished or unsupported entry cannot block the removal retry.
-    }
-  }
-}
-
-/**
- * Remove a temporary directory on any exit path. A hostile archive must not be
- * able to abandon the extracted tree in TMPDIR: the removal is retried once
- * after repairing the tree's modes, and cleanup itself never throws — an error
- * here would mask the real failure and skip the remaining cleanup.
- */
-function removeDirBestEffort(dir: string): void {
-  try {
-    rmSync(dir, { recursive: true, force: true });
-    return;
-  } catch {
-    // Retry after repairing modes.
-  }
-  makeTreeRemovable(dir);
-  try {
-    rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // Best-effort: never replace the caller's error with a cleanup error.
-  }
-}
-
-/**
  * Download a role archive from a source and extract it.
  *
  * The archive URL comes from the source kind: the GitHub tarball API, the
@@ -518,25 +444,39 @@ export async function downloadRole(
   const runSpawn = deps?.spawn ?? spawn;
   const runSpawnSync = deps?.spawnSync ?? spawnSync;
   const progress = options?.progress;
-  const asset = `${roleId}@${_version}`;
+  const roleLabel = escapeForDisplay(roleId);
+  const registryLabel = escapeForDisplay(registry.name);
+  // Progress fields are display text; keep them safe before they reach the
+  // terminal sink (role ids/versions can come from remote manifests).
+  const asset = `${roleLabel}@${escapeForDisplay(_version)}`;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
   const maxRetries = options?.maxRetries ?? DEFAULT_DOWNLOAD_MAX_RETRIES;
   const maxBytes = options?.maxBytes ?? DEFAULT_ARCHIVE_MAX_BYTES;
   const maxExtractedBytes = options?.maxExtractedBytes ?? DEFAULT_MAX_EXTRACTED_BYTES;
   const maxAttempts = maxRetries + 1;
   const fail = (phase: Phase, reason: string, attempt = 1, attempts = 1) => {
-    progress?.phaseFail(phase, { asset, reason, attempt, maxAttempts: attempts });
+    progress?.phaseFail(phase, {
+      asset,
+      reason: escapeForDisplay(reason),
+      attempt,
+      maxAttempts: attempts,
+    });
   };
 
-  const parsed = parseRegistryUrl(registry.url);
+  const parsed = parseRegistryUrlSafe(registry.url);
   const branch = ref ?? registry.ref ?? DEFAULT_GIT_BRANCH;
-  const candidates = archiveUrlCandidates(
-    registry,
-    roleId,
-    _version,
-    options?.archivePath,
-    branch,
-  );
+  let candidates: string[];
+  try {
+    candidates = archiveUrlCandidates(
+      registry,
+      roleId,
+      _version,
+      options?.archivePath,
+      branch,
+    );
+  } catch (error) {
+    throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
+  }
   const headers = sourceRequestHeaders(parsed.kind);
 
   // Create temporary directories.
@@ -583,10 +523,10 @@ export async function downloadRole(
         } catch (err) {
           clearTimeout(timer);
           const aborted = controller.signal.aborted;
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = escapeErrorForDisplay(err);
           downloadError = aborted
-            ? new Error(`timed out downloading role "${roleId}" from ${url} after ${Math.round(timeoutMs / 1000)}s`)
-            : new Error(`network error downloading role "${roleId}": ${msg}`);
+            ? new Error(`timed out downloading role "${roleLabel}" from ${formatUrlForDisplay(url)} after ${Math.round(timeoutMs / 1000)}s`)
+            : new Error(`network error downloading role "${roleLabel}": ${msg}`);
         }
 
         if (response !== undefined) {
@@ -602,13 +542,13 @@ export async function downloadRole(
               downloadTimer = undefined;
               continue candidatesLoop;
             }
-            fail("downloading", `role "${roleId}" not found in registry "${registry.name}"`, attempt, maxAttempts);
-            throw new Error(`role "${roleId}" not found in registry "${registry.name}"`);
+            fail("downloading", `role "${roleLabel}" not found in registry "${registryLabel}"`, attempt, maxAttempts);
+            throw new Error(`role "${roleLabel}" not found in registry "${registryLabel}"`);
           }
           if (!response.ok) {
             clearTimeout(timer);
             fail("downloading", `HTTP ${response.status}`, attempt, maxAttempts);
-            throw new Error(`failed to download role "${roleId}": HTTP ${response.status}`);
+            throw new Error(`failed to download role "${roleLabel}": HTTP ${response.status}`);
           }
           break candidatesLoop;
         }
@@ -617,7 +557,12 @@ export async function downloadRole(
         // final attempt.
         const err = downloadError!;
         if (attempt < maxAttempts) {
-          progress?.phaseFail("downloading", { asset, reason: err.message, attempt, maxAttempts });
+          progress?.phaseFail("downloading", {
+            asset,
+            reason: escapeErrorForDisplay(err),
+            attempt,
+            maxAttempts,
+          });
           await delay(backoffMs(attempt));
         } else {
           fail("downloading", err.message, attempt, maxAttempts);
@@ -627,81 +572,57 @@ export async function downloadRole(
     }
 
     if (response === undefined || downloadController === undefined || downloadTimer === undefined) {
-      throw downloadError ?? new Error(`failed to download role "${roleId}"`);
+      throw downloadError ?? new Error(`failed to download role "${roleLabel}"`);
     }
 
-    // Stream the body to disk, reporting bytes as they arrive. Fall back to
-    // arrayBuffer if the response has no streamable body. Surface Content-Length
-    // via progress and treat a truncated body (bytes read < Content-Length) as
-    // an explicit error rather than a silent success. The size cap is checked
-    // against the declared length first and against the streamed bytes below,
-    // so a hostile source cannot buffer an unbounded archive.
-    const total = Number(response.headers.get("content-length")) || 0;
-    if (total > maxBytes) {
-      clearTimeout(downloadTimer);
-      const msg = `role "${roleId}" archive is larger than the ${maxBytes}-byte limit (Content-Length: ${total}); refusing to download it`;
-      fail("downloading", msg);
-      throw new Error(msg);
-    }
-    if (response.body) {
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let received = 0;
-      let oversize: string | undefined;
+    // Stream the body to disk through the shared capped reader, reporting bytes
+    // as they arrive. Content-Length is surfaced via progress and a body shorter
+    // than the declaration is an explicit truncated-download error. The timeout
+    // timer is cleared on every exit path (success, cap, error).
+    const controller = downloadController;
+    const timer = downloadTimer;
+    try {
+      const total = Number(response.headers.get("content-length")) || 0;
+      if (total > maxBytes) {
+        const msg = `role "${roleLabel}" archive is larger than the ${maxBytes}-byte limit (Content-Length: ${total}); refusing to download it`;
+        fail("downloading", msg);
+        throw new Error(msg);
+      }
+
+      let result: { bytes: Uint8Array; truncated: boolean; received: number; declaredLength: number };
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value) {
-            received += value.byteLength;
-            if (received > maxBytes) {
-              oversize = `role "${roleId}" archive is larger than the ${maxBytes}-byte limit (received ${received} bytes); refusing to download it`;
-              try {
-                await reader.cancel();
-              } catch {
-                // The cap refusal below is the error that matters.
-              }
-              break;
-            }
-            chunks.push(value);
-            progress?.update({ received, total });
-          }
-        }
+        result = await readBodyCapped(response, {
+          maxBytes,
+          onChunk: (received, declaredLength) => {
+            progress?.update({ received, total: declaredLength > 0 ? declaredLength : total });
+          },
+        });
       } catch (err) {
-        clearTimeout(downloadTimer);
-        if (downloadController.signal.aborted) {
-          const msg = `timed out downloading role "${roleId}" from ${url} after ${Math.round(timeoutMs / 1000)}s`;
+        if (controller.signal.aborted) {
+          const msg = `timed out downloading role "${roleLabel}" from ${formatUrlForDisplay(url)} after ${Math.round(timeoutMs / 1000)}s`;
           fail("downloading", msg);
           throw new Error(msg);
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = escapeErrorForDisplay(err);
         fail("downloading", msg);
-        throw new Error(`network error downloading role "${roleId}": ${msg}`);
+        throw new Error(`network error downloading role "${roleLabel}": ${msg}`);
       }
-      clearTimeout(downloadTimer);
-      if (oversize !== undefined) {
-        fail("downloading", oversize);
-        throw new Error(oversize);
-      }
-      if (total > 0 && received < total) {
-        const msg = `truncated download for role "${roleId}": expected ${total} bytes (Content-Length) but received ${received}; refusing to use the incomplete archive`;
+
+      if (result.truncated) {
+        const msg = `role "${roleLabel}" archive is larger than the ${maxBytes}-byte limit (received ${result.received} bytes); refusing to download it`;
         fail("downloading", msg);
         throw new Error(msg);
       }
-      writeFileSync(archiveFile, Buffer.concat(chunks));
-    } else {
-      const buffer = Buffer.from(await response.arrayBuffer());
-      if (buffer.byteLength > maxBytes) {
-        const msg = `role "${roleId}" archive is larger than the ${maxBytes}-byte limit (received ${buffer.byteLength} bytes); refusing to download it`;
+      if (total > 0 && result.received < total) {
+        const msg = `truncated download for role "${roleLabel}": expected ${total} bytes (Content-Length) but received ${result.received}; refusing to use the incomplete archive`;
         fail("downloading", msg);
         throw new Error(msg);
       }
-      if (total > 0 && buffer.byteLength < total) {
-        const msg = `truncated download for role "${roleId}": expected ${total} bytes (Content-Length) but received ${buffer.byteLength}; refusing to use the incomplete archive`;
-        fail("downloading", msg);
-        throw new Error(msg);
-      }
-      writeFileSync(archiveFile, buffer);
+      writeFileSync(archiveFile, Buffer.from(result.bytes));
+    } finally {
+      clearTimeout(timer);
+      downloadTimer = undefined;
+      downloadController = undefined;
     }
     progress?.phaseComplete("downloading");
 
@@ -719,10 +640,28 @@ export async function downloadRole(
 
     progress?.phaseStart("extracting", asset);
     let exitCode: number | null;
+    let tarStderr = "";
     try {
-      exitCode = await new Promise<number | null>((resolve, reject) => {
+      const extraction = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
         const proc = runSpawn("tar", ["xzf", archiveFile, "--strip-components=1", "-C", extractDir], {
-          stdio: "inherit",
+          stdio: ["ignore", "ignore", "pipe"],
+        });
+        // Capture a bounded diagnostic instead of streaming tar output into the
+        // CLI progress area.
+        const stderrChunks: Buffer[] = [];
+        let stderrBytes = 0;
+        let stderrTruncated = false;
+        const stderrStream = proc.stderr as NodeJS.ReadableStream | null | undefined;
+        stderrStream?.on?.("data", (chunk: unknown) => {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+          if (stderrBytes >= TAR_STDERR_MAX_BYTES) {
+            stderrTruncated = true;
+            return;
+          }
+          const slice = buffer.subarray(0, TAR_STDERR_MAX_BYTES - stderrBytes);
+          if (slice.byteLength < buffer.byteLength) stderrTruncated = true;
+          stderrChunks.push(slice);
+          stderrBytes += slice.byteLength;
         });
         // A hostile archive can expand far beyond the bytes it weighs. The tree
         // tar is writing is measured while it runs and tar is killed once the
@@ -748,12 +687,15 @@ export async function downloadRole(
               ),
             );
           } else {
-            resolve(code);
+            const stderr = Buffer.concat(stderrChunks).toString("utf-8") + (stderrTruncated ? "..." : "");
+            resolve({ code, stderr });
           }
         });
       });
+      exitCode = extraction.code;
+      tarStderr = extraction.stderr;
     } catch (err) {
-      const msg = `extraction failed for role "${roleId}": ${(err as Error).message}`;
+      const msg = `extraction failed for role "${roleLabel}": ${escapeErrorForDisplay(err)}`;
       fail("extracting", msg);
       throw new Error(msg);
     }
@@ -767,10 +709,12 @@ export async function downloadRole(
       const degradedRoleDir = resolveExtractedRoleDir(extractDir, roleId, parsed.kind);
       if (process.platform === "win32" && degradedRoleDir !== undefined) {
         console.warn(
-          `Warning: tar reported failure (exit ${exitCode}) extracting role "${roleId}" on Windows; this is usually caused by symlink creation requiring elevated privileges (Developer Mode). Degrading to a copy of the extracted files; symlinks may be missing or materialized as regular files.`,
+          `Warning: tar reported failure (exit ${exitCode}) extracting role "${roleLabel}" on Windows; this is usually caused by symlink creation requiring elevated privileges (Developer Mode). Degrading to a copy of the extracted files; symlinks may be missing or materialized as regular files.`,
         );
       } else {
-        const msg = `extraction failed for role "${roleId}": tar exited with code ${exitCode ?? 1}`;
+        const stderrDetail = tarStderr.trim();
+        const detail = stderrDetail === "" ? "" : `: ${escapeForDisplay(stderrDetail)}`;
+        const msg = `extraction failed for role "${roleLabel}": tar exited with code ${exitCode ?? 1}${detail}`;
         fail("extracting", msg);
         throw new Error(msg);
       }
@@ -780,7 +724,7 @@ export async function downloadRole(
     // anything is verified or delivered.
     const extractedBytes = treeSizeBytes(extractDir, maxExtractedBytes);
     if (extractedBytes > maxExtractedBytes) {
-      const msg = `extraction failed for role "${roleId}": archive expands beyond the ${maxExtractedBytes}-byte extraction limit (${extractedBytes} bytes extracted); refusing to use it`;
+      const msg = `extraction failed for role "${roleLabel}": archive expands beyond the ${maxExtractedBytes}-byte extraction limit (${extractedBytes} bytes extracted); refusing to use it`;
       fail("extracting", msg);
       throw new Error(msg);
     }
@@ -792,13 +736,13 @@ export async function downloadRole(
 
     const roleDir = resolveExtractedRoleDir(extractDir, roleId, parsed.kind);
     if (roleDir === undefined) {
-      const msg = `extraction failed for role "${roleId}": role directory not found at ${join(extractDir, "roles", roleId)}`;
+      const msg = `extraction failed for role "${roleLabel}": role directory not found at ${escapeForDisplay(join(extractDir, "roles", roleId))}`;
       fail("extracting", msg);
       throw new Error(msg);
     }
 
     // Move role directory to stable output location before tmpDir cleanup
-    rmSync(outputDir, { recursive: true, force: true });
+    removeTreeBestEffort(outputDir);
     renameSync(roleDir, outputDir);
     // Containment was verified on <tmp>/extracted; the move re-anchors every
     // relative symlink in the tree, so the tree that is actually delivered is
@@ -815,9 +759,9 @@ export async function downloadRole(
     // (successfully renamed) outputDir survives. Both removals are best-effort:
     // a hostile archive must not be able to leak a tree here, and a cleanup
     // error must not replace the failure that is already propagating.
-    removeDirBestEffort(tmpDir);
+    removeTreeBestEffort(tmpDir);
     if (!committed) {
-      removeDirBestEffort(outputDir);
+      removeTreeBestEffort(outputDir);
     }
   }
 }
@@ -873,7 +817,7 @@ function resolveExtractedRoleDir(
     if (lstatSync(candidate, { throwIfNoEntry: false }) === undefined) continue;
     if (isRealDirInside(extractDir, candidate)) return candidate;
     throw new Error(
-      `extraction failed for role "${roleId}": ${candidate} is not a real directory inside the extract directory; refusing unsafe archive (zip-slip / path traversal)`,
+      `extraction failed for role "${escapeForDisplay(roleId)}": ${escapeForDisplay(candidate)} is not a real directory inside the extract directory; refusing unsafe archive (zip-slip / path traversal)`,
     );
   }
   return undefined;
@@ -937,17 +881,17 @@ function assertExtractionWithinDir(root: string, roleId: string): void {
       // Broken symlink or unreadable entry.
       if (process.platform === "win32") {
         console.warn(
-          `Warning: entry "${rel}" in role "${roleId}" is a broken symlink; on Windows symlink creation may require elevated privileges. Skipping entry (degraded extraction).`,
+          `Warning: entry "${escapeForDisplay(rel)}" in role "${escapeForDisplay(roleId)}" is a broken symlink; on Windows symlink creation may require elevated privileges. Skipping entry (degraded extraction).`,
         );
         continue;
       }
       throw new Error(
-        `extraction failed for role "${roleId}": entry "${rel}" is a broken symlink; refusing to use a corrupt archive`,
+        `extraction failed for role "${escapeForDisplay(roleId)}": entry "${escapeForDisplay(rel)}" is a broken symlink; refusing to use a corrupt archive`,
       );
     }
     if (real !== realRoot && !real.startsWith(rootPrefix)) {
       throw new Error(
-        `extraction failed for role "${roleId}": entry "${rel}" resolves outside ${root} (${real}); refusing unsafe archive (zip-slip / path traversal)`,
+        `extraction failed for role "${escapeForDisplay(roleId)}": entry "${escapeForDisplay(rel)}" resolves outside ${escapeForDisplay(root)} (${escapeForDisplay(real)}); refusing unsafe archive (zip-slip / path traversal)`,
       );
     }
   }
@@ -994,7 +938,7 @@ function walkFiles(dir: string, prefix: string = ""): IntegrityEntry[] {
       results.push({ relativePath: relPath, kind: "f", data: readFileSync(fullPath) });
     } else {
       throw new Error(
-        `cannot compute integrity of ${relPath}: unsupported entry type (not a file, directory or symlink)`,
+        `cannot compute integrity of ${escapeForDisplay(relPath)}: unsupported entry type (not a file, directory or symlink)`,
       );
     }
   }
@@ -1017,7 +961,12 @@ function hashField(hash: ReturnType<typeof createHash>, value: Buffer | string):
  * different tree than the one on disk.
  */
 export async function computeIntegrity(dirPath: string): Promise<string> {
-  const files = walkFiles(dirPath);
+  let files: IntegrityEntry[];
+  try {
+    files = walkFiles(dirPath);
+  } catch (error) {
+    throw new Error(escapeErrorForDisplay(error), { cause: sanitizeErrorForDisplay(error) });
+  }
   files.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
 
   const hash = createHash("sha256");

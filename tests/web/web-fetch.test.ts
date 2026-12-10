@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { __configureHostPacing } from "../../src/web/http-utils.ts";
 import type { CanonicalToolContext } from "../../src/platform/types.ts";
+import { __configureSsrfResolverForTests } from "../../src/web/ssrf-guard.ts";
 
 // The per-origin pacing gate defaults to a 1000 ms gap (plus jitter) between
 // request starts to the same origin. This suite is offline and repeatedly
@@ -51,6 +52,7 @@ vi.doMock("../../src/web/browser-detect.ts", async importOriginal => ({
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  __configureSsrfResolverForTests(null);
   __configureHostPacing({ minIntervalMs: 0, jitterMs: 0 });
 });
 
@@ -736,4 +738,160 @@ describe("web-fetch bot-block escalation", () => {
     expect(output).toContain("... (truncated)");
     expect(output).not.toContain("\uFFFD");
   });
+});
+
+
+// -----------------------------------------------------------------------
+// H1: security refusals are terminal for the tool and every engine
+// -----------------------------------------------------------------------
+
+function publicDns(): void {
+  __configureSsrfResolverForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+}
+
+describe("web-fetch security refusal is terminal", () => {
+  it("blocks a hostname that resolves private before any engine or fetch", async () => {
+    publicDns();
+    __configureSsrfResolverForTests(async () => [{ address: "10.0.0.5", family: 4 }]);
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("should not happen", { status: 200 }));
+    });
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://private.example.test/page",
+      engine: "jina",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Error Fetching URL");
+    expect(result as string).toContain("Blocked");
+    expect(result as string).toMatch(/private|link-local/);
+    expect(calls).toBe(0);
+  });
+
+  it("returns a blocked error for a redirect to a private address and stops escalating", async () => {
+    publicDns();
+    const calls: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      calls.push(String(input));
+      return Promise.resolve(new Response(null, {
+        status: 302,
+        headers: { location: "http://127.0.0.1/admin" },
+      }));
+    });
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/page",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Blocked");
+    expect(result as string).toContain("redirect target");
+    expect(calls).toHaveLength(1);
+    expect(calls.some((url) => url.includes("127.0.0.1"))).toBe(false);
+  });
+
+  it("does not let a Jina security failure fall back to another engine", async () => {
+    __configureSsrfResolverForTests(async (hostname) =>
+      hostname === "r.jina.ai"
+        ? [{ address: "127.0.0.1", family: 4 }]
+        : [{ address: "93.184.216.34", family: 4 }],
+    );
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("unexpected", { status: 200 }));
+    });
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/page",
+      engine: "jina",
+    }), ctx());
+
+    expect(typeof result).toBe("string");
+    expect(result as string).toContain("Blocked");
+    expect(calls).toBe(0);
+  });
+});
+
+
+// -----------------------------------------------------------------------
+// M7/M8: output budget and capped response body behavior
+// -----------------------------------------------------------------------
+
+describe("web-fetch output budget", () => {
+  it("reserves room for the browser-unavailable note inside max_size", async () => {
+    publicDns();
+    const text = "中文段落😀".repeat(2_000);
+    globalThis.fetch = fetchDouble(() =>
+      Promise.resolve(new Response(text, {
+        status: 200,
+        headers: { "content-type": "text/markdown; charset=utf-8" },
+      })),
+    );
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/budget",
+      format: "raw",
+      engine: "browser",
+      max_size: 1024,
+    }), ctx());
+
+    expect(typeof result).not.toBe("string");
+    const output = (result as { output: string }).output;
+    expect(Buffer.byteLength(output, "utf-8")).toBeLessThanOrEqual(1024);
+    expect(output).toContain("browser engine unavailable");
+    expect(output).toContain("... (truncated)");
+    expect(output.includes("\uFFFD")).toBe(false);
+  });
+
+  it("caps a huge streamed response body and still returns bounded output", async () => {
+    publicDns();
+    let cancelled = false;
+    let sent = 0;
+    const chunk = new Uint8Array(1024 * 1024).fill(65);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= 1000) {
+          controller.close();
+          return;
+        }
+        sent++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    globalThis.fetch = fetchDouble(() =>
+      Promise.resolve(new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })),
+    );
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://example.com/stream",
+      format: "raw",
+      max_size: 1024,
+    }), ctx());
+
+    expect(typeof result).not.toBe("string");
+    const output = (result as { output: string }).output;
+    expect(Buffer.byteLength(output, "utf-8")).toBeLessThanOrEqual(1024);
+    expect(output).toContain("... (truncated)");
+    expect(cancelled).toBe(true);
+  }, 30_000);
 });

@@ -10,14 +10,7 @@ import type { ThemeColors } from "../helpers.ts";
 import { rgbaToCSS, BOLD, DIM, G_RULE, LEN_VERSION, truncate } from "../helpers.ts";
 import { RULE_WIDTH_NARROW } from "../layout.ts";
 
-export interface HeaderActionHandlers {
-  onRefresh?: () => void;
-  onToggleMetrics?: () => void;
-  onToggleFilter?: () => void;
-  onToggleHelp?: () => void;
-}
-
-export function renderHeader(props: { c: ThemeColors; version: string } & HeaderActionHandlers) {
+export function renderHeader(props: { c: ThemeColors; version: string }) {
   const c = props.c;
   return (
     <>

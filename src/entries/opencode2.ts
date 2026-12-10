@@ -60,7 +60,10 @@ import {
   type OpencodeGraphSessionReading,
 } from "../platform/adapters/opencode/graph-host.ts";
 import type { CanonicalEvent } from "../platform/ports/event-bridge.ts";
-import { createPluginHooks } from "../core/composition.ts";
+import type { CanonicalToolDef } from "../platform/types.ts";
+import type { Opencode2SkillEditor } from "../platform/adapters/opencode2/skills.ts";
+import { createPluginHooks, flushRoleboxStateSync } from "../core/composition.ts";
+import { hookState } from "../hooks/state.ts";
 import { roleFunctionsMap } from "../resolver/registry.ts";
 import { loadProjectConfig, applyProjectConfig } from "../project-config.ts";
 import { syncSkillSymlinks } from "../sync/skill-symlinks.ts";
@@ -72,23 +75,10 @@ import {
   initializeRoleboxRuntime,
   type InitializeRuntimeOptions,
 } from "../platform/factory.ts";
-import { hookState } from "../hooks/state.ts";
-import { functionRuntime } from "../function/runtime-state.ts";
-import { sessionSignalLedger } from "../signal/session-signal-ledger.ts";
 import { opencodeV2Capabilities } from "../platform/capabilities.ts";
 import type { ResolvedRole } from "../types.ts";
 
 // ── v1 handler map (structural view) ────────────────────────────────────────
-
-/**
- * A canonical event as the v1 handler reads it
- * (src/platform/ports/event-bridge.ts, re-exported by src/platform/types.ts).
- */
-interface Opencode2CanonicalEvent {
-  type: string;
-  rawType?: string;
-  properties?: Record<string, unknown>;
-}
 
 /**
  * The subset of the v1 hook handler map this entry adapts, described
@@ -99,8 +89,8 @@ interface Opencode2CanonicalEvent {
  * entry's own narrowing of what the composition promises at compile time.
  */
 interface Opencode2Handlers {
-  tool: Record<string, unknown>;
-  event: (input: { event: Opencode2CanonicalEvent }) => Promise<void>;
+  tool: Record<string, CanonicalToolDef>;
+  event: (input: { event: CanonicalEvent }) => Promise<void>;
   "chat.message": (
     input: { agent?: string; sessionID: string },
     output: { parts: Array<{ type: string; text?: string }> },
@@ -122,6 +112,60 @@ interface Opencode2Handlers {
     output: { context: string[]; prompt?: string },
   ) => Promise<void>;
   dispose?: () => Promise<void>;
+}
+
+type LooseHandler = (...args: unknown[]) => unknown;
+
+function isCanonicalToolDefinition(value: unknown): value is CanonicalToolDef {
+  return isRecord(value)
+    && typeof value.description === "string"
+    && isRecord(value.args)
+    && typeof value.execute === "function";
+}
+
+function optionalHandler(map: Record<string, unknown>, key: string): LooseHandler | undefined {
+  const candidate = map[key];
+  if (candidate === undefined) return undefined;
+  if (typeof candidate !== "function") {
+    throw new Error(`rolebox hook handler ${key} is not a function`);
+  }
+  return candidate as LooseHandler;
+}
+
+/**
+ * Narrow the composition's handler map to the subset this entry adapts.
+ * Present handlers must be functions; absent surfaces become no-ops so a
+ * host/injection may provide only the hook subset it needs.
+ */
+function toOpencode2Handlers(value: unknown): Opencode2Handlers {
+  if (!isRecord(value)) throw new Error("rolebox hook composition returned a non-object handler map");
+  if (!isRecord(value.tool)) throw new Error("rolebox hook composition returned no tool record");
+  const tool: Record<string, CanonicalToolDef> = {};
+  for (const [name, definition] of Object.entries(value.tool)) {
+    if (!isCanonicalToolDefinition(definition)) {
+      throw new Error(`rolebox tool ${name} is not a canonical tool definition`);
+    }
+    tool[name] = definition;
+  }
+  const event = optionalHandler(value, "event");
+  const chatMessage = optionalHandler(value, "chat.message");
+  const toolBefore = optionalHandler(value, "tool.execute.before");
+  const toolAfter = optionalHandler(value, "tool.execute.after");
+  const systemTransform = optionalHandler(value, "experimental.chat.system.transform");
+  const compacting = optionalHandler(value, "experimental.session.compacting");
+  const dispose = optionalHandler(value, "dispose");
+  return {
+    tool,
+    event: async (input) => { await event?.(input); },
+    "chat.message": async (input, output) => { await chatMessage?.(input, output); },
+    "tool.execute.before": async (input, output) => { await toolBefore?.(input, output); },
+    "tool.execute.after": async (input, output) => { await toolAfter?.(input, output); },
+    "experimental.chat.system.transform": async (input, output) => { await systemTransform?.(input, output); },
+    "experimental.session.compacting": async (input, output) => { await compacting?.(input, output); },
+    ...(dispose === undefined ? {} : {
+      dispose: async () => { await dispose(); },
+    }),
+  };
 }
 
 /**
@@ -581,7 +625,7 @@ export function createOpencode2Plugin(
       //    process-level shutdown/flush handlers exactly once per process
       //    (src/core/composition.ts:141-160), which is what the cleanup below
       //    reuses for an orderly v2 shutdown.
-      const handlers = (await deps.createHooks({
+      const rawHandlers: unknown = await deps.createHooks({
         resolvedRoles,
         session: sessionAdapter,
         roleFunctionsMap,
@@ -599,7 +643,8 @@ export function createOpencode2Plugin(
         // hot-reload runtime never drives this registrar's files.
         agentRegistrar: new OpencodeAgentRegistrar(),
         extraHandlers: { config: createOpencodeConfigHandler(resolvedRoles) },
-      })) as unknown as Opencode2Handlers;
+      });
+      const handlers = toOpencode2Handlers(rawHandlers);
       const workerCapabilityTools = graphHost === undefined ? {} : workerTools.createTools();
 
       // 2d. What the declared-graph host installed or had to degrade, one line
@@ -622,15 +667,16 @@ export function createOpencode2Plugin(
 
       // 3a. Tools — one editor.add per canonical tool.
       const toolFactory = new Opencode2ToolFactory({ directory });
-      const compiled = toolFactory.compileAll(
-        { ...(handlers.tool ?? {}), ...workerCapabilityTools } as Parameters<Opencode2ToolFactory["compileAll"]>[0],
-      );
+      const compiled = toolFactory.compileAll({
+        ...handlers.tool,
+        ...workerCapabilityTools,
+      });
       disposers.push(
         await safeRegister(log, "tool", async () => {
           const registration = await ctx.tool.transform((editor) => {
             for (const [name, tool] of Object.entries(compiled)) {
               if (name.length === 0 || tool === undefined) continue;
-              editor.add(tool as never);
+              editor.add(tool);
             }
           });
           workerRegistrationReady = true;
@@ -859,8 +905,8 @@ export function createOpencode2Plugin(
       disposers.push(
         await safeRegister(log, "skill", async () => {
           const skills = await collectOpencode2Skills(resolvedRoles);
-          return ctx.skill.transform((editor) => {
-            for (const skill of skills) editor.add(skill as never);
+          return ctx.skill.transform((editor: Opencode2SkillEditor) => {
+            for (const skill of skills) editor.add(skill);
           });
         }),
       );
@@ -887,9 +933,12 @@ export function createOpencode2Plugin(
       });
 
       // 4. Cleanup.
+      let cleaned = false;
       return async () => {
+        if (cleaned) return;
+        cleaned = true;
         abort.abort();
-        disposeSubscription();
+        await disposeSubscription();
         // Release the declared-graph host BEFORE the rolebox state is flushed:
         // its watches and its application are closed here, and a store that
         // cannot be closed must not stop the flush below.
@@ -910,7 +959,7 @@ export function createOpencode2Plugin(
         } catch (err) {
           log.warn("Failed to dispose rolebox hook handlers", formatError(err));
         }
-        flushRoleboxState();
+        flushRoleboxStateSync();
       };
     },
   });
@@ -937,16 +986,16 @@ function startEventRelay(
    * the relay nor the handler pipeline.
    */
   onCanonical?: (event: CanonicalEvent) => void | Promise<void>,
-): () => void {
+): () => Promise<void> {
   let subscription: Opencode2EventSubscription;
   let iterator: AsyncIterator<unknown>;
   try {
-    const subscribe = ctx.event.subscribe as (options?: { signal?: AbortSignal }) => Opencode2EventSubscription;
-    subscription = subscribe.length > 0 ? subscribe({ signal: abort.signal }) : subscribe();
+    const subscribe: (options?: { signal?: AbortSignal }) => Opencode2EventSubscription = ctx.event.subscribe;
+    subscription = subscribe({ signal: abort.signal });
     iterator = subscription[Symbol.asyncIterator]();
   } catch (err) {
     log.warn("opencode v2 event.subscribe failed — skipping the event stream", formatError(err));
-    return () => {};
+    return async () => {};
   }
   let stopped = false;
   // ONE abort listener for the relay's whole lifetime. A fresh promise per
@@ -967,8 +1016,21 @@ function startEventRelay(
         // signal cannot hold the relay open forever.
         const next = await Promise.race([iterator.next(), aborted]);
         if (next.done) break;
-        const event = normalizeOpencode2Event(next.value);
-        await handlers.event({ event: event as Opencode2CanonicalEvent });
+        let event: CanonicalEvent;
+        try {
+          event = normalizeOpencode2Event(next.value);
+        } catch (err) {
+          log.warn("opencode v2 event could not be normalized — skipped", formatError(err));
+          continue;
+        }
+        try {
+          await handlers.event({ event });
+        } catch (err) {
+          log.warn("opencode v2 event handler failed for one event", {
+            type: event.type,
+            ...formatError(err),
+          });
+        }
         if (onCanonical !== undefined) {
           try {
             await onCanonical(event);
@@ -982,46 +1044,19 @@ function startEventRelay(
     }
   })();
 
-  return () => {
+  let cleaned = false;
+  return async () => {
+    if (cleaned) return;
+    cleaned = true;
     stopped = true;
-    // Best-effort: close the host iterator so the stream stops buffering.
+    // Close the host iterator so the stream stops buffering, and wait for the
+    // close promise so plugin teardown does not leave a pending rejection.
     try {
-      void subscription.return?.();
-    } catch {
-      /* the subscription is already gone — nothing to close */
+      await subscription.return?.();
+    } catch (err) {
+      log.debug("opencode v2 event subscription close failed", formatError(err));
     }
   };
-}
-
-/**
- * Flush rolebox's persisted state synchronously on host shutdown.
- *
- * This mirrors the composition's own `flushAllSync`
- * (src/core/composition.ts:135-146), which is already installed as the
- * process-level `exit`/`SIGINT`/`SIGTERM` handler: the cleanup path writes the
- * same state through the same stores so a v2 shutdown (plugin scope disposed
- * while the process lives on) does not lose loop, dispatch or function state.
- */
-function flushRoleboxState(): void {
-  const log = createSubLogger("opencode2-entry");
-  for (const [dir, manager] of hookState.loopManagerMap) {
-    try {
-      hookState.loopStoreMap.get(dir)?.saveSync(manager.getAllLoopStates());
-    } catch (err) {
-      log.warn("flushRoleboxState saveSync failed for directory", dir, formatError(err));
-    }
-    try {
-      manager.dispose();
-    } catch (err) {
-      log.warn("flushRoleboxState loop manager dispose failed", formatError(err));
-    }
-  }
-  try {
-    functionRuntime.flushSync();
-    sessionSignalLedger.flushSync();
-  } catch (err) {
-    log.warn("flushRoleboxState runtime flush failed", formatError(err));
-  }
 }
 
 export default createOpencode2Plugin();

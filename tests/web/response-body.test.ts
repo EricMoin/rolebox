@@ -3,6 +3,7 @@ import {
   MAX_RESPONSE_BYTES,
   decodeText,
   readBodyCapped,
+  readTextCapped,
   sniffCharset,
   toArrayBuffer,
 } from "../../src/web/response-body.ts";
@@ -278,5 +279,32 @@ describe("decodeText", () => {
     const { text } = decodeText(bytes, "text/html; charset=utf-8");
 
     expect(text).toBe("a\uFFFD");
+  });
+});
+
+
+describe("readTextCapped", () => {
+  it("decodes a complete body under the cap", async () => {
+    const response = new Response(new TextEncoder().encode("hello 中文"), {
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+    const result = await readTextCapped(response, 1024);
+    expect(result).toEqual({ text: "hello 中文", charset: "utf-8", truncated: false });
+  });
+
+  it("reports truncation and drops a partial multi-byte tail", async () => {
+    const body = new TextEncoder().encode("ab中文");
+    const response = chunkedResponse([body]);
+    const result = await readTextCapped(response, 4);
+    expect(result.truncated).toBe(true);
+    expect(result.text).toBe("ab");
+    expect(result.text.includes("\uFFFD")).toBe(false);
+  });
+
+  it("returns empty text for a bodyless response", async () => {
+    const response = new Response(null, { status: 200 });
+    const result = await readTextCapped(response, 100);
+    expect(result.text).toBe("");
+    expect(result.truncated).toBe(false);
   });
 });

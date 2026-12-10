@@ -1,6 +1,14 @@
 import { defineCommand } from "citty";
 import { loadConfig, saveConfig, loadLock } from "../config.ts";
-import { fetchRegistryManifest, redactUrlForDisplay, escapeForDisplay } from "../registry-client.ts";
+import { fetchRegistryManifest } from "../registry-client.ts";
+import {
+  escapeErrorForDisplay,
+  escapeForDisplay,
+  formatUrlForDisplay,
+  redactUrlForDisplay,
+  sanitizeErrorForDisplay,
+  stringifyJsonForDisplay,
+} from "../display-safety.ts";
 import { assertSafePathSegment } from "../paths.ts";
 import { effectiveRegistries, isBuiltinName } from "../sources.ts";
 import { defaultRegistryName, parseRegistryUrl } from "../source-url.ts";
@@ -45,7 +53,11 @@ export function registryListFn(json = false): void {
   const registries = effectiveRegistries(config);
 
   if (json) {
-    console.log(JSON.stringify(registries, null, 2));
+    console.log(
+      stringifyJsonForDisplay(
+        registries.map((reg) => ({ ...reg, url: redactUrlForDisplay(reg.url) })),
+      ),
+    );
     return;
   }
 
@@ -61,11 +73,13 @@ export function registryListFn(json = false): void {
     const kind = sourceKindOf(reg);
     const markers = [
       kind && kind !== "github" ? ` (${kind})` : "",
-      reg.ref ? ` (ref: ${reg.ref})` : "",
+      reg.ref ? ` (ref: ${escapeForDisplay(reg.ref)})` : "",
       reg.default ? " (default)" : "",
       reg.builtin ? " (built-in)" : "",
     ].join("");
-    console.log(`  ${reg.name.padEnd(NAME_COLUMN)} ${reg.url}${markers}`);
+    console.log(
+      `  ${escapeForDisplay(reg.name).padEnd(NAME_COLUMN)} ${formatUrlForDisplay(reg.url)}${markers}`,
+    );
   }
 }
 
@@ -102,7 +116,9 @@ export async function registryAddFn(url: string, opts: RegistryAddOptions = {}):
     if (!isSourceUrlShape(url)) {
       throw new Error("Invalid GitHub URL. Expected: https://github.com/owner/repo");
     }
-    throw err;
+    const message = escapeForDisplay(err instanceof Error ? err.message : String(err));
+    const safe = url === "" ? message : message.split(url).join(formatUrlForDisplay(url));
+    throw new Error(escapeForDisplay(safe), { cause: sanitizeErrorForDisplay(err) });
   }
 
   const providedName = opts.name?.trim();
@@ -110,13 +126,17 @@ export async function registryAddFn(url: string, opts: RegistryAddOptions = {}):
   // basename; the validator owns the message.
   if (providedName === "") assertSafePathSegment(providedName, "registry name");
   const name = providedName || nameFromUrl;
-  assertSafePathSegment(name, "registry name");
+  try {
+    assertSafePathSegment(name, "registry name");
+  } catch (err) {
+    throw new Error(escapeErrorForDisplay(err), { cause: sanitizeErrorForDisplay(err) });
+  }
 
   const ref = opts.ref?.trim() || undefined;
 
   const config = loadConfig();
   if (effectiveRegistries(config).some((r) => r.name === name)) {
-    throw new Error(`Registry '${name}' is already configured`);
+    throw new Error(`Registry '${escapeForDisplay(name)}' is already configured`);
   }
 
   const entry: RegistryEntry = { name, url };
@@ -129,18 +149,18 @@ export async function registryAddFn(url: string, opts: RegistryAddOptions = {}):
     manifest = await fetchRegistryManifest(entry, ref, { noCache: true });
   } catch (err) {
     throw new Error(
-      `Could not validate registry at ${redactUrlForDisplay(url)}: ${(err as Error).message}`,
+      `Could not validate registry at ${formatUrlForDisplay(url)}: ${escapeErrorForDisplay(err)}`,
     );
   }
 
   if (manifest.name !== name) {
     console.warn(
-      `Warning: the registry at ${redactUrlForDisplay(url)} declares the name '${escapeForDisplay(manifest.name)}', not '${escapeForDisplay(name)}'; keeping '${escapeForDisplay(name)}'. Pass --name to choose a different one.`,
+      `Warning: the registry at ${formatUrlForDisplay(url)} declares the name '${escapeForDisplay(manifest.name)}', not '${escapeForDisplay(name)}'; keeping '${escapeForDisplay(name)}'. Pass --name to choose a different one.`,
     );
   }
   if (effectiveRegistries(config).some((r) => r.url === url)) {
     console.warn(
-      `Warning: another source already uses ${url}; adding '${name}' anyway (pin a branch with --ref to tell them apart).`,
+      `Warning: another source already uses ${formatUrlForDisplay(url)}; adding '${escapeForDisplay(name)}' anyway (pin a branch with --ref to tell them apart).`,
     );
   }
 
@@ -151,7 +171,7 @@ export async function registryAddFn(url: string, opts: RegistryAddOptions = {}):
   config.registries.push(entry);
   saveConfig(config);
   console.log(
-    `✓ Added registry '${name}' (${redactUrlForDisplay(url)})${opts.makeDefault ? " as the default source" : ""}`,
+    `✓ Added registry '${escapeForDisplay(name)}' (${formatUrlForDisplay(url)})${opts.makeDefault ? " as the default source" : ""}`,
   );
 }
 
@@ -160,7 +180,7 @@ export function registryRemoveFn(name: string): void {
   // file, so removing it is refused before the not-found lookup.
   if (isBuiltinName(name)) {
     throw new Error(
-      `Cannot remove default registry '${name}' — it is the built-in role source and stays available; add your own with 'rolebox registry add <url>'`,
+      `Cannot remove default registry '${escapeForDisplay(name)}' — it is the built-in role source and stays available; add your own with 'rolebox registry add <url>'`,
     );
   }
 
@@ -168,18 +188,18 @@ export function registryRemoveFn(name: string): void {
   const index = config.registries.findIndex((r) => r.name === name);
 
   if (index === -1) {
-    throw new Error(`Registry '${name}' not found`);
+    throw new Error(`Registry '${escapeForDisplay(name)}' not found`);
   }
 
   config.registries.splice(index, 1);
   saveConfig(config);
-  console.log(`✓ Removed registry '${name}'`);
+  console.log(`✓ Removed registry '${escapeForDisplay(name)}'`);
 
   const lock = loadLock();
   const affected = lock.roles.filter((r) => r.registry === name);
   if (affected.length > 0) {
     console.warn(
-      `Warning: ${affected.length} role(s) from '${name}' are still installed. Use 'rolebox uninstall ${name}:<role>' to remove them.`,
+      `Warning: ${affected.length} role(s) from '${escapeForDisplay(name)}' are still installed. Use 'rolebox uninstall ${escapeForDisplay(name)}:<role>' to remove them.`,
     );
   }
 }
@@ -187,7 +207,7 @@ export function registryRemoveFn(name: string): void {
 export function registryDefaultFn(name: string): void {
   const config = loadConfig();
   if (!effectiveRegistries(config).some((r) => r.name === name)) {
-    throw new Error(`Registry '${name}' not found`);
+    throw new Error(`Registry '${escapeForDisplay(name)}' not found`);
   }
 
   const entry = config.registries.find((r) => r.name === name);
@@ -197,7 +217,7 @@ export function registryDefaultFn(name: string): void {
   if (entry) entry.default = true;
 
   saveConfig(config);
-  console.log(`✓ '${name}' is now the default source`);
+  console.log(`✓ '${escapeForDisplay(name)}' is now the default source`);
 }
 
 const registryList = defineCommand({

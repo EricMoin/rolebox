@@ -209,3 +209,43 @@ describe("list", () => {
 });
 
 resetBeforeEach(() => vi.resetModules());
+
+
+describe("list display safety (H4)", () => {
+  it("escapes control characters from lock fields in human output", async () => {
+    await createLockFile([{
+      role: "evil\u001b[31mrole",
+      registry: "reg\u0007istry",
+      version: "1.0\nrm -rf",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { list } = await importList();
+    const { logs, run } = captureLogs(() => list(false));
+    run();
+    const output = logs.join("\n");
+    expect(output).not.toContain("\u001b");
+    expect(output).not.toContain("\u0007");
+    expect(output).not.toContain("\nrm -rf");
+    expect(output).toContain("evil\\x1B[31mrole");
+    expect(output).toContain("reg\\x07istry");
+    expect(output).toContain("1.0\\x0Arm -rf");
+  });
+
+  it("keeps JSON field values machine-parseable and unmodified", async () => {
+    await createLockFile([{
+      role: "evil\u001b[31mrole",
+      registry: "reg\u0007istry",
+      version: "1.0\nrm -rf",
+      installedAt: "2024-01-01T00:00:00Z",
+      integrity: "sha256-a",
+    }]);
+    const { list } = await importList();
+    const { logs, run } = captureLogs(() => list(true));
+    run();
+    const parsed = JSON.parse(logs[0]!);
+    expect(parsed[0].role).toBe("evil\u001b[31mrole");
+    expect(parsed[0].version).toBe("1.0\nrm -rf");
+    expect(parsed[0].registry).toBe("reg\u0007istry");
+  });
+});

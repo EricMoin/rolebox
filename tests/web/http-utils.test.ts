@@ -1,4 +1,5 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { __configureSsrfResolverForTests } from "../../src/web/ssrf-guard.ts";
 import {
   __configureHostPacing,
   __resetHostPacing,
@@ -8,6 +9,7 @@ import {
   buildBrowserHeaders,
   fetchWithCloudflareRetry,
   fetchWithTimeout,
+  WebRequestSecurityError,
   isRetryableStatus,
   parseRetryAfter,
   resolveDefaultUserAgent,
@@ -30,6 +32,7 @@ const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  __configureSsrfResolverForTests(null);
 });
 
 // -----------------------------------------------------------------------
@@ -591,20 +594,28 @@ describe("per-host pacing", () => {
     expect(response.status).toBe(200);
   }, 10000);
 
-  it("skips pacing for malformed and non-http URLs", async () => {
+  it("rejects malformed and non-http URLs before pacing or fetch", async () => {
     __configureHostPacing({ minIntervalMs: 5000, jitterMs: 0 });
-    globalThis.fetch = fetchDouble(() => Promise.resolve(new Response("ok", { status: 200 })));
+    let fetchCalls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      fetchCalls++;
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
 
-    // Bypassed URLs never reach the slot wait. If they did acquire one, the
-    // repeated URL would schedule a ~5000 ms timer; assert that no timer is
-    // scheduled rather than a wall-clock bound that measures preemption.
     const { timerDelays } = await withRecordedTimerDelays(async () => {
-      await fetchWithTimeout("not a url", {}, 5000);
-      await fetchWithTimeout("ftp://example.com/file", {}, 5000);
-      await fetchWithTimeout("not a url", {}, 5000);
+      await expect(fetchWithTimeout("not a url", {}, 5000)).rejects.toBeInstanceOf(
+        WebRequestSecurityError,
+      );
+      await expect(fetchWithTimeout("ftp://example.com/file", {}, 5000)).rejects.toBeInstanceOf(
+        WebRequestSecurityError,
+      );
+      await expect(fetchWithTimeout("not a url", {}, 5000)).rejects.toBeInstanceOf(
+        WebRequestSecurityError,
+      );
     });
 
     expect(timerDelays).toEqual([]);
+    expect(fetchCalls).toBe(0);
   });
 });
 
@@ -745,5 +756,467 @@ describe("fetchWithCloudflareRetry", () => {
 
     expect(response.status).toBe(0);
     expect(response.ok).toBe(false);
+  });
+});
+
+
+// -----------------------------------------------------------------------
+// H1: secure redirect handling / structured security failures
+// -----------------------------------------------------------------------
+
+/** Every hostname resolves public unless a test overrides the resolver. */
+function publicResolver(): void {
+  __configureSsrfResolverForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+}
+
+function redirect(location: string, status = 302, init: ResponseInit = {}): Response {
+  return new Response(null, { status, headers: { location, ...(init.headers as Record<string,string> | undefined) }, ...init });
+}
+
+function headerValue(init: RequestInit, name: string): string | undefined {
+  const headers = init.headers as Record<string, string> | Headers | undefined;
+  if (!headers) return undefined;
+  if (headers instanceof Headers) return headers.get(name) ?? undefined;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) return value;
+  }
+  return undefined;
+}
+
+function hasHeader(init: RequestInit, name: string): boolean {
+  const headers = init.headers as Record<string, string> | undefined;
+  return headers !== undefined && Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+}
+
+async function securityErrorOf(run: () => Promise<unknown>): Promise<InstanceType<typeof WebRequestSecurityError>> {
+  const err = await run().then(
+    () => { throw new Error("expected a WebRequestSecurityError"); },
+    (caught: unknown) => caught,
+  );
+  expect(err).toBeInstanceOf(WebRequestSecurityError);
+  return err as InstanceType<typeof WebRequestSecurityError>;
+}
+
+describe("fetchWithTimeout redirects", () => {
+  beforeEach(() => {
+    publicResolver();
+  });
+
+  it("refetches the request with redirect:manual on every hop", async () => {
+    const inits: RequestInit[] = [];
+    const urls: string[] = [];
+    globalThis.fetch = fetchDouble((input, init = {}) => {
+      urls.push(String(input));
+      inits.push(init);
+      if (inits.length === 1) return Promise.resolve(redirect("/step-two"));
+      return Promise.resolve(new Response("done", { status: 200 }));
+    });
+
+    const response = await fetchWithTimeout("https://redirect.example.test/start", {}, 5000);
+
+    expect(response.status).toBe(200);
+    expect(urls).toEqual([
+      "https://redirect.example.test/start",
+      "https://redirect.example.test/step-two",
+    ]);
+    expect(inits.every((init) => init.redirect === "manual")).toBe(true);
+  });
+
+  it("resolves relative, parent-relative and query Location values", async () => {
+    const cases: Array<[string, string, string]> = [
+      ["/next", "https://rel.example.test/start", "https://rel.example.test/next"],
+      ["../up", "https://rel.example.test/a/start", "https://rel.example.test/up"],
+      ["?page=2", "https://rel.example.test/a/page", "https://rel.example.test/a/page?page=2"],
+      ["//other.example.test/x", "https://rel.example.test/start", "https://other.example.test/x"],
+    ];
+    for (const [location, initial, expected] of cases) {
+      const urls: string[] = [];
+      globalThis.fetch = fetchDouble((input) => {
+        urls.push(String(input));
+        return Promise.resolve(
+          urls.length === 1 ? redirect(location) : new Response("ok", { status: 200 }),
+        );
+      });
+      await fetchWithTimeout(initial, {}, 5000);
+      expect(urls).toEqual([initial, expected]);
+    }
+  });
+
+  it("blocks a redirect to a private literal and never requests the target", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      calls.push(String(input));
+      return Promise.resolve(redirect("http://127.0.0.1:8080/admin"));
+    });
+
+    const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/start", {}, 5000));
+
+    expect(err.code).toBe("blocked-url");
+    expect(err.message).toMatch(/redirect target/);
+    expect(err.message).toContain("127.0.0.1");
+    expect(calls).toEqual(["https://public.example.test/start"]);
+  });
+
+  it("blocks a redirect to a hostname that resolves private (DNS per hop)", async () => {
+    __configureSsrfResolverForTests(async (hostname) =>
+      hostname === "evil.example.test"
+        ? [{ address: "10.1.2.3", family: 4 }]
+        : [{ address: "93.184.216.34", family: 4 }],
+    );
+    const calls: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      calls.push(String(input));
+      return Promise.resolve(redirect("https://evil.example.test/secret"));
+    });
+
+    const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/start", {}, 5000));
+    expect(err.code).toBe("blocked-url");
+    expect(err.message).toMatch(/redirect target/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("validates the initial URL and resolved address before any fetch", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+
+    const literal = await securityErrorOf(() => fetchWithTimeout("http://169.254.169.254/latest/meta-data", {}, 5000));
+    expect(literal.code).toBe("blocked-url");
+
+    __configureSsrfResolverForTests(async () => [{ address: "fe80::1", family: 6 }]);
+    const resolved = await securityErrorOf(() => fetchWithTimeout("https://metadata.example.test/", {}, 5000));
+    expect(resolved.code).toBe("blocked-url");
+    expect(calls).toBe(0);
+  });
+
+  it("does not echo URL credentials in security errors", async () => {
+    globalThis.fetch = fetchDouble(() =>
+      Promise.resolve(redirect("http://user:s3cr3t@127.0.0.1/private")),
+    );
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(redirect("http://user:s3cr3t@127.0.0.1/private"));
+    });
+    const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/", {}, 5000));
+    expect(err.message).not.toContain("s3cr3t");
+    expect(err.message).not.toContain("user");
+    expect(calls).toBe(1);
+
+    const initial = await securityErrorOf(() =>
+      fetchWithTimeout("http://user:s3cr3t@10.0.0.1/", {}, 5000),
+    );
+    expect(initial.message).not.toContain("s3cr3t");
+  });
+
+  it("rejects a malformed Location with invalid-redirect and discards the body", async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("redirect body"));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    globalThis.fetch = fetchDouble(() =>
+      Promise.resolve(new Response(body, { status: 302, headers: { location: "http://[" } })),
+    );
+
+    const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/", {}, 5000));
+    expect(err.code).toBe("invalid-redirect");
+    expect(cancelled).toBe(true);
+  });
+
+  it("rejects a redirect to a non-http scheme with unsupported-redirect-scheme", async () => {
+    for (const location of ["file:///etc/passwd", "ftp://example.com/x", "data:text/plain,hi"]) {
+      const calls: string[] = [];
+      globalThis.fetch = fetchDouble((input) => {
+        calls.push(String(input));
+        return Promise.resolve(redirect(location));
+      });
+      const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/", {}, 5000));
+      expect(err.code).toBe("unsupported-redirect-scheme");
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("throws redirect-limit after following the maximum chain", async () => {
+    const { MAX_WEB_REDIRECTS } = await import("../../src/web/http-utils.ts");
+    const calls: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      calls.push(String(input));
+      return Promise.resolve(redirect(`/hop-${calls.length}`));
+    });
+
+    const err = await securityErrorOf(() => fetchWithTimeout("https://public.example.test/start", {}, 5000));
+    expect(err.code).toBe("redirect-limit");
+    expect(err.message).toContain(`more than ${MAX_WEB_REDIRECTS}`);
+    expect(calls).toHaveLength(MAX_WEB_REDIRECTS + 1);
+  });
+
+  it("accepts a chain that ends exactly at the redirect limit", async () => {
+    const { MAX_WEB_REDIRECTS } = await import("../../src/web/http-utils.ts");
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(
+        calls <= MAX_WEB_REDIRECTS
+          ? redirect(`/hop-${calls}`)
+          : new Response("landed", { status: 200 }),
+      );
+    });
+
+    const response = await fetchWithTimeout("https://public.example.test/start", {}, 5000);
+    expect(response.status).toBe(200);
+    expect(calls).toBe(MAX_WEB_REDIRECTS + 1);
+  });
+
+  it("returns a redirect response that has no Location header", async () => {
+    globalThis.fetch = fetchDouble(() => Promise.resolve(new Response(null, { status: 302 })));
+    const response = await fetchWithTimeout("https://public.example.test/", {}, 5000);
+    expect(response.status).toBe(302);
+  });
+
+  it("drops credential headers across origins and keeps them same-origin", async () => {
+    const seen: RequestInit[] = [];
+    globalThis.fetch = fetchDouble((input, init = {}) => {
+      seen.push({
+        ...init,
+        headers: init.headers instanceof Headers
+          ? Object.fromEntries(init.headers.entries())
+          : { ...(init.headers as Record<string, string> | undefined) },
+      });
+      const url = String(input);
+      if (url.includes("same.example.test/a")) return Promise.resolve(redirect("/b"));
+      if (url.includes("same.example.test/b")) return Promise.resolve(redirect("https://cross.example.test/c"));
+      if (url.includes("cross.example.test/c")) return Promise.resolve(redirect("https://third.example.test/d"));
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    const headers = {
+      Authorization: "Bearer s3cret",
+      "proxy-authorization": "Basic abc",
+      Cookie: "session=1",
+      "X-Trace": "keep",
+    };
+    const options: RequestInit = { headers };
+    await fetchWithTimeout("https://same.example.test/a", options, 5000);
+
+    expect(seen[0]).toBeDefined();
+    expect(hasHeader(seen[0]!, "authorization")).toBe(true);
+    expect(hasHeader(seen[0]!, "cookie")).toBe(true);
+    // Same-origin hop still carries the credentials.
+    expect(hasHeader(seen[1]!, "authorization")).toBe(true);
+    expect(hasHeader(seen[1]!, "proxy-authorization")).toBe(true);
+    expect(hasHeader(seen[1]!, "cookie")).toBe(true);
+    // After the cross-origin hop all three are gone and stay gone.
+    for (const init of seen.slice(2)) {
+      expect(hasHeader(init, "authorization")).toBe(false);
+      expect(hasHeader(init, "proxy-authorization")).toBe(false);
+      expect(hasHeader(init, "cookie")).toBe(false);
+      expect(headerValue(init, "x-trace")).toBe("keep");
+    }
+    // The caller's headers object is not mutated.
+    expect(headers).toEqual({
+      Authorization: "Bearer s3cret",
+      "proxy-authorization": "Basic abc",
+      Cookie: "session=1",
+      "X-Trace": "keep",
+    });
+  });
+
+  it("rewrites method/body on 303 and 301/302 but preserves it on 307/308", async () => {
+    const table: Array<[number, string, string]> = [
+      [301, "POST", "GET"],
+      [302, "POST", "GET"],
+      [302, "PUT", "GET"],
+      [303, "POST", "GET"],
+      [307, "POST", "POST"],
+      [308, "POST", "POST"],
+    ];
+    for (const [status, method, expected] of table) {
+      const seen: RequestInit[] = [];
+      globalThis.fetch = fetchDouble((_input, init = {}) => {
+        seen.push(init);
+        return Promise.resolve(
+          seen.length === 1
+            ? redirect("/next", status)
+            : new Response("ok", { status: 200 }),
+        );
+      });
+      const headers = { "Content-Type": "application/json", "Content-Length": "7" };
+      const options: RequestInit = { method, body: "{\"a\":1}", headers };
+      await fetchWithTimeout("https://method.example.test/start", options, 5000);
+
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.method).toBe(expected);
+      if (expected === "GET") {
+        expect(seen[1]!.body).toBeNull();
+        expect(hasHeader(seen[1]!, "content-type")).toBe(false);
+        expect(hasHeader(seen[1]!, "content-length")).toBe(false);
+      } else {
+        expect(seen[1]!.body).toBe("{\"a\":1}");
+        expect(hasHeader(seen[1]!, "content-type")).toBe(true);
+      }
+      // Caller's options remain untouched.
+      expect(options.method).toBe(method);
+      expect(options.body).toBe("{\"a\":1}");
+      expect(headers["Content-Type"]).toBe("application/json");
+    }
+  });
+
+  it("rejects a non-replayable stream body on 307 without re-requesting", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(redirect("/next", 307));
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    });
+    const err = await securityErrorOf(() =>
+      fetchWithTimeout("https://stream.example.test/start", { method: "POST", body, duplex: "half" } as RequestInit, 5000),
+    );
+    expect(err.code).toBe("invalid-redirect");
+    expect(calls).toBe(1);
+  });
+
+  it("allows a 303 to downgrade a stream body to GET", async () => {
+    let calls = 0;
+    const seen: RequestInit[] = [];
+    globalThis.fetch = fetchDouble((_input, init = {}) => {
+      calls++;
+      seen.push(init);
+      return Promise.resolve(calls === 1 ? redirect("/next", 303) : new Response("ok", { status: 200 }));
+    });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1]));
+        controller.close();
+      },
+    });
+    const response = await fetchWithTimeout(
+      "https://stream303.example.test/start",
+      { method: "POST", body, duplex: "half" } as RequestInit,
+      5000,
+    );
+    expect(response.status).toBe(200);
+    expect(seen[1]!.method).toBe("GET");
+    expect(seen[1]!.body).toBeNull();
+  });
+
+  it("uses one abort signal for the whole redirect chain", async () => {
+    const signals: AbortSignal[] = [];
+    globalThis.fetch = fetchDouble((_input, init = {}) => {
+      signals.push(init.signal as AbortSignal);
+      return Promise.resolve(
+        signals.length < 3 ? redirect(`/hop-${signals.length}`) : new Response("ok", { status: 200 }),
+      );
+    });
+    await fetchWithTimeout("https://budget.example.test/start", {}, 60_000);
+    expect(signals).toHaveLength(3);
+    expect(signals[1]).toBe(signals[0]);
+    expect(signals[2]).toBe(signals[0]);
+    expect(signals[0]!.aborted).toBe(false);
+  });
+
+  it("discards each redirect response body before following", async () => {
+    const cancelled: number[] = [];
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      if (calls > 2) return Promise.resolve(new Response("ok", { status: 200 }));
+      let index = calls;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([index]));
+        },
+        cancel() {
+          cancelled.push(index);
+        },
+      });
+      return Promise.resolve(new Response(body, { status: 302, headers: { location: `/next-${calls}` } }));
+    });
+    await fetchWithTimeout("https://discard.example.test/start", {}, 5000);
+    expect(cancelled.sort()).toEqual([1, 2]);
+  });
+});
+
+describe("retry helpers treat security refusals as terminal", () => {
+  beforeEach(() => {
+    publicResolver();
+  });
+
+  it("fetchWithRetry does not retry a blocked initial URL", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    const { fetchWithRetry } = await import("../../src/web/http-utils.ts");
+    const err = await securityErrorOf(() =>
+      fetchWithRetry("http://127.0.0.1/secret", {}, 3, 1),
+    );
+    expect(err.code).toBe("blocked-url");
+    expect(calls).toBe(0);
+  });
+
+  it("fetchWithRetry does not retry a blocked redirect hop", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(redirect("http://[fc00::1]/private"));
+    });
+    const { fetchWithRetry } = await import("../../src/web/http-utils.ts");
+    const err = await securityErrorOf(() =>
+      fetchWithRetry("https://public.example.test/start", {}, 3, 1),
+    );
+    expect(err.code).toBe("blocked-url");
+    expect(calls).toBe(1);
+  });
+
+  it("fetchWithRetry does not retry redirect-limit", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(redirect(`/loop-${calls}`));
+    });
+    const { fetchWithRetry, MAX_WEB_REDIRECTS } = await import("../../src/web/http-utils.ts");
+    const err = await securityErrorOf(() => fetchWithRetry("https://loop.example.test/start", {}, 3, 1));
+    expect(err.code).toBe("redirect-limit");
+    expect(calls).toBe(MAX_WEB_REDIRECTS + 1);
+  });
+
+  it("fetchWithCloudflareRetry rethrows security errors instead of status 0", async () => {
+    let calls = 0;
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+    for (const url of ["http://localhost/", "ftp://example.test/", "not a url"]) {
+      await expect(fetchWithCloudflareRetry(url, {}, 5000)).rejects.toBeInstanceOf(WebRequestSecurityError);
+    }
+    expect(calls).toBe(0);
+
+    globalThis.fetch = fetchDouble(() => {
+      calls++;
+      return Promise.resolve(redirect("http://169.254.169.254/"));
+    });
+    const err = await securityErrorOf(() =>
+      fetchWithCloudflareRetry("https://public.example.test/", {}, 5000),
+    );
+    expect(err.code).toBe("blocked-url");
+    expect(calls).toBe(1);
+  });
+
+  it("fetchWithCloudflareRetry still maps ordinary network failures to status 0", async () => {
+    globalThis.fetch = fetchDouble(() => Promise.reject(new Error("socket closed")));
+    const response = await fetchWithCloudflareRetry("https://down.example.test/", {}, 5000);
+    expect(response.status).toBe(0);
   });
 });

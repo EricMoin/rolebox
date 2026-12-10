@@ -1,4 +1,9 @@
 import { createSubLogger } from "../logger.ts";
+import { WebRequestSecurityError, validateResolvedUrl, validateUrl } from "./ssrf-guard.ts";
+import type { WebRequestErrorCode } from "./ssrf-guard.ts";
+
+export { WebRequestSecurityError } from "./ssrf-guard.ts";
+export type { WebRequestErrorCode } from "./ssrf-guard.ts";
 
 const log = createSubLogger("web:http");
 
@@ -420,30 +425,166 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 
 // ── Fetch helpers ────────────────────────────────────────────────────────────
 
+/** Longest redirect chain accepted by the secure fetch primitive. */
+export const MAX_WEB_REDIRECTS = 5;
+
+/** Headers that authenticate a request: dropped on a cross-origin redirect hop. */
+const WEB_CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie"];
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/** The URL without userinfo, for error messages. */
+function safeUrlForDisplay(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "[invalid url]";
+  }
+}
+
+function isNonReplayableBody(body: RequestInit["body"]): boolean {
+  return typeof ReadableStream !== "undefined" && body instanceof ReadableStream;
+}
+
+/** Cancel a response body we are not going to consume (redirect hop). */
+async function discardResponseBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch (error) {
+    log.debug("Redirect response body cancel failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lowered = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowered) delete headers[key];
+  }
+}
+
+async function validateRequestUrl(url: string, code: WebRequestErrorCode, context?: string): Promise<void> {
+  const sync = validateUrl(url);
+  if (!sync.ok) {
+    throw new WebRequestSecurityError(
+      code,
+      context === undefined ? sync.error : `${context}: ${sync.error}`,
+    );
+  }
+  const resolved = await validateResolvedUrl(url);
+  if (!resolved.ok) {
+    throw new WebRequestSecurityError(
+      code,
+      context === undefined ? resolved.error : `${context}: ${resolved.error}`,
+    );
+  }
+}
+
 /**
  * Fetch a URL with an abort timeout, a per-origin politeness gate and a
  * default User-Agent.
  *
- * The gate spaces request *starts* to the same origin (see
- * {@link __configureHostPacing}) and always releases its slot; non-http(s) and
- * malformed URLs bypass it. A caller-supplied User-Agent always wins.
+ * This is the single secure HTTP primitive for local Node fetches: the URL is
+ * validated before any request is made and redirects are followed manually,
+ * re-validating every hop (protocol, host, private IP and DNS resolution) with
+ * a bounded chain length. The timeout is a single budget covering the whole
+ * redirect chain. Credential headers are dropped on cross-origin hops.
  *
  * @param url - Absolute request URL.
  * @param options - Standard RequestInit; `signal` is replaced by the timeout signal.
- * @param timeoutMs - Abort timeout in milliseconds.
- * @returns The fetch Response.
+ * @param timeoutMs - Total abort timeout in milliseconds across all hops.
+ * @returns The final fetch Response.
+ * @throws {WebRequestSecurityError} when a URL/hop is refused.
  */
 export async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
   timeoutMs = 15000,
 ): Promise<Response> {
-  await acquireHostSlot(url);
-  return fetch(url, {
-    ...options,
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: withDefaultUserAgent(options.headers),
-  });
+  await validateRequestUrl(url, "blocked-url");
+
+  let currentUrl = url;
+  let method = (options.method ?? "GET").toUpperCase();
+  let body = options.body ?? null;
+  const headers: Record<string, string> = { ...withDefaultUserAgent(options.headers) };
+  const signal = AbortSignal.timeout(timeoutMs);
+
+  for (let hop = 0; ; hop++) {
+    await acquireHostSlot(currentUrl);
+    const response = await fetch(currentUrl, {
+      ...options,
+      method,
+      body,
+      headers,
+      redirect: "manual",
+      signal,
+    });
+
+    if (!isRedirectStatus(response.status)) return response;
+
+    if (hop >= MAX_WEB_REDIRECTS) {
+      await discardResponseBody(response);
+      throw new WebRequestSecurityError(
+        "redirect-limit",
+        `too many redirects (more than ${MAX_WEB_REDIRECTS}) fetching ${safeUrlForDisplay(url)}`,
+      );
+    }
+
+    const location = response.headers.get("location");
+    if (location === null) return response;
+
+    let target: URL;
+    try {
+      target = new URL(location, currentUrl);
+    } catch {
+      await discardResponseBody(response);
+      throw new WebRequestSecurityError(
+        "invalid-redirect",
+        `redirect from ${safeUrlForDisplay(currentUrl)} has an invalid location`,
+      );
+    }
+    if (target.protocol !== "http:" && target.protocol !== "https:") {
+      await discardResponseBody(response);
+      throw new WebRequestSecurityError(
+        "unsupported-redirect-scheme",
+        `redirect from ${safeUrlForDisplay(currentUrl)} to unsupported scheme "${target.protocol.replace(/:$/, "")}"`,
+      );
+    }
+    await discardResponseBody(response);
+
+    const nextUrl = target.toString();
+    await validateRequestUrl(
+      nextUrl,
+      "blocked-url",
+      `redirect target ${safeUrlForDisplay(nextUrl)} blocked`,
+    );
+
+    let nextMethod = method;
+    let nextBody = body;
+    if (response.status === 303 || ((response.status === 301 || response.status === 302) && method !== "GET" && method !== "HEAD")) {
+      nextMethod = "GET";
+      nextBody = null;
+      deleteHeader(headers, "content-type");
+      deleteHeader(headers, "content-length");
+    } else if (isNonReplayableBody(body)) {
+      throw new WebRequestSecurityError(
+        "invalid-redirect",
+        `cannot replay a streaming request body across a redirect from ${safeUrlForDisplay(currentUrl)}`,
+      );
+    }
+
+    if (target.origin !== new URL(currentUrl).origin) {
+      for (const header of WEB_CREDENTIAL_HEADERS) deleteHeader(headers, header);
+    }
+
+    currentUrl = nextUrl;
+    method = nextMethod;
+    body = nextBody;
+  }
 }
 
 /**
@@ -477,6 +618,7 @@ export async function fetchWithRetry(
     try {
       response = await fetchWithTimeout(url, options, timeoutMs);
     } catch (error) {
+      if (error instanceof WebRequestSecurityError) throw error;
       lastError = error instanceof Error ? error : new Error(String(error));
       if (attempt === maxRetries) break;
       const delay = backoffDelayMs(attempt, baseDelayMs);
@@ -524,8 +666,10 @@ const CLOUDFLARE_RETRY_AFTER_MAX_MS = 5000;
  * Retry-After is present and resolves to <= 5s: that response is retried
  * exactly once.
  *
- * Never throws: a network-level failure is returned as the canonical network
+ * Never throws on a network failure: it is returned as the canonical network
  * error Response (status 0), so callers can always inspect `status`/`ok`.
+ * A {@link WebRequestSecurityError} is rethrown so callers can stop instead of
+ * treating a refused URL as a transient failure.
  *
  * @param url - Absolute request URL.
  * @param options - Standard RequestInit; `headers` are merged over the profile.
@@ -544,6 +688,7 @@ export async function fetchWithCloudflareRetry(
   try {
     response = await fetchWithTimeout(url, requestOptions, timeoutMs);
   } catch (error) {
+    if (error instanceof WebRequestSecurityError) throw error;
     log.debug(`Fetch failed for ${url}: ${error instanceof Error ? error.message : String(error)}`);
     return Response.error();
   }
@@ -559,6 +704,7 @@ export async function fetchWithCloudflareRetry(
   try {
     return await fetchWithTimeout(url, requestOptions, timeoutMs);
   } catch (error) {
+    if (error instanceof WebRequestSecurityError) throw error;
     log.debug(`Retry failed for ${url}: ${error instanceof Error ? error.message : String(error)}`);
     return response;
   }

@@ -2,6 +2,7 @@ import * as cheerio from "cheerio";
 import TurndownService from "turndown";
 import { gfm } from "turndown-plugin-gfm";
 import { createSubLogger } from "../logger.ts";
+import { truncateByBytes } from "./text-truncate.ts";
 
 const log = createSubLogger("web:html-md");
 
@@ -68,21 +69,21 @@ export function convertHtmlToMarkdown(html: string, url?: string): string {
       markdown = `> Source: ${url}\n\n${markdown}`;
     }
 
-    // Truncate if needed
-    if (Buffer.byteLength(markdown, "utf-8") > MAX_OUTPUT_BYTES) {
-      // Find a safe truncation point (don't cut mid-word)
-      const truncated = Buffer.from(markdown, "utf-8").subarray(0, MAX_OUTPUT_BYTES).toString("utf-8");
-      const lastNewline = truncated.lastIndexOf("\n");
-      markdown = (lastNewline > MAX_OUTPUT_BYTES * 0.8 ? truncated.slice(0, lastNewline) : truncated)
-        + "\n\n... (truncated to 30KB)";
-    }
-
-    return markdown;
+    // Truncate if needed, counting the marker against the byte budget.
+    return truncateByBytes(markdown, MAX_OUTPUT_BYTES, {
+      marker: "\n\n... (truncated to 30KB)",
+      boundary: "newline",
+      minBoundaryRatio: 0.8,
+    }).text;
   } catch (error) {
     log.warn("HTML-to-Markdown conversion failed", { url, error });
     // Fallback: strip HTML tags naively
     const stripped = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
     const result = url ? `> Source: ${url}\n\n${stripped}` : stripped;
-    return result.slice(0, MAX_OUTPUT_BYTES);
+    return truncateByBytes(result, MAX_OUTPUT_BYTES, {
+      marker: "\n\n... (truncated to 30KB)",
+      boundary: "newline",
+      minBoundaryRatio: 0.8,
+    }).text;
   }
 }

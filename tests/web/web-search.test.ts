@@ -1,7 +1,9 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { z } from "zod";
 import { __configureHostPacing } from "../../src/web/http-utils.ts";
 import type { CanonicalToolContext } from "../../src/platform/types.ts";
+import { __configureSsrfResolverForTests } from "../../src/web/ssrf-guard.ts";
+import { jinaBucket } from "../../src/web/jina.ts";
 
 // The per-origin pacing gate defaults to a 1000 ms gap (plus jitter) between
 // request starts to the same origin. This suite is offline and reuses the same
@@ -43,9 +45,20 @@ function ctx(): CanonicalToolContext {
 
 const originalFetch = globalThis.fetch;
 
+vi.doMock("../../src/web/browser-detect.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/web/browser-detect.ts")>()),
+  detectBrowserCapabilities: async () => ({ playwright: false, crawlee: false, checked: true }),
+}));
+
+beforeEach(() => {
+  __configureSsrfResolverForTests(async () => [{ address: "93.184.216.34", family: 4 }]);
+});
+
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  __configureSsrfResolverForTests(null);
   __configureHostPacing({ minIntervalMs: 0, jitterMs: 0 });
+  vi.restoreAllMocks();
 });
 
 function mockResponse(body: string, status = 200) {
@@ -745,3 +758,129 @@ Markdown Content: How to parse YAML with PyYAML.
   });
 });
 
+
+
+// -----------------------------------------------------------------------
+// M7/M8: bounded provider bodies, shared Jina budget, tolerant DDG parsing
+// -----------------------------------------------------------------------
+
+describe("web-search provider response bounds", () => {
+  function oversizedBody(): { response: Response; wasCancelled: () => boolean } {
+    let cancelled = false;
+    let sent = 0;
+    const chunk = new Uint8Array(1024 * 1024).fill(65);
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= 1000) {
+          controller.close();
+          return;
+        }
+        sent++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return {
+      response: new Response(stream, { status: 200, headers: { "content-type": "text/plain" } }),
+      wasCancelled: () => cancelled,
+    };
+  }
+
+  for (const source of ["jina", "duckduckgo", "wikipedia", "npm", "hackernews"] as const) {
+    it(`${source}: an oversized response yields no results without throwing`, async () => {
+      const responses: Array<ReturnType<typeof oversizedBody>> = [];
+      globalThis.fetch = fetchDouble(() => {
+        const next = oversizedBody();
+        responses.push(next);
+        return Promise.resolve(next.response);
+      });
+
+      const { createWebSearchTool } = await import("../../src/web/web-search.ts");
+      const tool = createWebSearchTool();
+      const result = await tool.execute(toolArgs(tool.args, {
+        query: "bounded-body",
+        source,
+        max_results: 3,
+      }), ctx());
+
+      expect(result).toContain("No Results Found");
+      expect(String(result).length).toBeLessThan(5_000);
+      expect(responses).toHaveLength(1);
+      expect(responses[0]!.wasCancelled()).toBe(true);
+    }, 30_000);
+  }
+});
+
+describe("web-search DDG hardening", () => {
+  it("skips a malformed uddg entry but returns the valid results", async () => {
+    const html = `<html><body>
+      <div class="result">
+        <h2><a href="//duckduckgo.com/l/?uddg=%E0%A4%A">Broken encoding</a></h2>
+        <a class="result__snippet">bad</a>
+      </div>
+      <div class="result">
+        <h2><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fgood.example%2Fpage">Good Result</a></h2>
+        <a class="result__snippet">valid snippet</a>
+      </div>
+      <div class="result">
+        <h2><a href="javascript:alert(1)">Hostile</a></h2>
+        <a class="result__snippet">bad</a>
+      </div>
+    </body></html>`;
+    globalThis.fetch = fetchDouble(() => Promise.resolve(new Response(html, { status: 200 })));
+
+    const { createWebSearchTool } = await import("../../src/web/web-search.ts");
+    const tool = createWebSearchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      query: "ddg",
+      source: "duckduckgo",
+      max_results: 5,
+    }), ctx());
+
+    expect(result).toContain("Good Result");
+    expect(result).toContain("https://good.example/page");
+    expect(result).toContain("via DuckDuckGo");
+    expect(result).not.toContain("Broken encoding");
+    expect(result).not.toContain("Hostile");
+    expect(result).not.toContain("javascript:");
+  });
+
+  it("returns No Results (not a throw) when every DDG entry has bad encoding", async () => {
+    const html = `<html><body>
+      <div class="result">
+        <h2><a href="//duckduckgo.com/l/?uddg=%E0%A4%A">Bad</a></h2>
+        <a class="result__snippet">x</a>
+      </div>
+    </body></html>`;
+    globalThis.fetch = fetchDouble(() => Promise.resolve(new Response(html, { status: 200 })));
+    const { createWebSearchTool } = await import("../../src/web/web-search.ts");
+    const tool = createWebSearchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      query: "bad-ddg",
+      source: "duckduckgo",
+    }), ctx());
+    expect(result).toContain("No Results Found");
+  });
+});
+
+describe("web-search shared Jina limiter", () => {
+  it("acquires a slot from the shared jina bucket before a Jina search", async () => {
+    const acquire = vi.spyOn(jinaBucket, "acquire");
+    const jinaText = "Title: Shared Slot\nURL Source: https://example.com/shared\nMarkdown Content: snippet";
+    globalThis.fetch = fetchDouble(() => Promise.resolve(new Response(jinaText, { status: 200 })));
+
+    const { createWebSearchTool } = await import("../../src/web/web-search.ts");
+    const tool = createWebSearchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      query: "shared",
+      source: "jina",
+      max_results: 3,
+    }), ctx());
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(result).toContain("Shared Slot");
+    expect(result).toContain("via Jina");
+  });
+});

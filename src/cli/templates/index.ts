@@ -10,7 +10,7 @@
  * @module
  */
 
-export type { TemplateType, TemplateFile, Template, InitConfig } from "./types.ts";
+export type { TemplateType, TemplateFile, TemplateRenderContext, Template, InitConfig } from "./types.ts";
 export { minimalTemplate } from "./minimal.ts";
 export { standardTemplate } from "./standard.ts";
 export { subagentsTemplate } from "./subagents.ts";

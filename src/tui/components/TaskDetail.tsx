@@ -12,7 +12,7 @@
 /** @jsxImportSource @opentui/solid */
 import { Show } from "solid-js";
 import type { ThemeColors } from "../helpers.ts";
-import type { TaskSnapshot, TaskDetail } from "../../cli/commands/monitor/monitor-reader.ts";
+import type { TaskSnapshot, TaskDetail } from "../../platform/state/types.ts";
 import {
   rgbaToCSS, BOLD, DIM, DIM_ITALIC,
   G_RUNNING, G_PENDING, G_ERROR, G_DONE, G_CANCEL, G_TIMEOUT, G_STALLED,

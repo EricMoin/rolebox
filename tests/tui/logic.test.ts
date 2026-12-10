@@ -28,7 +28,7 @@ import type {
   EngineGraphSnapshot,
   DispatchSummary,
   ConcurrencyStatus,
-} from "../../src/cli/commands/monitor/monitor-reader-types.ts";
+} from "../../src/platform/state/types.ts";
 import { formatDuration, barSegments, truncate, engineNodeGlyph } from "../../src/tui/helpers.ts";
 
 // ── Helpers ─────────────────────────────────────────────────────────────
@@ -176,7 +176,7 @@ describe("computeHealth", () => {
     ).toBe("NO_STATE");
   });
 
-  it("returns STALE when phase is error", () => {
+  it("returns ERROR when phase is error", () => {
     expect(
       computeHealth({
         phase: "error",
@@ -186,10 +186,10 @@ describe("computeHealth", () => {
         sessionScope: new Set(["sess-1"]),
         currentSessionId: "sess-1",
       }),
-    ).toBe("STALE");
+    ).toBe("ERROR");
   });
 
-  it("returns STALE when consecutiveFailures > 0", () => {
+  it("returns STALE when consecutiveFailures > 0 and a last snapshot exists", () => {
     expect(
       computeHealth({
         phase: "ready",
@@ -200,6 +200,78 @@ describe("computeHealth", () => {
         currentSessionId: "sess-1",
       }),
     ).toBe("STALE");
+  });
+
+  it("returns ERROR when consecutiveFailures > 0 and no snapshot exists", () => {
+    expect(
+      computeHealth({
+        phase: "ready",
+        stateDirPresent: true,
+        consecutiveFailures: 2,
+        snapshot: null,
+        sessionScope: new Set(["sess-1"]),
+        currentSessionId: "sess-1",
+      }),
+    ).toBe("ERROR");
+  });
+
+  it("returns ERROR for a live dispatch error before the next snapshot", () => {
+    expect(
+      computeHealth({
+        phase: "ready",
+        stateDirPresent: true,
+        consecutiveFailures: 0,
+        snapshot: makeSnapshot(),
+        sessionScope: new Set(["sess-1"]),
+        currentSessionId: "sess-1",
+        liveError: true,
+      }),
+    ).toBe("ERROR");
+  });
+
+  it("returns ERROR when a scoped task exceeded fetch failures", () => {
+    expect(
+      computeHealth({
+        phase: "ready",
+        stateDirPresent: true,
+        consecutiveFailures: 0,
+        snapshot: makeSnapshot({
+          tasks: [makeTask({ id: "t1", status: "running", sessionId: "sess-1", consecutiveFetchFailures: 2 })],
+        }),
+        sessionScope: new Set(["sess-1"]),
+        currentSessionId: "sess-1",
+      }),
+    ).toBe("ERROR");
+  });
+
+  it("does not count another session's error", () => {
+    expect(
+      computeHealth({
+        phase: "ready",
+        stateDirPresent: true,
+        consecutiveFailures: 0,
+        snapshot: makeSnapshot({
+          tasks: [makeTask({ id: "t1", status: "error", sessionId: "sess-other" })],
+        }),
+        sessionScope: new Set(["sess-1"]),
+        currentSessionId: "sess-1",
+      }),
+    ).toBe("IDLE");
+  });
+
+  it("returns ACTIVE for an awaiting_approval task in scope", () => {
+    expect(
+      computeHealth({
+        phase: "ready",
+        stateDirPresent: true,
+        consecutiveFailures: 0,
+        snapshot: makeSnapshot({
+          tasks: [makeTask({ id: "t1", status: "awaiting_approval", sessionId: "sess-1" })],
+        }),
+        sessionScope: new Set(["sess-1"]),
+        currentSessionId: "sess-1",
+      }),
+    ).toBe("ACTIVE");
   });
 
   it("returns IDLE when snapshot is null and phase is ready", () => {
@@ -273,7 +345,7 @@ describe("computeHealth", () => {
     ).toBe("ERROR");
   });
 
-  it("returns ACTIVE when concurrency active > 0", () => {
+  it("ignores global concurrency counters that are not session-scoped", () => {
     expect(
       computeHealth({
         phase: "ready",
@@ -283,10 +355,10 @@ describe("computeHealth", () => {
         sessionScope: new Set(["sess-1"]),
         currentSessionId: "sess-1",
       }),
-    ).toBe("ACTIVE");
+    ).toBe("IDLE");
   });
 
-  it("returns ACTIVE when dispatchSummary has pending tasks", () => {
+  it("ignores a global dispatchSummary with no scoped task rows", () => {
     expect(
       computeHealth({
         phase: "ready",
@@ -296,7 +368,7 @@ describe("computeHealth", () => {
         sessionScope: new Set(["sess-1"]),
         currentSessionId: "sess-1",
       }),
-    ).toBe("ACTIVE");
+    ).toBe("IDLE");
   });
 
   it("returns ACTIVE when active functions are present", () => {
@@ -486,6 +558,52 @@ describe("computeFilteredActivity", () => {
     });
     expect(result.fns).toHaveLength(1);
     expect(result.fns[0].name).toBe("AlphaFn");
+  });
+
+  it("filters tasks by session id and status", () => {
+    const tasks: TaskSnapshot[] = [
+      makeTask({ id: "t1", status: "running", sessionId: "sess-1", startedAt: "2024-01-01T00:00:01Z" }),
+      makeTask({ id: "t2", status: "error", sessionId: "sess-1", startedAt: "2024-01-01T00:00:02Z" }),
+      makeTask({ id: "t3", status: "running", sessionId: "sess-2", startedAt: "2024-01-01T00:00:03Z" }),
+    ];
+    const bySession = computeFilteredActivity({
+      snapshot: makeSnapshot({ tasks }),
+      stateDirPresent: true,
+      sessionScope: new Set(["sess-1", "sess-2"]),
+      currentSessionId: "sess-1",
+      filterText: "",
+      filterSessionId: "sess-2",
+    });
+    expect(bySession.tasks.map(task => task.id)).toEqual(["t3"]);
+
+    const byStatus = computeFilteredActivity({
+      snapshot: makeSnapshot({ tasks }),
+      stateDirPresent: true,
+      sessionScope: new Set(["sess-1", "sess-2"]),
+      currentSessionId: "sess-1",
+      filterText: "",
+      activeStatuses: ["error"],
+    });
+    expect(byStatus.tasks.map(task => task.id)).toEqual(["t2"]);
+  });
+
+  it("applies the session filter to functions, graphs and loops", () => {
+    const result = computeFilteredActivity({
+      snapshot: makeSnapshot({
+        activeFunctions: [makeFn({ sessionId: "sess-1" }), makeFn({ sessionId: "sess-2", name: "fn2" })],
+        tasks: [],
+        loops: [makeLoop({ originSessionId: "sess-1" }), makeLoop({ originSessionId: "sess-2" })],
+        graphSessions: [makeGraph({ sessionId: "sess-1" }), makeGraph({ sessionId: "sess-2" })],
+      }),
+      stateDirPresent: true,
+      sessionScope: new Set(["sess-1", "sess-2"]),
+      currentSessionId: "sess-1",
+      filterText: "",
+      filterSessionId: "sess-2",
+    });
+    expect(result.fns.map(fn => fn.sessionId)).toEqual(["sess-2"]);
+    expect(result.loops.map(loop => loop.originSessionId)).toEqual(["sess-2"]);
+    expect(result.graphs.map(graph => graph.sessionId)).toEqual(["sess-2"]);
   });
 
   it("sorts functions by agentId presence (with agentId first)", () => {

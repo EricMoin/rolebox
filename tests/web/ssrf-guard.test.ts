@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, afterEach, vi } from "vitest";
 import type { Result } from "../../src/utils/result.ts";
 
 /** Narrow a rejected verdict to its reason — fails loudly if the URL was accepted. */
@@ -314,5 +314,204 @@ describe("validateUrl", () => {
   it("rejects garbage input", () => {
     const result = validateUrl("not-a-url-at-all!!!");
     expect(result.ok).toBe(false);
+  });
+});
+
+
+// =======================================================================
+// Full private/reserved range coverage (H1)
+// =======================================================================
+
+describe("validateUrl private and special ranges", () => {
+  let validateUrl: (url: string) => Result<void, string>;
+
+  beforeAll(async () => {
+    const mod = await import("../../src/web/ssrf-guard.ts");
+    validateUrl = mod.validateUrl;
+  });
+
+  const blockedIpv4: Array<[string, string]> = [
+    ["0.0.0.1", "0/8"],
+    ["100.64.0.1", "CGNAT lower edge"],
+    ["100.127.255.255", "CGNAT upper edge"],
+    ["192.0.0.8", "IETF protocol assignments"],
+    ["192.0.2.1", "TEST-NET-1"],
+    ["192.88.99.1", "6to4 relay"],
+    ["198.18.0.1", "benchmark lower edge"],
+    ["198.19.255.255", "benchmark upper edge"],
+    ["198.51.100.7", "TEST-NET-2"],
+    ["203.0.113.9", "TEST-NET-3"],
+    ["224.0.0.1", "multicast"],
+    ["239.255.255.255", "multicast upper edge"],
+    ["240.0.0.1", "reserved"],
+    ["255.255.255.255", "broadcast"],
+  ];
+
+  for (const [ip, label] of blockedIpv4) {
+    it(`blocks IPv4 ${ip} (${label})`, () => {
+      const result = validateUrl(`http://${ip}/path`);
+      expect(result.ok, `${ip} must be rejected`).toBe(false);
+    });
+  }
+
+  it("keeps public addresses adjacent to every blocked IPv4 range", () => {
+    for (const ip of [
+      "100.63.255.255",
+      "100.128.0.1",
+      "192.0.1.1",
+      "192.0.3.1",
+      "198.17.255.255",
+      "198.20.0.1",
+      "198.51.99.255",
+      "198.51.101.1",
+      "203.0.112.1",
+      "203.0.114.1",
+      "223.255.255.255",
+      "172.15.255.255",
+      "172.32.0.0",
+      "169.253.255.255",
+      "169.255.0.0",
+    ]) {
+      expect(validateUrl(`http://${ip}/`).ok, `${ip} must stay public`).toBe(true);
+    }
+  });
+
+  it("normalizes alternate IPv4 notations before the range check", () => {
+    // The URL parser canonicalizes each decimal/octal/hex spelling to 127.0.0.1.
+    for (const raw of ["http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/"]) {
+      expect(validateUrl(raw).ok, `${raw} must be blocked as loopback`).toBe(false);
+    }
+  });
+
+  const blockedIpv6: Array<[string, string]> = [
+    ["[::]", "unspecified"],
+    ["[::1]", "loopback"],
+    ["[::7f00:1]", "IPv4-compatible loopback"],
+    ["[::ffff:127.0.0.1]", "IPv4-mapped loopback"],
+    ["[::ffff:10.0.0.1]", "IPv4-mapped private"],
+    ["[64:ff9b::7f00:1]", "NAT64"],
+    ["[64:ff9b::808:808]", "NAT64 public embedded is still refused"],
+    ["[100::1]", "discard-only"],
+    ["[2001:db8::1]", "documentation"],
+    ["[2001::1]", "Teredo"],
+    ["[2001:10::1]", "ORCHID"],
+    ["[fc00::1]", "ULA lower edge"],
+    ["[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]", "ULA upper edge"],
+    ["[fe80::1]", "link-local lower edge"],
+    ["[febf::1]", "link-local upper edge"],
+    ["[fec0::1]", "site-local"],
+    ["[ff02::1]", "multicast"],
+  ];
+
+  for (const [host, label] of blockedIpv6) {
+    it(`blocks IPv6 ${host} (${label})`, () => {
+      expect(validateUrl(`http://${host}/`).ok, `${host} must be rejected`).toBe(false);
+    });
+  }
+
+  it("allows public IPv6 and public IPv4-mapped addresses", () => {
+    for (const host of [
+      "[2001:4860:4860::8888]",
+      "[2606:4700:4700::1111]",
+      "[::ffff:8.8.8.8]",
+    ]) {
+      expect(validateUrl(`https://${host}/page`).ok, `${host} must stay public`).toBe(true);
+    }
+  });
+
+  it("rejects malformed IPv6 rather than treating it as a hostname", () => {
+    for (const raw of [
+      "http://[fc00::1/",
+      "http://[::::1]/",
+      "http://[1:2:3:4:5:6:7:8:9]/",
+      "http://[fe80::1%25eth0]/",
+    ]) {
+      expect(validateUrl(raw).ok, `${raw} must be rejected`).toBe(false);
+    }
+  });
+
+  it("judges the parsed host, not userinfo or a lookalike", () => {
+    expect(validateUrl("http://example.com@127.0.0.1/").ok).toBe(false);
+    expect(validateUrl("http://127.0.0.1@example.com/").ok).toBe(true);
+    expect(validateUrl("http://sub.local.EXAMPLE/").ok).toBe(true);
+    expect(validateUrl("http://SOMETHING.LOCAL/").ok).toBe(false);
+  });
+});
+
+describe("validateResolvedUrl DNS preflight", () => {
+  let mod: typeof import("../../src/web/ssrf-guard.ts");
+
+  beforeAll(async () => {
+    mod = await import("../../src/web/ssrf-guard.ts");
+  });
+
+  afterEach(() => {
+    mod.__configureSsrfResolverForTests(null);
+  });
+
+  it("rejects a hostname when any resolved address is private", async () => {
+    mod.__configureSsrfResolverForTests(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "127.0.0.1", family: 4 },
+    ]);
+    const result = await mod.validateResolvedUrl("https://mixed.example.test/");
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/resolves to a private|link-local/);
+  });
+
+  it("rejects a hostname resolving only to IPv6 ULA or link-local", async () => {
+    mod.__configureSsrfResolverForTests(async () => [{ address: "fd00::1", family: 6 }]);
+    expect((await mod.validateResolvedUrl("https://v6private.example.test/")).ok).toBe(false);
+
+    mod.__configureSsrfResolverForTests(async () => [{ address: "fe80::1", family: 6 }]);
+    expect((await mod.validateResolvedUrl("https://v6ll.example.test/")).ok).toBe(false);
+  });
+
+  it("accepts a hostname whose every address is public", async () => {
+    mod.__configureSsrfResolverForTests(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+    ]);
+    expect((await mod.validateResolvedUrl("https://public.example.test/")).ok).toBe(true);
+  });
+
+  it("skips DNS for IP literals and for an already-rejected URL", async () => {
+    const resolver = vi.fn(async () => [{ address: "127.0.0.1", family: 4 }]);
+    mod.__configureSsrfResolverForTests(resolver);
+
+    expect((await mod.validateResolvedUrl("http://93.184.216.34/")).ok).toBe(true);
+    expect((await mod.validateResolvedUrl("http://[2606:4700:4700::1111]/")).ok).toBe(true);
+    expect((await mod.validateResolvedUrl("http://127.0.0.1/")).ok).toBe(false);
+    expect((await mod.validateResolvedUrl("ftp://example.test/")).ok).toBe(false);
+    expect(resolver).not.toHaveBeenCalled();
+  });
+
+  it("passes the parsed hostname to the resolver", async () => {
+    const resolver = vi.fn(async (_hostname: string) => [{ address: "93.184.216.34", family: 4 }]);
+    mod.__configureSsrfResolverForTests(resolver);
+    await mod.validateResolvedUrl("https://MiXeD.Example.TEST:8443/a");
+    expect(resolver).toHaveBeenCalledWith("mixed.example.test");
+  });
+
+  it("fails open only when DNS resolution itself errors", async () => {
+    mod.__configureSsrfResolverForTests(async () => {
+      throw new Error("SERVFAIL");
+    });
+    expect((await mod.validateResolvedUrl("https://offline.example.test/")).ok).toBe(true);
+  });
+
+  it("still rejects the literal ranges locally when the resolver throws", async () => {
+    mod.__configureSsrfResolverForTests(async () => {
+      throw new Error("SERVFAIL");
+    });
+    expect((await mod.validateResolvedUrl("http://[fc00::1]/")).ok).toBe(false);
+    expect((await mod.validateResolvedUrl("http://169.254.169.254/")).ok).toBe(false);
+  });
+
+  it("ignores malformed resolver entries without crashing", async () => {
+    mod.__configureSsrfResolverForTests(async () =>
+      [null, { address: 42, family: 4 }, { address: "93.184.216.34", family: 4 }] as never,
+    );
+    expect((await mod.validateResolvedUrl("https://weird.example.test/")).ok).toBe(true);
   });
 });

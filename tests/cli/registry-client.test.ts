@@ -1,9 +1,19 @@
+import { EventEmitter } from "node:events";
 import { spawnProcess } from "../../scripts/node-process.ts";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, symlinkSync, readdirSync, chmodSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { inspect } from "node:util";
 import { hasTar } from "../helpers/tar.ts";
+
+const RAW_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]/;
+
+function visibleErrorText(error: unknown): string {
+  const inspected = inspect(error, { depth: 20, breakLength: Infinity, maxStringLength: Infinity });
+  const stack = error instanceof Error ? String(error.stack ?? "") : "";
+  return `${inspected}\n${stack}`;
+}
 
 function setMockDataDir(dir: string) {
   process.env.XDG_DATA_HOME = dir;
@@ -1349,5 +1359,465 @@ describe("escapeForDisplay", () => {
     expect(escapeForDisplay("1.0.0\n✓ Installed evil@9.9.9")).toBe("1.0.0\\x0A✓ Installed evil@9.9.9");
     expect(escapeForDisplay("x\u001b]0;title\u0007")).toBe("x\\x1B]0;title\\x07");
     expect(escapeForDisplay("plain-1.0.0")).toBe("plain-1.0.0");
+  });
+});
+
+
+// ── M7: response/tar resource lifecycle ─────────────────────────────
+
+describe("downloadRole archive bounds and tar isolation", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  interface SpawnCapture {
+    command: string;
+    args: string[];
+    options: Record<string, unknown> | undefined;
+  }
+
+  function fakeTar(options: {
+    code?: number;
+    stderr?: string;
+    createRole?: (extractDir: string) => void;
+    capture?: SpawnCapture[];
+  }) {
+    const capture = options.capture ?? [];
+    const spawn = (command: string, args: string[], spawnOptions?: Record<string, unknown>) => {
+      capture.push({ command, args: [...args], options: spawnOptions });
+      const proc = new EventEmitter() as EventEmitter & {
+        stderr: { on: (event: string, cb: (chunk: unknown) => void) => unknown };
+        kill: ReturnType<typeof vi.fn>;
+      };
+      const listeners: Array<(chunk: unknown) => void> = [];
+      proc.stderr = {
+        on(event, cb) {
+          if (event === "data") listeners.push(cb);
+          return proc.stderr;
+        },
+      };
+      proc.kill = vi.fn();
+      queueMicrotask(() => {
+        try {
+          if (options.createRole) {
+            const cIndex = args.indexOf("-C");
+            const extractDir = cIndex >= 0 ? args[cIndex + 1]! : "";
+            options.createRole(extractDir);
+          }
+          if (options.stderr) {
+            for (const listener of listeners) listener(Buffer.from(options.stderr));
+          }
+          proc.emit("close", options.code ?? 0);
+        } catch (error) {
+          proc.emit("error", error);
+        }
+      });
+      return proc;
+    };
+    const spawnSyncCalls: Array<{ command: string; args: string[]; options?: unknown }> = [];
+    const spawnSync = (command: string, args: string[], spawnOpts?: unknown) => {
+      spawnSyncCalls.push({ command, args, options: spawnOpts });
+      return { status: 0, error: undefined };
+    };
+    return {
+      deps: { spawn: spawn as any, spawnSync: spawnSync as any },
+      capture,
+      spawnSyncCalls,
+    };
+  }
+
+  function createRoleTree(roleId = "code-reviewer") {
+    return (extractDir: string) => {
+      const dir = join(extractDir, "roles", roleId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "role.yaml"), `name: ${roleId}\n`, "utf-8");
+    };
+  }
+
+  function chunkStream(lengths: number[]): { stream: ReadableStream<Uint8Array>; cancelled: () => boolean } {
+    const remaining = [...lengths];
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const length = remaining.shift();
+        if (length === undefined) controller.close();
+        else controller.enqueue(new Uint8Array(length).fill(65));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, cancelled: () => cancelled };
+  }
+
+  it("uses ignore/ignore/pipe for tar and keeps successful stderr off the terminal", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const tar = fakeTar({
+      stderr: "tar: harmless warning that must not hit the terminal\n",
+      createRole: createRoleTree(),
+    });
+    globalThis.fetch = vi.fn(() => Promise.resolve(new Response("archive-bytes", { status: 200 })));
+
+    const logs: string[] = [];
+    const warns: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.join(" ")); });
+    vi.spyOn(console, "warn").mockImplementation((...args) => { warns.push(args.join(" ")); });
+
+    const result = await downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+    );
+    try {
+      expect(existsSync(join(result, "role.yaml"))).toBe(true);
+      expect(tar.capture).toHaveLength(1);
+      expect(tar.capture[0]!.command).toBe("tar");
+      expect(tar.capture[0]!.options?.stdio).toEqual(["ignore", "ignore", "pipe"]);
+      expect(tar.capture[0]!.options?.stdio).not.toBe("inherit");
+      expect(tar.spawnSyncCalls).toHaveLength(1);
+      expect(tar.spawnSyncCalls[0]!.options).toMatchObject({ stdio: "ignore" });
+      expect(logs.join("\n")).not.toContain("harmless warning");
+      expect(warns.join("\n")).not.toContain("harmless warning");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      rmSync(result, { recursive: true, force: true });
+    }
+  });
+
+  it("captures and escapes tar stderr in the extraction error", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const hostileStderr = "tar: \u001b[31mboom\u001b[0m\nsecond line " + "A".repeat(10_000);
+    const tar = fakeTar({ code: 2, stderr: hostileStderr });
+
+    globalThis.fetch = vi.fn(() => Promise.resolve(new Response("archive-bytes", { status: 200 })));
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((...args) => { logs.push(args.join(" ")); });
+    vi.spyOn(console, "warn").mockImplementation((...args) => { logs.push(args.join(" ")); });
+
+    const err = await downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+    ).catch((e: Error) => e);
+
+    const message = (err as Error).message;
+    expect(message).toContain("extraction failed");
+    expect(message).toContain("tar exited with code 2");
+    expect(message).toContain("tar: \\x1B[31mboom");
+    expect(message).toContain("\\x0Asecond line");
+    expect(message).not.toContain("\u001b");
+    expect(message).not.toContain("\n");
+    // Bounded diagnostic: 8 KiB of stderr plus a truncation marker, not 10 KB.
+    expect(message.length).toBeLessThan(9_000);
+    expect(message).toContain("...");
+    expect(logs.join("\n")).not.toContain("boom");
+    expect(tar.capture[0]!.options?.stdio).toEqual(["ignore", "ignore", "pipe"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears the download timer when a bodyless response is rejected as truncated", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const response = {
+      status: 200,
+      ok: true,
+      headers: { get: (name: string) => (name.toLowerCase() === "content-length" ? "10" : null) },
+      body: null,
+      arrayBuffer: () => Promise.reject(new Error("must not be called")),
+    };
+    globalThis.fetch = vi.fn(() => Promise.resolve(response as unknown as Response));
+    const tar = fakeTar({ createRole: createRoleTree() });
+
+    await expect(downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+      { timeoutMs: 60_000 },
+    )).rejects.toThrow(/truncated download.*expected 10 bytes.*received 0/);
+
+    expect(tar.capture).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects an oversize streamed archive, cancels the stream and clears the timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const { stream, cancelled } = chunkStream([4, 4, 4, 4]);
+    globalThis.fetch = vi.fn(() => Promise.resolve(new Response(stream, { status: 200 })));
+    const tar = fakeTar({ createRole: createRoleTree() });
+
+    const err = await downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+      { maxBytes: 8, timeoutMs: 60_000 },
+    ).catch((e: Error) => e);
+
+    expect((err as Error).message).toMatch(/archive is larger than the 8-byte limit/);
+    expect((err as Error).message).toMatch(/received 12 bytes/);
+    expect(cancelled()).toBe(true);
+    expect(tar.capture).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("refuses a declared archive Content-Length above the cap before extraction", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(new Response("small", {
+        status: 200,
+        headers: { "content-length": "1000" },
+      })),
+    );
+    const tar = fakeTar({ createRole: createRoleTree() });
+
+    await expect(downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+      { maxBytes: 100 },
+    )).rejects.toThrow(/archive is larger than the 100-byte limit \(Content-Length: 1000\)/);
+    expect(tar.capture).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("maps a stalled body abort to the timeout error and clears resources", async () => {
+    globalThis.fetch = vi.fn((_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener("abort", () => {
+            controller.error(new DOMException("Aborted", "AbortError"));
+          });
+        },
+        pull() {
+          return new Promise<void>(() => {});
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200 }));
+    });
+    const tar = fakeTar({ createRole: createRoleTree() });
+
+    await expect(downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+      { timeoutMs: 40, maxRetries: 0 },
+    )).rejects.toThrow(/timed out downloading role "code-reviewer"/);
+    expect(tar.capture).toHaveLength(0);
+  });
+
+  it("refuses an archive that extracts beyond the extracted-size limit", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const tar = fakeTar({
+      createRole: (extractDir) => {
+        const dir = join(extractDir, "roles", "code-reviewer");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "role.yaml"), "x".repeat(200), "utf-8");
+      },
+    });
+    globalThis.fetch = vi.fn(() => Promise.resolve(new Response("archive", { status: 200 })));
+
+    await expect(downloadRole(
+      { name: "community", url: "https://github.com/example/myrepo" },
+      "code-reviewer",
+      "1.0.0",
+      undefined,
+      tar.deps,
+      { maxExtractedBytes: 20 },
+    )).rejects.toThrow(/expands beyond the 20-byte extraction limit/);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+
+describe("registry-client display safety (H4)", () => {
+  it("wraps parse failures with a display-safe cause chain and fetches nothing", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-parse-"));
+    setMockDataDir(tmpDir);
+    const fetchSpy = vi.fn(() => Promise.resolve(new Response(validYaml, { status: 200 })));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      const hostileUrl = "https://user:EXAMPLE_SECRET@example.com/a/../b\u001b[31m\u2028";
+      const error = await fetchRegistryManifest(
+        { name: "plain", url: hostileUrl },
+        undefined,
+        { noCache: true },
+      ).catch((e: Error) => e) as Error;
+      const text = visibleErrorText(error);
+      expect(RAW_CONTROL_RE.test(text)).toBe(false);
+      expect(text).not.toContain("EXAMPLE_SECRET");
+      expect(text).toContain("invalid registry URL");
+      expect(text).toContain("***@example.com");
+      expect(text).toContain("contains a '.' or '..' segment");
+      expect(error.cause).toBeInstanceOf(Error);
+      expect(RAW_CONTROL_RE.test(visibleErrorText(error.cause))).toBe(false);
+      expect(visibleErrorText(error.cause)).not.toContain("EXAMPLE_SECRET");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("redacts unparseable registry URLs in parse failures and the full cause chain", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-parse-malformed-"));
+    setMockDataDir(tmpDir);
+    const fetchSpy = vi.fn(() => Promise.resolve(new Response(validYaml, { status: 200 })));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      for (const hostileUrl of [
+        "https://EXAMPLE_USER:EXAMPLE_SECRET@exa mple.com/a",
+        "https://EXAMPLE_USER:EXAMPLE_SECRET@[bad]/a\u001b\u2028",
+      ]) {
+        const error = await fetchRegistryManifest(
+          { name: "plain", url: hostileUrl },
+          undefined,
+          { noCache: true },
+        ).catch((e: Error) => e) as Error;
+        const text = visibleErrorText(error);
+        expect(RAW_CONTROL_RE.test(text), hostileUrl).toBe(false);
+        expect(text, hostileUrl).not.toContain("EXAMPLE_USER");
+        expect(text, hostileUrl).not.toContain("EXAMPLE_SECRET");
+        expect(text, hostileUrl).toContain("invalid registry URL");
+        expect(text, hostileUrl).toContain("***@");
+        expect(error.cause, hostileUrl).toBeInstanceOf(Error);
+        const causeText = visibleErrorText(error.cause);
+        expect(RAW_CONTROL_RE.test(causeText), hostileUrl).toBe(false);
+        expect(causeText, hostileUrl).not.toContain("EXAMPLE_USER");
+        expect(causeText, hostileUrl).not.toContain("EXAMPLE_SECRET");
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("escapes registry names and redacts URLs in 404 errors", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-404-"));
+    setMockDataDir(tmpDir);
+    capturingFetch(() => new Response("nope", { status: 404 }));
+    const err = await fetchRegistryManifest(
+      {
+        name: "evil\u001b[31m",
+        url: "https://user:s3cret@roles.example.com/acme/registry.yaml",
+      },
+      undefined,
+      { noCache: true },
+    ).catch((e: Error) => e);
+    const message = (err as Error).message;
+    expect(message).not.toContain("s3cret");
+    expect(message).not.toContain("\u001b");
+    expect(message).toContain("evil\\x1B[31m");
+    expect(message).toContain("***@roles.example.com");
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("escapes invalid redirect locations and redacts the source URL", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-redirect-"));
+    setMockDataDir(tmpDir);
+    capturingFetch(() =>
+      new Response(null, {
+        status: 302,
+        headers: { location: "http://[\u001b[31m\n" },
+      }),
+    );
+    const err = await fetchRegistryManifest(
+      {
+        name: "plain",
+        url: "https://user:s3cret@roles.example.com/acme/registry.yaml",
+      },
+      undefined,
+      { noCache: true },
+    ).catch((e: Error) => e);
+    const message = (err as Error).message;
+    expect(message).not.toContain("s3cret");
+    expect(message).not.toContain("\u001b");
+    expect(message).toMatch(/redirected to an invalid location/);
+    expect(message).toContain("***@roles.example.com");
+    expect(message).toContain("\\x1B");
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("reports unsupported redirect schemes without echoing credentials", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-scheme-"));
+    setMockDataDir(tmpDir);
+    capturingFetch(() =>
+      new Response(null, { status: 302, headers: { location: "file:///etc/passwd" } }),
+    );
+    const err = await fetchRegistryManifest(
+      {
+        name: "plain",
+        url: "https://user:s3cret@roles.example.com/acme/registry.yaml",
+      },
+      undefined,
+      { noCache: true },
+    ).catch((e: Error) => e);
+    const message = (err as Error).message;
+    expect(message).toContain("unsupported scheme");
+    expect(message).not.toContain("s3cret");
+    expect(message).toContain("***@roles.example.com");
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("escapes the registry name and parser error for invalid manifests", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-yaml-"));
+    setMockDataDir(tmpDir);
+    capturingFetch(() => new Response("roles: [unterminated\n", { status: 200 }));
+    const err = await fetchRegistryManifest(
+      { name: "evil\u0007name", url: "https://roles.example.com/acme/registry.yaml" },
+      undefined,
+      { noCache: true },
+    ).catch((e: Error) => e);
+    const message = (err as Error).message;
+    expect(message).not.toContain("\u0007");
+    expect(message).toContain("evil\\x07name");
+    expect(message).toMatch(/invalid registry\.yaml/);
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("escapes registry names in download URL errors and caps redirect loops", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "rolebox-h4-loop-"));
+    setMockDataDir(tmpDir);
+    let calls = 0;
+    capturingFetch(() => {
+      calls++;
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://user:s3cret@roles.example.com/acme/registry.yaml" },
+      });
+    });
+    const err = await fetchRegistryManifest(
+      {
+        name: "plain",
+        url: "https://roles.example.com/acme/registry.yaml",
+      },
+      undefined,
+      { noCache: true },
+    ).catch((e: Error) => e);
+    expect(calls).toBeGreaterThan(2);
+    expect((err as Error).message).toMatch(/too many redirects/);
+    expect((err as Error).message).not.toContain("s3cret");
+    expect((err as Error).message).not.toContain("user:");
+    expect((err as Error).message).toContain("roles.example.com/acme/registry.yaml");
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("escapes registry and role names in download failures", async () => {
+    setMockDataDir(mkdtempSync(join(tmpdir(), "rolebox-h4-dl-")));
+    globalThis.fetch = vi.fn(() => Promise.resolve(new Response("missing", { status: 404 })));
+    await expect(downloadRole(
+      { name: "reg\u001b[31m", url: "https://github.com/example/myrepo" },
+      "role\u0007",
+      "1.0.0",
+    )).rejects.toThrow(/role "role\\x07" not found in registry "reg\\x1B\[31m"/);
   });
 });
