@@ -6,7 +6,7 @@ dist/
 .npmrc
 
 # Persisted dispatch task state (auto-generated during tests)
-state/
+/state/
 
 # Runtime storage state (auto-generated during tests)
 .storages/
