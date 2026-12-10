@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import { createSubLogger } from "../../logger.ts";
 import { stateDirFor } from "../../utils/state-paths.ts";
 import { readResultSidecar, resultSidecarPath } from "../../dispatch/completion/result-extractor.ts";
 import { BACKGROUND_STALE_TIMEOUT_MS } from "../../dispatch/config.ts";
@@ -30,6 +31,8 @@ import {
   parseFunctionStateFile,
   type TaskEventStateRecord,
 } from "./validation.ts";
+
+const log = createSubLogger("monitor-reader");
 
 export type {
   TaskSnapshot,
@@ -156,12 +159,12 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
     if (dispatchRaw === null) continue;
     const file = parseDispatchFile(dispatchRaw);
     if (file === null) {
-      console.warn(`[monitor-reader] ${dispatchPath}: dispatch state has no tasks array; skipped`);
+      log.warn(`${dispatchPath}: dispatch state has no tasks array; skipped`);
       continue;
     }
     if (file.rejectedTasks > 0 || file.rejectedEventStates > 0) {
-      console.warn(
-        `[monitor-reader] ${dispatchPath}: skipped ${file.rejectedTasks} invalid task row(s) and ` +
+      log.warn(
+        `${dispatchPath}: skipped ${file.rejectedTasks} invalid task row(s) and ` +
         `${file.rejectedEventStates} invalid event-state row(s)`,
       );
     }
@@ -258,12 +261,12 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
     if (fnstateRaw === null) continue;
     const file = parseFunctionStateFile(fnstateRaw);
     if (file === null) {
-      console.warn(`[monitor-reader] ${fnstatePath}: function state has no sessions array; skipped`);
+      log.warn(`${fnstatePath}: function state has no sessions array; skipped`);
       continue;
     }
     if (file.rejectedSessions > 0 || file.rejectedFunctions > 0) {
-      console.warn(
-        `[monitor-reader] ${fnstatePath}: skipped ${file.rejectedSessions} invalid session row(s) and ` +
+      log.warn(
+        `${fnstatePath}: skipped ${file.rejectedSessions} invalid session row(s) and ` +
         `${file.rejectedFunctions} invalid function row(s)`,
       );
     }

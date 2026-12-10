@@ -1,5 +1,8 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { createSubLogger } from "../../logger.ts";
+
+const log = createSubLogger("monitor-reader");
 
 // ── Shared utility functions ─────────────────────────────────────────
 
@@ -21,7 +24,7 @@ export function tryReadJson(filePath: string): unknown | null {
       err instanceof SyntaxError
         ? `Malformed JSON in ${filePath}: ${err.message}`
         : `Failed to read ${filePath}: ${(err as Error).message}`;
-    console.warn(`[monitor-reader] ${message}`);
+    log.warn(message);
     return null;
   }
 }
@@ -37,7 +40,7 @@ export function listStateFiles(stateDir: string, prefix: string): string[] {
       .map((f) => join(stateDir, f));
   } catch (err: unknown) {
     if (isErrno(err) && err.code === "ENOENT") return [];
-    console.warn(`[monitor-reader] Failed to list ${stateDir}: ${(err as Error).message}`);
+    log.warn(`Failed to list ${stateDir}: ${(err as Error).message}`);
     return [];
   }
 }
@@ -53,7 +56,7 @@ export function listNDJSONFiles(stateDir: string, prefix: string): string[] {
       .map((f) => join(stateDir, f));
   } catch (err: unknown) {
     if (isErrno(err) && err.code === "ENOENT") return [];
-    console.warn(`[monitor-reader] Failed to list ${stateDir}: ${(err as Error).message}`);
+    log.warn(`Failed to list ${stateDir}: ${(err as Error).message}`);
     return [];
   }
 }

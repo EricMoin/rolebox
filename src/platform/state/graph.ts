@@ -1,9 +1,12 @@
 import { readFileSync } from "node:fs";
 import { tryReadJson, listStateFiles, listNDJSONFiles } from "./reader-utils.ts";
+import { createSubLogger } from "../../logger.ts";
 import type {
   LoopSnapshot,
   GraphEvent,
 } from "./types.ts";
+
+const log = createSubLogger("monitor-reader");
 
 // ── Loop file raw types ──────────────────────────────────────────────
 
@@ -137,9 +140,7 @@ function tryReadNDJSON(filePath: string): string[] {
     return raw.split("\n");
   } catch (err: unknown) {
     if (err instanceof Error && "code" in err && err.code === "ENOENT") return [];
-    console.warn(
-      `[monitor-reader] Failed to read ${filePath}: ${(err as Error).message}`,
-    );
+    log.warn(`Failed to read ${filePath}: ${(err as Error).message}`);
     return [];
   }
 }
