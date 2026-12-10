@@ -671,7 +671,7 @@ describe("AntigravityGraphHost", () => {
         sessions,
         env: {},
         pollIntervalMs: 15,
-        launchTtlMs: 30,
+        launchTtlMs: 1000,
       });
       try {
         const tools = graphHost.createTools();
@@ -711,7 +711,7 @@ describe("AntigravityGraphHost", () => {
           },
           { stateStore, loadRoles },
         );
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, 1100));
 
         await graphHost.syncHostDrivenWorkers("host-driven-ttl");
         expect(graphHost.pendingDispatchesFor("host-driven-ttl", "parent-ttl")).toEqual([]);

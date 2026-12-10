@@ -145,7 +145,7 @@ describe("graph layer architecture", () => {
     };
     for (const [name, expected] of Object.entries(canonical)) {
       const definitions = files.filter(file => new RegExp(`(?:export )?function ${name}\\s*\\(`).test(readFileSync(file, "utf8")))
-        .map(file => relative(GRAPH_SOURCE, file));
+        .map(file => relative(GRAPH_SOURCE, file).replaceAll("\\", "/"));
       expect(definitions).toEqual(expected);
     }
     for (const file of files) {

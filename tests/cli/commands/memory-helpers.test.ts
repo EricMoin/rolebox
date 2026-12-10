@@ -48,7 +48,7 @@ describe("resolveProjectRoot", () => {
   });
 
   it("handles filesystem root boundary without infinite loop", () => {
-    expect(resolveProjectRoot("/")).toBe("/");
+    expect(resolveProjectRoot("/")).toBe(normalizeWorkspaceDir("/"));
   });
 
   it("stops at the nearest .rolebox ancestor, not the first parent", () => {

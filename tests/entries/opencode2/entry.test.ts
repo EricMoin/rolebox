@@ -536,7 +536,7 @@ afterEach(() => {
   // calls stay as documentation of intent; this reset is what isolates the file.
   hookState.sessionAgentRegistry.clear();
 
-  rmSync(tmpDir, { recursive: true, force: true });
+  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function makeContextInTmp(options: {

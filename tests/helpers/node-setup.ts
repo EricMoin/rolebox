@@ -19,7 +19,7 @@ afterAll(async () => {
     else process.env[key] = value;
   }
   await rm(temporaryDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-});
+}, 120_000);
 
 expect.extend({
   toStartWith(received: unknown, prefix: string) {

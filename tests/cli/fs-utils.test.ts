@@ -477,7 +477,7 @@ describe("resolveProjectRoot (M13)", () => {
     try {
       const start = join(root, "missing", "deep");
       expect(resolveProjectRoot(start)).toBe(normalizeWorkspaceDir(start));
-      expect(resolveProjectRoot("/")).toBe("/");
+      expect(resolveProjectRoot("/")).toBe(normalizeWorkspaceDir("/"));
     } finally {
       realFs.rmSync(root, { recursive: true, force: true });
     }
