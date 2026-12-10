@@ -164,8 +164,16 @@ function doQuarantine(filePath: string, reason: string): null {
 // ── Orphaned tmp cleanup ────────────────────────────────────────────────────
 
 /**
- * Scan `dir` for orphaned `.tmp` files left by interrupted atomic writes and
- * delete each one. Logs every deletion at `warn` level.
+ * Matches only the sibling temp names produced by `uniqueTmpPath` for
+ * rolebox state files (including their `.lock` siblings). Arbitrary user or
+ * third-party `*.tmp` files are never touched.
+ */
+const ROLEBOX_TMP_NAME =
+  /^(?:loops|dispatch|fnstate|metrics|budget|activerole|recovery|signalledger)-.+\.json(?:\.lock)?\.\d+\.\d+\.[a-z0-9]+\.tmp$/;
+
+/**
+ * Scan `dir` for orphaned rolebox state `.tmp` files left by interrupted
+ * atomic writes and delete each one. Logs every deletion at `warn` level.
  *
  * If `dir` does not exist, the call is a silent no‑op.
  */
@@ -179,15 +187,14 @@ export function orphanTmpCleanup(dir: string): number {
 
   let removed = 0;
   for (const entry of entries) {
-    if (entry.endsWith(".tmp")) {
-      const fullPath = join(dir, entry);
-      try {
-        rmSync(fullPath, { force: true });
-        log.warn(`Removed orphaned tmp file`, { path: fullPath });
-        removed++;
-      } catch (err) {
-        log.warn(`Failed to remove orphaned tmp file`, { path: fullPath, error: err });
-      }
+    if (!ROLEBOX_TMP_NAME.test(entry)) continue;
+    const fullPath = join(dir, entry);
+    try {
+      rmSync(fullPath, { force: true });
+      log.warn(`Removed orphaned tmp file`, { path: fullPath });
+      removed++;
+    } catch (err) {
+      log.warn(`Failed to remove orphaned tmp file`, { path: fullPath, error: err });
     }
   }
   return removed;
@@ -204,13 +211,15 @@ export function orphanTmpCleanup(dir: string): number {
  *    recorded PID is dead (ESRCH) or the file is unparseable. This also
  *    catches orphan lock files whose paired `*.json` no longer exists.
  * 2. **Acquire‑then‑release each state (`*.json`)** — {@link acquireStateLock}
- *    reclaims any lock whose holder is dead or whose age exceeds the stale
- *    timeout, and the immediate `release()` deletes the reclaimed lock file.
- *    Only locks that already existed on disk are counted, so creating and
- *    deleting a fresh lock for an otherwise unlocked file does not inflate the
- *    count (the direct scan in pass 1 already handled the dead‑PID cases).
+ *    reclaims locks whose holder is definitively dead (or whose unverifiable
+ *    holder stopped heartbeating past the stale timeout), and the immediate
+ *    `release()` deletes the reclaimed lock file. Only locks that already
+ *    existed on disk are counted, so creating and deleting a fresh lock for an
+ *    otherwise unlocked file does not inflate the count (the direct scan in
+ *    pass 1 already handled the dead‑PID cases).
  *
- * Locks held by live processes are left untouched.
+ * Locks held by live processes are left untouched even when old: active
+ * holders refresh lastHeartbeat.
  *
  * @param stateDir – Absolute path to the `.rolebox/state/` directory. Passed
  *                   explicitly so callers control which workspace is checked.
@@ -377,7 +386,7 @@ const VERSIONLESS_STATE_FILE_PATTERNS: ReadonlyArray<(name: string) => boolean> 
  * and breaks stale/abandoned locks.
  */
 export class StartupChecker {
-  static checkAll(dir: string, stateDir: string): StartupHealth {
+  static checkAll(_workspaceDir: string, stateDir: string): StartupHealth {
     const warnings: string[] = [];
     const quarantined: string[] = [];
 
@@ -420,9 +429,10 @@ export class StartupChecker {
       warnings.push(`Quarantined corrupt state file: ${q}`);
     }
 
-    // 2. Clean up orphaned .tmp files in both the workspace dir and the state
-    //    dir (atomic writes stage their temp files next to the state file).
-    const orphanTmpsRemoved = orphanTmpCleanup(stateDir) + orphanTmpCleanup(dir);
+    // 2. Clean only orphaned temp files inside the rolebox state directory:
+    //    state stores stage their temp files next to their state target. The
+    //    workspace root may contain unrelated user/third-party `.tmp` files.
+    const orphanTmpsRemoved = orphanTmpCleanup(stateDir);
     if (orphanTmpsRemoved > 0) {
       warnings.push(`Cleaned up ${orphanTmpsRemoved} orphaned tmp file(s)`);
     }
@@ -440,5 +450,29 @@ export class StartupChecker {
       orphanTmpsRemoved,
       warnings,
     };
+  }
+}
+
+
+/** Build the health record used when the startup check itself throws. */
+export function failedStartupHealth(error: unknown): StartupHealth {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    healthy: false,
+    quarantined: [],
+    staleLocksBroken: 0,
+    orphanTmpsRemoved: 0,
+    warnings: [`startup check failed: ${message}`],
+  };
+}
+
+/** Total startup-check entry point: logs and degrades instead of throwing. */
+export function runStartupCheck(dir: string, stateDir: string): StartupHealth {
+  try {
+    return StartupChecker.checkAll(dir, stateDir);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn(`Startup check failed: ${message}`);
+    return failedStartupHealth(err);
   }
 }

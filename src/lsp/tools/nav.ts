@@ -6,11 +6,10 @@ import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { Location, DocumentHighlight } from "../types.ts";
 import {
-  extractLanguageId,
-  ensureSynced,
+  prepareLspDocument,
+  lspToolError,
   formatLocation,
   formatDocumentHighlightKind,
-  checkCapability,
   capabilityNotSupported,
 } from "./utils.ts";
 
@@ -80,32 +79,25 @@ function createNavigationTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, capabilityPath)) {
-          return capabilityNotSupported(
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, capabilityPath,
+          capabilityNotSupported(
             method.replace("textDocument/", "").replace(/([A-Z])/g, " $1").toLowerCase().trim(),
-          );
-        }
+          ),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<unknown>(method, {
-          textDocument: { uri: docManager.getUri(input.filePath) },
+          textDocument: { uri: doc.uri },
           position: { line: input.line, character: input.character },
-        }, languageId);
+        }, doc.languageId);
 
         const locations = normalizeLocations(result);
         return formatLocationList(locations, resultLabel);
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
+
     },
   });
 }
@@ -189,22 +181,20 @@ export function createLspFindReferencesTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "referencesProvider")) {
-          return capabilityNotSupported("find references");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "referencesProvider",
+          capabilityNotSupported("find references"),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<Location[]>(
           "textDocument/references",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
             context: { includeDeclaration: input.includeDeclaration },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!result || result.length === 0) {
@@ -233,14 +223,9 @@ export function createLspFindReferencesTool(
 
         return lines.join("\n");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
+
     },
   });
 }
@@ -260,21 +245,19 @@ export function createLspDocumentHighlightsTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "documentHighlightProvider")) {
-          return capabilityNotSupported("document highlights");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "documentHighlightProvider",
+          capabilityNotSupported("document highlights"),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<DocumentHighlight[]>(
           "textDocument/documentHighlight",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!result || result.length === 0) {
@@ -294,14 +277,9 @@ export function createLspDocumentHighlightsTool(
 
         return lines.join("\n");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
+
     },
   });
 }

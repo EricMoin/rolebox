@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,11 +26,16 @@ beforeEach(() => {
 
 afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
 
-async function transform(agent = "parent--child", worker = false): Promise<string> {
+async function transform(
+  agent = "parent--child",
+  worker = false,
+  overrides: Partial<HookDeps> = {},
+): Promise<string> {
   const deps: HookDeps = {
     session: {} as never, roleFunctionsMap: new Map(), roleMap: new Map([[role.id, role]]),
     dir: directory, dispatchManager: {} as never, loopManager: {} as never,
     customHooks: { runHooks: async () => {} } as never, isGraphWorker: () => worker,
+    ...overrides,
   };
   const output = { system: [] as string[] };
   await handleSystemTransform({ sessionID: "memory-context", agent }, output, new HookState(), deps);
@@ -89,6 +94,24 @@ describe("ordinary session memory context", () => {
     expect(prompt).not.toContain("## Available memory");
     role.subagents[0].config.tools = { "memory_*": false };
     expect(await transform()).toBe("");
+  });
+
+  it("opens the reusable store once and builds the summary context once", async () => {
+    const list = vi.fn(() => []);
+    let opened = 0;
+    const provider = () => {
+      opened += 1;
+      return { list } as never;
+    };
+    const prompt = await transform("parent--child", false, { memoryStoreProvider: provider });
+    expect(prompt).toContain("## Memory workflow");
+    expect(opened).toBe(1);
+    expect(list).toHaveBeenCalledTimes(1);
+
+    role.subagents[0].config.memory = { inject: false };
+    await transform("parent--child", false, { memoryStoreProvider: provider });
+    expect(opened).toBe(1);
+    expect(list).toHaveBeenCalledTimes(1);
   });
 
   it("keeps graph workers and unknown roles outside the ordinary memory path", async () => {

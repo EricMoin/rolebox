@@ -3,9 +3,10 @@ import { functionSessionState } from "../function/session-state.ts";
 import { functionRuntime } from "../function/runtime-state.ts";
 import { ArtifactStore } from "../function/artifact-store.ts";
 import { evaluateGateAndTransitions } from "../function/phase-machine.ts";
-import { evaluateCondition, type CondEnv } from "../function/conditions.ts";
+import type { CondEnv } from "../function/conditions.ts";
 import { buildFunctionBlock, buildActiveArtifactBlock, buildAvailableFunctionsBlock } from "../prompt/builder.ts";
 import { buildMemoryContext } from "../memory/context.ts";
+import { MemoryStore } from "../memory/store.ts";
 import { buildComputerContext } from "../computer/context.ts";
 import { buildBrowseContext } from "../browse/context.ts";
 import { COMPUTER_TOOL_NAMES, decideComputerToolGrant } from "../loader/computer-grants.ts";
@@ -18,92 +19,124 @@ import { logEvent, withLogScope } from "../log/index.ts";
 import type { ResolvedFunction } from "../types.ts";
 import type { HookState } from "./state.ts";
 import type { HookDeps } from "./deps.ts";
+import type { HookContext } from "./custom/types.ts";
 import { buildGraphWorkerRolePrompt, findGraphWorkerRole } from "../prompt/graph-worker.ts";
 
 const log = createSubLogger("hook-sys-xform");
 
-export async function handleSystemTransform(
-  input: { sessionID?: string; agent?: string },
-  output: { system: string[] },
+type TransformInput = { sessionID?: string; agent?: string };
+type TransformOutput = { system: string[] };
+type TransformPhase = "before" | "after";
+
+function hookContext(
+  input: TransformInput,
+  sid: string,
+  state: HookState,
+  name: string,
+  logName: string,
+): HookContext {
+  return {
+    hookName: name,
+    config: undefined,
+    sessionID: sid,
+    agent: input.agent,
+    inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
+    log: createSubLogger(logName),
+  };
+}
+
+async function runTransformHooks(
+  input: TransformInput,
+  output: TransformOutput,
   state: HookState,
   deps: HookDeps,
+  sid: string,
+  phase: TransformPhase,
 ): Promise<void> {
-  if (!input.sessionID) return;
-  const sid: string = input.sessionID;
-  if (deps.isGraphWorker?.(sid)) {
-    const agentId = input.agent ?? state.sessionAgentRegistry.get(sid);
-    const role = agentId === undefined ? undefined : findGraphWorkerRole([...deps.roleMap.values()], agentId);
-    if (role === undefined) return;
-    const workerPrompt = buildGraphWorkerRolePrompt(role);
-    const prompts = [...new Set([role.prompt, workerPrompt])].filter(Boolean).sort((a, b) => b.length - a.length);
-    if (prompts.length === 0) return;
-    // Match the longer form first: either prompt can contain the other as a prefix.
-    const pattern = new RegExp(prompts.map(prompt => prompt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
-    let injected = false;
-    // OpenCode v1 keeps this array and joins the role prompt with host context in one entry.
-    for (let index = 0; index < output.system.length; index += 1) {
-      output.system[index] = output.system[index].replace(pattern, () => {
-        const replacement = injected ? "" : workerPrompt;
-        injected = true;
-        return replacement;
-      });
-    }
-    if (!injected && workerPrompt) output.system.push(workerPrompt);
+  if (phase === "before") {
+    await deps.builtInHooks?.runHooks(
+      "system.transform",
+      "before",
+      () => hookContext(input, sid, state, "[builtin.before]", "hook:builtin-before"),
+      { system: output.system },
+      deps.builtinConfig ?? {},
+    );
+    await deps.customHooks.runHooks(
+      "system.transform",
+      "before",
+      () => hookContext(input, sid, state, "[custom.before]", "hook:custom-before"),
+      { system: output.system },
+    );
     return;
   }
-
-  // Built-in hooks: before phase (runs before custom hooks)
+  await deps.customHooks.runHooks(
+    "system.transform",
+    "after",
+    () => hookContext(input, sid, state, "[custom.after]", "hook:custom-after"),
+    { system: output.system },
+  );
   await deps.builtInHooks?.runHooks(
     "system.transform",
-    "before",
-    () => ({
-      hookName: "[builtin.before]",
-      config: undefined,
-      sessionID: sid,
-      agent: input.agent,
-      inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-      log: createSubLogger("hook:builtin-before"),
-    }),
+    "after",
+    () => hookContext(input, sid, state, "[builtin.after]", "hook:builtin-after"),
     { system: output.system },
     deps.builtinConfig ?? {},
   );
+}
 
-  // Custom hooks: before phase
-  await deps.customHooks.runHooks(
-    "system.transform",
-    "before",
-    () => ({
-      hookName: "[custom.before]",
-      config: undefined,
-      sessionID: sid,
-      agent: input.agent,
-      inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-      log: createSubLogger("hook:custom-before"),
-    }),
-    { system: output.system },
-  );
-
-  const correction = state.pendingCorrections.get(input.sessionID);
-  if (correction) {
-    output.system.push(correction);
-    state.pendingCorrections.delete(input.sessionID);
-    log.debug("guardrail correction injected", { sessionID: input.sessionID });
-  }
-
+function replaceGraphWorkerPrompt(
+  input: TransformInput,
+  output: TransformOutput,
+  state: HookState,
+  deps: HookDeps,
+  sid: string,
+): void {
   const agentId = input.agent ?? state.sessionAgentRegistry.get(sid);
-
-  // Available functions block — lists all resolved functions for the current agent
-  // even when none are active, so the user can see what's available.
-  if (agentId) {
-    const agentFunctions = deps.roleFunctionsMap.get(agentId);
-    if (agentFunctions && agentFunctions.length > 0) {
-      const availBlock = buildAvailableFunctionsBlock(agentFunctions);
-      if (availBlock) {
-        output.system.push(availBlock);
-      }
-    }
+  const role = agentId === undefined ? undefined : findGraphWorkerRole([...deps.roleMap.values()], agentId);
+  if (role === undefined) return;
+  const workerPrompt = buildGraphWorkerRolePrompt(role);
+  const prompts = [...new Set([role.prompt, workerPrompt])].filter(Boolean).sort((a, b) => b.length - a.length);
+  if (prompts.length === 0) return;
+  // Match the longer form first: either prompt can contain the other as a prefix.
+  const pattern = new RegExp(prompts.map(prompt => prompt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  let injected = false;
+  // OpenCode v1 keeps this array and joins the role prompt with host context in one entry.
+  for (let index = 0; index < output.system.length; index += 1) {
+    output.system[index] = output.system[index].replace(pattern, () => {
+      const replacement = injected ? "" : workerPrompt;
+      injected = true;
+      return replacement;
+    });
   }
+  if (!injected && workerPrompt) output.system.push(workerPrompt);
+}
 
+function injectPendingCorrection(
+  sid: string,
+  output: TransformOutput,
+  state: HookState,
+): void {
+  const correction = state.pendingCorrections.get(sid);
+  if (!correction) return;
+  output.system.push(correction);
+  state.pendingCorrections.delete(sid);
+  log.debug("guardrail correction injected", { sessionID: sid });
+}
+
+function injectAvailableFunctionsBlock(agentId: string | undefined, output: TransformOutput, deps: HookDeps): void {
+  if (!agentId) return;
+  const agentFunctions = deps.roleFunctionsMap.get(agentId);
+  if (!agentFunctions || agentFunctions.length === 0) return;
+  const availBlock = buildAvailableFunctionsBlock(agentFunctions);
+  if (availBlock) output.system.push(availBlock);
+}
+
+function injectToolContextBlocks(
+  agentId: string | undefined,
+  output: TransformOutput,
+  deps: HookDeps,
+  sid: string,
+): void {
   const available = new Set(deps.availableTools?.(sid) ?? []);
   const familyRoles = [...deps.roleMap.values()];
   const computerTools = COMPUTER_TOOL_NAMES.filter(name => available.has(name) &&
@@ -119,98 +152,74 @@ export async function handleSystemTransform(
     decideBrowseToolGrant({ toolName: name, roleId: agentId, roles: familyRoles }).granted);
   const browseBlock = buildBrowseContext({ tools: browseTools });
   if (browseBlock) output.system.push(browseBlock);
+}
 
-  if (agentId) {
-    const role = findGraphWorkerRole([...deps.roleMap.values()], agentId);
-    if (role) {
-      const tools = MEMORY_TOOL_NAMES.filter((name) => memoryToolEnabled(name, role.config.tools));
-      const options = { roleId: agentId, config: role.config.memory, tools };
-      let block = buildMemoryContext(options);
-      if (role.config.memory?.inject !== false && (role.config.memory?.max_inject ?? 10) > 0 &&
-        tools.some((name) => name === "memory_recall" || name === "memory_read" || name === "memory_list")) {
-        try {
-          const { MemoryStore } = await import("../memory/store.ts");
-          const store = await MemoryStore.create(deps.dir);
-          try {
-            block = buildMemoryContext({ ...options, store });
-          } finally {
-            store.close();
-          }
-        } catch (err) {
-          withLogScope({ sessionId: sid }, () =>
-            logEvent("sys-xform.memory-inject-failed", { error: String(err) }));
-        }
-      }
-      if (block) output.system.push(block);
-    }
+function buildRoleMemoryBlock(
+  agentId: string | undefined,
+  deps: HookDeps,
+  sid: string,
+): string {
+  if (!agentId) return "";
+  const role = findGraphWorkerRole([...deps.roleMap.values()], agentId);
+  if (!role) return "";
+  const tools = MEMORY_TOOL_NAMES.filter((name) => memoryToolEnabled(name, role.config.tools));
+  const options = { roleId: agentId, config: role.config.memory, tools };
+  const wantsSummaries = role.config.memory?.inject !== false &&
+    (role.config.memory?.max_inject ?? 10) > 0 &&
+    tools.some((name) => name === "memory_recall" || name === "memory_read" || name === "memory_list");
+  if (!wantsSummaries) return buildMemoryContext(options);
+  let owned: MemoryStore | undefined;
+  try {
+    const store = deps.memoryStoreProvider?.() ?? (owned = MemoryStore.open(deps.dir));
+    return buildMemoryContext({ ...options, store });
+  } catch (err) {
+    withLogScope({ sessionId: sid }, () =>
+      logEvent("sys-xform.memory-inject-failed", { error: String(err) }));
+    return buildMemoryContext(options);
+  } finally {
+    owned?.close();
   }
+}
 
-  const activeNames = functionSessionState.getActive(input.sessionID);
-  if (activeNames.size === 0) {
-    const totalChars = output.system.reduce((sum, s) => sum + s.length, 0);
-    log.debug("System prompt augmented", { totalChars, addedFunctions: 0 });;
-
-    await deps.customHooks.runHooks(
-      "system.transform",
-      "after",
-      () => ({
-        hookName: "[custom.after]",
-        config: undefined,
-        sessionID: sid,
-        agent: input.agent,
-        inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-        log: createSubLogger("hook:custom-after"),
-      }),
-      { system: output.system },
-    );
-
-    // Built-in hooks: after phase (runs after custom hooks)
-    await deps.builtInHooks?.runHooks(
-      "system.transform",
-      "after",
-      () => ({
-        hookName: "[builtin.after]",
-        config: undefined,
-        sessionID: sid,
-        agent: input.agent,
-        inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-        log: createSubLogger("hook:builtin-after"),
-      }),
-      { system: output.system },
-      deps.builtinConfig ?? {},
-    );
-    return;
-  }
-
-  const allFunctions = collectAllFunctions(deps.roleFunctionsMap);
-
+function collectActiveFunctionDefinitions(
+  sid: string,
+  activeNames: ReadonlySet<string>,
+  allFunctions: ResolvedFunction[],
+): ResolvedFunction[] {
   const seen = new Set<string>();
   const activeFunctions: ResolvedFunction[] = [];
   for (const fn of allFunctions) {
-    if (activeNames.has(fn.name) && !seen.has(fn.name)) {
-      const call = functionSessionState.getCall(input.sessionID, fn.name);
-      if (call && fn.params && Object.keys(call.args).length > 0) {
-        activeFunctions.push({ ...fn, content: applyParams(fn, call) });
-      } else {
-        activeFunctions.push(fn);
-      }
-      seen.add(fn.name);
+    if (!activeNames.has(fn.name) || seen.has(fn.name)) continue;
+    const call = functionSessionState.getCall(sid, fn.name);
+    if (call && fn.params && Object.keys(call.args).length > 0) {
+      activeFunctions.push({ ...fn, content: applyParams(fn, call) });
+    } else {
+      activeFunctions.push(fn);
     }
+    seen.add(fn.name);
   }
+  return activeFunctions;
+}
 
-  // --- function kernel: increment turns, evaluate gates + transitions ---
-  const runtimeStates = functionRuntime.all(input.sessionID);
-  const userMessagedThisTurn = state.userMessagedSessions.has(input.sessionID);
-  state.userMessagedSessions.delete(input.sessionID);
+function advanceFunctionKernel(
+  state: HookState,
+  deps: HookDeps,
+  sid: string,
+  activeFunctions: ResolvedFunction[],
+  allFunctions: ResolvedFunction[],
+): ArtifactStore {
+  const runtimeStates = functionRuntime.all(sid);
+  const userMessagedThisTurn = state.userMessagedSessions.has(sid);
+  state.userMessagedSessions.delete(sid);
   for (const [, st] of runtimeStates) {
     st.currentTurn += 1;
   }
   const artifacts = new ArtifactStore(deps.dir);
   for (const fn of activeFunctions) {
-    const st = functionRuntime.get(input.sessionID, fn.name);
+    const st = functionRuntime.get(sid, fn.name);
     if (!st) continue;
     const env: CondEnv = {
-      sessionID: input.sessionID,
+      sessionID: sid,
       fnName: fn.name,
       state: st,
       artifacts,
@@ -221,26 +230,28 @@ export async function handleSystemTransform(
     const tr = evaluateGateAndTransitions(fn, env);
     // Collect transitions (applied atomically after loop)
     for (const name of tr.activate) {
-      functionSessionState.activate(input.sessionID, [name]);
+      functionSessionState.activate(sid, [name]);
       const resolved = allFunctions.find((f) => f.name === name);
-      const st2 = functionRuntime.init(
-        input.sessionID,
-        name,
-        resolved?.state_schema_version ?? 1,
-      );
+      const st2 = functionRuntime.init(sid, name, resolved?.state_schema_version ?? 1);
       st2.activatedAtTurn = st2.currentTurn;
     }
     for (const name of tr.deactivate) {
       // Self-deactivation rule: a function can only deactivate itself
       if (name === fn.name) {
-        functionSessionState.deactivate(input.sessionID, name);
+        functionSessionState.deactivate(sid, name);
       }
     }
   }
   functionRuntime.markDirty();
+  return artifacts;
+}
 
-  // Priority-ordered injection + requires dependency guard
-  const activeSet = functionSessionState.getActive(input.sessionID);
+function guardAndSortFunctions(
+  sid: string,
+  output: TransformOutput,
+  activeFunctions: ResolvedFunction[],
+): ResolvedFunction[] {
+  const activeSet = functionSessionState.getActive(sid);
   const guarded: ResolvedFunction[] = [];
   for (const fn of activeFunctions) {
     const missing = (fn.requires ?? []).filter((d) => !activeSet.has(d));
@@ -258,85 +269,68 @@ export async function handleSystemTransform(
     guarded.push(fn);
   }
   guarded.sort((a, b) => (a.priority ?? 50) - (b.priority ?? 50));
+  return guarded;
+}
 
-  if (guarded.length === 0) {
-    const totalChars = output.system.reduce((sum, s) => sum + s.length, 0);
-    log.debug("System prompt augmented", { totalChars, addedFunctions: 0 });
+function injectFunctionBlocks(
+  sid: string,
+  output: TransformOutput,
+  guarded: ResolvedFunction[],
+  artifacts: ArtifactStore,
+): void {
+  output.system.push(buildFunctionBlock(guarded));
+  for (const fn of guarded) {
+    if (!fn.consumes) continue;
+    const content = artifacts.read(sid, fn.consumes);
+    if (content) output.system.push(buildActiveArtifactBlock(fn.consumes, content));
+  }
+}
 
-    await deps.customHooks.runHooks(
-      "system.transform",
-      "after",
-      () => ({
-        hookName: "[custom.after]",
-        config: undefined,
-        sessionID: sid,
-        agent: input.agent,
-        inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-        log: createSubLogger("hook:custom-after"),
-      }),
-      { system: output.system },
-    );
+function logAugmented(output: TransformOutput, addedFunctions: number): void {
+  const totalChars = output.system.reduce((sum, s) => sum + s.length, 0);
+  log.debug("System prompt augmented", { totalChars, addedFunctions });
+}
 
-    // Built-in hooks: after phase (runs after custom hooks)
-    await deps.builtInHooks?.runHooks(
-      "system.transform",
-      "after",
-      () => ({
-        hookName: "[builtin.after]",
-        config: undefined,
-        sessionID: sid,
-        agent: input.agent,
-        inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-        log: createSubLogger("hook:builtin-after"),
-      }),
-      { system: output.system },
-      deps.builtinConfig ?? {},
-    );
+export async function handleSystemTransform(
+  input: TransformInput,
+  output: TransformOutput,
+  state: HookState,
+  deps: HookDeps,
+): Promise<void> {
+  if (!input.sessionID) return;
+  const sid: string = input.sessionID;
+  if (deps.isGraphWorker?.(sid)) {
+    replaceGraphWorkerPrompt(input, output, state, deps, sid);
     return;
   }
 
-  const block = buildFunctionBlock(guarded);
-  output.system.push(block);
+  await runTransformHooks(input, output, state, deps, sid, "before");
+  injectPendingCorrection(sid, output, state);
 
-  // --- function kernel: inject consumed artifacts ---
-  for (const fn of guarded) {
-    if (fn.consumes) {
-      const content = artifacts.read(input.sessionID, fn.consumes);
-      if (content) output.system.push(buildActiveArtifactBlock(fn.consumes, content));
-    }
+  const agentId = input.agent ?? state.sessionAgentRegistry.get(sid);
+  injectAvailableFunctionsBlock(agentId, output, deps);
+  injectToolContextBlocks(agentId, output, deps, sid);
+  const memoryBlock = buildRoleMemoryBlock(agentId, deps, sid);
+  if (memoryBlock) output.system.push(memoryBlock);
+
+  const activeNames = functionSessionState.getActive(sid);
+  if (activeNames.size === 0) {
+    logAugmented(output, 0);
+    await runTransformHooks(input, output, state, deps, sid, "after");
+    return;
   }
 
-  const totalChars = output.system.reduce((sum, s) => sum + s.length, 0);
-  log.debug("System prompt augmented", { totalChars, addedFunctions: guarded.length });
+  const allFunctions = collectAllFunctions(deps.roleFunctionsMap);
+  const activeFunctions = collectActiveFunctionDefinitions(sid, activeNames, allFunctions);
+  const artifacts = advanceFunctionKernel(state, deps, sid, activeFunctions, allFunctions);
+  const guarded = guardAndSortFunctions(sid, output, activeFunctions);
+  if (guarded.length === 0) {
+    logAugmented(output, 0);
+    await runTransformHooks(input, output, state, deps, sid, "after");
+    return;
+  }
 
-  // Custom hooks: after phase
-  await deps.customHooks.runHooks(
-    "system.transform",
-    "after",
-    () => ({
-      hookName: "[custom.after]",
-      config: undefined,
-      sessionID: sid,
-      agent: input.agent,
-      inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-      log: createSubLogger("hook:custom-after"),
-    }),
-    { system: output.system },
-  );
-
-  // Built-in hooks: after phase (runs after custom hooks)
-  await deps.builtInHooks?.runHooks(
-    "system.transform",
-    "after",
-    () => ({
-      hookName: "[builtin.after]",
-      config: undefined,
-      sessionID: sid,
-      agent: input.agent,
-      inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-      log: createSubLogger("hook:builtin-after"),
-    }),
-    { system: output.system },
-    deps.builtinConfig ?? {},
-  );
+  injectFunctionBlocks(sid, output, guarded, artifacts);
+  logAugmented(output, guarded.length);
+  await runTransformHooks(input, output, state, deps, sid, "after");
 }

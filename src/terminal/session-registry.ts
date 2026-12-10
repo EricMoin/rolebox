@@ -48,8 +48,10 @@ const DEFAULT_SETTLE_MS = 200;
 const POLL_MS = 25;
 /** How long open() waits for the program's first output (ms). */
 const OPEN_FIRST_OUTPUT_MS = 1_500;
-/** How long open() waits to catch an immediate spawn failure (ms). */
+/** Upper bound on the asynchronous spawn/error event settling (ms). */
 const OPEN_SPAWN_ERROR_MS = 250;
+/** Longest model-supplied `until` pattern accepted. */
+const MAX_UNTIL_PATTERN_LENGTH = 512;
 /** Grace period between SIGTERM and SIGKILL on close (ms). */
 const CLOSE_GRACE_MS = 1_500;
 /** Max concurrent sessions per owner. */
@@ -182,8 +184,12 @@ export interface TerminalSession {
 }
 
 const sessions = new Map<string, TerminalSession>();
+interface OpeningReservation {
+  readonly owner: string;
+}
 // Reserve an ID and quota slot while a backend is starting, before it can be listed or used.
-const openingIds = new Map<string, string>();
+// The reservation object identity lets a disposed generation clean up only its own slot.
+const openingIds = new Map<string, OpeningReservation>();
 interface NamedTerminal {
   options: OpenOptions;
   opening: Promise<TerminalSession>;
@@ -191,6 +197,15 @@ interface NamedTerminal {
 }
 const namedTerminals = new Map<string, NamedTerminal>();
 let counter = 0;
+let generation = 0;
+let disposing: Promise<void> | undefined;
+/** Sessions being started, so disposal can await their cleanup. */
+const startups = new Set<Promise<unknown>>();
+/** Identity-termination tasks deduplicated per session. */
+const terminationTasks = new WeakMap<TerminalSession, Promise<void>>();
+/** Retained exited sessions across all owners; live sessions have their own quota. */
+export const MAX_RETAINED_SESSIONS = MAX_SESSIONS_PER_OWNER * 2;
+const outputWaiters = new WeakMap<TerminalSession, Set<() => void>>();
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -214,6 +229,194 @@ function nowShellDefault(): string {
   return process.env.SHELL ?? "/bin/bash";
 }
 
+function notifyOutputWaiters(sess: TerminalSession): void {
+  const waiters = outputWaiters.get(sess);
+  if (!waiters) return;
+  outputWaiters.delete(sess);
+  for (const wake of waiters) wake();
+}
+
+function waitForSessionUpdate(sess: TerminalSession, milliseconds: number): Promise<void> {
+  if (sess.produced > 0 || !sess.alive) return Promise.resolve();
+  return new Promise((resolve) => {
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waiters = outputWaiters.get(sess) ?? new Set<() => void>();
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      waiters.delete(finish);
+      if (waiters.size === 0 && outputWaiters.get(sess) === waiters) outputWaiters.delete(sess);
+      resolve();
+    };
+    waiters.add(finish);
+    outputWaiters.set(sess, waiters);
+    timer = setTimeout(finish, Math.max(0, milliseconds));
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
+}
+
+/**
+ * Reject patterns that can backtrack catastrophically before they are compiled.
+ * The terminal accepts a model-written regular expression and tests it against
+ * an ever-growing output buffer, so nested repetition, quantified alternation,
+ * backreferences and unbounded repetition are refused rather than risking a
+ * blocked event loop (ReDoS).
+ */
+function assertSafeUntilPattern(pattern: string): void {
+  if (pattern.length > MAX_UNTIL_PATTERN_LENGTH) {
+    throw new Error(`Invalid \`until\` regex: pattern is longer than ${MAX_UNTIL_PATTERN_LENGTH} characters`);
+  }
+  type Group = { quantified: boolean; alternated: boolean };
+  const stack: Group[] = [];
+  let inClass = false;
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index]!;
+    if (char === "\\") {
+      const next = pattern[index + 1] ?? "";
+      if (/[1-9]/.test(next) || next === "k") {
+        throw new Error("Invalid `until` regex: backreferences are not supported");
+      }
+      index++;
+      continue;
+    }
+    if (inClass) {
+      if (char === "]") inClass = false;
+      continue;
+    }
+    if (char === "[") {
+      inClass = true;
+      continue;
+    }
+    if (char === "(") {
+      if (pattern[index + 1] === "?") {
+        const kind = pattern[index + 2] ?? "";
+        if (kind === "=" || kind === "!" || kind === "<") {
+          throw new Error("Invalid `until` regex: lookaround and named groups are not supported");
+        }
+        if (kind === ":") index += 2;
+      }
+      stack.push({ quantified: false, alternated: false });
+      continue;
+    }
+    if (char === "|") {
+      if (stack.length > 0) stack[stack.length - 1]!.alternated = true;
+      continue;
+    }
+    if (char === ")") {
+      const group = stack.pop();
+      if (!group) throw new Error("Invalid `until` regex: unbalanced grouping");
+      // A quantifier immediately after the group is handled below.
+      const next = pattern[index + 1];
+      if (next === "*" || next === "+" || next === "?" || next === "{") {
+        if (group.quantified || group.alternated) {
+          throw new Error("Invalid `until` regex: nested repetition or quantified alternation may backtrack catastrophically");
+        }
+      }
+      if (stack.length > 0 && group.quantified) stack[stack.length - 1]!.quantified = true;
+      continue;
+    }
+    if (char === "*" || char === "+" || char === "?" || char === "{") {
+      if (stack.length > 0) stack[stack.length - 1]!.quantified = true;
+      if (char === "{") {
+        const close = pattern.indexOf("}", index + 1);
+        if (close < 0) throw new Error("Invalid `until` regex: unterminated repetition");
+        const bounds = pattern.slice(index + 1, close).split(",").map((part) => Number.parseInt(part, 10));
+        if (bounds.some((bound) => Number.isFinite(bound) && bound > 1_000)) {
+          throw new Error("Invalid `until` regex: repetition count is too large");
+        }
+        index = close;
+      }
+    }
+  }
+  if (stack.length > 0) throw new Error("Invalid `until` regex: unbalanced grouping");
+}
+
+function compileUntilPattern(pattern: string): RegExp {
+  assertSafeUntilPattern(pattern);
+  try {
+    return new RegExp(pattern);
+  } catch (err) {
+    throw new Error(`Invalid \`until\` regex: ${(err as Error).message}`);
+  }
+}
+
+function pruneRetainedSessions(): void {
+  if (sessions.size < MAX_RETAINED_SESSIONS) return;
+  const exited = [...sessions.values()]
+    .filter((session) => !session.alive)
+    .sort((left, right) => left.lastActivityAt - right.lastActivityAt || left.createdAt - right.createdAt);
+  for (const session of exited) {
+    if (sessions.size < MAX_RETAINED_SESSIONS) break;
+    sessions.delete(session.id);
+    forgetNamedSession(session);
+  }
+}
+
+function terminateSession(session: TerminalSession, signal = "SIGTERM"): Promise<void> {
+  if (!session.alive) return Promise.resolve();
+  const existing = terminationTasks.get(session);
+  if (existing) return existing;
+  const task = (async () => {
+    try {
+      session.handle.kill(signal);
+    } catch {
+      /* Confirmation below determines whether shutdown succeeded. */
+    }
+    if (await waitForExit(session, CLOSE_GRACE_MS)) return;
+    try {
+      session.handle.kill("SIGKILL");
+    } catch {
+      /* Confirmation below determines whether shutdown succeeded. */
+    }
+    if (await waitForExit(session, CLOSE_GRACE_MS)) return;
+    // A backend that never emits exit must not remain advertised as live forever.
+    log.debug("terminal did not report exit after forced termination", { id: session.id });
+    onExit(session, -1, "SIGKILL");
+  })();
+  terminationTasks.set(session, task);
+  return task;
+}
+
+async function waitForExit(session: TerminalSession, milliseconds: number): Promise<boolean> {
+  const deadline = Date.now() + milliseconds;
+  while (session.alive && Date.now() < deadline) await sleep(POLL_MS);
+  return !session.alive;
+}
+
+/**
+ * Dispose every live terminal session and clear the process-wide registry.
+ * Hosts call this from their plugin/service shutdown path; no child process or
+ * idle timer from the disposed generation can survive it.
+ */
+export function disposeTerminalSessions(): Promise<void> {
+  if (disposing) return disposing;
+  generation++;
+  const lifecycle = (async () => {
+    const sessionsToStop = [...sessions.values()];
+    for (const session of sessionsToStop) {
+      if (session.idleTimer) {
+        clearTimeout(session.idleTimer);
+        session.idleTimer = null;
+      }
+      forgetNamedSession(session);
+    }
+    await Promise.all(sessionsToStop.map((session) => terminateSession(session)));
+    // A start that passed its generation check may still be inside an await.
+    // It terminates its own session when it observes the generation change;
+    // disposal waits for that cleanup before returning.
+    await Promise.allSettled([...startups]);
+    sessions.clear();
+    openingIds.clear();
+    namedTerminals.clear();
+  })();
+  disposing = lifecycle.finally(() => {
+    disposing = undefined;
+  });
+  return disposing;
+}
+
 function touch(sess: TerminalSession): void {
   sess.lastActivityAt = Date.now();
   armIdleTimer(sess);
@@ -223,14 +426,11 @@ function armIdleTimer(sess: TerminalSession): void {
   if (sess.idleTimer) clearTimeout(sess.idleTimer);
   if (!sess.alive) return;
   sess.idleTimer = setTimeout(() => {
+    sess.idleTimer = null;
     forgetNamedSession(sess);
     log.debug("idle timeout — killing session", { id: sess.id });
     appendOutput(sess, `\n[interactive_terminal] session "${sess.id}" killed after ${sess.idleTimeoutMs}ms idle\n`);
-    try {
-      sess.handle.kill();
-    } catch {
-      /* ignore */
-    }
+    void terminateSession(sess);
   }, sess.idleTimeoutMs);
   // Do not keep the event loop alive solely for the idle timer.
   (sess.idleTimer as unknown as { unref?: () => void }).unref?.();
@@ -242,6 +442,7 @@ function appendOutput(sess: TerminalSession, data: string): void {
   sess.retained += data.length;
   sess.produced += data.length;
   sess.lastDataAt = Date.now();
+  notifyOutputWaiters(sess);
   // Trim from the front when over the cap.
   while (sess.retained > MAX_BUFFER_CHARS && sess.chunks.length > 1) {
     const dropped = sess.chunks.shift()!;
@@ -282,6 +483,9 @@ interface SpawnResolved {
 function resolveSpawn(opts: OpenOptions): SpawnResolved {
   const command = opts.command?.trim() || nowShellDefault();
   if (opts.shell) {
+    if (opts.args !== undefined && opts.args.length > 0) {
+      throw new Error("`args` cannot be combined with shell: true; include the arguments in `command` instead.");
+    }
     if (process.platform === "win32") {
       return { file: nowShellDefault(), args: ["/c", command], command };
     }
@@ -290,7 +494,7 @@ function resolveSpawn(opts: OpenOptions): SpawnResolved {
   return { file: command, args: opts.args ?? [], command };
 }
 
-async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<void> {
+async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<Promise<void> | undefined> {
   const { file, args } = resolveSpawn(opts);
   const cols = sess.cols;
   const rows = sess.rows;
@@ -352,7 +556,7 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<vo
         resize: (c, r) => proc.resize(c, r),
         kill: (s) => proc.kill(s),
       };
-      return;
+      return undefined;
     }
   }
   if (pref === "pty") {
@@ -364,6 +568,10 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<vo
 
   // Pipe fallback.
   const cp = cpSpawn(file, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const spawnReady = new Promise<void>((resolve) => {
+    cp.once("spawn", () => resolve());
+    cp.once("error", () => resolve());
+  });
   sess.backend = "pipe";
   cp.stdout?.setEncoding("utf8");
   cp.stderr?.setEncoding("utf8");
@@ -406,6 +614,7 @@ async function makeBackend(sess: TerminalSession, opts: OpenOptions): Promise<vo
       cp.kill((s as NodeJS.Signals) ?? "SIGTERM");
     },
   };
+  return spawnReady;
 }
 
 function onExit(sess: TerminalSession, code: number, signal: string | null): void {
@@ -422,14 +631,15 @@ function onExit(sess: TerminalSession, code: number, signal: string | null): voi
     sess,
     `\n[interactive_terminal] process exited (code=${code}${signal ? `, signal=${signal}` : ""})\n`,
   );
+  notifyOutputWaiters(sess);
   log.debug("session exited", { id: sess.id, code, signal });
 }
 
 // ── Public registry API ─────────────────────────────────────────────────────
 
-function reserveId(owner: string, requested?: string): string {
+function reserveId(owner: string, requested?: string): { id: string; reservation: OpeningReservation } {
   const live = listSessions(owner).filter(s => s.alive);
-  const starting = [...openingIds].filter(([id, openingOwner]) => openingOwner === owner && !sessions.has(id)).length;
+  const starting = [...openingIds].filter(([id, reservation]) => reservation.owner === owner && !sessions.has(id)).length;
   if (live.length + starting >= MAX_SESSIONS_PER_OWNER) {
     throw new Error(`Session limit reached (${MAX_SESSIONS_PER_OWNER} live or starting terminals). ` +
       `Close a terminal before opening another. Live terminals: ${live.map(s => s.id).join(", ")}`);
@@ -437,21 +647,31 @@ function reserveId(owner: string, requested?: string): string {
   const base = requested?.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
   let id = base || `term_${++counter}_${Math.random().toString(36).slice(2, 8)}`;
   while (sessions.has(id) || openingIds.has(id)) id = `${base || "term"}_${++counter}`;
-  openingIds.set(id, owner);
-  return id;
+  const reservation: OpeningReservation = { owner };
+  openingIds.set(id, reservation);
+  return { id, reservation };
 }
 
 export async function openSession(owner: string, opts: OpenOptions, beforeOpen?: () => Promise<void>): Promise<TerminalSession> {
-  const id = reserveId(owner, opts.requestedId);
+  if (disposing) throw new Error("The terminal registry is being disposed.");
+  const currentGeneration = generation;
+  const { id, reservation } = reserveId(owner, opts.requestedId);
   try {
     if (beforeOpen) await beforeOpen();
-    return await startSession(id, owner, opts);
+    if (disposing || currentGeneration !== generation) throw new Error("The terminal registry has been disposed.");
+    const startup = startSession(id, owner, opts, currentGeneration);
+    startups.add(startup);
+    try {
+      return await startup;
+    } finally {
+      startups.delete(startup);
+    }
   } finally {
-    openingIds.delete(id);
+    if (openingIds.get(id) === reservation) openingIds.delete(id);
   }
 }
 
-async function startSession(id: string, owner: string, opts: OpenOptions): Promise<TerminalSession> {
+async function startSession(id: string, owner: string, opts: OpenOptions, currentGeneration: number): Promise<TerminalSession> {
   const { command } = resolveSpawn(opts);
   const sess: TerminalSession = {
     id,
@@ -477,25 +697,35 @@ async function startSession(id: string, owner: string, opts: OpenOptions): Promi
     idleTimer: null,
     idleTimeoutMs: opts.idleTimeoutMs ?? DEFAULT_IDLE_MS,
   };
-  await makeBackend(sess, opts);
+  const spawnReady = await makeBackend(sess, opts);
 
-  // Catch immediate spawn failures (ENOENT etc.) before registering.
-  const errDeadline = Date.now() + OPEN_SPAWN_ERROR_MS;
-  while (sess.alive && sess.produced === 0 && Date.now() < errDeadline) await sleep(POLL_MS);
+  // Catch immediate spawn failures (ENOENT etc.) before registering without a
+  // fixed 250 ms sleep on every successful open.
+  if (spawnReady) {
+    await Promise.race([spawnReady, sleep(OPEN_SPAWN_ERROR_MS)]);
+  }
   if (!sess.alive && sess.spawnError) {
     throw new Error(`Failed to start "${command}": ${sess.spawnError}`);
   }
+  if (currentGeneration !== generation) {
+    await terminateSession(sess);
+    throw new Error("The terminal registry has been disposed.");
+  }
 
   // Give the program a moment to print its first prompt/banner so open()
-  // can return meaningful initial output.
-  const firstDeadline = Date.now() + OPEN_FIRST_OUTPUT_MS;
-  while (sess.alive && sess.produced === 0 && Date.now() < firstDeadline) await sleep(POLL_MS);
+  // can return meaningful initial output. Output/exit wakes this immediately.
+  await waitForSessionUpdate(sess, OPEN_FIRST_OUTPUT_MS);
+  if (currentGeneration !== generation) {
+    await terminateSession(sess);
+    throw new Error("The terminal registry has been disposed.");
+  }
   // Keep final output readable by ID until another terminal actually needs its slot.
   const owned = listSessions(owner);
   if (owned.length >= MAX_SESSIONS_PER_OWNER) {
     const exited = owned.find(s => !s.alive);
     if (exited) sessions.delete(exited.id);
   }
+  pruneRetainedSessions();
   sessions.set(id, sess);
   armIdleTimer(sess);
   return sess;
@@ -534,7 +764,9 @@ export async function openOrReuseSession(
   beforeOpen: () => Promise<void>,
   defaultCwd?: string,
 ): Promise<{ session: TerminalSession; reused: boolean }> {
+  if (disposing) throw new Error("The terminal registry is being disposed.");
   if (!owner.trim() || !key.trim()) throw new Error("A named terminal needs a session owner and a non-empty reuse_key.");
+  const currentGeneration = generation;
   const index = namedIndex(owner, key);
   const options = namedOpenOptions(opts, defaultCwd);
   const current = namedTerminals.get(index);
@@ -545,6 +777,7 @@ export async function openOrReuseSession(
       }
     }
     const session = current.session ?? await current.opening;
+    if (currentGeneration !== generation) throw new Error("The terminal registry has been disposed.");
     if (session.alive) touch(session);
     return { session, reused: true };
   }
@@ -555,12 +788,15 @@ export async function openOrReuseSession(
   namedTerminals.set(index, entry);
   try {
     const session = await opening;
+    if (currentGeneration !== generation) throw new Error("The terminal registry has been disposed.");
     session.reuseKey = key;
     entry.session = session;
     if (!session.alive) forgetNamedSession(session);
     return { session, reused: false };
   } catch (error) {
-    namedTerminals.delete(index);
+    // Only the entry this call published may be removed: a newer generation may
+    // already own the same owner/key after a disposal cleared the table.
+    if (namedTerminals.get(index) === entry) namedTerminals.delete(index);
     throw error;
   }
 }
@@ -615,24 +851,7 @@ export async function closeSession(
     clearTimeout(sess.idleTimer);
     sess.idleTimer = null;
   }
-  if (sess.alive) {
-    try {
-      sess.handle.kill(signal);
-    } catch {
-      /* ignore */
-    }
-    const deadline = Date.now() + CLOSE_GRACE_MS;
-    while (sess.alive && Date.now() < deadline) await sleep(POLL_MS);
-    if (sess.alive) {
-      try {
-        sess.handle.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
-      const hardDeadline = Date.now() + CLOSE_GRACE_MS;
-      while (sess.alive && Date.now() < hardDeadline) await sleep(POLL_MS);
-    }
-  }
+  if (sess.alive) await terminateSession(sess, signal ?? "SIGTERM");
   if (sessions.get(id) === sess) sessions.delete(id);
   return sess;
 }
@@ -681,13 +900,7 @@ async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: stri
   const timeout = Math.min(Math.max(requestedTimeout, settleMs + 1_000), MAX_READ_TIMEOUT_MS);
 
   let untilRe: RegExp | null = null;
-  if (opts.until) {
-    try {
-      untilRe = new RegExp(opts.until);
-    } catch (err) {
-      throw new Error(`Invalid \`until\` regex: ${(err as Error).message}`);
-    }
-  }
+  if (opts.until) untilRe = compileUntilPattern(opts.until);
 
   const mode: "stream" | "screen" = (() => {
     const want = opts.mode ?? "auto";
@@ -771,6 +984,7 @@ async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: stri
 
 /** Test-only: reset all sessions. */
 export function __resetForTests(): void {
+  generation++;
   for (const s of sessions.values()) {
     try {
       s.handle.kill();
@@ -779,6 +993,7 @@ export function __resetForTests(): void {
     }
     if (s.idleTimer) clearTimeout(s.idleTimer);
     s.alive = false;
+    notifyOutputWaiters(s);
   }
   sessions.clear();
   openingIds.clear();

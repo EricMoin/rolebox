@@ -4,6 +4,7 @@ import { getLanguageIdFromExtension } from "../servers.ts";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { Location, Range } from "../types.ts";
+import { LspLanguageNotConfiguredError, LspRequestTimeoutError } from "../errors.ts";
 export { fileUri } from "../uri.ts";
 
 // ---------------------------------------------------------------------------
@@ -16,8 +17,7 @@ export { fileUri } from "../uri.ts";
 export function extractLanguageId(filePath: string): string {
   const langId = getLanguageIdFromExtension(filePath);
   if (!langId) {
-    const ext = path.extname(filePath);
-    throw new Error(`No language server configured for file type: ${ext || "(no extension)"}`);
+    throw new LspLanguageNotConfiguredError(path.extname(filePath));
   }
   return langId;
 }
@@ -154,6 +154,37 @@ export async function ensureSynced(
   await docManager.sync(filePath, client, languageId);
 }
 
+/** Human-readable message for any thrown value. */
+export function errorDetail(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Map an LSP failure to the tool-result convention without matching arbitrary
+ * error strings: timeout and unsupported-language errors are structured types.
+ */
+export function lspToolError(error: unknown, action?: string): string {
+  if (error instanceof LspRequestTimeoutError) {
+    return "Request timed out. The language server may be slow to respond.";
+  }
+  if (error instanceof LspLanguageNotConfiguredError) return error.message;
+  return action ? `Error ${action}: ${errorDetail(error)}` : `Error: ${errorDetail(error)}`;
+}
+
+/** Prepare a document request: language, sync and advertised capability. */
+export async function prepareLspDocument(
+  filePath: string,
+  docManager: LspDocumentManager,
+  client: LspClientManager,
+  capabilityPath: string,
+  unsupportedMessage: string,
+): Promise<{ languageId: string; uri: string } | string> {
+  const languageId = extractLanguageId(filePath);
+  await ensureSynced(filePath, docManager, client, languageId);
+  if (!checkCapability(languageId, client, capabilityPath)) return unsupportedMessage;
+  return { languageId, uri: docManager.getUri(filePath) };
+}
+
 // ---------------------------------------------------------------------------
 // Capability checks
 // ---------------------------------------------------------------------------
@@ -172,10 +203,10 @@ export function checkCapability(
   if (!caps) return false;
 
   const parts = capabilityPath.split(".");
-  let current: any = caps;
+  let current: unknown = caps;
   for (const part of parts) {
-    if (current == null || typeof current !== "object") return false;
-    current = current[part];
+    if (current === null || typeof current !== "object") return false;
+    current = (current as Record<string, unknown>)[part];
   }
   return current != null && current !== false;
 }

@@ -19,6 +19,8 @@ import { subagentIdSlug } from "../utils/subagent-id.ts";
 import type { RoleConfig, SubAgentConfig, DispatchRoleConfig, GraphRoleConfig, MemoryConfig } from "../types.ts";
 import { parseMemoryConfig } from "../memory/config.ts";
 import { roleToolPreloadField } from "./tool-preload.ts";
+import { parseToolsField } from "./tools-field.ts";
+import { splitSkillNames } from "../utils/skill-name.ts";
 import { RoleMode, ROLE_MODE_VALUES, SUBAGENT_ID_SEPARATOR, INHERITABLE_FIELDS, ROLE_YAML } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type { Logger, ILogObj } from "../logger.ts";
@@ -187,6 +189,12 @@ function parseDispatchConfig(
 
   const validFields: Record<string, number> = {};
   const knownKeys = [
+    "maxInputTokensPerRequest",
+    "maxOutputTokensPerRequest",
+    "maxCostPerRequest",
+    "maxInputTokensPerSession",
+    "maxCostPerSession",
+    "budgetSampleIntervalMs",
     "backgroundStaleTimeoutMs",
     "syncPromptTimeoutMs",
   ];
@@ -319,13 +327,38 @@ async function resolveRolePrompt(
   return null;
 }
 
+/** Validate a role/subagent skills field, warning about rejected entries. */
+function parseSkillNameField(
+  raw: unknown,
+  context: string,
+  field: "skills" | "opencode_skills",
+): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = splitSkillNames(raw);
+  if (parsed.malformed) {
+    log.warn(`${context}: "${field}" must be an array of skill names — field ignored`);
+    return undefined;
+  }
+  if (parsed.rejected.length > 0) {
+    log.warn(`${context}: ignoring invalid ${field} entries`, {
+      rejected: parsed.rejected.map((value) => String(value)),
+    });
+  }
+  return parsed.names;
+}
+
 function buildRoleConfig(
   resolved: Record<string, unknown>,
   prompt: string,
   dispatchConfig: DispatchRoleConfig | undefined,
   graphConfig: GraphRoleConfig | undefined,
   memoryConfig: MemoryConfig | undefined,
+  roleId: string,
 ): RoleConfig {
+  const skills = parseSkillNameField(resolved.skills, `Role "${roleId}"`, "skills");
+  const opencodeSkills = parseSkillNameField(resolved.opencode_skills, `Role "${roleId}"`, "opencode_skills");
+  const tools = parseToolsField(resolved.tools, `Role "${roleId}"`, message => log.warn(message));
+  const toolField = tools === undefined ? {} : { tools };
   return {
     name: resolved.name as string,
     description: (resolved.description as string) ?? "",
@@ -346,18 +379,12 @@ function buildRoleConfig(
     ...(typeof resolved.variant === "string"
       ? { variant: resolved.variant }
       : {}),
-    ...(Array.isArray(resolved.skills)
-      ? { skills: resolved.skills as string[] }
-      : {}),
-    ...(Array.isArray(resolved.opencode_skills)
-      ? { opencode_skills: resolved.opencode_skills as string[] }
-      : {}),
+    ...(skills !== undefined ? { skills } : {}),
+    ...(opencodeSkills !== undefined ? { opencode_skills: opencodeSkills } : {}),
     ...(resolved.permission != null && typeof resolved.permission === "object"
       ? { permission: resolved.permission as RoleConfig["permission"] }
       : {}),
-    ...(resolved.tools != null && typeof resolved.tools === "object"
-      ? { tools: resolved.tools as Record<string, boolean> }
-      : {}),
+    ...toolField,
     ...roleToolPreloadField(resolved.tool_preload, resolved.name as string, message => log.warn(message)),
     ...(typeof resolved.temperature === "number"
       ? { temperature: resolved.temperature }
@@ -453,7 +480,7 @@ async function loadOneRole(
     }
   }
 
-  const config = buildRoleConfig(resolved, prompt, dispatchConfig, graphConfig, memoryConfig);
+  const config = buildRoleConfig(resolved, prompt, dispatchConfig, graphConfig, memoryConfig, roleId);
 
   const mergedSubagents = mergedMap.size > 0 ? Array.from(mergedMap.values()) : undefined;
   if (mergedSubagents) {

@@ -1286,7 +1286,7 @@ describe("NotificationManager", () => {
       idleDelayMs: 100,
     };
 
-    mgr.reloadConfig(newGlobal, new Map());
+    await mgr.reloadConfig(newGlobal, new Map());
 
     const cfg = mgr.getConfigForSession("ses_reload");
     expect(cfg.enabled).toBe(false);

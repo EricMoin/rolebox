@@ -41,6 +41,8 @@ export class NotificationThrottle {
   private timestamps: Map<string, number[]> = new Map();
   /** Periodic full-prune interval handle (5-minute interval). */
   private pruneIntervalId: ReturnType<typeof setInterval> | null = null;
+  /** Longest configured window (top-level or per-event) for safe pruning. */
+  private readonly maxWindowMs: number;
 
   constructor(config: ThrottleConfig) {
     if (!config || typeof config !== "object") {
@@ -54,8 +56,9 @@ export class NotificationThrottle {
       };
     }
 
+    this.maxWindowMs = this.computeMaxWindowMs();
     // ── Start periodic full-prune timer (every 5 minutes) ──────────
-    const maxWindowMs = this.computeMaxWindowMs();
+    const maxWindowMs = this.maxWindowMs;
     if (maxWindowMs > 0) {
       this.pruneIntervalId = setInterval(() => {
         this.pruneByWindow(maxWindowMs);
@@ -81,39 +84,33 @@ export class NotificationThrottle {
       ? 1
       : this.config.maxPerWindow;
 
-    // ── Auto-prune: remove timestamps older than top-level windowMs ──
-    const pruneCutoff = now - topWindowMs;
-    for (const [key, stamps] of this.timestamps) {
-      const filtered = stamps.filter((t) => t >= pruneCutoff);
-      if (filtered.length === 0) {
-        this.timestamps.delete(key);
-      } else {
-        this.timestamps.set(key, filtered);
-      }
-    }
+    // Prune against the LONGEST configured window. Using the top-level
+    // window here would delete timestamps that a longer per-event window
+    // still needs for its maxPerWindow limit.
+    this.pruneByWindow(this.maxWindowMs);
 
     const key = `${sessionID}:${eventType}`;
     const perEvent = this.config.perEventType?.[eventType];
     const effectiveWindowMs = perEvent?.windowMs ?? topWindowMs;
     const effectiveMaxPerWindow = perEvent?.maxPerWindow ?? topMaxPerWindow;
 
-    const currentStamps = this.timestamps.get(key) ?? [];
+    const storedStamps = this.timestamps.get(key) ?? [];
     const effectiveCutoff = now - effectiveWindowMs;
-    const recentStamps = currentStamps.filter((t) => t >= effectiveCutoff);
+    const recentStamps = storedStamps.filter((t) => t >= effectiveCutoff);
 
     if (recentStamps.length >= effectiveMaxPerWindow) {
       return false;
     }
 
-    if (currentStamps.length > 0) {
-      const lastStamp = currentStamps[currentStamps.length - 1];
+    if (storedStamps.length > 0) {
+      const lastStamp = storedStamps[storedStamps.length - 1];
       if (now - lastStamp < 1000) {
         return false;
       }
     }
 
-    currentStamps.push(now);
-    this.timestamps.set(key, currentStamps);
+    recentStamps.push(now);
+    this.timestamps.set(key, recentStamps);
     return true;
   }
 
@@ -127,19 +124,8 @@ export class NotificationThrottle {
    * Also removes keys whose arrays have become empty.
    */
   prune(): void {
-    const now = Date.now();
-    const windowMs = this.config.windowMs;
-    if (windowMs <= 0) return;
-
-    const cutoff = now - windowMs;
-    for (const [key, stamps] of this.timestamps) {
-      const filtered = stamps.filter((t) => t >= cutoff);
-      if (filtered.length === 0) {
-        this.timestamps.delete(key);
-      } else {
-        this.timestamps.set(key, filtered);
-      }
-    }
+    if (this.maxWindowMs <= 0) return;
+    this.pruneByWindow(this.maxWindowMs);
   }
 
   /**

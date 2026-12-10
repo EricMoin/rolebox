@@ -1,14 +1,16 @@
-import { join, dirname, isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { ExtensionModule } from "./types.ts";
 import { createSubLogger } from "../logger.ts";
+import { ReloadableModuleCache } from "../utils/dynamic-module-cache.ts";
 
 const log = createSubLogger("ext:loader");
 
-const cache = new Map<string, ExtensionModule | null>();
+const cache = new ReloadableModuleCache<ExtensionModule>();
 
 /**
  * Dynamically import an extension module from disk.
  * Returns null (never throws) on failure — logs a warning.
+ * Failed loads are not cached, so a later call retries the file.
  * @param modulePath Path to the module file (relative to roleDir or absolute)
  * @param roleDir The role's directory for relative path resolution
  */
@@ -19,21 +21,12 @@ export async function loadExtensionModule(
   const abs = isAbsolute(modulePath)
     ? modulePath
     : join(roleDir, modulePath);
-
-  if (cache.has(abs)) return cache.get(abs)!;
-
-  try {
-    const mod = (await import(abs)) as ExtensionModule;
-    cache.set(abs, mod);
-    return mod;
-  } catch (err) {
+  return cache.load(abs, (err) => {
     log.warn("Failed to load extension module", { modulePath: abs, err });
-    cache.set(abs, null);
-    return null;
-  }
+  });
 }
 
-/** Clear the module cache — for testing or hot-reload scenarios. */
+/** Clear the module cache so the next load imports fresh code. */
 export function clearExtensionModuleCache(): void {
   cache.clear();
 }

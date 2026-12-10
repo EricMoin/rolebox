@@ -110,9 +110,10 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     process.env.BENCHMARK_TEST_UNLISTED = "synthetic-unlisted-value";
     process.env.NODE_OPTIONS = "--no-warnings";
     process.env.HOME = "ignored-home-override";
+    process.env.XDG_STATE_HOME = "untrusted-state-override";
     process.env.ROLEBOX_HOT_RELOAD = "true";
     const input = request("environment");
-    input.host.env = ["BENCHMARK_TEST_ALLOWED", "HOME", "ROLEBOX_HOT_RELOAD"];
+    input.host.env = ["BENCHMARK_TEST_ALLOWED", "HOME", "XDG_STATE_HOME", "ROLEBOX_HOT_RELOAD"];
     const result = await runBenchmarkWorker(input, { workerPath });
     expect(result.status, result.diagnostic).toBe("completed");
     const output = JSON.parse(result.output);
@@ -120,6 +121,7 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(output.unexpected).toBe(false);
     expect(output.injectedOptions).toBe(false);
     expect(output.homeIsOverridden).toBe(true);
+    expect(output.stateIsOverridden).toBe(true);
     expect(output.hotReload).toBe("false");
     expect(output.recovery).toBe("off");
     expect(output.requestMode).toBe(0o600);
@@ -137,6 +139,15 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     const controller = new AbortController();
     controller.abort();
     const result = await runBenchmarkWorker(request("cancel"), { signal: controller.signal, workerPath });
+    expect(result.status).toBe("cancelled");
+    expect(result.terminationConfirmed).toBe(true);
+    expect(existsSync(join(workspace, "started.json"))).toBe(false);
+  });
+
+  it("checks cancellation before rejecting an invalid deadline", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runBenchmarkWorker({ ...request("cancel"), timeoutMs: 0 }, { signal: controller.signal, workerPath });
     expect(result.status).toBe("cancelled");
     expect(result.terminationConfirmed).toBe(true);
     expect(existsSync(join(workspace, "started.json"))).toBe(false);

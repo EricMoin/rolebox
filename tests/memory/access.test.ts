@@ -92,6 +92,39 @@ describe("memory access and provenance", () => {
     }
   });
 
+  it("touches many entries in one batch without crossing role visibility", () => {
+    const own = store.write(entry());
+    const second = store.write(entry({ title: "Second" }));
+    const foreign = store.write(entry({ role_id: "role-b" }));
+    store.touchMany([own, second, foreign, own], "role-a");
+    expect(store.read(own)?.access_count).toBe(1);
+    expect(store.read(second)?.access_count).toBe(1);
+    expect(store.read(foreign)?.access_count).toBe(0);
+  });
+
+  it("updates all recall hits through one batch call", async () => {
+    store.write(entry({ title: "Cache alpha" }));
+    store.write(entry({ title: "Cache beta" }));
+    const spy = vi.spyOn(MemoryStore.prototype, "touchMany");
+    const legacy = vi.spyOn(MemoryStore.prototype, "touch");
+    try {
+      const recall = createMemoryRecallTool();
+      const result = await recall.execute(
+        z.object(recall.args).parse({ query: "Cache", format: "json", limit: 10 }),
+        context("role-a"),
+      );
+      const rows = JSON.parse(text(result));
+      expect(rows).toHaveLength(2);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]![0]).toHaveLength(2);
+      expect(legacy).not.toHaveBeenCalled();
+      expect(store.list({ roleId: "role-a" }).map((row) => store.read(row.id)?.access_count)).toEqual([1, 1]);
+    } finally {
+      spy.mockRestore();
+      legacy.mockRestore();
+    }
+  });
+
   it("opens synchronously with the same schema and observes subsequent asynchronous writes", async () => {
     const freshDirectory = join(directory, "fresh-workspace");
     const sync = MemoryStore.open(freshDirectory);

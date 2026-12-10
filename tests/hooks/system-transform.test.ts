@@ -397,6 +397,45 @@ describe("handleSystemTransform — function block and graph state", () => {
     const fnBlock = output.system.find((s) => s.includes("## Available functions") || s.includes("fn1"));
     expect(fnBlock).toBeDefined();
   });
+
+  it("emits a requires reminder instead of a function block when dependencies are missing", async () => {
+    functionSessionState.clear("sess-1");
+    functionSessionState.activate("sess-1", ["fn1"]);
+    const output = { system: [] as string[] };
+
+    await handleSystemTransform(
+      { sessionID: "sess-1", agent: "agent-a" },
+      output,
+      makeState(),
+      minimalDeps({ roleFunctionsMap: new Map([["agent-a", [makeFn("fn1", { requires: ["missing"] })]]]) }),
+    );
+
+    const text = output.system.join("\n");
+    expect(text).toContain("activate required functions first");
+    expect(text).toContain("'missing'");
+  });
+
+  it("falls back to summary-free memory context when the memory store cannot open", async () => {
+    const state = makeState();
+    const output = { system: [] as string[] };
+    functionSessionState.clear("sess-1");
+    await handleSystemTransform(
+      { sessionID: "sess-1", agent: "agent-a" },
+      output,
+      state,
+      minimalDeps({
+        roleFunctionsMap: new Map([["agent-a", [] as any]]),
+        roleMap: new Map([["agent-a", {
+          id: "agent-a", prompt: "", functions: [], subagents: [],
+          config: { name: "A", description: "A", prompt: "A", tools: ["memory_recall"], memory: { inject: true } },
+        } as any]]),
+        memoryStoreProvider: () => { throw new Error("store unavailable"); },
+      }),
+    );
+    const text = output.system.join("\n");
+    expect(text).toContain("## Memory workflow");
+    expect(text).not.toContain("## Available memory");
+  });
 });
 
 describe("handleSystemTransform — metadata injection via builtinConfig", () => {

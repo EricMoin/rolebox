@@ -1,0 +1,61 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { atomicWrite, atomicWriteSync, uniqueTmpPath } from "../../src/function/fs-util.ts";
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tmpDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "fs-util-test-"));
+  dirs.push(dir);
+  return dir;
+}
+
+describe("atomic writes", () => {
+  it("replaces an existing target without a missing-file window", async () => {
+    const dir = tmpDir();
+    const target = join(dir, "state.json");
+    writeFileSync(target, "old", "utf-8");
+    let missing = false;
+    let reading = true;
+    const reader = setInterval(() => {
+      try {
+        readFileSync(target, "utf-8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") missing = true;
+      }
+    }, 0);
+    try {
+      await atomicWrite(target, "new-content".repeat(64_000));
+      expect(readFileSync(target, "utf-8").startsWith("new-content")).toBe(true);
+    } finally {
+      clearInterval(reader);
+      reading = false;
+    }
+    void reading;
+    expect(missing).toBe(false);
+    expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("sync overwrite leaves one complete target and no temp files", () => {
+    const dir = tmpDir();
+    const target = join(dir, "nested", "state.json");
+    atomicWriteSync(target, "one");
+    atomicWriteSync(target, "two");
+    expect(readFileSync(target, "utf-8")).toBe("two");
+    expect(readdirSync(join(dir, "nested"))).toEqual(["state.json"]);
+  });
+
+  it("builds unique sibling temp paths", () => {
+    const a = uniqueTmpPath("/tmp/x.json");
+    const b = uniqueTmpPath("/tmp/x.json");
+    expect(a).not.toBe(b);
+    expect(a.startsWith("/tmp/x.json.")).toBe(true);
+    expect(a.endsWith(".tmp")).toBe(true);
+  });
+});

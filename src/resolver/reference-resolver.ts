@@ -1,4 +1,4 @@
-import { resolve as pathResolve, relative, dirname, basename, extname } from "node:path";
+import { resolve as pathResolve, relative, basename, extname } from "node:path";
 import fg from "fast-glob";
 import yaml from "js-yaml";
 import type { ReferenceEntry, ResolvedReference } from "../types.ts";
@@ -6,15 +6,13 @@ import type { ReferenceScope } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
 import { toPosixPath } from "../utils/paths.ts";
+import { resolveWithinRoot } from "../utils/workspace-path.ts";
 
 const log = createSubLogger("reference-resolver");
 
-/**
- * Module-level cache for frontmatter description extraction.
- * Keyed by absolute filePath so different baseDir invocations naturally
- * use separate cache entries (different absolute paths → no collision).
- */
-const descriptionCache = new Map<string, Promise<string | undefined>>();
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 /**
  * Derive a human-readable name from a reference file path.
@@ -45,31 +43,10 @@ function deriveDescriptionFromName(name: string): string {
 
 /**
  * Extract description from a markdown file's YAML frontmatter.
- * Returns undefined if no frontmatter or no description field.
- * Results are cached in the module-level descriptionCache keyed by absolute
- * filePath, so files read during discoverReferences are not re-read by
- * resolveExplicitReferences within the same resolveAllReferences chain.
+ * Returns undefined if no frontmatter or no description field. The file is
+ * read on every resolution so a hot reload sees edited descriptions.
  */
 async function extractFrontmatterDescription(
-  filePath: string,
-): Promise<string | undefined> {
-  // Check cache first
-  const cached = descriptionCache.get(filePath);
-  if (cached !== undefined) return cached;
-
-  // Cache miss — extract and store the promise so concurrent calls deduplicate
-  const promise = extractFrontmatterDescriptionInner(filePath);
-  if (descriptionCache.size >= 500) {
-    descriptionCache.clear();
-  }
-  descriptionCache.set(filePath, promise);
-  return promise;
-}
-
-/**
- * Inner implementation: reads the file and parses YAML frontmatter.
- */
-async function extractFrontmatterDescriptionInner(
   filePath: string,
 ): Promise<string | undefined> {
   try {
@@ -151,12 +128,35 @@ export async function resolveExplicitReferences(
   scope: ReferenceScope,
 ): Promise<ResolvedReference[]> {
   const resolved: ResolvedReference[] = [];
+  if (!isPlainRecord(declarations)) {
+    log.warn("Skipping malformed references declaration: expected a mapping");
+    return resolved;
+  }
 
   for (const [key, value] of Object.entries(declarations)) {
     const entry: ReferenceEntry =
       typeof value === "string" ? { path: value } : value;
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      typeof entry.path !== "string" ||
+      entry.path.trim() === "" ||
+      (entry.description !== undefined && typeof entry.description !== "string")
+    ) {
+      log.warn(`Skipping reference "${key}": invalid declaration`);
+      continue;
+    }
 
-    const filePath = pathResolve(baseDir, entry.path);
+    let filePath: string;
+    try {
+      filePath = resolveWithinRoot(baseDir, entry.path);
+    } catch (err) {
+      log.warn(`Skipping reference "${key}": path escapes the declaring directory`, {
+        path: entry.path,
+        error: formatError(err),
+      });
+      continue;
+    }
 
     try {
       if (!(await fileExists(filePath))) {
@@ -206,7 +206,14 @@ export async function resolveAllReferences(
 ): Promise<ResolvedReference[]> {
   const discovered = await discoverReferences(baseDir, scope);
 
-  if (!explicitDeclarations || Object.keys(explicitDeclarations).length === 0) {
+  if (explicitDeclarations === undefined || explicitDeclarations === null) {
+    return discovered;
+  }
+  if (!isPlainRecord(explicitDeclarations)) {
+    log.warn("Skipping malformed references declaration: expected a mapping");
+    return discovered;
+  }
+  if (Object.keys(explicitDeclarations).length === 0) {
     return discovered;
   }
 

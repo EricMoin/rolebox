@@ -4,10 +4,9 @@ import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { CompletionItem, MarkupContent } from "../types.ts";
 import {
-  extractLanguageId,
-  ensureSynced,
+  prepareLspDocument,
+  lspToolError,
   formatCompletionKind,
-  checkCapability,
   capabilityNotSupported,
 } from "./utils.ts";
 
@@ -33,21 +32,19 @@ export function createLspCompletionTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "completionProvider")) {
-          return capabilityNotSupported("completion");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "completionProvider",
+          capabilityNotSupported("completion"),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<CompletionItem[] | { isIncomplete: boolean; items: CompletionItem[] } | null>(
           "textDocument/completion",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!result) {
@@ -98,13 +95,7 @@ export function createLspCompletionTool(
 
         return lines.join("\n");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });

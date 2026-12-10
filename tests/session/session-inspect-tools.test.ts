@@ -94,6 +94,41 @@ describe("createSessionReadTool", () => {
     expect(result).toContain("Task A");
   });
 
+  it("paginates chronologically from the full transcript instead of the host tail window", async () => {
+    const all = Array.from({ length: 6 }, (_, index) => ({
+      info: { id: `msg_${index + 1}`, sessionID: "ses_1", role: "user" as const, time: { created: index } },
+      parts: [{
+        id: `p${index + 1}`, sessionID: "ses_1", messageID: `msg_${index + 1}`,
+        type: "text", text: `Message body ${index + 1}`,
+      }],
+    }));
+    let capturedLimit: number | undefined = 123;
+    const tool = createSessionReadTool(mockClient({
+      sessionGet: () => Promise.resolve(makeSession({ id: "ses_1" })),
+      sessionMessages: ((_id: string, options?: { limit?: number }) => {
+        capturedLimit = options?.limit;
+        // Faithful to the port contract: a limit selects the most recent N.
+        return Promise.resolve(options?.limit ? all.slice(-options.limit) : all);
+      }) as never,
+    }));
+    const result = await tool.execute({ ...defaultArgs, limit: 2, offset: 2 } as never, defaultCtx) as string;
+    expect(capturedLimit).toBeUndefined();
+    expect(result).toContain("Message body 3");
+    expect(result).toContain("Message body 4");
+    expect(result).not.toContain("Message body 1");
+    expect(result).not.toContain("Message body 5");
+    expect(result).toContain("[Message 3]");
+    expect(result).toContain("[Message 4]");
+
+    const firstPage = await tool.execute({ ...defaultArgs, limit: 2, offset: 0 } as never, defaultCtx) as string;
+    expect(firstPage).toContain("Message body 1");
+    expect(firstPage).toContain("Message body 2");
+    expect(firstPage).not.toContain("Message body 3");
+
+    const empty = await tool.execute({ ...defaultArgs, limit: 2, offset: 99 } as never, defaultCtx) as string;
+    expect(empty).toContain("has no messages in the requested range");
+  });
+
   it("applies offset to messages", async () => {
     const tool = createSessionReadTool(mockClient({
       sessionGet: () => Promise.resolve(makeSession({ id: "ses_1" })),

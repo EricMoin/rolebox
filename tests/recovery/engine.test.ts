@@ -14,6 +14,7 @@ import { StrategyRegistry } from "../../src/recovery/strategies/registry.ts";
 import { registerBuiltinStrategies } from "../../src/recovery/strategies/index.ts";
 import type { RecoveryConfig, RecoveryStrategy, RecoveryErrorCategory } from "../../src/recovery/types.ts";
 import { PatternRegistry } from "../../src/recovery/error-detection.ts";
+import { KNOWN_STRATEGIES } from "../../src/recovery/config.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -319,5 +320,26 @@ describe("RecoveryEngine", () => {
       makeDeps(),
     );
     await expect(engine.dispose()).resolves.toBeUndefined();
+  });
+});
+
+describe("RecoveryEngine lifecycle hygiene", () => {
+  it("flushes persisted state on dispose even when metrics are disabled", async () => {
+    const flushSync = vi.fn();
+    const engine = new RecoveryEngine(
+      makeConfig({ persistState: true, collectMetrics: false }),
+      { flushSync } as unknown as RecoveryStateStore,
+      makeDeps(),
+    );
+    await engine.dispose();
+    expect(flushSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mutate the process-global known strategy set", () => {
+    const engine = new RecoveryEngine(makeConfig(), makeStateStore("/tmp"), makeDeps());
+    const name = "engine_local_strategy";
+    engine.registerStrategy({ name, async execute() { return { status: "success" }; } });
+    expect(engine.getStrategyRegistry().has(name)).toBe(true);
+    expect(KNOWN_STRATEGIES.has(name)).toBe(false);
   });
 });

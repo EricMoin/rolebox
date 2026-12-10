@@ -138,11 +138,10 @@ describe("(a) Stale lock recovery", () => {
     expect(existsSync(statePath + ".lock")).toBe(false);
   });
 
-  it("recovers a stale lock with live pid past the timeout boundary", () => {
+  it("does not steal an old lock whose live holder keeps it (age is not ownership)", () => {
     const dir = tmpDir();
     const statePath = join(dir, "loops-stale.json");
 
-    // Write a lock with our own PID but with startedAt beyond StaleLockTimeoutMs
     writeFileSync(
       statePath + ".lock",
       JSON.stringify({
@@ -154,9 +153,8 @@ describe("(a) Stale lock recovery", () => {
     );
 
     const lock = acquireStateLock(statePath);
-    expect(lock.ok).toBe(true);
-
-    lock.release();
+    expect(lock.ok).toBe(false);
+    expect(lock.heldByPid).toBe(process.pid);
   });
 
   it("does NOT reclaim a live lock within the timeout window", () => {

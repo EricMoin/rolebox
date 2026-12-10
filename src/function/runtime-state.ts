@@ -26,9 +26,15 @@ export class FunctionRuntimeManager {
   private store?: FunctionRuntimeStore;
   private _dirty = false;
   private _timer?: ReturnType<typeof setTimeout>;
+  private _revision = 0;
 
   setStoreDirectory(dir: string): void {
+    // Persist changes through the old store before switching; then detach the
+    // old dirty marker so pending state cannot be written into the new
+    // workspace's file. recover() hydrates the in-memory map for the new store.
+    this.flushSync();
     this.store = new FunctionRuntimeStore(dir);
+    this._dirty = false;
   }
 
   init(sessionID: string, fn: string, schemaVersion: number): FnState {
@@ -77,16 +83,24 @@ export class FunctionRuntimeManager {
 
   private _persist(): void {
     if (!this.store) return;
+    this._revision += 1;
     this._dirty = true;
     if (this._timer) return;
     this._timer = setTimeout(() => {
       this._timer = undefined;
-      if (!this._dirty) return;
-      this._dirty = false;
-      this.store!.save(this.states).catch((err) => {
-        log.warn("Failed to persist function runtime state", { err });
+      if (!this._dirty || !this.store) return;
+      const store = this.store;
+      const revision = this._revision;
+      void store.save(this.states).then((ok) => {
+        if (!ok) {
+          // Keep dirty; a later change or flushSync retries the write.
+          this._dirty = true;
+          return;
+        }
+        if (this._revision === revision) this._dirty = false;
       });
     }, 500);
+    (this._timer as unknown as { unref?: () => void }).unref?.();
   }
 
   flushSync(): void {
@@ -95,14 +109,24 @@ export class FunctionRuntimeManager {
       this._timer = undefined;
     }
     if (!this._dirty || !this.store) return;
-    this._dirty = false;
-    this.store.saveSync(this.states);
+    const store = this.store;
+    const revision = this._revision;
+    if (store.saveSync(this.states) && this._revision === revision) {
+      this._dirty = false;
+    }
   }
 
   recover(): void {
     if (!this.store) return;
     const loaded = this.store.load();
-    if (loaded) this.states = loaded;
+    // A missing file means this workspace has no state: drop any in-memory
+    // state left over from a previous workspace instead of leaking it.
+    this.states = loaded ?? new Map();
+    this._dirty = false;
+    if (this._timer) {
+      clearTimeout(this._timer);
+      this._timer = undefined;
+    }
   }
 
   /**

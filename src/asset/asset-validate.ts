@@ -88,6 +88,25 @@ function collectSubagentFunctions(
 
 // ── Validation logic ─────────────────────────────────────────────────────────
 
+/**
+ * True when an owner id is the filter target or lives below it. Synthetic
+ * owner paths join resolved ids with `/` (e.g. parent/parent--child), so a
+ * resolved subagent id also matches as a complete path segment.
+ */
+function inRoleScope(id: string, roleFilter: string | undefined): boolean {
+  return !roleFilter || id === roleFilter || id.startsWith(roleFilter + "/") ||
+    id.split("/").includes(roleFilter);
+}
+
+/** A subagent is in scope when it or one of its ancestors matches the filter. */
+function subagentMatches(
+  subId: string,
+  parentId: string,
+  roleFilter: string | undefined,
+): boolean {
+  return inRoleScope(subId, roleFilter) || inRoleScope(parentId, roleFilter);
+}
+
 function checkMissingDependencies(
   roles: ResolvedRole[],
   knownFunctions: Set<string>,
@@ -96,12 +115,9 @@ function checkMissingDependencies(
   const issues: ValidationIssue[] = [];
 
   for (const role of roles) {
-    if (roleFilter && role.id !== roleFilter && !role.id.startsWith(roleFilter + "/")) {
+    if (inRoleScope(role.id, roleFilter)) {
       checkRoleFunctions(role.functions, role.id, knownFunctions, issues);
-      checkSubagentFunctions(role.subagents, role.id, knownFunctions, issues, roleFilter);
-      continue;
     }
-    checkRoleFunctions(role.functions, role.id, knownFunctions, issues);
     checkSubagentFunctions(role.subagents, role.id, knownFunctions, issues, roleFilter);
   }
 
@@ -138,9 +154,7 @@ function checkSubagentFunctions(
 ): void {
   for (const sub of subagents) {
     const subId = `${parentId}/${sub.id}`;
-    const matchesFilter =
-      !roleFilter || subId === roleFilter || subId.startsWith(roleFilter + "/") || parentId.startsWith(roleFilter);
-    if (matchesFilter) {
+    if (subagentMatches(subId, parentId, roleFilter)) {
       checkRoleFunctions(sub.functions, subId, knownFunctions, issues);
     }
     if (sub.subagents && sub.subagents.length > 0) {
@@ -155,7 +169,7 @@ function checkBrokenReferences(
 ): Promise<ValidationIssue[]> {
   const checks: Array<{ ownerId: string; ref: ResolvedReference }> = [];
   for (const role of roles) {
-    if (!roleFilter || role.id === roleFilter || role.id.startsWith(roleFilter + "/")) {
+    if (inRoleScope(role.id, roleFilter)) {
       for (const ref of role.references) {
         checks.push({ ownerId: role.id, ref });
       }
@@ -173,9 +187,7 @@ function collectSubagentReferences(
 ): void {
   for (const sub of subagents) {
     const subId = `${parentId}/${sub.id}`;
-    const matchesFilter =
-      !roleFilter || subId === roleFilter || subId.startsWith(roleFilter + "/") || parentId.startsWith(roleFilter);
-    if (matchesFilter) {
+    if (subagentMatches(subId, parentId, roleFilter)) {
       for (const ref of sub.references) {
         checks.push({ ownerId: subId, ref });
       }
@@ -221,12 +233,10 @@ function checkTransitionConditions(
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   for (const role of roles) {
-    if (!roleFilter || role.id === roleFilter || role.id.startsWith(roleFilter + "/")) {
+    if (inRoleScope(role.id, roleFilter)) {
       checkRoleTransitions(role.functions, role.id, knownConditions, issues);
-      checkSubagentTransitions(role.subagents, role.id, knownConditions, issues, roleFilter);
-    } else {
-      checkSubagentTransitions(role.subagents, role.id, knownConditions, issues, roleFilter);
     }
+    checkSubagentTransitions(role.subagents, role.id, knownConditions, issues, roleFilter);
   }
   return issues;
 }
@@ -267,9 +277,7 @@ function checkSubagentTransitions(
 ): void {
   for (const sub of subagents) {
     const subId = `${parentId}/${sub.id}`;
-    const matchesFilter =
-      !roleFilter || subId === roleFilter || subId.startsWith(roleFilter + "/") || parentId.startsWith(roleFilter);
-    if (matchesFilter) {
+    if (subagentMatches(subId, parentId, roleFilter)) {
       checkRoleTransitions(sub.functions, subId, knownConditions, issues);
     }
     if (sub.subagents && sub.subagents.length > 0) {

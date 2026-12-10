@@ -4,7 +4,9 @@
  * registration gate and graph node grants remain independent restrictions.
  */
 
-import type { ResolvedRole, ResolvedSubAgent } from "../types.ts";
+import type { ResolvedRole } from "../types.ts";
+import { roleToolGranted, roleToolGrantHint } from "../utils/tool-grant.ts";
+import { decideFamilyToolGrant, type ToolGrantDecision } from "./tool-grants.ts";
 
 /** Kept independent of the computer driver stack; tests check registry parity. */
 export const COMPUTER_TOOL_NAMES = [
@@ -41,51 +43,24 @@ export function roleGrantsComputerTool(
   tools: Record<string, boolean> | undefined,
   toolName: string,
 ): boolean {
-  if (tools === undefined) return true;
-  if (tools[toolName] !== undefined) return tools[toolName] === true;
-  const match = Object.keys(tools)
-    .filter(pattern => pattern.endsWith("*") && toolName.startsWith(pattern.slice(0, -1)))
-    .sort((a, b) => b.length - a.length)[0];
-  return match === undefined || tools[match] === true;
+  return roleToolGranted(tools, toolName);
 }
 
 export function computerToolGrantHint(toolName: string): string {
-  return `remove the disabling rule or set "${toolName}: true" in the role's role.yaml tools: map`;
+  return roleToolGrantHint(toolName);
 }
 
-export type ComputerGrantDecision =
-  | { readonly granted: true }
-  | { readonly granted: false; readonly reason: string };
+export type ComputerGrantDecision = ToolGrantDecision;
 
-function findRole(roles: readonly (ResolvedRole | ResolvedSubAgent)[], id: string): ResolvedRole | ResolvedSubAgent | undefined {
-  for (const role of roles) {
-    if (role.id === id) return role;
-    const child = findRole(role.subagents, id);
-    if (child) return child;
-  }
-  return undefined;
-}
-
-/** A base agent is allowed; a named role must resolve to its current config. */
 export function decideComputerToolGrant(input: {
   toolName: string;
   roleId: string | null | undefined;
   roles: readonly ResolvedRole[];
 }): ComputerGrantDecision {
-  const { toolName, roleId, roles } = input;
-  if (roleId === null || roleId === undefined || roleId.length === 0) return { granted: true };
-  const role = findRole(roles, roleId);
-  if (role === undefined) {
-    return {
-      granted: false,
-      reason: `Computer use denied for role "${roleId}": the role is not in the resolved role set, so its policy for "${toolName}" cannot be checked.`,
-    };
-  }
-  if (!roleGrantsComputerTool(role.config.tools, toolName)) {
-    return {
-      granted: false,
-      reason: `Computer use denied for role "${roleId}": its role.yaml tools: map disables "${toolName}" — ${computerToolGrantHint(toolName)}.`,
-    };
-  }
-  return { granted: true };
+  return decideFamilyToolGrant({
+    familyLabel: "Computer",
+    toolName: input.toolName,
+    roleId: input.roleId,
+    roles: input.roles,
+  });
 }

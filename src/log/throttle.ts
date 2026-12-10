@@ -56,6 +56,9 @@ export interface LogThrottle {
   reset(): void;
 }
 
+/** Upper bound on retained throttle windows; oldest keys are evicted. */
+export const MAX_THROTTLE_WINDOWS = 4096;
+
 /** Injection seam for the clock the windows are measured with. */
 export interface LogThrottleOptions {
   readonly now?: () => number;
@@ -92,7 +95,17 @@ export function createLogThrottle(options?: LogThrottleOptions): LogThrottle {
     // One window per subject: the subject is part of the key, so the empty
     // subject and every named one are measured apart from each other.
     const windowKey = logThrottleKey(key, "", typeof subject === "string" ? subject : "");
-    const state = windows.get(windowKey) ?? { last: undefined, pending: 0 };
+    let state = windows.get(windowKey);
+    if (state === undefined) {
+      if (windows.size >= MAX_THROTTLE_WINDOWS) {
+        const oldest = windows.keys().next();
+        if (oldest.done !== true) windows.delete(oldest.value);
+      }
+      state = { last: undefined, pending: 0 };
+    } else {
+      // Refresh insertion order so eviction is least-recently-used.
+      windows.delete(windowKey);
+    }
     windows.set(windowKey, state);
 
     const window = typeof throttleMs === "number" && Number.isFinite(throttleMs) ? throttleMs : 0;

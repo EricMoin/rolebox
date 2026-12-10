@@ -225,3 +225,65 @@ describe("builtin-only turn-end pipeline", () => {
     expect(pipelineCall.agent).toBe(directCall.agent);
   });
 });
+
+// ── Refactored builtin branch coverage ──────────────────────────────────
+
+describe("builtin continuation gates", () => {
+  it("completes a function when continue_until is satisfied without prompting", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn({ continue_until: "plan_todos_complete()" })],
+    }));
+    expect(result).toBe(false);
+    expect(client.prompt).not.toHaveBeenCalled();
+    expect(functionRuntime.get(SID, "plan")?.phase).toBe("complete");
+  });
+
+  it("skips continuation while declared evidence is missing", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn({ requires_evidence: ["tests"] })],
+    }));
+    expect(result).toBe(false);
+    expect(client.prompt).not.toHaveBeenCalled();
+    expect(functionRuntime.get(SID, "plan")?.phase).toBe("active");
+  });
+
+  it("force-unblocks an expired gate before deciding continuation", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const state = functionRuntime.get(SID, "plan")!;
+    state.phase = "gated";
+    state.blockedAt = Date.now() - 1_000;
+    state.blockedTimeoutMs = 1;
+    state.evidenceObserved["paused"] = true;
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn()],
+    }));
+    expect(result).toBe(true);
+    expect(state.phase).toBe("active");
+    expect(state.evidenceObserved.paused).toBe(false);
+    expect(client.prompt).toHaveBeenCalledOnce();
+  });
+
+  it("leaves a still-gated function alone", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const state = functionRuntime.get(SID, "plan")!;
+    state.phase = "gated";
+    state.blockedAt = Date.now();
+    state.blockedTimeoutMs = 60_000;
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn()],
+    }));
+    expect(result).toBe(false);
+    expect(state.phase).toBe("gated");
+    expect(client.prompt).not.toHaveBeenCalled();
+  });
+});

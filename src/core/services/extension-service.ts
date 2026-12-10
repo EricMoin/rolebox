@@ -4,6 +4,7 @@ import type { PluginContext } from "../context.ts";
 import { ExtensionRegistry } from "../../extensions/index.ts";
 import { createSubLogger } from "../../logger.ts";
 import type { RecoveryStrategy } from "../../recovery/types.ts";
+import type { RecoveryEngine } from "../../recovery/engine.ts";
 import { adaptExtensionPattern } from "../../recovery/extension-pattern.ts";
 
 const log = createSubLogger(SERVICE_NAMES.extension);
@@ -21,8 +22,14 @@ export class ExtensionService implements PluginService {
 
   private extensionRegistry!: ExtensionRegistry;
   private extensionLoadFailures = 0;
+  private bridgedEngine?: RecoveryEngine;
+  private bridgedStrategies = new Set<string>();
+  private bridgedPatterns = new Set<string>();
 
   async init(ctx: PluginContext): Promise<void> {
+    // Re-init without an explicit dispose must not leave the previous
+    // generation's extension registrations behind.
+    if (this.extensionRegistry) await this.dispose();
     this.extensionLoadFailures = 0;
     this.extensionRegistry = new ExtensionRegistry();
 
@@ -48,9 +55,11 @@ export class ExtensionService implements PluginService {
     const recoveryService = ctx.core.getService<import("./recovery-service.ts").RecoveryService>(SERVICE_NAMES.recovery);
     const recoveryEngine = recoveryService?.getRecoveryEngine();
 
+    this.bridgedEngine = recoveryEngine;
     if (recoveryEngine) {
       for (const [name, mod] of this.extensionRegistry.getLoadedStrategies()) {
         recoveryEngine.registerStrategy({ name, execute: mod.execute } as RecoveryStrategy);
+        this.bridgedStrategies.add(name);
       }
       for (const [name, mod] of this.extensionRegistry.getLoadedPatterns()) {
         const pattern = adaptExtensionPattern(name, mod);
@@ -59,6 +68,7 @@ export class ExtensionService implements PluginService {
           continue;
         }
         recoveryEngine.registerErrorPattern(pattern);
+        this.bridgedPatterns.add(name);
       }
     }
 
@@ -72,6 +82,16 @@ export class ExtensionService implements PluginService {
   }
 
   async dispose(): Promise<void> {
+    if (this.bridgedEngine) {
+      for (const name of this.bridgedStrategies) {
+        this.bridgedEngine.getStrategyRegistry().unregister(name);
+      }
+      for (const name of this.bridgedPatterns) {
+        this.bridgedEngine.getPatternRegistry().unregister(name);
+      }
+    }
+    this.bridgedStrategies.clear();
+    this.bridgedPatterns.clear();
     try {
       await this.extensionRegistry?.dispose();
     } catch {

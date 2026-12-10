@@ -4,6 +4,7 @@ import type { ResolvedRole } from "../types.ts";
 import { SkillScope, ROLEBOX_SKILL_PREFIX, SKILL_MD } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { createDirSymlink, createFileSymlink } from "../utils/symlink.ts";
+import { isValidSkillName } from "../utils/skill-name.ts";
 
 const log = createSubLogger("sync");
 
@@ -54,14 +55,29 @@ export function syncSkillSymlinks(resolvedRoles: ResolvedRole[], globalSkillsDir
   for (const role of resolvedRoles) {
     for (const skill of role.skills) {
       if (skill.scope !== SkillScope.Rolebox) continue;
+      if (!isValidSkillName(skill.name)) {
+        log.warn("Skipping skill symlink with invalid name", { name: skill.name });
+        continue;
+      }
       if (!existsSync(skill.filePath)) continue;
       entries.push({ entryName: `${ROLEBOX_SKILL_PREFIX}${skill.name}`, filePath: skill.filePath });
     }
     for (const sub of role.subagents) {
       for (const skill of sub.skills) {
         if (skill.scope !== SkillScope.Rolebox) continue;
+        if (!isValidSkillName(skill.name)) {
+          log.warn("Skipping skill symlink with invalid name", { name: skill.name });
+          continue;
+        }
         if (!existsSync(skill.filePath)) continue;
-        entries.push({ entryName: `${ROLEBOX_SKILL_PREFIX}${sub.id}~${skill.name}`, filePath: skill.filePath });
+        const entryName = `${ROLEBOX_SKILL_PREFIX}${sub.id}~${skill.name}`;
+        const root = path.resolve(globalSkillsDir);
+        const resolvedEntry = path.resolve(globalSkillsDir, entryName);
+        if (path.dirname(resolvedEntry) !== root) {
+          log.warn("Skipping skill symlink with unsafe subagent id", { subagentId: sub.id });
+          continue;
+        }
+        entries.push({ entryName, filePath: skill.filePath });
       }
     }
   }
@@ -100,7 +116,13 @@ export function syncSkillSymlinks(resolvedRoles: ResolvedRole[], globalSkillsDir
     log.warn("Failed to read skills directory", { dir: globalSkillsDir, error: formatError(err) });
   }
 
+  const root = path.resolve(globalSkillsDir);
   for (const { entryName, filePath } of entries) {
-    createSkillEntry(path.join(globalSkillsDir, entryName), filePath);
+    const entryPath = path.resolve(globalSkillsDir, entryName);
+    if (path.dirname(entryPath) !== root) {
+      log.warn("Skipping skill symlink outside the global skills directory", { entryName });
+      continue;
+    }
+    createSkillEntry(entryPath, filePath);
   }
 }

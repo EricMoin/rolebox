@@ -5,8 +5,10 @@ import type {
   RecoveryStrategyResult,
   RecoveryAttempt,
   RecoveryError,
+  StrategyStep,
 } from "./types.ts";
 import type { StrategyRegistry } from "./strategies/registry.ts";
+import type { RecoveryStrategy } from "./types.ts";
 import { createSubLogger } from "../logger.ts";
 import { logEvent, withLogScope } from "../log/index.ts";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
@@ -17,6 +19,102 @@ export interface ChainResult {
   status: "recovered" | "exhausted" | "aborted";
   finalError?: string;
   totalAttempts: number;
+}
+
+/** Everything one chain run carries across strategy steps. */
+interface ChainRun {
+  readonly sessionID: string;
+  readonly error: RecoveryError;
+  readonly inject: (text: string) => void;
+  readonly client?: ISessionClient;
+  readonly onAttempt?: (attempt: RecoveryAttempt) => void;
+  totalAttempts: number;
+}
+
+function exhausted(finalError: string, totalAttempts: number): ChainResult {
+  return { status: "exhausted", finalError, totalAttempts };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function logStrategyMissing(sessionID: string, strategy: string): void {
+  withLogScope({ sessionId: sessionID }, () => logEvent("chain-executor.strategy-missing", { strategy }));
+}
+
+function logStrategyThrew(sessionID: string, strategy: string, error: unknown): void {
+  withLogScope({ sessionId: sessionID }, () =>
+    logEvent("chain-executor.strategy-threw", { strategy, error: errorMessage(error) }));
+}
+
+async function executeStrategy(
+  strategy: RecoveryStrategy,
+  step: StrategyStep,
+  run: ChainRun,
+  stepAttempt: number,
+): Promise<RecoveryStrategyResult> {
+  const ctx: RecoveryStrategyContext = {
+    sessionID: run.sessionID,
+    error: run.error,
+    attempt: stepAttempt,
+    stepConfig: step.config ?? {},
+    inject: run.inject,
+    sessionClient: run.client,
+  };
+  try {
+    return await strategy.execute(ctx);
+  } catch (error) {
+    logStrategyThrew(run.sessionID, step.strategy, error);
+    return { status: "next_strategy", reason: `strategy threw: ${errorMessage(error)}` };
+  }
+}
+
+function attemptRecord(
+  run: ChainRun,
+  step: StrategyStep,
+  stepIndex: number,
+  result: RecoveryStrategyResult,
+): RecoveryAttempt {
+  return {
+    category: run.error.category,
+    errorType: run.error.errorType,
+    timestamp: Date.now(),
+    chainPosition: stepIndex,
+    strategy: step.strategy,
+    result: result.status,
+    message: "message" in result ? result.message : "reason" in result ? result.reason : undefined,
+  };
+}
+
+function recordAttempt(
+  run: ChainRun,
+  step: StrategyStep,
+  stepIndex: number,
+  result: RecoveryStrategyResult,
+): void {
+  run.totalAttempts += 1;
+  run.onAttempt?.(attemptRecord(run, step, stepIndex, result));
+  log.debug("Strategy executed", {
+    sessionID: run.sessionID, strategy: step.strategy, step: stepIndex,
+    result: result.status, totalAttempts: run.totalAttempts,
+  });
+}
+
+function terminalResult(result: RecoveryStrategyResult, totalAttempts: number): ChainResult | undefined {
+  if (result.status === "success") {
+    return { status: "recovered", totalAttempts, finalError: result.message };
+  }
+  if (result.status === "abort") {
+    return { status: "aborted", totalAttempts, finalError: result.reason };
+  }
+  return undefined;
+}
+
+async function waitForRetry(result: RecoveryStrategyResult): Promise<void> {
+  if (result.status === "retry" && result.delayMs && result.delayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, result.delayMs));
+  }
 }
 
 export class RecoveryChainExecutor {
@@ -33,99 +131,44 @@ export class RecoveryChainExecutor {
     client?: ISessionClient,
     onAttempt?: (attempt: RecoveryAttempt) => void,
   ): Promise<ChainResult> {
-    if (chainConfig.enabled === false) {
-      return { status: "exhausted", finalError: "chain disabled", totalAttempts: 0 };
-    }
-
+    if (chainConfig.enabled === false) return exhausted("chain disabled", 0);
     const chain = chainConfig.chain;
-    if (chain.length === 0) {
-      return { status: "exhausted", finalError: "empty chain", totalAttempts: 0 };
-    }
+    if (chain.length === 0) return exhausted("empty chain", 0);
 
+    const run: ChainRun = { sessionID, error, inject, client, onAttempt, totalAttempts: 0 };
     let stepIndex = 0;
-    let totalAttempts = 0;
     let stepAttempt = 0;
 
     while (stepIndex < chain.length) {
-      if (totalAttempts >= this.config.maxTotalAttempts) {
-        log.debug("Chain exhausted: global attempt limit reached", { sessionID, totalAttempts });
-        return { status: "exhausted", finalError: "global attempt limit reached", totalAttempts };
+      if (run.totalAttempts >= this.config.maxTotalAttempts) {
+        log.debug("Chain exhausted: global attempt limit reached", { sessionID, totalAttempts: run.totalAttempts });
+        return exhausted("global attempt limit reached", run.totalAttempts);
       }
 
-      const step = chain[stepIndex];
+      const step = chain[stepIndex]!;
       const strategy = this.registry.get(step.strategy);
-
       if (!strategy) {
-        withLogScope({ sessionId: sessionID }, () =>
-          logEvent("chain-executor.strategy-missing", { strategy: step.strategy }));
+        logStrategyMissing(sessionID, step.strategy);
         stepIndex++;
         stepAttempt = 0;
         continue;
       }
 
-      const ctx: RecoveryStrategyContext = {
-        sessionID,
-        error,
-        attempt: stepAttempt,
-        stepConfig: step.config ?? {},
-        inject,
-        sessionClient: client,
-      };
+      const result = await executeStrategy(strategy, step, run, stepAttempt);
+      recordAttempt(run, step, stepIndex, result);
+      const finished = terminalResult(result, run.totalAttempts);
+      if (finished) return finished;
 
-      let result: RecoveryStrategyResult;
-      try {
-        result = await strategy.execute(ctx);
-      } catch (err) {
-        withLogScope({ sessionId: sessionID }, () =>
-          logEvent("chain-executor.strategy-threw", {
-            strategy: step.strategy,
-            error: err instanceof Error ? err.message : String(err),
-          }));
-        result = { status: "next_strategy", reason: `strategy threw: ${err instanceof Error ? err.message : String(err)}` };
+      if (result.status === "retry") {
+        stepAttempt++;
+        await waitForRetry(result);
+        continue;
       }
-
-      totalAttempts++;
-
-      const attemptRecord: RecoveryAttempt = {
-        category: error.category,
-        errorType: error.errorType,
-        timestamp: Date.now(),
-        chainPosition: stepIndex,
-        strategy: step.strategy,
-        result: result.status,
-        message: "message" in result ? result.message : "reason" in result ? result.reason : undefined,
-      };
-      onAttempt?.(attemptRecord);
-
-      log.debug("Strategy executed", {
-        sessionID, strategy: step.strategy, step: stepIndex,
-        result: result.status, totalAttempts,
-      });
-
-      switch (result.status) {
-        case "success":
-          return { status: "recovered", totalAttempts, finalError: result.message };
-
-        case "retry": {
-          stepAttempt++;
-          if (result.delayMs && result.delayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, result.delayMs));
-          }
-          // Stay on same step (stepIndex unchanged)
-          continue;
-        }
-
-        case "next_strategy":
-          stepIndex++;
-          stepAttempt = 0;
-          continue;
-
-        case "abort":
-          return { status: "aborted", finalError: result.reason, totalAttempts };
-      }
+      // "next_strategy" (including a thrown strategy) advances the chain.
+      stepIndex++;
+      stepAttempt = 0;
     }
 
-    // Fell off end of chain
-    return { status: "exhausted", finalError: "chain exhausted", totalAttempts };
+    return exhausted("chain exhausted", run.totalAttempts);
   }
 }

@@ -3,9 +3,8 @@ import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import {
-  ensureSynced,
-  extractLanguageId,
-  fileUri,
+  prepareLspDocument,
+  lspToolError,
   formatRange,
 } from "./utils.ts";
 import type {
@@ -13,6 +12,7 @@ import type {
   InlayHint,
   DocumentLink,
   ColorInformation,
+  Range,
 } from "../types.ts";
 
 function colorToHex(color: {
@@ -43,16 +43,12 @@ export function createLspCodeLensTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.codeLensProvider) {
-          return "This language server does not support code lenses.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "codeLensProvider", "This language server does not support code lenses.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<CodeLens[]>(
           "textDocument/codeLens",
@@ -78,8 +74,8 @@ export function createLspCodeLensTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving code lenses: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving code lenses");
       }
     },
   });
@@ -102,18 +98,14 @@ export function createLspInlayHintsTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "inlayHintProvider", "This language server does not support inlay hints.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.inlayHintProvider) {
-          return "This language server does not support inlay hints.";
-        }
-
-        const uri = fileUri(input.filePath);
-
-        const params: any = { textDocument: { uri } };
+        const params: { textDocument: { uri: string }; range?: Range } = { textDocument: { uri } };
         if (
           input.startLine !== undefined &&
           input.startChar !== undefined &&
@@ -155,8 +147,8 @@ export function createLspInlayHintsTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving inlay hints: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving inlay hints");
       }
     },
   });
@@ -174,16 +166,12 @@ export function createLspDocumentLinksTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.documentLinkProvider) {
-          return "This language server does not support document links.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "documentLinkProvider", "This language server does not support document links.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<DocumentLink[]>(
           "textDocument/documentLink",
@@ -209,8 +197,8 @@ export function createLspDocumentLinksTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving document links: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving document links");
       }
     },
   });
@@ -229,16 +217,12 @@ export function createLspDocumentColorsTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.colorProvider) {
-          return "This language server does not support document colors.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "colorProvider", "This language server does not support document colors.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<ColorInformation[]>(
           "textDocument/documentColor",
@@ -261,8 +245,8 @@ export function createLspDocumentColorsTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving document colors: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving document colors");
       }
     },
   });

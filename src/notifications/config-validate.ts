@@ -1,107 +1,126 @@
-import type { NotificationConfig } from "./types.ts";
+import type { NotificationChannelConfig, NotificationConfig, QuietHoursRange, ThrottleConfig } from "./types.ts";
 import { NOTIFICATION_CHANNEL_KINDS, NOTIFICATION_EVENT_TYPES } from "./types.ts";
 import type { NotificationEventType } from "./types.ts";
 
+const TIME_PATTERN = /^\d{2}:\d{2}$/;
+
+type ChannelList = readonly NotificationChannelConfig[];
+
+function validateChannelKind(channel: NotificationChannelConfig, label: string): string | undefined {
+  const validKinds = new Set(Object.values(NOTIFICATION_CHANNEL_KINDS));
+  if (!validKinds.has(channel.kind)) return `${label} has unknown kind "${channel.kind}"`;
+  return undefined;
+}
+
+function validateTopLevelChannel(channel: NotificationChannelConfig, index: number): string[] {
+  const warnings: string[] = [];
+  const unknown = validateChannelKind(channel, `channels[${index}]`);
+  if (unknown) warnings.push(unknown);
+  if (channel.kind === NOTIFICATION_CHANNEL_KINDS.Sound && !channel.soundPath) {
+    warnings.push(`channels[${index}] (Sound) has an empty soundPath`);
+  }
+  if (channel.kind === NOTIFICATION_CHANNEL_KINDS.CustomCommand && !channel.command) {
+    warnings.push(`channels[${index}] (CustomCommand) has an empty command`);
+  }
+  if (channel.kind === NOTIFICATION_CHANNEL_KINDS.Webhook && !channel.url) {
+    warnings.push(`channels[${index}] (Webhook) has an empty url`);
+  }
+  if (channel.kind === NOTIFICATION_CHANNEL_KINDS.File && !channel.path) {
+    warnings.push(`channels[${index}] (File) has an empty path`);
+  }
+  return warnings;
+}
+
+function validateChannels(channels: ChannelList, label: string): string[] {
+  const warnings: string[] = [];
+  for (let index = 0; index < channels.length; index++) {
+    warnings.push(validateChannelKind(channels[index]!, `${label}[${index}]`) ?? "");
+  }
+  return warnings.filter(Boolean);
+}
+
+function validateThrottleLimits(
+  limits: Partial<ThrottleConfig> | { windowMs?: number; maxPerWindow?: number },
+  label: string,
+): string[] {
+  const warnings: string[] = [];
+  if (limits.maxPerWindow !== undefined && limits.maxPerWindow < 1) {
+    warnings.push(`${label}.maxPerWindow must be at least 1 (got ${limits.maxPerWindow})`);
+  }
+  if (limits.windowMs !== undefined && limits.windowMs <= 0) {
+    warnings.push(`${label}.windowMs must be positive (got ${limits.windowMs})`);
+  }
+  return warnings;
+}
+
+function validateThrottle(throttle: ThrottleConfig): string[] {
+  const warnings: string[] = [];
+  if (throttle.maxPerWindow < 1) {
+    warnings.push(`throttle.maxPerWindow must be at least 1 (got ${throttle.maxPerWindow})`);
+  }
+  if (throttle.windowMs <= 0) {
+    warnings.push(`throttle.windowMs must be positive (got ${throttle.windowMs})`);
+  }
+  if (throttle.perEventType) {
+    for (const [eventType, limits] of Object.entries(throttle.perEventType)) {
+      if (!limits) continue;
+      warnings.push(...validateThrottleLimits(limits, `throttle.perEventType.${eventType}`));
+    }
+  }
+  return warnings;
+}
+
+function validateQuietHoursRanges(ranges: readonly QuietHoursRange[], label: string): string[] {
+  const warnings: string[] = [];
+  for (let index = 0; index < ranges.length; index++) {
+    const range = ranges[index]!;
+    if (!TIME_PATTERN.test(range.start)) warnings.push(`${label}[${index}].start is not in HH:MM format`);
+    if (!TIME_PATTERN.test(range.end)) warnings.push(`${label}[${index}].end is not in HH:MM format`);
+  }
+  return warnings;
+}
+
+function validateEventConfig(key: string, event: NonNullable<NotificationConfig["events"]>[string]): string[] {
+  if (!event) return [];
+  const warnings: string[] = [];
+  if (event.throttle) warnings.push(...validateThrottleLimits(event.throttle, `events.${key}.throttle`));
+  if (event.channels) warnings.push(...validateChannels(event.channels, `events.${key}.channels`));
+  if (event.quietHoursOverride) {
+    warnings.push(...validateQuietHoursRanges(event.quietHoursOverride.ranges, `events.${key}.quietHoursOverride.ranges`));
+  }
+  return warnings;
+}
+
+function validateEvents(events: NotificationConfig["events"]): string[] {
+  if (!events) return [];
+  const warnings: string[] = [];
+  const validEventTypes = new Set<string>(Object.values(NOTIFICATION_EVENT_TYPES));
+  for (const [key, event] of Object.entries(events)) {
+    if (!validEventTypes.has(key as NotificationEventType)) warnings.push(`events has unknown key "${key}"`);
+    if (event) warnings.push(...validateEventConfig(key, event));
+  }
+  return warnings;
+}
+
 /**
  * Validate a `NotificationConfig` and return a list of warning strings.
+ *
+ * The checks are grouped by configuration area (throttle, channels, events,
+ * quiet hours) so each one can be tested and extended without growing one
+ * deeply nested function. Warning order matches the original top-to-bottom
+ * validation order.
  */
 export function validateNotificationConfig(config: NotificationConfig): string[] {
   const warnings: string[] = [];
-
-  if (config.idleDelayMs < 0) {
-    warnings.push(`idleDelayMs is negative (${config.idleDelayMs})`);
+  if (config.idleDelayMs < 0) warnings.push(`idleDelayMs is negative (${config.idleDelayMs})`);
+  warnings.push(...validateThrottle(config.throttle));
+  for (let index = 0; index < config.channels.length; index++) {
+    warnings.push(...validateTopLevelChannel(config.channels[index]!, index));
   }
-
-  if (config.throttle.maxPerWindow < 1) {
-    warnings.push(`throttle.maxPerWindow must be at least 1 (got ${config.throttle.maxPerWindow})`);
-  }
-  if (config.throttle.windowMs <= 0) {
-    warnings.push(`throttle.windowMs must be positive (got ${config.throttle.windowMs})`);
-  }
-  if (config.throttle.perEventType) {
-    for (const [eventType, limits] of Object.entries(config.throttle.perEventType)) {
-      if (limits) {
-        if (limits.maxPerWindow !== undefined && limits.maxPerWindow < 1) {
-          warnings.push(`throttle.perEventType.${eventType}.maxPerWindow must be at least 1 (got ${limits.maxPerWindow})`);
-        }
-        if (limits.windowMs !== undefined && limits.windowMs <= 0) {
-          warnings.push(`throttle.perEventType.${eventType}.windowMs must be positive (got ${limits.windowMs})`);
-        }
-      }
-    }
-  }
-
-  const validKinds = new Set(Object.values(NOTIFICATION_CHANNEL_KINDS));
-  for (let i = 0; i < config.channels.length; i++) {
-    const ch = config.channels[i];
-    if (!validKinds.has(ch.kind)) {
-      warnings.push(`channels[${i}] has unknown kind "${ch.kind}"`);
-    }
-    if (ch.kind === NOTIFICATION_CHANNEL_KINDS.Sound && !ch.soundPath) {
-      warnings.push(`channels[${i}] (Sound) has an empty soundPath`);
-    }
-    if (ch.kind === NOTIFICATION_CHANNEL_KINDS.CustomCommand && !ch.command) {
-      warnings.push(`channels[${i}] (CustomCommand) has an empty command`);
-    }
-    if (ch.kind === NOTIFICATION_CHANNEL_KINDS.Webhook && !ch.url) {
-      warnings.push(`channels[${i}] (Webhook) has an empty url`);
-    }
-    if (ch.kind === NOTIFICATION_CHANNEL_KINDS.File && !ch.path) {
-      warnings.push(`channels[${i}] (File) has an empty path`);
-    }
-  }
-
-  const validEventTypes = new Set<string>(Object.values(NOTIFICATION_EVENT_TYPES));
-  if (config.events) {
-    for (const [key, evt] of Object.entries(config.events)) {
-      if (!validEventTypes.has(key as NotificationEventType)) {
-        warnings.push(`events has unknown key "${key}"`);
-      }
-      if (evt) {
-        if (evt.throttle) {
-          if (evt.throttle.maxPerWindow !== undefined && evt.throttle.maxPerWindow < 1) {
-            warnings.push(`events.${key}.throttle.maxPerWindow must be at least 1 (got ${evt.throttle.maxPerWindow})`);
-          }
-          if (evt.throttle.windowMs !== undefined && evt.throttle.windowMs <= 0) {
-            warnings.push(`events.${key}.throttle.windowMs must be positive (got ${evt.throttle.windowMs})`);
-          }
-        }
-        if (evt.channels) {
-          for (let i = 0; i < evt.channels.length; i++) {
-            const ch = evt.channels[i];
-            if (!validKinds.has(ch.kind)) {
-              warnings.push(`events.${key}.channels[${i}] has unknown kind "${ch.kind}"`);
-            }
-          }
-        }
-        if (evt.quietHoursOverride) {
-          for (let i = 0; i < evt.quietHoursOverride.ranges.length; i++) {
-            const r = evt.quietHoursOverride.ranges[i];
-            if (!/^\d{2}:\d{2}$/.test(r.start)) {
-              warnings.push(`events.${key}.quietHoursOverride.ranges[${i}].start is not in HH:MM format`);
-            }
-            if (!/^\d{2}:\d{2}$/.test(r.end)) {
-              warnings.push(`events.${key}.quietHoursOverride.ranges[${i}].end is not in HH:MM format`);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  for (let i = 0; i < config.quietHours.ranges.length; i++) {
-    const r = config.quietHours.ranges[i];
-    if (!/^\d{2}:\d{2}$/.test(r.start)) {
-      warnings.push(`quietHours.ranges[${i}].start is not in HH:MM format`);
-    }
-    if (!/^\d{2}:\d{2}$/.test(r.end)) {
-      warnings.push(`quietHours.ranges[${i}].end is not in HH:MM format`);
-    }
-  }
-
+  warnings.push(...validateEvents(config.events));
+  warnings.push(...validateQuietHoursRanges(config.quietHours.ranges, "quietHours.ranges"));
   if (config.questionToolNames.length === 0) {
     warnings.push("questionToolNames is empty; no tool names will trigger question events");
   }
-
   return warnings;
 }

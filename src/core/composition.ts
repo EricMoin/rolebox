@@ -24,6 +24,7 @@ import { ToolService } from "./services/tool-service.ts";
 import { HookService } from "./services/hook-service.ts";
 import { HealthMonitorService } from "./services/health-monitor-service.ts";
 import { ProcessFatalReporter } from "./process-fatal-reporter.ts";
+import { ProcessShutdownCoordinator } from "./process-shutdown.ts";
 
 const log = createSubLogger("plugin-hooks");
 
@@ -76,6 +77,46 @@ export const autoActivatedSessions = hookState.autoActivatedSessions;
 export const roleAutoActivateMap = hookState.roleAutoActivateMap;
 export const roleLockedMap = hookState.roleLockedMap;
 export let activeLoopManager = hookState.activeLoopManager;
+
+/**
+ * Public synchronous flush used by both the process-level shutdown handlers
+ * and platform entries whose plugin scope is disposed while the process lives
+ * on (opencode v2). It owns the store maps instead of exposing them.
+ */
+export function flushRoleboxStateSync(): void {
+  for (const [dir, manager] of hookState.loopManagerMap) {
+    try {
+      hookState.loopStoreMap.get(dir)?.saveSync(manager.getAllLoopStates());
+    } catch (err) {
+      log.warn("flushRoleboxStateSync saveSync failed for directory", dir, err);
+    }
+    try {
+      manager.dispose();
+    } catch (err) {
+      log.warn("flushRoleboxStateSync loop manager dispose failed", err);
+    }
+  }
+  for (const manager of hookState.managerMap.values()) {
+    try {
+      manager.flushPersistSync();
+    } catch (err) {
+      log.warn("flushRoleboxStateSync dispatch flush failed", err);
+    }
+  }
+  try {
+    functionRuntime.flushSync();
+    sessionSignalLedger.flushSync();
+  } catch (err) {
+    log.warn("flushRoleboxStateSync runtime flush failed", err);
+  }
+}
+
+/** Process-wide shutdown owner shared by every PluginCore in this process. */
+const processShutdown = new ProcessShutdownCoordinator({
+  flush: flushRoleboxStateSync,
+  onError: (message, error) => log.warn(`Process shutdown ${message}`, error),
+});
+let fatalReporterInstalled = false;
 
 /**
  * Configuration for creating plugin hooks.
@@ -161,32 +202,36 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
 
   await core.init({ session, resolvedRoles, roleFunctionsMap, rawDirectory: rawDir, directory: dir, capabilities, normalizeEvent: config.normalizeEvent, outcomeGraphTools, isGraphWorker: config.isGraphWorker, agentRegistrar: config.agentRegistrar, core, bus: core.getBus(), roleboxDir, globalSkillsDir, configDir, builtinDir });
 
-  // Register sync shutdown handlers (async disposal is fire-and-forget). The
-  // flush is hoisted out of the guard so the process-fatal reporter below
-  // reuses exactly the same synchronous path.
-  const flushAllSync = () => {
-    for (const [d, mgr] of hookState.loopManagerMap) {
-      try { hookState.loopStoreMap.get(d)?.saveSync(mgr.getAllLoopStates()); } catch (err) { log.warn("flushAllSync saveSync failed for directory", d, err); }
-      mgr.dispose();
-    }
-    core.getService<DispatchService>(SERVICE_NAMES.dispatch)?.flushPersistSync();
-    if (directory) { functionRuntime.flushSync(); sessionSignalLedger.flushSync(); }
-    void core.dispose(); // fire-and-forget for async service disposal
-  };
-  if (!hookState.shutdownRegistered) {
-    hookState.shutdownRegistered = true;
-    process.on("exit", () => flushAllSync());
-    process.on("SIGINT", () => { flushAllSync(); process.exit(130); });
-    process.on("SIGTERM", () => { flushAllSync(); process.exit(143); });
-    // Process-fatal reporter: on uncaughtException/unhandledRejection it flushes
-    // rolebox state and writes ONE log entry. An `unhandledRejection` is
-    // observe-only by default; a SOLE-OWNER `uncaughtException` additionally
-    // exits 1 — the status the runtime itself would have used, and the one this
-    // listener would otherwise have suppressed, so a crashed process cannot keep
-    // running. Installed once per process; see ProcessFatalReporter for the
-    // listener-count rule and the opt-outs.
-    new ProcessFatalReporter({ flush: flushAllSync }).install();
+  // Register this core with the process-wide shutdown coordinator. Every
+  // registered PluginCore is disposed and the shared state is flushed exactly
+  // once, instead of the first core's closure owning process shutdown.
+  const unregisterShutdown = processShutdown.register(() => core.dispose());
+  hookState.shutdownRegistered = true;
+  if (!fatalReporterInstalled) {
+    fatalReporterInstalled = true;
+    // Process-fatal reporter: on uncaughtException/unhandledRejection it runs
+    // the same shutdown path and writes ONE log entry. An `unhandledRejection`
+    // is observe-only by default; a SOLE-OWNER `uncaughtException` additionally
+    // exits 1 — the host default this listener would otherwise suppress.
+    new ProcessFatalReporter({ flush: () => processShutdown.shutdown() }).install();
   }
+
+  const finalizeHandlers = (handlers: Record<string, unknown>): Record<string, unknown> => {
+    const providedDispose = handlers.dispose;
+    return {
+      ...handlers,
+      dispose: async () => {
+        unregisterShutdown();
+        try {
+          if (typeof providedDispose === "function") {
+            await (providedDispose as () => Promise<void> | void)();
+          }
+        } finally {
+          await core.dispose();
+        }
+      },
+    };
+  };
 
   const loopService = core.getService<LoopService>(SERVICE_NAMES.loop);
   if (loopService) {
@@ -201,7 +246,7 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
     logEvent("plugin-hooks.hook-service-unavailable", {
       degradedServices: listDegradedServices(core),
     });
-    return { ...buildNoOpHandlers(), ...config.extraHandlers };
+    return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
   }
 
   const handlers = hookService.getHandlers();
@@ -214,8 +259,8 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
       degradedServices: listDegradedServices(core),
       failedServiceChain: [SERVICE_NAMES.hook, ...listDegradedServices(core)],
     });
-    return { ...buildNoOpHandlers(), ...config.extraHandlers };
+    return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
   }
 
-  return { ...handlers, ...config.extraHandlers };
+  return finalizeHandlers({ ...handlers, ...config.extraHandlers });
 }

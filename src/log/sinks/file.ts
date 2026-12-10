@@ -25,14 +25,15 @@
 //   2. an explicit directory — configureLogging({ logDir }) or createFileSink({ dir });
 //   3. ROLEBOX_LOG_DIR;
 //   4. the workspace's `.rolebox/logs`: the nearest ancestor of the working
-//      directory that holds a `.rolebox` directory, i.e. the same directory
-//      src/logger.ts writes to once a workspace has configured it;
-//   5. `<config dir>/logs`, mirroring src/logger.ts's getConfigDir() fallback
+//      directory that holds a `.rolebox` directory;
+//   5. `<config dir>/logs`, mirroring src/cli/paths.ts getConfigDir()
 //      (ROLEBOX_CONFIG_DIR → XDG_CONFIG_HOME/rolebox → ~/.config/rolebox,
 //      APPDATA on win32);
-//   6. `<tmpdir>/rolebox-logs`, mirroring src/logger.ts's tmpdir() fallback.
+//   6. `<tmpdir>/rolebox-logs`, mirroring src/cli/paths.ts's fallbacks.
 // The directory is created lazily on the first write, so importing the kernel
-// creates nothing and a process that never logs opens nothing.
+// creates nothing and a process that never logs opens nothing. The directory
+// is private (0700) and every file is private (0600): log records can contain
+// workspace paths and diagnostics that must not be readable by other users.
 //
 // ROTATION. Before a line is appended the file's size is read FROM DISK and
 // checked against ROLEBOX_LOG_MAX_BYTES (default 10 MB): at the limit the file
@@ -116,12 +117,14 @@
 // is worse than a file that is briefly over its limit — ROTATE_LOCK_STALE_MS
 // breaks that lock and rotation resumes.
 //
-// FAILURE IS DEGRADATION, REPORTED ONCE. A write that throws disables file
-// logging for this process (no further writes are attempted) and a rotation that
-// throws abandons rotation (records keep being appended, the file just grows).
-// Each is reported at most once through `onFailure` — a sink that reported its
-// own failure by writing another record would recurse into the very file that
-// just failed. The sink itself never throws.
+// FAILURE IS DEGRADATION, REPORTED ONCE PER DESTINATION. A write that throws
+// disables only that channel's file (a valid channel keeps logging even when an
+// overlong channel name cannot be created); a failure to prepare the shared log
+// directory disables the sink. A rotation that throws abandons rotation for the
+// process (records keep being appended, the file just grows). Each destination
+// reports its failure at most once through `onFailure` — a sink that reported
+// its own failure by writing another record would recurse into the very file
+// that just failed. The sink itself never throws.
 //
 // SYNCHRONOUS ON PURPOSE, MEASURED RATHER THAN DEFERRED. The sink appends with
 // appendFileSync: no open stream, no flush on exit, no drain handling, and a
@@ -136,9 +139,10 @@
 // "What one write costs, measured". There is no asynchronous write path behind
 // a flag; this is the decision, not a stage still to come.
 
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import type { LogRecord, LogSink } from "../types.ts";
 
@@ -192,6 +196,22 @@ export const ROTATE_WAIT_MS = 25;
  */
 export const ROTATE_HEARTBEAT_MS = 5;
 
+/**
+ * Hard ceiling on one synchronous wait for another process's rotation. The
+ * waiter cannot yield (the sink is synchronous), so an unresponsive or
+ * descheduled lock holder must not park the event loop for the whole stale-lock
+ * window. A progressing rotation normally finishes far below this; when the
+ * ceiling is reached the waiter appends and remembers the lock stamp so it does
+ * not pay the same stall again.
+ */
+export const ROTATE_MAX_WAIT_MS = 1_000;
+
+/** Suffix of the short-lived mutual-exclusion lock used to break a stale lock. */
+const ROTATE_BREAK_SUFFIX = ".break";
+
+/** Grace for a breaker claim whose owner text has not landed yet. */
+const ROTATE_BREAKER_CREATION_GRACE_MS = 1_000;
+
 /** The slice of a wait: long enough to cost nothing, short enough to be prompt. */
 const ROTATE_WAIT_SLICE_MS = 1;
 
@@ -242,7 +262,7 @@ export interface FileSink extends LogSink {
   readonly singleFile: string | undefined;
   readonly maxBytes: number;
   readonly retain: number;
-  /** True after a write failure: the sink no longer touches the file system. */
+  /** True after a sink-wide failure (for example, the shared directory cannot be created). */
   readonly disabled: boolean;
   /** The file a channel writes to. */
   pathFor(channel: string): string;
@@ -272,10 +292,17 @@ function readEnv(name: string): string | undefined {
  * "-" (`graph:host` → `graph-host.log`). A channel with no alphanumeric
  * character at all falls back to the default channel's name.
  */
+const LOG_CHANNEL_STEM_MAX = 120;
+
 export function logChannelFileName(channel: string): string {
   const name = typeof channel === "string" ? channel : "";
   const safe = name.replace(/[^A-Za-z0-9]/g, "-");
-  return (safe.replace(/-/g, "").length > 0 ? safe : "rolebox") + ".log";
+  const stem = safe.replace(/-/g, "").length > 0 ? safe : "rolebox";
+  if (stem.length <= LOG_CHANNEL_STEM_MAX) return stem + ".log";
+  // A channel name has no length bound. Keep the on-disk name addressable and
+  // stable instead of letting one overlong channel hit ENAMETOOLONG.
+  const digest = createHash("sha256").update(stem).digest("hex").slice(0, 12);
+  return `${stem.slice(0, LOG_CHANNEL_STEM_MAX - digest.length - 1)}-${digest}.log`;
 }
 
 /** The nearest ancestor of `cwd` holding a `.rolebox` directory, as a log dir. */
@@ -304,8 +331,8 @@ function workspaceLogDir(cwd: string | undefined): string | undefined {
 }
 
 /**
- * The config directory's log dir, mirroring src/logger.ts's getConfigDir()
- * chain (ROLEBOX_CONFIG_DIR → XDG_CONFIG_HOME/rolebox → APPDATA on win32 →
+ * The config directory's log dir, mirroring src/cli/paths.ts getConfigDir()
+ * (ROLEBOX_CONFIG_DIR → XDG_CONFIG_HOME/rolebox → APPDATA on win32 →
  * ~/.config/rolebox).
  */
 function configDirLogDir(): string | undefined {
@@ -448,27 +475,185 @@ function rotationLockIsStale(lockPath: string): boolean {
  * wrote it is not coming back to release it. The lock's CONTENT is this
  * process's pid, for an operator looking at a stuck directory; nothing reads it.
  */
+function createRotationLock(lockPath: string): RotationLock | undefined {
+  try {
+    const fd = openSync(lockPath, "wx", 0o600);
+    try {
+      writeSync(fd, String(process.pid));
+    } catch {
+      // The lock is the file's existence, not its content.
+    } finally {
+      closeSync(fd);
+    }
+    return { path: lockPath };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Break a stale lock under a short-lived breaker lock. Only one process at a
+ * time may remove a stale lock; without this, two waiters that both observed the
+ * same stale stamp could remove each other's freshly created replacement
+ * (read-stat-then-remove TOCTOU). The breaker re-checks the stamp under its own
+ * lock before removing anything.
+ */
+interface BreakLock {
+  readonly path: string;
+}
+
+/** A breaker candidate's rank: creation order, then inode as a stable tiebreak. */
+interface BreakRank {
+  readonly path: string;
+  readonly mtimeNs: bigint;
+  readonly ino: bigint;
+}
+
+function breakerPid(path: string): number | undefined {
+  try {
+    const parsed = Number.parseInt(readFileSync(path, "utf8").split("\n")[0] ?? "", 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function breakerOwnerAlive(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Collect live breaker claims, cleaning only dead/abandoned unique files. */
+function liveBreakers(lockPath: string): BreakRank[] {
+  const base = basename(lockPath + ROTATE_BREAK_SUFFIX) + ".";
+  const dir = dirname(lockPath);
+  const live: BreakRank[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return live;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.startsWith(base)) continue;
+    const path = join(dir, name);
+    let mtimeNs: bigint;
+    let ino: bigint;
+    try {
+      const info = statSync(path, { bigint: true });
+      mtimeNs = info.mtimeNs;
+      ino = info.ino;
+    } catch {
+      continue;
+    }
+    const pid = breakerPid(path);
+    if (pid !== undefined && breakerOwnerAlive(pid)) {
+      live.push({ path, mtimeNs, ino });
+      continue;
+    }
+    if (pid === undefined && now - Number(mtimeNs / 1_000_000n) <= ROTATE_BREAKER_CREATION_GRACE_MS) {
+      live.push({ path, mtimeNs, ino });
+      continue;
+    }
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // A claim that cannot be removed is ignored; its creator/cleaner retries.
+    }
+  }
+  return live;
+}
+
+function rankBefore(left: BreakRank, right: BreakRank): boolean {
+  if (left.mtimeNs !== right.mtimeNs) return left.mtimeNs < right.mtimeNs;
+  if (left.ino !== right.ino) return left.ino < right.ino;
+  return left.path < right.path;
+}
+
+/**
+ * Take a breaker claim. Claims are unique files (no path can be replaced under
+ * another process), so stale recovery only ever removes that dead claim itself;
+ * the lowest-ranked live claim is the one allowed to break the stale rotation
+ * lock. Late contenders rank after an existing claim and yield.
+ */
+function acquireBreakLock(lockPath: string): BreakLock | undefined {
+  const breakPath = lockPath + ROTATE_BREAK_SUFFIX;
+  // Legacy single-file breaker residue has no new-version owner; a live PID is
+  // still respected, anything else is dead debris.
+  if (existsSync(breakPath)) {
+    const pid = breakerPid(breakPath);
+    if (pid !== undefined && breakerOwnerAlive(pid)) return undefined;
+    try {
+      rmSync(breakPath, { force: true });
+    } catch {
+      return undefined;
+    }
+  }
+  const claim = `${breakPath}.${process.hrtime.bigint()}-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  let fd: number;
+  try {
+    fd = openSync(claim, "wx", 0o600);
+  } catch {
+    return undefined;
+  }
+  try {
+    writeSync(fd, String(process.pid));
+  } finally {
+    closeSync(fd);
+  }
+  const claims = liveBreakers(lockPath);
+  const claimName = basename(claim);
+  const own = claims.find((entry) => basename(entry.path) === claimName);
+  if (own === undefined) {
+    try { rmSync(claim, { force: true }); } catch { /* Cleanup retried by a later sweep. */ }
+    return undefined;
+  }
+  const leader = claims.reduce((first, entry) => (rankBefore(entry, first) ? entry : first), own);
+  if (basename(leader.path) !== claimName) {
+    try { rmSync(claim, { force: true }); } catch { /* Cleanup retried by a later sweep. */ }
+    return undefined;
+  }
+  return { path: claim };
+}
+
+function releaseBreakLock(lock: BreakLock): void {
+  try {
+    rmSync(lock.path, { force: true });
+  } catch {
+    // A dead claim is removed by a later liveBreakers sweep.
+  }
+}
+
+function breakStaleRotationLock(lockPath: string): boolean {
+  const breaker = acquireBreakLock(lockPath);
+  if (breaker === undefined) return false;
+  try {
+    const stamp = lockStamp(lockPath);
+    if (stamp === undefined || !rotationLockIsStale(lockPath)) return false;
+    const current = lockStamp(lockPath);
+    if (current === undefined || current.ino !== stamp.ino || current.mtimeMs !== stamp.mtimeMs) return false;
+    rmSync(lockPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    releaseBreakLock(breaker);
+  }
+}
+
 function acquireRotationLock(path: string): RotationLock | undefined {
   const lockPath = path + ROTATE_LOCK_SUFFIX;
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, String(process.pid));
-      } catch {
-        // The lock is the file's existence, not its content.
-      } finally {
-        closeSync(fd);
-      }
-      return { path: lockPath };
-    } catch {
-      if (!rotationLockIsStale(lockPath)) return undefined;
-      try {
-        rmSync(lockPath, { force: true });
-      } catch {
-        return undefined;
-      }
-    }
+    const created = createRotationLock(lockPath);
+    if (created !== undefined) return created;
+    if (!rotationLockIsStale(lockPath)) return undefined;
+    if (!breakStaleRotationLock(lockPath)) return undefined;
   }
   return undefined;
 }
@@ -485,23 +670,24 @@ function acquireRotationLock(path: string): RotationLock | undefined {
  * the size the gate tripped at instead of at whatever the write rate made of it,
  * and the delay is the rotation the lock holder is already paying.
  *
- * WHY THE HOLDER'S PROGRESS AND NOT A DEADLINE: a fixed deadline cannot tell a
- * slow rotation from a dead one, and a writer that gives up on a slow rotation
- * appends into the file being renamed for as long as that rotation lasts — which
- * is how a rotated copy once reached 40x the limit. The heartbeat separates the
- * cases: a rotation that is slow but moving is waited out however long it takes,
- * and only a lock that has not moved for ROTATE_WAIT_MS and whose owner is known
- * to be gone is abandoned. A runnable owner can be descheduled longer than that
- * window on a busy machine, so keep waiting for it until the stale-lock limit.
+ * WHY THE HOLDER'S PROGRESS AND NOT JUST A DEADLINE: a fixed deadline cannot
+ * tell a slow rotation from a dead one, and the heartbeat is what keeps a
+ * legitimately slow rotation from being treated as stalled. The wait still has
+ * a hard ceiling ({@link ROTATE_MAX_WAIT_MS}) because this is a synchronous
+ * path: blocking the event loop for up to ROTATE_LOCK_STALE_MS was worse than
+ * one record landing in the file being rotated. A dead or unresponsive holder
+ * is abandoned after the window/ceiling and rotation resumes.
  */
 function waitForRotation(path: string): LockStamp | undefined {
   const lockPath = path + ROTATE_LOCK_SUFFIX;
+  const deadline = Date.now() + ROTATE_MAX_WAIT_MS;
   for (;;) {
     const stamp = lockStamp(lockPath);
     if (stamp === undefined) return undefined;
     const age = Date.now() - stamp.mtimeMs;
     if (age > ROTATE_LOCK_STALE_MS) return stamp;
     if (age > ROTATE_WAIT_MS && !rotationOwnerMayBeAlive(lockPath)) return stamp;
+    if (Date.now() >= deadline) return stamp;
     sleepSync(ROTATE_WAIT_SLICE_MS);
   }
 }
@@ -586,6 +772,10 @@ function rotate(path: string, retain: number, progress?: () => void): void {
 /** Per-file bookkeeping: where a channel writes and how big the file is. */
 interface FileState {
   readonly path: string;
+  /** A write failed for this destination: skip it without affecting others. */
+  failed: boolean;
+  /** Permissions were tightened on the existing file after the first append. */
+  secured: boolean;
   /**
    * The file's size as last OBSERVED ON DISK, refreshed from disk before every
    * record. It is deliberately not "the bytes this process appended": other
@@ -618,7 +808,7 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
   // into a writer that appended into every later file mid-rename (rotated copies
   // reached 40x the limit); the stamp is what makes the give-up temporary.
   let stalledRotation: string | undefined;
-  let writeFailureReported = false;
+  const writeFailuresReported = new Set<string>();
   let rotationFailureReported = false;
 
   const report = (failure: FileSinkFailure): void => {
@@ -638,21 +828,36 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
     const path = singleFile ?? join(dir, logChannelFileName(channel));
     const existing = files.get(path);
     if (existing !== undefined) return existing;
-    const created: FileState = { path, bytes: 0 };
+    const created: FileState = { path, bytes: 0, failed: false, secured: false };
     files.set(path, created);
     return created;
+  };
+
+  const reportWriteFailure = (channel: string, error: unknown): void => {
+    if (writeFailuresReported.has(channel)) return;
+    writeFailuresReported.add(channel);
+    report({ code: "log.file.write-failed", channel, error });
   };
 
   const sink = ((record: LogRecord): void => {
     if (closed || disabled) return;
     let channel = "rolebox";
+    let state: FileState | undefined;
     try {
       channel = typeof record.channel === "string" && record.channel.length > 0 ? record.channel : "rolebox";
-      const state = stateFor(channel);
+      state = stateFor(channel);
+      if (state.failed) return;
 
       if (!directoryReady) {
-        mkdirSync(dir, { recursive: true });
-        directoryReady = true;
+        try {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          try { chmodSync(dir, 0o700); } catch { /* Created with the private mode. */ }
+          directoryReady = true;
+        } catch (error) {
+          disabled = true;
+          reportWriteFailure(channel, error);
+          return;
+        }
       }
       // MEASURE, DO NOT COUNT. The file is shared with every other process
       // writing this channel, so this process's own byte tally is only a lower
@@ -676,13 +881,12 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
           // appending back to back). Wait for it, then append to whatever file
           // the path names now.
           //
-          // The wait follows the holder's HEARTBEAT, and the give-up is scoped to
-          // the lock instance it gave up on: while the holder keeps moving this
-          // record appends nothing at all, and when the holder has not moved for
-          // ROTATE_WAIT_MS and its owner is known to be gone, the stamp is
-          // remembered so the next record does not pay the same window again.
-          // Progress resumed, or a replaced lock file, is a different stamp
-          // and is waited for again.
+          // The wait follows the holder's HEARTBEAT and is bounded so a stalled
+          // holder cannot block the event loop for the whole stale-lock window.
+          // The give-up is scoped to the lock instance it gave up on: while the
+          // holder keeps moving this record appends nothing at all, and when it
+          // has not moved for ROTATE_WAIT_MS, or the wait ceiling is reached, the
+          // stamp is remembered so the next record does not pay it again.
           const stamp = lockStamp(state.path + ROTATE_LOCK_SUFFIX);
           if (stamp === undefined) {
             stalledRotation = undefined;
@@ -715,18 +919,23 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
       }
 
       const line = JSON.stringify(record) + "\n";
-      appendFileSync(state.path, line);
+      appendFileSync(state.path, line, { mode: 0o600 });
+      if (!state.secured) {
+        state.secured = true;
+        try { chmodSync(state.path, 0o600); } catch { /* Private create already applied the mode. */ }
+      }
       // The next record re-measures from disk; keeping the local view current
       // only saves nothing, so it is not kept current. A record that landed in
       // another process's append between the stat and this one is therefore
       // invisible here until the next record — which is exactly the overshoot
       // the gate tolerates (documented above), not a lost record.
     } catch (error) {
-      disabled = true;
-      if (!writeFailureReported) {
-        writeFailureReported = true;
-        report({ code: "log.file.write-failed", channel, error });
+      if (state === undefined) {
+        disabled = true;
+      } else {
+        state.failed = true;
       }
+      reportWriteFailure(channel, error);
     }
   }) as FileSink;
 

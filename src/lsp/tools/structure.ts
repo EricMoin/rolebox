@@ -3,9 +3,8 @@ import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import {
-  ensureSynced,
-  extractLanguageId,
-  fileUri,
+  prepareLspDocument,
+  lspToolError,
   formatRange,
 } from "./utils.ts";
 import type { FoldingRange, SelectionRange, SemanticTokens } from "../types.ts";
@@ -23,16 +22,12 @@ export function createLspFoldingRangesTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.foldingRangeProvider) {
-          return "This language server does not support folding ranges.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "foldingRangeProvider", "This language server does not support folding ranges.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<FoldingRange[]>(
           "textDocument/foldingRange",
@@ -65,8 +60,8 @@ export function createLspFoldingRangesTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving folding ranges: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving folding ranges");
       }
     },
   });
@@ -108,16 +103,12 @@ export function createLspSelectionRangesTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.selectionRangeProvider) {
-          return "This language server does not support selection ranges.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "selectionRangeProvider", "This language server does not support selection ranges.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<(SelectionRange | null)[]>(
           "textDocument/selectionRange",
@@ -147,8 +138,8 @@ export function createLspSelectionRangesTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving selection ranges: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving selection ranges");
       }
     },
   });
@@ -180,16 +171,13 @@ export function createLspSemanticTokensTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.semanticTokensProvider) {
-          return "This language server does not support semantic tokens.";
-        }
-
-        const legend = caps.semanticTokensProvider.legend;
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "semanticTokensProvider",
+          "This language server does not support semantic tokens.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const legend = clientManager.getServerCapabilities(languageId)?.semanticTokensProvider?.legend;
         if (!legend) {
           return "Semantic tokens legend not available from server capabilities.";
         }
@@ -197,7 +185,7 @@ export function createLspSemanticTokensTool(
         const tokenTypes: string[] = legend.tokenTypes ?? [];
         const tokenModifiers: string[] = legend.tokenModifiers ?? [];
 
-        const uri = fileUri(input.filePath);
+        const uri = doc.uri;
 
         const result = await clientManager.request<SemanticTokens>(
           "textDocument/semanticTokens/full",
@@ -271,8 +259,8 @@ export function createLspSemanticTokensTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving semantic tokens: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving semantic tokens");
       }
     },
   });

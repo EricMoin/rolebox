@@ -314,3 +314,58 @@ describe("readRuntimeState — deliberate exclusions", () => {
     }
   });
 });
+
+describe("readRuntimeState — multiple files and session scope", () => {
+  it("aggregates every state file instead of reading only the first", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch-a", {
+        version: 5,
+        tasks: [{ id: "task-a", agent: "a", status: "running", parentSessionId: "s" }],
+      });
+      writeStateFile(stateDir, "dispatch-b", {
+        version: 5,
+        tasks: [{ id: "task-b", agent: "b", status: "pending", parentSessionId: "s" }],
+      });
+      const state = readRuntimeState(dir);
+      expect(state.dispatchTasks.map((t) => t.id).sort()).toEqual(["task-a", "task-b"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("filters to a session scope when supplied", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch", {
+        version: 5,
+        tasks: [
+          { id: "mine", agent: "a", status: "running", parentSessionId: "me" },
+          { id: "theirs", agent: "b", status: "running", parentSessionId: "other" },
+        ],
+      });
+      writeStateFile(stateDir, "fnstate", {
+        version: 1,
+        sessions: [
+          { sessionId: "me", fns: [{ name: "mine", state: { phase: "active" } }] },
+          { sessionId: "other", fns: [{ name: "theirs", state: { phase: "active" } }] },
+        ],
+      });
+      writeStateFile(stateDir, "loops", {
+        version: 1,
+        loops: [
+          { id: "l-mine", state: { originSessionId: "me", agent: "a", current: 1, total: 2, phase: "dispatching" } },
+          { id: "l-theirs", state: { originSessionId: "other", agent: "b", current: 1, total: 2, phase: "dispatching" } },
+        ],
+      });
+      const state = readRuntimeState(dir, { sessionID: "me" });
+      expect(state.dispatchTasks.map((t) => t.id)).toEqual(["mine"]);
+      expect(state.functionSessions.map((s) => s.sessionId)).toEqual(["me"]);
+      expect(state.loops.map((l) => l.id)).toEqual(["l-mine"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

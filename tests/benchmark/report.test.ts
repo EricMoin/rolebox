@@ -152,6 +152,27 @@ describe("benchmark result validation", () => {
     delete missingActivation.trials[0]!.result.activation;
     expect(() => parseBenchmarkRunRecord(missingActivation)).toThrow("without activation evidence");
   });
+
+  it("reports semantic evidence failures at their owning validation stage", () => {
+    const validRecord = (): BenchmarkRunRecord => record([trial("one", 0, true)], { caseIds: ["one"], repetitions: 1, plannedTrials: 1, suiteDigest: "a".repeat(64), roleDigest: "b".repeat(64) });
+
+    const misplaced = validRecord();
+    Object.assign(misplaced.trials[0]!.grade.assertions[0]!, { path: "result.txt" });
+    expect(() => parseBenchmarkRunRecord(misplaced)).toThrow("does not match its kind");
+
+    const workspaceMissing = validRecord();
+    workspaceMissing.trials[0]!.grade.assertions = [{ kind: "file_exists", path: "result.txt", passed: true }];
+    expect(() => parseBenchmarkRunRecord(workspaceMissing)).toThrow("require captured workspace evidence");
+
+    const noCompletionTime = validRecord();
+    delete noCompletionTime.completedAt;
+    expect(() => parseBenchmarkRunRecord(noCompletionTime)).toThrow("claims completion");
+
+    const duplicatePlan = validRecord();
+    duplicatePlan.caseIds = ["one", "one"];
+    duplicatePlan.plannedTrials = 2;
+    expect(() => parseBenchmarkRunRecord(duplicatePlan)).toThrow("inconsistent trial plan");
+  });
 });
 
 describe("benchmark workspace result evidence", () => {

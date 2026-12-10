@@ -3,6 +3,7 @@ import type { MemoryEntry } from "../types.ts";
 import { createSubLogger } from "../logger.ts";
 import { memorySearchQuery } from "./normalize.ts";
 import { memoryVisibility } from "./visibility.ts";
+import { parseJsonArray, withoutColumns } from "./rows.ts";
 
 const log = createSubLogger("memory:search");
 
@@ -78,38 +79,13 @@ export function searchMemories(db: DatabaseDriver, sources: MemorySource[], opti
       rows = statement.all(...params) as Record<string, unknown>[];
     }
     return rows.map((row) => ({
-      ...withoutSearchText(row),
+      ...withoutColumns(row, ["search_text", "search_rank"]),
       tags: parseJsonArray(row.tags),
       source_sessions: parseJsonArray(row.source_sessions),
       access_count: Number(row.access_count),
     })) as MemoryEntry[];
   } catch (err) {
     log.warn("memory search query failed", { query: options.query, error: String(err) });
-    return [];
-  }
-}
-
-/**
- * Copy a raw row without the derived `search_text` index column, so the
- * internal index text never leaks onto a MemoryEntry.
- */
-function withoutSearchText(row: Record<string, unknown>): Record<string, unknown> {
-  const copy = { ...row };
-  delete copy.search_text;
-  delete copy.search_rank;
-  return copy;
-}
-
-/**
- * Parse a value from SQLite as a JSON array.
- * Returns an empty array for null, undefined, or invalid values.
- */
-function parseJsonArray(value: unknown): string[] {
-  if (value === null || value === undefined) return [];
-  try {
-    const parsed = JSON.parse(value as string);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
     return [];
   }
 }

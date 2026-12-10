@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { FunctionRuntimeManager } from "../../src/function/runtime-state.js";
 import { ArtifactStore } from "../../src/function/artifact-store.js";
 import { FunctionContext } from "../../src/function/context.js";
-import { loadHandlers, safeCall } from "../../src/function/handlers-loader.js";
+import { clearHandlersCache, loadHandlers, safeCall } from "../../src/function/handlers-loader.js";
 
 function makeContext(): { ctx: FunctionContext; cleanup: () => void } {
   const rtDir = mkdtempSync(join(tmpdir(), "handler-test-rt-"));
@@ -163,5 +163,38 @@ export async function onToolAfter(_ctx: any, _ev: any) {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe("handlers-loader hot reload", () => {
+  it("imports fresh code after clearing the cache", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "handler-fresh-"));
+    try {
+      const handlerPath = writeHandler(dir, "export const value = 1;");
+      const first = await loadHandlers(join(dir, "fn.yaml"), handlerPath) as { value?: number };
+      expect(first.value).toBe(1);
+      writeHandler(dir, "export const value = 2;");
+      expect(((await loadHandlers(join(dir, "fn.yaml"), handlerPath)) as { value?: number }).value).toBe(1);
+      clearHandlersCache();
+      const fresh = await loadHandlers(join(dir, "fn.yaml"), handlerPath) as { value?: number };
+      expect(fresh.value).toBe(2);
+    } finally {
+      clearHandlersCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not permanently cache a failed import", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "handler-retry-"));
+    try {
+      const handlerPath = join(dir, "handlers.ts");
+      expect(await loadHandlers(join(dir, "fn.yaml"), handlerPath)).toBeNull();
+      writeHandler(dir, "export const value = 3;");
+      const mod = await loadHandlers(join(dir, "fn.yaml"), handlerPath) as { value?: number };
+      expect(mod.value).toBe(3);
+    } finally {
+      clearHandlersCache();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

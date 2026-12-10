@@ -1,19 +1,8 @@
-import type { BuiltInHookDefinition } from "../types.ts";
+import type { BuiltInHookDefinition, RecoveryEngineLike } from "../types.ts";
 import { createSubLogger } from "../../logger.ts";
+import { extractToolErrorText } from "./error-output.ts";
 
 const log = createSubLogger("hook:edit-error");
-
-/**
- * Minimal interface for the recovery engine dependency.
- * Avoids circular dependency on the full engine type.
- */
-export interface RecoveryEngineLike {
-  recover(
-    sessionID: string,
-    error: unknown,
-    category?: string,
-  ): Promise<{ recovered: boolean; message?: string }>;
-}
 
 /** Common patterns that indicate an edit tool failure. */
 const EDIT_ERROR_PATTERNS = [
@@ -66,7 +55,7 @@ export function createEditErrorRecoveryHook(
         };
 
         // Extract error text from the output
-        const errorText = extractErrorText(input.output);
+        const errorText = extractToolErrorText(input.output);
         if (!errorText) return;
 
         const matched = EDIT_ERROR_PATTERNS.some((p) => p.test(errorText));
@@ -99,25 +88,4 @@ export function createEditErrorRecoveryHook(
       },
     },
   };
-}
-
-/**
- * Extract a string representation of the error from tool output.
- */
-function extractErrorText(output: unknown): string | null {
-  if (typeof output === "string") return output;
-  if (output && typeof output === "object") {
-    // Try common error fields
-    const obj = output as Record<string, unknown>;
-    if (typeof obj.error === "string") return obj.error;
-    if (typeof obj.message === "string") return obj.message;
-    if (typeof obj.stderr === "string") return obj.stderr;
-    // Fall back to JSON stringification
-    try {
-      return JSON.stringify(output);
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }

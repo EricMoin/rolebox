@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { z } from "zod";
-import { handleToolBefore, registerToolSchema } from "../../src/hooks/tool-before.ts";
+import { clearToolRegistrations, handleToolBefore, registerDeprecatedTool, registerToolSchema } from "../../src/hooks/tool-before.ts";
 import { HookState } from "../../src/hooks/state.ts";
 import type { HookDeps } from "../../src/hooks/deps.ts";
 import type { HookEvent, HookContext } from "../../src/hooks/custom/types.ts";
@@ -361,5 +361,45 @@ describe("handleToolBefore — hook lifecycle phases", () => {
     const beforeCall = customRunHooks.mock.calls[0];
     expect(beforeCall[0]).toBe("tool.execute.before");
     expect(beforeCall[3]).toMatchObject({ tool: "bash", args: { command: "ls" } });
+  });
+});
+
+describe("tool schema registry replacement", () => {
+  it("clearToolRegistrations removes schemas and deprecation markers", async () => {
+    registerToolSchema("clear_me", { command: z.string() });
+    registerDeprecatedTool("clear_me", "deprecated");
+    clearToolRegistrations();
+    const output: { args: Record<string, unknown> } = { args: { bogus: true } };
+    await handleToolBefore(
+      { tool: "clear_me", sessionID: "sess-1", callID: "call-1" },
+      output,
+      new HookState(),
+      minimalDeps(),
+    );
+    expect(output.args).toEqual({ bogus: true });
+  });
+});
+
+describe("handleToolBefore — combined validation failures", () => {
+  it("reports unknown keys and value errors together before running after hooks", async () => {
+    const customRunHooks = makeCustomRunHooks();
+    registerToolSchema("combined", { command: z.string() });
+    const output = { args: { command: 42, bogus: true } };
+    let message = "";
+    try {
+      await handleToolBefore(
+        { tool: "combined", sessionID: "sess-1", callID: "call-1" },
+        output,
+        new HookState(),
+        minimalDeps({ customHooks: { runHooks: customRunHooks } as any }),
+      );
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain("Invalid tool call: 'combined' does not accept parameter(s): 'bogus'.");
+    expect(message).toContain("Parameter validation errors:");
+    expect(message).toContain("command: Invalid input: expected string");
+    expect(customRunHooks).toHaveBeenCalledTimes(1);
+    expect(customRunHooks.mock.calls[0][1]).toBe("before");
   });
 });

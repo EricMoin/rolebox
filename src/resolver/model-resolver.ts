@@ -36,6 +36,40 @@ let modelAliases: Map<string, string> = new Map();
 let reportedModels = new Set<string>();
 let uninitializedWarned = false;
 
+// ── Transaction support ──────────────────────────────────────────────────
+
+/** Immutable snapshot of the module-level resolver state, for transactions. */
+export interface ModelResolverSnapshot {
+  readonly initialized: boolean;
+  readonly knownModelIds: ReadonlySet<string>;
+  readonly modelAliases: ReadonlyMap<string, string>;
+  readonly reportedModels: ReadonlySet<string>;
+  readonly uninitializedWarned: boolean;
+}
+
+/**
+ * Capture the current resolver cache/report state so a caller (hot reload)
+ * can restore it when a later step fails. Returns copies, not live references.
+ */
+export function snapshotModelResolver(): ModelResolverSnapshot {
+  return {
+    initialized,
+    knownModelIds: new Set(knownModelIds),
+    modelAliases: new Map(modelAliases),
+    reportedModels: new Set(reportedModels),
+    uninitializedWarned,
+  };
+}
+
+/** Restore a snapshot captured by {@link snapshotModelResolver}. */
+export function restoreModelResolverSnapshot(snapshot: ModelResolverSnapshot): void {
+  initialized = snapshot.initialized;
+  knownModelIds = new Set(snapshot.knownModelIds);
+  modelAliases = new Map(snapshot.modelAliases);
+  reportedModels = new Set(snapshot.reportedModels);
+  uninitializedWarned = snapshot.uninitializedWarned;
+}
+
 // ── Test seams ────────────────────────────────────────────────────────────
 
 /** @internal Test seam — swap the module-level logger for a mock. */

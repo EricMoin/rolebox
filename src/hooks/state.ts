@@ -21,6 +21,14 @@ export class HookState {
 
   readonly autoActivatedSessions = new Set<string>();
   shutdownRegistered = false;
+
+  /** Drop every hook-owned value keyed by a deleted session. */
+  clearSession(sessionID: string): void {
+    this.pendingCorrections.delete(sessionID);
+    this.userMessagedSessions.delete(sessionID);
+    this.sessionAgentRegistry.delete(sessionID);
+    this.autoActivatedSessions.delete(sessionID);
+  }
 }
 
 export const hookState = new HookState();

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FunctionRuntimeManager } from "../../src/function/runtime-state.js";
@@ -121,5 +121,72 @@ describe("FunctionRuntimeManager", () => {
     mgr.init("sid", "plan", 1);
     mgr.recover(); // no-op, should not throw
     expect(mgr.get("sid", "plan")).toBeDefined();
+  });
+});
+
+describe("FunctionRuntimeManager persistence consistency", () => {
+  it("clears old workspace state when the new store has no file", () => {
+    const dirA = mkdtempSync(join(tmpdir(), "rt-a-"));
+    const dirB = mkdtempSync(join(tmpdir(), "rt-b-"));
+    try {
+      const mgr = new FunctionRuntimeManager();
+      mgr.setStoreDirectory(dirA);
+      mgr.init("sid", "fn", 1);
+      mgr.flushSync();
+      expect(mgr.get("sid", "fn")).toBeDefined();
+
+      mgr.setStoreDirectory(dirB);
+      mgr.recover();
+      expect(mgr.get("sid", "fn")).toBeUndefined();
+      expect(mgr.all("sid").size).toBe(0);
+    } finally {
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("flushes the old store before switching directories", () => {
+    const dirA = mkdtempSync(join(tmpdir(), "rt-old-"));
+    const dirB = mkdtempSync(join(tmpdir(), "rt-new-"));
+    try {
+      const mgr = new FunctionRuntimeManager();
+      mgr.setStoreDirectory(dirA);
+      mgr.init("sid", "fn", 1);
+      mgr.get("sid", "fn")!.kv.saved = true;
+      mgr.setStoreDirectory(dirB);
+
+      const recovered = new FunctionRuntimeManager();
+      recovered.setStoreDirectory(dirA);
+      recovered.recover();
+      expect(recovered.get("sid", "fn")?.kv.saved).toBe(true);
+    } finally {
+      rmSync(dirA, { recursive: true, force: true });
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps state dirty after a failed async save and persists it on flush", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rt-fail-"));
+    try {
+      writeFileSync(join(dir, ".rolebox"), "block state directory creation", "utf-8");
+      const mgr = new FunctionRuntimeManager();
+      mgr.setStoreDirectory(dir);
+      mgr.init("sid", "fn", 1);
+      mgr.get("sid", "fn")!.kv.value = "kept";
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      expect((mgr as unknown as { _dirty: boolean })._dirty).toBe(true);
+
+      rmSync(join(dir, ".rolebox"), { force: true });
+      mgr.flushSync();
+      expect((mgr as unknown as { _dirty: boolean })._dirty).toBe(false);
+
+      const recovered = new FunctionRuntimeManager();
+      recovered.setStoreDirectory(dir);
+      recovered.recover();
+      expect(recovered.get("sid", "fn")?.kv.value).toBe("kept");
+      expect(existsSync(join(dir, ".rolebox", "state"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

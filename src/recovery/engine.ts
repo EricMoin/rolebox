@@ -5,7 +5,6 @@ import { PatternRegistry, createDefaultPatterns } from "./error-detection.ts";
 import { StrategyRegistry } from "./strategies/registry.ts";
 import { registerBuiltinStrategies } from "./strategies/index.ts";
 import { RecoveryChainExecutor } from "./chain-executor.ts";
-import { addKnownStrategy } from "./config.ts";
 import { appendCorrection } from "../hooks/context.ts";
 import { createSubLogger } from "../logger.ts";
 import { logEvent, withLogScope } from "../log/index.ts";
@@ -166,7 +165,9 @@ export class RecoveryEngine {
 
   registerStrategy(strategy: import("./types.ts").RecoveryStrategy): void {
     this.strategyRegistry.register(strategy);
-    addKnownStrategy(strategy.name);
+    // Config-vocabulary gating is owned by extension registration
+    // (addKnownStrategy's disposer); an engine instance must not grow the
+    // process-global known-strategy set beyond its own lifetime.
   }
 
   registerErrorPattern(pattern: import("./types.ts").ErrorPattern): void {
@@ -186,7 +187,7 @@ export class RecoveryEngine {
   }
 
   async dispose(): Promise<void> {
-    if (this.config.persistState && this.config.collectMetrics) {
+    if (this.config.persistState) {
       this.stateStore.flushSync();
     }
     log.info("RecoveryEngine disposed");

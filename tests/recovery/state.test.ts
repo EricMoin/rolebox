@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -312,5 +313,63 @@ describe("RecoveryStateStore", () => {
     const loaded = store.load("empty-attempts");
     expect(loaded).not.toBeNull();
     expect(loaded!.attempts).toEqual([]);
+  });
+});
+
+describe("RecoveryStateStore — consistency hardening", () => {
+  it("keeps every attempt across back-to-back recordAttempt calls", () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    for (let i = 0; i < 10; i++) {
+      store.recordAttempt("rapid", makeAttempt({ timestamp: 1000 + i, strategy: `s${i}` }));
+    }
+    store.flushSync();
+    const loaded = store.load("rapid");
+    expect(loaded).not.toBeNull();
+    expect(loaded!.attempts).toHaveLength(10);
+  });
+
+  it("merges attempt and chain updates made before any write lands", async () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    store.updateChainState("mixed", "session_error", { currentStep: 1, startTime: 10, totalAttempts: 1 });
+    store.recordAttempt("mixed", makeAttempt({ strategy: "retry" }));
+    store.flushSync();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const loaded = store.load("mixed");
+    expect(loaded!.attempts).toHaveLength(1);
+    expect(loaded!.activeChains.session_error.currentStep).toBe(1);
+  });
+
+  it("a delete supersedes an in-flight write and does not recreate the file", async () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    store.recordAttempt("gone", makeAttempt());
+    store.delete("gone");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(store.load("gone")).toBeNull();
+    expect(existsSync(join(dir, ".rolebox", "state", "recovery-gone.json"))).toBe(false);
+  });
+
+  it("encodes path separators in session IDs and cannot escape the state dir", () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    const sessionID = "x/../../escaped";
+    store.recordAttempt(sessionID, makeAttempt());
+    store.flushSync();
+    expect(existsSync(join(dir, ".rolebox", "escaped.json"))).toBe(false);
+    const stateDir = join(dir, ".rolebox", "state");
+    expect(readdirSync(stateDir).some((name) => name.endsWith(".json"))).toBe(true);
+    expect(store.load(sessionID)?.attempts).toHaveLength(1);
+  });
+
+  it("load does not read a path outside the state directory", () => {
+    const dir = tmpDir();
+    const stateDir = join(dir, ".rolebox", "state");
+    mkdirSync(join(dir, ".rolebox"), { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(dir, ".rolebox", "escape.json"), JSON.stringify({ attempts: [] }), "utf-8");
+    const store = new RecoveryStateStore(dir);
+    expect(store.load("x/../../escape")).toBeNull();
   });
 });

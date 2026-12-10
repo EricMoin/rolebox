@@ -9,7 +9,8 @@ import {
   roleGrantsBrowseTool,
 } from "../loader/browse-grants.ts";
 import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
-import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
+import { resolveBrowseUseGate, clearBrowseUseDriverCache } from "../loader/browse-use-gate.ts";
+import { clearToolUseConfigCache } from "../loader/tool-use-gate.ts";
 
 export interface RoleboxAgentConfig {
   prompt: string;
@@ -80,6 +81,16 @@ export function getAgentConfigWorkspace(): string | undefined {
   return agentConfigWorkspace;
 }
 
+/**
+ * Drop cached feature-gate config parses and the optional-driver probe. Call
+ * after changing a gate file in-process or between isolated test cases; role
+ * and workspace hints are cleared through {@link setAgentConfigWorkspace}.
+ */
+export function clearAgentConfigCache(): void {
+  clearToolUseConfigCache();
+  clearBrowseUseDriverCache();
+}
+
 function assignDefined<T extends Record<string, unknown>>(
   target: T,
   source: Partial<T>,
@@ -129,27 +140,35 @@ export function transformPermission(
 }
 
 /**
- * Materialize explicit computer-tool denials for hosts that consume exact tool
- * names. With the global gate off no family is registered, so the map is left
- * untouched. Roles with no restrictions retain their original map as well.
+ * Materialize explicit denials for a tool family into a map hosts consume as
+ * exact tool names. With the gate off no family is registered, so the map is
+ * left untouched; roles with no restrictions retain their original map too.
  */
-export function withComputerUseDenials(
+function withFamilyUseDenials(
   tools: Record<string, boolean> | undefined,
   gateEnabled: boolean,
+  toolNames: readonly string[],
+  grants: (tools: Record<string, boolean> | undefined, name: string) => boolean,
 ): Record<string, boolean> | undefined {
   if (!gateEnabled) return tools;
-  const denied = COMPUTER_TOOL_NAMES.filter(name => !roleGrantsComputerTool(tools, name));
+  const denied = toolNames.filter(name => !grants(tools, name));
   if (denied.length === 0) return tools;
   const next: Record<string, boolean> = { ...(tools ?? {}) };
   for (const name of denied) next[name] = false;
   return next;
 }
 
+/** Materialize explicit computer-tool denials for exact-tool-name hosts. */
+export function withComputerUseDenials(
+  tools: Record<string, boolean> | undefined,
+  gateEnabled: boolean,
+): Record<string, boolean> | undefined {
+  return withFamilyUseDenials(tools, gateEnabled, COMPUTER_TOOL_NAMES, roleGrantsComputerTool);
+}
+
 /**
  * Materialize explicit browse-tool denials for hosts that consume exact tool
- * names. Same contract as {@link withComputerUseDenials}: a gate that is off
- * means no family is registered, so the map is left untouched, and a role with
- * no browse restrictions keeps its original map (and its identity).
+ * names. Same contract as {@link withComputerUseDenials}.
  *
  * OpenCode never registers the browse family, but it reads these maps as its
  * per-tool permission surface — so a role that disables `browse_click` still
@@ -159,12 +178,7 @@ export function withBrowseUseDenials(
   tools: Record<string, boolean> | undefined,
   gateEnabled: boolean,
 ): Record<string, boolean> | undefined {
-  if (!gateEnabled) return tools;
-  const denied = BROWSE_TOOL_NAMES.filter(name => !roleGrantsBrowseTool(tools, name));
-  if (denied.length === 0) return tools;
-  const next: Record<string, boolean> = { ...(tools ?? {}) };
-  for (const name of denied) next[name] = false;
-  return next;
+  return withFamilyUseDenials(tools, gateEnabled, BROWSE_TOOL_NAMES, roleGrantsBrowseTool);
 }
 
 export function buildAgentConfig(

@@ -65,7 +65,8 @@
 // empty line an editor left) is structural and is neither a record nor a
 // malformed line.
 
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { basename, dirname, join } from "node:path";
 
 // The kernel facade and the runtime slot, NOT the retired src/logger.ts shim:
@@ -97,6 +98,21 @@ const MALFORMED_SAMPLE_LIMIT = 10;
 
 /** How much of a malformed line a sample keeps. */
 const MALFORMED_SAMPLE_LENGTH = 200;
+
+/** Longest log line accepted by the streaming reader (4 MiB). */
+export const MAX_LOG_LINE_BYTES = 4 * 1024 * 1024;
+
+/** How many bytes one follower poll may ingest from a single file. */
+export const MAX_FOLLOW_READ_BYTES = 1024 * 1024;
+
+/** Incomplete-line state retained across reads (bounded by the line limit). */
+interface FollowLineState {
+  pending: Buffer | null;
+  discarding: boolean;
+}
+
+/** Bytes read from a file at a time by the streaming query reader. */
+const READ_CHUNK_BYTES = 64 * 1024;
 
 /**
  * A channel file, with its optional rotation suffix: `<channel>.log` is the
@@ -225,9 +241,22 @@ export interface LogReadResult {
   readonly truncated: boolean;
 }
 
+/** One matching record with its scan order for a stable time sort. */
+interface RankedRecord {
+  readonly record: LogRecord;
+  readonly seq: number;
+}
+
 /** The mutable collector a scan fills; LogReadResult is its frozen answer. */
 interface ReadState {
-  records: LogRecord[];
+  /** Bounded top-K candidates: the worst kept item is the heap root. */
+  selected: RankedRecord[];
+  matching: number;
+  nextSeq: number;
+  limit: number;
+  descending: boolean;
+  /** Complete mode keeps every match inside an explicit caller range/window. */
+  complete: boolean;
   scannedFiles: number;
   skippedLines: number;
   malformedSamples: string[];
@@ -517,10 +546,12 @@ function normaliseProcess(value: unknown): LogProcessIdentity {
 
 /** A record's time: a finite number, or 0 for a line that carries none. */
 function normaliseTime(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  // LogRecord.time is epoch MILLISECONDS; normalising foreign/fractional input
+  // here keeps the time cursor's 3-digit fraction an exact watermark.
+  if (typeof value === "number" && Number.isFinite(value)) return Math.round(value);
   if (typeof value === "string") {
     const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed)) return Math.round(parsed);
   }
   return 0;
 }
@@ -604,24 +635,145 @@ function matchesQuery(record: LogRecord, query: LogQuery): boolean {
   return true;
 }
 
-/** Read one file into `state`, counting what it could not use. */
-function scanFile(path: string, query: LogQuery, state: ReadState): void {
-  let text: string;
+/** Stable order before the caller's direction is applied. */
+function compareRanked(left: RankedRecord, right: RankedRecord): number {
+  return left.record.time - right.record.time || left.seq - right.seq;
+}
+
+/** Whether `left` is the less desirable member of a bounded selection. */
+function worseFor(state: ReadState, left: RankedRecord, right: RankedRecord): boolean {
+  const order = compareRanked(left, right);
+  return state.descending ? order < 0 : order > 0;
+}
+
+function heapPush(state: ReadState, item: RankedRecord): void {
+  const heap = state.selected;
+  heap.push(item);
+  let index = heap.length - 1;
+  while (index > 0) {
+    const parent = (index - 1) >> 1;
+    if (!worseFor(state, heap[index]!, heap[parent]!)) break;
+    [heap[index], heap[parent]] = [heap[parent]!, heap[index]!];
+    index = parent;
+  }
+}
+
+function heapReplaceWorst(state: ReadState, item: RankedRecord): void {
+  const heap = state.selected;
+  heap[0] = item;
+  let index = 0;
+  for (;;) {
+    const left = index * 2 + 1;
+    const right = left + 1;
+    let worst = index;
+    if (left < heap.length && worseFor(state, heap[left]!, heap[worst]!)) worst = left;
+    if (right < heap.length && worseFor(state, heap[right]!, heap[worst]!)) worst = right;
+    if (worst === index) return;
+    [heap[index], heap[worst]] = [heap[worst]!, heap[index]!];
+    index = worst;
+  }
+}
+
+/** Add one matching record to the bounded top-K selection. */
+function selectRecord(state: ReadState, record: LogRecord): void {
+  state.matching += 1;
+  if (!state.complete && state.limit === 0) return;
+  const ranked: RankedRecord = { record, seq: state.nextSeq++ };
+  if (state.complete) {
+    state.selected.push(ranked);
+    return;
+  }
+  if (state.selected.length < state.limit) {
+    heapPush(state, ranked);
+    return;
+  }
+  const root = state.selected[0]!;
+  if (worseFor(state, root, ranked)) heapReplaceWorst(state, ranked);
+}
+
+/** Turn the bounded selection into the ordered answer the reader promises. */
+function orderedRecords(state: ReadState): LogRecord[] {
+  const ordered = state.selected.slice().sort(compareRanked).map((entry) => entry.record);
+  return state.descending ? ordered.reverse() : ordered;
+}
+
+/** Parse one complete line into the collector. */
+function consumeLine(
+  state: ReadState,
+  line: string,
+  query: LogQuery,
+  overlong: boolean,
+  afterTime: number | undefined,
+): void {
+  if (!overlong && line.trim().length === 0) return;
+  if (overlong) {
+    skipMalformed(state, line);
+    return;
+  }
+  const record = parseLogLine(line);
+  if (record === undefined) {
+    skipMalformed(state, line);
+    return;
+  }
+  if (afterTime !== undefined && !(record.time > afterTime)) return;
+  if (matchesQuery(record, query)) selectRecord(state, record);
+}
+
+/** Read one file into `state` without loading the whole file into memory. */
+function scanFile(path: string, query: LogQuery, state: ReadState, afterTime: number | undefined): void {
+  let fd: number;
   try {
-    text = readFileSync(path, "utf8");
+    fd = openSync(path, "r");
   } catch {
-    // Missing, a directory or unreadable: skipped, never thrown.
     return;
   }
   state.scannedFiles += 1;
-  for (const line of text.split("\n")) {
-    if (line.trim().length === 0) continue;
-    const record = parseLogLine(line);
-    if (record === undefined) {
-      skipMalformed(state, line);
-      continue;
+  try {
+    const decoder = new StringDecoder("utf8");
+    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    let pending = "";
+    let pendingBytes = 0;
+    let overlong = false;
+    const appendPart = (part: string): boolean => {
+      if (overlong) return true;
+      const bytes = Buffer.byteLength(part, "utf8");
+      if (pendingBytes + bytes > MAX_LOG_LINE_BYTES) {
+        overlong = true;
+        pending = pending.slice(0, MALFORMED_SAMPLE_LENGTH);
+        return true;
+      }
+      pending += part;
+      pendingBytes += bytes;
+      return false;
+    };
+    const accept = (text: string): void => {
+      let remaining = text;
+      while (remaining.length > 0) {
+        const newline = remaining.indexOf("\n");
+        if (newline < 0) {
+          appendPart(remaining);
+          return;
+        }
+        appendPart(remaining.slice(0, newline));
+        consumeLine(state, pending, query, overlong, afterTime);
+        pending = "";
+        pendingBytes = 0;
+        overlong = false;
+        remaining = remaining.slice(newline + 1);
+      }
+    };
+    for (;;) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read <= 0) break;
+      accept(decoder.write(buffer.subarray(0, read)));
     }
-    if (matchesQuery(record, query)) state.records.push(record);
+    const tail = decoder.end();
+    if (tail.length > 0) accept(tail);
+    if (pending.length > 0 || overlong) consumeLine(state, pending, query, overlong, afterTime);
+  } catch {
+    // A file that becomes unreadable mid-scan keeps what was already read.
+  } finally {
+    closeQuietly(fd);
   }
 }
 
@@ -652,20 +804,60 @@ function resolveLimit(limit: number | undefined): number {
  * `malformedSamples`; a file that cannot be read is skipped and is not counted
  * in `scannedFiles`. This function never throws.
  */
-export function readLogRecords(options?: LogQuery): LogReadResult {
+/** Internal reader shape: the public result plus the exact match count. */
+export interface LogReadInternalResult extends LogReadResult {
+  readonly matched: number;
+}
+
+/**
+ * Internal bounded reader used by the view. `afterTime` adds a strict
+ * `record.time > afterTime` predicate before selection, so a poll never has to
+ * materialise the records at or before its cursor.
+ */
+function readLogRecordsState(
+  options: LogQuery | undefined,
+  afterTime: number | undefined,
+  complete: boolean,
+): LogReadInternalResult {
   const query = options ?? {};
-  const state: ReadState = { records: [], scannedFiles: 0, skippedLines: 0, malformedSamples: [] };
-  for (const path of queryPaths(query)) scanFile(path, query, state);
-  state.records.sort((left, right) => left.time - right.time);
-  if (query.order === "desc") state.records.reverse();
   const limit = resolveLimit(query.limit);
-  const truncated = state.records.length > limit;
+  const state: ReadState = {
+    selected: [], matching: 0, nextSeq: 0, limit, descending: query.order === "desc", complete,
+    scannedFiles: 0, skippedLines: 0, malformedSamples: [],
+  };
+  for (const path of queryPaths(query)) scanFile(path, query, state, afterTime);
+  const truncated = state.matching > limit;
   return {
-    records: truncated ? state.records.slice(0, limit) : state.records,
+    records: orderedRecords(state),
     scannedFiles: state.scannedFiles,
     skippedLines: state.skippedLines,
     malformedSamples: state.malformedSamples,
     truncated,
+    matched: state.matching,
+  };
+}
+
+export function readLogRecordsInternal(options?: LogQuery, afterTime?: number): LogReadInternalResult {
+  return readLogRecordsState(options, afterTime, false);
+}
+
+/**
+ * Complete selection inside an explicit caller range. Used by readLogView for
+ * the already-bounded edge window (`since`/`until` + optional afterTime); it
+ * keeps exactly that window, never the whole matching history.
+ */
+export function readLogRecordsRangeInternal(options?: LogQuery, afterTime?: number): LogReadInternalResult {
+  return readLogRecordsState(options, afterTime, true);
+}
+
+export function readLogRecords(options?: LogQuery): LogReadResult {
+  const internal = readLogRecordsInternal(options);
+  return {
+    records: internal.records,
+    scannedFiles: internal.scannedFiles,
+    skippedLines: internal.skippedLines,
+    malformedSamples: internal.malformedSamples,
+    truncated: internal.truncated,
   };
 }
 
@@ -767,29 +959,60 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 /**
- * Complete lines after `offset` of an ALREADY OPEN descriptor, and the offset
- * they end at. The caller owns the descriptor (it was opened together with the
- * identity), so this reads exactly the inode the offset belongs to.
+ * Consume at most `limit` bytes after `offset`, returning complete lines and
+ * carrying an incomplete trailing line in `lineState`. A line longer than the
+ * query line limit is discarded through its newline instead of being cut into
+ * falsely valid suffixes.
  */
-function readNewLines(fd: number, offset: number): { lines: string[]; offset: number } | undefined {
+function readNewLines(
+  fd: number,
+  offset: number,
+  limit: number,
+  lineState: FollowLineState,
+): { lines: string[]; offset: number; bytesRead: number } | undefined {
   try {
     const info = fstatSync(fd);
-    if (info.size <= offset) return { lines: [], offset };
-    const length = info.size - offset;
+    if (info.size <= offset || limit <= 0) return { lines: [], offset, bytesRead: 0 };
+    const available = info.size - offset;
+    const length = Math.min(available, limit);
     const buffer = Buffer.allocUnsafe(length);
     const read = readSync(fd, buffer, 0, length, offset);
-    if (read <= 0) return { lines: [], offset };
-    const lastNewline = buffer.subarray(0, read).lastIndexOf(0x0a);
-    // A trailing line without its newline is still being written: leave the
-    // offset where it is and pick the line up once it is complete.
-    if (lastNewline < 0) return { lines: [], offset };
-    return { lines: buffer.subarray(0, lastNewline).toString("utf8").split("\n"), offset: offset + lastNewline + 1 };
+    if (read <= 0) return { lines: [], offset, bytesRead: 0 };
+    const chunk = buffer.subarray(0, read);
+    const lines: string[] = [];
+    let lineStart = 0;
+    for (let index = 0; index < chunk.length; index++) {
+      if (chunk[index] !== 0x0a) continue;
+      const segment = chunk.subarray(lineStart, index);
+      if (!lineState.discarding) {
+        const combined = lineState.pending === null || lineState.pending.length === 0
+          ? Buffer.from(segment)
+          : Buffer.concat([lineState.pending, segment]);
+        if (combined.length <= MAX_LOG_LINE_BYTES) lines.push(combined.toString("utf8"));
+      }
+      lineState.pending = null;
+      lineState.discarding = false;
+      lineStart = index + 1;
+    }
+    if (lineStart < chunk.length) {
+      if (!lineState.discarding) {
+        const segment = chunk.subarray(lineStart);
+        const combined = lineState.pending === null || lineState.pending.length === 0
+          ? Buffer.from(segment)
+          : Buffer.concat([lineState.pending, segment]);
+        if (combined.length > MAX_LOG_LINE_BYTES) {
+          lineState.pending = null;
+          lineState.discarding = true;
+        } else {
+          lineState.pending = combined;
+        }
+      }
+    }
+    return { lines, offset: offset + read, bytesRead: read };
   } catch {
     return undefined;
   }
-}
-
-/**
+}/**
  * Follow the files as they grow, polling instead of watching: `fs.watch` behaves
  * differently on every platform (and not at all on some file systems), while a
  * poll sees appends, a new channel's file and a rotation alike.
@@ -857,6 +1080,7 @@ export function followLogRecords(
   // The offset ledger: (device, inode) → bytes already delivered. It is keyed by
   // identity rather than by path on purpose, and it survives every poll.
   let state = new Map<string, number>();
+  const lineStates = new Map<string, FollowLineState>();
 
   const stop = (): void => {
     if (stopped) return;
@@ -889,12 +1113,14 @@ export function followLogRecords(
       const oldest = state.keys().next();
       if (oldest.done === true) break;
       state.delete(oldest.value);
+      lineStates.delete(oldest.value);
     }
   };
 
   /** Where the follower is now: every listed file, consumed up to its size. */
   const baseline = (): void => {
     state = new Map<string, number>();
+    lineStates.clear();
     for (const path of queryPaths(query)) {
       const opened = openLogFile(path);
       if (opened === undefined) continue;
@@ -918,6 +1144,9 @@ export function followLogRecords(
    */
   const poll = (): void => {
     const batch: LogRecord[] = [];
+    // Bytes read per file identity are capped for the whole poll, including the
+    // rotation-catching extra passes.
+    const budgets = new Map<string, number>();
     for (let pass = 0; pass < MAX_FOLLOW_PASSES; pass++) {
       let readAnyBytes = false;
       for (const path of queryPaths(query)) {
@@ -932,11 +1161,26 @@ export function followLogRecords(
           // from the start again. Identities this poll does NOT see keep their
           // offsets: a rotation can hide a file between the listing and the open,
           // and forgetting it would re-deliver the whole file next poll.
-          const offset = carried !== undefined && carried <= opened.sizeBytes ? carried : 0;
-          const read = readNewLines(opened.fd, offset);
-          remember(identity, read === undefined ? offset : read.offset);
-          if (read === undefined) continue;
-          if (read.lines.length > 0) readAnyBytes = true;
+          let offset = carried !== undefined && carried <= opened.sizeBytes ? carried : 0;
+          if (offset === 0 && carried !== undefined && carried > opened.sizeBytes) {
+            lineStates.delete(identity);
+          }
+          const budget = budgets.get(identity) ?? MAX_FOLLOW_READ_BYTES;
+          if (budget <= 0) continue;
+          let lineState = lineStates.get(identity);
+          if (lineState === undefined) {
+            lineState = { pending: null, discarding: false };
+            lineStates.set(identity, lineState);
+          }
+          const read = readNewLines(opened.fd, offset, budget, lineState);
+          if (read === undefined) {
+            remember(identity, offset);
+            continue;
+          }
+          offset = read.offset;
+          remember(identity, offset);
+          budgets.set(identity, budget - read.bytesRead);
+          if (read.bytesRead > 0) readAnyBytes = true;
           for (const line of read.lines) {
             if (line.trim().length === 0) continue;
             const record = parseLogLine(line);

@@ -281,3 +281,43 @@ describe("RecoveryChainExecutor", () => {
     expect(receivedCtx[0].sessionClient).toBe(client);
   });
 });
+
+describe("RecoveryChainExecutor refactored branches", () => {
+  it("records retry attempt numbering and thrown strategy diagnostics", async () => {
+    const registry = new StrategyRegistry();
+    const attempts: RecoveryAttempt[] = [];
+    const seenAttempts: string[] = [];
+    let calls = 0;
+    registry.register({
+      name: "flaky",
+      async execute(ctx) {
+        seenAttempts.push(`flaky:${ctx.attempt}`);
+        calls++;
+        if (calls === 1) return { status: "retry", reason: "again", delayMs: 1 };
+        throw new Error("boom");
+      },
+    });
+    registry.register({
+      name: "savior",
+      async execute(ctx) {
+        seenAttempts.push(`savior:${ctx.attempt}`);
+        return { status: "success", message: "done" };
+      },
+    });
+    const executor = new RecoveryChainExecutor(registry, makeConfig());
+    const result = await executor.executeChain(
+      "test-session",
+      makeError(),
+      { chain: [{ strategy: "flaky" }, { strategy: "savior" }] },
+      () => {},
+      undefined,
+      (attempt) => attempts.push(attempt),
+    );
+    expect(result).toMatchObject({ status: "recovered", totalAttempts: 3, finalError: "done" });
+    expect(seenAttempts).toEqual(["flaky:0", "flaky:1", "savior:0"]);
+    expect(attempts.map((attempt) => [attempt.result, attempt.chainPosition])).toEqual([
+      ["retry", 0], ["next_strategy", 0], ["success", 1],
+    ]);
+    expect(attempts[1]?.message).toContain("strategy threw: boom");
+  });
+});

@@ -11,7 +11,7 @@ export function makeToolContext(
   return {
     sessionID: "test-session",
     messageID: "test-message",
-    agent: "test-agent",
+    agent: "",
     directory: process.cwd(),
     worktree: process.cwd(),
     abort: new AbortController().signal,

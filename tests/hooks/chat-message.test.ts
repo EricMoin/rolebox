@@ -614,3 +614,26 @@ describe("handleChatMessage — wake-event clear for gated functions", () => {
     expect(st3.evidenceObserved["paused"]).toBe(true);
   });
 });
+
+describe("handleChatMessage — interrupted loop recovery", () => {
+  it("cancels an interrupted loop and records the restart correction", async () => {
+    const state = makeState();
+    const loopState = { phase: "interrupted" as string, current: 2, total: 5 };
+    const activeLoopManager = {
+      shouldCancelOnUserMessage: vi.fn(() => false),
+      getLoopState: vi.fn(() => loopState),
+    };
+    state.activeLoopManager = activeLoopManager as any;
+
+    await handleChatMessage(
+      { sessionID: "sess-1" },
+      makeTextOutput("continue the work"),
+      state,
+      minimalDeps(),
+    );
+
+    expect(loopState.phase).toBe("cancelled");
+    expect(state.pendingCorrections.get("sess-1")).toContain("loop interrupted by restart at round 2/5]");
+    expect(activeLoopManager.getLoopState).toHaveBeenCalledWith("sess-1");
+  });
+});

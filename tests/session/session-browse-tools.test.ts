@@ -269,3 +269,61 @@ describe("createSessionSearchTool", () => {
     expect(result).toContain("searched first 200 sessions only");
   });
 });
+
+
+describe("bounded session fan-out", () => {
+  const ctx = { sessionID: "ses_test", agent: "test-agent", directory: "/tmp" } as never;
+  const message = (sessionID: string, id: string, text: string) => ({
+    info: { id, sessionID, role: "user" as const, time: { created: 0 } },
+    parts: [{ id: `${id}-p`, sessionID, messageID: id, type: "text" as const, text }],
+  });
+  const session = (id: string) => ({
+    id, directory: "/tmp", title: id, version: "1", time: { created: 1, updated: 2 },
+  });
+
+  it("bounds concurrent message-count fetches in session_list", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const sessions = Array.from({ length: 12 }, (_, i) => session(`ses_${i}`));
+    const tool = createSessionListTool(mockClient({
+      sessionList: () => Promise.resolve(sessions),
+      sessionMessages: async (id: string) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active -= 1;
+        return [message(id, `${id}_m`, "hello")];
+      },
+    }) as never);
+    const result = await tool.execute({ limit: 12 } as never, ctx) as string;
+    expect(maxActive).toBeGreaterThan(1);
+    expect(maxActive).toBeLessThanOrEqual(4);
+    expect(result).toContain("| ses_11 |");
+  });
+
+  it("bounds concurrent transcript reads and caps matches inside one session", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const sessions = Array.from({ length: 10 }, (_, i) => session(`ses_${i}`));
+    const many = Array.from({ length: 50 }, (_, i) => message("ses_0", `m${i}`, "needle"));
+    const tool = createSessionSearchTool(mockClient({
+      sessionList: () => Promise.resolve(sessions),
+      sessionMessages: async (id: string) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 3));
+        active -= 1;
+        return id === "ses_0" ? many : [message(id, `${id}_m`, "needle")];
+      },
+    }) as never);
+    const result = await tool.execute({
+      query: "needle", case_sensitive: false, limit: 3, include_tool_output: false, format: "json",
+    } as never, ctx) as string;
+    const matches = JSON.parse(result) as Array<{ sessionID: string; messageID: string }>;
+    expect(matches).toHaveLength(3);
+    expect(matches.every((match) => match.sessionID === "ses_0")).toBe(true);
+    expect(matches.map((match) => match.messageID)).toEqual(["m0", "m1", "m2"]);
+    expect(maxActive).toBeGreaterThan(1);
+    expect(maxActive).toBeLessThanOrEqual(4);
+  });
+});

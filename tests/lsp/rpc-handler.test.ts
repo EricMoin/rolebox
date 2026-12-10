@@ -177,6 +177,79 @@ describe("processBuffer", () => {
     expect(buffers.get("typescript")!.buffer.length).toBe(0);
   });
 
+  it.each([
+    ["lowercase header", (body: string) => `content-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`],
+    ["extra header and reordered fields", (body: string) => `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nCONTENT-LENGTH :  ${Buffer.byteLength(body)}\r\n\r\n${body}`],
+    ["zero-padded length", (body: string) => `Content-Length: 0${Buffer.byteLength(body)}\r\n\r\n${body}`],
+  ])("accepts a %s", (_label, build) => {
+    const state = makeServerState();
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, result: "ok" });
+    const buffers = new Map();
+    buffers.set("typescript", { buffer: Buffer.from(build(body)), state });
+    const dispatch = makeDispatchMock();
+    processBuffer(buffers, "typescript", dispatch);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]![2]).toEqual({ jsonrpc: "2.0", id: 1, result: "ok" });
+  });
+
+  it("isolates a malformed notification and still dispatches the next frame", () => {
+    const state = makeServerState();
+    const resolve = vi.fn();
+    const reject = vi.fn();
+    const timeout = setTimeout(() => {}, 10_000);
+    state.pendingRequests.set(7, { resolve, reject, timeout });
+    const bad = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "textDocument/publishDiagnostics",
+      params: { uri: "file:///test.ts", diagnostics: [null] },
+    });
+    const good = JSON.stringify({ jsonrpc: "2.0", id: 7, result: { ok: true } });
+    const raw = `Content-Length: ${Buffer.byteLength(bad)}\r\n\r\n${bad}` +
+      `Content-Length: ${Buffer.byteLength(good)}\r\n\r\n${good}`;
+    const buffers = new Map();
+    buffers.set("typescript", { buffer: Buffer.from(raw), state });
+    expect(() => processBuffer(buffers, "typescript", (languageId, serverState, msg) =>
+      dispatchMessage(languageId, serverState, msg))).not.toThrow();
+    expect(resolve).toHaveBeenCalledWith({ ok: true });
+    expect(state.diagnosticCache.get("file:///test.ts")).toEqual([]);
+    clearTimeout(timeout);
+  });
+
+  it("drops a frame with invalid JSON and still parses the next frame", () => {
+    const state = makeServerState();
+    const invalid = "{not json";
+    const valid = JSON.stringify({ jsonrpc: "2.0", method: "next" });
+    const raw = `Content-Length: ${Buffer.byteLength(invalid)}\r\n\r\n${invalid}` +
+      `Content-Length: ${Buffer.byteLength(valid)}\r\n\r\n${valid}`;
+    const buffers = new Map();
+    buffers.set("typescript", { buffer: Buffer.from(raw), state });
+    const dispatch = makeDispatchMock();
+    processBuffer(buffers, "typescript", dispatch);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch.mock.calls[0]![2]).toEqual({ jsonrpc: "2.0", method: "next" });
+  });
+
+  it("refuses an oversized declared Content-Length without buffering it", () => {
+    const state = makeServerState();
+    const raw = "Content-Length: 999999999999\r\n\r\npartial";
+    const buffers = new Map();
+    buffers.set("typescript", { buffer: Buffer.from(raw), state });
+    const dispatch = makeDispatchMock();
+    processBuffer(buffers, "typescript", dispatch);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(buffers.get("typescript")!.buffer.length).toBe(0);
+  });
+
+  it.each(["Content-Length: nope", "Content-Length: -1", "X-Length: 3"])("discards a malformed header block: %s", header => {
+    const state = makeServerState();
+    const buffers = new Map();
+    buffers.set("typescript", { buffer: Buffer.from(`${header}\r\n\r\nabc`), state });
+    const dispatch = makeDispatchMock();
+    processBuffer(buffers, "typescript", dispatch);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(buffers.get("typescript")!.buffer.length).toBe(0);
+  });
+
   it("returns early when there is no header match (small buffer, no trim)", () => {
     const state = makeServerState();
     const raw = Buffer.from("no-header-here");
@@ -197,7 +270,7 @@ describe("processBuffer", () => {
 describe("dispatchMessage", () => {
   it.each([undefined, {}, "invalid"])("rejects non-array configuration items: %j", items => {
     const write = vi.fn();
-    const state = makeServerState({ process: { stdin: { write } } });
+    const state = makeServerState({ process: { stdin: { write } } as unknown as LspServerState["process"] });
     expect(() => dispatchMessage("typescript", state, { id: 3, method: "workspace/configuration", params: { items } })).not.toThrow();
     const response = JSON.parse(String(write.mock.calls[0]![0]).split("\r\n\r\n")[1]!);
     expect(response).toMatchObject({ id: 3, error: { code: -32602 } });
@@ -205,7 +278,7 @@ describe("dispatchMessage", () => {
 
   it("does not acknowledge unimplemented dynamic capability registration", () => {
     const write = vi.fn();
-    dispatchMessage("typescript", makeServerState({ process: { stdin: { write } } }), {
+    dispatchMessage("typescript", makeServerState({ process: { stdin: { write } } as unknown as LspServerState["process"] }), {
       id: 4, method: "client/registerCapability", params: { registrations: [] },
     });
     expect(JSON.parse(String(write.mock.calls[0]![0]).split("\r\n\r\n")[1]!)).toMatchObject({ error: { code: -32601 } });
@@ -213,7 +286,7 @@ describe("dispatchMessage", () => {
   it("answers server configuration requests without consuming a client request with the same id", () => {
     const write = vi.fn();
     const resolve = vi.fn();
-    const state = makeServerState({ process: { stdin: { write } } });
+    const state = makeServerState({ process: { stdin: { write } } as unknown as LspServerState["process"] });
     const timeout = setTimeout(() => {}, 10000);
     state.pendingRequests.set(1, { resolve, reject: vi.fn(), timeout });
     try {
@@ -227,7 +300,7 @@ describe("dispatchMessage", () => {
 
   it("answers unsupported server requests with a method error", () => {
     const write = vi.fn();
-    const state = makeServerState({ process: { stdin: { write } } });
+    const state = makeServerState({ process: { stdin: { write } } as unknown as LspServerState["process"] });
     dispatchMessage("typescript", state, { id: "server-request", method: "unknown/request" });
     const response = JSON.parse(String(write.mock.calls[0]![0]).split("\r\n\r\n")[1]!);
     expect(response).toMatchObject({ id: "server-request", error: { code: -32601 } });

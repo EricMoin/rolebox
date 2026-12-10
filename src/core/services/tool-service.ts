@@ -1,7 +1,7 @@
 import type { PluginService, ServiceHealth } from "../service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
-import { registerToolSchema } from "../../hooks/tool-before.ts";
+import { clearToolSchemas, registerToolSchema } from "../../hooks/tool-before.ts";
 import { createSubLogger } from "../../logger.ts";
 import type { DispatchService } from "./dispatch-service.ts";
 import type { LoopService } from "./loop-service.ts";
@@ -14,6 +14,7 @@ import { createTaskTools } from "../../dispatch/query/task-tools.ts";
 import { createFunctionGraphTool } from "../../function/function-graph.ts";
 import type { HotReloadService } from "./hot-reload-service.ts";
 import { buildCanonicalTools } from "../../platform/tool-assembly.ts";
+import { disposeTerminalSessions } from "../../terminal/session-registry.ts";
 
 const log = createSubLogger(SERVICE_NAMES.tool);
 
@@ -105,14 +106,16 @@ export class ToolService implements PluginService {
       },
     });
 
-    // 5. Register tool schemas
+    // 5. Register this surface's schemas, replacing the previous generation so
+    // tools removed by a hot reload no longer validate or warn.
+    clearToolSchemas();
     for (const [name, def] of Object.entries(this.tools)) {
       registerToolSchema(name, (def as any).args);
     }
   }
 
   async dispose(): Promise<void> {
-    // Nothing to dispose
+    await disposeTerminalSessions();
   }
 
   getTools(): Record<string, any> {

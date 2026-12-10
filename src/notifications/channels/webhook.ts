@@ -2,6 +2,7 @@ import { NOTIFICATION_CHANNEL_KINDS } from "../types.ts";
 import type { NotificationMessage } from "../types.ts";
 import type { NotificationChannel } from "../channels.ts";
 import { createSubLogger } from "../../logger.ts";
+import { processFailureFields, urlForLog } from "../log-safety.ts";
 
 const logger = createSubLogger("notification");
 
@@ -43,10 +44,10 @@ export class WebhookChannel implements NotificationChannel {
         signal: controller.signal,
       });
       if (!response.ok) {
-        logger.warn("webhook returned non-ok status", { status: response.status, url: this.url });
+        logger.warn("webhook returned non-ok status", { status: response.status, url: urlForLog(this.url) });
       }
     } catch (err) {
-      logger.warn("webhook request failed", { err, url: this.url });
+      logger.warn("webhook request failed", { ...processFailureFields(err), url: urlForLog(this.url) });
     } finally {
       clearTimeout(timer);
     }

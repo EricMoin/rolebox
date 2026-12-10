@@ -2,6 +2,7 @@ import { NOTIFICATION_CHANNEL_KINDS } from "../types.ts";
 import type { NotificationMessage } from "../types.ts";
 import type { NotificationChannel } from "../channels.ts";
 import { createSubLogger } from "../../logger.ts";
+import { commandLabel, processFailureFields } from "../log-safety.ts";
 import { promisify } from "node:util";
 import { execFile } from "node:child_process";
 
@@ -55,7 +56,7 @@ export class CustomCommandChannel implements NotificationChannel {
         });
       }
     } catch (err) {
-      logger.warn("custom command failed", { err });
+      logger.warn("custom command failed", { command: commandLabel(this.command), ...processFailureFields(err) });
     }
   }
 
@@ -67,23 +68,47 @@ export class CustomCommandChannel implements NotificationChannel {
   ): Promise<void> {
     return new Promise<void>((resolve) => {
       const child = execFile(shell, shellArgs, { env, timeout: 10_000 });
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
 
       if (child.stdin) {
+        // A command that exits before reading its stdin can emit EPIPE here;
+        // without a listener that stream error would be unhandled.
+        child.stdin.on("error", (error) => {
+          logger.warn("custom command stdin write failed", {
+            command: commandLabel(this.command),
+            ...processFailureFields(error),
+          });
+        });
         const input = JSON.stringify(message);
-        child.stdin.write(input);
-        child.stdin.end();
+        try {
+          child.stdin.write(input);
+          child.stdin.end();
+        } catch (error) {
+          logger.warn("custom command stdin write failed", {
+            command: commandLabel(this.command),
+            ...processFailureFields(error),
+          });
+        }
       }
 
-      child.on("exit", (code) => {
+      child.once("exit", (code) => {
         if (code !== 0) {
-          logger.warn("custom command exited with non-zero code", { code, command: this.command });
+          logger.warn("custom command exited with non-zero code", { code, command: commandLabel(this.command) });
         }
-        resolve();
+        finish();
       });
 
-      child.on("error", () => {
-        logger.warn("custom command process error", { command: this.command });
-        resolve();
+      child.once("error", (err) => {
+        logger.warn("custom command process error", {
+          command: commandLabel(this.command),
+          ...processFailureFields(err),
+        });
+        finish();
       });
     });
   }

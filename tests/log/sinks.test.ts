@@ -21,8 +21,8 @@ import { spawnProcess, type NodeSubprocess } from "../../scripts/node-process.ts
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, join, relative } from "node:path";
 
 import { getConfigDir } from "../../src/cli/paths.ts";
 import {
@@ -749,5 +749,128 @@ describe("file sink", () => {
     // With no workspace above the working directory, the fallback is exactly the
     // config dir src/logger.ts resolves.
     expect(resolveLogDir({ cwd: dir })).toBe(join(getConfigDir(), "logs"));
+  });
+});
+
+describe("file sink hardening", () => {
+  it("recovers stale rotate and breaker locks left by a crashed process", () => {
+    const sink = createFileSink({ dir: state.dir, maxBytes: 1, retain: 3 });
+    const path = sink.pathFor("crash");
+    const lock = path + ROTATE_LOCK_SUFFIX;
+    writeFileSync(lock, "999999", "utf8");
+    writeFileSync(lock + ".break", "999999", "utf8");
+    const uniqueClaim = lock + ".break.dead-claim";
+    writeFileSync(uniqueClaim, "999999", "utf8");
+    const old = new Date(Date.now() - ROTATE_LOCK_STALE_MS - 1_000);
+    utimesSync(lock, old, old);
+    utimesSync(lock + ".break", old, old);
+    utimesSync(uniqueClaim, old, old);
+    sink(makeRecord({ level: "info", message: "one", channel: "crash" }));
+    sink(makeRecord({ level: "info", message: "two", channel: "crash" }));
+    sink.close();
+    expect(existsSync(path + ".1")).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(lock + ".break")).toBe(false);
+    expect(existsSync(uniqueClaim)).toBe(false);
+    expect(readdirSync(state.dir).filter((name) => name.includes(".rotate.lock"))).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("creates private log directories and files", () => {
+    const dir = join(state.dir, "private");
+    const sink = createFileSink({ dir });
+    sink(makeRecord({ level: "info", message: "secret", channel: "private" }));
+    sink.close();
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(dir, "private.log")).mode & 0o777).toBe(0o600);
+  });
+
+  it("isolates a failed channel and keeps writing other channels", () => {
+    mkdirSync(join(state.dir, "broken.log"));
+    const failures: FileSinkFailure[] = [];
+    const sink = createFileSink({ dir: state.dir, onFailure: (failure) => failures.push(failure) });
+    expect(() => sink(makeRecord({ level: "warn", message: "lost", channel: "broken" }))).not.toThrow();
+    expect(() => sink(makeRecord({ level: "warn", message: "lost again", channel: "broken" }))).not.toThrow();
+    sink(makeRecord({ level: "warn", message: "kept", channel: "healthy" }));
+    expect(sink.disabled).toBe(false);
+    expect(failures.map((failure) => failure.code)).toEqual(["log.file.write-failed"]);
+    expect(failures[0]?.channel).toBe("broken");
+    expect(readFileSync(join(state.dir, "healthy.log"), "utf8")).toContain("kept");
+  });
+
+  it("keeps an overlong channel name addressable instead of failing the write", () => {
+    const sink = createFileSink({ dir: state.dir });
+    const channel = "x".repeat(2_000);
+    expect(() => sink(makeRecord({ level: "info", message: "long", channel }))).not.toThrow();
+    const path = sink.pathFor(channel);
+    expect(basename(path).length).toBeLessThanOrEqual(124);
+    expect(existsSync(path)).toBe(true);
+    expect(sink.disabled).toBe(false);
+  });
+});
+
+describe("rotation breaker ownership", () => {
+  it("does not remove a live legacy breaker while breaking a stale rotation lock", () => {
+    const sink = createFileSink({ dir: state.dir, maxBytes: 1, retain: 3 });
+    const path = sink.pathFor("active-break");
+    const lock = path + ROTATE_LOCK_SUFFIX;
+    writeFileSync(lock, "999999", "utf8");
+    const old = new Date(Date.now() - ROTATE_LOCK_STALE_MS - 1_000);
+    utimesSync(lock, old, old);
+    writeFileSync(lock + ".break", String(process.pid), "utf8");
+    try {
+      sink(makeRecord({ level: "info", message: "one", channel: "active-break" }));
+      sink(makeRecord({ level: "info", message: "two", channel: "active-break" }));
+      expect(existsSync(lock)).toBe(true);
+      expect(readFileSync(lock + ".break", "utf8")).toBe(String(process.pid));
+    } finally {
+      sink.close();
+      rmSync(lock, { force: true });
+      rmSync(lock + ".break", { force: true });
+    }
+  });
+
+  it("leaves active unique breaker claims alone and yields to the oldest one", () => {
+    const sink = createFileSink({ dir: state.dir, maxBytes: 1, retain: 3 });
+    const path = sink.pathFor("claim-active");
+    const lock = path + ROTATE_LOCK_SUFFIX;
+    writeFileSync(lock, "999999", "utf8");
+    const old = new Date(Date.now() - ROTATE_LOCK_STALE_MS - 1_000);
+    utimesSync(lock, old, old);
+    const first = lock + ".break.first";
+    const second = lock + ".break.second";
+    writeFileSync(first, String(process.pid), "utf8");
+    writeFileSync(second, String(process.pid), "utf8");
+    try {
+      sink(makeRecord({ level: "info", message: "one", channel: "claim-active" }));
+      sink(makeRecord({ level: "info", message: "two", channel: "claim-active" }));
+      expect(existsSync(lock)).toBe(true);
+      expect(readFileSync(first, "utf8")).toBe(String(process.pid));
+      expect(readFileSync(second, "utf8")).toBe(String(process.pid));
+      const claims = readdirSync(state.dir).filter((name) => name.startsWith(basename(lock) + ".break"));
+      expect(claims.sort()).toEqual([basename(first), basename(second)].sort());
+    } finally {
+      sink.close();
+      rmSync(lock, { force: true });
+      rmSync(first, { force: true });
+      rmSync(second, { force: true });
+    }
+  });
+
+  it("breaks a stale lock for a non-normalized single-file path and leaves no claim", () => {
+    const raw = "./" + relative(process.cwd(), join(state.dir, "normalized.log"));
+    const sink = createFileSink({ file: raw, maxBytes: 1, retain: 2 });
+    const lock = raw + ROTATE_LOCK_SUFFIX;
+    writeFileSync(lock, "999999", "utf8");
+    const old = new Date(Date.now() - ROTATE_LOCK_STALE_MS - 1_000);
+    utimesSync(lock, old, old);
+    try {
+      sink(makeRecord({ level: "info", message: "one", channel: "normalized" }));
+      sink(makeRecord({ level: "info", message: "two", channel: "normalized" }));
+      expect(existsSync(lock)).toBe(false);
+      expect(existsSync(raw + ".1")).toBe(true);
+      expect(readdirSync(state.dir).filter((name) => name.includes(".rotate.lock"))).toEqual([]);
+    } finally {
+      sink.close();
+    }
   });
 });

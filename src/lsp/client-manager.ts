@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { fileUri, normalizeDocumentUri } from "./uri.ts";
 import { EventEmitter } from "node:events";
 import { createSubLogger, formatError } from "../logger.ts";
 import { autoDetectServers, getServerConfig, getLanguageIdFromExtension } from "./servers.ts";
-import type { Diagnostic, LspServerState } from "./types.ts";
+import type { Diagnostic, LspCapabilities, LspServerState } from "./types.ts";
+import { LspRequestTimeoutError } from "./errors.ts";
 import { writeMessage, processBuffer, dispatchMessage, resolveLanguageIdFromParams } from "./rpc-handler.ts";
 
 const log = createSubLogger("lsp:client");
@@ -12,11 +14,68 @@ const SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_RESTART_ATTEMPTS = 3;
 const DIAGNOSTIC_RETRY_MS = 30_000;
 
+let clientVersion: string | undefined;
+/** Package version advertised to language servers (read once). */
+function lspClientVersion(): string {
+  if (clientVersion === undefined) {
+    try {
+      const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf-8")) as { version?: unknown };
+      clientVersion = typeof pkg.version === "string" ? pkg.version : "0.0.0";
+    } catch {
+      clientVersion = "0.0.0";
+    }
+  }
+  return clientVersion;
+}
+
 class DiagnosticsTimeoutError extends Error {}
 
 interface ServerBuffer {
   buffer: Buffer;
   state: LspServerState;
+  /** Growable backing store; avoids copying the whole partial frame per chunk. */
+  storage?: Buffer;
+  used?: number;
+}
+
+function appendServerChunk(sb: ServerBuffer, chunk: Buffer): void {
+  let storage = sb.storage;
+  if (!storage) {
+    storage = Buffer.allocUnsafe(Math.max(chunk.length, 1024));
+    sb.storage = storage;
+    sb.used = 0;
+  }
+  let used = sb.used ?? 0;
+  const needed = used + chunk.length;
+  if (needed > storage.length) {
+    let capacity = storage.length;
+    while (capacity < needed) capacity *= 2;
+    const next = Buffer.allocUnsafe(capacity);
+    sb.buffer.copy(next, 0);
+    storage = next;
+    sb.storage = storage;
+  }
+  chunk.copy(storage, used);
+  used += chunk.length;
+  sb.used = used;
+  sb.buffer = storage.subarray(0, used);
+}
+
+function compactServerBuffer(sb: ServerBuffer): void {
+  const remaining = sb.buffer.length;
+  if (remaining === 0) {
+    sb.storage = undefined;
+    sb.used = 0;
+    return;
+  }
+  const storage = sb.storage;
+  if (!storage) return;
+  const offset = sb.buffer.byteOffset - storage.byteOffset;
+  if (offset > 0) {
+    storage.copyWithin(0, offset, offset + remaining);
+    sb.buffer = storage.subarray(0, remaining);
+  }
+  sb.used = remaining;
 }
 
 export class LspClientManager {
@@ -91,11 +150,17 @@ export class LspClientManager {
     child.stdout?.on("data", (chunk: Buffer) => {
       const sb = this.buffers.get(languageId);
       if (!sb || sb.state !== state) return;
-      sb.buffer = Buffer.concat([sb.buffer, chunk]);
-      processBuffer(this.buffers, languageId, (lid, s, msg) => {
-        dispatchMessage(lid, s, msg);
-        if (msg.method === "textDocument/publishDiagnostics") this.diagnosticChanges.emit(lid);
-      });
+      appendServerChunk(sb, chunk);
+      try {
+        processBuffer(this.buffers, languageId, (lid, s, msg) => {
+          dispatchMessage(lid, s, msg);
+          if (msg && typeof msg === "object" && (msg as { method?: unknown }).method === "textDocument/publishDiagnostics") {
+            this.diagnosticChanges.emit(lid);
+          }
+        });
+      } finally {
+        compactServerBuffer(sb);
+      }
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -134,21 +199,26 @@ export class LspClientManager {
     });
 
     try {
-      const result = await this.request<{ capabilities: any }>("initialize", {
+      const result = await this.request<{ capabilities?: LspCapabilities } | null>("initialize", {
         processId: process.pid,
         rootUri: fileUri(this.directory),
         capabilities: this._buildClientCapabilities(),
-        clientInfo: { name: "rolebox", version: "0.16.0" },
+        clientInfo: { name: "rolebox", version: lspClientVersion() },
       }, languageId);
 
-      state.capabilities = result.capabilities;
+      if (this.servers.get(languageId) !== state || state.status !== "starting" || this.stopping.has(languageId)) {
+        await this.terminate(child);
+        throw new Error(`Server ${languageId} was stopped during initialization`);
+      }
+      const capabilities = result && typeof result === "object" ? result.capabilities : undefined;
+      state.capabilities = capabilities && typeof capabilities === "object" ? capabilities : null;
       state.status = "running";
       this.notify("initialized", {}, languageId);
       state.restartCount = 0;
       this.failures.delete(languageId);
       log.info(`Server ${languageId} initialized`);
     } catch (err) {
-      if (state.status !== "stopping" && !this.stopping.has(languageId)) {
+      if (this.servers.get(languageId) === state && state.status !== "stopping" && !this.stopping.has(languageId)) {
         state.status = "failed";
         state.restartCount = (this.failures.get(languageId) ?? 0) + 1;
         this.failures.set(languageId, state.restartCount);
@@ -196,6 +266,7 @@ export class LspClientManager {
     if (state.status !== "running" && state.status !== "starting" && !(method === "shutdown" && state.status === "stopping")) {
       throw new Error(`Server ${languageId} status is "${state.status}"`);
     }
+    if (!state.process) throw new Error(`Server ${languageId} has no process`);
 
     const id = ++this.messageIdCounter;
     const message = { jsonrpc: "2.0", id, method, params };
@@ -203,13 +274,17 @@ export class LspClientManager {
     return new Promise<T>((resolve, reject) => {
       const timeout = setTimeout(() => {
         state!.pendingRequests.delete(id);
-        reject(new Error(`Request timed out after ${timeoutMs}ms: ${method}`));
+        reject(new LspRequestTimeoutError(method, timeoutMs));
       }, timeoutMs);
 
-      state!.pendingRequests.set(id, { resolve, reject, timeout });
+      state!.pendingRequests.set(id, {
+        resolve: (value: unknown) => resolve(value as T),
+        reject,
+        timeout,
+      });
 
       try {
-        writeMessage(state!.process, message);
+        writeMessage(state!.process!, message);
       } catch (err) {
         clearTimeout(timeout);
         state!.pendingRequests.delete(id);
@@ -228,12 +303,16 @@ export class LspClientManager {
     }
 
     const state = this.servers.get(languageId);
-    if (!state || state.status !== "running") {
+    if (!state || state.status !== "running" || !state.process) {
       log.warn(`Cannot notify "${method}" — server ${languageId} not running`);
       return;
     }
 
-    writeMessage(state.process, { jsonrpc: "2.0", method, params });
+    try {
+      writeMessage(state.process, { jsonrpc: "2.0", method, params });
+    } catch (err) {
+      log.warn(`Cannot notify "${method}" — server ${languageId} write failed: ${formatError(err).message}`);
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -365,7 +444,7 @@ export class LspClientManager {
         } catch (err) {
           log.warn(`Shutdown error for ${languageId}: ${formatError(err).message}`);
         }
-        if (state.process?.exitCode === null && state.process?.signalCode === null) {
+        if (state.process && state.process.exitCode === null && state.process.signalCode === null) {
           writeMessage(state.process, { jsonrpc: "2.0", method: "exit", params: {} });
         }
       }
@@ -378,35 +457,43 @@ export class LspClientManager {
     }
   }
 
-  private terminate(child: any): Promise<void> {
+  private terminate(child: ChildProcess | null | undefined): Promise<void> {
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
     const pending = this.terminating.get(child);
     if (pending) return pending;
     const termination = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let killGrace: ReturnType<typeof setTimeout> | undefined;
       const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(force);
+        if (killGrace !== undefined) clearTimeout(killGrace);
         child.off("exit", exited);
         child.off("error", failed);
         if (error) reject(error);
         else resolve();
       };
+      const asError = (error: unknown): Error => error instanceof Error ? error : new Error(String(error));
       const exited = () => finish();
-      const failed = (error: Error) => finish(error);
+      const failed = (error: Error) => finish(asError(error));
       const force = setTimeout(() => {
         try { child.kill("SIGKILL"); }
-        catch (error) { finish(error as Error); }
+        catch (error) { finish(asError(error)); return; }
+        // Give a real process a moment to emit exit, but bound shutdown even
+        // when a broken/killed child never emits exit/error.
+        if (!settled) killGrace = setTimeout(() => finish(), 250);
       }, 2000);
       child.once("exit", exited);
       child.once("error", failed);
       try { child.kill("SIGTERM"); }
-      catch (error) { finish(error as Error); }
+      catch (error) { finish(asError(error)); }
     });
     this.terminating.set(child, termination);
     const clear = () => { if (this.terminating.get(child) === termination) this.terminating.delete(child); };
     void termination.then(clear, clear);
     return termination;
   }
-
   private forgetServer(languageId: string, state: LspServerState): void {
     if (this.servers.get(languageId) === state) this.servers.delete(languageId);
     if (this.buffers.get(languageId)?.state === state) this.buffers.delete(languageId);
@@ -426,7 +513,7 @@ export class LspClientManager {
   // Introspection
   // -----------------------------------------------------------------------
 
-  getRunningServers(): { languageId: string; pid: number; status: string; capabilities: any; startedAt: Date }[] {
+  getRunningServers(): { languageId: string; pid: number; status: LspServerState["status"]; capabilities: LspCapabilities | null; startedAt: Date }[] {
     return Array.from(this.servers.entries()).map(([languageId, state]) => ({
       languageId,
       pid: state.process?.pid ?? -1,
@@ -436,7 +523,7 @@ export class LspClientManager {
     }));
   }
 
-  getServerCapabilities(languageId: string): any {
+  getServerCapabilities(languageId: string): LspCapabilities | null {
     const state = this.servers.get(languageId);
     return state?.capabilities ?? null;
   }
@@ -445,7 +532,7 @@ export class LspClientManager {
   // Private helpers
   // -----------------------------------------------------------------------
 
-  private _buildClientCapabilities(): object {
+  private _buildClientCapabilities(): Record<string, unknown> {
     return {
       textDocument: {
         synchronization: { dynamicRegistration: false, willSave: false, willSaveWaitUntil: false, didSave: true },

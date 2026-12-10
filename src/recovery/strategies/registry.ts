@@ -19,6 +19,10 @@ export class StrategyRegistry {
     return this.strategies.has(name);
   }
 
+  unregister(name: string): boolean {
+    return this.strategies.delete(name);
+  }
+
   names(): string[] {
     return Array.from(this.strategies.keys());
   }

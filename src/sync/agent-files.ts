@@ -51,9 +51,19 @@ function collectAgentDefinitions(resolvedRoles: ResolvedRole[]): AgentDefinition
  * canonical AgentDefinition format, passes them to the provided registrar, and
  * returns the diff summary.
  */
+export interface SyncAllAgentsOptions {
+  /**
+   * Re-throw a registrar failure instead of degrading to an empty diff.
+   * Transactional callers (hot reload rollback) need to observe a partial
+   * sync so they can restore the previous catalog.
+   */
+  strict?: boolean;
+}
+
 export async function syncAllAgents(
   resolvedRoles: ResolvedRole[],
   registrar: IAgentRegistrar,
+  options: SyncAllAgentsOptions = {},
 ): Promise<{ added: string[]; removed: string[]; unchanged: string[] }> {
   const allAgents = collectAgentDefinitions(resolvedRoles);
   try {
@@ -62,6 +72,7 @@ export async function syncAllAgents(
     return result;
   } catch (err) {
     log.warn("Failed to sync agents", { error: formatError(err) });
+    if (options.strict === true) throw err;
     return { added: [], removed: [], unchanged: [] };
   }
 }

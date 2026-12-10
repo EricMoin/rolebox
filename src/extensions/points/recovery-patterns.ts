@@ -28,4 +28,8 @@ export class RecoveryPatternExtensionPoint implements ExtensionPoint {
       }
     }
   }
+
+  async dispose(): Promise<void> {
+    this.loaded.clear();
+  }
 }

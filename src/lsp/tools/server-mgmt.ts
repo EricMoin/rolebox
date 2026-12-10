@@ -1,6 +1,8 @@
 import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
+import type { LspCapabilities } from "../types.ts";
+import { lspToolError } from "./utils.ts";
 import { formatDuration } from "../../utils/text-format.ts";
 
 export function createLspServersTool(
@@ -109,14 +111,14 @@ export function createLspRestartServerTool(
         }
 
         return `Server '${langId}' restart initiated but server not found in running list.`;
-      } catch (err: any) {
-        return `Error restarting server: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "restarting server");
       }
     },
   });
 }
 
-function summarizeCapabilities(caps: any): string {
+function summarizeCapabilities(caps: LspCapabilities | null): string {
   if (!caps) return "N/A";
   const features: string[] = [];
 
@@ -125,10 +127,10 @@ function summarizeCapabilities(caps: any): string {
 
   const check = (path: string, label: string) => {
     const parts = path.split(".");
-    let current: any = caps;
+    let current: unknown = caps;
     for (const part of parts) {
-      if (current == null || typeof current !== "object") return;
-      current = current[part];
+      if (current === null || typeof current !== "object") return;
+      current = (current as Record<string, unknown>)[part];
     }
     if (current != null && current !== false) {
       features.push(label);

@@ -1,6 +1,6 @@
 import type { ObserveSpec, ResolvedFunction } from "../types.ts";
 import { functionRuntime, type FnState } from "./runtime-state.ts";
-import type { ArtifactStore } from "./artifact-store.ts";
+import { ArtifactStore } from "./artifact-store.ts";
 import { extractResultBlockNamed } from "./fence.ts";
 import { evaluateCondition } from "./conditions.ts";
 import { wrapObserveCapability } from "../extensions/capabilities.ts";
@@ -159,13 +159,14 @@ export function runMessageObserve(opts: {
   workspaceDir: string;
 }): string[] {
   const injects: string[] = [];
+  const artifacts = opts.artifacts ?? new ArtifactStore(opts.workspaceDir);
   forEachObserveSpec(opts.sessionID, opts.activeFns, "message", (fn, st, spec) => {
     if (spec.when) {
       const condResult = evaluateCondition(spec.when, {
         sessionID: opts.sessionID,
         fnName: fn.name,
         state: st,
-        artifacts: opts.artifacts ?? ({} as ArtifactStore),
+        artifacts,
         requiredEvidence: fn.requires_evidence ?? [],
         userMessagedThisTurn: opts.userMessagedThisTurn ?? false,
         workspaceDir: opts.workspaceDir,
@@ -208,8 +209,18 @@ export function registerObserveHandler(
   eventName: string,
   handler: (ctx: unknown, spec: ObserveSpec) => string[],
   capability: boolean = false,
-): void {
-  customObserveHandlers.set(eventName, { handler, capability });
+): () => void {
+  const previous = customObserveHandlers.get(eventName);
+  const entry = { handler, capability };
+  customObserveHandlers.set(eventName, entry);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (customObserveHandlers.get(eventName) !== entry) return;
+    if (previous) customObserveHandlers.set(eventName, previous);
+    else customObserveHandlers.delete(eventName);
+  };
 }
 
 export function runCustomObserve(opts: {

@@ -59,16 +59,25 @@ describe("role asset visibility", () => {
     expect(other).not.toContain("own-skill");
   });
 
-  it("keeps public assets visible and withholds private assets from unattributed callers", async () => {
+  it("keeps public assets visible to unattributed callers but denies unknown actors", async () => {
     const roles = fixture();
-    for (const agent of ["", "external-agent"]) {
+    const unattributed = makeToolContext({ agent: "" });
+    const result = await createAssetSearchTool(roles).execute({ ...search, query: "public" }, unattributed);
+    expect(result).toContain("engineer-public");
+    expect(result).toContain("designer-public");
+    const children = await createAssetSearchTool(roles).execute(search, unattributed);
+    expect(children).not.toContain("private-skill");
+    expect(children).not.toContain("own-skill");
+
+    for (const agent of ["external-agent", "engineer--renamed"]) {
       const context = makeToolContext({ agent });
-      const result = await createAssetSearchTool(roles).execute({ ...search, query: "public" }, context);
-      expect(result).toContain("engineer-public");
-      expect(result).toContain("designer-public");
-      const children = await createAssetSearchTool(roles).execute(search, context);
-      expect(children).not.toContain("private-skill");
-      expect(children).not.toContain("own-skill");
+      expect(await createAssetSearchTool(roles).execute(search, context)).not.toContain("engineer-public");
+      expect(await createAssetInspectTool(roles).execute({ name: "engineer-public", type: "skill" }, context))
+        .toContain("Asset not found");
+      expect(await createLoadRoleSkillTool(roles).execute({ name: "engineer-public" }, context)).toContain("Skill not found");
+      expect(await createLoadReferenceTool(roles).execute({ name: "engineer-public" }, context)).not.toContain("visibility marker");
+      expect(await createSkillComposeTool(roles).execute({ skill_names: ["engineer-public"], check_conflicts: true }, context))
+        .toContain("No matching skills found");
     }
   });
 

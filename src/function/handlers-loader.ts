@@ -1,8 +1,7 @@
 import { join, dirname, isAbsolute } from "node:path";
 import type { FunctionContext } from "./context.ts";
 import { createSubLogger } from "../logger.ts";
-
-
+import { ReloadableModuleCache } from "../utils/dynamic-module-cache.ts";
 
 const log = createSubLogger("function:handlers");
 
@@ -12,21 +11,19 @@ type HandlerModule = {
   shouldContinue?: (ctx: FunctionContext) => boolean;
 };
 
-const cache = new Map<string, HandlerModule | null>();
+const cache = new ReloadableModuleCache<HandlerModule>();
 
 export async function loadHandlers(fnFilePath: string, handlersField?: string): Promise<HandlerModule | null> {
   if (!handlersField) return null;
   const abs = isAbsolute(handlersField) ? handlersField : join(dirname(fnFilePath), handlersField);
-  if (cache.has(abs)) return cache.get(abs)!;
-  try {
-    const mod = (await import(abs)) as HandlerModule;
-    cache.set(abs, mod);
-    return mod;
-  } catch (err) {
+  return cache.load(abs, (err) => {
     log.warn("Failed to load Tier-2 handlers", { abs, err });
-    cache.set(abs, null);
-    return null;
-  }
+  });
+}
+
+/** Clear the handler module cache so hot reload imports fresh code. */
+export function clearHandlersCache(): void {
+  cache.clear();
 }
 
 export async function safeCall<T>(fn: (() => T | Promise<T>) | undefined): Promise<T | undefined> {

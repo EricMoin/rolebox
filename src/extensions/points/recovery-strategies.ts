@@ -9,6 +9,7 @@ export class RecoveryStrategyExtensionPoint implements ExtensionPoint {
   readonly name = "recovery_strategies";
 
   private loaded = new Map<string, RecoveryStrategyModule>();
+  private disposers: Array<() => void> = [];
 
   getLoadedStrategies(): Map<string, RecoveryStrategyModule> {
     return this.loaded;
@@ -25,12 +26,17 @@ export class RecoveryStrategyExtensionPoint implements ExtensionPoint {
       const stratMod = mod as Partial<RecoveryStrategyModule>;
       if (stratMod.name && typeof stratMod.execute === "function") {
         // Register strategy name so parseChain accepts it
-        addKnownStrategy(entry.name);
+        this.disposers.push(addKnownStrategy(entry.name));
         this.loaded.set(entry.name, mod as RecoveryStrategyModule);
         log.debug("Registered custom recovery strategy name", { name: entry.name });
       } else {
         log.warn("Recovery strategy module missing name/execute", { name: entry.name, module: entry.module });
       }
     }
+  }
+
+  async dispose(): Promise<void> {
+    for (const dispose of this.disposers.splice(0).reverse()) dispose();
+    this.loaded.clear();
   }
 }

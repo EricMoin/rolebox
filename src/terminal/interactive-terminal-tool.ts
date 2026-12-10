@@ -16,6 +16,8 @@
  */
 
 import { defineTool } from "../platform/ports/tool-factory.ts";
+import type { ToolResult } from "../platform/ports/tool-factory.ts";
+import type { CanonicalToolContext } from "../platform/types.ts";
 import { z } from "zod";
 import { createSubLogger } from "../logger.ts";
 import {
@@ -161,6 +163,226 @@ function describe(sess: TerminalSession): Record<string, unknown> {
 
 class TerminalOpenDenied extends Error {}
 
+type TerminalToolArgs = {
+  action: "open" | "write" | "read" | "resize" | "close" | "list";
+  id?: string;
+  reuse_key?: string;
+  command?: string;
+  args?: string[];
+  shell?: boolean;
+  backend?: "auto" | "pty" | "pipe";
+  cwd?: string;
+  env?: Record<string, string>;
+  cols?: number;
+  rows?: number;
+  idle_timeout_ms?: number;
+  data?: string;
+  keys?: string[];
+  append_newline?: boolean;
+  mode?: "auto" | "stream" | "screen";
+  wait_ms?: number;
+  until?: string;
+  timeout_ms?: number;
+  from_start?: boolean;
+  strip_ansi?: boolean;
+  signal?: string;
+};
+
+async function openTerminalAction(
+  input: TerminalToolArgs,
+  context: CanonicalToolContext,
+): Promise<ToolResult> {
+  const owner = context.sessionID;
+  const cmdline = [input.command ?? "$SHELL", ...(input.args ?? [])].join(" ");
+  const askToStart = async () => {
+    try {
+      await context.ask({
+        permission: "interactive_terminal",
+        patterns: [cmdline],
+        always: [],
+        metadata: { command: input.command ?? null, args: input.args ?? [], shell: !!input.shell },
+      });
+    } catch (err) {
+      throw new TerminalOpenDenied(`interactive_terminal: open denied — ${(err as Error).message}`);
+    }
+  };
+  const options = {
+    command: input.command,
+    args: input.args,
+    shell: input.shell,
+    backend: input.backend,
+    cwd: input.cwd,
+    env: input.env,
+    cols: input.cols,
+    rows: input.rows,
+    idleTimeoutMs: input.idle_timeout_ms,
+    requestedId: input.id,
+  };
+  let sess: TerminalSession;
+  let reused = false;
+  try {
+    if (input.reuse_key !== undefined) {
+      ({ session: sess, reused } = await openOrReuseSession(owner, input.reuse_key, options, askToStart, context.directory));
+    } else {
+      sess = await openSession(owner, { ...options, cwd: input.cwd || context.directory }, askToStart);
+    }
+  } catch (err) {
+    if (err instanceof TerminalOpenDenied) return err.message;
+    throw err;
+  }
+  log.debug(reused ? "reconnected" : "opened", { id: sess.id, backend: sess.backend });
+  // Another caller can already be using a named terminal. Its startup preview must leave unread output intact.
+  const initial = reused ? undefined : await readSession(sess, { fromStart: input.reuse_key !== undefined, abort: context.abort });
+  const hints: string[] = [];
+  if (sess.alive) hints.push(`Use id "${sess.id}" for subsequent writes and reads. Keep it open while this work continues.`);
+  if (sess.backend === "pipe") {
+    hints.push(
+      "pipe backend — line-oriented programs only (no full-screen TUI). Install node-pty for a real PTY.",
+    );
+  } else {
+    hints.push(
+      "pty backend — full interactive/TUI support. Submit input with <enter> (\\r); " +
+        "read full-screen apps with mode \"screen\".",
+    );
+  }
+  if (!sess.alive) {
+    hints.push(`process already exited with code ${sess.exitCode}.`);
+  } else if (initial?.text.length === 0) {
+    hints.push("no initial output yet — the program may still be starting; read again with wait_ms/until.");
+  }
+  return {
+    title: `terminal ${sess.id} (${sess.backend})`,
+    output: JSON.stringify(
+      { ...describe(sess), reused, note: hints.join(" "), ...(initial && { initial_output: initial.text }) },
+      null,
+      2,
+    ),
+    metadata: { id: sess.id, backend: sess.backend, alive: sess.alive, reused },
+  };
+}
+
+function buildWritePayload(input: TerminalToolArgs, sess: TerminalSession): string {
+  if (input.data == null && !input.keys?.length) {
+    throw new Error("`data` or `keys` is required for write");
+  }
+  let payload = "";
+  if (input.data != null) payload += decodeKeystrokeEscapes(input.data);
+  if (input.keys?.length) {
+    for (const key of input.keys) {
+      const resolved = resolveNamedKey(key);
+      if (resolved === null) {
+        throw new Error(
+          `Unknown key name "${key}". Use names like enter, escape, tab, up, down, ` +
+            `ctrl+c, alt+x, f1..f12.`,
+        );
+      }
+      payload += resolved;
+    }
+  }
+  // Default: submit the line. On a PTY, Enter is \r (what a keyboard
+  // sends and what TUIs bind); on pipes, \n terminates the line.
+  const appendNewline = input.append_newline ?? !input.keys?.length;
+  if (appendNewline) payload += sess.backend === "pty" ? "\r" : "\n";
+  return payload;
+}
+
+function readResultNotes(input: TerminalToolArgs, sess: TerminalSession, res: ReadResult): string {
+  const notes: string[] = [];
+  if (res.mode === "screen") {
+    notes.push(res.screenChanged ? "screen snapshot (changed)" : "screen snapshot (unchanged since last read)");
+  }
+  if (res.matched === true) notes.push("`until` pattern matched");
+  if (res.matched === false && res.timedOut) notes.push("TIMEOUT — `until` pattern did NOT match within the wait budget");
+  else if (res.timedOut) notes.push("timed out waiting for quiet output");
+  if (res.aborted) notes.push("read aborted");
+  if (input.action === "write" && (res.timedOut || res.aborted)) notes.push("input was sent. Use read to continue waiting");
+  if (res.truncated) notes.push("output truncated to the most recent portion");
+  if (!sess.alive) notes.push(`process exited (code ${sess.exitCode}${sess.exitSignal ? `, signal ${sess.exitSignal}` : ""})`);
+  return notes.length ? `[${notes.join("; ")}]\n` : "";
+}
+
+function formatReadResult(
+  input: TerminalToolArgs,
+  sess: TerminalSession,
+  res: ReadResult,
+): ToolResult {
+  const header = readResultNotes(input, sess, res);
+  return {
+    title: `terminal ${sess.id} ${res.mode === "screen" ? "screen" : "output"}`,
+    output: header + (res.text.length ? res.text : "(no new output)"),
+    metadata: {
+      id: sess.id,
+      alive: sess.alive,
+      exitCode: sess.exitCode,
+      mode: res.mode,
+      matched: res.matched,
+      timedOut: res.timedOut,
+      truncated: res.truncated,
+      tui: isTuiSession(sess),
+    },
+  };
+}
+
+async function readWriteTerminalAction(
+  input: TerminalToolArgs,
+  context: CanonicalToolContext,
+): Promise<ToolResult> {
+  if (!input.id) throw new Error(`\`id\` is required for ${input.action}`);
+  const sess = getOwned(context.sessionID, input.id);
+  const readOptions = {
+    waitMs: input.wait_ms,
+    until: input.until,
+    timeoutMs: input.timeout_ms,
+    fromStart: input.from_start,
+    stripAnsi: input.strip_ansi ?? true,
+    mode: input.mode,
+    abort: context.abort,
+  };
+  let res: ReadResult;
+  if (input.action === "write") {
+    const payload = buildWritePayload(input, sess);
+    if (input.wait_ms === undefined && input.until === undefined) {
+      writeSession(sess, payload);
+      return `wrote ${payload.length} char(s) to ${sess.id}: "${previewBytes(payload)}"`;
+    }
+    res = await writeAndReadSession(sess, payload, readOptions);
+  } else {
+    res = await readSession(sess, readOptions);
+  }
+  return formatReadResult(input, sess, res);
+}
+
+function resizeTerminalAction(
+  input: TerminalToolArgs,
+  context: CanonicalToolContext,
+): ToolResult {
+  if (!input.id) throw new Error("`id` is required for resize");
+  if (input.cols == null || input.rows == null)
+    throw new Error("`cols` and `rows` are required for resize");
+  const sess = getOwned(context.sessionID, input.id);
+  resizeSession(sess, input.cols, input.rows);
+  const note = sess.backend === "pipe" ? " (pipe backend — resize is a no-op)" : "";
+  return `resized ${sess.id} to ${input.cols}x${input.rows}${note}`;
+}
+
+async function closeTerminalAction(
+  input: TerminalToolArgs,
+  context: CanonicalToolContext,
+): Promise<ToolResult> {
+  if (!input.id) throw new Error("`id` is required for close");
+  const sess = await closeSession(context.sessionID, input.id, input.signal);
+  const how = sess.exitSignal ? `signal ${sess.exitSignal}` : `exitCode ${sess.exitCode}`;
+  return `closed ${sess.id} (${how})`;
+}
+
+function listTerminalsAction(context: CanonicalToolContext): ToolResult {
+  const list = listSessions(context.sessionID).map(describe);
+  return {
+    title: `${list.length} terminal session(s)`,
+    output: JSON.stringify(list, null, 2),
+  };
+}
+
 export function createInteractiveTerminalTool() {
   return defineTool({
     description:
@@ -214,173 +436,18 @@ export function createInteractiveTerminalTool() {
       signal: z.string().optional().describe("Kill signal for close (e.g. SIGTERM, SIGINT, SIGKILL). Escalates to SIGKILL if the process survives."),
     },
     async execute(input, context) {
-      const owner = context.sessionID;
-
       switch (input.action) {
-        case "open": {
-          const cmdline = [input.command ?? "$SHELL", ...(input.args ?? [])].join(" ");
-          const askToStart = async () => {
-            try {
-              await context.ask({
-                permission: "interactive_terminal",
-                patterns: [cmdline],
-                always: [],
-                metadata: { command: input.command ?? null, args: input.args ?? [], shell: !!input.shell },
-              });
-            } catch (err) {
-              throw new TerminalOpenDenied(`interactive_terminal: open denied — ${(err as Error).message}`);
-            }
-          };
-          const options = {
-            command: input.command,
-            args: input.args,
-            shell: input.shell,
-            backend: input.backend,
-            cwd: input.cwd,
-            env: input.env,
-            cols: input.cols,
-            rows: input.rows,
-            idleTimeoutMs: input.idle_timeout_ms,
-            requestedId: input.id,
-          };
-          let sess: TerminalSession;
-          let reused = false;
-          try {
-            if (input.reuse_key !== undefined) {
-              ({ session: sess, reused } = await openOrReuseSession(owner, input.reuse_key, options, askToStart, context.directory));
-            } else {
-              sess = await openSession(owner, { ...options, cwd: input.cwd || context.directory }, askToStart);
-            }
-          } catch (err) {
-            if (err instanceof TerminalOpenDenied) return err.message;
-            throw err;
-          }
-          log.debug(reused ? "reconnected" : "opened", { id: sess.id, backend: sess.backend });
-          // Another caller can already be using a named terminal. Its startup preview must leave unread output intact.
-          const initial = reused ? undefined : await readSession(sess, { fromStart: input.reuse_key !== undefined, abort: context.abort });
-          const hints: string[] = [];
-          if (sess.alive) hints.push(`Use id "${sess.id}" for subsequent writes and reads. Keep it open while this work continues.`);
-          if (sess.backend === "pipe") {
-            hints.push(
-              "pipe backend — line-oriented programs only (no full-screen TUI). Install node-pty for a real PTY.",
-            );
-          } else {
-            hints.push(
-              "pty backend — full interactive/TUI support. Submit input with <enter> (\\r); " +
-                "read full-screen apps with mode \"screen\".",
-            );
-          }
-          if (!sess.alive) {
-            hints.push(`process already exited with code ${sess.exitCode}.`);
-          } else if (initial?.text.length === 0) {
-            hints.push("no initial output yet — the program may still be starting; read again with wait_ms/until.");
-          }
-          return {
-            title: `terminal ${sess.id} (${sess.backend})`,
-            output: JSON.stringify(
-              { ...describe(sess), reused, note: hints.join(" "), ...(initial && { initial_output: initial.text }) },
-              null,
-              2,
-            ),
-            metadata: { id: sess.id, backend: sess.backend, alive: sess.alive, reused },
-          };
-        }
-
+        case "open":
+          return openTerminalAction(input, context);
         case "read":
-        case "write": {
-          if (!input.id) throw new Error(`\`id\` is required for ${input.action}`);
-          const sess = getOwned(owner, input.id);
-          const readOptions = {
-            waitMs: input.wait_ms,
-            until: input.until,
-            timeoutMs: input.timeout_ms,
-            fromStart: input.from_start,
-            stripAnsi: input.strip_ansi ?? true,
-            mode: input.mode,
-            abort: context.abort,
-          };
-          let res: ReadResult;
-          if (input.action === "write") {
-            if (input.data == null && !input.keys?.length)
-              throw new Error("`data` or `keys` is required for write");
-            let payload = "";
-            if (input.data != null) payload += decodeKeystrokeEscapes(input.data);
-            if (input.keys?.length) {
-              for (const key of input.keys) {
-                const resolved = resolveNamedKey(key);
-                if (resolved === null) {
-                  throw new Error(
-                    `Unknown key name "${key}". Use names like enter, escape, tab, up, down, ` +
-                      `ctrl+c, alt+x, f1..f12.`,
-                  );
-                }
-                payload += resolved;
-              }
-            }
-            // Default: submit the line. On a PTY, Enter is \r (what a keyboard
-            // sends and what TUIs bind); on pipes, \n terminates the line.
-            const appendNewline = input.append_newline ?? !input.keys?.length;
-            if (appendNewline) payload += sess.backend === "pty" ? "\r" : "\n";
-            if (input.wait_ms === undefined && input.until === undefined) {
-              writeSession(sess, payload);
-              return `wrote ${payload.length} char(s) to ${sess.id}: "${previewBytes(payload)}"`;
-            }
-            res = await writeAndReadSession(sess, payload, readOptions);
-          } else {
-            res = await readSession(sess, readOptions);
-          }
-          const notes: string[] = [];
-          if (res.mode === "screen") {
-            notes.push(res.screenChanged ? "screen snapshot (changed)" : "screen snapshot (unchanged since last read)");
-          }
-          if (res.matched === true) notes.push("`until` pattern matched");
-          if (res.matched === false && res.timedOut) notes.push("TIMEOUT — `until` pattern did NOT match within the wait budget");
-          else if (res.timedOut) notes.push("timed out waiting for quiet output");
-          if (res.aborted) notes.push("read aborted");
-          if (input.action === "write" && (res.timedOut || res.aborted)) notes.push("input was sent. Use read to continue waiting");
-          if (res.truncated) notes.push("output truncated to the most recent portion");
-          if (!sess.alive) notes.push(`process exited (code ${sess.exitCode}${sess.exitSignal ? `, signal ${sess.exitSignal}` : ""})`);
-          const header = notes.length ? `[${notes.join("; ")}]\n` : "";
-          return {
-            title: `terminal ${sess.id} ${res.mode === "screen" ? "screen" : "output"}`,
-            output: header + (res.text.length ? res.text : "(no new output)"),
-            metadata: {
-              id: sess.id,
-              alive: sess.alive,
-              exitCode: sess.exitCode,
-              mode: res.mode,
-              matched: res.matched,
-              timedOut: res.timedOut,
-              truncated: res.truncated,
-              tui: isTuiSession(sess),
-            },
-          };
-        }
-
-        case "resize": {
-          if (!input.id) throw new Error("`id` is required for resize");
-          if (input.cols == null || input.rows == null)
-            throw new Error("`cols` and `rows` are required for resize");
-          const sess = getOwned(owner, input.id);
-          resizeSession(sess, input.cols, input.rows);
-          const note = sess.backend === "pipe" ? " (pipe backend — resize is a no-op)" : "";
-          return `resized ${sess.id} to ${input.cols}x${input.rows}${note}`;
-        }
-
-        case "close": {
-          if (!input.id) throw new Error("`id` is required for close");
-          const sess = await closeSession(owner, input.id, input.signal);
-          const how = sess.exitSignal ? `signal ${sess.exitSignal}` : `exitCode ${sess.exitCode}`;
-          return `closed ${sess.id} (${how})`;
-        }
-
-        case "list": {
-          const list = listSessions(owner).map(describe);
-          return {
-            title: `${list.length} terminal session(s)`,
-            output: JSON.stringify(list, null, 2),
-          };
-        }
+        case "write":
+          return readWriteTerminalAction(input, context);
+        case "resize":
+          return resizeTerminalAction(input, context);
+        case "close":
+          return closeTerminalAction(input, context);
+        case "list":
+          return listTerminalsAction(context);
       }
     },
   });

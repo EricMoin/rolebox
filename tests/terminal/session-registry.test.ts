@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  MAX_RETAINED_SESSIONS,
   __resetForTests,
   closeSession,
+  disposeTerminalSessions,
   getOwned,
   listSessions,
   openOrReuseSession,
@@ -107,5 +112,142 @@ describe("named terminal sessions", () => {
     expect((await openOrReuseSession("owner", "extra", echo, ask)).session.alive).toBe(true);
     expect(listSessions("owner")).toHaveLength(8);
     expect(() => getOwned("owner", finished.id)).toThrow("No terminal session");
+  });
+
+  it("rejects shell mode arguments instead of silently dropping them", async () => {
+    await expect(openSession("owner", { command: "printf hi", shell: true, args: ["ignored"], backend: "pipe" }))
+      .rejects.toThrow(/cannot be combined with shell/);
+    expect(listSessions("owner")).toEqual([]);
+  });
+
+  it("rejects catastrophic until patterns without sending input", async () => {
+    const session = await openSession("owner", echo);
+    await expect(readSession(session, { until: "(a+)+$" })).rejects.toThrow(/Invalid `until` regex/);
+    await expect(readSession(session, { until: "a".repeat(600) })).rejects.toThrow(/longer than/);
+    // Non-capturing grouped repetition is accepted and still matches.
+    writeSession(session, "ready\n");
+    const read = await readSession(session, { until: "(?:read)+", timeoutMs: 2_000 });
+    expect(read.matched).toBe(true);
+  });
+
+  it("disposes all sessions and prevents an in-flight open from registering afterwards", async () => {
+    const running = await openSession("owner", {
+      command: process.execPath, args: ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], backend: "pipe",
+    });
+    expect(running.alive).toBe(true);
+    await disposeTerminalSessions();
+    expect(running.alive).toBe(false);
+    expect(listSessions("owner")).toEqual([]);
+    const permission = Promise.withResolvers<void>();
+    const pending = openSession("next", echo, () => permission.promise);
+    await disposeTerminalSessions();
+    permission.resolve();
+    await expect(pending).rejects.toThrow(/disposed/);
+    expect(listSessions("next")).toEqual([]);
+  });
+
+  it("marks an idle session exited after its timer kills the process", async () => {
+    const session = await openSession("owner", {
+      ...echo, args: ["-e", "console.log('ready'); setInterval(() => {}, 1000)"], idleTimeoutMs: 100,
+    });
+    const deadline = Date.now() + 3_000;
+    while (session.alive && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(session.alive).toBe(false);
+    expect(session.idleTimer).toBeNull();
+  });
+
+  it("bounds exited-session retention across owners", async () => {
+    const finished = await openSession("old-owner", { ...echo, args: ["-e", ""] });
+    for (let index = 0; index < MAX_RETAINED_SESSIONS; index++) {
+      await openSession(`owner-${index}`, { ...echo, args: ["-e", ""] });
+    }
+    expect(() => getOwned("old-owner", finished.id)).toThrow("No terminal session");
+  });
+
+  it("rejects an open started while disposal is in progress", async () => {
+    await openSession("owner", echo);
+    const disposal = disposeTerminalSessions();
+    await expect(openSession("other", echo)).rejects.toThrow(/disposed/);
+    await disposal;
+    expect(listSessions("owner")).toEqual([]);
+  });
+
+  it("terminates a session that was already spawning when dispose began", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "robot-terminal-dispose-"));
+    const marker = join(dir, "pid");
+    try {
+      const opening = openSession("owner", {
+        command: process.execPath,
+        args: ["-e", `require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => console.log("late"), 100)`, marker],
+        backend: "pipe",
+      });
+      const deadline = Date.now() + 5_000;
+      while (!existsSync(marker) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(existsSync(marker)).toBe(true);
+      const pid = Number(readFileSync(marker, "utf8"));
+      const disposal = disposeTerminalSessions();
+      await expect(opening).rejects.toThrow(/disposed/);
+      await disposal;
+      expect(listSessions("owner")).toEqual([]);
+      const processAlive = () => {
+        try { process.kill(pid, 0); return true; } catch { return false; }
+      };
+      expect(processAlive()).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not let a disposed open delete a newer named entry", async () => {
+    const permission = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const stale = openOrReuseSession("owner", "repl", echo, async () => {
+      entered.resolve();
+      await permission.promise;
+    });
+    await entered.promise;
+    await disposeTerminalSessions();
+    const fresh = await openOrReuseSession("owner", "repl", echo, allow);
+    expect(fresh.reused).toBe(false);
+    const rejection = expect(stale).rejects.toThrow(/disposed/);
+    permission.resolve();
+    await rejection;
+    const again = await openOrReuseSession("owner", "repl", echo, allow);
+    expect(again.reused).toBe(true);
+    expect(again.session).toBe(fresh.session);
+    expect(listSessions("owner")).toHaveLength(1);
+  });
+
+  it("keeps a newer generation's ID reservation when a disposed open rejects", async () => {
+    const oldGate = Promise.withResolvers<void>();
+    const oldEntered = Promise.withResolvers<void>();
+    const old = openSession("owner", { ...echo, requestedId: "x" }, async () => {
+      oldEntered.resolve();
+      await oldGate.promise;
+    });
+    await oldEntered.promise;
+    await disposeTerminalSessions();
+    const newGate = Promise.withResolvers<void>();
+    const fresh = openSession("owner", { ...echo, requestedId: "x" }, async () => {
+      newGate.resolve();
+      await newGate.promise;
+    });
+    await newGate.promise;
+    const rejection = expect(old).rejects.toThrow(/disposed/);
+    oldGate.resolve();
+    await rejection;
+    // The fresh generation's reservation survived the stale call's cleanup.
+    const extraGate = Promise.withResolvers<void>();
+    const extra = openSession("owner", { ...echo, requestedId: "x" }, async () => {
+      extraGate.resolve();
+      await extraGate.promise;
+    });
+    await extraGate.promise;
+    newGate.resolve();
+    extraGate.resolve();
+    const [first, second] = await Promise.all([fresh, extra]);
+    expect(first.id).not.toBe(second.id);
+    expect(new Set([first.id, second.id]).size).toBe(2);
+    expect(listSessions("owner").map((session) => session.id).sort()).toEqual([first.id, second.id].sort());
   });
 });

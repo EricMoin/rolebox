@@ -72,6 +72,30 @@ interface SavedScreen {
   curY: number;
 }
 
+
+interface CsiCommand {
+  prefix: string;
+  /** Parameter text after any private prefix; empty for a bare CSI. */
+  raw: string;
+  params: number[];
+  p(i: number, def: number): number;
+}
+
+function parseCsiCommand(source: string): CsiCommand {
+  let raw = source;
+  let prefix = "";
+  if (raw.length > 0 && "<=>?".includes(raw[0])) {
+    prefix = raw[0];
+    raw = raw.slice(1);
+  }
+  const params = raw.split(";").map((part) => {
+    const n = parseInt(part, 10);
+    return Number.isFinite(n) ? n : 0;
+  });
+  const p = (i: number, def: number): number => (params[i] > 0 ? params[i] : def);
+  return { prefix, raw, params, p };
+}
+
 export class TerminalScreen {
   cols: number;
   rows: number;
@@ -348,119 +372,142 @@ export class TerminalScreen {
   }
 
   private dispatchCsi(final: string): void {
-    let raw = this.csiParams;
-    let prefix = "";
-    if (raw.length > 0 && "<=>?".includes(raw[0])) {
-      prefix = raw[0];
-      raw = raw.slice(1);
-    }
-    const params = raw.split(";").map((p) => {
-      const n = parseInt(p, 10);
-      return Number.isFinite(n) ? n : 0;
-    });
-    const p = (i: number, def: number): number => (params[i] > 0 ? params[i] : def);
+    const cmd = parseCsiCommand(this.csiParams);
 
     if ("HfJKLM@PXSTrd".includes(final)) this.paintOps++;
 
-    if (prefix === "?" && (final === "h" || final === "l")) {
-      this.handleDecMode(params, final === "h");
+    if (cmd.prefix === "?" && (final === "h" || final === "l")) {
+      this.handleDecMode(cmd.params, final === "h");
       return;
     }
-    if (prefix !== "" && final !== "c" && final !== "n") {
+    if (cmd.prefix !== "" && final !== "c" && final !== "n") {
       // Private-prefixed sequences we don't model (kitty keyboard protocol
       // `CSI > … u` / `CSI < u`, DECRQM, …) — ignore safely.
       return;
     }
+    if (this.dispatchCursorCsi(final, cmd)) return;
+    if (this.dispatchEraseCsi(final, cmd)) return;
+    if (this.dispatchStateCsi(final, cmd)) return;
+    this.dispatchReportCsi(final, cmd);
+  }
 
+  private dispatchCursorCsi(final: string, cmd: CsiCommand): boolean {
+    const { p } = cmd;
     switch (final) {
       case "A":
         this.curY = Math.max(0, this.curY - p(0, 1));
-        break;
+        return true;
       case "B":
       case "e":
         this.curY = Math.min(this.rows - 1, this.curY + p(0, 1));
-        break;
+        return true;
       case "C":
       case "a":
         this.curX = Math.min(this.cols - 1, this.curX + p(0, 1));
-        break;
+        return true;
       case "D":
         this.curX = Math.max(0, this.curX - p(0, 1));
-        break;
+        return true;
       case "E":
         this.curX = 0;
         this.curY = Math.min(this.rows - 1, this.curY + p(0, 1));
-        break;
+        return true;
       case "F":
         this.curX = 0;
         this.curY = Math.max(0, this.curY - p(0, 1));
-        break;
+        return true;
       case "G":
       case "`":
         this.curX = Math.min(this.cols - 1, Math.max(0, p(0, 1) - 1));
-        break;
+        return true;
       case "H":
       case "f":
         this.curY = Math.min(this.rows - 1, Math.max(0, p(0, 1) - 1));
         this.curX = Math.min(this.cols - 1, Math.max(0, p(1, 1) - 1));
-        break;
+        return true;
       case "d":
         this.curY = Math.min(this.rows - 1, Math.max(0, p(0, 1) - 1));
-        break;
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private dispatchEraseCsi(final: string, cmd: CsiCommand): boolean {
+    const { p, params } = cmd;
+    switch (final) {
       case "J":
         this.eraseDisplay(params[0] ?? 0);
-        break;
+        return true;
       case "K":
         this.eraseLine(params[0] ?? 0);
-        break;
+        return true;
       case "L":
         this.insertLines(p(0, 1));
-        break;
+        return true;
       case "M":
         this.deleteLines(p(0, 1));
-        break;
+        return true;
       case "@":
         this.insertChars(p(0, 1));
-        break;
+        return true;
       case "P":
         this.deleteChars(p(0, 1));
-        break;
+        return true;
       case "X":
         this.eraseChars(p(0, 1));
-        break;
+        return true;
       case "S":
         this.scrollUp(p(0, 1));
-        break;
+        return true;
       case "T":
         this.scrollDown(p(0, 1));
-        break;
-      case "r": {
-        const top = Math.max(0, p(0, 1) - 1);
-        const bottom = Math.min(this.rows - 1, p(1, this.rows) - 1);
-        if (top < bottom) {
-          this.scrollTop = top;
-          this.scrollBottom = bottom;
-        } else {
-          this.scrollTop = 0;
-          this.scrollBottom = this.rows - 1;
-        }
-        this.curX = 0;
-        this.curY = 0;
-        break;
+        return true;
+      case "r":
+        this.setScrollRegion(params, p);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  private setScrollRegion(params: number[], p: (i: number, def: number) => number): void {
+    const top = Math.max(0, p(0, 1) - 1);
+    const bottom = Math.min(this.rows - 1, p(1, this.rows) - 1);
+    if (top < bottom) {
+      this.scrollTop = top;
+      this.scrollBottom = bottom;
+    } else {
+      this.scrollTop = 0;
+      this.scrollBottom = this.rows - 1;
+    }
+    this.curX = 0;
+    this.curY = 0;
+  }
+
+  private dispatchStateCsi(final: string, cmd: CsiCommand): boolean {
+    const bare = cmd.prefix === "" && cmd.raw === "";
+    if (final === "s") {
+      if (bare) {
+        this.savedX = this.curX;
+        this.savedY = this.curY;
       }
-      case "s":
-        if (prefix === "" && raw === "") {
-          this.savedX = this.curX;
-          this.savedY = this.curY;
-        }
-        break;
-      case "u":
-        if (prefix === "" && raw === "") {
-          this.curX = Math.min(this.savedX, this.cols - 1);
-          this.curY = Math.min(this.savedY, this.rows - 1);
-        }
-        // `CSI ? u` / `CSI > … u` / `CSI < u` (kitty keyboard) — ignored above.
-        break;
+      return true;
+    }
+    if (final === "u") {
+      if (bare) {
+        this.curX = Math.min(this.savedX, this.cols - 1);
+        this.curY = Math.min(this.savedY, this.rows - 1);
+      }
+      // `CSI ? u` / `CSI > … u` / `CSI < u` (kitty keyboard) — ignored above.
+      return true;
+    }
+    return false;
+  }
+
+  private dispatchReportCsi(final: string, cmd: CsiCommand): void {
+    const { prefix, params } = cmd;
+    switch (final) {
       case "n":
         // DSR — device status report. TUIs block on the cursor-position reply.
         if (prefix === "" && params[0] === 6) {

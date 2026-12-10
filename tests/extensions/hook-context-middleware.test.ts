@@ -20,8 +20,8 @@ describe("HookContext Middleware Interface", () => {
     // getFunctionState, getDispatchState and getBlocks), so the member is
     // asserted absent through `in` rather than read off the type.
     expect("getGraphState" in ctx).toBe(false);
-    expect(ctx.skip).toBeUndefined();
-    expect(ctx.retry).toBeUndefined();
+    expect("skip" in ctx).toBe(false);
+    expect("retry" in ctx).toBe(false);
   });
 
   it("PromptBlock type has tag and content fields", () => {
@@ -48,8 +48,6 @@ describe("HookContext Middleware Interface", () => {
       config: undefined,
       inject: () => {},
       log: {} as any,
-      skip: () => {},
-      retry: () => {},
       getBlocks: () => [],
       replaceBlock: () => {},
       removeBlock: () => {},
@@ -57,8 +55,6 @@ describe("HookContext Middleware Interface", () => {
       getDispatchState: () => undefined,
     };
 
-    expect(typeof ctx.skip).toBe("function");
-    expect(typeof ctx.retry).toBe("function");
     expect(typeof ctx.getBlocks).toBe("function");
     expect(typeof ctx.replaceBlock).toBe("function");
     expect(typeof ctx.removeBlock).toBe("function");

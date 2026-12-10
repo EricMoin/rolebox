@@ -210,3 +210,39 @@ describe("resolveAllReferences", () => {
     expect(result.map((r) => r.name)).toEqual(["a-first", "m-middle", "z-last"]);
   });
 });
+
+describe("reference resolver hardening", () => {
+  it("re-reads frontmatter descriptions instead of caching stale values", async () => {
+    await writeRef("references/cache.md", "---\ndescription: First\n---\nbody");
+    const first = await discoverReferences(tmpDir, "role");
+    expect(first[0].description).toBe("First");
+    await writeRef("references/cache.md", "---\ndescription: Second\n---\nbody");
+    const second = await discoverReferences(tmpDir, "role");
+    expect(second[0].description).toBe("Second");
+  });
+
+  it("rejects explicit paths outside the declaring directory", () => {
+    const base = path.join(tmpDir, "base");
+    mkdirSync(base, { recursive: true });
+    return (async () => {
+      await writeRef("outside.md", "# Outside");
+      const relative = await resolveExplicitReferences(
+        { evil: "../outside.md" },
+        base,
+        "role",
+      );
+      expect(relative).toEqual([]);
+      const absolute = await resolveExplicitReferences(
+        { evil: path.join(tmpDir, "outside.md") },
+        base,
+        "role",
+      );
+      expect(absolute).toEqual([]);
+    })();
+  });
+
+  it("ignores malformed declaration shapes instead of throwing", async () => {
+    await expect(resolveAllReferences(tmpDir, "role", "nope" as never)).resolves.toEqual([]);
+    await expect(resolveAllReferences(tmpDir, "role", { bad: 42 } as never)).resolves.toEqual([]);
+  });
+});

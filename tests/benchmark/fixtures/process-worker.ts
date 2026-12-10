@@ -27,12 +27,13 @@ switch (request.prompt) {
     await write(result);
     break;
   case "environment": {
-    const isolatedNames = ["HOME", "DSH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "ROLEBOX_DATA_DIR", "ROLEBOX_CONFIG_DIR", "TMPDIR", "TEMP", "TMP"];
+    const isolatedNames = ["HOME", "DSH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "ROLEBOX_DATA_DIR", "ROLEBOX_CONFIG_DIR", "TMPDIR", "TEMP", "TMP"];
     result.output = JSON.stringify({
       allowed: process.env.BENCHMARK_TEST_ALLOWED === "synthetic-test-value",
       unexpected: process.env.BENCHMARK_TEST_UNLISTED !== undefined,
       injectedOptions: process.env.NODE_OPTIONS !== undefined,
       homeIsOverridden: process.env.HOME !== "ignored-home-override",
+      stateIsOverridden: process.env.XDG_STATE_HOME !== "untrusted-state-override",
       hotReload: process.env.ROLEBOX_HOT_RELOAD,
       recovery: process.env.ROLEBOX_ENGINE_RECOVERY,
       directories: Object.fromEntries(isolatedNames.map(name => [name, process.env[name]])),

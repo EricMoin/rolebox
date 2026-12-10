@@ -69,3 +69,18 @@ describe("Function Conditions Registry", () => {
     expect(evaluateCondition({ not: "no" }, env)).toBe(true);
   });
 });
+
+describe("condition registry disposer", () => {
+  it("restores the previous handler and known vocabulary", () => {
+    const original = KNOWN_CONDITIONS.size;
+    const disposeFirst = registerCondition("disposer_cond", () => true);
+    const disposeSecond = registerCondition("disposer_cond", () => false);
+    const env = makeEnv();
+    expect(evaluateCondition("disposer_cond", env)).toBe(false);
+    disposeSecond();
+    expect(evaluateCondition("disposer_cond", env)).toBe(true);
+    disposeFirst();
+    expect(KNOWN_CONDITIONS.has("disposer_cond")).toBe(false);
+    expect(KNOWN_CONDITIONS.size).toBe(original);
+  });
+});

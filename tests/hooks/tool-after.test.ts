@@ -179,7 +179,7 @@ describe("handleToolAfter — isDispatchError", () => {
 });
 
 describe("handleToolAfter — hook lifecycle phases", () => {
-  it("calls built-in hook in before phase (no active functions = early return)", async () => {
+  it("calls built-in hook in both phases without active functions", async () => {
     const builtInRunHooks = makeBuiltInRunHooks();
     const state = makeState();
     state.sessionAgentRegistry.set("sess-1", "agent-a");
@@ -193,14 +193,13 @@ describe("handleToolAfter — hook lifecycle phases", () => {
       }),
     );
 
-    // When no active functions, handleToolAfter returns early after
-    // the function observe block, before built-in after hooks.
-    // Only the "before" phase is called.
-    expect(builtInRunHooks).toHaveBeenCalledTimes(1);
-    expect(builtInRunHooks.mock.calls[0][1]).toBe("before");
+    // No active functions skips only the function pipeline; the after phase
+    // still runs so hook lifecycle stays symmetric.
+    expect(builtInRunHooks).toHaveBeenCalledTimes(2);
+    expect(builtInRunHooks.mock.calls.map((call) => call[1])).toEqual(["before", "after"]);
   });
 
-  it("calls custom hook in before phase (no active functions = early return)", async () => {
+  it("calls custom hook in both phases without active functions", async () => {
     const customRunHooks = makeCustomRunHooks();
     const state = makeState();
     state.sessionAgentRegistry.set("sess-1", "agent-a");
@@ -212,9 +211,8 @@ describe("handleToolAfter — hook lifecycle phases", () => {
       minimalDeps({ customHooks: { runHooks: customRunHooks } as any }),
     );
 
-    // Only "before" phase when no active functions
-    expect(customRunHooks).toHaveBeenCalledTimes(1);
-    expect(customRunHooks.mock.calls[0][1]).toBe("before");
+    expect(customRunHooks).toHaveBeenCalledTimes(2);
+    expect(customRunHooks.mock.calls.map((call) => call[1])).toEqual(["before", "after"]);
   });
 
   it("passes correct event type and context to runHooks", async () => {

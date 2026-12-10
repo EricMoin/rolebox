@@ -86,7 +86,7 @@ export const DEFAULT_CHAINS: Partial<Record<RecoveryErrorCategory, RecoveryChain
  * Used for validation during config parsing — unknown strategy names are
  * warned about and skipped to prevent silent misconfiguration.
  */
-export const KNOWN_STRATEGIES = new Set<string>([
+const BUILTIN_STRATEGY_NAMES: readonly string[] = [
   "retry",
   "compact",
   "fallback_model",
@@ -94,13 +94,47 @@ export const KNOWN_STRATEGIES = new Set<string>([
   "remind_and_retry",
   "truncate",
   "summarize",
-]);
+];
+
+export const KNOWN_STRATEGIES = new Set<string>(BUILTIN_STRATEGY_NAMES);
+
+const strategyRegistrations = new Map<string, number>();
 
 /**
  * Register a custom recovery strategy name so it passes YAML config validation.
+ * Returns an idempotent disposer that removes the name once every owner that
+ * added it has disposed it; built-in names are never removed.
  */
-export function addKnownStrategy(name: string): void {
+export function addKnownStrategy(name: string): () => void {
+  if (BUILTIN_STRATEGY_NAMES.includes(name)) return () => {};
+  strategyRegistrations.set(name, (strategyRegistrations.get(name) ?? 0) + 1);
   KNOWN_STRATEGIES.add(name);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    const remaining = (strategyRegistrations.get(name) ?? 1) - 1;
+    if (remaining <= 0) {
+      strategyRegistrations.delete(name);
+      KNOWN_STRATEGIES.delete(name);
+    } else {
+      strategyRegistrations.set(name, remaining);
+    }
+  };
+}
+
+/**
+ * Shallow-merge raw `hooks.recovery` blocks from several roles into the shape
+ * {@link parseRecoveryConfig} consumes. Callers pass role configs in a stable
+ * order; later blocks override scalar keys and whole category chains.
+ */
+export function mergeRecoveryConfigs(rawConfigs: readonly unknown[]): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const raw of rawConfigs) {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    Object.assign(merged, raw as Record<string, unknown>);
+  }
+  return merged;
 }
 
 // ── Config Parser ───────────────────────────────────────────────────────

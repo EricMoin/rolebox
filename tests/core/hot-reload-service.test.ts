@@ -12,7 +12,8 @@ import type { PluginContext } from "../../src/core/context.ts";
 import type { PluginCoreLike } from "../../src/core/service.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { hookState } from "../../src/hooks/state.ts";
-import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { roleOpenRegistry } from "../../src/resolver/registry.ts";
+import { writeFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -495,5 +496,121 @@ describe("HotReloadService", () => {
     expect(core.restartService).toHaveBeenCalledWith("dispatch-service");
 
     await svc.dispose();
+  });
+});
+
+describe("HotReloadService — transactional reload and watcher recovery", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "hot-reload-txn-"));
+    roleOpenRegistry.clear();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    roleOpenRegistry.clear();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeRole(id: string, description: string): void {
+    const roleDir = join(dir, id);
+    mkdirSync(roleDir, { recursive: true });
+    writeFileSync(
+      join(roleDir, "role.yaml"),
+      `name: ${id}\ndescription: ${description}\nprompt: ${description}\n`,
+      "utf-8",
+    );
+  }
+
+  function seedOldState(ctx: PluginContext): void {
+    ctx.resolvedRoles.push({
+      id: "old-role",
+      config: { name: "Old", description: "old", prompt: "old-prompt" },
+      prompt: "old-prompt",
+      skills: [],
+      functions: [],
+      references: [],
+      subagents: [],
+    } as never);
+    ctx.roleFunctionsMap.set("old-role", [{ name: "old-fn" }] as never);
+    roleOpenRegistry.set("old-role", {
+      roleId: "old-role",
+      name: "Old",
+      description: "old",
+      exports: [],
+    });
+  }
+
+  it("rolls back shared state and agent sync when restartService fails", async () => {
+    writeRole("new-role", "new-description");
+    const core = makeMockCore();
+    (core.restartService as any) = vi.fn(async () => { throw new Error("restart boom"); });
+    const ctx = makeCtx(dir, core);
+    seedOldState(ctx);
+    const { registrar, sync } = makeFakeRegistrar();
+    ctx.agentRegistrar = registrar;
+    const svc = new HotReloadService();
+    await svc.init(ctx);
+    const result = await svc.triggerReload();
+    expect(result.kind).toBe("failed");
+    expect(result.kind === "failed" ? result.reason : "").toContain("restart boom");
+    expect(ctx.resolvedRoles.map((r) => r.id)).toEqual(["old-role"]);
+    expect(ctx.resolvedRoles[0]).toBe(ctx.resolvedRoles[0]);
+    expect(ctx.roleFunctionsMap.has("old-role")).toBe(true);
+    expect(ctx.roleFunctionsMap.has("new-role")).toBe(false);
+    expect(roleOpenRegistry.has("old-role")).toBe(true);
+    expect(roleOpenRegistry.has("new-role")).toBe(false);
+    expect(sync).toHaveBeenCalledTimes(2);
+    const firstIds = (sync.mock.calls[0][0] as Array<{ id: string }>).map((a) => a.id);
+    const rollbackIds = (sync.mock.calls[1][0] as Array<{ id: string }>).map((a) => a.id);
+    expect(firstIds).toContain("new-role");
+    expect(rollbackIds).toContain("old-role");
+    expect(rollbackIds).not.toContain("new-role");
+    await svc.dispose();
+  });
+
+  it("does not swap shared state when strict agent sync fails", async () => {
+    writeRole("new-role", "new-description");
+    const core = makeMockCore();
+    const ctx = makeCtx(dir, core);
+    seedOldState(ctx);
+    let calls = 0;
+    const sync = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("sync boom");
+      return { added: [], removed: [], unchanged: [] };
+    });
+    ctx.agentRegistrar = {
+      sync,
+      register: vi.fn(async () => {}),
+      unregister: vi.fn(async () => {}),
+      list: vi.fn(async () => []),
+    };
+    const svc = new HotReloadService();
+    await svc.init(ctx);
+    const result = await svc.triggerReload();
+    expect(result).toMatchObject({ kind: "failed" });
+    expect(result.kind === "failed" ? result.reason : "").toContain("sync boom");
+    expect(core.restartService).not.toHaveBeenCalled();
+    expect(ctx.resolvedRoles.map((r) => r.id)).toEqual(["old-role"]);
+    expect(ctx.roleFunctionsMap.has("old-role")).toBe(true);
+    expect(sync).toHaveBeenCalledTimes(2);
+    await svc.dispose();
+  });
+
+  it("reactivates scheduled reloads after the settle window", async () => {
+    const core = makeMockCore();
+    const ctx = makeCtx(dir, core);
+    const svc = new HotReloadService();
+    await svc.init(ctx);
+    try {
+      await svc.triggerReload();
+      expect(core.restartService).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      (svc as any).onFileChange(dir, "role/role.yaml");
+      await waitForRestart(core, 2, 2500);
+      expect(core.restartService).toHaveBeenCalledTimes(2);
+    } finally {
+      await svc.dispose();
+    }
   });
 });

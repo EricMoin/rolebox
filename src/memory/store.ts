@@ -11,6 +11,7 @@ import { ensureMemorySchema } from "./schema.ts";
 import { memorySearchText } from "./normalize.ts";
 import { searchMemories, type MemorySearchOptions, type MemorySource } from "./search.ts";
 import { memoryVisibility } from "./visibility.ts";
+import { parseJsonArray, withoutColumns } from "./rows.ts";
 
 const log = createSubLogger("memory:store");
 
@@ -160,7 +161,7 @@ export class MemoryStore {
       .get(id, ...visibility.params) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
-      ...withoutSearchText(row),
+      ...withoutColumns(row, ["search_text"]),
       tags: parseJsonArray(row.tags),
       source_sessions: parseJsonArray(row.source_sessions),
       access_count: Number(row.access_count),
@@ -322,17 +323,36 @@ export class MemoryStore {
   }
 
   /**
-   * Update the accessed_at timestamp and increment access_count for a memory.
+   * Update accessed_at and increment access_count for a memory.
    * Called when a memory is recalled via search or direct read.
    */
   touch(id: string, roleId?: string): void {
+    this.touchMany([id], roleId);
+  }
+
+  /**
+   * Touch many memory IDs in one transaction and one UPDATE per attached
+   * database instead of one write transaction per recalled entry.
+   */
+  touchMany(ids: readonly string[], roleId?: string): void {
+    const unique = [...new Set(ids)].filter(id => id.length > 0);
+    if (unique.length === 0) return;
+    const sources = [...this.sources(roleId)];
+    if (sources.length === 0) return;
     const now = new Date().toISOString();
     const visibility = memoryVisibility(roleId);
-    for (const source of this.sources(roleId)) {
-      const touched = this.db.query(`UPDATE ${source.schema}.memories SET accessed_at = ?, access_count = access_count + 1
-        WHERE id = ? AND scope IN ${source.scopes} AND ${visibility.sql} RETURNING id`).get(now, id, ...visibility.params);
-      if (touched) return;
-    }
+    const placeholders = unique.map(() => "?").join(", ");
+    this.db.transaction(() => {
+      for (const source of sources) {
+        this.db.run(
+          `UPDATE ${source.schema}.memories SET accessed_at = ?, access_count = access_count + 1
+           WHERE id IN (${placeholders}) AND scope IN ${source.scopes} AND ${visibility.sql}`,
+          now,
+          ...unique,
+          ...visibility.params,
+        );
+      }
+    }, "immediate")();
   }
 
   // ── Stats ───────────────────────────────────────────────────────────────
@@ -387,30 +407,6 @@ function memoryRows(sources: MemorySource[]): string {
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-
-/**
- * Copy a raw row without the derived `search_text` index column, so the
- * internal index text never leaks onto a MemoryEntry.
- */
-function withoutSearchText(row: Record<string, unknown>): Record<string, unknown> {
-  const copy = { ...row };
-  delete copy.search_text;
-  return copy;
-}
-
-/**
- * Parse a value from SQLite as a JSON array.
- * Returns an empty array for null, undefined, or invalid values.
- */
-function parseJsonArray(value: unknown): string[] {
-  if (value === null || value === undefined) return [];
-  try {
-    const parsed = JSON.parse(value as string);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
 
 /**
  * Convert an array of { key, count } objects to a Record<string, number>.

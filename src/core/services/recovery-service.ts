@@ -10,10 +10,10 @@ import {
   GUARD_HOOK_KEYS,
   findUnknownBuiltinConfigKeys,
 } from "../../recovery/builtin/keys.ts";
-import { parseRecoveryConfig, mergeBuiltinFlags, DEFAULT_RECOVERY_CONFIG } from "../../recovery/config.ts";
+import { parseRecoveryConfig, mergeRecoveryConfigs, mergeBuiltinFlags, DEFAULT_RECOVERY_CONFIG } from "../../recovery/config.ts";
 import { hookState } from "../../hooks/state.ts";
 import { createSubLogger } from "../../logger.ts";
-import { StartupChecker } from "../../recovery/startup-check.ts";
+import { runStartupCheck } from "../../recovery/startup-check.ts";
 import type { StartupHealth } from "../../recovery/startup-check.ts";
 import { stateDirFor } from "../../utils/state-paths.ts";
 
@@ -39,11 +39,14 @@ export class RecoveryService implements PluginService {
     const { resolvedRoles, directory, session: client } = ctx;
     const dir = directory;
 
-    // Collect builtin flags and recovery configs from all roles
+    // Collect builtin flags and recovery configs from all roles. A stable
+    // role-id order makes conflicting config keys deterministic; every role
+    // contributes instead of only the first discovered one.
     const builtinFlagsList: Record<string, boolean>[] = [];
     const recoveryConfigsList: unknown[] = [];
+    const sortedRoles = [...resolvedRoles].sort((a, b) => a.id.localeCompare(b.id));
 
-    for (const role of resolvedRoles) {
+    for (const role of sortedRoles) {
       if (role.config.hooks) {
         if (role.config.hooks.builtin) {
           builtinFlagsList.push(role.config.hooks.builtin);
@@ -85,7 +88,7 @@ export class RecoveryService implements PluginService {
     this.builtinConfig = builtinConfig;
 
     const recoveryConfig = recoveryConfigsList.length > 0
-      ? parseRecoveryConfig(recoveryConfigsList[0])
+      ? parseRecoveryConfig(mergeRecoveryConfigs(recoveryConfigsList))
       : DEFAULT_RECOVERY_CONFIG;
 
     if (builtinConfig.recovery === true) {
@@ -98,23 +101,10 @@ export class RecoveryService implements PluginService {
       registerBuiltinHooks(this.builtInHookRegistry, this.recoveryEngine);
     }
 
-    // Defense-in-depth: run StartupChecker again at service init
-    // PluginCore.init() at the top already runs this, but here at the
-    // service layer we catch anything that might have been missed.
-    let health: StartupHealth;
-    try {
-      health = StartupChecker.checkAll(dir, stateDirFor(dir));
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      log.warn(`Startup check failed: ${errMsg}`);
-      health = {
-        healthy: false,
-        quarantined: [],
-        staleLocksBroken: 0,
-        orphanTmpsRemoved: 0,
-        warnings: [`startup check failed: ${errMsg}`],
-      };
-    }
+    // Reuse the single startup check performed by PluginCore so quarantine,
+    // tmp cleanup and lock breaking do not run twice. Direct service init in
+    // tests without a PluginCore context falls back to its own check.
+    const health: StartupHealth = ctx.startupHealth ?? runStartupCheck(dir, stateDirFor(dir));
     this.startupHealth = health;
 
     if (health.quarantined.length > 0 && !RecoveryService.notifiedQuarantine) {

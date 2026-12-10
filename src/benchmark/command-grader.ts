@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BenchmarkAssertion, BenchmarkFileSnapshot, BenchmarkGrade } from "./types.ts";
 import { materializeBenchmarkFiles } from "./workspace.ts";
+import { TERMINATION_CONFIRMATION_MS, createIsolatedEnvironment, processGroupExists, stopProcessGroup } from "./process-control.ts";
 
 type CommandAssertion = Extract<BenchmarkAssertion, { kind: "command" }>;
 type CommandEvidence = NonNullable<BenchmarkGrade["assertions"][number]["command"]>;
@@ -21,68 +22,145 @@ export interface BenchmarkCommandGrade {
 }
 
 const outputLimit = 16_384;
-const terminationGraceMs = 500;
-const terminationConfirmationMs = 2_000;
-
-function groupExists(pid: number): boolean {
-  try { process.kill(-pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
-}
-
-function signalGroup(pid: number, signal: NodeJS.Signals): void {
-  try { process.kill(-pid, signal); } catch { /* Group disappearance is confirmed separately. */ }
-}
-
-async function waitForGroupExit(pid: number, milliseconds: number): Promise<boolean> {
-  const deadline = Date.now() + milliseconds;
-  while (groupExists(pid)) {
-    if (Date.now() >= deadline) return false;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  return true;
-}
-
-async function stopGroup(pid: number): Promise<boolean> {
-  signalGroup(pid, "SIGTERM");
-  if (await waitForGroupExit(pid, terminationGraceMs)) return true;
-  signalGroup(pid, "SIGKILL");
-  return waitForGroupExit(pid, terminationConfirmationMs);
-}
-
-async function isolatedEnvironment(root: string): Promise<NodeJS.ProcessEnv> {
-  const env: NodeJS.ProcessEnv = {};
-  for (const name of ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"]) {
-    if (process.env[name] !== undefined) env[name] = process.env[name];
-  }
-  const directories = {
-    HOME: join(root, "home"), DSH_HOME: join(root, "dsh"),
-    XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
-    XDG_CACHE_HOME: join(root, "cache"), XDG_STATE_HOME: join(root, "state"),
-    ROLEBOX_DATA_DIR: join(root, "rolebox-data"), ROLEBOX_CONFIG_DIR: join(root, "rolebox-config"),
-    TMPDIR: join(root, "tmp"),
-  };
-  await Promise.all(Object.values(directories).map(path => mkdir(path, { recursive: true, mode: 0o700 })));
-  return { ...env, ...directories, TEMP: directories.TMPDIR, TMP: directories.TMPDIR,
-    ROLEBOX_HOT_RELOAD: "false", ROLEBOX_ENGINE_RECOVERY: "off" };
-}
 
 async function waitForClose(closed: Promise<void>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       closed.then(() => true),
-      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), terminationConfirmationMs); }),
+      new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), TERMINATION_CONFIRMATION_MS); }),
     ]);
   } finally { clearTimeout(timer); }
+}
+
+type CommandOutcome = { code: number | null; failed: boolean };
+
+function createCommandEvidence(): CommandEvidence {
+  return { status: "error", exitCode: null, stdout: "", stderr: "", durationMs: 0,
+    terminationConfirmed: true, truncated: false };
+}
+
+function commandPreflight(
+  assertion: CommandAssertion,
+  input: BenchmarkCommandInput,
+): { error: string; cancelled?: true } | undefined {
+  if (input.signal?.aborted) {
+    return { cancelled: true, error: "The benchmark grader was cancelled before startup." };
+  }
+  if (process.platform === "win32") {
+    return { error: "Benchmark command process-tree termination is not supported on Windows." };
+  }
+  if (!Number.isSafeInteger(assertion.timeoutMs) || assertion.timeoutMs <= 0 || assertion.timeoutMs > 2_147_483_647 ||
+    !Number.isSafeInteger(assertion.expectedExitCode) || assertion.expectedExitCode < 0 || assertion.expectedExitCode > 255 ||
+    !Array.isArray(assertion.argv) || assertion.argv.length === 0 || !assertion.argv[0] ||
+    assertion.argv.some(value => typeof value !== "string" || value.includes("\0"))) {
+    return { error: "The benchmark command assertion is invalid." };
+  }
+  if (!input.checks && assertion.argv.some(value => value.includes("{checks}"))) {
+    return { error: "The benchmark command requires a checks snapshot." };
+  }
+  return undefined;
+}
+
+function createUnconfirmedSignal(): {
+  promise: Promise<CommandOutcome>;
+  report: () => void;
+} {
+  let report = () => {};
+  const promise = new Promise<CommandOutcome>(resolve => {
+    report = () => resolve({ code: null, failed: true });
+  });
+  return { promise, report: () => report() };
+}
+
+function observeCommandProcess(child: ChildProcess): { exit: Promise<CommandOutcome>; closed: Promise<void> } {
+  const exit = new Promise<CommandOutcome>(resolve => {
+    child.once("error", () => resolve({ code: null, failed: true }));
+    child.once("exit", code => resolve({ code, failed: false }));
+  });
+  const closed = new Promise<void>(resolve => { child.once("close", () => resolve()); });
+  return { exit, closed };
+}
+
+function captureCommandOutput(
+  child: ChildProcess,
+  evidence: CommandEvidence,
+  onReadError: () => void,
+): void {
+  for (const key of ["stdout", "stderr"] as const) {
+    child[key]!.setEncoding("utf8");
+    child[key]!.on("data", (chunk: string) => {
+      const available = outputLimit - evidence[key].length;
+      if (chunk.length > available) evidence.truncated = true;
+      if (available > 0) evidence[key] += chunk.slice(0, available);
+    });
+    child[key]!.on("error", onReadError);
+  }
+}
+
+function settleCommandStatus(
+  evidence: CommandEvidence,
+  flags: {
+    outcome: CommandOutcome;
+    cancelled: boolean;
+    expired: boolean;
+    lingering: boolean;
+    hadOutputError: boolean;
+  },
+): string | undefined {
+  if (!evidence.terminationConfirmed) {
+    return "The benchmark command did not confirm process-tree termination.";
+  }
+  if (flags.cancelled) {
+    evidence.status = "cancelled";
+    return "The benchmark grader was cancelled.";
+  }
+  if (flags.expired) {
+    evidence.status = "timeout";
+    return undefined;
+  }
+  if (flags.outcome.failed || flags.outcome.code === null) {
+    return "The benchmark command could not start or exited without an exit code.";
+  }
+  if (flags.lingering) {
+    return "The benchmark command exited with descendant processes still running.";
+  }
+  if (!flags.hadOutputError) evidence.status = "completed";
+  return undefined;
+}
+
+function finalizeCommandStatus(
+  evidence: CommandEvidence,
+  cancelled: boolean,
+  error: string | undefined,
+): string | undefined {
+  if (cancelled) {
+    evidence.status = "cancelled";
+    return evidence.terminationConfirmed
+      ? "The benchmark grader was cancelled."
+      : "The benchmark grader was cancelled without confirmed process-tree termination.";
+  }
+  if (error) evidence.status = "error";
+  return error;
+}
+
+async function cleanupCommandDirectory(
+  root: string | undefined,
+  evidence: CommandEvidence,
+): Promise<string | undefined> {
+  if (!root || !evidence.terminationConfirmed) return undefined;
+  try {
+    await rm(root, { recursive: true, force: true });
+    return undefined;
+  } catch {
+    return "The benchmark grader directory could not be removed.";
+  }
 }
 
 export async function runBenchmarkCommand(assertion: CommandAssertion,
   input: BenchmarkCommandInput): Promise<BenchmarkCommandGrade> {
   const started = Date.now();
-  const evidence: CommandEvidence = {
-    status: "error", exitCode: null, stdout: "", stderr: "", durationMs: 0,
-    terminationConfirmed: true, truncated: false,
-  };
+  const evidence = createCommandEvidence();
   let error: string | undefined;
   const finish = (): BenchmarkCommandGrade => ({
     assertion: { kind: "command", passed: evidence.status === "completed" && evidence.exitCode === assertion.expectedExitCode,
@@ -90,39 +168,24 @@ export async function runBenchmarkCommand(assertion: CommandAssertion,
     terminationConfirmed: evidence.terminationConfirmed,
     ...(error ? { error } : {}),
   });
-  if (input.signal?.aborted) {
-    evidence.status = "cancelled";
-    error = "The benchmark grader was cancelled before startup.";
+
+  const preflight = commandPreflight(assertion, input);
+  if (preflight) {
+    if (preflight.cancelled) evidence.status = "cancelled";
+    error = preflight.error;
     return finish();
   }
-  if (process.platform === "win32") {
-    error = "Benchmark command process-tree termination is not supported on Windows.";
-    return finish();
-  }
-  if (!Number.isSafeInteger(assertion.timeoutMs) || assertion.timeoutMs <= 0 || assertion.timeoutMs > 2_147_483_647 ||
-    !Number.isSafeInteger(assertion.expectedExitCode) || assertion.expectedExitCode < 0 || assertion.expectedExitCode > 255 ||
-    !Array.isArray(assertion.argv) || assertion.argv.length === 0 || !assertion.argv[0] ||
-    assertion.argv.some(value => typeof value !== "string" || value.includes("\0"))) {
-    error = "The benchmark command assertion is invalid.";
-    return finish();
-  }
-  if (!input.checks && assertion.argv.some(value => value.includes("{checks}"))) {
-    error = "The benchmark command requires a checks snapshot.";
-    return finish();
-  }
+
   let root: string | undefined;
   let child: ChildProcess | undefined;
   let stopped: Promise<boolean> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let cancelled = false;
   let expired = false;
-  let reportUnconfirmed: () => void = () => {};
-  const unconfirmed = new Promise<{ code: null; failed: true }>(resolve => {
-    reportUnconfirmed = () => resolve({ code: null, failed: true });
-  });
+  const unconfirmed = createUnconfirmedSignal();
   const stop = (): Promise<boolean> => {
-    if (child?.pid) stopped ??= stopGroup(child.pid).then(confirmed => {
-      if (!confirmed) reportUnconfirmed();
+    if (child?.pid) stopped ??= stopProcessGroup(child.pid).then(confirmed => {
+      if (!confirmed) unconfirmed.report();
       return confirmed;
     });
     return stopped ?? Promise.resolve(true);
@@ -137,47 +200,29 @@ export async function runBenchmarkCommand(assertion: CommandAssertion,
     const checks = join(root, "checks");
     await materializeBenchmarkFiles(input.workspace, workspace);
     if (input.checks) await materializeBenchmarkFiles(input.checks, checks);
-    const env = await isolatedEnvironment(root);
+    const env = await createIsolatedEnvironment(root);
     if (!cancelled) {
       const argv = assertion.argv.map(value => value.replaceAll("{workspace}", workspace).replaceAll("{checks}", checks));
       child = spawn(argv[0]!, argv.slice(1), { cwd: workspace, env, detached: true, shell: false, stdio: ["ignore", "pipe", "pipe"] });
-      const exit = new Promise<{ code: number | null; failed: boolean }>(resolve => {
-        child!.once("error", () => resolve({ code: null, failed: true }));
-        child!.once("exit", code => resolve({ code, failed: false }));
-      });
-      const closed = new Promise<void>(resolve => { child!.once("close", () => resolve()); });
-      for (const key of ["stdout", "stderr"] as const) {
-        child[key]!.setEncoding("utf8");
-        child[key]!.on("data", (chunk: string) => {
-          const available = outputLimit - evidence[key].length;
-          if (chunk.length > available) evidence.truncated = true;
-          if (available > 0) evidence[key] += chunk.slice(0, available);
-        });
-        child[key]!.on("error", () => { error = "The benchmark command output could not be read."; });
-      }
+      const process_ = observeCommandProcess(child);
+      captureCommandOutput(child, evidence, () => { error = "The benchmark command output could not be read."; });
       if (cancelled || input.signal?.aborted) abort();
       deadline = setTimeout(() => { expired = true; void stop(); }, assertion.timeoutMs);
-      const outcome = await Promise.race([exit, unconfirmed]);
+      const outcome = await Promise.race([process_.exit, unconfirmed.promise]);
       clearTimeout(deadline);
       evidence.exitCode = outcome.code;
-      const lingering = child.pid !== undefined && groupExists(child.pid);
+      const lingering = child.pid !== undefined && processGroupExists(child.pid);
       if (lingering) await stop();
       evidence.terminationConfirmed = stopped ? await stopped : true;
-      if (evidence.terminationConfirmed && !await waitForClose(closed)) evidence.terminationConfirmed = false;
-      if (!evidence.terminationConfirmed) {
-        error = "The benchmark command did not confirm process-tree termination.";
-      } else if (cancelled) {
-        evidence.status = "cancelled";
-        error = "The benchmark grader was cancelled.";
-      } else if (expired) {
-        evidence.status = "timeout";
-      } else if (outcome.failed || outcome.code === null) {
-        error = "The benchmark command could not start or exited without an exit code.";
-      } else if (lingering) {
-        error = "The benchmark command exited with descendant processes still running.";
-      } else if (!error) {
-        evidence.status = "completed";
-      }
+      if (evidence.terminationConfirmed && !await waitForClose(process_.closed)) evidence.terminationConfirmed = false;
+      const outcomeError = settleCommandStatus(evidence, {
+        outcome,
+        cancelled,
+        expired,
+        lingering,
+        hadOutputError: error !== undefined,
+      });
+      if (outcomeError) error = outcomeError;
     }
   } catch {
     evidence.terminationConfirmed = await stop();
@@ -186,20 +231,14 @@ export async function runBenchmarkCommand(assertion: CommandAssertion,
     clearTimeout(deadline);
     if (stopped) evidence.terminationConfirmed &&= await stopped;
     input.signal?.removeEventListener("abort", abort);
-    if (root && evidence.terminationConfirmed) {
-      try { await rm(root, { recursive: true, force: true }); }
-      catch { error = "The benchmark grader directory could not be removed."; }
-    }
+    const cleanupError = await cleanupCommandDirectory(root, evidence);
+    if (cleanupError) error = cleanupError;
     if (!evidence.terminationConfirmed) {
       child?.stdout?.destroy();
       child?.stderr?.destroy();
       child?.unref();
     }
   }
-  if (cancelled) {
-    evidence.status = "cancelled";
-    error = evidence.terminationConfirmed ? "The benchmark grader was cancelled." :
-      "The benchmark grader was cancelled without confirmed process-tree termination.";
-  } else if (error) evidence.status = "error";
+  error = finalizeCommandStatus(evidence, cancelled, error);
   return finish();
 }

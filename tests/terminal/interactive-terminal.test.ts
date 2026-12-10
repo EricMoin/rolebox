@@ -311,6 +311,18 @@ describe("interactive_terminal tool", () => {
     ).rejects.toThrow(/pipe backend/);
     await tool.execute({ action: "close", id }, c);
   });
+
+  it("validates resize arguments and treats pipe resize as a no-op", async () => {
+    const tool = createInteractiveTerminalTool();
+    const c = ctx();
+    const opened = await tool.execute({ action: "open", command: "cat", backend: "pipe" }, c);
+    const { id } = JSON.parse(textOf(opened)) as { id: string };
+    await expect(tool.execute({ action: "resize", cols: 10, rows: 5 }, c)).rejects.toThrow("`id` is required for resize");
+    await expect(tool.execute({ action: "resize", id, cols: 10 }, c)).rejects.toThrow("`cols` and `rows` are required for resize");
+    const resized = await tool.execute({ action: "resize", id, cols: 10, rows: 5 }, c);
+    expect(resized).toBe(`resized ${id} to 10x5 (pipe backend — resize is a no-op)`);
+    await tool.execute({ action: "close", id }, c);
+  });
 });
 
 describe("decodeKeystrokeEscapes", () => {
@@ -418,5 +430,51 @@ describe("TerminalScreen (VT100 emulator)", () => {
     s.resize(12, 5);
     s.feed("\u001b[2;1Hxyz");
     expect(s.snapshot()).toBe("abcd\nxyz");
+  });
+
+  it("answers device attributes, status reports and window-size queries", () => {
+    const replies: string[] = [];
+    const s = new TerminalScreen({ cols: 30, rows: 8, respond: (data) => replies.push(data) });
+    s.feed("\u001b[c");
+    s.feed("\u001b[>c");
+    s.feed("\u001b[5n");
+    s.feed("\u001b[18t");
+    s.feed("\u001b[14t");
+    s.feed("\u001b[16t");
+    expect(replies).toEqual([
+      "\u001b[?62;22c",
+      "\u001b[>0;276;0c",
+      "\u001b[0n",
+      "\u001b[8;8;30t",
+      "\u001b[4;128;240t",
+      "\u001b[6;16;8t",
+    ]);
+  });
+
+  it("parses cursor save/restore, delete/insert chars and ignores private sequences", () => {
+    const s = new TerminalScreen({ cols: 10, rows: 4 });
+    s.feed("klmnopqrst");
+    s.feed("\u001b[1;1H\u001b[2P");
+    expect(s.snapshot()).toBe("mnopqrst");
+    s.feed("\u001b[2@");
+    expect(s.snapshot()).toBe("  mnopqrst");
+    s.feed("\u001b[3;4H");
+    s.feed("\u001b[s");
+    s.feed("\u001b[1;1H");
+    s.feed("\u001b[u");
+    expect(s.cursor()).toEqual({ x: 3, y: 2 });
+    s.feed("\u001b[?25l\u001b[>1u\u001b[31m");
+    expect(s.cursor()).toEqual({ x: 3, y: 2 });
+    s.feed("X");
+    expect(s.snapshot().split("\n")[2]).toBe("   X");
+  });
+
+  it("inserts and deletes lines inside the scroll region", () => {
+    const s = new TerminalScreen({ cols: 6, rows: 4 });
+    s.feed("r0\r\nr1\r\nr2\r\nr3");
+    s.feed("\u001b[2;3r\u001b[2;1H\u001b[L");
+    expect(s.snapshot()).toBe("r0\n\nr1\nr3");
+    s.feed("\u001b[M");
+    expect(s.snapshot()).toBe("r0\nr1\n\nr3");
   });
 });

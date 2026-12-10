@@ -182,18 +182,24 @@ describe("quarantineCorruptFile", () => {
 // ── orphanTmpCleanup ────────────────────────────────────────────────────────
 
 describe("orphanTmpCleanup", () => {
-  it("deletes .tmp files in the given directory", () => {
+  it("deletes only rolebox state temp files in the given directory", () => {
     const dir = tmpDir();
-    writeRawFile(dir, "tasks-abc.tmp", "leftover data");
-    writeRawFile(dir, "metrics.tmp", "leftover data");
-    writeStateFile(dir, "tasks-abc.json", { version: 5, tasks: [] });
+    const orphanA = "loops-abc.json.123.1.abcdef.tmp";
+    const orphanB = "dispatch-xyz.json.lock.123.2.abcdef.tmp";
+    writeRawFile(dir, orphanA, "leftover data");
+    writeRawFile(dir, orphanB, "leftover data");
+    writeRawFile(dir, "notes.tmp", "user data");
+    writeRawFile(dir, "metrics.json.abc.tmp", "unrelated shape");
+    writeStateFile(dir, "loops-abc.json", { version: 5, loops: [] });
 
     orphanTmpCleanup(dir);
 
-    expect(existsSync(join(dir, "tasks-abc.tmp"))).toBe(false);
-    expect(existsSync(join(dir, "metrics.tmp"))).toBe(false);
+    expect(existsSync(join(dir, orphanA))).toBe(false);
+    expect(existsSync(join(dir, orphanB))).toBe(false);
+    expect(existsSync(join(dir, "notes.tmp"))).toBe(true);
+    expect(existsSync(join(dir, "metrics.json.abc.tmp"))).toBe(true);
     // Non-.tmp files are untouched
-    expect(existsSync(join(dir, "tasks-abc.json"))).toBe(true);
+    expect(existsSync(join(dir, "loops-abc.json"))).toBe(true);
   });
 
   it("does nothing when there are no .tmp files", () => {
@@ -318,20 +324,25 @@ describe("StartupChecker", () => {
     expect(existsSync(join(stateDir, "loops-ok.json"))).toBe(true);
   });
 
-  it("counts orphan .tmp files removed", () => {
+  it("counts state-dir orphan temp files and preserves workspace-root .tmp files", () => {
     const dir = tmpDir();
-    const stateDir = join(dir, "state");
+    const stateDir = join(dir, ".rolebox", "state");
     mkdirSync(stateDir, { recursive: true });
     writeStateFile(stateDir, "metrics-test.json", { version: 5 });
-    writeRawFile(dir, "orphan1.tmp", "garbage");
-    writeRawFile(dir, "orphan2.tmp", "garbage");
+    const orphanA = "metrics-test.json.123.1.abcdef.tmp";
+    const orphanB = "fnstate-x.json.123.2.abcdef.tmp";
+    writeRawFile(stateDir, orphanA, "garbage");
+    writeRawFile(stateDir, orphanB, "garbage");
+    writeRawFile(dir, "user-scratch.tmp", "workspace data");
+    writeRawFile(stateDir, "not-rolebox.tmp", "foreign data");
 
     const result = StartupChecker.checkAll(dir, stateDir);
 
-    expect(result.orphanTmpsRemoved).toBeGreaterThanOrEqual(2);
-    // Files should actually be deleted
-    expect(existsSync(join(dir, "orphan1.tmp"))).toBe(false);
-    expect(existsSync(join(dir, "orphan2.tmp"))).toBe(false);
+    expect(result.orphanTmpsRemoved).toBe(2);
+    expect(existsSync(join(stateDir, orphanA))).toBe(false);
+    expect(existsSync(join(stateDir, orphanB))).toBe(false);
+    expect(existsSync(join(dir, "user-scratch.tmp"))).toBe(true);
+    expect(existsSync(join(stateDir, "not-rolebox.tmp"))).toBe(true);
   });
 
   it("runs lock breaking without error", () => {

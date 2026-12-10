@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { Diagnostic } from "../types.ts";
-import { extractLanguageId, ensureSynced, fileUri, formatSeverity } from "./utils.ts";
+import { extractLanguageId, ensureSynced, fileUri, formatSeverity, lspToolError } from "./utils.ts";
 
 export function createLspDiagnosticsTool(
   clientManager: LspClientManager,
@@ -31,7 +31,7 @@ export function createLspDiagnosticsTool(
         }
         return getAllDiagnostics(input.severity ?? "all", clientManager);
       } catch (err) {
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });

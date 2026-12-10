@@ -61,9 +61,6 @@ export interface HookContext {
 
   getFunctionState?: (fnName: string) => unknown | undefined;
   getDispatchState?: () => DispatchSnapshot | undefined;
-
-  skip?: () => void;
-  retry?: () => void;
 }
 
 /** The module interface that custom hook files must export. */

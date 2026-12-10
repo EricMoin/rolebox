@@ -1,3 +1,5 @@
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+
 // ---------------------------------------------------------------------------
 // LSP Protocol Types — subset of the LSP JSON-RPC spec
 // ---------------------------------------------------------------------------
@@ -173,14 +175,14 @@ export interface TextEdit {
 /** Workspace edit (collection of changes). */
 export interface WorkspaceEdit {
   changes?: Record<string, TextEdit[]>;
-  documentChanges?: any[];
+  documentChanges?: unknown[];
 }
 
 /** A command to execute. */
 export interface Command {
   title: string;
   command: string;
-  arguments?: any[];
+  arguments?: unknown[];
 }
 
 /** Code action (quick fix / refactoring). */
@@ -197,7 +199,7 @@ export interface CodeAction {
 export interface CodeLens {
   range: Range;
   command?: Command;
-  data?: any;
+  data?: unknown;
 }
 
 /** Folding range. */
@@ -241,7 +243,7 @@ export interface CallHierarchyItem {
   range: Range;
   selectionRange: Range;
   detail?: string;
-  data?: any;
+  data?: unknown;
 }
 
 /** Incoming call (from caller). */
@@ -264,7 +266,7 @@ export interface TypeHierarchyItem {
   range: Range;
   selectionRange: Range;
   detail?: string;
-  data?: any;
+  data?: unknown;
 }
 
 /** Semantic tokens (flat array of uint32). */
@@ -306,6 +308,30 @@ export interface DocumentHighlight {
   kind?: DocumentHighlightKind;
 }
 
+/** Semantic-token legend advertised by a server. */
+export interface SemanticTokensLegend {
+  tokenTypes?: string[];
+  tokenModifiers?: string[];
+}
+
+/** Capabilities are an open server-defined record with a few known shapes. */
+export interface LspCapabilities {
+  [key: string]: unknown;
+  semanticTokensProvider?: {
+    legend?: SemanticTokensLegend;
+    [key: string]: unknown;
+  } | null;
+  completionProvider?: unknown;
+  workspaceSymbolProvider?: unknown;
+}
+
+/** Pending request entry held until a response/error or timeout. */
+export interface LspPendingRequest {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  timeout: ReturnType<typeof setTimeout>;
+}
+
 // ---------------------------------------------------------------------------
 // Internal server types
 // ---------------------------------------------------------------------------
@@ -324,14 +350,11 @@ export interface LspServerConfig {
 /** Runtime state of a spawned language server. */
 export interface LspServerState {
   languageId: string;
-  process: any;
-  capabilities: any;
+  process: ChildProcessWithoutNullStreams | null;
+  capabilities: LspCapabilities | null;
   status: "starting" | "running" | "stopping" | "dead" | "failed";
   startedAt: Date;
-  pendingRequests: Map<
-    number,
-    { resolve: Function; reject: Function; timeout: any }
-  >;
+  pendingRequests: Map<number, LspPendingRequest>;
   diagnosticCache: Map<string, Diagnostic[]>;
   documentVersions?: Map<string, number>;
   closedDocuments?: Set<string>;
@@ -345,7 +368,7 @@ export interface InitializeParams {
   locale?: string;
   rootPath?: string | null;
   rootUri: string | null;
-  capabilities: any;
+  capabilities: Record<string, unknown>;
   initializationOptions?: Record<string, unknown>;
   trace?: "off" | "messages" | "verbose";
   workspaceFolders?: { uri: string; name: string }[] | null;
@@ -353,6 +376,6 @@ export interface InitializeParams {
 
 /** LSP initialize result. */
 export interface InitializeResult {
-  capabilities: any;
+  capabilities: LspCapabilities;
   serverInfo?: { name?: string; version?: string };
 }

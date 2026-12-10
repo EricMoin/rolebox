@@ -65,7 +65,15 @@ export function createDatabaseSync(
     options.readonly === true
       ? new DatabaseSync(path, { readOnly: true })
       : new DatabaseSync(path);
-  const statement = (sql: string): NodeSqliteStatement => db.prepare(sql);
+  const statements = new Map<string, NodeSqliteStatement>();
+  const statement = (sql: string): NodeSqliteStatement => {
+    let prepared = statements.get(sql);
+    if (prepared === undefined) {
+      prepared = db.prepare(sql);
+      statements.set(sql, prepared);
+    }
+    return prepared;
+  };
   return {
     exec(sql: string): void {
       db.exec(sql);
@@ -97,6 +105,7 @@ export function createDatabaseSync(
       };
     },
     close(): void {
+      statements.clear();
       db.close();
     },
   };

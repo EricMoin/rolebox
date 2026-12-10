@@ -435,3 +435,36 @@ body`;
     expect(body).toBe("body");
   });
 });
+
+describe("resolveSkills validation hardening", () => {
+  it("rejects names that could escape the skill directories", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    writeFileSync(join(root, "escape.md"), "---\ndescription: outside\n---\nbody");
+    const result = await resolveSkills(["../../escape", "bad/name", ".."], roleDir, globalDir);
+    expect(result).toEqual([]);
+  });
+
+  it("skips skills whose known frontmatter fields have the wrong shape", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    mkSkillFile(roleDir, "broken", "---\ndescription: 42\nreferences: nope\n---\n# Body", true);
+    mkSkillFile(roleDir, "valid", "---\ndescription: fine\n---\n# Body", true);
+    const result = await resolveSkills(["broken", "valid"], roleDir, globalDir);
+    expect(result.map((s) => s.name)).toEqual(["valid"]);
+  });
+
+  it("resolves references declared with valid frontmatter", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    mkSkillFile(roleDir, "with-ref", "---\nreferences:\n  guide: refs/guide.md\n---\nbody", true);
+    const refDir = join(roleDir, "skills", "with-ref", "refs");
+    mkdirSync(refDir, { recursive: true });
+    writeFileSync(join(refDir, "guide.md"), "# Guide", "utf-8");
+    const result = await resolveSkills(["with-ref"], roleDir, globalDir);
+    expect(result[0].references.map((r) => r.name)).toEqual(["guide"]);
+  });
+});

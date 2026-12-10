@@ -147,6 +147,16 @@ describe("resolveEnvVarsDeep", () => {
     expect(result.d).toBe("hello");
   });
 
+  it("preserves non-plain YAML containers instead of flattening them", () => {
+    const stamp = new Date("2025-01-01T00:00:00.000Z");
+    const bytes = new Uint8Array([104, 105]);
+    const obj = { tools: stamp, binary: bytes, plain: { prompt: "{env:HOME}" } };
+    const result = resolveEnvVarsDeep(obj) as Record<string, unknown>;
+    expect(result.tools).toBe(stamp);
+    expect(result.binary).toBe(bytes);
+    expect((result.plain as Record<string, string>).prompt).toBe(FIXED_HOME);
+  });
+
   it("handles null and undefined values", () => {
     expect(resolveEnvVarsDeep(null)).toBeNull();
     expect(resolveEnvVarsDeep(undefined)).toBeUndefined();

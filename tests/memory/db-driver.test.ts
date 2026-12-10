@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRequire } from "node:module";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +52,29 @@ describe.each([
         { id: 1 }, { id: 2 }, { id: 3 },
       ]);
     });
+  });
+
+  it("caches prepared statements by SQL across run/query calls", async () => {
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
+      DatabaseSync: { prototype: { prepare: (sql: string) => unknown } };
+    };
+    const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+    try {
+      await withDatabase(":memory:", db => {
+        db.exec("CREATE TABLE entries (id INTEGER PRIMARY KEY, title TEXT)");
+        db.run("INSERT INTO entries VALUES (?, ?)", 1, "one");
+        db.run("INSERT INTO entries VALUES (?, ?)", 2, "two");
+        const first = db.query("SELECT title FROM entries WHERE id = ?");
+        const second = db.query("SELECT title FROM entries WHERE id = ?");
+        expect(first.get(1)).toEqual({ title: "one" });
+        expect(second.get(2)).toEqual({ title: "two" });
+        // One INSERT statement shared by both run calls, one SELECT shared by
+        // both query objects.
+        expect(prepare).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      prepare.mockRestore();
+    }
   });
 
   it("commits transactions and returns the callback result", async () => {

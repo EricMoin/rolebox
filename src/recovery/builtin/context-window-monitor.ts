@@ -1,20 +1,8 @@
-import type { BuiltInHookDefinition } from "../types.ts";
+import type { BuiltInHookDefinition, RecoveryEngineLike } from "../types.ts";
 import { createSubLogger } from "../../logger.ts";
 import { logEvent, withLogScope } from "../../log/index.ts";
 
 const log = createSubLogger("hook:context-window");
-
-/**
- * Minimal interface for the recovery engine dependency.
- * Avoids circular dependency on the full engine type.
- */
-export interface RecoveryEngineLike {
-  recover(
-    sessionID: string,
-    error: unknown,
-    category?: string,
-  ): Promise<{ recovered: boolean; message?: string }>;
-}
 
 /**
  * Threshold for large tool output that may indicate the context

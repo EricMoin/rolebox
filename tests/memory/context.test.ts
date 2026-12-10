@@ -233,3 +233,28 @@ describe("buildMemoryContext", () => {
     }
   });
 });
+
+describe("buildMemoryContext refactor branches", () => {
+  it("lets an explicit overview replace workflow wording while keeping summaries", () => {
+    const context = buildMemoryContext({
+      roleId: "reviewer",
+      tools: ["memory_recall"],
+      overview: "CUSTOM OVERVIEW",
+      store: { list: () => [summary] },
+    });
+    expect(context).toContain("CUSTOM OVERVIEW");
+    expect(context).not.toContain("Before planning");
+    expect(context).toContain(summary.title);
+  });
+
+  it("prefers the explicit discovery tool over the presentation fallback", () => {
+    const context = buildMemoryContext({
+      roleId: "reviewer",
+      tools: ["memory_read"],
+      presentation: "discover",
+      discoveryTool: "graph_worker_tools",
+    });
+    expect(context).toContain("Use graph_worker_tools to describe");
+    expect(context).toContain("Workspace memories are shared");
+  });
+});

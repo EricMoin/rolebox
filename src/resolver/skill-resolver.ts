@@ -5,7 +5,8 @@ import { SkillScope, ReferenceScope } from "../constants.ts";
 import { resolveAllReferences } from "./reference-resolver.ts";
 import { skillDirPath, skillFilePath, toPosixPath, toNativePath } from "../utils/paths.ts";
 import { createSubLogger, formatError } from "../logger.ts";
-import { parseFrontmatter } from "./frontmatter.ts";
+import { parseFrontmatter, validateSkillMetadata } from "./frontmatter.ts";
+import { isValidSkillName } from "../utils/skill-name.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
 
 const log = createSubLogger("skill-resolver");
@@ -51,8 +52,13 @@ export async function resolveSkills(
   // Collect all candidate patterns across all skill names for a single batch glob call
   const candidateTasks: { name: string; candidates: Candidate[] }[] = [];
   for (const name of skillNames) {
+    if (!isValidSkillName(name)) {
+      log.warn("Skipping invalid skill name", { name });
+      continue;
+    }
     candidateTasks.push({ name, candidates: buildCandidates(name, roleDir, globalSkillsDir) });
   }
+  if (candidateTasks.length === 0) return [];
 
   // fast-glob only officially supports forward-slash patterns. On win32 the
   // join()-built candidate patterns use backslashes; passing them verbatim
@@ -96,29 +102,39 @@ export async function resolveSkills(
   }
 
   // Second pass: read files and resolve references in parallel
-  const resolved: ResolvedSkill[] = await Promise.all(
-    winners.map(async ({ name, filePath, scope }) => {
-      let description = "";
-      let references: ResolvedReference[] = [];
+  const resolved: ResolvedSkill[] = (await Promise.all(
+    winners.map(async ({ name, filePath, scope }): Promise<ResolvedSkill | null> => {
+      let content: string;
       try {
-        const content = await readTextFile(filePath);
-        const { metadata } = parseFrontmatter(content);
-        description = metadata.description ?? "";
-
-        // Resolve references for this skill from its directory
-        const skillDir = dirname(filePath);
-        references = await resolveAllReferences(
-          skillDir,
-          ReferenceScope.Skill,
-          metadata.references as SkillMetadata["references"],
-        );
+        content = await readTextFile(filePath);
       } catch (err) {
-        // If the file can't be read, use empty description
+        // If the file can't be read, keep the skill with empty metadata
         log.debug("Failed to read skill file", { filePath, error: formatError(err) });
+        return { name, description: "", scope, filePath, references: [] };
       }
+      const { metadata } = parseFrontmatter(content);
+      let validMetadata: SkillMetadata;
+      try {
+        validMetadata = validateSkillMetadata(metadata);
+      } catch (err) {
+        log.warn("Skipping skill with invalid frontmatter", {
+          name,
+          filePath,
+          error: formatError(err),
+        });
+        return null;
+      }
+      const description = validMetadata.description ?? "";
+      // Resolve references for this skill from its directory
+      const skillDir = dirname(filePath);
+      const references: ResolvedReference[] = await resolveAllReferences(
+        skillDir,
+        ReferenceScope.Skill,
+        validMetadata.references,
+      );
       return { name, description, scope, filePath, references };
     }),
-  );
+  )).filter((skill): skill is ResolvedSkill => skill !== null);
 
   // Log not-found names
   for (const name of notFoundNames) {

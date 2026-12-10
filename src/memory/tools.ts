@@ -108,9 +108,7 @@ export function createMemoryRecallTool() {
           category: input.category,
           limit: input.limit,
         });
-        for (const r of results) {
-          store.touch(r.id, context.agent ?? "");
-        }
+        store.touchMany(results.map(result => result.id), context.agent ?? "");
         if (input.format === "json") {
           return JSON.stringify(results, null, 2);
         }

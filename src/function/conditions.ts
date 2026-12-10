@@ -118,12 +118,26 @@ export function refreshKnownConditions(): void {
 export function registerCondition(
   name: string,
   handler: (arg: string, env: CondEnv) => boolean,
-): void {
-  if (NAMED_CONDITIONS[name]) {
+): () => void {
+  const previous = NAMED_CONDITIONS[name] as ((arg: string, env: CondEnv) => boolean) | undefined;
+  if (previous) {
     log.warn(`Condition '${name}' already registered — overwriting`);
   }
   NAMED_CONDITIONS[name] = handler;
-  refreshKnownConditions();
+  KNOWN_CONDITIONS.add(name);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (NAMED_CONDITIONS[name] !== handler) return;
+    if (previous) {
+      NAMED_CONDITIONS[name] = previous;
+      KNOWN_CONDITIONS.add(name);
+    } else {
+      delete NAMED_CONDITIONS[name];
+      KNOWN_CONDITIONS.delete(name);
+    }
+  };
 }
 
 registerCondition("plan_incomplete", (arg, env) => {

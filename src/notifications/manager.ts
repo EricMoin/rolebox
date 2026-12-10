@@ -36,6 +36,9 @@ const log: Logger<ILogObj> = createSubLogger("NotificationManager");
 /** Key used in channelCache for role-less (global) channel entries. */
 const GLOBAL_CHANNEL_KEY = "__global__";
 
+/** Bound for waiting on in-flight channel creation during teardown. */
+const CHANNEL_CREATION_CLEANUP_WAIT_MS = 2_000;
+
 export class NotificationManager {
   private globalConfig: NotificationConfig;
   private roleConfigs: Map<string, NotificationConfig>;
@@ -44,8 +47,9 @@ export class NotificationManager {
   private scheduler: NotificationScheduler;
   private throttle: NotificationThrottle;
   private quietHours: QuietHours;
-  /** Channel cache: keyed by agent (or GLOBAL_CHANNEL_KEY). Stores the
-   *  promise during creation, then the resolved array once done. */
+  /** Channel cache. The resolver composes baseKey (agent or
+   *  GLOBAL_CHANNEL_KEY) with the channel-config fingerprint; each entry holds
+   *  the promise during creation, then the resolved array once done. */
   private channelCache: Map<string, NotificationChannel[] | Promise<NotificationChannel[]>> = new Map();
   private platform: PlatformInfo;
 
@@ -368,26 +372,30 @@ export class NotificationManager {
   /**
    * Hot-reload the notification configuration.
    *
-   * Updates global and role-level configs, recreates throttle and quiet
-   * hours instances, updates the scheduler's idle delay, and clears the
-   * channel cache.
+   * Updates global and role-level configs, disposes the old throttle,
+   * scheduler and channels (including channels still being created), and
+   * installs fresh resources.
    */
-  reloadConfig(
+  async reloadConfig(
     global: NotificationConfig,
     roleConfigs: Map<string, NotificationConfig>,
-  ): void {
+  ): Promise<void> {
     this.globalConfig = global;
     this.roleConfigs = roleConfigs;
 
     this.throttle.dispose();
     this.throttle = new NotificationThrottle(global.throttle);
+    this.quietHours.dispose();
     this.quietHours = new QuietHours(global.quietHours);
 
+    this.scheduler.dispose();
     this.scheduler = createScheduler({
       idleDelayMs: global.idleDelayMs,
     });
 
-    this.channelCache.clear();
+    const staleChannels = this.channelCache;
+    this.channelCache = new Map();
+    await disposeChannelCache(staleChannels);
 
     log.debug("NotificationManager configuration reloaded");
   }
@@ -401,22 +409,58 @@ export class NotificationManager {
   async dispose(): Promise<void> {
     this.scheduler.dispose();
     this.throttle.dispose();
+    this.quietHours.dispose();
 
-    const pending: Promise<void>[] = [];
-    for (const entry of this.channelCache.values()) {
-      const channels = Array.isArray(entry) ? entry : [];
-      for (const ch of channels) {
-        pending.push(
-          ch.dispose().catch((err) => {
-            log.warn("Failed to dispose notification channel", { err });
-          }),
-        );
-      }
-    }
-
-    await Promise.allSettled(pending);
-    this.channelCache.clear();
+    const staleChannels = this.channelCache;
+    this.channelCache = new Map();
+    await disposeChannelCache(staleChannels);
 
     log.debug("NotificationManager disposed");
   }
+}
+
+/** Dispose a resolved channel list; failures are logged, never thrown. */
+async function disposeChannels(channels: readonly NotificationChannel[]): Promise<void> {
+  await Promise.allSettled(channels.map((channel) =>
+    channel.dispose().catch((err) => {
+      log.warn("Failed to dispose notification channel", { err });
+    }),
+  ));
+}
+
+/** Await a disposal promise for at most `ms`, always clearing the timer. */
+async function waitWithin(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * Dispose a whole channel cache, including creations still in flight. A
+ * pending creation is awaited only for a bounded time; the promise keeps a
+ * disposal continuation so a channel resolving later is still cleaned up.
+ */
+async function disposeChannelCache(
+  cache: Map<string, NotificationChannel[] | Promise<NotificationChannel[]>>,
+): Promise<void> {
+  const jobs: Promise<void>[] = [];
+  for (const entry of cache.values()) {
+    if (Array.isArray(entry)) {
+      jobs.push(disposeChannels(entry));
+      continue;
+    }
+    const completion = entry.then(
+      channels => disposeChannels(channels),
+      (err) => { log.warn("Notification channel creation failed during disposal", { err }); },
+    );
+    jobs.push(waitWithin(completion, CHANNEL_CREATION_CLEANUP_WAIT_MS));
+  }
+  await Promise.allSettled(jobs);
+  cache.clear();
 }

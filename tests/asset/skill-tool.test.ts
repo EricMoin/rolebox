@@ -123,7 +123,7 @@ function makeContext(dir: string): CanonicalToolContext {
   return {
     sessionID: "sess-1",
     messageID: "msg-1",
-    agent: "test-agent",
+    agent: "root",
     directory: dir,
     worktree: dir,
     abort: new AbortController().signal,

@@ -1,19 +1,8 @@
-import type { BuiltInHookDefinition } from "../types.ts";
+import type { BuiltInHookDefinition, RecoveryEngineLike } from "../types.ts";
 import { createSubLogger } from "../../logger.ts";
+import { extractToolErrorText } from "./error-output.ts";
 
 const log = createSubLogger("hook:json-error");
-
-/**
- * Minimal interface for the recovery engine dependency.
- * Avoids circular dependency on the full engine type.
- */
-export interface RecoveryEngineLike {
-  recover(
-    sessionID: string,
-    error: unknown,
-    category?: string,
-  ): Promise<{ recovered: boolean; message?: string }>;
-}
 
 /**
  * Tools that inherently do not produce JSON output and should be
@@ -78,7 +67,7 @@ export function createJsonErrorRecoveryHook(
           inject: (text: string) => void;
         };
 
-        const errorText = extractErrorText(input.output);
+        const errorText = extractToolErrorText(input.output);
         if (!errorText) return;
 
         const matched = JSON_ERROR_PATTERNS.some((p) => p.test(errorText));
@@ -110,23 +99,4 @@ export function createJsonErrorRecoveryHook(
       },
     },
   };
-}
-
-/**
- * Extract a string representation of the error from tool output.
- */
-function extractErrorText(output: unknown): string | null {
-  if (typeof output === "string") return output;
-  if (output && typeof output === "object") {
-    const obj = output as Record<string, unknown>;
-    if (typeof obj.error === "string") return obj.error;
-    if (typeof obj.message === "string") return obj.message;
-    if (typeof obj.stderr === "string") return obj.stderr;
-    try {
-      return JSON.stringify(output);
-    } catch {
-      return null;
-    }
-  }
-  return null;
 }

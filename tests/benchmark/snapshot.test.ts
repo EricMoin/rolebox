@@ -87,4 +87,16 @@ describe("benchmark role snapshot", () => {
     const role = await fixture("name: Reviewer\nprompt: Review.\nsubagents:\n  - name: bad--child\n    prompt: Work.\n");
     await expect(snapshotBenchmarkRole(role)).rejects.toThrow("reserved separator");
   });
+
+  it("rejects non-array role lists, self-contained violations and missing functions", async () => {
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nskills: nope\n"))).rejects.toThrow("must be arrays");
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nopen_roles: [other]\n"))).rejects.toThrow("without open_roles");
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nopencode_skills: [global]\n"))).rejects.toThrow("Copy global skills");
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nfunctions: [missing-function]\n"))).rejects.toThrow("Missing local or built-in function");
+  });
+
+  it("rejects missing prompt files and string subagent declarations", async () => {
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt_file: missing.md\n"))).rejects.toThrow("prompt_file is missing");
+    await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nsubagents:\n  - Worker\n"))).rejects.toThrow("file-based subagents");
+  });
 });

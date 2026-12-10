@@ -156,6 +156,11 @@ export class LoopService implements PluginService {
     } catch {
       // Best-effort dispose
     }
+    try {
+      this.loopStore?.dispose();
+    } catch {
+      // Best-effort dispose
+    }
     // Clean up hookState caches so next init() does not hit the stale fast-path
     if (this.rawDirectory) {
       hookState.loopManagerMap.delete(this.rawDirectory);

@@ -804,3 +804,78 @@ describe("pruneLogs byte budget", () => {
     expect("budget" in result).toBe(false);
   });
 });
+
+describe("followLogRecords bounded ingestion", () => {
+  it("delivers a complete large line across polls without truncating it", async () => {
+    const sleeper = manualSleeper();
+    const seen: string[] = [];
+    const stop = followLogRecords({ logDir: state.dir, sleep: sleeper.sleep }, (record) => seen.push(record.message));
+    try {
+      await sleeper.advance(); // baseline over the empty directory
+      const large = "large-" + "x".repeat(1_500_000);
+      appendFileSync(join(state.dir, "big.log"), JSON.stringify(rec(1, "big", large)) + "\n");
+      appendFileSync(join(state.dir, "big.log"), JSON.stringify(rec(2, "big", "after")) + "\n");
+      await sleeper.advance();
+      expect(seen).toEqual([]);
+      await sleeper.advance();
+      expect(seen).toContain(large);
+      expect(seen.filter((message) => message === "after")).toHaveLength(1);
+      await sleeper.advance();
+      expect(seen.filter((message) => message === "after")).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  });
+});
+
+describe("line-size rule uses UTF-8 bytes on both sides", () => {
+  it("accepts a multi-byte line below 4 MiB and the follower delivers it once", async () => {
+    const large = "中".repeat(1_300_000);
+    const line = JSON.stringify(rec(1, "uni", large)) + "\n";
+    writeFileSync(join(state.dir, "uni.log"), line);
+    const read = readLogRecords({ logDir: state.dir });
+    expect(read.skippedLines).toBe(0);
+    expect(read.records.map((record) => record.message)).toEqual([large]);
+
+    // Start the follower at the file's current end, then replace it with the
+    // same (new identity? overwrite same inode) content via a new file name.
+    const sleeper = manualSleeper();
+    const seen: string[] = [];
+    const stop = followLogRecords({ logDir: state.dir, sleep: sleeper.sleep }, (record) => seen.push(record.message));
+    try {
+      await sleeper.advance();
+      writeFileSync(join(state.dir, "uni2.log"), line);
+      for (let attempt = 0; attempt < 8 && seen.length === 0; attempt++) await sleeper.advance();
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toBe(large);
+    } finally {
+      stop();
+    }
+  });
+
+  it("discards an over-limit multi-byte line through its newline and keeps the next", async () => {
+    const big = "中".repeat(1_500_000);
+    writeFileSync(join(state.dir, "over.log"), [
+      JSON.stringify(rec(1, "over", big)),
+      JSON.stringify(rec(2, "over", "after")),
+    ].join("\n") + "\n");
+    const read = readLogRecords({ logDir: state.dir });
+    expect(read.skippedLines).toBe(1);
+    expect(read.records.map((record) => record.message)).toEqual(["after"]);
+
+    const sleeper = manualSleeper();
+    const seen: string[] = [];
+    const stop = followLogRecords({ logDir: state.dir, sleep: sleeper.sleep }, (record) => seen.push(record.message));
+    try {
+      await sleeper.advance();
+      writeFileSync(join(state.dir, "over2.log"), [
+        JSON.stringify(rec(3, "over", big)),
+        JSON.stringify(rec(4, "over", "after")),
+      ].join("\n") + "\n");
+      for (let attempt = 0; attempt < 12 && !seen.includes("after"); attempt++) await sleeper.advance();
+      expect(seen).toEqual(["after"]);
+    } finally {
+      stop();
+    }
+  });
+});

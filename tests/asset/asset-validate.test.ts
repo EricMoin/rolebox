@@ -255,21 +255,78 @@ describe("asset-validate — empty / edge cases", () => {
     expect(result).toBe("No roles loaded. Cannot validate assets.");
   });
 
-  // Note: role_id filtering has a known behavior where checkRoleFunctions
-  // is called for ALL roles regardless of filter (only subagent checks are filtered).
-  // This test documents the current behavior.
-  it("role_id filter scopes validation (subagent-level only)", async () => {
-    const roleA = makeMinimalRole({ id: "role-a", functions: [buildFn("fn-a", { requires: ["missing-a"] })] }) as ResolvedRole;
-    const roleB = makeMinimalRole({ id: "role-b", functions: [buildFn("fn-b", { requires: ["missing-b"] })] }) as ResolvedRole;
+  it("role_id filters missing dependencies, references and transition checks", async () => {
+    const missingRef = (name: string) => ({
+      name,
+      filePath: `/tmp/rolebox-missing-${name}.md`,
+      description: name,
+      scope: ReferenceScope.Role,
+      relativePath: `references/${name}.md`,
+    });
+    const roleA = makeMinimalRole({
+      id: "role-a",
+      functions: [buildFn("fn-a", {
+        requires: ["missing-a"],
+        transitions: [{ when: "bogus_role_a()" }],
+      })],
+      references: [missingRef("ref-a")],
+    }) as ResolvedRole;
+    const roleB = makeMinimalRole({
+      id: "role-b",
+      functions: [buildFn("fn-b", {
+        requires: ["missing-b"],
+        transitions: [{ when: "bogus_role_b()" }],
+      })],
+      references: [missingRef("ref-b")],
+    }) as ResolvedRole;
     const tool = createAssetValidateTool([roleA, roleB]);
 
-    const result: string = await tool.execute({ role_id: "role-a" }, makeToolContext()) as string;
+    const scoped: string = await tool.execute({ role_id: "role-a" }, makeToolContext()) as string;
+    for (const expected of ["missing-a", "ref-a", "bogus_role_a"]) expect(scoped).toContain(expected);
+    for (const foreign of ["missing-b", "ref-b", "bogus_role_b", "role-b/"]) expect(scoped).not.toContain(foreign);
+    expect(scoped).toContain("for role `role-a`");
 
-    // role-a's issues are always included
-    expect(result).toContain("missing-a");
-    // role-b's issues are also included because checkRoleFunctions has no filter
-    expect(result).toContain("missing-b");
-    // But the scope header mentions role-a
-    expect(result).toContain("for role `role-a`");
+    const all: string = await tool.execute({}, makeToolContext()) as string;
+    for (const expected of ["missing-a", "ref-a", "bogus_role_a", "missing-b", "ref-b", "bogus_role_b"]) {
+      expect(all).toContain(expected);
+    }
+  });
+
+  it("role_id accepts a production-form resolved subagent id without including its parent or siblings", async () => {
+    const child = (id: string, suffix: string) => ({
+      id,
+      config: { name: id, description: id, prompt: id },
+      prompt: id,
+      skills: [],
+      functions: [buildFn(`${id}-fn`, { requires: [`missing-${suffix}`] })],
+      references: [],
+      subagents: [],
+      parentId: "parent",
+      inheritedFrom: {},
+    });
+    const role = makeMinimalRole({
+      id: "parent",
+      functions: [buildFn("parent-fn", { requires: ["missing-parent"] })],
+      subagents: [child("parent--one", "one"), child("parent--two", "two")],
+    });
+    const tool = createAssetValidateTool([role]);
+    for (const roleId of ["parent--one", "parent/parent--one"]) {
+      const result: string = await tool.execute(
+        { role_id: roleId }, makeToolContext({ agent: "parent" }),
+      ) as string;
+      expect(result).toContain("missing-one");
+      expect(result).not.toContain("missing-parent");
+      expect(result).not.toContain("missing-two");
+    }
+  });
+
+  it("keeps a single production validation implementation and renderer", async () => {
+    const { existsSync, readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const assetDir = join(import.meta.dirname, "..", "..", "src", "asset");
+    expect(existsSync(join(assetDir, "asset-validators.ts"))).toBe(false);
+    const source = readFileSync(join(assetDir, "asset-validate.ts"), "utf-8");
+    expect(source).toContain('from "./issue-renderer.ts"');
+    expect(source).not.toContain("asset-validators");
   });
 });

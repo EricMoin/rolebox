@@ -11,11 +11,16 @@ export function findRoleAgent(roles: readonly Agent[], agentId: string): Agent |
   return undefined;
 }
 
-/** Role assets include internal workflow details, so known actors see only their own tree. */
+/**
+ * Role assets include internal workflow details, so known actors see only their
+ * own tree. An explicit actor that no longer resolves (renamed/stale agent id)
+ * sees nothing. Only truly unattributed callers — no agent id at all — retain
+ * the public top-level inventory, without private children.
+ */
 export function visibleRolesForAgent(roles: ResolvedRole[], agentId: string | undefined): ResolvedRole[] {
-  const ownRole = agentId ? roles.find(role => findRoleAgent([role], agentId)) : undefined;
-  if (ownRole) return [ownRole];
-  // Preserve unattributed administrative inventory; host-bound calls must
-  // establish an actor before reaching this compatibility path.
-  return roles.map(role => ({ ...role, subagents: [] }));
+  if (agentId === undefined || agentId === "") {
+    return roles.map(role => ({ ...role, subagents: [] }));
+  }
+  const ownRole = roles.find(role => findRoleAgent([role], agentId));
+  return ownRole ? [ownRole] : [];
 }

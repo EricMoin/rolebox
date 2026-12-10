@@ -7,11 +7,11 @@ import type { LspDocumentManager } from "../document-manager.ts";
 import type { Range, WorkspaceEdit, TextEdit } from "../types.ts";
 import { positionToOffset } from "../position.ts";
 import {
-  extractLanguageId,
-  ensureSynced,
-  formatRange,
+  prepareLspDocument,
+  lspToolError,
   checkCapability,
   capabilityNotSupported,
+  formatRange,
 } from "./utils.ts";
 
 // ---------------------------------------------------------------------------
@@ -34,13 +34,11 @@ export function createLspPrepareRenameTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "renameProvider")) {
-          return capabilityNotSupported("rename");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "renameProvider", capabilityNotSupported("rename"),
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
 
         const hasPrepareSupport = checkCapability(languageId, clientManager, "renameProvider.prepareProvider");
         if (!hasPrepareSupport) {
@@ -50,7 +48,7 @@ export function createLspPrepareRenameTool(
         const result = await clientManager.request<Range | { range: Range; placeholder: string } | { defaultBehavior: boolean } | null>(
           "textDocument/prepareRename",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
           },
           languageId,
@@ -77,13 +75,7 @@ export function createLspPrepareRenameTool(
 
         return lines.join("\n");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });
@@ -109,18 +101,16 @@ export function createLspRenameTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "renameProvider")) {
-          return capabilityNotSupported("rename");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "renameProvider", capabilityNotSupported("rename"),
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
 
         const edit = await clientManager.request<WorkspaceEdit | null>(
           "textDocument/rename",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
             newName: input.newName,
           },
@@ -133,13 +123,7 @@ export function createLspRenameTool(
 
         return formatWorkspaceEdit(edit, input.newName);
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });

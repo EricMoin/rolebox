@@ -32,7 +32,7 @@ import {
 } from "../../src/log/index.ts";
 import { createSubLogger } from "../../src/logger.ts";
 import { createMemorySink, type MemorySink } from "../../src/log/sinks/memory.ts";
-import { createLogThrottle, logThrottleKey } from "../../src/log/throttle.ts";
+import { MAX_THROTTLE_WINDOWS, createLogThrottle, logThrottleKey } from "../../src/log/throttle.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
 describe("throttle windows", () => {
@@ -103,6 +103,17 @@ describe("throttle windows", () => {
     expect(throttle.check("k", 1_000).emit).toBe(false);
     throttle.reset();
     expect(throttle.check("k", 1_000)).toEqual({ emit: true, suppressed: 0 });
+  });
+
+  it("bounds retained windows by evicting the least recently used key", () => {
+    let now = 0;
+    const throttle = createLogThrottle({ now: () => now });
+    throttle.check("first", 1_000);
+    for (let index = 0; index < MAX_THROTTLE_WINDOWS; index++) throttle.check(`key-${index}`, 1_000);
+    // The first key was evicted while time is still inside its window.
+    expect(throttle.check("first", 1_000)).toEqual({ emit: true, suppressed: 0 });
+    now = 1_000;
+    expect(throttle.check("key-0", 1_000).emit).toBe(true);
   });
 });
 

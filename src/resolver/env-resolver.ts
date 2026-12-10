@@ -56,6 +56,12 @@ export function resolveEnvVarsDeep(obj: unknown): unknown {
   }
 
   if (obj !== null && typeof obj === 'object') {
+    // Only plain records are structural containers here. Non-plain YAML
+    // values (timestamps, !!binary byte arrays, class instances) must keep
+    // their identity so later field validators can reject them instead of
+    // seeing an emptied/rekeyed plain object.
+    const prototype = Object.getPrototypeOf(obj) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return obj;
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj)) {
       result[key] = resolveEnvVarsDeep(value);

@@ -4,9 +4,8 @@ import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { Hover, MarkupContent, MarkedString, SignatureHelp } from "../types.ts";
 import {
-  extractLanguageId,
-  ensureSynced,
-  checkCapability,
+  prepareLspDocument,
+  lspToolError,
   capabilityNotSupported,
 } from "./utils.ts";
 
@@ -28,21 +27,18 @@ export function createLspHoverTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "hoverProvider")) {
-          return capabilityNotSupported("hover");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "hoverProvider", capabilityNotSupported("hover"),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<Hover | null>(
           "textDocument/hover",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!result || !result.contents) {
@@ -58,13 +54,7 @@ export function createLspHoverTool(
 
         return lines.join("\n");
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });
@@ -127,21 +117,18 @@ export function createLspSignatureHelpTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        if (!checkCapability(languageId, clientManager, "signatureHelpProvider")) {
-          return capabilityNotSupported("signature help");
-        }
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "signatureHelpProvider", capabilityNotSupported("signature help"),
+        );
+        if (typeof doc === "string") return doc;
 
         const result = await clientManager.request<SignatureHelp | null>(
           "textDocument/signatureHelp",
           {
-            textDocument: { uri: docManager.getUri(input.filePath) },
+            textDocument: { uri: doc.uri },
             position: { line: input.line, character: input.character },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!result || !result.signatures || result.signatures.length === 0) {
@@ -150,13 +137,7 @@ export function createLspSignatureHelpTool(
 
         return formatSignatureHelp(result);
       } catch (err) {
-        if (err instanceof Error && err.message.includes("timed out")) {
-          return "Request timed out. The language server may be slow to respond.";
-        }
-        if (err instanceof Error && err.message.includes("No language server configured")) {
-          return err.message;
-        }
-        return `Error: ${err instanceof Error ? err.message : String(err)}`;
+        return lspToolError(err);
       }
     },
   });

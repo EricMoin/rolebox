@@ -15,9 +15,9 @@ import { handleToolBefore } from "../../hooks/tool-before.ts";
 import { handleSystemTransform } from "../../hooks/system-transform.ts";
 import { handleCompacting } from "../../hooks/compaction.ts";
 import { CustomHookRegistry } from "../../hooks/custom/registry.ts";
+import { MemoryStore } from "../../memory/store.ts";
 import type { DispatchService } from "./dispatch-service.ts";
 import type { LoopService } from "./loop-service.ts";
-import type { NotificationService } from "./notification-service.ts";
 import type { RecoveryService } from "./recovery-service.ts";
 import type { ExtensionService } from "./extension-service.ts";
 import type { ToolService } from "./tool-service.ts";
@@ -53,6 +53,8 @@ export class HookService implements PluginService {
    * replaces the methods in-place so the external reference stays valid.
    */
   private handlersWrapper: Record<string, unknown> = {};
+  /** Lazily opened memory summary connection; closed on dispose. */
+  private memoryStore?: MemoryStore;
 
   async init(ctx: PluginContext): Promise<void> {
     const { resolvedRoles, roleFunctionsMap, directory } = ctx;
@@ -103,7 +105,6 @@ export class HookService implements PluginService {
     const loopService = ctx.core.getService<LoopService>(SERVICE_NAMES.loop)!;
     const recoveryService = ctx.core.getService<RecoveryService>(SERVICE_NAMES.recovery);
     const extensionService = ctx.core.getService<ExtensionService>(SERVICE_NAMES.extension);
-    const notificationService = ctx.core.getService<NotificationService>(SERVICE_NAMES.notification);
     const toolService = ctx.core.getService<ToolService>(SERVICE_NAMES.tool)!;
 
     const roleMap = new Map(resolvedRoles.map((r) => [r.id, r]));
@@ -119,9 +120,17 @@ export class HookService implements PluginService {
       customHooks: this.customHookRegistry,
       recoveryEngine: recoveryService?.getRecoveryEngine(),
       builtInHooks: recoveryService?.getBuiltInHookRegistry(),
-      notificationManager: notificationService?.getNotificationManager(),
+      // Notifications are delivered exactly once through the EventBus
+      // subscriptions in NotificationService. Direct-mode hosts without a bus
+      // (Pi) inject their manager themselves.
       extensionRegistry: extensionService?.getExtensionRegistry(),
       builtinConfig: recoveryService?.getBuiltinConfig(),
+      memoryStoreProvider: () => {
+        if (this.memoryStore === undefined) {
+          this.memoryStore = MemoryStore.open(dir);
+        }
+        return this.memoryStore;
+      },
       // Resolved subagent registry retained for host adapters that assemble
       // it; the turn-end pipeline no longer consumes it.
       resolvedSubagents: dispatchService.getResolvedSubagents?.() ?? undefined,
@@ -143,6 +152,8 @@ export class HookService implements PluginService {
 
   async dispose(): Promise<void> {
     try { await this.customHookRegistry?.dispose(); } catch { /* best effort */ }
+    try { this.memoryStore?.close(); } catch { /* best effort */ }
+    this.memoryStore = undefined;
   }
 
   getHandlers(): Record<string, unknown> {

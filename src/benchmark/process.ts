@@ -1,18 +1,21 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "./types.ts";
+import { parseWorkerResult } from "./process-result.ts";
+import {
+  TERMINATION_GRACE_MS,
+  createIsolatedEnvironment,
+  isOverriddenEnvironment,
+  stopProcessGroup,
+  waitForProcessGroupExit,
+} from "./process-control.ts";
 
 const startupAllowanceMs = 10_000;
-const terminationGraceMs = 500;
-const terminationConfirmationMs = 2_000;
 const maximumResultBytes = 8 * 1024 * 1024;
-const statuses = new Set(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]);
-const overriddenEnvironment = new Set(["HOME", "DSH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
-  "ROLEBOX_DATA_DIR", "ROLEBOX_CONFIG_DIR", "TMPDIR", "TEMP", "TMP", "ROLEBOX_HOT_RELOAD", "ROLEBOX_ENGINE_RECOVERY"]);
 
 export interface BenchmarkWorkerOptions {
   signal?: AbortSignal;
@@ -24,91 +27,6 @@ function failure(status: BenchmarkWorkerResult["status"], diagnostic: string, st
   return { protocolVersion: 1, status, output: "", diagnostic,
     usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
     durationMs: Date.now() - started, terminationConfirmed };
-}
-
-function groupExists(pid: number): boolean {
-  try { process.kill(-pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
-}
-
-function signalGroup(pid: number, signal: NodeJS.Signals): void {
-  try { process.kill(-pid, signal); } catch { /* Confirmation below determines whether shutdown succeeded. */ }
-}
-
-async function waitForGroupExit(pid: number, milliseconds: number): Promise<boolean> {
-  const deadline = Date.now() + milliseconds;
-  while (groupExists(pid)) {
-    if (Date.now() >= deadline) return false;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  return true;
-}
-
-async function stopGroup(pid: number): Promise<boolean> {
-  signalGroup(pid, "SIGTERM");
-  if (await waitForGroupExit(pid, terminationGraceMs)) return true;
-  signalGroup(pid, "SIGKILL");
-  return waitForGroupExit(pid, terminationConfirmationMs);
-}
-
-async function isolatedEnvironment(root: string, allowed: string[]): Promise<NodeJS.ProcessEnv> {
-  const env: NodeJS.ProcessEnv = {};
-  for (const name of ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", ...allowed]) {
-    if (process.env[name] !== undefined) env[name] = process.env[name];
-  }
-  const directories = {
-    HOME: join(root, "home"), DSH_HOME: join(root, "dsh"),
-    XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
-    XDG_CACHE_HOME: join(root, "cache"), ROLEBOX_DATA_DIR: join(root, "rolebox-data"),
-    ROLEBOX_CONFIG_DIR: join(root, "rolebox-config"), TMPDIR: join(root, "tmp"),
-  };
-  await Promise.all(Object.values(directories).map(path => mkdir(path, { recursive: true, mode: 0o700 })));
-  return { ...env, ...directories, TEMP: directories.TMPDIR, TMP: directories.TMPDIR,
-    ROLEBOX_HOT_RELOAD: "false", ROLEBOX_ENGINE_RECOVERY: "off" };
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function validCount(value: unknown): boolean {
-  return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
-}
-
-function parseResult(value: unknown, request: BenchmarkWorkerRequest): BenchmarkWorkerResult | undefined {
-  if (!isObject(value) || value.protocolVersion !== 1 || typeof value.status !== "string" ||
-    !statuses.has(value.status) || typeof value.output !== "string" || value.output.length > 4_194_304 ||
-    typeof value.durationMs !== "number" || !Number.isFinite(value.durationMs) || value.durationMs < 0 ||
-    typeof value.terminationConfirmed !== "boolean" ||
-    (value.diagnostic !== undefined && (typeof value.diagnostic !== "string" || value.diagnostic.length > 65_536))) return;
-  const usage = value.usage;
-  if (!isObject(usage) || !validCount(usage.inputTokens) || !validCount(usage.outputTokens) ||
-    (usage.costUsd !== null && (typeof usage.costUsd !== "number" || !Number.isFinite(usage.costUsd) || usage.costUsd < 0)) ||
-    (usage.source !== "host" && usage.source !== "unavailable")) return;
-  if (usage.source === "unavailable" && (usage.inputTokens !== null || usage.outputTokens !== null || usage.costUsd !== null)) return;
-  const activation = value.activation;
-  if (activation !== undefined && (!isObject(activation) || activation.roleId !== request.roleId ||
-    activation.provider !== request.provider || activation.model !== request.model ||
-    typeof activation.roleId !== "string" || activation.roleId.length > 128 || !activation.roleId ||
-    typeof activation.provider !== "string" || activation.provider.length > 4_096 || !activation.provider ||
-    typeof activation.model !== "string" || activation.model.length > 4_096 || !activation.model ||
-    typeof activation.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(activation.promptDigest))) return;
-  if (value.status === "completed" && !activation) return;
-  const runtime = value.runtime;
-  if (runtime !== undefined && (!isObject(runtime) || typeof runtime.dshVersion !== "string" ||
-    !runtime.dshVersion || runtime.dshVersion.length > 128 || typeof runtime.roleboxVersion !== "string" ||
-    !runtime.roleboxVersion || runtime.roleboxVersion.length > 128)) return;
-  return {
-    protocolVersion: 1, status: value.status as BenchmarkWorkerResult["status"], output: value.output,
-    durationMs: value.durationMs, terminationConfirmed: value.terminationConfirmed,
-    usage: { inputTokens: usage.inputTokens as number | null, outputTokens: usage.outputTokens as number | null,
-      costUsd: usage.costUsd as number | null, source: usage.source },
-    ...(activation ? { activation: { roleId: request.roleId, provider: request.provider, model: request.model,
-      promptDigest: (activation as Record<string, string>).promptDigest } } : {}),
-    ...(runtime ? { runtime: { dshVersion: (runtime as Record<string, string>).dshVersion,
-      roleboxVersion: (runtime as Record<string, string>).roleboxVersion } } : {}),
-    ...(value.diagnostic === undefined ? {} : { diagnostic: value.diagnostic }),
-  };
 }
 
 function redactEnvironmentValues(result: BenchmarkWorkerResult, values: readonly string[]): BenchmarkWorkerResult {
@@ -136,37 +54,129 @@ async function readResult(path: string, request: BenchmarkWorkerRequest): Promis
       length += bytesRead;
     }
     if (length > stat.size) return;
-    return parseResult(JSON.parse(buffer.subarray(0, length).toString("utf8")), request);
+    return parseWorkerResult(JSON.parse(buffer.subarray(0, length).toString("utf8")), request);
   } finally { await file.close(); }
 }
 
-export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
-  options: BenchmarkWorkerOptions = {}): Promise<BenchmarkWorkerResult> {
-  const started = Date.now();
-  if (options.signal?.aborted) return failure("cancelled", "The benchmark trial was cancelled before startup.", started);
+type WorkerOutcome = { code: number | null; failed: boolean };
+
+function workerPreflight(
+  request: BenchmarkWorkerRequest,
+  options: BenchmarkWorkerOptions,
+  started: number,
+): BenchmarkWorkerResult | undefined {
+  if (options.signal?.aborted) {
+    return failure("cancelled", "The benchmark trial was cancelled before startup.", started);
+  }
   if (process.platform === "win32") {
     return failure("invalid", "Benchmark process-tree termination is not supported on Windows.", started);
   }
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 - startupAllowanceMs) {
     return failure("invalid", "The benchmark execution deadline is invalid.", started);
   }
+  return undefined;
+}
+
+function createUnconfirmedSignal(): {
+  promise: Promise<WorkerOutcome>;
+  report: () => void;
+} {
+  let report = () => {};
+  const promise = new Promise<WorkerOutcome>(resolve => {
+    report = () => resolve({ code: null, failed: true });
+  });
+  return { promise, report: () => report() };
+}
+
+function collectForwardedEnvironmentValues(
+  request: BenchmarkWorkerRequest,
+  env: NodeJS.ProcessEnv,
+): string[] {
+  return [...new Set(request.host.env.filter((name) => !isOverriddenEnvironment(name))
+    .map(name => env[name]).filter((value): value is string => typeof value === "string" && value.length > 0))]
+    .sort((left, right) => right.length - left.length);
+}
+
+function workerInvocationArgs(
+  options: BenchmarkWorkerOptions,
+  env: NodeJS.ProcessEnv,
+  requestPath: string,
+  resultPath: string,
+): string[] {
+  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  const workerPath = options.workerPath ?? fileURLToPath(new URL(`./hosts/dsh-worker.${extension}`, import.meta.url));
+  const runtimeArgs = workerPath.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [];
+  if (runtimeArgs.length) env.TSX_DISABLE_CACHE = "1";
+  return [...runtimeArgs, workerPath, requestPath, resultPath];
+}
+
+function observeWorkerProcess(child: ChildProcess): Promise<WorkerOutcome> {
+  return new Promise(resolve => {
+    child.once("error", () => resolve({ code: null, failed: true }));
+    child.once("exit", (code) => resolve({ code, failed: false }));
+  });
+}
+
+async function evaluateWorkerOutcome(input: {
+  request: BenchmarkWorkerRequest;
+  resultPath: string;
+  started: number;
+  outcome: WorkerOutcome;
+  expired: boolean;
+  terminationConfirmed: boolean;
+  lingering: boolean;
+}): Promise<BenchmarkWorkerResult> {
+  if (!input.terminationConfirmed) {
+    return failure("infra_error", "The benchmark worker process group did not confirm termination.", input.started, false);
+  }
+  if (input.expired) {
+    return failure("infra_error", "The worker exceeded the outer deadline before completing initialization, execution and teardown.", input.started);
+  }
+  if (input.outcome.failed || input.outcome.code !== 0) {
+    return failure("infra_error", "The benchmark worker exited unsuccessfully.", input.started);
+  }
+  if (input.lingering) {
+    return failure("infra_error", "The benchmark worker exited with descendant processes still running.", input.started);
+  }
+  try {
+    let result = await readResult(input.resultPath, input.request) ??
+      failure("infra_error", "The benchmark worker result did not satisfy the protocol.", input.started);
+    if (!result.terminationConfirmed) {
+      result = { ...result, status: "infra_error", diagnostic: "The benchmark worker did not confirm host teardown." };
+    }
+    return result;
+  } catch {
+    return failure("infra_error", "The benchmark worker result is missing or unreadable.", input.started);
+  }
+}
+
+function cleanupControlDirectoryFailure(
+  started: number,
+  terminationConfirmed: boolean,
+): BenchmarkWorkerResult {
+  return failure("infra_error", "The benchmark control directory could not be removed.", started, terminationConfirmed);
+}
+
+export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
+  options: BenchmarkWorkerOptions = {}): Promise<BenchmarkWorkerResult> {
+  const started = Date.now();
+  const preflight = workerPreflight(request, options, started);
+  if (preflight) return preflight;
+
   let root: string | undefined;
   let child: ChildProcess | undefined;
-  let exit: Promise<{ code: number | null; failed: boolean }> | undefined;
+  let exit: Promise<WorkerOutcome> | undefined;
   let stopped: Promise<boolean> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let cancelled = false;
   let expired = false;
   let terminationConfirmed = true;
   let forwardedValues: string[] = [];
-  let reportUnconfirmed: () => void = () => {};
-  const unconfirmed = new Promise<{ code: null; failed: true }>(resolve => {
-    reportUnconfirmed = () => resolve({ code: null, failed: true });
-  });
+  const unconfirmed = createUnconfirmedSignal();
   let result = failure("infra_error", "The benchmark worker could not be started.", started);
   const stop = (): Promise<boolean> => {
-    if (child?.pid) stopped ??= stopGroup(child.pid).then(confirmed => {
-      if (!confirmed) reportUnconfirmed();
+    if (child?.pid) stopped ??= stopProcessGroup(child.pid).then(confirmed => {
+      if (!confirmed) unconfirmed.report();
       return confirmed;
     });
     return stopped ?? Promise.resolve(true);
@@ -179,49 +189,26 @@ export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
     await chmod(root, 0o700);
     const requestPath = join(root, "request.json");
     const resultPath = join(root, "result.json");
-    const env = await isolatedEnvironment(root, request.host.env);
-    forwardedValues = [...new Set(request.host.env.filter(name => !overriddenEnvironment.has(name))
-      .map(name => env[name]).filter((value): value is string => typeof value === "string" && value.length > 0))]
-      .sort((left, right) => right.length - left.length);
+    const env = await createIsolatedEnvironment(root, request.host.env);
+    forwardedValues = collectForwardedEnvironmentValues(request, env);
     await writeFile(requestPath, JSON.stringify(request), { mode: 0o600 });
     if (!cancelled) {
-      const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-      const workerPath = options.workerPath ?? fileURLToPath(new URL(`./hosts/dsh-worker.${extension}`, import.meta.url));
-      const runtimeArgs = workerPath.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [];
-      if (runtimeArgs.length) env.TSX_DISABLE_CACHE = "1";
-      child = spawn(process.execPath, [...runtimeArgs, workerPath, requestPath, resultPath], {
+      const argv = workerInvocationArgs(options, env, requestPath, resultPath);
+      child = spawn(process.execPath, argv, {
         cwd: request.workspace, env, detached: true, stdio: "ignore", shell: false,
       });
-      exit = new Promise(resolve => {
-        child!.once("error", () => resolve({ code: null, failed: true }));
-        child!.once("exit", code => resolve({ code, failed: false }));
-      });
+      exit = observeWorkerProcess(child);
       if (cancelled || options.signal?.aborted) abort();
       deadline = setTimeout(() => { expired = true; void stop(); }, request.timeoutMs + startupAllowanceMs);
-      const outcome = await Promise.race([exit, unconfirmed]);
+      const outcome = await Promise.race([exit, unconfirmed.promise]);
       clearTimeout(deadline);
       // Loader helpers may need a scheduling turn to exit after their worker.
-      const lingering = child.pid !== undefined && !await waitForGroupExit(child.pid, terminationGraceMs);
+      const lingering = child.pid !== undefined && !await waitForProcessGroupExit(child.pid, TERMINATION_GRACE_MS);
       if (lingering) await stop();
       terminationConfirmed = stopped ? await stopped : true;
-      if (!terminationConfirmed) {
-        result = failure("infra_error", "The benchmark worker process group did not confirm termination.", started, false);
-      } else if (expired) {
-        result = failure("infra_error", "The worker exceeded the outer deadline before completing initialization, execution and teardown.", started);
-      } else if (outcome.failed || outcome.code !== 0) {
-        result = failure("infra_error", "The benchmark worker exited unsuccessfully.", started);
-      } else if (lingering) {
-        result = failure("infra_error", "The benchmark worker exited with descendant processes still running.", started);
-      } else {
-        try {
-          result = await readResult(resultPath, request) ?? failure("infra_error", "The benchmark worker result did not satisfy the protocol.", started);
-          if (!result.terminationConfirmed) {
-            result = { ...result, status: "infra_error", diagnostic: "The benchmark worker did not confirm host teardown." };
-          }
-        } catch {
-          result = failure("infra_error", "The benchmark worker result is missing or unreadable.", started);
-        }
-      }
+      result = await evaluateWorkerOutcome({
+        request, resultPath, started, outcome, expired, terminationConfirmed, lingering,
+      });
     }
   } catch {
     terminationConfirmed = await stop();
@@ -232,7 +219,7 @@ export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
     if (stopped) terminationConfirmed = await stopped;
     if (root && terminationConfirmed) {
       try { await rm(root, { recursive: true, force: true }); }
-      catch { result = failure("infra_error", "The benchmark control directory could not be removed.", started, terminationConfirmed); }
+      catch { result = cleanupControlDirectoryFailure(started, terminationConfirmed); }
     }
     options.signal?.removeEventListener("abort", abort);
   }

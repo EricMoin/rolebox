@@ -14,22 +14,17 @@
  * Reading policy never creates or modifies a config file.
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { load as parseYaml } from "js-yaml";
-import { getConfigPath } from "../cli/config.ts";
 import { detectPlaywright, PLAYWRIGHT_GUIDANCE } from "../browse/availability.ts";
-import { PROJECT_CONFIG_RELATIVE_PATH } from "./computer-use-gate.ts";
+import {
+  gateFlagOf,
+  readGateSetting,
+  resolveGateInputs,
+  type ToolGateSources,
+} from "./tool-use-gate.ts";
 
 export const BROWSE_USE_CONFIG_KEY = "browseUse";
 
-export interface BrowseUseGateSources {
-  /** Explicit false vetoes enablement from any other source. */
-  hostOverride?: boolean | undefined;
-  globalConfigPath?: string | undefined;
-  projectConfigPath?: string | undefined;
-  /** Defaults to process.cwd(). */
-  workspaceDir?: string | undefined;
+export interface BrowseUseGateSources extends ToolGateSources {
   /**
    * The driver probe result. Omitted probes `playwright` from rolebox; a test
    * or host that already knows the answer passes it instead.
@@ -57,43 +52,34 @@ export interface BrowseUseGate {
 }
 
 /** Missing is distinct from disabled; any supplied non-boolean is disabled. */
-export function browseUseFlagOf(value: unknown): boolean | undefined {
-  return value === undefined ? undefined : value === true;
-}
-
-function configFlagOf(parsed: unknown): boolean | undefined {
-  if (parsed === undefined) return undefined;
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  if (!Object.hasOwn(parsed, BROWSE_USE_CONFIG_KEY)) return undefined;
-  return browseUseFlagOf((parsed as Record<string, unknown>)[BROWSE_USE_CONFIG_KEY]) ?? false;
-}
-
-function readConfigFlag(path: string, parse: (source: string) => unknown): boolean | undefined {
-  try {
-    return configFlagOf(parse(readFileSync(path, "utf-8")));
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return undefined;
-    return false;
-  }
-}
+export const browseUseFlagOf = gateFlagOf;
 
 /** Missing files/settings are absent; unreadable or malformed config is disabled. */
 export function readBrowseUseFromYamlFile(path: string): boolean | undefined {
-  return readConfigFlag(path, parseYaml);
+  return readGateSetting(path, BROWSE_USE_CONFIG_KEY, "yaml");
 }
 
 export function readBrowseUseFromJsonFile(path: string): boolean | undefined {
-  return readConfigFlag(path, JSON.parse);
+  return readGateSetting(path, BROWSE_USE_CONFIG_KEY, "json");
+}
+
+let driverProbe: BrowseUseDriver | undefined;
+
+/** Forget the cached optional-driver probe (tests or an explicit reload). */
+export function clearBrowseUseDriverCache(): void {
+  driverProbe = undefined;
 }
 
 /** Resolve the driver once, without loading it — a resolve() never evaluates. */
 function resolveDriver(driverAvailable: boolean | undefined): BrowseUseDriver {
   if (driverAvailable === false) return { available: false };
   if (driverAvailable === true) return { available: true };
+  if (driverProbe !== undefined) return driverProbe;
   const probe = detectPlaywright();
-  return probe.resolvedPath === undefined
+  driverProbe = probe.resolvedPath === undefined
     ? { available: probe.available }
     : { available: probe.available, resolvedPath: probe.resolvedPath };
+  return driverProbe;
 }
 
 function driverDetail(driver: BrowseUseDriver): string {
@@ -103,34 +89,23 @@ function driverDetail(driver: BrowseUseDriver): string {
 }
 
 export function resolveBrowseUseGate(sources: BrowseUseGateSources = {}): BrowseUseGate {
-  const host = browseUseFlagOf(sources.hostOverride);
-  const globalConfigPath = sources.globalConfigPath ?? getConfigPath();
-  const workspaceDir = sources.workspaceDir ?? process.cwd();
-  const projectConfigPath = sources.projectConfigPath ?? join(workspaceDir, PROJECT_CONFIG_RELATIVE_PATH);
-  const globalConfig = readBrowseUseFromYamlFile(globalConfigPath);
-  const projectConfig = readBrowseUseFromJsonFile(projectConfigPath);
+  const inputs = resolveGateInputs(BROWSE_USE_CONFIG_KEY, sources);
   const driver = resolveDriver(sources.driverAvailable);
-  const settings = [
-    { name: "the host plugin option", value: host },
-    { name: globalConfigPath, value: globalConfig },
-    { name: projectConfigPath, value: projectConfig },
-  ];
-  const disabledBy = settings.filter(setting => setting.value === false).map(setting => setting.name);
-  const enabledBy = settings.filter(setting => setting.value === true).map(setting => setting.name);
+  const { host, globalConfig, projectConfig, globalConfigPath, projectConfigPath } = inputs;
 
-  if (disabledBy.length > 0) {
+  if (inputs.disabledBy.length > 0) {
     return {
       enabled: false,
-      reason: `Browse use is OFF: ${disabledBy.join(", ")} sets ${BROWSE_USE_CONFIG_KEY}: false or contains an invalid setting. ` +
+      reason: `Browse use is OFF: ${inputs.disabledBy.join(", ")} sets ${BROWSE_USE_CONFIG_KEY}: false or contains an invalid setting. ` +
         "Every disabling setting must be cleared before the browse_* family can be registered.",
       host, globalConfig, projectConfig, globalConfigPath, projectConfigPath, driver,
     };
   }
 
-  if (enabledBy.length > 0) {
+  if (inputs.enabledBy.length > 0) {
     const reason = driver.available
-      ? `Browse use ENABLED by ${enabledBy.join(", ")}; ${driverDetail(driver)}.`
-      : `Browse use ENABLED by ${enabledBy.join(", ")} even though ${driverDetail(driver)}; the family is registered so ` +
+      ? `Browse use ENABLED by ${inputs.enabledBy.join(", ")}; ${driverDetail(driver)}.`
+      : `Browse use ENABLED by ${inputs.enabledBy.join(", ")} even though ${driverDetail(driver)}; the family is registered so ` +
         `browse_status reports the missing dependency. ${PLAYWRIGHT_GUIDANCE}`;
     return { enabled: true, reason, host, globalConfig, projectConfig, globalConfigPath, projectConfigPath, driver };
   }

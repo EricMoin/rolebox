@@ -1,33 +1,22 @@
 import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
-import { readFileSync, writeFileSync } from "node:fs";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
-import {
-  ensureSynced,
-  extractLanguageId,
-  fileUri,
-} from "./utils.ts";
-import { positionToOffset } from "../position.ts";
+import { prepareLspDocument, lspToolError, extractLanguageId } from "./utils.ts";
+import { resolveWorkspaceEditPath, writeTextEdits } from "./edits.ts";
 import type { TextEdit } from "../types.ts";
 
-function applyTextEdits(content: string, edits: TextEdit[]): string {
-  const sorted = [...edits].sort((a, b) => {
-    const aStart = positionToOffset(content, a.range.start);
-    const bStart = positionToOffset(content, b.range.start);
-    if (bStart !== aStart) return bStart - aStart;
-    const aEnd = positionToOffset(content, a.range.end);
-    const bEnd = positionToOffset(content, b.range.end);
-    return bEnd - aEnd;
-  });
-
-  let result = content;
-  for (const edit of sorted) {
-    const start = positionToOffset(result, edit.range.start);
-    const end = positionToOffset(result, edit.range.end);
-    result = result.slice(0, start) + edit.newText + result.slice(end);
+async function syncBestEffort(
+  filePath: string,
+  docManager: LspDocumentManager,
+  clientManager: LspClientManager,
+): Promise<void> {
+  try {
+    const languageId = extractLanguageId(filePath);
+    await docManager.sync(filePath, clientManager, languageId);
+  } catch {
+    // Best-effort sync after write.
   }
-  return result;
 }
 
 export function createLspFormatDocumentTool(
@@ -43,53 +32,37 @@ export function createLspFormatDocumentTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(
-          input.filePath,
-          docManager,
-          clientManager,
-          languageId,
+        const filePath = resolveWorkspaceEditPath(clientManager.directory, input.filePath);
+        const doc = await prepareLspDocument(
+          filePath, docManager, clientManager, "documentFormattingProvider",
+          "This language server does not support document formatting.",
         );
+        if (typeof doc === "string") return doc;
 
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.documentFormattingProvider) {
-          return "This language server does not support document formatting.";
-        }
-
-        const uri = fileUri(input.filePath);
-        const originalContent = readFileSync(input.filePath, "utf-8");
-
+        const originalContent = docManager.getContent(doc.uri);
+        if (originalContent === undefined) throw new Error("Formatted document is not synchronized");
         const edits = await clientManager.request<TextEdit[]>(
           "textDocument/formatting",
           {
-            textDocument: { uri },
+            textDocument: { uri: doc.uri },
             options: { tabSize: 2, insertSpaces: true },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!edits || edits.length === 0) {
           return "No formatting changes needed — the document is already formatted.";
         }
 
-        const newContent = applyTextEdits(originalContent, edits);
-        writeFileSync(input.filePath, newContent, "utf-8");
+        const [applied] = await writeTextEdits(clientManager.directory, [{
+          filePath,
+          edits,
+          baseline: originalContent,
+        }]);
+        await syncBestEffort(filePath, docManager, clientManager);
 
-        try {
-          await ensureSynced(
-            input.filePath,
-            docManager,
-            clientManager,
-            languageId,
-          );
-        } catch {
-          // Best-effort sync after write
-        }
-
-        // Count changed lines
-        const origLines = originalContent.split("\n");
-        const newLines = newContent.split("\n");
+        const origLines = applied.before.split("\n");
+        const newLines = applied.after.split("\n");
         let changedLines = 0;
         const maxLen = Math.max(origLines.length, newLines.length);
         for (let i = 0; i < maxLen; i++) {
@@ -99,12 +72,12 @@ export function createLspFormatDocumentTool(
         return [
           "## Format Complete",
           "",
-          `File: ${input.filePath}`,
+          `File: ${filePath}`,
           `Lines changed: ${changedLines}`,
           `Total edits: ${edits.length}`,
         ].join("\n");
-      } catch (err: any) {
-        return `Error formatting document: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "formatting document");
       }
     },
   });
@@ -143,70 +116,52 @@ export function createLspFormatRangeTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(
-          input.filePath,
-          docManager,
-          clientManager,
-          languageId,
+        const filePath = resolveWorkspaceEditPath(clientManager.directory, input.filePath);
+        const doc = await prepareLspDocument(
+          filePath, docManager, clientManager, "documentRangeFormattingProvider",
+          "This language server does not support range formatting, but supports full document formatting. Use lsp_format_document instead.",
         );
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.documentRangeFormattingProvider) {
-          const docCaps = caps?.documentFormattingProvider;
-          if (docCaps) {
-            return "This language server does not support range formatting, but supports full document formatting. Use lsp_format_document instead.";
+        if (typeof doc === "string") {
+          if (!clientManager.getServerCapabilities(extractLanguageId(filePath))?.documentFormattingProvider) {
+            return "This language server does not support formatting.";
           }
-          return "This language server does not support formatting.";
+          return doc;
         }
 
-        const uri = fileUri(input.filePath);
-        const originalContent = readFileSync(input.filePath, "utf-8");
-
+        const originalContent = docManager.getContent(doc.uri);
+        if (originalContent === undefined) throw new Error("Formatted document is not synchronized");
         const edits = await clientManager.request<TextEdit[]>(
           "textDocument/rangeFormatting",
           {
-            textDocument: { uri },
+            textDocument: { uri: doc.uri },
             range: {
               start: { line: input.startLine, character: input.startChar },
               end: { line: input.endLine, character: input.endChar },
             },
             options: { tabSize: 2, insertSpaces: true },
           },
-          languageId,
+          doc.languageId,
         );
 
         if (!edits || edits.length === 0) {
           return "No formatting changes needed for the specified range.";
         }
 
-        const newContent = applyTextEdits(originalContent, edits);
-        writeFileSync(input.filePath, newContent, "utf-8");
+        const [applied] = await writeTextEdits(clientManager.directory, [{
+          filePath,
+          edits,
+          baseline: originalContent,
+        }]);
+        await syncBestEffort(filePath, docManager, clientManager);
 
-        try {
-          await ensureSynced(
-            input.filePath,
-            docManager,
-            clientManager,
-            languageId,
-          );
-        } catch {
-          // Best-effort sync
-        }
-
-        // Extract the formatted range content for preview
-        const newLines = newContent.split("\n");
-        const rangeLines = newLines.slice(
-          input.startLine,
-          input.endLine + 1,
-        );
+        const newLines = applied.after.split("\n");
+        const rangeLines = newLines.slice(input.startLine, input.endLine + 1);
         const rangeContent = rangeLines.join("\n");
 
         return [
           "## Range Format Complete",
           "",
-          `File: ${input.filePath}`,
+          `File: ${filePath}`,
           `Range: L${input.startLine}:${input.startChar}-L${input.endLine}:${input.endChar}`,
           `Edits applied: ${edits.length}`,
           "",
@@ -215,8 +170,8 @@ export function createLspFormatRangeTool(
           rangeContent,
           "```",
         ].join("\n");
-      } catch (err: any) {
-        return `Error formatting range: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "formatting range");
       }
     },
   });

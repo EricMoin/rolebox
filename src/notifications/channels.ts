@@ -38,8 +38,17 @@ const customChannelFactories = new Map<
 export function registerChannelFactory(
   kind: string,
   factory: (config: Record<string, unknown>) => Promise<NotificationChannel | null>,
-): void {
+): () => void {
+  const previous = customChannelFactories.get(kind);
   customChannelFactories.set(kind, factory);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (customChannelFactories.get(kind) !== factory) return;
+    if (previous) customChannelFactories.set(kind, previous);
+    else customChannelFactories.delete(kind);
+  };
 }
 
 // ── Factory ─────────────────────────────────────────────────────────

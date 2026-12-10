@@ -47,7 +47,7 @@ import { createChannel, createChannels } from "../../src/notifications/channels.
 import type { NotificationChannel } from "../../src/notifications/channels.ts";
 
 // ── Channel Resolver ──────────────────────────────────────────────
-import { resolveChannels } from "../../src/notifications/channel-resolver.ts";
+import { channelCacheKey, resolveChannels } from "../../src/notifications/channel-resolver.ts";
 
 // ── Manager ───────────────────────────────────────────────────────
 import { NotificationManager } from "../../src/notifications/manager.ts";
@@ -287,7 +287,7 @@ describe("NotificationManager – focused", () => {
       idleDelayMs: 100,
     });
 
-    mgr.reloadConfig(newConfig, new Map());
+    await mgr.reloadConfig(newConfig, new Map());
 
     cfg = mgr.getConfigForSession("ses_cfg");
     expect(cfg.enabled).toBe(false);
@@ -732,7 +732,8 @@ describe("resolveChannels – focused", () => {
   it("returns cached channels on cache hit", async () => {
     const cache = new Map<string, any>();
     const mockChannels = [{ kind: "log", send: async () => {}, dispose: async () => {} }];
-    cache.set("key1", mockChannels);
+    const key = channelCacheKey("key1", []);
+    cache.set(key, mockChannels);
 
     const result = await resolveChannels(cache, "key1", []);
     expect(result).toBe(mockChannels); // same reference
@@ -744,7 +745,8 @@ describe("resolveChannels – focused", () => {
     const pendingPromise = new Promise<any[]>((resolve) => {
       resolvePromise = resolve;
     });
-    cache.set("concurrent", pendingPromise);
+    const key = channelCacheKey("concurrent", []);
+    cache.set(key, pendingPromise);
 
     // Caller gets the pending promise
     const resultPromise = resolveChannels(cache, "concurrent", []);
@@ -756,7 +758,7 @@ describe("resolveChannels – focused", () => {
     const result = await resultPromise;
     expect(result).toBe(channels);
     // Cache still holds the promise (resolveChannels only replaces on its own creation path)
-    expect(cache.get("concurrent")).toBe(pendingPromise);
+    expect(cache.get(key)).toBe(pendingPromise);
   });
 
   it("creates channels on cache miss and caches them", async () => {
@@ -770,7 +772,7 @@ describe("resolveChannels – focused", () => {
     expect(result[0]!.kind).toBe(NOTIFICATION_CHANNEL_KINDS.Log);
 
     // Verify cached
-    expect(cache.get("fresh")).toBe(result);
+    expect(cache.get(channelCacheKey("fresh", configs))).toBe(result);
   });
 
   it("returns empty array when channels cannot be created (cache NOT cleared)", async () => {
@@ -783,7 +785,7 @@ describe("resolveChannels – focused", () => {
     // createChannels uses Promise.allSettled + filters nulls — never rejects
     expect(result).toEqual([]);
     // Cache entry is kept (empty channels were 'created')
-    expect(cache.has("unknown_kind")).toBe(true);
+    expect(cache.has(channelCacheKey("unknown_kind", configs))).toBe(true);
   });
 
   it("creation failure with mixed valid/invalid configs returns only valid channels", async () => {

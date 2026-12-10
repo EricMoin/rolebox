@@ -851,6 +851,12 @@ describe("discoverRoles", () => {
           "dispatch:",
           "  backgroundStaleTimeoutMs: 600000",
           "  syncPromptTimeoutMs: 300000",
+          "  maxInputTokensPerRequest: 1000",
+          "  maxOutputTokensPerRequest: 2000",
+          "  maxCostPerRequest: 0.25",
+          "  maxInputTokensPerSession: 500",
+          "  maxCostPerSession: 0.1",
+          "  budgetSampleIntervalMs: 1000",
         ].join("\n"),
       );
 
@@ -861,6 +867,14 @@ describe("discoverRoles", () => {
       expect(config.dispatch).toBeDefined();
       expect(config.dispatch!.backgroundStaleTimeoutMs).toBe(600000);
       expect(config.dispatch!.syncPromptTimeoutMs).toBe(300000);
+      expect(config.dispatch).toMatchObject({
+        maxInputTokensPerRequest: 1000,
+        maxOutputTokensPerRequest: 2000,
+        maxCostPerRequest: 0.25,
+        maxInputTokensPerSession: 500,
+        maxCostPerSession: 0.1,
+        budgetSampleIntervalMs: 1000,
+      });
       expect(capturedLogs.length).toBe(0);
     });
 
@@ -1397,5 +1411,46 @@ describe("discoverRoles with inheritance", () => {
     const config = roles.get("parent")!;
     expect(config.subagents).toBeDefined();
     expect(config.subagents![0].permission).toEqual({ allow: ["Bash"] });
+  });
+});
+
+describe("skill name validation", () => {
+  it("filters unsafe/non-string skill names for roles and subagents", async () => {
+    await writeRoleYaml("skill-security", JSON.stringify({
+      name: "Skill Security",
+      prompt: "Check names",
+      skills: ["good-skill", "../escape", "bad/name", 42],
+      opencode_skills: "not-an-array",
+      subagents: [{
+        name: "Child",
+        prompt: "Help",
+        skills: ["child-ok", "x/../../escape"],
+      }],
+    }));
+    const role = (await discoverRoles(tmpDir)).get("skill-security");
+    expect(role).toBeDefined();
+    expect(role!.skills).toEqual(["good-skill"]);
+    expect(role).not.toHaveProperty("opencode_skills");
+    expect(role!.subagents![0].skills).toEqual(["child-ok"]);
+    expect(capturedLogs.flat().some((m) => String(m).includes("ignoring invalid"))).toBe(true);
+    expect(capturedLogs.flat().some((m) => String(m).includes("must be an array"))).toBe(true);
+  });
+
+  it("validates nested inline subagent skills too", async () => {
+    await writeRoleYaml("nested-skills", JSON.stringify({
+      name: "Nested",
+      prompt: "Root",
+      skills: ["ok"],
+      subagents: [{
+        name: "Parent Child",
+        prompt: "Child",
+        subagents: [{ name: "Grandchild", prompt: "Deep", skills: ["ok-deep", "../bad"] }],
+      }],
+    }));
+    const role = (await discoverRoles(tmpDir)).get("nested-skills");
+    expect(role?.skills).toEqual(["ok"]);
+    const child = role!.subagents![0];
+    expect(child.skills).toBeUndefined();
+    expect(child.subagents![0].skills).toEqual(["ok-deep"]);
   });
 });

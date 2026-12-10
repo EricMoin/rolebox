@@ -21,6 +21,8 @@ import type { Logger, ILogObj } from "../logger.ts";
 import { validateRoleId } from "./role-loader.ts";
 import { parseMemoryConfig } from "../memory/config.ts";
 import { roleToolPreloadField } from "./tool-preload.ts";
+import { parseToolsField } from "./tools-field.ts";
+import { splitSkillNames } from "../utils/skill-name.ts";
 
 let log: Logger<ILogObj> = createSubLogger("role-loader");
 
@@ -99,11 +101,30 @@ async function resolveSubagentEntry(
 
 // ── Field builders ─────────────────────────────────────────────────────
 
+function parseSkillField(raw: unknown, context: string, field: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = splitSkillNames(raw);
+  if (parsed.malformed) {
+    log.warn(`${context}: "${field}" must be an array of skill names — field ignored`);
+    return undefined;
+  }
+  if (parsed.rejected.length > 0) {
+    log.warn(`${context}: ignoring invalid ${field} entries`, {
+      rejected: parsed.rejected.map((value) => String(value)),
+    });
+  }
+  return parsed.names;
+}
+
 function buildSubAgentFields(
   entry: Record<string, unknown>,
   resolvedPrompt: string,
 ): Omit<SubAgentConfig, "subagents"> {
   const memory = parseMemoryConfig(entry.memory);
+  const context = `subagent "${String(entry.name)}"`;
+  const tools = parseToolsField(entry.tools, `Subagent "${String(entry.name)}"`, message => log.warn(message));
+  const skills = parseSkillField(entry.skills, context, "skills");
+  const opencodeSkills = parseSkillField(entry.opencode_skills, context, "opencode_skills");
   return {
     name: entry.name as string,
     description: (entry.description as string) ?? "",
@@ -125,16 +146,10 @@ function buildSubAgentFields(
     typeof entry.permission === "object"
       ? { permission: entry.permission as SubAgentConfig["permission"] }
       : {}),
-    ...(entry.tools != null && typeof entry.tools === "object"
-      ? { tools: entry.tools as Record<string, boolean> }
-      : {}),
+    ...(tools === undefined ? {} : { tools }),
     ...roleToolPreloadField(entry.tool_preload, entry.name as string, message => log.warn(message)),
-    ...(Array.isArray(entry.skills)
-      ? { skills: entry.skills as string[] }
-      : {}),
-    ...(Array.isArray(entry.opencode_skills)
-      ? { opencode_skills: entry.opencode_skills as string[] }
-      : {}),
+    ...(skills !== undefined ? { skills } : {}),
+    ...(opencodeSkills !== undefined ? { opencode_skills: opencodeSkills } : {}),
     ...(Array.isArray(entry.functions)
       ? { functions: entry.functions as string[] }
       : {}),

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { functionRuntime } from "../../src/function/runtime-state.ts";
 import type { ResolvedFunction } from "../../src/types.ts";
+import { ArtifactStore } from "../../src/function/artifact-store.ts";
 
 function makeFn(overrides: Partial<ResolvedFunction> = {}): ResolvedFunction {
   return {
@@ -227,5 +228,26 @@ describe("runActivateObserve", () => {
     });
 
     expect(result).toEqual([]);
+  });
+});
+
+describe("runMessageObserve condition dependencies", () => {
+  it("evaluates artifact_exists against a real workspace artifact store", () => {
+    const fn = makeFn({
+      name: "artifact-check",
+      observe: [{
+        on: "message",
+        when: "artifact_exists(plan)",
+        inject: "plan is ready",
+      }],
+    });
+    functionRuntime.init("test-sid", "artifact-check", 1);
+    new ArtifactStore(workspaceDir).write("test-sid", "plan", "content");
+    const result = runMessageObserve({
+      sessionID: "test-sid",
+      activeFns: [fn],
+      workspaceDir,
+    });
+    expect(result).toEqual(["plan is ready"]);
   });
 });

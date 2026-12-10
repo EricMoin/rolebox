@@ -13,6 +13,7 @@ function hasCapabilityFlag(mod: Record<string, unknown>): boolean {
 
 export class ConditionExtensionPoint implements ExtensionPoint {
   readonly name = "conditions";
+  private disposers: Array<() => void> = [];
 
   async load(entries: ExtensionEntry[], roleDir: string): Promise<void> {
     for (const entry of entries) {
@@ -27,13 +28,13 @@ export class ConditionExtensionPoint implements ExtensionPoint {
             const cap = wrapConditionCapability(env);
             return conditionMod.handler!(arg, cap as unknown as CondEnv);
           };
-          registerCondition(entry.name, wrappedHandler);
+          this.disposers.push(registerCondition(entry.name, wrappedHandler));
           log.debug("Registered custom condition with capability wrapping", {
             name: entry.name,
           });
         } else {
           // Legacy: pass raw CondEnv (backward compat)
-          registerCondition(entry.name, conditionMod.handler);
+          this.disposers.push(registerCondition(entry.name, conditionMod.handler));
           log.debug("Registered custom condition (legacy)", {
             name: entry.name,
           });
@@ -46,5 +47,9 @@ export class ConditionExtensionPoint implements ExtensionPoint {
         });
       }
     }
+  }
+
+  async dispose(): Promise<void> {
+    for (const dispose of this.disposers.splice(0).reverse()) dispose();
   }
 }

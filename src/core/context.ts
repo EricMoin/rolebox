@@ -5,6 +5,7 @@ import type { PlatformCapabilities } from "../platform/capabilities.ts";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
 import type { IAgentRegistrar } from "../platform/ports/agent-registrar.ts";
 import type { CanonicalEvent, CanonicalToolDef } from "../platform/types.ts";
+import type { StartupHealth } from "../recovery/startup-check.ts";
 
 /**
  * Context passed to every PluginService's init() method.
@@ -55,6 +56,8 @@ export interface PluginContext {
    * and agent-file sync is skipped (see HotReloadService).
    */
   agentRegistrar?: IAgentRegistrar;
+  /** Health result of the process-startup state check run by PluginCore. */
+  startupHealth?: StartupHealth;
   /** Platform capabilities for feature detection and graceful degradation.
    * Always present: the composition layer resolves the entry's explicit
    * declaration (or its platformId) BEFORE constructing the context, so an

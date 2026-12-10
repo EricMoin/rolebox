@@ -15,7 +15,7 @@ interface FileShape {
 export class FunctionRuntimeStore {
   private directory: string;
   private dirHash: string;
-  private _lock: Promise<void> = Promise.resolve();
+  private _lock: Promise<boolean> = Promise.resolve(true);
 
   constructor(directory: string) {
     this.directory = directory;
@@ -34,7 +34,7 @@ export class FunctionRuntimeStore {
     return JSON.stringify({ version: 1, sessions } satisfies FileShape, null, 2);
   }
 
-  async save(states: Map<string, Map<string, FnState>>): Promise<void> {
+  async save(states: Map<string, Map<string, FnState>>): Promise<boolean> {
     this._lock = this._lock.then(
       () => this._doSave(states),
       () => this._doSave(states),
@@ -42,16 +42,24 @@ export class FunctionRuntimeStore {
     return this._lock;
   }
 
-  private async _doSave(states: Map<string, Map<string, FnState>>): Promise<void> {
+  private async _doSave(states: Map<string, Map<string, FnState>>): Promise<boolean> {
     try {
       await atomicWrite(this.statePath(), this.toFile(states));
-    } catch (err) { log.warn("FunctionRuntimeStore._doSave failed", err); }
+      return true;
+    } catch (err) {
+      log.warn("FunctionRuntimeStore._doSave failed", err);
+      return false;
+    }
   }
 
-  saveSync(states: Map<string, Map<string, FnState>>): void {
+  saveSync(states: Map<string, Map<string, FnState>>): boolean {
     try {
       atomicWriteSync(this.statePath(), this.toFile(states));
-    } catch (err) { log.warn("FunctionRuntimeStore.saveSync failed", err); }
+      return true;
+    } catch (err) {
+      log.warn("FunctionRuntimeStore.saveSync failed", err);
+      return false;
+    }
   }
 
   load(): Map<string, Map<string, FnState>> | null {

@@ -3,9 +3,8 @@ import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import {
-  ensureSynced,
-  extractLanguageId,
-  fileUri,
+  prepareLspDocument,
+  lspToolError,
   formatRange,
   formatSymbolKind,
 } from "./utils.ts";
@@ -16,7 +15,8 @@ import type {
   TypeHierarchyItem,
 } from "../types.ts";
 
-const hierarchyItemSchema = z.any().describe("Call/Type hierarchy item (JSON object from prepare response)");
+const hierarchyItemSchema = z.record(z.string(), z.unknown())
+  .describe("Call/Type hierarchy item (JSON object from prepare response)");
 
 function formatCallHierarchyItem(item: CallHierarchyItem, indent: string = ""): string {
   const kind = formatSymbolKind(item.kind);
@@ -46,16 +46,12 @@ export function createLspPrepareCallHierarchyTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.callHierarchyProvider) {
-          return "This language server does not support call hierarchy.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "callHierarchyProvider", "This language server does not support call hierarchy.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const result = await clientManager.request<CallHierarchyItem | CallHierarchyItem[]>(
           "textDocument/prepareCallHierarchy",
@@ -77,8 +73,8 @@ export function createLspPrepareCallHierarchyTool(
 
         const formatted = items.map((item) => formatCallHierarchyItem(item)).join("\n\n");
         return `## Call Hierarchy — ${items.length} item(s)\n\n${formatted}`;
-      } catch (err: any) {
-        return `Error preparing call hierarchy: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "preparing call hierarchy");
       }
     },
   });
@@ -124,8 +120,8 @@ export function createLspIncomingCallsTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving incoming calls: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving incoming calls");
       }
     },
   });
@@ -171,8 +167,8 @@ export function createLspOutgoingCallsTool(
         }
 
         return lines.join("\n");
-      } catch (err: any) {
-        return `Error retrieving outgoing calls: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving outgoing calls");
       }
     },
   });
@@ -193,16 +189,12 @@ export function createLspTypeHierarchySupertypesTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.typeHierarchyProvider) {
-          return "This language server does not support type hierarchy.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "typeHierarchyProvider", "This language server does not support type hierarchy.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const prepared = await clientManager.request<TypeHierarchyItem | TypeHierarchyItem[]>(
           "textDocument/prepareTypeHierarchy",
@@ -236,8 +228,8 @@ export function createLspTypeHierarchySupertypesTool(
           .map((item) => formatTypeHierarchyItem(item))
           .join("\n\n");
         return `## Supertypes (${result.length})\n\n${formatted}`;
-      } catch (err: any) {
-        return `Error retrieving supertypes: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving supertypes");
       }
     },
   });
@@ -258,16 +250,12 @@ export function createLspTypeHierarchySubtypesTool(
     },
     async execute(input) {
       try {
-        const languageId = extractLanguageId(input.filePath);
-
-        await ensureSynced(input.filePath, docManager, clientManager, languageId);
-
-        const caps = clientManager.getServerCapabilities(languageId);
-        if (!caps || !caps.typeHierarchyProvider) {
-          return "This language server does not support type hierarchy.";
-        }
-
-        const uri = fileUri(input.filePath);
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "typeHierarchyProvider", "This language server does not support type hierarchy.",
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
 
         const prepared = await clientManager.request<TypeHierarchyItem | TypeHierarchyItem[]>(
           "textDocument/prepareTypeHierarchy",
@@ -300,8 +288,8 @@ export function createLspTypeHierarchySubtypesTool(
           .map((item) => formatTypeHierarchyItem(item))
           .join("\n\n");
         return `## Subtypes (${result.length})\n\n${formatted}`;
-      } catch (err: any) {
-        return `Error retrieving subtypes: ${err.message ?? String(err)}`;
+      } catch (err) {
+        return lspToolError(err, "retrieving subtypes");
       }
     },
   });

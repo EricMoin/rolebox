@@ -97,7 +97,7 @@
 // once, through the reader's own {@link resolveLogSource}, and never a guess
 // (Stage 3a's lesson: the printed location must be the read location).
 
-import { DEFAULT_LOG_QUERY_LIMIT, readLogRecords, resolveLogSource, type LogQuery, type LogSource } from "./read.ts";
+import { DEFAULT_LOG_QUERY_LIMIT, readLogRecordsInternal, readLogRecordsRangeInternal, resolveLogSource, type LogQuery, type LogSource } from "./read.ts";
 import type { LogRecord } from "./types.ts";
 
 /**
@@ -226,8 +226,15 @@ function parseCursor(cursor: unknown): LogViewCursor | undefined {
  * both depend on that).
  */
 function formatCursor(cursor: LogViewCursor): string {
-  const whole = Math.floor(cursor.time);
-  const fraction = Math.round((cursor.time - whole) * 10 ** CURSOR_FRACTION_DIGITS);
+  let whole = Math.floor(cursor.time);
+  let fraction = Math.round((cursor.time - whole) * 10 ** CURSOR_FRACTION_DIGITS);
+  // Rounding a sub-millisecond value can carry into the next millisecond;
+  // without this the cursor would spell four fraction digits and stop matching
+  // CURSOR_PATTERN, silently resetting the next read.
+  if (fraction >= 10 ** CURSOR_FRACTION_DIGITS) {
+    whole += 1;
+    fraction = 0;
+  }
   const seconds = String(whole).padStart(CURSOR_SECONDS_DIGITS, "0");
   const stamp = `${seconds}.${String(fraction).padStart(CURSOR_FRACTION_DIGITS, "0")}`;
   return `${stamp}${CURSOR_SEPARATOR}${cursor.occurrence}`;
@@ -244,10 +251,6 @@ function formatCursor(cursor: LogViewCursor): string {
  * arrives later is not distinguishable from a delivered one, and re-delivering
  * the group would be a repeat.
  */
-function afterCursor(records: readonly LogRecord[], cursor: LogViewCursor): LogRecord[] {
-  return records.filter((record) => record.time > cursor.time);
-}
-
 /**
  * The watermark for a window: the position just past the newest record the
  * window contains, spelled as that timestamp plus how many records carry it.
@@ -276,98 +279,6 @@ function lastRecord(records: readonly LogRecord[]): LogRecord | undefined {
     if (newest === undefined || record.time >= newest.time) newest = record;
   }
   return newest;
-}
-
-/**
- * The newest window of a run, with the watermark that continues from it.
- *
- * THE WATERMARK NAMES A WHOLE TIMESTAMP GROUP, and the window never SPLITS the
- * group its edge falls in. The `limit`-th newest record of the run is the EDGE,
- * its timestamp decides where the run is cut, and the window is the whole group
- * at that timestamp — `records.filter(time >= edgeTime)` — so the group is
- * delivered in one piece and the next call can resume with a plain `time >`
- * test. A cursor that landed inside a group could not be resumed exactly (the
- * records behind it look exactly like the records ahead of it).
- *
- * `descending` says which END of the array that edge sits at, because `records`
- * is already in the caller's order: the reader answers `asc` oldest-first and
- * `desc` newest-first (read.ts), so the newest records are the TAIL under `asc`
- * and the HEAD under `desc`. This is the one place a first paint differs between
- * the two orders; the same `time >= edgeTime` filter is right for both, because
- * it always selects from the edge's whole group up to the newest end of the run.
- *
- * A window therefore holds AT LEAST `limit` records and can hold more when a
- * burst shares one millisecond: returning the whole newest group is what keeps
- * the cursor exact, and the caller can see the real size in `records`. A limit
- * of 0 means "no records at all", the one case where a caller asked for none.
- *
- * `fallbackTime` is the watermark to keep when there is no record to name (an
- * empty run, an empty window): a watermark is a position the caller has SEEN, so
- * it must never move to a rank that was not delivered.
- */
-function boundedWindow(
-  records: readonly LogRecord[],
-  limit: number,
-  descending: boolean,
-  fallbackTime: number,
-): { records: LogRecord[]; cursor: LogViewCursor; truncated: boolean } {
-  if (limit <= 0) return { records: [], cursor: { time: fallbackTime, occurrence: 0 }, truncated: records.length > 0 };
-  if (records.length <= limit) {
-    const whole = [...records];
-    return { records: whole, cursor: cursorAfter(whole, fallbackTime), truncated: false };
-  }
-  // The `limit`-th newest record of the run: the tail under `asc`, the head
-  // under `desc`.
-  const edge = descending ? records[limit - 1] : records[records.length - limit];
-  const edgeTime = edge?.time ?? fallbackTime;
-  const window = records.filter((record) => record.time >= edgeTime);
-  return { records: window, cursor: cursorAfter(window, fallbackTime), truncated: window.length < records.length };
-}
-
-/**
- * The window a POLL answers with: the OLDEST `limit` records of the pending run,
- * completed to the whole timestamp group at the walking edge. The run's own order
- * decides how that chunk READS — oldest-first under `asc`, newest-first under
- * `desc` — but not WHICH records it holds.
- *
- * OLDEST IN BOTH ORDERS, and that is forced by the cursor rather than chosen by
- * it: the watermark only ever moves FORWARD in time, so a window that took the
- * NEWEST `limit` records of the pending run would push the watermark past
- * everything between the previous cursor and that window, and those records
- * could never be delivered again — a gap. Taking the oldest chunk is what keeps
- * the no-gap promise. `desc` therefore does not make the walk go backwards: it
- * lists every window newest-first while the windows themselves still arrive in
- * write order. The concatenation of a `desc` walk is thus the record set of one
- * full `desc` read in the same chunking, never the single descending sequence;
- * only the `asc` walk concatenates into one full read in the reader's own order
- * (the module comment states exactly that, and nothing stronger).
- *
- * Either way the window's edge is completed to its whole timestamp group, so the
- * watermark it returns is a boundary the next call can compare against with
- * `time >`; the group straddling the cap is delivered whole, and the window can
- * hold a few more than `limit` records — exactly as {@link boundedWindow}
- * documents for the first paint.
- */
-function pollWindow(
-  records: readonly LogRecord[],
-  limit: number,
-  descending: boolean,
-  fallbackTime: number,
-): { records: LogRecord[]; cursor: LogViewCursor; truncated: boolean } {
-  if (limit <= 0) return { records: [], cursor: { time: fallbackTime, occurrence: 0 }, truncated: records.length > 0 };
-  if (records.length <= limit) {
-    const whole = [...records];
-    return { records: whole, cursor: cursorAfter(whole, fallbackTime), truncated: false };
-  }
-  // The run is sorted in the reader's `order`, so the walking edge is the
-  // `limit`-th record from the front under `asc` and from the back under `desc`.
-  // The window ENDS at that record — it keeps everything up to and including the
-  // edge record's whole timestamp group, so the group is delivered in one piece
-  // and the next poll starts strictly after it.
-  const edge = descending ? records[records.length - limit] : records[limit - 1];
-  const edgeTime = edge?.time ?? fallbackTime;
-  const window = records.filter((record) => record.time <= edgeTime);
-  return { records: window, cursor: cursorAfter(window, fallbackTime), truncated: window.length < records.length };
 }
 
 /** True when the query asks for the reader's descending order. */
@@ -452,44 +363,87 @@ export function readLogView(options?: LogViewQuery): LogViewResult {
   // location the read used and not a second, possibly different resolution.
   const source = resolveLogSource(query);
   const cursor = parseCursor(query.cursor);
+  const limit = resolveWindowLimit(query.limit);
+  const descending = isDescending(query);
   try {
-    // The window is a SLICE of the whole matching stream, so the reader must not
-    // cap it: an unbounded limit is how a caller asks for the stream itself.
-    const all = readLogRecords({ ...query, limit: Number.MAX_SAFE_INTEGER });
-    const limit = resolveWindowLimit(query.limit);
     if (cursor === undefined) {
-      const window = boundedWindow(all.records, limit, isDescending(query), firstPaintWatermark(query));
+      const fallbackTime = firstPaintWatermark(query);
+      if (limit <= 0) {
+        const empty = readLogRecordsInternal({ ...query, limit: 0 });
+        return {
+          records: [], cursor: formatCursor({ time: fallbackTime, occurrence: 0 }),
+          source, truncated: empty.matched > 0, skippedLines: empty.skippedLines,
+        };
+      }
+      // Newest `limit` records only; the edge timestamp's whole group is then
+      // fetched explicitly so the reader never materialises the older history.
+      const newest = readLogRecordsInternal({ ...query, order: "desc", limit });
+      if (newest.matched <= limit) {
+        const records = descending ? newest.records : [...newest.records].reverse();
+        return {
+          records,
+          cursor: formatCursor(cursorAfter(records, fallbackTime)),
+          source,
+          truncated: false,
+          skippedLines: newest.skippedLines,
+        };
+      }
+      const edgeTime = newest.records[limit - 1]?.time ?? fallbackTime;
+      const since = typeof query.since === "number" && Number.isFinite(query.since)
+        ? Math.max(query.since, edgeTime)
+        : edgeTime;
+      const window = readLogRecordsRangeInternal({
+        ...query, since, order: query.order,
+      });
       return {
         records: window.records,
-        cursor: formatCursor(window.cursor),
+        cursor: formatCursor(cursorAfter(window.records, fallbackTime)),
         source,
-        truncated: window.truncated,
-        skippedLines: all.skippedLines,
+        truncated: window.records.length < newest.matched,
+        skippedLines: window.skippedLines,
       };
     }
 
-    // WITH A CURSOR THE ANSWER WALKS FORWARD: the window is the records just
-    // after the watermark, so a viewer that keeps polling moves through the
-    // stream in order and the cursor only ever advances past records it was just
-    // given (see pollWindow for how `order` picks the end of a longer run).
-    const pending = afterCursor(all.records, cursor);
-    const window = pollWindow(pending, limit, isDescending(query), cursor.time);
-    // AN EMPTY ANSWER DOES NOT MOVE THE CURSOR. There is no newly delivered
-    // record to name, and a watermark is a position the caller HAS SEEN: moving
-    // it to "T with nothing delivered" would claim a position that was never
-    // shown, and the next record at T would then look like one already seen.
+    // WITH A CURSOR THE ANSWER WALKS FORWARD: the window is the oldest records
+    // after the watermark, completed to the edge timestamp's whole group.
+    const oldest = readLogRecordsInternal({ ...query, order: "asc", limit }, cursor.time);
+    if (limit <= 0) {
+      return {
+        records: [], cursor: formatCursor(cursor), source,
+        truncated: oldest.matched > 0, skippedLines: oldest.skippedLines,
+      };
+    }
+    if (oldest.matched <= limit) {
+      const records = descending ? [...oldest.records].reverse() : oldest.records;
+      // AN EMPTY ANSWER DOES NOT MOVE THE CURSOR.
+      const advanced = records.length === 0 ? null : cursorAfter(records, cursor.time);
+      return {
+        records,
+        cursor: formatCursor(advanced ?? cursor),
+        source,
+        truncated: false,
+        skippedLines: oldest.skippedLines,
+      };
+    }
+    const edgeTime = oldest.records[limit - 1]?.time ?? cursor.time;
+    const until = typeof query.until === "number" && Number.isFinite(query.until)
+      ? Math.min(query.until, edgeTime)
+      : edgeTime;
+    const window = readLogRecordsRangeInternal({
+      ...query, until, order: query.order,
+    }, cursor.time);
     const advanced = window.records.length === 0 ? null : cursorAfter(window.records, cursor.time);
     return {
       records: window.records,
       cursor: formatCursor(advanced ?? cursor),
       source,
-      truncated: window.truncated,
-      skippedLines: all.skippedLines,
+      truncated: window.records.length < oldest.matched,
+      skippedLines: window.skippedLines,
     };
   } catch {
     // Reading is a view of files other processes own: a failure degrades to an
-    // empty answer the caller can keep polling, never to an exception. The
-    // cursor the caller sent comes back unchanged, so a retry loses nothing.
+    // empty answer the caller can keep polling, never to an exception.
+    // The cursor the caller sent comes back unchanged, so a retry loses nothing.
     return {
       records: [],
       cursor: formatCursor(cursor ?? { time: firstPaintWatermark(query), occurrence: 0 }),

@@ -96,132 +96,160 @@ function isHashMismatchError(err: unknown): err is { mismatches: HashMismatch[];
   );
 }
 
-async function processSingleFile(
+type RawEdit = {
+  op?: "replace" | "append" | "prepend";
+  pos?: string;
+  end?: string;
+  lines?: string | string[] | null;
+};
+
+interface AppliedEditResult {
+  content: string;
+  noopEdits: number;
+  deduplicatedEdits: number;
+  correctionsApplied?: Array<{ old: string; new: string }>;
+}
+
+type EditApplication =
+  | { ok: true; result: AppliedEditResult }
+  | { ok: false; error: string };
+
+function fileFailure(
   filePath: string,
-  rawEdits: Array<{
-    op?: "replace" | "append" | "prepend";
-    pos?: string;
-    end?: string;
-    lines?: string | string[] | null;
-  }>,
-  expectedVersion: string,
-  providedHashWidth?: number,
-): Promise<ProcessedFileResult> {
-  let raw: string;
-  let fileExisted = true;
+  existed: boolean,
+  version: string,
+  error: string,
+): ProcessedFileResult {
+  return {
+    filePath, existed, version, diff: "", additions: 0, deletions: 0, reanchored: "",
+    error,
+  };
+}
+
+type SourceLoad =
+  | { ok: true; raw: string; existed: boolean }
+  | { ok: false; result: ProcessedFileResult };
+
+async function loadEditSource(filePath: string, rawEdits: RawEdit[]): Promise<SourceLoad> {
   try {
-    raw = await readFile(filePath, "utf-8");
+    const raw = await readFile(filePath, "utf-8");
+    return { ok: true, raw, existed: true };
   } catch (err: unknown) {
     if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT") {
-      fileExisted = false;
       const normalizedEdits = normalizeEdits(rawEdits);
       const refs = collectLineRefs(normalizedEdits);
       if (refs.length > 0) {
         return {
-          filePath, existed: fileExisted, version: "", diff: "", additions: 0, deletions: 0, reanchored: "",
-          error: `File not found: ${filePath}. Cannot apply anchor-based edits to a non-existent file. Use anchorless append/prepend to create a new file.`,
+          ok: false,
+          result: fileFailure(
+            filePath, false, "",
+            `File not found: ${filePath}. Cannot apply anchor-based edits to a non-existent file. Use anchorless append/prepend to create a new file.`,
+          ),
         };
       }
-      raw = "";
-    } else {
-      return {
-        filePath, existed: fileExisted, version: "", diff: "", additions: 0, deletions: 0, reanchored: "",
-        error: `Error reading file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
-      };
+      return { ok: true, raw: "", existed: false };
     }
-  }
-
-  const envelope = canonicalizeFileText(raw);
-  const canonicalContent = envelope.content;
-  const actualVersion = computeFileVersion(canonicalContent);
-
-  if (fileExisted) {
-    try {
-      validateVersion(expectedVersion, actualVersion);
-    } catch {
-      return {
-        filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-        error: `File version mismatch for ${filePath}: expected ${expectedVersion}, got ${actualVersion}. Re-read the file with hashline_read to get the current version.`,
-      };
-    }
-  }
-
-  // Line count must come from the SAME shared line model as hashline_read
-  // (splitLines strips a single trailing "\n"). Otherwise a file with exactly
-  // SMALL_FILE_THRESHOLD lines that ends in "\n" would report 1001 lines here
-  // (split("\n").length) vs 1000 in read — escalating hashWidth and making the
-  // read-returned anchors permanently unvalidatable.
-  const oldLines = splitLines(canonicalContent);
-  const lineCount = oldLines.length;
-  const hashWidth = hashWidthForLineCount(lineCount);
-
-  // Validate per-file hashWidth if provided
-  if (providedHashWidth !== undefined && providedHashWidth !== hashWidth) {
     return {
-      filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-      error: `hashWidth mismatch for ${filePath}: expected ${providedHashWidth} from read output, computed ${hashWidth} from file`,
+      ok: false,
+      result: fileFailure(
+        filePath, true, "",
+        `Error reading file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      ),
     };
   }
+}
 
-  const normalizedEdits = normalizeEdits(rawEdits);
+function checkVersion(
+  filePath: string,
+  existed: boolean,
+  expectedVersion: string,
+  actualVersion: string,
+): ProcessedFileResult | undefined {
+  if (!existed) return undefined;
+  try {
+    validateVersion(expectedVersion, actualVersion);
+    return undefined;
+  } catch {
+    return fileFailure(
+      filePath, existed, actualVersion,
+      `File version mismatch for ${filePath}: expected ${expectedVersion}, got ${actualVersion}. Re-read the file with hashline_read to get the current version.`,
+    );
+  }
+}
 
-  let resultContent: string;
-  let correctionsApplied: Array<{old: string; new: string}> | undefined;
-  let noopEditCount = 0;
-  let dedupEditCount = 0;
-
+function applyEditsWithRecovery(
+  oldLines: string[],
+  normalizedEdits: EditOp[],
+  hashWidth: number,
+): EditApplication {
   try {
     const editResult = applyEditsToLinesWithReport(oldLines, normalizedEdits, hashWidth);
-    resultContent = editResult.content;
-    noopEditCount = editResult.noopEdits;
-    dedupEditCount = editResult.deduplicatedEdits;
+    return {
+      ok: true,
+      result: {
+        content: editResult.content,
+        noopEdits: editResult.noopEdits,
+        deduplicatedEdits: editResult.deduplicatedEdits,
+      },
+    };
   } catch (err: unknown) {
-    if (isHashMismatchError(err)) {
-      let corrections: Map<string, string> | null;
-      try {
-        corrections = detectUniformOffset(err.mismatches, err.fileLines, hashWidth);
-      } catch (caught: unknown) {
-        if (caught instanceof AmbiguousAnchorError) {
-          // Ambiguity is a per-file failure, not a batch abort. Return it in
-          // the same shape as the other per-file error results so it renders
-          // under "Failed files:" with the standard "Error:" header. The
-          // message already starts with the ambiguity detail and ends with the
-          // hashline_read re-read guidance.
-          return {
-            filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-            error: caught.message,
-          };
-        }
-        throw caught;
+    if (!isHashMismatchError(err)) throw err;
+    let corrections: Map<string, string> | null;
+    try {
+      corrections = detectUniformOffset(err.mismatches, err.fileLines, hashWidth);
+    } catch (caught: unknown) {
+      if (caught instanceof AmbiguousAnchorError) {
+        // Ambiguity is a per-file failure, not a batch abort. Return it in
+        // the same shape as the other per-file error results so it renders
+        // under "Failed files:" with the standard "Error:" header. The
+        // message already starts with the ambiguity detail and ends with the
+        // hashline_read re-read guidance.
+        return { ok: false, error: caught.message };
       }
-      if (corrections && corrections.size > 0) {
-        correctionsApplied = Array.from(corrections.entries()).map(([oldRef, newRef]) => ({ old: oldRef, new: newRef }));
-        const correctedEdits = remapEditAnchors(normalizedEdits, corrections);
-        try {
-          const editResult = applyEditsToLinesWithReport(oldLines, correctedEdits, hashWidth);
-          resultContent = editResult.content;
-          noopEditCount = editResult.noopEdits;
-          dedupEditCount = editResult.deduplicatedEdits;
-        } catch (retryErr: unknown) {
-          if (isHashMismatchError(retryErr)) {
-            return {
-              filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-              error: buildHashMismatchErrorDetail(retryErr.mismatches, retryErr.fileLines, hashWidth),
-            };
-          }
-          throw retryErr;
-        }
-      } else {
+      throw caught;
+    }
+    if (!corrections || corrections.size === 0) {
+      return {
+        ok: false,
+        error: buildHashMismatchErrorDetail(err.mismatches, err.fileLines, hashWidth),
+      };
+    }
+    const correctionsApplied = Array.from(corrections.entries()).map(([oldRef, newRef]) => ({ old: oldRef, new: newRef }));
+    const correctedEdits = remapEditAnchors(normalizedEdits, corrections);
+    try {
+      const editResult = applyEditsToLinesWithReport(oldLines, correctedEdits, hashWidth);
+      return {
+        ok: true,
+        result: {
+          content: editResult.content,
+          noopEdits: editResult.noopEdits,
+          deduplicatedEdits: editResult.deduplicatedEdits,
+          correctionsApplied,
+        },
+      };
+    } catch (retryErr: unknown) {
+      if (isHashMismatchError(retryErr)) {
         return {
-          filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-          error: buildHashMismatchErrorDetail(err.mismatches, err.fileLines, hashWidth),
+          ok: false,
+          error: buildHashMismatchErrorDetail(retryErr.mismatches, retryErr.fileLines, hashWidth),
         };
       }
-    } else {
-      throw err;
+      throw retryErr;
     }
   }
+}
 
+function finalizeProcessedFile(
+  filePath: string,
+  existed: boolean,
+  actualVersion: string,
+  raw: string,
+  canonicalContent: string,
+  oldLines: string[],
+  envelope: ReturnType<typeof canonicalizeFileText>,
+  applied: AppliedEditResult,
+): ProcessedFileResult {
+  const { content: resultContent, correctionsApplied, noopEdits, deduplicatedEdits } = applied;
   // D12: the result's trailing-newline state is BOOLEAN, not a count.
   // restoreFileText (hash.ts:188-202) re-applies each ORIGINAL line's per-line
   // terminator, so the only thing needed here is to terminate the LAST logical
@@ -235,9 +263,11 @@ async function processSingleFile(
 
   if (finalContent === canonicalContent) {
     return {
-      filePath, existed: fileExisted, version: actualVersion, diff: "", additions: 0, deletions: 0, reanchored: "",
-      correctionsApplied, noopEdits: noopEditCount, deduplicatedEdits: dedupEditCount,
-      error: `No changes were made to ${filePath}. The resulting content is identical to the original. Re-read the file and provide different edit content.`,
+      ...fileFailure(
+        filePath, existed, actualVersion,
+        `No changes were made to ${filePath}. The resulting content is identical to the original. Re-read the file and provide different edit content.`,
+      ),
+      correctionsApplied, noopEdits, deduplicatedEdits,
     };
   }
 
@@ -254,7 +284,7 @@ async function processSingleFile(
   // D6c fix: reanchored anchors must be computed with the POST-EDIT width.
   // A fresh hashline_read of the written file derives its hashWidth from the
   // new line count (hashline-read.ts:73). When an edit crosses a width
-  // threshold (e.g. 999 → 1002 lines escalates width 2 → 3), reanchoring with
+  // threshold (e.g., 999 → 1002 lines escalates width 2 → 3), reanchoring with
   // the PRE-EDIT width yields anchors that can never match a fresh read. Same
   // width band → no-op; crossed band → reanchored anchors match width-upgraded
   // fresh reads exactly. splitLines is the shared line model (hashline-read
@@ -272,10 +302,195 @@ async function processSingleFile(
     .join("\n");
 
   return {
-    filePath, existed: fileExisted, version: newVersion, diff, additions, deletions, reanchored: reanchoredStr, content: finalContent,
-    correctionsApplied, noopEdits: noopEditCount, deduplicatedEdits: dedupEditCount,
-    verifiedSnapshot: fileExisted ? { raw, version: actualVersion } : undefined,
+    filePath, existed, version: newVersion, diff, additions, deletions, reanchored: reanchoredStr, content: finalContent,
+    correctionsApplied, noopEdits, deduplicatedEdits,
+    verifiedSnapshot: existed ? { raw, version: actualVersion } : undefined,
   };
+}
+
+async function processSingleFile(
+  filePath: string,
+  rawEdits: RawEdit[],
+  expectedVersion: string,
+  providedHashWidth?: number,
+): Promise<ProcessedFileResult> {
+  const source = await loadEditSource(filePath, rawEdits);
+  if (!source.ok) return source.result;
+  const { raw, existed } = source;
+
+  const envelope = canonicalizeFileText(raw);
+  const canonicalContent = envelope.content;
+  const actualVersion = computeFileVersion(canonicalContent);
+
+  const versionFailure = checkVersion(filePath, existed, expectedVersion, actualVersion);
+  if (versionFailure) return versionFailure;
+
+  // Line count must come from the SAME shared line model as hashline_read
+  // (splitLines strips a single trailing "\n"). Otherwise a file with exactly
+  // SMALL_FILE_THRESHOLD lines that ends in "\n" would report 1001 lines here
+  // (split("\n").length) vs 1000 in read — escalating hashWidth and making the
+  // read-returned anchors permanently unvalidatable.
+  const oldLines = splitLines(canonicalContent);
+  const hashWidth = hashWidthForLineCount(oldLines.length);
+
+  // Validate per-file hashWidth if provided
+  if (providedHashWidth !== undefined && providedHashWidth !== hashWidth) {
+    return fileFailure(
+      filePath, existed, actualVersion,
+      `hashWidth mismatch for ${filePath}: expected ${providedHashWidth} from read output, computed ${hashWidth} from file`,
+    );
+  }
+
+  const normalizedEdits = normalizeEdits(rawEdits);
+  const applied = applyEditsWithRecovery(oldLines, normalizedEdits, hashWidth);
+  if (!applied.ok) return fileFailure(filePath, existed, actualVersion, applied.error);
+  return finalizeProcessedFile(filePath, existed, actualVersion, raw, canonicalContent, oldLines, envelope, applied.result);
+}
+
+function duplicatePathError(files: Array<{ filePath: string }>): string | undefined {
+  // ── Duplicate-path rejection ──
+  // Must happen BEFORE any read, write, or lock acquisition (zero side
+  // effects). Two entries for the same path in one batch would validate
+  // independently and then silently overwrite each other during the write
+  // phase. Uses the same normalized key as the lock, so platform-appropriate
+  // case aliases are rejected too.
+  const seen = new Map<string, string>();
+  const duplicates: string[] = [];
+  for (const file of files) {
+    const key = normalizeLockKey(file.filePath);
+    const first = seen.get(key);
+    if (first !== undefined) {
+      duplicates.push(`"${file.filePath}" (duplicate of "${first}")`);
+    } else {
+      seen.set(key, file.filePath);
+    }
+  }
+  if (duplicates.length === 0) return undefined;
+  return "Error: Duplicate filePath in edit batch: " +
+    duplicates.join(", ") +
+    ". Merge the edits for each file into a single entry, then retry.";
+}
+
+function formatBatchFailure(results: ProcessedFileResult[]): string | undefined {
+  const errors = results.filter((r) => r.error);
+  if (errors.length === 0) return undefined;
+  const output: string[] = ["Error: Edit failed for some files."];
+  const successes = results.filter((r) => !r.error);
+  if (successes.length > 0) {
+    output.push("");
+    output.push("Succeeded files:");
+    for (const s of successes) {
+      output.push(`  ${s.filePath}`);
+    }
+  }
+  output.push("");
+  output.push("Failed files:");
+  for (const err of errors) {
+    output.push(`  ${err.filePath}: ${err.error}`);
+  }
+  return output.join("\n");
+}
+
+async function verifyPrewrite(
+  files: HashlineEditInputFile[],
+  results: ProcessedFileResult[],
+): Promise<string | undefined> {
+  // ── Pre-write revalidation (best-effort CAS) ──
+  // Re-read every file and confirm it still matches the version observed during
+  // the read phase (for to-be-created files: still absent). Any conflict fails
+  // the whole batch before a single byte is written, preserving the existing
+  // zero-write-on-validation-failure semantics.
+  const conflicts: string[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const baseline = results[i].existed ? files[i].version : null;
+    const conflict = await verifyFileUnchanged(files[i].filePath, baseline, results[i].verifiedSnapshot);
+    if (conflict !== null) conflicts.push(conflict);
+  }
+  if (conflicts.length === 0) return undefined;
+  return [
+    "Error: Edit failed: files changed while the edit was being computed. No files were written.",
+    "",
+    ...conflicts,
+    "",
+    "Re-read each file with hashline_read to get fresh versions and anchors, then retry.",
+  ].join("\n");
+}
+
+function formatWriteFailure(err: unknown, writes: Array<{ filePath: string; content: string }>): string {
+  // D4/D1/D5 fix: always use the "Error:" prefix (every other failure path
+  // does) while KEEPING the "Write failed" substring and the underlying errno
+  // text. For a batch (BatchWriteError), append honest file accounting: which
+  // file failed, whether any bytes landed, what was written before the failure,
+  // and what was not written. In-place single-file writes are non-atomic, so a
+  // plain error (atomicWriteFile path) makes NO zero-write claim.
+  const causeText = err instanceof Error ? err.message : String(err);
+  const lines = [`Error: Write failed: file system error (${causeText}).`];
+  if (err instanceof BatchWriteError) {
+    lines.push(`Failed file: ${err.failed}.`);
+    if (err.written.length === 0) {
+      lines.push("No files were written.");
+    } else {
+      lines.push(`Files written before the failure: ${err.written.join(", ")}.`);
+    }
+    const writtenSet = new Set(err.written);
+    const notWritten = writes
+      .map((w) => w.filePath)
+      .filter((fp) => fp !== err.failed && !writtenSet.has(fp));
+    lines.push(`Files not written: ${notWritten.join(", ")}`);
+  } else {
+    lines.push(`Failed file: ${writes[0].filePath}.`);
+  }
+  return lines.join("\n");
+}
+
+async function writeProcessedFiles(writes: Array<{ filePath: string; content: string }>): Promise<string | undefined> {
+  try {
+    if (writes.length === 1) {
+      await atomicWriteFile(writes[0].filePath, writes[0].content);
+    } else {
+      await atomicWriteBatch(writes);
+    }
+    return undefined;
+  } catch (err) {
+    return formatWriteFailure(err, writes);
+  }
+}
+
+function formatSuccessOutput(results: ProcessedFileResult[]): string {
+  const output: string[] = [];
+  output.push(`version: ${results[0].version}`);
+  output.push("files:");
+
+  for (const result of results) {
+    output.push(`  filePath: ${result.filePath}`);
+    output.push(`  version: ${result.version}`);
+    output.push(`  diff: |`);
+    const diffLines = result.diff.split("\n");
+    for (const line of diffLines) {
+      output.push(`    ${line}`);
+    }
+    output.push(`  additions: ${result.additions}`);
+    output.push(`  deletions: ${result.deletions}`);
+    if (result.reanchored) {
+      output.push(`  reanchored:`);
+      output.push(result.reanchored);
+    }
+    if (result.correctionsApplied && result.correctionsApplied.length > 0) {
+      output.push(`  corrections_applied:`);
+      for (const c of result.correctionsApplied) {
+        output.push(`    ${c.old} -> ${c.new}`);
+      }
+    }
+    if (result.noopEdits && result.noopEdits > 0) {
+      output.push(`  noop_edits: ${result.noopEdits}`);
+    }
+    if (result.deduplicatedEdits && result.deduplicatedEdits > 0) {
+      output.push(`  deduplicated_edits: ${result.deduplicatedEdits}`);
+    }
+    output.push("");
+  }
+
+  return output.join("\n");
 }
 
 export function createHashlineEditTool(hooks: HashlineEditToolHooks = {}) {
@@ -346,30 +561,8 @@ export function createHashlineEditTool(hooks: HashlineEditToolHooks = {}) {
         filePath: resolveHashlinePath(file.filePath, context),
       }));
 
-      // ── Duplicate-path rejection ──
-      // Must happen BEFORE any read, write, or lock acquisition (zero side
-      // effects). Two entries for the same path in one batch would validate
-      // independently and then silently overwrite each other during the write
-      // phase. Uses the same normalized key as the lock, so platform-appropriate
-      // case aliases are rejected too.
-      const seen = new Map<string, string>();
-      const duplicates: string[] = [];
-      for (const file of files) {
-        const key = normalizeLockKey(file.filePath);
-        const first = seen.get(key);
-        if (first !== undefined) {
-          duplicates.push(`"${file.filePath}" (duplicate of "${first}")`);
-        } else {
-          seen.set(key, file.filePath);
-        }
-      }
-      if (duplicates.length > 0) {
-        return (
-          "Error: Duplicate filePath in edit batch: " +
-          duplicates.join(", ") +
-          ". Merge the edits for each file into a single entry, then retry."
-        );
-      }
+      const duplicateError = duplicatePathError(files);
+      if (duplicateError) return duplicateError;
 
       // ── Locked critical section ──
       // One lock per distinct path, acquired in globally sorted key order
@@ -382,131 +575,26 @@ export function createHashlineEditTool(hooks: HashlineEditToolHooks = {}) {
           files.map((f) => f.filePath),
           async (): Promise<string> => {
             const results: ProcessedFileResult[] = [];
-
             for (const file of files) {
-              const result = await processSingleFile(file.filePath, file.edits, file.version, file.hashWidth);
-              results.push(result);
+              results.push(await processSingleFile(file.filePath, file.edits, file.version, file.hashWidth));
             }
 
-            const errors = results.filter((r) => r.error);
-            if (errors.length > 0) {
-              const output: string[] = ["Error: Edit failed for some files."];
-              const successes = results.filter((r) => !r.error);
-              if (successes.length > 0) {
-                output.push("");
-                output.push("Succeeded files:");
-                for (const s of successes) {
-                  output.push(`  ${s.filePath}`);
-                }
-              }
-              output.push("");
-              output.push("Failed files:");
-              for (const err of errors) {
-                output.push(`  ${err.filePath}: ${err.error}`);
-              }
-              return output.join("\n");
-            }
+            const batchFailure = formatBatchFailure(results);
+            if (batchFailure) return batchFailure;
 
-            const writes: Array<{ filePath: string; content: string }> = [];
-            for (let i = 0; i < files.length; i++) {
-              writes.push({ filePath: files[i].filePath, content: results[i].content! });
-            }
+            const writes = files.map((file, index) => ({ filePath: file.filePath, content: results[index].content! }));
 
             // Internal test-only seam: after edit computation, before the
             // pre-write recheck. Default: no behavior.
             await hooks.beforeWrite?.({ files, writes });
 
-            // ── Pre-write revalidation (best-effort CAS) ──
-            // Re-read every file and confirm it still matches the version
-            // observed during the read phase (for to-be-created files: still
-            // absent). Any conflict fails the whole batch before a single byte
-            // is written, preserving the existing zero-write-on-validation-
-            // failure semantics.
-            const conflicts: string[] = [];
-            for (let i = 0; i < files.length; i++) {
-              const baseline = results[i].existed ? files[i].version : null;
-              const conflict = await verifyFileUnchanged(files[i].filePath, baseline, results[i].verifiedSnapshot);
-              if (conflict !== null) conflicts.push(conflict);
-            }
-            if (conflicts.length > 0) {
-              const lines = [
-                "Error: Edit failed: files changed while the edit was being computed. No files were written.",
-                "",
-                ...conflicts,
-                "",
-                "Re-read each file with hashline_read to get fresh versions and anchors, then retry.",
-              ];
-              return lines.join("\n");
-            }
+            const revalidationFailure = await verifyPrewrite(files, results);
+            if (revalidationFailure) return revalidationFailure;
 
-            try {
-              if (writes.length === 1) {
-                await atomicWriteFile(writes[0].filePath, writes[0].content);
-              } else {
-                await atomicWriteBatch(writes);
-              }
-            } catch (err) {
-              // D4/D1/D5 fix: always use the "Error:" prefix (every other
-              // failure path does) while KEEPING the "Write failed" substring
-              // and the underlying errno text. For a batch (BatchWriteError),
-              // append honest file accounting: which file failed, whether any
-              // bytes landed, what was written before the failure, and what was
-              // not written. In-place single-file writes are non-atomic, so a
-              // plain error (atomicWriteFile path) makes NO zero-write claim.
-              const causeText = err instanceof Error ? err.message : String(err);
-              const lines = [`Error: Write failed: file system error (${causeText}).`];
-              if (err instanceof BatchWriteError) {
-                lines.push(`Failed file: ${err.failed}.`);
-                if (err.written.length === 0) {
-                  lines.push("No files were written.");
-                } else {
-                  lines.push(`Files written before the failure: ${err.written.join(", ")}.`);
-                }
-                const writtenSet = new Set(err.written);
-                const notWritten = writes
-                  .map((w) => w.filePath)
-                  .filter((fp) => fp !== err.failed && !writtenSet.has(fp));
-                lines.push(`Files not written: ${notWritten.join(", ")}`);
-              } else {
-                lines.push(`Failed file: ${writes[0].filePath}.`);
-              }
-              return lines.join("\n");
-            }
+            const writeFailure = await writeProcessedFiles(writes);
+            if (writeFailure) return writeFailure;
 
-            const output: string[] = [];
-            output.push(`version: ${results[0].version}`);
-            output.push("files:");
-
-            for (const result of results) {
-              output.push(`  filePath: ${result.filePath}`);
-              output.push(`  version: ${result.version}`);
-              output.push(`  diff: |`);
-              const diffLines = result.diff.split("\n");
-              for (const line of diffLines) {
-                output.push(`    ${line}`);
-              }
-              output.push(`  additions: ${result.additions}`);
-              output.push(`  deletions: ${result.deletions}`);
-              if (result.reanchored) {
-                output.push(`  reanchored:`);
-                output.push(result.reanchored);
-              }
-              if (result.correctionsApplied && result.correctionsApplied.length > 0) {
-                output.push(`  corrections_applied:`);
-                for (const c of result.correctionsApplied) {
-                  output.push(`    ${c.old} -> ${c.new}`);
-                }
-              }
-              if (result.noopEdits && result.noopEdits > 0) {
-                output.push(`  noop_edits: ${result.noopEdits}`);
-              }
-              if (result.deduplicatedEdits && result.deduplicatedEdits > 0) {
-                output.push(`  deduplicated_edits: ${result.deduplicatedEdits}`);
-              }
-              output.push("");
-            }
-
-            return output.join("\n");
+            return formatSuccessOutput(results);
           },
         );
       } catch (err) {

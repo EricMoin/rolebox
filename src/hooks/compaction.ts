@@ -21,7 +21,7 @@ const MAX_CONTEXT_CHARS = 2000;
  * sections — never crashes compaction.
  */
 export async function handleCompacting(
-  _input: { sessionID: string },
+  input: { sessionID: string },
   output: { context: string[]; prompt?: string },
   dir: string,
 ): Promise<void> {
@@ -29,7 +29,7 @@ export async function handleCompacting(
 
   let state;
   try {
-    state = readRuntimeState(dir);
+    state = readRuntimeState(dir, { sessionID: input.sessionID });
   } catch (err) {
     log.warn("Failed to read runtime state for compaction", err);
     return;

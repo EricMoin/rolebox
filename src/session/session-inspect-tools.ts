@@ -34,13 +34,21 @@ export function createSessionReadTool(client: ISessionClient) {
 
       if (!session) return `Session not found: ${input.session_id}`;
 
-      let messages = await client.messages(input.session_id, { directory: dir, limit: input.limit });
-      if (messages.length === 0) {
+      // Read the full transcript: `ISessionClient.messages({limit})` is a
+      // tail window, which cannot express the chronological offset/limit page
+      // this tool exposes.
+      const transcript = await client.messages(input.session_id, { directory: dir });
+      if (transcript.length === 0) {
         return `Session "${session.title}" (${shortId(session.id)}) has no messages.`;
       }
 
       const offset = input.offset ?? 0;
-      if (offset > 0) messages = messages.slice(offset);
+      const messages = input.limit === undefined
+        ? transcript.slice(offset)
+        : transcript.slice(offset, offset + input.limit);
+      if (messages.length === 0) {
+        return `Session "${session.title}" (${shortId(session.id)}) has no messages in the requested range.`;
+      }
 
       const header = [
         `Session: ${session.title}`,

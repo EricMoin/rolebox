@@ -365,6 +365,39 @@ describe("handleEvent — session.error", () => {
 
     expect(handleSessionError).not.toHaveBeenCalled();
   });
+
+  it("fails a non-terminal loop session once with a structured fallback message", async () => {
+    const failSession = vi.fn(() => Promise.resolve());
+    const getLoopState = vi.fn(() => ({ phase: "running" }));
+    const deps = minimalDeps({
+      dispatchManager: { handleSessionError: vi.fn(() => Promise.resolve()) } as any,
+      loopManager: {
+        isLoopSession: vi.fn(() => true),
+        getLoopState,
+        failSession,
+      } as any,
+    });
+
+    await handleEvent(makeEvent("session.error", { sessionID: "sess-1", error: { code: "boom" } }), makeState(), deps);
+
+    expect(failSession).toHaveBeenCalledWith("sess-1", "Session error");
+  });
+
+  it("does not fail a loop session that already reached a terminal phase", async () => {
+    const failSession = vi.fn(() => Promise.resolve());
+    const deps = minimalDeps({
+      dispatchManager: { handleSessionError: vi.fn(() => Promise.resolve()) } as any,
+      loopManager: {
+        isLoopSession: vi.fn(() => true),
+        getLoopState: vi.fn(() => ({ phase: "complete" })),
+        failSession,
+      } as any,
+    });
+
+    await handleEvent(makeEvent("session.error", { sessionID: "sess-1", error: "late" }), makeState(), deps);
+
+    expect(failSession).not.toHaveBeenCalled();
+  });
 });
 
 describe("handleEvent — session.deleted", () => {
@@ -468,5 +501,79 @@ describe("handleEvent — registration/unregister pattern", () => {
     // After phase
     expect(builtInRunHooks.mock.calls[1][0]).toBe("event");
     expect(builtInRunHooks.mock.calls[1][1]).toBe("after");
+  });
+});
+
+describe("handleEvent — session.deleted cleanup", () => {
+  it("drops hook, function session and runtime state for the deleted session only", async () => {
+    const state = makeState();
+    const sid = "delete-me";
+    const other = "keep-me";
+    for (const id of [sid, other]) {
+      state.pendingCorrections.set(id, "correction");
+      state.userMessagedSessions.add(id);
+      state.sessionAgentRegistry.set(id, "agent");
+      state.autoActivatedSessions.add(id);
+      functionSessionState.activate(id, ["plan"]);
+      functionRuntime.init(id, "plan", 1);
+    }
+    const handleSessionDeleted = vi.fn(() => Promise.resolve());
+    const deps = minimalDeps({ dispatchManager: { handleSessionDeleted } as any });
+    try {
+      await handleEvent(
+        makeEvent("session.deleted", { info: { id: sid } }),
+        state,
+        deps,
+      );
+      expect(handleSessionDeleted).toHaveBeenCalledWith(sid);
+      expect(state.pendingCorrections.has(sid)).toBe(false);
+      expect(state.userMessagedSessions.has(sid)).toBe(false);
+      expect(state.sessionAgentRegistry.has(sid)).toBe(false);
+      expect(state.autoActivatedSessions.has(sid)).toBe(false);
+      expect(functionSessionState.getActive(sid).size).toBe(0);
+      expect(functionRuntime.get(sid, "plan")).toBeUndefined();
+
+      expect(state.pendingCorrections.has(other)).toBe(true);
+      expect(state.sessionAgentRegistry.get(other)).toBe("agent");
+      expect(functionSessionState.isActive(other, "plan")).toBe(true);
+      expect(functionRuntime.get(other, "plan")).toBeDefined();
+    } finally {
+      functionSessionState.clear(sid);
+      functionSessionState.clear(other);
+      functionRuntime.clearSession(sid);
+      functionRuntime.clearSession(other);
+    }
+  });
+});
+
+describe("handleEvent — notification delivery ownership", () => {
+  it("does not call the notification manager for lifecycle events", async () => {
+    const manager = {
+      scheduleIdle: vi.fn(),
+      handleSessionError: vi.fn(),
+      handleSessionDeleted: vi.fn(),
+      handleMessageUpdated: vi.fn(),
+      handleChatMessage: vi.fn(),
+    };
+    const deps = minimalDeps({
+      notificationManager: manager as any,
+      dispatchManager: {
+        handleSessionIdle: vi.fn(),
+        handleSessionStatus: vi.fn(),
+        handleSessionError: vi.fn(() => Promise.resolve()),
+        handleSessionDeleted: vi.fn(() => Promise.resolve()),
+        handleMessageUpdated: vi.fn(),
+        isSyncSession: vi.fn(() => true),
+        getInflightCount: vi.fn(() => 0),
+      } as any,
+    });
+    await handleEvent(makeEvent("session.idle", { sessionID: "s1" }), makeState(), deps);
+    await handleEvent(makeEvent("session.error", { sessionID: "s1" }), makeState(), deps);
+    await handleEvent(makeEvent("session.deleted", { info: { id: "s1" } }), makeState(), deps);
+    await handleEvent(makeEvent("message.updated", { info: { sessionID: "s1" } }), makeState(), deps);
+    expect(manager.scheduleIdle).not.toHaveBeenCalled();
+    expect(manager.handleSessionError).not.toHaveBeenCalled();
+    expect(manager.handleSessionDeleted).not.toHaveBeenCalled();
+    expect(manager.handleMessageUpdated).not.toHaveBeenCalled();
   });
 });

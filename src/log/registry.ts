@@ -739,17 +739,16 @@ export const LOG_EVENTS = {
   // ── loop/coordinator — the loop coordinator ───────────────────────────────
 
   /**
-   * The sweeper found an advancing lock held past its timeout and released it.
-   * WARNING because the critical section that lock guarded was ABANDONED (an
-   * exception escaped it without reaching its finally): the loop proceeds
-   * again, and the age is how long that window was lost.
+   * The sweeper found an advancing lock held past its diagnostic timeout.
+   * WARNING because a critical section is unusually long; the lock remains
+   * owned by its holder (age alone never permits stealing it).
    * Scope: `sessionId` (the loop whose lock it was). Fields: `acquiredAgeMs`.
    * Caller: src/loop/coordinator.ts (_sweepStaleLocks).
    */
   "coordinator.stale-advancing-lock": {
     level: "warn",
     channel: "loop/coordinator",
-    message: "a stale advancing lock was swept, so the loop's abandoned critical section no longer blocks it",
+    message: "an advancing lock was held longer than the diagnostic age threshold (ownership retained; not stolen)",
   },
 
   /**

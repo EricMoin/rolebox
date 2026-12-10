@@ -278,6 +278,19 @@ export interface RecoveryStrategy {
  * Unlike custom hooks (which load an external module), built-in hooks are
  * defined entirely in TypeScript and registered at startup.
  */
+
+/**
+ * Minimal structural engine surface used by built-in recovery hooks.
+ * Defined once here so hook factories cannot drift from each other.
+ */
+export interface RecoveryEngineLike {
+  recover(
+    sessionID: string,
+    error: unknown,
+    category?: string,
+  ): Promise<{ recovered: boolean; message?: string }>;
+}
+
 export interface BuiltInHookDefinition {
   /** Unique hook name (matches the config key in hooks.builtin) */
   name: string;

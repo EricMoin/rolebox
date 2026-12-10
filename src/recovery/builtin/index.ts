@@ -8,13 +8,13 @@ export { createWriteExistingFileGuardHook } from "./write-existing-file-guard.ts
 export { createBashFileReadGuardHook } from "./bash-file-read-guard.ts";
 export { createWebFetchRedirectGuardHook } from "./webfetch-redirect-guard.ts";
 
-export type { RecoveryEngineLike as SessionErrorRecoveryEngine } from "./session-error-recovery.ts";
-export type { RecoveryEngineLike as EditErrorRecoveryEngine } from "./edit-error-recovery.ts";
-export type { RecoveryEngineLike as JsonErrorRecoveryEngine } from "./json-error-recovery.ts";
-export type { RecoveryEngineLike as ContextWindowRecoveryEngine } from "./context-window-monitor.ts";
-export type { RecoveryEngineLike as EmptyResponseRecoveryEngine } from "./empty-response-detector.ts";
+export type { RecoveryEngineLike as SessionErrorRecoveryEngine } from "../types.ts";
+export type { RecoveryEngineLike as EditErrorRecoveryEngine } from "../types.ts";
+export type { RecoveryEngineLike as JsonErrorRecoveryEngine } from "../types.ts";
+export type { RecoveryEngineLike as ContextWindowRecoveryEngine } from "../types.ts";
+export type { RecoveryEngineLike as EmptyResponseRecoveryEngine } from "../types.ts";
 
-import type { BuiltInHookDefinition } from "../types.ts";
+import type { RecoveryEngineLike } from "../types.ts";
 import type { BuiltInHookRegistry } from "./registry.ts";
 import { createSessionErrorRecoveryHook } from "./session-error-recovery.ts";
 import { createEditErrorRecoveryHook } from "./edit-error-recovery.ts";
@@ -31,13 +31,7 @@ import { createWebFetchRedirectGuardHook } from "./webfetch-redirect-guard.ts";
  * The caller provides an object with a `recover()` method. Hooks
  * that do not need the engine are registered without it.
  */
-export interface BuiltinHooksEngineLike {
-  recover(
-    sessionID: string,
-    error: unknown,
-    category?: string,
-  ): Promise<{ recovered: boolean; message?: string }>;
-}
+export type BuiltinHooksEngineLike = RecoveryEngineLike;
 
 /**
  * Register all 9 builtin recovery hooks into the given registry.

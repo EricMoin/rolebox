@@ -44,14 +44,73 @@ const runSchema = z.object({
   }).strict()).max(20_000),
 }).strict();
 
-export function parseBenchmarkRunRecord(value: unknown): BenchmarkRunRecord {
-  const parsed = runSchema.safeParse(value);
-  if (!parsed.success) throw new Error("Invalid or unsupported benchmark result schema");
-  const run = parsed.data;
+type ParsedBenchmarkRun = z.infer<typeof runSchema>;
+type ParsedBenchmarkTrial = ParsedBenchmarkRun["trials"][number];
+
+function validateRunPlan(run: ParsedBenchmarkRun): void {
   const caseIds = new Set(run.caseIds);
   if (caseIds.size !== run.caseIds.length || run.plannedTrials !== run.caseIds.length * run.repetitions) {
     throw new Error("Benchmark result has an inconsistent trial plan");
   }
+}
+
+function validateAssertionEvidence(trial: ParsedBenchmarkTrial): void {
+  const { grade } = trial;
+  if (grade.assertions.some(assertion => assertion.kind.startsWith("file_") || assertion.kind === "command") && !trial.workspace) {
+    throw new Error("Benchmark workspace assertions require captured workspace evidence");
+  }
+  for (const assertion of grade.assertions) {
+    if (assertion.kind.startsWith("file_") !== (assertion.path !== undefined)
+      || (assertion.kind === "command") !== (assertion.command !== undefined)) throw new Error("Benchmark assertion evidence does not match its kind");
+    const command = assertion.command;
+    if (command && ((command.status !== "completed" && assertion.passed)
+      || (command.status === "completed" && command.exitCode === null)
+      || (["error", "cancelled"].includes(command.status) && !grade.error)
+      || (!command.terminationConfirmed && grade.terminationConfirmed !== false))) throw new Error("Benchmark command grading evidence is inconsistent");
+  }
+}
+
+function validateWorkspaceEvidence(trial: ParsedBenchmarkTrial): void {
+  const workspace = trial.workspace;
+  if (!workspace) return;
+  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) throw new Error("Benchmark workspace evidence requires confirmed task completion");
+  if (workspace.artifactDirectory !== `artifacts/${trial.id}/workspace`
+    || new Set(workspace.changes.map(change => change.path)).size !== workspace.changes.length) throw new Error("Benchmark workspace evidence has invalid identity");
+  for (const change of workspace.changes) {
+    if ((change.kind === "added") !== (change.beforeDigest === null)
+      || (change.kind === "deleted") !== (change.afterDigest === null)
+      || (change.beforeDigest === null) !== (change.beforeExecutable === null)
+      || (change.afterDigest === null) !== (change.afterExecutable === null)
+      || (change.beforeDigest === null && (change.beforeText !== null || change.beforeExecutable !== null))
+      || (change.afterDigest === null && (change.afterText !== null || change.afterExecutable !== null))) throw new Error("Benchmark workspace change evidence is inconsistent");
+  }
+}
+
+function validateResultClaims(trial: ParsedBenchmarkTrial): void {
+  if (trial.result.status === "completed" && !trial.result.activation) {
+    throw new Error("Benchmark result claims completion without activation evidence");
+  }
+  const usage = trial.result.usage;
+  if (usage.source === "unavailable" && [usage.inputTokens, usage.outputTokens, usage.costUsd].some((quantity) => quantity !== null)) {
+    throw new Error("Benchmark result has inconsistent usage provenance");
+  }
+}
+
+function validateGradeConsistency(trial: ParsedBenchmarkTrial): void {
+  const { result, grade } = trial;
+  if (grade.error !== undefined || grade.terminationConfirmed === false) {
+    if (!grade.error || grade.verdict !== "unscored") throw new Error("Benchmark grading errors must remain unscored");
+  } else if (result.status === "completed" && result.terminationConfirmed) {
+    if (!grade.assertions.length || grade.verdict !== (grade.assertions.every((assertion) => assertion.passed) ? "pass" : "fail")) {
+      throw new Error("Benchmark result has an inconsistent assertion grade");
+    }
+  } else if (grade.assertions.length || grade.verdict !== (["task_timeout", "task_failure"].includes(result.status) ? "fail" : "unscored")) {
+    throw new Error("Benchmark result has a grade inconsistent with execution status");
+  }
+}
+
+function validateTrials(run: ParsedBenchmarkRun): void {
+  const caseIds = new Set(run.caseIds);
   const trialIds = new Set<string>();
   const trialKeys = new Set<string>();
   for (const trial of run.trials) {
@@ -61,51 +120,26 @@ export function parseBenchmarkRunRecord(value: unknown): BenchmarkRunRecord {
     }
     trialIds.add(trial.id);
     trialKeys.add(key);
-    const { result, grade } = trial;
-    if (grade.assertions.some(assertion => assertion.kind.startsWith("file_") || assertion.kind === "command") && !trial.workspace) {
-      throw new Error("Benchmark workspace assertions require captured workspace evidence");
-    }
-    for (const assertion of grade.assertions) {
-      if (assertion.kind.startsWith("file_") !== (assertion.path !== undefined)
-        || (assertion.kind === "command") !== (assertion.command !== undefined)) throw new Error("Benchmark assertion evidence does not match its kind");
-      const command = assertion.command;
-      if (command && ((command.status !== "completed" && assertion.passed)
-        || (command.status === "completed" && command.exitCode === null)
-        || (["error", "cancelled"].includes(command.status) && !grade.error)
-        || (!command.terminationConfirmed && grade.terminationConfirmed !== false))) throw new Error("Benchmark command grading evidence is inconsistent");
-    }
-    if (trial.workspace) {
-      if (result.status !== "completed" || !result.terminationConfirmed) throw new Error("Benchmark workspace evidence requires confirmed task completion");
-      if (trial.workspace.artifactDirectory !== `artifacts/${trial.id}/workspace`
-        || new Set(trial.workspace.changes.map(change => change.path)).size !== trial.workspace.changes.length) throw new Error("Benchmark workspace evidence has invalid identity");
-      for (const change of trial.workspace.changes) {
-        if ((change.kind === "added") !== (change.beforeDigest === null)
-          || (change.kind === "deleted") !== (change.afterDigest === null)
-          || (change.beforeDigest === null) !== (change.beforeExecutable === null)
-          || (change.afterDigest === null) !== (change.afterExecutable === null)
-          || (change.beforeDigest === null && (change.beforeText !== null || change.beforeExecutable !== null))
-          || (change.afterDigest === null && (change.afterText !== null || change.afterExecutable !== null))) throw new Error("Benchmark workspace change evidence is inconsistent");
-      }
-    }
-    if (result.status === "completed" && !result.activation) {
-      throw new Error("Benchmark result claims completion without activation evidence");
-    }
-    if (result.usage.source === "unavailable" && [result.usage.inputTokens, result.usage.outputTokens, result.usage.costUsd].some((quantity) => quantity !== null)) {
-      throw new Error("Benchmark result has inconsistent usage provenance");
-    }
-    if (grade.error !== undefined || grade.terminationConfirmed === false) {
-      if (!grade.error || grade.verdict !== "unscored") throw new Error("Benchmark grading errors must remain unscored");
-    } else if (result.status === "completed" && result.terminationConfirmed) {
-      if (!grade.assertions.length || grade.verdict !== (grade.assertions.every((assertion) => assertion.passed) ? "pass" : "fail")) {
-        throw new Error("Benchmark result has an inconsistent assertion grade");
-      }
-    } else if (grade.assertions.length || grade.verdict !== (["task_timeout", "task_failure"].includes(result.status) ? "fail" : "unscored")) {
-      throw new Error("Benchmark result has a grade inconsistent with execution status");
-    }
+    validateAssertionEvidence(trial);
+    validateWorkspaceEvidence(trial);
+    validateResultClaims(trial);
+    validateGradeConsistency(trial);
   }
+}
+
+function validateRunCompletion(run: ParsedBenchmarkRun): void {
   if (run.status === "completed" && (run.trials.length !== run.plannedTrials || run.trials.some((trial) => trial.grade.verdict === "unscored" || trial.grade.terminationConfirmed === false || !trial.result.terminationConfirmed) || !run.completedAt)) {
     throw new Error("Benchmark result claims completion without complete scored observations");
   }
+}
+
+export function parseBenchmarkRunRecord(value: unknown): BenchmarkRunRecord {
+  const parsed = runSchema.safeParse(value);
+  if (!parsed.success) throw new Error("Invalid or unsupported benchmark result schema");
+  const run = parsed.data;
+  validateRunPlan(run);
+  validateTrials(run);
+  validateRunCompletion(run);
   return run;
 }
 

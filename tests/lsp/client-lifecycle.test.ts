@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import type { LspServerState } from "../../src/lsp/types.ts";
+import { readFileSync } from "node:fs";
+import type { LspCapabilities, LspServerState } from "../../src/lsp/types.ts";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async () => ({ ...await vi.importActual<typeof import("node:child_process")>("node:child_process"), spawn }));
@@ -110,11 +111,58 @@ describe("LSP process lifecycle failures", () => {
       await manager.startServer("typescript");
       const state = manager.servers.get("typescript")!;
       expect(state.restartCount).toBe(0);
-      state.process.exitCode = 1;
-      state.process.emit("exit", 1, null);
+      const childProcess = state.process;
+      if (childProcess === null) throw new Error("expected a spawned process");
+      (childProcess as unknown as { exitCode: number | null }).exitCode = 1;
+      childProcess.emit("exit", 1, null);
     }
     expect(spawn).toHaveBeenCalledTimes(5);
     await manager.shutdownAll();
+  });
+
+  it("advertises the package version in initialize clientInfo", async () => {
+    spawn.mockImplementation(() => child());
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    const packageVersion = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf-8")) as { version: string }).version;
+    const spawned = spawn.mock.results[0]!.value;
+    const writes = spawned.stdin.write.mock.calls.map((call: [string]) => call[0]);
+    const initialize = writes.map((text: string) => JSON.parse(text.split("\r\n\r\n")[1]!))
+      .find((message: { method?: string }) => message.method === "initialize");
+    expect(initialize.params.clientInfo).toEqual({ name: "rolebox", version: packageVersion });
+    await manager.shutdownAll();
+  });
+
+  it("assembles a fragmented response across many stdout chunks", async () => {
+    const process = child({ hangRequests: true });
+    spawn.mockReturnValue(process);
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    const pending = manager.request<{ text: string }>("fragmented", {}, "typescript");
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 2, result: { text: "x".repeat(200_000) } });
+    const frame = Buffer.from(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    for (let offset = 0; offset < frame.length; offset += 997) {
+      process.stdout.emit("data", frame.subarray(offset, Math.min(frame.length, offset + 997)));
+    }
+    await expect(pending).resolves.toEqual({ text: "x".repeat(200_000) });
+    await manager.shutdownAll();
+  });
+
+  it("settles bounded termination after SIGKILL even without an exit event", async () => {
+    const process = child({ ignoreTerm: true });
+    process.kill.mockImplementation(() => true); // no exit/error events ever
+    spawn.mockReturnValue(process);
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    const shutdown = manager.shutdown("typescript");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(process.kill).toHaveBeenCalledWith("SIGTERM");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(process.kill).toHaveBeenCalledWith("SIGKILL");
+    await vi.advanceTimersByTimeAsync(250);
+    await expect(shutdown).resolves.toBeUndefined();
+    expect(manager.servers.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("limits consecutive startup failures and permits an explicit restart", async () => {
@@ -142,6 +190,7 @@ describe("LSP process lifecycle failures", () => {
     await start;
     expect(spawn).toHaveBeenCalledTimes(1);
     expect(manager.servers.size).toBe(0);
+    expect(JSON.stringify(process.stdin.write.mock.calls)).not.toContain('"initialized"');
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -161,7 +210,7 @@ describe("LSP process lifecycle failures", () => {
 });
 
 describe("diagnostic availability", () => {
-  function fixture(capabilities: object = {}) {
+  function fixture(capabilities: LspCapabilities = {}) {
     const manager = new LspClientManager("/tmp");
     const state: LspServerState = { languageId: "typescript", process: null, capabilities, status: "running",
       startedAt: new Date(), pendingRequests: new Map(), diagnosticCache: new Map(), documentVersions: new Map([["file:///file.ts", 1]]), restartCount: 0 };

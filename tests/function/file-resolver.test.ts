@@ -489,3 +489,50 @@ describe("applyParams", () => {
     expect(applyParams(fn, call)).toBe("value and value again.");
   });
 });
+
+describe("function metadata validation", () => {
+  it("preserves replacement-pattern characters in parameter values", () => {
+    const fn: ResolvedFunction = {
+      name: "params",
+      description: "",
+      content: "value={x}",
+      filePath: "/tmp/fake.md",
+      source: "built-in",
+      params: { x: "" },
+    };
+    const value = "$& $' $` $$";
+    expect(applyParams(fn, { name: "params", args: { x: value } })).toBe(`value=${value}`);
+  });
+
+  it("rejects malformed observe/transitions frontmatter and keeps other functions", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    const builtinDir = tmpDir();
+    mkFuncFile(roleDir, "functions", "bad-observe", "---\nobserve: nope\n---\nBody");
+    mkFuncFile(roleDir, "functions", "bad-transition", "---\ntransitions:\n  - when: null\n---\nBody");
+    mkFuncFile(roleDir, "functions", "good", "---\ndescription: Good\n---\nBody");
+    const result = await resolveFunctions(
+      ["bad-observe", "bad-transition", "good"],
+      roleDir,
+      globalDir,
+      builtinDir,
+    );
+    expect(result.map((f) => f.name)).toEqual(["good"]);
+  });
+
+  it("normalises scalar parameter defaults to strings", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    const builtinDir = tmpDir();
+    mkFuncFile(roleDir, "functions", "numeric", "---\nparams:\n  count: 5\n  flag: true\n---\nCount {count} {flag}");
+    const result = await resolveFunctions(["numeric"], roleDir, globalDir, builtinDir);
+    expect(result[0].params).toEqual({ count: "5", flag: "true" });
+    expect(applyParams(result[0], { name: "numeric", args: {} })).toBe("Count 5 true");
+  });
+
+  it("loadFunctionContent rejects invalid metadata", async () => {
+    const roleDir = tmpDir();
+    const filePath = mkFuncFile(roleDir, "functions", "bad-load", "---\nobserve: nope\n---\nBody");
+    await expect(loadFunctionContent(filePath)).rejects.toThrow(/Invalid frontmatter/);
+  });
+});

@@ -208,11 +208,24 @@ describe("handleCompacting", () => {
       const stateDir = join(dir, ".rolebox", "state");
       writeStateFile(stateDir, "dispatch", {
         version: 5,
-        tasks: [{ id: "bg_abc123", agent: "emperor--jinyiwei", status: "running", startedAt: "2026-07-04T10:30:00Z" }],
+        tasks: [{
+          id: "bg_abc123",
+          agent: "emperor--jinyiwei",
+          status: "running",
+          startedAt: "2026-07-04T10:30:00Z",
+          parentSessionId: "test-session",
+          sessionId: "child-session",
+        }],
       });
       writeStateFile(stateDir, "loops", {
         version: 1,
-        loops: [{ id: "l1", state: { agent: "reviewer", current: 2, total: 5, phase: "awaiting_worker" } }],
+        loops: [{
+          id: "l1",
+          state: {
+            agent: "reviewer", current: 2, total: 5, phase: "awaiting_worker",
+            originSessionId: "test-session",
+          },
+        }],
       });
 
       const output = { context: [] as string[], prompt: undefined as string | undefined };
@@ -269,13 +282,88 @@ describe("handleCompacting", () => {
       const stateDir = join(dir, ".rolebox", "state");
       writeStateFile(stateDir, "dispatch", {
         version: 5,
-        tasks: [{ id: "bg_1", agent: "a", status: "running" }],
+        tasks: [{ id: "bg_1", agent: "a", status: "running", parentSessionId: "test-session" }],
       });
 
       const output = { context: [] as string[], prompt: undefined as string | undefined };
       await handleCompacting({ sessionID: "test-session" }, output, dir);
 
       expect(output.prompt).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("handleCompacting — session isolation and multi-file reads", () => {
+  it("never injects another session's tasks, function state or loops", async () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch", {
+        version: 5,
+        tasks: [
+          { id: "own-task", agent: "a", status: "running", parentSessionId: "session-a", sessionId: "worker-a" },
+          { id: "foreign-task", agent: "b", status: "running", parentSessionId: "session-b", sessionId: "worker-b" },
+        ],
+      });
+      writeStateFile(stateDir, "fnstate", {
+        version: 1,
+        sessions: [
+          { sessionId: "session-a", fns: [{ name: "own-fn", state: { phase: "active" } }] },
+          { sessionId: "session-b", fns: [{ name: "foreign-fn", state: { phase: "active" } }] },
+        ],
+      });
+      writeStateFile(stateDir, "loops", {
+        version: 3,
+        loops: [
+          { id: "own-loop", state: { agent: "a", current: 1, total: 2, phase: "dispatching", originSessionId: "session-a" } },
+          { id: "foreign-loop", state: { agent: "b", current: 1, total: 2, phase: "dispatching", originSessionId: "session-b" } },
+        ],
+      });
+
+      const output = { context: [] as string[], prompt: undefined as string | undefined };
+      await handleCompacting({ sessionID: "session-a" }, output, dir);
+      const text = output.context.join("\n");
+      expect(text).toContain("own-task");
+      expect(text).toContain("own-fn");
+      expect(text).toContain("own-loop");
+      expect(text).not.toContain("foreign-task");
+      expect(text).not.toContain("foreign-fn");
+      expect(text).not.toContain("foreign-loop");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("follows dispatch child sessions transitively into the compaction scope", async () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch", {
+        version: 5,
+        tasks: [{
+          id: "grandchild-task", agent: "a", status: "running",
+          parentSessionId: "child", sessionId: "grandchild",
+        }],
+      });
+      writeStateFile(stateDir, "fnstate", {
+        version: 1,
+        sessions: [{ sessionId: "grandchild", fns: [{ name: "deep-fn", state: { phase: "active" } }] }],
+      });
+      // The parent edge connecting the current session to the child lives in
+      // another dispatch file: state must aggregate every dispatch file.
+      writeStateFile(stateDir, "dispatch-other", {
+        version: 5,
+        tasks: [{ id: "child-edge", agent: "a", status: "completed", parentSessionId: "root", sessionId: "child" }],
+      });
+
+      const output = { context: [] as string[], prompt: undefined as string | undefined };
+      await handleCompacting({ sessionID: "root" }, output, dir);
+      const text = output.context.join("\n");
+      expect(text).toContain("child-edge");
+      expect(text).toContain("grandchild-task");
+      expect(text).toContain("deep-fn");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

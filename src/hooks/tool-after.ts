@@ -70,11 +70,10 @@ export async function handleToolAfter(
 
   // --- function OBSERVE ---
   const activeNames = functionSessionState.getActive(input.sessionID);
-  if (activeNames.size === 0) return;
-  const allFns = collectAllFunctions(deps.roleFunctionsMap);
+  const allFns = activeNames.size > 0 ? collectAllFunctions(deps.roleFunctionsMap) : [];
   const activeFns = allFns.filter((f) => activeNames.has(f.name));
-  if (activeFns.length === 0) return;
 
+  if (activeFns.length > 0) {
   let artifacts: ArtifactStore | undefined;
   let lastAssistantText: string | null = null;
 
@@ -119,6 +118,7 @@ export async function handleToolAfter(
   } catch (err) {
     withLogScope({ sessionId: sid }, () =>
       logEvent("tool-after.handler-failed", { error: formatError(err).message }));
+  }
   }
 
   // Custom hooks: after phase

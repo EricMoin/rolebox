@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { stateDirFor } from "../utils/state-paths.ts";
+import { buildSessionScope } from "../utils/session-scope.ts";
 import { createSubLogger } from "../logger.ts";
 
 const log = createSubLogger("hook:state-reader");
@@ -33,6 +34,11 @@ export interface RoleboxRuntimeState {
   loops: LoopStateSummary[];
 }
 
+export interface RuntimeStateReadOptions {
+  /** Restrict the returned state to this session's dispatch subtree. */
+  sessionID?: string;
+}
+
 // ── Reader ──────────────────────────────────────────────────────────────────
 
 // Deliberate exclusion: `activerole-<dirHash>.json` (the dsh adapter's
@@ -46,14 +52,27 @@ export interface RoleboxRuntimeState {
 // its own dsh-shaped branch. Adding it later requires the same deliberate
 // decision, not a default.
 
+function matchingFiles(files: readonly string[], prefix: string): string[] {
+  return files
+    .filter((f) => f.startsWith(prefix) && f.endsWith(".json"))
+    .sort();
+}
+
 /**
- * Read all rolebox runtime state files from the .rolebox/state/ directory.
+ * Read rolebox runtime state files from the .rolebox/state/ directory.
  *
- * Each state type is read defensively — if the file is missing, corrupt, or
- * unreadable, the entry is silently skipped (with a warning log) and an empty
- * array is returned for that section.
+ * Every matching state file is aggregated (not just the first one). With
+ * `options.sessionID`, dispatch tasks, function sessions and loops are
+ * restricted to that session's dispatch subtree so compaction never injects
+ * another session's state.
+ *
+ * Each file is read defensively — a missing, corrupt, or unreadable file is
+ * skipped (with a warning log) without hiding the other files.
  */
-export function readRuntimeState(dir: string): RoleboxRuntimeState {
+export function readRuntimeState(
+  dir: string,
+  options: RuntimeStateReadOptions = {},
+): RoleboxRuntimeState {
   const stateDir = stateDirFor(dir);
 
   let files: string[];
@@ -68,12 +87,15 @@ export function readRuntimeState(dir: string): RoleboxRuntimeState {
     };
   }
 
-  // Parse each file based on its type prefix
-  const dispatchTasks = readDispatchState(stateDir, files);
-  const functionSessions = readFunctionState(stateDir, files);
-  const loops = readLoopState(stateDir, files);
+  const scope = options.sessionID !== undefined
+    ? buildSessionScope(stateDir, options.sessionID).sessionIds
+    : undefined;
 
-  return { dispatchTasks, functionSessions, loops };
+  return {
+    dispatchTasks: readDispatchState(stateDir, files, scope),
+    functionSessions: readFunctionState(stateDir, files, scope),
+    loops: readLoopState(stateDir, files, scope),
+  };
 }
 
 // ── Per-type readers ────────────────────────────────────────────────────────
@@ -81,108 +103,121 @@ export function readRuntimeState(dir: string): RoleboxRuntimeState {
 function readDispatchState(
   stateDir: string,
   files: string[],
+  scope: ReadonlySet<string> | undefined,
 ): DispatchTaskSummary[] {
-  const file = files.find((f) => f.startsWith("dispatch-"));
-  if (!file) return [];
+  const summaries = new Map<string, DispatchTaskSummary>();
+  for (const file of matchingFiles(files, "dispatch-")) {
+    try {
+      const raw = readFileSync(join(stateDir, file), "utf-8");
+      const parsed = JSON.parse(raw) as {
+        tasks?: Array<{
+          id?: string;
+          agent?: string;
+          status?: string;
+          startedAt?: string;
+          parentSessionId?: string;
+          sessionId?: string;
+        }>;
+      };
+      if (!Array.isArray(parsed.tasks)) continue;
 
-  try {
-    const raw = readFileSync(join(stateDir, file), "utf-8");
-    const parsed = JSON.parse(raw) as {
-      version?: unknown;
-      tasks?: Array<{
-        id?: string;
-        agent?: string;
-        status?: string;
-        startedAt?: string;
-      }>;
-    };
-
-    if (!Array.isArray(parsed.tasks)) return [];
-
-    return parsed.tasks.map((t) => ({
-      id: t.id ?? "unknown",
-      agent: t.agent ?? "unknown",
-      status: t.status ?? "unknown",
-      startedAt: t.startedAt,
-    }));
-  } catch (err) {
-    log.warn("Failed to read dispatch state file", err);
-    return [];
+      for (const t of parsed.tasks) {
+        if (scope) {
+          const parent = typeof t.parentSessionId === "string" ? t.parentSessionId : undefined;
+          const child = typeof t.sessionId === "string" ? t.sessionId : undefined;
+          if (!(parent && scope.has(parent)) && !(child && scope.has(child))) continue;
+        }
+        const summary: DispatchTaskSummary = {
+          id: t.id ?? "unknown",
+          agent: t.agent ?? "unknown",
+          status: t.status ?? "unknown",
+          startedAt: t.startedAt,
+        };
+        summaries.set(summary.id === "unknown" ? `${file}:${summaries.size}` : summary.id, summary);
+      }
+    } catch (err) {
+      log.warn("Failed to read dispatch state file", err);
+    }
   }
+  return [...summaries.values()];
 }
 
 function readFunctionState(
   stateDir: string,
   files: string[],
+  scope: ReadonlySet<string> | undefined,
 ): FunctionStateSummary[] {
-  const file = files.find((f) => f.startsWith("fnstate-"));
-  if (!file) return [];
+  const sessions = new Map<string, FunctionStateSummary>();
+  for (const file of matchingFiles(files, "fnstate-")) {
+    try {
+      const raw = readFileSync(join(stateDir, file), "utf-8");
+      const parsed = JSON.parse(raw) as {
+        sessions?: Array<{
+          sessionId?: string;
+          fns?: Array<{ name?: string; state?: { phase?: string } }>;
+        }>;
+      };
+      if (!Array.isArray(parsed.sessions)) continue;
 
-  try {
-    const raw = readFileSync(join(stateDir, file), "utf-8");
-    const parsed = JSON.parse(raw) as {
-      version?: unknown;
-      sessions?: Array<{
-        sessionId?: string;
-        fns?: Array<{ name?: string; state?: { phase?: string } }>;
-      }>;
-    };
-
-    if (!Array.isArray(parsed.sessions)) return [];
-
-    return parsed.sessions
-      .filter((s) => Array.isArray(s.fns))
-      .map((s) => ({
-        sessionId: s.sessionId ?? "unknown",
-        functions: s.fns!
-          .filter((f) => f.name)
-          .map((f) => ({
-            name: f.name!,
-            phase: f.state?.phase ?? "unknown",
-          })),
-      }));
-  } catch (err) {
-    log.warn("Failed to read function state file", err);
-    return [];
+      for (const s of parsed.sessions) {
+        if (!Array.isArray(s.fns)) continue;
+        const functions: FunctionStateSummary["functions"] = [];
+        for (const f of s.fns) {
+          if (typeof f.name !== "string" || f.name.length === 0) continue;
+          functions.push({ name: f.name, phase: f.state?.phase ?? "unknown" });
+        }
+        const sessionId = typeof s.sessionId === "string" ? s.sessionId : "unknown";
+        if (scope && !scope.has(sessionId)) continue;
+        sessions.set(sessionId, { sessionId, functions });
+      }
+    } catch (err) {
+      log.warn("Failed to read function state file", err);
+    }
   }
+  return [...sessions.values()];
 }
 
 function readLoopState(
   stateDir: string,
   files: string[],
+  scope: ReadonlySet<string> | undefined,
 ): LoopStateSummary[] {
-  const file = files.find((f) => f.startsWith("loops-"));
-  if (!file) return [];
+  const loops = new Map<string, LoopStateSummary>();
+  for (const file of matchingFiles(files, "loops-")) {
+    try {
+      const raw = readFileSync(join(stateDir, file), "utf-8");
+      const parsed = JSON.parse(raw) as {
+        loops?: Array<{
+          id?: string;
+          state?: {
+            agent?: string;
+            current?: number;
+            total?: number;
+            phase?: string;
+            originSessionId?: string;
+          };
+        }>;
+      };
+      if (!Array.isArray(parsed.loops)) continue;
 
-  try {
-    const raw = readFileSync(join(stateDir, file), "utf-8");
-    const parsed = JSON.parse(raw) as {
-      version?: unknown;
-      loops?: Array<{
-        id?: string;
-        state?: {
-          agent?: string;
-          current?: number;
-          total?: number;
-          phase?: string;
-        };
-      }>;
-    };
-
-    if (!Array.isArray(parsed.loops)) return [];
-
-    return parsed.loops
-      .filter((l) => l.state != null)
-      .map((l) => ({
-        id: l.id ?? "unknown",
-        agent: l.state!.agent ?? "unknown",
-        current: l.state!.current ?? 0,
-        total: l.state!.total ?? 0,
-        phase: l.state!.phase ?? "unknown",
-      }));
-  } catch (err) {
-    log.warn("Failed to read loop state file", err);
-    return [];
+      for (const l of parsed.loops) {
+        if (l.state == null) continue;
+        if (scope) {
+          const origin = l.state.originSessionId;
+          if (typeof origin !== "string" || !scope.has(origin)) continue;
+        }
+        const id = l.id ?? "unknown";
+        loops.set(id, {
+          id,
+          agent: l.state.agent ?? "unknown",
+          current: l.state.current ?? 0,
+          total: l.state.total ?? 0,
+          phase: l.state.phase ?? "unknown",
+        });
+      }
+    } catch (err) {
+      log.warn("Failed to read loop state file", err);
+    }
   }
+  return [...loops.values()];
 }
-

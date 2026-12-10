@@ -854,3 +854,26 @@ describe("the cursor value itself", () => {
     expect(readFileSync(join(state.dir, "alpha.log"), "utf8").length).toBeGreaterThan(0);
   });
 });
+
+describe("cursor formatting", () => {
+  it("carries rounded sub-millisecond times and stays within the cursor grammar", () => {
+    writeThroughSink([rec(1.9996, "alpha", "sub-ms")]);
+    const first = readLogView({ logDir: state.dir });
+    expect(first.cursor).toMatch(/^\d{15}\.\d{3}~\d+$/);
+    expect(first.cursor).toContain("000000000000002.000");
+    expect(readLogView({ logDir: state.dir, cursor: first.cursor }).records).toEqual([]);
+  });
+});
+
+describe("readLogView bounded reads", () => {
+  it("keeps only the requested window from a large source", () => {
+    const records = Array.from({ length: 2_000 }, (_, index) => rec(index + 1, "bulk", `bulk-${index + 1}`));
+    writeThroughSink(records);
+    const first = readLogView({ logDir: state.dir, limit: 3 });
+    expect(first.records.map((record) => record.message)).toEqual(["bulk-1998", "bulk-1999", "bulk-2000"]);
+    expect(first.truncated).toBe(true);
+    const next = readLogView({ logDir: state.dir, cursor: first.cursor, limit: 2 });
+    expect(next.records).toEqual([]);
+    expect(next.cursor).toBe(first.cursor);
+  });
+});

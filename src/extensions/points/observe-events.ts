@@ -11,6 +11,7 @@ function hasCapabilityFlag(mod: Record<string, unknown>): boolean {
 
 export class ObserveEventExtensionPoint implements ExtensionPoint {
   readonly name = "observe_events";
+  private disposers: Array<() => void> = [];
 
   async load(entries: ExtensionEntry[], roleDir: string): Promise<void> {
     const { registerObserveHandler } = await import("../../function/observe.ts");
@@ -22,7 +23,7 @@ export class ObserveEventExtensionPoint implements ExtensionPoint {
       const observeMod = mod as Partial<ObserveHandlerModule>;
       if (typeof observeMod.handle === "function") {
         const useCapability = hasCapabilityFlag(mod as Record<string, unknown>);
-        registerObserveHandler(entry.name, observeMod.handle, useCapability);
+        this.disposers.push(registerObserveHandler(entry.name, observeMod.handle, useCapability));
         log.debug("Registered custom observe event handler", {
           name: entry.name,
           capability: useCapability,
@@ -34,5 +35,9 @@ export class ObserveEventExtensionPoint implements ExtensionPoint {
         });
       }
     }
+  }
+
+  async dispose(): Promise<void> {
+    for (const dispose of this.disposers.splice(0).reverse()) dispose();
   }
 }

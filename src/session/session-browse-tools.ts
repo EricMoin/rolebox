@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
 import type { SearchMatch, ToolContext, TextPart, ToolPart, ToolStateCompleted } from "./types.ts";
 import { shortId, getDirectory, searchTexts, extractContext } from "./tool-helpers.ts";
+import { mapWithConcurrency } from "./async.ts";
 import {
   formatSessionListTable,
   formatSearchResults,
@@ -43,12 +44,11 @@ export function createSessionListTool(client: ISessionClient) {
       const limited = filtered.slice(0, input.limit ?? 20);
 
       const messageCounts: Record<string, number> = {};
-      await Promise.all(
-        limited.map(async (s) => {
-          const msgs = await client.messages(s.id, { directory: dir });
-          messageCounts[s.id] = msgs.length;
-        }),
-      );
+      const counts = await mapWithConcurrency(limited, 4, async (session) => {
+        const msgs = await client.messages(session.id, { directory: dir });
+        return [session.id, msgs.length] as const;
+      });
+      for (const [id, count] of counts) messageCounts[id] = count;
 
       return formatSessionListTable(limited, messageCounts);
     },
@@ -97,14 +97,13 @@ export function createSessionSearchTool(client: ISessionClient) {
       }
 
       const matches: SearchMatch[] = [];
-
-      for (const session of sessions) {
+      const matchesForSession = async (session: typeof sessions[number]): Promise<SearchMatch[]> => {
+        const remaining = maxResults - matches.length;
+        if (remaining <= 0) return [];
         const messages = await client.messages(session.id, { directory: dir });
-        if (messages.length === 0) continue;
-
+        const found: SearchMatch[] = [];
         for (const { info, parts } of messages) {
           const textsToSearch: string[] = [];
-
           for (const part of parts) {
             if (part.type === "text") {
               const tp = part as TextPart;
@@ -118,13 +117,10 @@ export function createSessionSearchTool(client: ISessionClient) {
               }
             }
           }
-
           if (!searchTexts(textsToSearch, query, caseSensitive)) continue;
-
           const fullText = textsToSearch.join(" ");
           const ctxResult = extractContext(fullText, query, caseSensitive);
-
-          matches.push({
+          found.push({
             sessionID: session.id,
             sessionTitle: session.title,
             messageID: info.id,
@@ -133,9 +129,25 @@ export function createSessionSearchTool(client: ISessionClient) {
             contextBefore: ctxResult.before,
             contextAfter: ctxResult.after,
           });
+          if (found.length >= remaining) break;
         }
+        return found;
+      };
 
-        if (matches.length >= maxResults) break;
+      // Fixed-size batches bound host RPC fan-out while keeping results in
+      // session/message order. Each session stops at its remaining budget, so
+      // one large transcript cannot inflate the match list before truncation.
+      const SCAN_CONCURRENCY = 4;
+      for (let start = 0; start < sessions.length && matches.length < maxResults; start += SCAN_CONCURRENCY) {
+        const batch = sessions.slice(start, start + SCAN_CONCURRENCY);
+        const results = await mapWithConcurrency(batch, SCAN_CONCURRENCY, matchesForSession);
+        for (const found of results) {
+          for (const match of found) {
+            if (matches.length >= maxResults) break;
+            matches.push(match);
+          }
+          if (matches.length >= maxResults) break;
+        }
       }
 
       if (matches.length === 0 && capHit) {

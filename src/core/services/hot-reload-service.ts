@@ -3,6 +3,8 @@ import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
 import { createSubLogger } from "../../logger.ts";
 import { clearExtensionModuleCache } from "../../extensions/loader.ts";
+import { clearHookModuleCache } from "../../hooks/custom/loader.ts";
+import { clearHandlersCache } from "../../function/handlers-loader.ts";
 import { realpathSync, watch, type FSWatcher } from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { createHash } from "node:crypto";
@@ -11,7 +13,7 @@ import { discoverRoles } from "../../loader/role-loader.ts";
 import { resolveAllRoles, resolvePublicAgents, type ResolveContext } from "../../resolver/orchestrator.ts";
 import { collectOpenRoles } from "../../resolver/open-roles.ts";
 import { roleOpenRegistry } from "../../resolver/registry.ts";
-import { initModelResolver } from "../../resolver/model-resolver.ts";
+import { initModelResolver, restoreModelResolverSnapshot, snapshotModelResolver } from "../../resolver/model-resolver.ts";
 import { resolveSkills } from "../../resolver/skill-resolver.ts";
 import { buildAgentPrompt } from "../../prompt/builder.ts";
 import { syncAllAgents } from "../../sync/agent-files.ts";
@@ -160,7 +162,7 @@ export class HotReloadService implements PluginService {
 
   }
   private scheduleReload(): void {
-    if (this.disabled) return;
+    if (this.disabled || this.isReloading) return;
     if (Date.now() < this.reloadSuppressUntil) return;
 
     // Debounce: reset timer on each change
@@ -169,7 +171,7 @@ export class HotReloadService implements PluginService {
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      if (Date.now() < this.reloadSuppressUntil) return;
+      if (this.isReloading || Date.now() < this.reloadSuppressUntil) return;
       void this.performReload();
     }, DEBOUNCE_MS);
   }
@@ -216,11 +218,32 @@ export class HotReloadService implements PluginService {
       return await this.performFullReload();
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      log.error("Hot reload failed — previous state preserved", { error: errorMsg });
+      log.error("Hot reload failed", { error: errorMsg });
       return { kind: "failed", reason: errorMsg };
     } finally {
       this.pendingChanges = [];
       this.isReloading = false;
+      // Absorb only the late file events caused by our own writes; the
+      // watcher must become active again after this bounded settle window.
+      this.reloadSuppressUntil = Date.now() + SETTLE_MS;
+    }
+  }
+
+  /** Drop dynamic-module caches so restarted services import fresh code. */
+  private clearModuleCaches(): void {
+    const caches: Array<[string, () => void]> = [
+      ["extension", clearExtensionModuleCache],
+      ["hook", clearHookModuleCache],
+      ["handlers", clearHandlersCache],
+    ];
+    for (const [name, clear] of caches) {
+      try {
+        clear();
+      } catch (err) {
+        log.warn(`Failed to clear ${name} module cache`, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
@@ -269,30 +292,19 @@ export class HotReloadService implements PluginService {
         ...(publicAgents.length > 0 ? { publicAgents } : {}),
       });
 
-      // 3. Update the role in-place
+      // 3-5. Sync against a preview role without touching shared state until
+      // the disk sync succeeds (a failed fast reload falls back to full reload
+      // with the old role still intact).
+      const previewRole: ResolvedRole = { ...existingRole, skills: newSkills, prompt: newPrompt };
+      const previewRoles = this.ctx.resolvedRoles.map((role) =>
+        role === existingRole ? previewRole : role,
+      );
+      syncSkillSymlinks(previewRoles, this.ctx.globalSkillsDir!);
+      await this.syncAgents(previewRoles, { strict: true });
+      this.clearModuleCaches();
+
       existingRole.skills = newSkills;
       existingRole.prompt = newPrompt;
-
-      // 4. Also update subagent prompts if they reference changed skills
-      // (Subagents inherit skills via resolveAgentBundle — for the fast path,
-      //  we only update the top-level role prompt since subagent skill changes
-      //  would be caught by medium/full path via role.yaml changes)
-
-      // 5. Sync skill symlinks and agents
-      syncSkillSymlinks(this.ctx.resolvedRoles, this.ctx.globalSkillsDir!);
-      await this.syncAgents(this.ctx.resolvedRoles);
-
-      // 6. Clear extension module cache
-      try {
-        clearExtensionModuleCache();
-      } catch (err) {
-        log.warn("Failed to clear extension module cache", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-
-      // 7. Do NOT restart dispatch-service — only skills changed,
-      //    the agent registry has been updated in-place
 
       log.info("Fast reload complete", { roleId, skills: newSkills.length });
       return { kind: "reloaded", scope: "fast", roleId, skills: newSkills.length };
@@ -310,90 +322,130 @@ export class HotReloadService implements PluginService {
   private async performFullReload(): Promise<HotReloadResult> {
     log.info("Hot reload — full re-discovery and re-resolution");
 
-    // Re-initialize model resolver so edits to the running harness's model
-    // catalog (opencode.jsonc / cordis.patch.yml / models.json) and
-    // role_config.yaml take effect without a process restart.
-    initModelResolver(this.ctx.configDir!, this.ctx.capabilities.platformId);
+    const previousModelResolver = snapshotModelResolver();
+    const previousRoles = [...this.ctx.resolvedRoles];
+    const previousFunctions = new Map(this.ctx.roleFunctionsMap);
+    const previousOpenRegistry = new Map(roleOpenRegistry);
+    let diskSyncAttempted = false;
+    let restartAttempted = false;
 
-    // 1. Re-discover roles from disk
-    const newRoles = await discoverRoles(this.ctx.roleboxDir!);
-
-    // 2. Create local Maps & construct resolver context using local Maps
-    const localRoleFunctionsMap = new Map<string, ResolvedFunction[]>();
-    const resolverCtx: ResolveContext = {
-      roleboxDir: this.ctx.roleboxDir!,
-      globalSkillsDir: this.ctx.globalSkillsDir!,
-      configDir: this.ctx.configDir!,
-      builtinDir: this.ctx.builtinDir!,
-      roleFunctionsMap: localRoleFunctionsMap,
+    const restoreSharedState = (): void => {
+      this.ctx.resolvedRoles.splice(0, this.ctx.resolvedRoles.length, ...previousRoles);
+      this.ctx.roleFunctionsMap.clear();
+      for (const [key, value] of previousFunctions) this.ctx.roleFunctionsMap.set(key, value);
+      roleOpenRegistry.clear();
+      for (const [key, value] of previousOpenRegistry) roleOpenRegistry.set(key, value);
+      restoreModelResolverSnapshot(previousModelResolver);
     };
 
-    // 3. Re-resolve all roles into LOCAL maps (shared maps untouched until success)
-    const newResolvedRoles = await resolveAllRoles(newRoles, resolverCtx);
-
-    // 4. Sync agent files and skill symlinks
-    await this.syncAgents(newResolvedRoles);
-    syncSkillSymlinks(newResolvedRoles, this.ctx.globalSkillsDir!);
-
-    // 5. Update the resolvedRoles array in-place (keep the reference stable)
-    this.ctx.resolvedRoles.length = 0;
-    this.ctx.resolvedRoles.push(...newResolvedRoles);
-
-    // 5.5. Atomically swap shared maps (clear stale entries + populate fresh data)
-    this.ctx.roleFunctionsMap.clear();
-    for (const [k, v] of localRoleFunctionsMap) {
-      this.ctx.roleFunctionsMap.set(k, v);
-    }
-
-    // 5.6. Refresh the top-level teammate directory.
-    const newOpenRegistry = collectOpenRoles(newResolvedRoles);
-    roleOpenRegistry.clear();
-    for (const [k, v] of newOpenRegistry) {
-      roleOpenRegistry.set(k, v);
-    }
-
-    // 6. Clear extension module cache so re-imports get fresh code
     try {
-      clearExtensionModuleCache();
-    } catch (err) {
-      log.warn("Failed to clear extension module cache", {
-        error: err instanceof Error ? err.message : String(err),
+      // Re-initialize model resolver so edits to the running harness's model
+      // catalog (opencode.jsonc / cordis.patch.yml / models.json) and
+      // role_config.yaml take effect without a process restart.
+      initModelResolver(this.ctx.configDir!, this.ctx.capabilities.platformId);
+
+      // 1. Re-discover roles from disk
+      const newRoles = await discoverRoles(this.ctx.roleboxDir!);
+
+      // 2. Create local Maps & construct resolver context using local Maps
+      const localRoleFunctionsMap = new Map<string, ResolvedFunction[]>();
+      const resolverCtx: ResolveContext = {
+        roleboxDir: this.ctx.roleboxDir!,
+        globalSkillsDir: this.ctx.globalSkillsDir!,
+        configDir: this.ctx.configDir!,
+        builtinDir: this.ctx.builtinDir!,
+        roleFunctionsMap: localRoleFunctionsMap,
+      };
+
+      // 3. Re-resolve all roles into LOCAL maps (shared maps untouched yet)
+      const newResolvedRoles = await resolveAllRoles(newRoles, resolverCtx);
+
+      // 4. Sync agent files and skill symlinks. Agent sync is strict so a
+      // registrar failure is observed and rolled back below.
+      diskSyncAttempted = true;
+      await this.syncAgents(newResolvedRoles, { strict: true });
+      syncSkillSymlinks(newResolvedRoles, this.ctx.globalSkillsDir!);
+
+      // 5. Update the resolvedRoles array in-place (keep the reference stable)
+      this.ctx.resolvedRoles.length = 0;
+      this.ctx.resolvedRoles.push(...newResolvedRoles);
+
+      // 5.5. Swap shared maps (clear stale entries + populate fresh data)
+      this.ctx.roleFunctionsMap.clear();
+      for (const [k, v] of localRoleFunctionsMap) {
+        this.ctx.roleFunctionsMap.set(k, v);
+      }
+
+      // 5.6. Refresh the top-level teammate directory.
+      const newOpenRegistry = collectOpenRoles(newResolvedRoles);
+      roleOpenRegistry.clear();
+      for (const [k, v] of newOpenRegistry) {
+        roleOpenRegistry.set(k, v);
+      }
+
+      // 6. Clear module caches so re-imports get fresh extension/hook/handler
+      // code while the dependent services restart.
+      this.clearModuleCaches();
+
+      // 7. Restart dispatch-service (cascades to tool-service and hook-service,
+      //    refreshing the frozen subagent maps and tool registrations).
+      restartAttempted = true;
+      await this.ctx.core.restartService(SERVICE_NAMES.dispatch);
+
+      // Only publish side caches after the restart committed.
+      invalidateAssetIndex();
+      this.roleHashCache.clear();
+      await this.refreshRoleHashCache(newRoles);
+
+      log.info("Hot reload complete", {
+        discovered: newRoles.size,
+        resolved: newResolvedRoles.length,
+        skipped: newRoles.size - newResolvedRoles.length,
       });
+      return {
+        kind: "reloaded",
+        scope: "full",
+        discovered: newRoles.size,
+        resolved: newResolvedRoles.length,
+        skipped: newRoles.size - newResolvedRoles.length,
+      };
+    } catch (err) {
+      const originalMsg = err instanceof Error ? err.message : String(err);
+      const rollbackErrors: string[] = [];
+      restoreSharedState();
+      if (diskSyncAttempted) {
+        try {
+          await this.syncAgents(previousRoles, { strict: true });
+          syncSkillSymlinks(previousRoles, this.ctx.globalSkillsDir!);
+        } catch (rollbackErr) {
+          rollbackErrors.push(rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
+        }
+      }
+      if (restartAttempted) {
+        // Re-initialize the restarted service chain from the restored state so
+        // a failed restart does not leave services built from the rejected
+        // snapshot. Failure here is reported but the original reason wins.
+        try {
+          await this.ctx.core.restartService(SERVICE_NAMES.dispatch);
+        } catch (restoreErr) {
+          log.error("Hot reload could not reinitialize services after rollback", {
+            error: restoreErr instanceof Error ? restoreErr.message : String(restoreErr),
+          });
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        log.error("Hot reload rollback incomplete", {
+          error: originalMsg,
+          rollbackErrors,
+        });
+      } else {
+        log.warn("Hot reload rolled back to previous state", { error: originalMsg });
+      }
+      const reason = rollbackErrors.length > 0
+        ? `${originalMsg} (rollback incomplete: ${rollbackErrors.join("; ")})`
+        : originalMsg;
+      throw new Error(reason);
     }
-
-    // 7. Clear stale role hash cache entries (roles removed from disk)
-    this.roleHashCache.clear();
-
-    // 8. Refresh role hash cache for incremental diff on next change
-    await this.refreshRoleHashCache(newRoles);
-
-    // Invalidate the asset-search module-level index. reference_search needs
-    // no equivalent invalidation: it keeps NO module-level cache — its index
-    // is a per-tool-instance closure snapshot rebuilt when the tool is
-    // re-created below (dispatch-service restart cascades to tool-service,
-    // which re-runs buildCanonicalTools with the refreshed resolvedRoles).
-    invalidateAssetIndex();
-
-    // 9. Restart dispatch-service (cascades to tool-service and hook-service,
-    //    refreshing the frozen subagent maps and tool registrations).
-    //    Awaited: the reload tool only reports completion after this resolves,
-    //    so newly-discovered role agents are resolvable to the dispatch and
-    //    graph run paths synchronously after the reload returns (no
-    //    "Agent not found" race).
-    await this.ctx.core.restartService(SERVICE_NAMES.dispatch);
-
-    log.info("Hot reload complete", {
-      discovered: newRoles.size,
-      resolved: newResolvedRoles.length,
-      skipped: newRoles.size - newResolvedRoles.length,
-    });
-    return {
-      kind: "reloaded",
-      scope: "full",
-      discovered: newRoles.size,
-      resolved: newResolvedRoles.length,
-      skipped: newRoles.size - newResolvedRoles.length,
-    };
   }
 
   /**
@@ -406,7 +458,10 @@ export class HotReloadService implements PluginService {
    * registrar is a wiring gap: warn once and skip, rather than falling back to
    * another platform's file layout.
    */
-  private async syncAgents(resolvedRoles: ResolvedRole[]): Promise<void> {
+  private async syncAgents(
+    resolvedRoles: ResolvedRole[],
+    options: { strict?: boolean } = {},
+  ): Promise<void> {
     if (!this.ctx.capabilities.hasAgentFileSync) return;
     const registrar = this.ctx.agentRegistrar;
     if (!registrar) {
@@ -416,7 +471,7 @@ export class HotReloadService implements PluginService {
       }
       return;
     }
-    await syncAllAgents(resolvedRoles, registrar);
+    await syncAllAgents(resolvedRoles, registrar, options);
   }
 
   // ── Incremental diff helpers ────────────────────────────────────────

@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { FunctionMetadata, ResolvedFunction } from "../types.ts";
 import { FunctionSource } from "../constants.ts";
-import { parseFrontmatter } from "../resolver/frontmatter.ts";
+import { parseFrontmatter, validateFunctionMetadata } from "../resolver/frontmatter.ts";
 import { functionPath, toPosixPath } from "../utils/paths.ts";
 import type { FunctionCall } from "./parser.ts";
 import { createSubLogger } from "../logger.ts";
@@ -63,7 +63,16 @@ export async function resolveFunctions(
         continue;
       }
 
-      const m = metadata as FunctionMetadata;
+      let m: FunctionMetadata;
+      try {
+        m = validateFunctionMetadata(metadata);
+      } catch (err) {
+        log.warn(`Skipping function "${name}": invalid frontmatter`, {
+          file: candidates[i].path,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
       resolved.push({
         name: m.name ?? name,
         description: m.description ?? "",
@@ -142,7 +151,7 @@ export function applyParams(
   let content = fn.content;
   for (const [key, value] of Object.entries(resolved)) {
     if (value !== undefined && value !== "") {
-      content = content.replaceAll(`{${key}}`, value);
+      content = content.replaceAll(`{${key}}`, () => value);
     }
   }
 
@@ -166,11 +175,12 @@ export async function loadFunctionContent(
 
   const content = await readTextFile(filePath);
   const { metadata, body } = parseFrontmatter(content);
+  const validated = validateFunctionMetadata(metadata);
 
   return {
     metadata: {
-      name: metadata.name,
-      description: metadata.description ?? "",
+      name: validated.name,
+      description: validated.description ?? "",
     },
     content: body,
   };

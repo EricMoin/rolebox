@@ -1,19 +1,7 @@
-import type { BuiltInHookDefinition } from "../types.ts";
+import type { BuiltInHookDefinition, RecoveryEngineLike } from "../types.ts";
 import { createSubLogger } from "../../logger.ts";
 
 const log = createSubLogger("hook:session-error");
-
-/**
- * Minimal interface for the recovery engine dependency.
- * Avoids circular dependency on the full engine type.
- */
-export interface RecoveryEngineLike {
-  recover(
-    sessionID: string,
-    error: unknown,
-    category?: string,
-  ): Promise<{ recovered: boolean; message?: string }>;
-}
 
 /**
  * Creates the session-error-recovery built-in hook.
