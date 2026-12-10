@@ -136,14 +136,25 @@ class ScriptedAdapter extends LlmAdapter {
       const names = options.tools.map((tool: any) => tool.name);
       assert.ok(names.includes("graph_submit_outcome"));
       assert.ok(!names.includes("unregistered_probe"), "A role grant must not invent a missing host tool");
-      for (const forbidden of ["graph_declare", "graph_control", "graph_status", "graph_audit", "dispatch", "task", "team_create"]) {
+      // The fixture's worker role owns a private child, so a delegating worker
+      // may receive the four scoped delegation tools. The explicit graph's
+      // inspector is a leaf and must never receive them.
+      const delegationTools = ["graph_declare", "graph_wait", "graph_status", "graph_control"];
+      if (readOnly) {
+        for (const tool of delegationTools) {
+          assert.ok(!names.includes(tool), `Leaf worker exposed delegation tool ${tool}`);
+        }
+      }
+      for (const forbidden of ["graph_audit", "dispatch", "task", "team_create"]) {
         assert.ok(!names.includes(forbidden), `Worker exposed orchestration tool ${forbidden}`);
       }
       if (capabilityMode) {
         const expected = ["graph_submit_outcome", "graph_worker_tools"];
         if (capabilityMode === "code") expected.push("graph_worker_code");
         if (capabilityMode === "discover" && capabilityStep > 0) expected.push("custom_probe");
-        assert.deepEqual(names.sort(), expected.sort(), "Worker requests must expose their selected presentation");
+        const allowed = new Set([...expected, ...delegationTools]);
+        assert.deepEqual(names.filter((name: string) => !allowed.has(name)), [], "Worker requests must expose their selected presentation");
+        for (const tool of expected) assert.ok(names.includes(tool), `Worker request is missing ${tool}`);
         if (capabilityStep === (capabilityMode === "code" ? 1 : 2)) {
           assert.ok(last.includes("capability-output"), "Worker must receive the granted tool's result");
         }
