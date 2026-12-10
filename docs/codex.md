@@ -150,8 +150,10 @@ character, so a home directory containing them cannot produce an unparseable
 For an ordinary role ID `reviewer`, the public native name is `rolebox--reviewer`.
 Unusual or long IDs receive a stable sanitized name with a digest suffix; use the
 generated file's `name`. Codex's native agent selection applies that role's prompt
-and supported model settings. It does not switch an existing root conversation or
-apply project `defaultRole` automatically.
+and supported model settings. The MCP server applies project `defaultRole` when it
+boots (promoting that role to `primary` before generating native agents and building
+the runtime), but it does not switch an existing root conversation, native agent or
+prompt automatically.
 
 Nested roles keep canonical IDs such as `reviewer--researcher`. They are held as
 runtime descriptors and are excluded from Codex's global native-agent discovery.

@@ -18,9 +18,19 @@ dispatch:
   syncPromptTimeoutMs: number       # Timeout for sync prompt (default: 600000)
 ```
 
+Positive role-level values are merged from the selected primary role's
+`dispatch:` block; invalid or non-positive values are ignored with a warning.
+Request-level limits are cumulative across all dispatched sessions of one parent
+request and are checked by launching/reopening dispatch and during sampling.
+When a request limit is exceeded, the parent's running tasks are cancelled; a
+per-session limit cancels only that session. Sampling records the per-session
+usage delta so repeated samples do not count the same transcript twice, and an
+overlapping sampling pass is skipped. Limits enforce direct dispatch only; use
+graph node budgets for declared graph execution.
+
 ## Dispatch environment variables
 
-Override dispatch configuration globally via environment variables (takes precedence over role.yaml `dispatch:` block):
+Override dispatch configuration globally via environment variables (takes precedence over role.yaml `dispatch:` block; invalid, empty or non-positive values are ignored):
 
 | Variable | Description | Default |
 |---|---|---|
@@ -34,6 +44,10 @@ Override dispatch configuration globally via environment variables (takes preced
 | `ROLEBOX_DISPATCH_MAX_COST_PER_SESSION` | Max cost (USD) per dispatched session | unlimited / opt-in |
 | `ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS` | Budget sampling interval (ms) | 30000 |
 | `ROLEBOX_METRICS` | Enable dispatch metrics (set to any truthy value) | unset |
+
+`task_budget` only reports the current tool-context session's own request
+budget; another session ID returns the same no-budget result as an unknown
+session.
 
 ## Environment variable interpolation
 

@@ -20,6 +20,10 @@ Each harness home has the same rolebox layout:
 | Codex | Non-blank `$CODEX_HOME`, otherwise `~/.codex` |
 | Antigravity | Non-blank `$ANTIGRAVITY_CONFIG_DIR`, otherwise `~/.gemini/config` |
 
+Leading/trailing whitespace in these home-directory environment variables is
+trimmed before use. Pi session reads resolve `<harness-home>/sessions`
+(so `$PI_CODING_AGENT_DIR/sessions` when set, otherwise `~/.pi/agent/sessions`).
+
 The workspace's `rolebox/`, when present, replaces `<harness-home>/rolebox/` as
 the role discovery root. It does not relocate global skills, functions or
 `role_config.yaml`. DSH plugin options `roleboxDir` and `skillsDir` can override
@@ -45,6 +49,15 @@ Rolebox config home: `$ROLEBOX_CONFIG_DIR`, then `$XDG_CONFIG_HOME/rolebox`, the
 Data home: `$ROLEBOX_DATA_DIR`, then `$XDG_DATA_HOME/rolebox`, then
 `%LOCALAPPDATA%/rolebox` on Windows or `~/.local/share/rolebox` on Unix/macOS.
 Do not confuse either home with the active harness home.
+
+Project-root resolution for `memory`, `checkpoint`, `monitor` and the TUI is one
+shared rule: walk up from the (canonicalized) working directory to the nearest
+ancestor containing a `.rolebox` marker (a directory or file — state, memory or
+config only projects all count), at most 64 levels. The result is realpath
+normalized, so the same physical directory has the same state hash. A `.rolebox`
+found directly under the user's home directory, or the shared role-memory
+directory (`ROLEBOX_ROLE_MEMORY_DIR` or `~/.rolebox`), is not treated as a
+project root; the normalized start directory is returned instead.
 
 Cross-project role memories use `~/.rolebox/memory.db` by default.
 `ROLEBOX_ROLE_MEMORY_DIR` overrides the containing directory. Project memories
@@ -76,6 +89,59 @@ Use only the sync target the user intends. Installation of a registry role store
 it in the shared source; sync deploys the role to a harness. `config <role>` is an
 interactive model configuration command, not an arbitrary configuration setter.
 Use `rolebox <command> --help` for flags supported by the installed executable.
+
+`rolebox init` scaffolds role files from the packaged templates (the template
+definition is the only content source, and YAML is serialized safely):
+
+```sh
+rolebox init my-role -y
+rolebox init my-role -y -t subagents --subagents "Researcher,Reviewer"
+```
+
+`--subagents`/`--subagent` accepts comma-separated names; the flag may be repeated
+and every occurrence is collected in command-line order. It is required for
+`-t subagents` in `--yes` mode and is rejected with other templates in that mode. Names follow role-ID rules (lowercase, whitespace to
+hyphen, ASCII letters/digits/hyphen/underscore, no `--`, path separators, control
+characters or reserved path names) and must be unique after normalization.
+Subagent directories use the normalized ID (`Researcher` -> `subagents/researcher`)
+while the YAML `name` keeps the display form. `init` validates every rendered path
+and publishes the whole role transactionally: a new target appears with one
+rename, an existing target is updated with backups and rollback, and a failure
+leaves no half-written role or staging directory.
+
+`rolebox config` writes only the top-level `model` scalar of each scanned
+`role.yaml` (root and file-based children). Simple block-style model lines are
+edited in place preserving the rest of the file and comments; unusual structures
+(flow mappings, quoted keys, multi-line/block scalars) fall back to a YAML dump,
+which may reorder or drop comments. Invalid YAML, non-mapping documents,
+newlines/control characters or other invalid model values are refused before any
+file is written. Batch updates stage all temp files first and roll back already
+replaced files on a commit failure. In apply-all mode "Keep current" is offered
+only when every subagent already has the same non-empty model, and selecting it
+changes nothing. Paths in messages are shown relative to the project directory.
+
+`install` and `update` share one verified-placement transaction: the archive is
+downloaded and integrity-checked in a temp tree, staged beside the destination,
+then swapped with rollback; integrity failures and placement failures are reported
+as verifying/installing phase failures. `update` also removes the previous installed
+version directory after the new copy and lock entry are in place (the cleanup is
+best-effort and reports a path it could not remove).
+
+When one role ID is installed from several registry sources, `sync` fails before
+changing any target and lists the colliding `registry:role` specs to uninstall;
+one harness target can hold only one directory per role ID. `status` reports each
+lock entry separately with its source, sync state is attributed to the copy its
+link actually points at, `--check-updates` uses per-source latest versions, and
+`targets[].roles[]` includes `registry`/`version`. Interactive info/uninstall
+pickers return composite `registry:role` specs, so selecting one copy never falls
+back to an ambiguous bare role.
+
+CLI terminal output escapes control characters from manifests, lock entries,
+config values and errors (`\xNN`), and every URL display — human output, warnings,
+errors, progress lines and `--json` (`status` registries, `registry list`) —
+redacts URL userinfo to `***@`, including malformed/unparseable URL values and
+URL-shaped role specs in error messages. JSON otherwise keeps field values except
+that embedded URL userinfo is still redacted.
 
 Host connection adapters use `rolebox host <harness> <connection> <action>`.
 Use `rolebox host --help` to discover supported harnesses, then each group's
@@ -179,7 +245,22 @@ dispatches (`pending_subagent_dispatches` launched with `define_subagent` + `inv
 and automatically use `ConversationService` when `ANTIGRAVITY_LS_ADDRESS` and
 `ANTIGRAVITY_CSRF_TOKEN` are present. Session inspection (`session_list`, `session_info`,
 `session_status`) uses `ConversationService` when configured plus local `transcript.jsonl`
-files. `session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
+files. Transcript discovery uses the sibling `antigravity`, `antigravity-cli` and
+`antigravity-ide` product directories under the Gemini root derived from
+`$ANTIGRAVITY_CONFIG_DIR` when set (its parent when the config home is named `config`,
+otherwise the config home itself), or `~/.gemini` by default. Conversation listing follows
+`nextPageToken` pages with a repeated-cursor guard. `ConversationService` creation has no
+native parent field, so `parentID` on rolebox-created conversations is retained in the local
+adapter index and surfaced by `children()` while the host cannot group them itself.
+`session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
+Across hosts, `session_read` reads the complete transcript and applies `offset`
+then `limit` in chronological order (oldest first), so `limit: 10, offset: 5`
+starts at the sixth message and returns up to ten messages. The lower-level
+`ISessionClient.messages(limit)` contract used by other subsystems is a tail
+window (the most recent N messages); `session_read` intentionally does not push
+its page limit through that tail window. `session_search` scans sessions in
+fixed-size batches with each session's match collection capped at the requested
+limit; `session_list` also fetches message counts with bounded concurrency.
 
 ### Codex native agents and session execution
 
@@ -659,8 +740,8 @@ Setting a role's mode to `primary` and activating it for a new session are
 different operations. First identify the harness; there is no universal
 project-scoped automatic-activation setting across the supported hosts.
 
-For OpenCode's project-level role promotion, write
-`<workspace>/.rolebox/config.json`:
+For project-level role promotion on OpenCode, the Codex MCP server and
+Antigravity, write `<workspace>/.rolebox/config.json`:
 
 ```json
 {
@@ -685,16 +766,16 @@ settings.
 The project `copilot.draft` block is the middle precedence layer for DSH
 composer draft suggestions: the acting role's `copilot.draft` wins per field,
 then this project block, then the global `config.yaml` block. Only DSH reads it;
-the same JSON file's `defaultRole` is read by OpenCode and Antigravity. The copilot files are read
-once at plugin boot (no watching), and an invalid value is treated as absent so a
-lower source can supply it. See [Runtime](runtime.md#copilot-suggestions-and-automatic-continuation).
+the same JSON file's `defaultRole` is read by OpenCode, the Codex MCP server and
+Antigravity. The copilot files are read once at plugin boot (no watching), and an
+invalid value is treated as absent so a lower source can supply it. See [Runtime](runtime.md#copilot-suggestions-and-automatic-continuation).
 
 | Harness | Effective behavior |
 | --- | --- |
 | OpenCode 1.x / 2 | Reads project `defaultRole`, promotes that role to `primary`, and demotes other primaries to `all`. This does not set the host's default-agent selection or force a switch in an existing conversation. |
 | DSH | Does not read project `defaultRole` for role selection. The rolebox plugin's `defaultRole` promotes role mode; its `activeRole` activates a valid primary role for a new root session without a saved selection. |
 | Pi | Does not read project `defaultRole`. Select with `/role <role-id>`; the role switcher restores the saved choice when that session resumes. A fresh session without a saved choice is not automatically activated by this JSON file. |
-| Codex | Does not use project `defaultRole` to switch an existing native agent, model or prompt. Public roles are generated native agents selected through Codex; private children launch through the owning role's graph. |
+| Codex | The MCP server reads project `defaultRole` at boot, promotes that role to `primary` and demotes other primaries to `all` before generating native agents and building the runtime. It does not switch an existing native agent, model or conversation prompt; public roles remain generated native agents selected through Codex, and private children launch through the owning role's graph. |
 | Antigravity | Reads project `defaultRole` at `SessionStart` for new interactive conversations and injects that role's prompt (graph workers launched via `graph_declare` retain their assigned worker role). Use `role_switch` to change or clear the active role in-session. |
 
 For DSH automatic activation, set the existing rolebox loader row's `config`
@@ -718,6 +799,16 @@ the active role in a new session; restoring an existing session can preserve its
 previous selection. Some
 hosts reload roles and aliases automatically; restart when their reload behavior
 is unavailable or unclear. Native skill catalogs may also require a host reload.
+
+On hosts with PluginCore (OpenCode), the asset hot reload watcher remains active
+after a successful reload; it suppresses only the short settle window covering
+its own generated file writes. A reload re-runs role/skill/reference resolution
+and restarts dependent services. If resolution, disk sync or service restart
+fails, resolved roles, function maps, the open-role registry, model aliases and
+synced agent files are rolled back to the previous state. Extension, custom hook
+and function-handler modules are re-imported after reload. Disable the watcher
+with `ROLEBOX_HOT_RELOAD=false` or `0`; `asset_hot_reload` can then be used only
+as a manual trigger (disabled mode reports that nothing ran).
 
 ## DSH Web UI
 
@@ -766,4 +857,6 @@ Useful startup variables:
 
 Legacy `ROLEBOX_LOG_FILE` selects a single output file and takes precedence over
 directory selection on the writer. Explicit CLI read options can select another
-log source. Read `rolebox logs --help` before choosing filters or pruning logs.
+log source. The log directory is private (`0700`, files `0600`); a failing
+channel disables only its own file. Read `rolebox logs --help` before choosing
+filters or pruning logs.

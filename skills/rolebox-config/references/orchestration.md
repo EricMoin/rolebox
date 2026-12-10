@@ -14,33 +14,63 @@ and private rolebox graph targets have different scopes. See
 
 ## Direct dispatch settings
 
-The effective role-level YAML settings are positive numbers in milliseconds:
+The effective role-level YAML `dispatch:` settings are positive numbers. Time
+values are milliseconds; cost values are USD and may be fractional:
 
 ```yaml
 dispatch:
   backgroundStaleTimeoutMs: 900000
   syncPromptTimeoutMs: 600000
+  maxInputTokensPerRequest: 200000
+  maxOutputTokensPerRequest: 100000
+  maxCostPerRequest: 2.5
+  maxInputTokensPerSession: 100000
+  maxCostPerSession: 1
+  budgetSampleIntervalMs: 30000
 ```
 
-Supported global environment overrides include:
+The manager takes these settings from the selected effective primary role's
+`dispatch` block. Supported global environment overrides are:
 
 | Variable | Meaning and default |
 | --- | --- |
 | `ROLEBOX_DISPATCH_BG_STALE_MS` | Background stale timeout; 900000 |
 | `ROLEBOX_DISPATCH_MATERIALIZE_TIMEOUT_MS` | Result fetch timeout; 10000 |
 | `ROLEBOX_DISPATCH_RESULT_RETENTION_MS` | Result retention; 3600000 |
+| `ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST` | Request input token limit; unlimited |
+| `ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST` | Request output token limit; unlimited |
+| `ROLEBOX_DISPATCH_MAX_COST_PER_REQUEST` | Request cost limit (USD); unlimited |
+| `ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_SESSION` | Per-session input token limit; unlimited |
+| `ROLEBOX_DISPATCH_MAX_COST_PER_SESSION` | Per-session cost limit (USD); unlimited |
+| `ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS` | Budget sampling interval; 30000 |
 
-Environment values take precedence over role settings and defaults. Do not put
-`maxInputTokensPerRequest`, `maxCostPerRequest` or similar budget fields in the
-`dispatch` block: the current YAML loader retains only the two timeout fields.
-Do not assume an environment variable exists just because a manager type has a
-similarly named field. Use graph budgets for declared graph execution limits.
+Invalid, empty and non-positive environment values are ignored. Environment
+values take precedence over role settings, which take precedence over defaults.
+Budget sampling reads each running session's cumulative token/cost usage and
+records only the delta since the previous sample (at most once per configured
+interval; overlapping passes are skipped). Request limits are cumulative across
+all dispatched sessions for one parent session and are checked when launching
+or reopening a task and during sampling; exceeding one cancels the parent's
+running tasks. Per-session limits cancel the offending session. These limits
+apply to direct dispatch only; use graph node budgets for declared graph
+execution.
 
 Where available, `dispatch` accepts the resolved subagent ID and prompt;
 background dispatch returns a task ID, `dispatch_output` retrieves its result
 and `dispatch_cancel` cancels it. Reusing `session_id` continues a prior worker
 session. Wait for completion notifications before collecting results. Read the
 registered schema for background flags and per-task `timeout_ms` support.
+`dispatch_metrics` exports only inside the invoking tool's workspace root:
+`export_path` (and the `ROLEBOX_METRICS_EXPORT` fallback) is resolved against
+`worktree`/`directory`; relative paths are welcome, absolute paths outside that
+root and `..` traversal are refused before anything is written, and parent
+directories are created atomically with a unique temp file.
+`dispatch_status`, `dispatch_output`, `dispatch_cancel` and the legacy
+`task_search`/`task_graph`/`task_chronology`/`task_export`/`task_retry` tools
+only expose tasks dispatched by the calling session;
+foreign IDs report the same not-found result as unknown IDs. `task_budget` only
+reports the current tool-context session's own request budget; passing another
+session ID returns the same no-budget/not-found result as an unknown session.
 
 ## Graph engine v3
 
@@ -54,6 +84,10 @@ transport wrapper around the declaration and control commands.
 Use `include_prompt: true` when you need the full node instructions. Text search
 still matches stored prompts when they are omitted from the result; this option
 does not change the declaration, worker delivery or audit records.
+`graph_status`'s `export_path` is confined to the invoking tool's workspace
+root: relative paths resolve there, absolute paths must already be inside it,
+and traversal or outside paths are refused without writing. Parent directories
+are created and the file is replaced atomically from an owner-only temp file.
 
 There are no incremental `graph_create` / `graph_add_node` / `graph_add_edge`
 construction tools in this protocol. Signals do not settle graph-v3 nodes.
@@ -471,6 +505,13 @@ behavior; no timeout setting or heartbeat configuration is required.
 Adding/removing members and deleting a team remain creator-only operations.
 Task claim leases remain 30 minutes and can be renewed; an in-flight delivery
 protects its member's claims from expiry. This is separate from session liveness.
+
+Membership and lifecycle operations (`team_remove`, `team_delete`,
+`team_resume`) serialize through the durable team control record. While one is
+awaiting host abort/resume/creation calls, the reconciliation pump and
+incoming session failure events do not mutate members, deliveries or turns; the
+operation works from its paused snapshot and pending work is reconciled after
+control ends.
 
 Removing a member or deleting a team releases its team session descriptor and
 lease. Peers created or resumed by rolebox are disposed. When DSH has restored a

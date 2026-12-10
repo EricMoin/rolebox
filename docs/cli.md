@@ -27,6 +27,7 @@ rolebox init                          # Interactive wizard
 rolebox init my-role                  # Create role in ./my-role directory
 rolebox init my-role -y               # Skip prompts, use defaults
 rolebox init my-role -t subagents     # Use a specific template
+rolebox init my-role -y -t subagents --subagents "Researcher,Reviewer"
 ```
 
 **Templates:**
@@ -34,8 +35,20 @@ rolebox init my-role -t subagents     # Use a specific template
 | Template | Description |
 |---|---|
 | `minimal` | Just `role.yaml` and `PROMPT.md` |
-| `standard` | Role with skills, functions, and references directories |
+| `standard` | Role with skills, functions, references directories and the default functions |
 | `subagents` | Parent role with child sub-agent scaffolding |
+
+The template definitions are the single source of generated files and all YAML is
+serialized, so names/descriptions containing `:`, `#`, quotes or newlines round-trip
+safely. `--subagents`/`--subagent` takes comma-separated names; the flag may be
+repeated and every occurrence is collected in command-line order. It is required
+for `-t subagents` with `--yes`; other templates reject it in that mode. Names use role-ID rules and must be unique after lowercasing and
+whitespace-to-hyphen normalization; path separators, control characters, reserved
+Windows names and `--` are refused before writing. Child directories use the
+normalized slug (`Researcher` -> `subagents/researcher`) while the YAML `name` and
+prompt title keep the display name. Scaffolding is transactional: a missing target
+is published with one rename, an existing target is updated with backups and
+rollback, and a failure leaves no half-written role or temp directory.
 
 ### `install [role]`
 
@@ -63,6 +76,14 @@ rolebox install        # Select a source (if multiple) and a role to install
 
 After installing, run `rolebox sync opencode` to deploy the role.
 
+`install` and `update` share the same verification/placement transaction: download
+and integrity-check in a temporary tree, stage beside the destination, swap with
+rollback, then write the lock entry. Integrity and placement failures report
+`verifying`/`installing` progress failures; a failed attempt leaves the previous
+copy and lock entry intact. After a successful update the previous version
+directory is removed (best-effort; a warning names a path that could not be
+removed).
+
 ### `uninstall [role]`
 
 Remove an installed role and the sync links that point to it, in every sync target; links belonging to other roles, or a real directory at a target path, are left untouched.
@@ -75,7 +96,8 @@ rolebox uninstall     # Select an installed role to remove (asks for confirmatio
 
 A role installed from more than one source must be disambiguated with
 `source:role`; a bare role then fails with the list of sources instead of picking
-one arbitrarily.
+one arbitrarily. Interactive `info` and `uninstall` selectors use the same
+composite `source:role` spec, so the chosen copy is unambiguous.
 
 ### `sync <target>`
 
@@ -96,6 +118,11 @@ This creates symlinks from the target's rolebox directory to the installed role:
 | `dsh` | `~/.dsh/rolebox/{roleId}` (respects `DSH_HOME`) |
 
 Each symlink points to `~/.local/share/rolebox/roles/{registry}/{roleId}@{version}/`
+
+A harness target can hold only one directory per role ID. If the lock contains the
+same role ID from more than one source, `sync` refuses before changing the target,
+listing each `registry:role` spec and suggesting `rolebox uninstall <registry>:<role>`;
+nothing is overwritten and no built-in skill links are touched.
 
 Role directories are symlinks into that shared source, so a real directory at a
 target path is a divergence: it shadows the shared source and never receives
@@ -143,7 +170,9 @@ rolebox update --no-cache              # Bypass registry cache
 ```
 
 A bare role updates every copy (one per source) and each success line names the
-source it came from; `source:role` narrows the update to that copy.
+source it came from; `source:role` narrows the update to that copy. Updates use the
+same verified-placement transaction as installs, report integrity failures as
+verifying-phase failures, and remove the replaced version directory after success.
 
 ### `registry <subcommand>`
 
@@ -174,7 +203,11 @@ unprefixed role spec resolves from first, and `(built-in)` for the source that s
 with rolebox. The built-in source cannot be removed — `rolebox registry default
 oh-my-role` makes it the default again. Removing a source that still has installed
 roles warns and names the `rolebox uninstall <source>:<role>` command that removes
-them.
+them. URLs are shown with embedded credentials redacted to `***@` in human output,
+warnings, errors/progress lines and `--json`; this also covers malformed,
+unparseable or truncated URL values (credentials are removed before the
+`new URL` fallback). Other CLI human output escapes control characters from
+manifests, lock entries, config values and errors as `\xNN`.
 
 Adding a source validates its `registry.yaml` with a single fetch at the requested
 `--ref` before anything is written. The source kind is detected from the URL alone:
@@ -241,6 +274,16 @@ synced anywhere yet, every valid target is listed. Passing `--target`/`-t`
 skips the menu; in the non-interactive `--model` path an omitted target still
 defaults to opencode.
 
+Model identifiers are trimmed, non-empty, limited to 500 characters and must not
+contain newlines/control characters. The command updates only the top-level `model`
+field: a simple block-style line is replaced in place preserving the rest of the
+file and comments; flow/quoted-key/multi-line structures fall back to a semantic YAML
+rewrite (comments may be lost there). Invalid YAML and non-mapping files are refused
+without writing. Batch updates stage every temp file before committing and restore
+already replaced files on failure. "Apply one model to all subagents" offers "Keep
+current" only when all children already share the same non-empty model; choosing it
+changes nothing. Paths in messages are relative to the project directory.
+
 ### `bench <subcommand>`
 
 Create and run local role benchmarks on dsh. Evaluate final response text, captured workspace files, and trusted local command checks, with frozen role/fixture/check inputs and an independent process for each trial. See [Benchmarks on dsh](benchmarks.md) for the suite schema, provider configuration, scoring, and execution boundaries.
@@ -298,9 +341,20 @@ rolebox monitor --no-status                  # Hide the status overview panel
 rolebox monitor --watch                      # Live-refresh dashboard (1s default interval)
 rolebox monitor --watch --interval 5000      # Custom refresh rate
 rolebox monitor --watch --json               # NDJSON output (one JSON line per interval)
+rolebox monitor --watch --full-redraw        # Force a full frame each refresh
+rolebox monitor --export prometheus          # Export metrics in Prometheus text format
+rolebox monitor --export json --output monitor.json
 ```
 
 The TUI dashboard shows: active loops, graph workflows, dispatch summary (queue depth, concurrent slots), and concurrency pool health. Use `--no-status` to hide the overview panel.
+
+Watch mode redraws incrementally and prints a diff summary (`+added -removed ~changed`);
+`~` counts only tasks whose displayed state changed (not elapsed duration or activity
+age). `--full-redraw` forces a full frame each refresh and skips the diff line. Ctrl+C
+exits the alternate screen through the normal cleanup path (errors during a refresh
+also restore the terminal and propagate). `--export prometheus` writes Prometheus text
+whose HELP/TYPE appear once per metric family, label values are escaped per the
+exposition format, and histogram buckets merge `le` into the single label group.
 
 ### `logs`
 
@@ -355,6 +409,15 @@ legacy `opencode` field retained for backward compatibility. Each role's
 top-level `synced` and `symlinkValid` flags are host-neutral: they are true when
 any registered target reports the role as synced or valid, rather than reading
 opencode's copy. Read a specific harness from the `targets` array.
+
+Each lock entry is reported independently by its composite `registry:role` identity:
+`targets[].roles[]` includes `registry` (and `version`), and sync attribution follows
+the link's actual destination, so a link to another source's copy is not reported as
+synced for this one. `--check-updates` reports each copy's own source version. JSON
+registry URLs have credentials redacted to `***@` (malformed URL values are
+redacted and control-escaped as a valid JSON string); other JSON field values keep
+their data semantics while any embedded URL userinfo is still redacted. Human output
+escapes control characters.
 
 ### `host <harness> <connection> <action>`
 

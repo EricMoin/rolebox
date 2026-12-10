@@ -432,8 +432,10 @@ output by default, including run history; `include_prompt: true` restores them.
 Omitting prompts changes only what the read discloses: `query` still matches the
 stored prompt, and declaration, worker delivery and audit records are unchanged.
 `run_id` selects one archived run; without it the current
-run is read. `export_path` writes the selected rendering atomically to that path.
-An unreadable store is an error, never an empty successful inventory.
+run is read. `export_path` writes the selected rendering atomically to a path inside the
+invoking tool's workspace root; relative paths resolve there, absolute paths
+must already be inside it, and traversal/outside paths are refused before any
+write. An unreadable store is an error, never an empty successful inventory.
 
 ### `graph_audit`
 

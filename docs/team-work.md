@@ -73,6 +73,12 @@ Every membership change and completed team turn enters the stream. A managed mem
 
 Busy members accumulate events. Once idle, a member receives one batch through a fixed sequence number. The reservation is committed before any host prompt. The cursor advances only after a confirmed successful final turn following that delivery's unique marker in the transcript. An unrelated user turn cannot acknowledge a pending delivery.
 
+Membership and lifecycle operations (`team_remove`, `team_delete`,
+`team_resume`) serialize through a durable control record. While one awaits host
+calls, the reconciler and session failure events leave members, deliveries and
+turn counters untouched; pending work is reconciled after the control operation
+finishes.
+
 Each team allows at most eight members and two in-flight deliveries. Each host session also has a durable lease across teams, preventing two coordinators from prompting the same session concurrently. The default autonomous turn budget is 40, configurable to 1–100 when creating the team. A member turn has no wall-clock execution limit: the scheduler checks live host activity and session ownership instead of treating a quiet, unfinished turn as stalled. A failed turn does not spend that budget: the team pauses with the host's actual error, the member's cursor is kept, and `team_resume` replays the pending events. User-published events and new invitations stop after 5,000 stream entries; lifecycle cleanup remains possible.
 
 These limits bound automatic cooperation. They do not measure tokens or monetary cost, and claims coordinate work rather than provide a filesystem sandbox. Members should publish artifact references and review findings, and avoid overlapping edits until ownership is agreed.

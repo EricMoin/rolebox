@@ -28,12 +28,20 @@ skill, role's single-file skill, harness-global directory skill, then global
 single-file skill. The historical key `opencode_skills` declares global skills
 for the active harness, including Pi, DSH and Codex.
 
+Skill entries must be non-empty strings that are a single safe path component:
+letters/digits, `.`, `_` and `-`, starting with a letter or digit, at most 200
+characters. Invalid or non-string entries are warned about and ignored; they
+never participate in path lookup or generated symlinks.
+
 Skills supply instructions on demand. For role skills, use
 `load_role_skill({ name: "review-checklist" })` when available; it returns content
 and reference metadata. Resource visibility includes the owning role and its own
 nested children, with deeper children taking precedence on name collisions.
-Other roles' private workflow bodies are not available. Native host catalogs can
-have broader workspace scope, so do not infer private access from a catalog name.
+Other roles' private workflow bodies are not available. An active role (or one
+of its descendants) sees only its own tree; an explicit stale or unknown agent
+id sees no role assets. Only an unattributed call keeps the public top-level
+inventory (without private children). Native host catalogs can have broader
+workspace scope, so do not infer private access from a catalog name.
 
 `rolebox-config` is a packaged global skill independent of any role. Its name
 does not use the `rolebox--` prefix reserved for generated role skill entries.
@@ -57,10 +65,16 @@ references:
 ```
 
 The same `references` map can appear in skill frontmatter. Paths resolve from
-the declaring role/skill directory. `load_reference({ name: "api-spec" })` loads
-the whole document; `reference_search` searches passages. Use names returned by
-discovery instead of guessing nested IDs. Read files directly when the loader
-is unavailable. Reference-relative links resolve beside the reference.
+the declaring role/skill directory and must stay inside it: absolute paths,
+`..` escapes and symlink escapes are warned about and skipped. Malformed
+declarations are ignored. Frontmatter shape is validated: a skill with
+malformed known fields (for example a non-string `description` or a
+non-mapping `references`) is skipped with a warning, and references frontmatter
+is re-read when roles are resolved again, so hot reload picks up edits.
+`load_reference({ name: "api-spec" })` loads the whole document;
+`reference_search` searches passages. Use names returned by discovery instead
+of guessing nested IDs. Read files directly when the loader is unavailable.
+Reference-relative links resolve beside the reference.
 
 ## Functions
 
@@ -105,9 +119,19 @@ In hosts that support function activation:
 ```
 
 Positional values follow parameter declaration order; omitted values use their
-defaults. Active functions persist for the session. `auto_activate` activates
-the listed functions without a user prefix; `locked: true` prevents deactivation
-by the user or transitions. Do not set it unless that behavior is wanted.
+defaults. Scalar numeric/boolean parameter defaults are normalised to strings.
+Replacement values are inserted literally (characters such as `$&` are not
+interpreted). Active functions persist for the session. `auto_activate`
+activates the listed functions without a user prefix; `locked: true` prevents
+deactivation by the user or transitions. Do not set it unless that behavior is
+wanted.
+
+Function frontmatter is shape-validated when resolved: known fields with the
+wrong type (for example `observe` not being an array or a malformed `when`
+condition) cause that function to be skipped with a warning instead of failing
+later at runtime. `handlers` modules and hook/extension modules are re-imported
+after hot reload; a failed import is not cached permanently and is retried on
+the next call.
 
 ### Function state-machine metadata
 
@@ -162,8 +186,15 @@ conditions are separate from graph-v3 acceptance and operator policies.
 `plan` instructs investigation and planning; `execute` instructs implementation
 and verification. `loop` dispatches a fixed number of rounds to isolated child
 workers, for example `|loop:3,inherit| perform the assigned review`. Its origin
-session orchestrates; a user message cancels a running loop. `fresh` omits prior
-round context while `inherit` passes the previous summary.
+session orchestrates; an explicit stop command (`/stop-loop`) cancels a running
+loop, while ordinary user messages do not. `fresh` omits prior round context
+while `inherit` passes the previous summary. A cancel requested during the final
+round finishes as cancelled rather than complete. After a loop reaches a
+terminal phase, the same origin session may start a new loop; persisted state
+is flushed synchronously on shutdown and malformed loop files are ignored
+instead of being loaded. Duplicate detection fingerprints the base prompt,
+objective, agent and mode together. The `loop_*` status, history, output and
+cancel tools only resolve loops owned by the calling origin session.
 
 DSH's function listing does not itself activate `|name|` instructions. Codex MCP
 does not install rolebox's prompt-transform hooks in Codex. Use an explicit task
@@ -173,7 +204,10 @@ or loaded skill on hosts where persistent function activation is unavailable.
 
 Use `asset_search`, `asset_inspect` and `asset_validate` where registered. Check
 the active role tree, exact declared names, file existence and YAML frontmatter.
-Adding a file alone does not add an undeclared skill to the role's skill list.
+`asset_validate`'s `role_id` scopes dependency, reference and transition checks
+to that role ID or subagent subtree. Validation uses one production
+implementation (there is no second validator module). Adding a file alone does
+not add an undeclared skill to the role's skill list.
 References beneath `references/` do auto-discover. A missing resource should be
 fixed in its owning role, rather than copying another role's private assets into
 the global directory.

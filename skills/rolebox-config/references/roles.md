@@ -50,7 +50,7 @@ conversations without a rolebox role do not receive this instruction.
 | `mode` | `primary` (default), `subagent` or `all` |
 | `color`, `variant` | Host-dependent display/model metadata |
 | `temperature`, `top_p` | Model sampling settings; keep within the provider's supported ranges |
-| `skills`, `opencode_skills` | Role-local and harness-global skill names |
+| `skills`, `opencode_skills` | Role-local and harness-global skill names; each entry must be a single safe path component (see [Assets](assets.md)) |
 | `functions`, `disable_functions` | Add to default functions / remove named functions |
 | `auto_activate`, `locked` | Automatically activate listed functions / prevent their deactivation |
 | `references` | Map of reference names to paths or `{ path, description }` |
@@ -58,7 +58,7 @@ conversations without a rolebox role do not receive this instruction.
 | `tool_preload` | Tools to show on the first DSH Standard or Workbench request |
 | `memory` | Summary injection and DSH recall settings |
 | `subagents` | Inline child definitions; directories also work |
-| `dispatch` | Background and synchronous prompt timeouts |
+| `dispatch` | Dispatch timeouts, request/session token-cost limits and budget sampling interval |
 | `hooks`, `copilot` | Lifecycle hooks and composer draft suggestions (`copilot.draft`; the removed turn-end `enabled`/`rules`/`llm` keys are ignored with a warning) |
 | `graph` | Legacy selector only; see [Orchestration](orchestration.md) for effective graph configuration |
 
@@ -70,6 +70,9 @@ The current YAML loader does not retain `notifications` or `extensions`, even
 though programmatic role types expose them. See [Runtime features](runtime.md)
 for effective notification configuration and the extension limitation.
 
+Invalid skill-name entries and malformed reference paths are warned about and
+ignored rather than being used for lookup or sync; see [Assets](assets.md).
+
 `{env:VARIABLE_NAME}` is substituted in string values at load time, including
 prompt files. Missing variables stay as placeholders. Keep credentials in the
 environment or host credential store; do not print resolved secrets.
@@ -77,6 +80,16 @@ environment or host credential store; do not print resolved secrets.
 Model strings split at the first `/`: `example-provider/family/model-name`
 keeps `family/model-name` as the model ID. Rolebox aliases map IDs; actual provider
 registration and authentication belong to the harness.
+
+`rolebox config <role>` is the supported CLI way to change a role/model file: it
+validates the identifier (trimmed, non-empty, no newlines/control characters,
+maximum 500 characters) and writes the top-level `model` field safely — a simple
+`model:` line is replaced in place preserving other lines/comments, special YAML
+structures fall back to a semantic YAML rewrite, and invalid YAML or non-mapping
+documents are refused without modifying the file. `--model` is the non-interactive
+form; root-only updates use `--primary-only`. Apply-one-model-to-all subagents offers
+"Keep current" only when every child already shares the same non-empty model and
+that choice writes nothing.
 
 ## Tools and permissions
 
@@ -103,6 +116,11 @@ Use DSH's registered names when writing new rules. For common tools DSH also
 recognizes role configuration names such as `Bash`, `Read`, `Write` and `Edit`.
 An exact registered name takes precedence over its alternate spelling, followed
 by the longest matching trailing-star pattern.
+Every `tools` value must be a boolean. A non-boolean entry is treated as a
+denial and a malformed (non-map) `tools` field disables the role's tools; the
+loader logs a warning. Browse, computer, memory and other families share this
+exact-first, longest-wildcard evaluation and the same fail-closed treatment of
+malformed values.
 To give a DSH worker a fixed list of task tools, put `"*": false` and the
 allowed names in its `tools` map. The graph grant reads this map.
 
@@ -160,6 +178,18 @@ to three levels by default.
 Child names are compared by that canonical slug: case and whitespace/hyphen
 variants share one identity. Later inline definitions replace earlier ones;
 inline definitions take precedence over directory definitions with the same ID.
+
+`rolebox init -t subagents` generates file-based children from
+`--subagents "Name,Other"`: each directory is the normalized role-ID slug
+(lowercase, whitespace to hyphen, ASCII letters/digits/hyphen/underscore; no
+`--`, path separators or control characters), while `role.yaml`'s `name` and the
+prompt title keep the display name. Duplicate names after normalization and
+Windows-reserved path names are rejected before anything is written, as is a
+missing name list in `--yes` mode. The generated templates are the packaged
+single source of content: standard roles include the default functions
+(`plan`, `execute`, `loop`) and `skills/`, `functions/`, `references/` READMEs;
+the YAML is serialized, so `:`/`#`/quotes/newlines in names/descriptions round-trip
+safely.
 
 Direct children of a top-level role inherit omitted `model`, `color`, `variant`,
 `temperature`, `top_p`, `permission`, `tools` and `memory` fields.
@@ -258,8 +288,12 @@ human prompt; `deterministic` never scouts. Other hosts do not implement these
 DSH-specific prompt blocks.
 
 `inject: false` or `max_inject: 0` disables automatic summaries, not the memory
-tools. `memory_write`, `memory_recall`, `memory_list`, `memory_read` and
-`memory_update` operate within the caller's allowed workspace/role scope.
+tools. When summaries are enabled one store connection is reused for the host
+hook pipeline (OpenCode HookService or the Pi hook pipeline) instead of reopening
+SQLite on every system-prompt transform; disabling summaries also skips that
+open. `memory_write`, `memory_recall`, `memory_list`,
+`memory_read` and `memory_update` operate within the caller's allowed
+workspace/role scope.
 Add `functions: [memory]` for optional consolidation instructions where function
 activation is supported. In DSH, request consolidation directly instead of
 assuming `|memory|` activates instructions. A memory setting never grants tools

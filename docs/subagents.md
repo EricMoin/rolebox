@@ -46,6 +46,14 @@ team-lead/
 
 File-based subagents are discovered automatically from the `subagents/` directory. You can mix both approaches: some subagents inline, others file-based.
 
+`rolebox init -t subagents --subagents "Researcher,Reviewer"` generates these
+directories from validated names: the directory is the normalized role-ID slug
+(`subagents/researcher`), while the child `role.yaml` `name` keeps the display name.
+Duplicate names after normalization and names containing path separators, control
+characters, `--` or Windows-reserved path forms are refused before any file is
+written. With `--yes`, the subagents template requires `--subagents`; scaffolding is
+transactional (a failed write rolls back and leaves no partial role tree).
+
 ## Config inheritance
 
 Subagents inherit certain fields from the parent when not explicitly set.
@@ -84,7 +92,7 @@ Rolebox exposes three dispatch tools to the parent agent:
 | `dispatch_output` | Retrieve results from a completed background task |
 | `dispatch_cancel` | Cancel a running background task |
 
-A fourth tool, `dispatch_metrics`, provides runtime counters, gauges, and histograms for the dispatch subsystem when `ROLEBOX_METRICS` is set.
+A fourth tool, `dispatch_metrics`, provides runtime counters, gauges, and histograms for the dispatch subsystem when `ROLEBOX_METRICS` is set. Its optional `export_path` (or the `ROLEBOX_METRICS_EXPORT` fallback) is confined to the workspace root; paths outside it or traversal segments are refused.
 
 A fifth tool, `dispatch_budget`, reports token/cost budget status for the current dispatch request. It shows configured limits, current usage, remaining budget, and percentage used. The orchestrator agent calls this before dispatching more tasks to avoid exceeding budget limits.
 

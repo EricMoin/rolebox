@@ -113,7 +113,9 @@ that never logs opens nothing.
 
 **One file per channel.** A channel writes `<log dir>/<channel>.log`, with every
 character that is not a letter or a digit replaced by `-`: `graph:host` writes
-`graph-host.log`. Two processes logging different channels therefore never race
+`graph-host.log`. The log directory is created/owned as `0700` and log files as
+`0600`; an overlong channel name is shortened with a stable hash rather than
+failing on the filesystem name limit. Two processes logging different channels therefore never race
 over one rotation, a channel can be followed on its own, and the file names stay
 stable enough to document.
 
@@ -153,16 +155,18 @@ another process rotating also **waits** for that rotation instead of appending
 into the file about to be renamed, because those bytes travel with the inode into
 the copy being made.
 
-**The wait follows the holder's progress, not a stopwatch.** While it walks the
-retention ladder, the process holding the rotation lock refreshes the lock file's
-mtime at least every 5 ms, and a waiting writer keeps waiting while that mtime is
-younger than 25 ms. After that window, the writer also checks the lock owner's
-PID: a live process may have been paused by the scheduler, so the writer waits
-until the lock disappears or reaches the 10 s stale-lock limit. A dead or
-demonstrably dead owner releases the writer — one record per stalled lock instance,
-not one per record. The give-up is
-remembered per lock instance (inode + mtime), so a resumed heartbeat or a replaced
-lock arms the wait again. An earlier version gave up **permanently** after 25 ms,
+**The wait follows the holder's progress, not a stopwatch, and is bounded.**
+While it walks the retention ladder, the process holding the rotation lock
+refreshes the lock file's mtime at least every 5 ms, and a waiting writer keeps
+waiting while that mtime is younger than 25 ms. After that window, the writer
+also checks the lock owner's PID: a dead or demonstrably dead owner releases the
+writer immediately. Because the sink is synchronous, one wait is capped at 1 s
+instead of the 10 s stale-lock window, so a stalled holder cannot park the event
+loop for that whole window. Breaking a stale lock is serialized through unique breaker claim files: only
+the lowest-ranked live claim may remove the stale lock, claims are never
+replaced under a live owner, and a crashed claim is cleaned from its dead owner
+so rotation cannot be blocked forever. A give-up is remembered per lock instance (inode + mtime), so a resumed
+heartbeat or a replaced lock arms the wait again. An earlier version gave up **permanently** after 25 ms,
 and that one flag turned a single slow rotation into a process that appended into
 every later file mid-rename: rotated copies reached 39–50× the limit. The bound
 now is **the limit plus one record per concurrent writer**, because the gate is a
@@ -679,7 +683,9 @@ and which direction new call sites should take, is
 ## Limits worth knowing
 
 * `--follow` starts at the **current end** of every file, like `tail -f`: it does
-  not replay history, and `--limit`/`--order` do not apply to a stream. A source
+  not replay history, and `--limit`/`--order` do not apply to a stream. One poll
+  ingests at most 1 MiB per file across its passes, carries an incomplete line
+  and the rest of the bytes to later polls, and never cuts a valid line. A source
   with no files yet is also like `tail -f`: the command waits, says so on stderr
   and delivers the first record written — it does not exit just because the
   directory (or the file) is empty at the moment it starts.
@@ -694,7 +700,8 @@ and which direction new call sites should take, is
   that budget. A record that arrives while *another process* is rotating waits
   for that rotation while the holder keeps refreshing its lock (a 5 ms heartbeat;
   25 ms without progress triggers a liveness check), which is the same rotation the
-  process holding the lock is already performing. The numbers, the
+  process holding the lock is already performing; one synchronous wait is capped
+  at 1 s. The numbers, the
   10,000-record burst and the revisit trigger are in
   [logging-architecture.md](logging-architecture.md#what-one-write-costs-measured).
   There is therefore **no write queue and nothing for the writer to drop**: the

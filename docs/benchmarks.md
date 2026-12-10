@@ -4,7 +4,7 @@
 
 The benchmark implementation runs a self-contained role in a real dsh primary session, scores its final response or working files, and saves the evidence locally. Workspace cases can run trusted local checks against the role's resulting files. It supports `init`, `validate`, `doctor`, `run`, `watch`, `report`, `baseline`, and historical `compare`. The broader design is not fully implemented.
 
-Each trial gets a separate process, workspace, home, and runtime state. The role is frozen before execution, and the adapter checks the activated role prompt and the actual top-level provider/model route. A trial is one case executed once; increasing `repetitions` creates independent trials rather than retrying a failed answer until it passes.
+Each trial gets a separate process, workspace, home, and runtime state, including private HOME, DSH home, XDG config/data/cache/state, rolebox data/config and temporary directories. The role is frozen before execution, and the adapter checks the activated role prompt and the actual top-level provider/model route. A trial is one case executed once; increasing `repetitions` creates independent trials rather than retrying a failed answer until it passes.
 
 ## First run
 
@@ -233,7 +233,7 @@ Artifact capture and checks require a completed model task with confirmed termin
 
 File assertion paths are workspace-relative, such as `src/sum.mjs`; do not prefix them with `./` or use `..`. Missing files fail their assertion. Text assertions preserve case and whitespace, reject invalid UTF-8 or NUL-containing content, and do not trim or normalize. File and command assertions require a workspace fixture; final-response assertions may be combined with them.
 
-Commands use an argument array without a shell. The runner replaces `{workspace}` and `{checks}` inside arguments with their temporary directories; `{checks}` requires a checks directory. The working directory is the result copy. Shell operators and environment substitutions are not interpreted. The command gets fresh home/temp/state directories and a small runtime environment containing `PATH` and locale/timezone settings; provider credentials from `host.env` are not forwarded to grading commands.
+Commands use an argument array without a shell. The runner replaces `{workspace}` and `{checks}` inside arguments with their temporary directories; `{checks}` requires a checks directory. The working directory is the result copy. Shell operators and environment substitutions are not interpreted. The command gets fresh home, XDG config/data/cache/state and temp directories and a small runtime environment containing `PATH` and locale/timezone settings; provider credentials from `host.env` are not forwarded to grading commands. Worker trials and grading commands share this isolation policy.
 
 `argv` contains 1–64 arguments of at most 4,096 characters each. `timeoutMs` defaults to 10,000 and accepts 100–60,000 milliseconds; it applies separately to each command. `expectedExitCode` defaults to `0` and accepts integers from 0 to 255. These grading deadlines are separate from the model task deadline and do not form a run-wide budget.
 

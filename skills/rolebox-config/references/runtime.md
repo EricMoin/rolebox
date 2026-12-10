@@ -5,7 +5,12 @@
 Global gates live in `<rolebox-config-home>/config.yaml`; project gates live in
 `<workspace>/.rolebox/config.json`. DSH also exposes host plugin options. Any
 explicit `false` or invalid/unreadable configuration disables that family at
-startup; an enablement elsewhere cannot override the veto.
+startup; an enablement elsewhere cannot override the veto. Gate files are
+parsed with a `(path, mtime, size)` cache shared by both gates, and the optional
+Playwright probe is cached, so building many role configs does not re-read or
+re-probe them; a rewritten file is detected on the next lookup. Entries resolve
+gates once at startup, so restart the host after changing a gate that controls
+tool registration.
 
 ```yaml
 computerUse: false
@@ -227,8 +232,50 @@ one exited. A conflicting option on a live match returns an error.
 Omit `reuse_key` when you want a separate process.
 
 Use `close` when the whole interaction is finished. Terminals belong to the
-current host session and plugin process. The default idle timeout is ten
-minutes and can be set at creation with `idle_timeout_ms`.
+current host session and plugin process; plugin shutdown terminates and clears
+them, exited records are bounded, and the idle timeout closes the process
+(escalating to SIGKILL) rather than leaving it live. The default idle timeout is
+ten minutes and can be set at creation with `idle_timeout_ms`. Child processes
+inherit the host environment and merge the optional `env` object; `shell: true`
+rejects non-empty `args` (put them in `command`). An `until` pattern is limited to
+512 characters and refuses backreferences, lookaround and nested/quantified
+repetition that could block the event loop.
+
+## Web tools
+
+`web_fetch`, `web_read` and `web_search` share one local HTTP safety/IO boundary:
+
+- Only `http`/`https` URLs are fetched. Loopback, private, link-local, CGNAT,
+  multicast/reserved/test IPv4 ranges and the equivalent IPv6 ranges (unspecified/
+  loopback, IPv4-compatible/mapped-private, NAT64, ULA, link-local, site-local,
+  multicast, documentation) are refused, as are `localhost`, `*.local` and
+  `*.internal`. Every hostname is also resolved before the request and refused if
+  any address is in those ranges.
+- Redirects are followed manually for at most five hops; every hop re-runs the URL
+  and DNS checks. Cross-origin hops drop `Authorization`,
+  `Proxy-Authorization` and `Cookie`; a 303 (and 301/302 from a non-GET/HEAD
+  request) becomes a bodyless GET. Security refusals are terminal: they are not
+  retried and never escalate to the Jina or browser engine.
+- Host resolution is a pre-connection check, so a resolver may return a different
+  address at connect time (DNS-rebinding TOCTOU); a resolver error is treated as
+  "no result" and left to the connection to fail (fail-open). Playwright/Crawlee
+  browser engines run outside this per-hop boundary and have the machine's normal
+  network reachability, including internal redirects/subresources. Jina Reader
+  fetches the target from Jina's servers — the local checks protect the local
+  request, not the remote fetch.
+- Response bodies are hard-capped (20 MiB shared reader, registry limits are
+  separate) and streaming readers cancel on overflow; search providers fail a
+  provider on an oversized/truncated body. Page output is truncated by UTF-8 byte
+  budget, counting the truncation marker, never splitting a multi-byte character.
+- Jina Reader/Search share one anonymous 15 RPM token bucket across tools (burst
+  capacity is 15), and DuckDuckGo parsing skips malformed/unsafe result entries
+  (including bad percent-encoding and non-http(s) schemes) instead of failing the
+  whole search.
+
+`ROLEBOX_WEB_USER_AGENT` overrides the neutral User-Agent (printable ASCII, max
+256 characters); `ROLEBOX_WEB_HOST_MIN_INTERVAL_MS` adjusts the default minimum
+gap between same-origin request starts. The built-in `webfetch_redirect_guard`
+hook is only an error hint and does not replace this SSRF protection.
 
 ## Hooks and recovery
 
@@ -289,7 +336,11 @@ Supported events are `chat.message`,
 `tool.execute.before`, `tool.execute.after`, `system.transform`, and `event`.
 `filter.tools` selects tool names, `filter.eventTypes` selects event subtypes.
 Lower priorities run earlier; default is 50. Phase is `before` or `after`
-built-ins, default `after`. A hook failure is logged independently.
+built-ins, default `after`. A hook failure is logged independently. Both
+built-in and custom `tool.execute.after` hooks run their `before` and `after`
+phases even when the session has no active functions. Hook modules are
+re-imported after hot reload; custom hooks with the same `name` declared by
+different roles each receive `onDispose`.
 
 Known `hooks.builtin` keys:
 
@@ -608,8 +659,17 @@ delivery only within the user's requested scope.
 Events include `idle`, `question`, `permission`, `error`, `dispatch_complete`,
 `dispatch_progress`, `loop_complete`, `approval_pending`, `session_deleted` and
 custom names. Per-event settings include `enabled`, `channels`, `titleTemplate`,
-`messageTemplate`, `throttle` and `quietHoursOverride`. `questionToolNames`
-customizes detection. A quiet-hours range can specify `days: [Mon, Tue]`.
+`messageTemplate`, `throttle` and `quietHoursOverride`; an event's `channels`
+replace the global channel list only for that event and are cached separately
+from other events. Per-event throttle windows/maxima are evaluated independently
+of the top-level window (the top-level prune never shortens them).
+`questionToolNames` customizes detection. Quiet-hours ranges evaluate in the
+configured timezone; `days` names the day the range starts (a 22:00–07:00
+Monday range includes Tuesday morning), and `nextActiveTime` returns the
+timezone-aware end. Full-day (`start == end`) ranges are quiet all day and end
+at the next same-time boundary.
+Custom-command and webhook logs keep only the executable/URL without arguments,
+userinfo, query or fragment; toast failure logs contain the sender error code.
 `ROLEBOX_NOTIFICATIONS_ENABLED=false` or `0` disables the global configuration.
 
 Programmatic role notification configuration replaces scalar defaults and the
@@ -621,7 +681,10 @@ claim a per-role YAML notification override will work in this version.
 
 The extension registry supports custom conditions, graph topologies, recovery
 strategies/patterns, notification channels and observe events. It is additive;
-module failures are logged and skipped. A `recovery_patterns` module is validated
+module failures are logged and skipped. Extension modules are re-imported after
+hot reload, and unloading the registry removes the registrations it added
+(conditions, observe handlers, channel factories, recovery strategy names and
+engine strategies/patterns). A `recovery_patterns` module is validated
 at load: a category outside the built-in vocabulary or a non-callable `match`
 export is skipped with a warning, and a malformed match result is treated as no
 match with one warning per pattern. However, the current YAML role loader
@@ -680,8 +743,9 @@ remaining workspaces and waits for their cleanup.
 Cleanup drains accepted calls first; ordinary LSP requests can each take up to
 30 seconds to time out. The shutdown request has a separate two-second deadline,
 followed by SIGTERM and, if the process remains alive for another two seconds,
-SIGKILL. This bounds shutdown negotiation, not the total time spent draining a
-tool that performs several requests. Failed or timed-out initialization also
+SIGKILL with a short bounded wait for its exit event. This bounds shutdown
+negotiation, not the total time spent draining a tool that performs several
+requests. Failed or timed-out initialization also
 awaits this termination sequence before another start can use that language.
 Three consecutive startup failures require `lsp_restart_server`; a successful
 initialization resets the failure count, so healthy restarts do not accumulate
@@ -717,9 +781,11 @@ file call reopens its document in the replacement process.
 Individual operations depend on the server's advertised capabilities. An
 unsupported operation reports that limitation. Capabilities are negotiated at
 initialization; dynamic capability registration is not implemented or advertised.
-Rename returns an edit preview;
-formatting and execute-code-action tools can write files. Use host logs for
-discovery, startup and protocol failures.
+Rename returns an edit preview. Formatting and execute-code-action tools can
+write files only inside the workspace: non-`file:` or outside-workspace edit
+URIs are refused, writes use the atomic replace path under path locks, and a
+file changed while the server was computing edits is not overwritten. Use host
+logs for discovery, startup and protocol failures.
 
 DSH graph workers can use registered LSP tools allowed by the node role, including the file-writing
 `lsp_format_document`, `lsp_format_range` and `lsp_execute_code_action` tools.

@@ -185,9 +185,21 @@ A source is chosen by you, but everything it *returns* is treated as untrusted:
   directory — `..` traversal, absolute names, escaping symlinks, hardlinks whose
   partner lies outside the tree — are refused, and the role directory actually
   delivered must be a real directory inside the tree.
-- **Text is escaped where it is printed.** A version or description carrying
-  control characters is rendered as `\xNN` instead of being emitted to the
-  terminal, and a password embedded in a source URL is shown as `***@`.
+- **Text is escaped where it is printed.** Every CLI command escapes control
+  characters from manifests, lock entries, config values, errors and progress lines
+  as `\xNN` instead of emitting them to the terminal. A password or username embedded
+  in a URL is redacted to `***@` in all human output, warnings, errors, progress and
+  JSON (`status` registries, `registry list`), including malformed or unparseable URL
+  values and URL-shaped names/specs in error messages; other JSON values keep their
+  data semantics (embedded URL userinfo is still redacted).
+- **Shared verified-placement transaction.** `install` and `update` download and
+  integrity-check in a temp tree, stage beside the destination, swap with rollback
+  and only then write the lock entry; failures leave the previously installed copy
+  and lock entry intact. A successful update removes the replaced version directory.
+- **One role ID per harness target.** Multiple registry copies of one role are kept
+  in the lock (composite `registry:role` identity), but `sync` refuses to deploy
+  them into one target and lists the conflicting specs; `status`, interactive
+  info/uninstall and `--check-updates` distinguish each copy by source.
 - **A role id is a path segment.** Ids and versions must be free of separators,
   `..`, control characters and Windows-reserved names before they become a
   directory name.

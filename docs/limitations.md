@@ -8,6 +8,13 @@
 - No conditional functions based on project context
 - Recursive file-based subagent nesting is supported (max depth: 3). `--` is reserved as the parent/child separator.
 - `--` is reserved in role IDs (used as the parent/child separator)
+- **Multi-source role conflict:** one harness target can hold only one directory per
+  role ID. If the same role ID is installed from several registry sources, `sync`
+  refuses instead of guessing which copy to deploy; uninstall the unwanted
+  `registry:role` copy. There is no automatic default-source selection for sync.
+- **CLI display safety:** terminal output escapes control characters from untrusted
+  fields, and URL credentials are redacted in human and JSON output; the underlying
+  stored config/lock values are unchanged.
 
 ## Pi (plugin platform) parity
 
@@ -188,6 +195,30 @@ Operating-system permissions and these platform limits still apply.
   and host transport. They do not establish live behavior on every operating
   system. The separate macOS capture tests require a GUI session and OS grants.
   No test sends real mouse or keyboard input.
+
+## Web tools
+
+`web_fetch`, `web_read` and `web_search` enforce a local HTTP safety boundary, with
+these residual limits:
+
+- **Pre-connection DNS check only.** The hostname is resolved and checked before each
+  request, but the runtime resolves again when connecting, so a malicious resolver can
+  change the answer between the two (DNS-rebinding TOCTOU). A resolver failure is
+  fail-open (the connection failure is then reported) and this is not connection-level
+  IP pinning. Redirects are followed manually (max 5, every hop re-validated) and
+  cross-origin hops drop credential headers.
+- **Browser engines are outside the per-hop boundary.** Playwright/Crawlee have the
+  machine's normal network reachability, including internal redirects and subresources;
+  they are only reached after the initial URL validation, and a local security refusal
+  never escalates to them. Jina Reader fetches the target from Jina's servers, so the
+  local validation does not constrain Jina's remote request.
+- **Bounds are byte-level.** Response bodies are capped (20 MiB shared reader; search
+  providers fail when truncated) and page output is truncated by UTF-8 byte budget with
+  the marker counted; very large legitimate pages are truncated, not fully returned.
+- **Shared Jina quota and SERP skipping.** Jina Reader/Search share one 15 RPM anonymous
+  token bucket (burst up to 15), so concurrent tools wait for the same quota.
+  DuckDuckGo entries with invalid encoding or non-http(s) URLs are skipped instead of
+  failing the whole search.
 
 ## Browser use
 

@@ -113,4 +113,5 @@ export default {
 
 - Hooks never crash the agent. Every hook handler is wrapped in try/catch — failures log a warning and continue.
 - The `inject()` mechanism appends to the next system prompt via the existing `appendCorrection` system, the same pathway used by built-in guardrails.
-- Module loading failures (missing file, syntax error) are logged and the hook is skipped — the registry stores `null` and continues.
+- Module loading failures (missing file, syntax error) are logged and the hook is skipped for that run; a failed import is not cached permanently and a later reload/event retries it.
+- Hot reload clears the hook module cache; hooks with the same `name` from different roles are each registered and each receive `onDispose`.

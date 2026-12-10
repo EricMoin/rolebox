@@ -250,6 +250,8 @@ configureLogging({ sinks: [toJsonStdout] });
   record no longer reaches a file.
 * Configuration **merges** field by field: a later `configureLogging({ level })`
   keeps the sink list, the log directory and the role.
+* A file write failure disables only that channel's destination; other channels
+  keep logging. A failure to prepare the shared directory disables the sink.
 * The pipeline wraps your list in the isolating fan-out
   (`src/log/sinks/fanout.ts`): each member is called inside its own guard, and a
   member that throws loses only its own copy. The first failure per destination
@@ -283,7 +285,9 @@ directory is resolved in this order (`src/log/sinks/file.ts`):
 6. `<tmpdir>/rolebox-logs`.
 
 The directory is created lazily on the first write, so a process that never logs
-opens nothing.
+opens nothing. It is kept private (`0700`; files `0600`) because records can
+contain paths and diagnostics; an overlong channel stem is truncated with a
+stable hash so one channel cannot make the whole sink fail with ENAMETOOLONG.
 
 **Rotation** happens before a line is appended, and the size it compares is read
 from the file itself, not counted per process: at `ROLEBOX_LOG_MAX_BYTES`
@@ -328,9 +332,15 @@ keeps the copy bound when a rotation is slow: the holder refreshes its lock's
 mtime at least every `ROTATE_HEARTBEAT_MS` (5 ms) while it scans slots and
 shifts copies, and a writer keeps waiting while that mtime is younger than
 `ROTATE_WAIT_MS` (25 ms) — five missed heartbeats. The waiter then checks the
-lock owner's PID: a live owner may be descheduled, so it is waited out until
-the lock disappears or reaches the 10 s stale-lock limit. A dead or
-demonstrably dead owner releases the writer. The give-up is remembered per lock *stamp*
+lock owner's PID. Because this path is synchronous, the whole wait is capped at
+`ROTATE_MAX_WAIT_MS` (1 s): a live-but-stalled or descheduled owner is abandoned
+after that ceiling rather than parking the event loop for the 10 s stale-lock
+window, and a dead owner releases the writer. Stale-lock breaking is serialized
+through unique breaker claim files ranked by creation order; only the lowest
+live claim removes the stale lock, no path is reused under a live owner, and a
+claim left by a crashed process is recovered from its dead owner so it cannot
+permanently stop rotation. The
+give-up is remembered per lock *stamp*
 (inode + mtime), so the holder's next refresh, or a replaced lock file, arms the
 wait again; it used to be a permanent per-process flag, and that one difference
 let a single slow rotation turn a process into a writer that appended into every
@@ -357,8 +367,8 @@ they overshoot by and not just a fraction (about +0.5× at a 1 KB limit with
 ~280-byte records). The other residual is a holder that has *stopped* progressing
 for a whole `ROTATE_WAIT_MS` and whose owner is demonstrably dead: the
 waiter appends — one stalled record per stalled lock instance, not one per record.
-A live owner is waited out up to `ROTATE_LOCK_STALE_MS`, which breaks a stale lock
-and resumes rotation. Measured
+A live owner is waited out up to `ROTATE_MAX_WAIT_MS`; a stale lock is broken
+(under the breaker lock) and rotation resumes. Measured
 on the deep-ladder load that broke the stopwatch version (three real processes,
 one channel, a 1 KB limit, `RETAIN` 4096, writers back to back): the worst
 rotated copy fell from **27.6×** the limit (28,300 B) to **1.58–1.70×**
@@ -424,8 +434,8 @@ rotation lock (above) is charged to the crossing record.
   mean / 0.466 ms p99; a 10,000-record burst 185.6 ms — so the heartbeat and the
   per-stamp give-up left the per-record cost where it was. A record that arrives while
   another process holds the lock waits for that rotation for as long as it is
-  progressing (`ROTATE_WAIT_MS` is the no-progress window, not a deadline) — the
-  one case where a record pays a rotation it did not cause, and it is the same
+  progressing (up to `ROTATE_MAX_WAIT_MS`; `ROTATE_WAIT_MS` is the no-progress
+  window, not the total deadline) — the one case where a record pays a rotation it did not cause, and it is the same
   rotation the lock holder is paying. What it pays is that rotation's own
   duration: ~0.3 ms at the default `RETAIN` 3, tens of milliseconds on the
   deliberately deep ladders the probe uses. One rotation
@@ -461,7 +471,17 @@ prunes exactly `<D>`, and why the write side keeps the opposite precedence
 
 **What a read tolerates.** The files are shared with other processes, other
 versions and a human with an editor, so a line that is not JSON, or JSON that is
-not a record, is counted (`skippedLines`) and skipped, never thrown. A record
+not a record, is counted (`skippedLines`) and skipped, never thrown. Query reads
+stream files in bounded chunks and keep only a top-K selection (default 1000)
+instead of loading and sorting every file; a line longer than 4 MiB of UTF-8 is
+counted malformed on both the query and follower paths. `readLogView` selects only the newest/oldest window it must answer
+(plus the whole edge timestamp group, which its cursor contract requires) in
+bounded passes rather than materialising all matching history; the second pass
+uses a complete-selection range helper scoped by the explicit since/until edge
+bounds, not a sentinel limit. The follower
+ingests at most 1 MiB per file per poll across its rotation-catching passes,
+carries an incomplete line to the next poll, and discards a line beyond the
+query limit only when it passes its terminating newline. A record
 missing a key is normalised to the writer's default for it, and unknown extra
 keys are ignored. A missing directory answers an empty result.
 
