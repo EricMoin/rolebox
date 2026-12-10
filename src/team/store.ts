@@ -125,6 +125,7 @@ function syncDirectory(path: string): void {
 interface CachedTeam {
   mtimeNs: bigint;
   size: bigint;
+  dataVersion: number;
   state: TeamState;
 }
 
@@ -307,6 +308,17 @@ export class TeamStore {
     return readState(this.connection(id), id);
   }
 
+  /**
+   * SQLite's `data_version` changes when another connection commits, even
+   * when the file's size and timestamp happen to stay unchanged (a same-size
+   * UPDATE on a filesystem with coarse timestamp resolution).
+   */
+  private dataVersion(id: string): number {
+    const row = this.connection(id).query("PRAGMA data_version").get() as { data_version?: unknown } | undefined;
+    if (!row || typeof row.data_version !== "number") throw corrupt();
+    return row.data_version;
+  }
+
   list(): TeamState[] {
     this.assertOpen();
     const states: TeamState[] = [];
@@ -331,13 +343,20 @@ export class TeamStore {
       seen.add(entry.name);
       const cached = this.listCache.get(entry.name);
       if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
-        states.push(structuredClone(cached.state));
-        continue;
+        try {
+          if (this.dataVersion(entry.name) === cached.dataVersion) {
+            states.push(structuredClone(cached.state));
+            continue;
+          }
+        } catch {
+          // Fall through to read(), which reports the precise storage error.
+        }
       }
       const fresh = this.read(entry.name);
       this.listCache.set(entry.name, {
         mtimeNs: stat.mtimeNs,
         size: stat.size,
+        dataVersion: this.dataVersion(entry.name),
         state: structuredClone(fresh),
       });
       states.push(fresh);
