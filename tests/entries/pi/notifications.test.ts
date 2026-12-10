@@ -115,12 +115,14 @@ function roleWithChannels(): ResolvedRole {
 }
 
 function wire(bridge: PiEventBridge, roles: ResolvedRole[] = [roleWithChannels()]): PiNotificationWireResult {
-  return wirePiNotifications({
+  const wiring = wirePiNotifications({
     eventBridge: bridge,
     resolvedRoles: roles,
     client: createMockClient(),
     dir: process.cwd(),
   });
+  wirings.push(wiring);
+  return wiring;
 }
 
 /** Write a YAML global notification config into the temp dir. */
@@ -144,12 +146,17 @@ async function waitFor(cond: () => boolean, timeoutMs = 800): Promise<boolean> {
 }
 
 let tmpDir: string;
+const wirings: PiNotificationWireResult[] = [];
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "pi-notif-"));
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const wiring of wirings.splice(0)) {
+    try { wiring.unsubscribe(); } catch { /* Already torn down by the test. */ }
+    try { await wiring.manager.dispose(); } catch { /* Dispose is idempotent. */ }
+  }
   delete process.env[ENV_CONFIG];
   delete process.env[ENV_ENABLED];
   rmSync(tmpDir, { recursive: true, force: true });
