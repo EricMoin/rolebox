@@ -30,6 +30,14 @@ function makeContext(overrides?: Partial<PluginContext>): PluginContext {
   };
 }
 
+const services: NotificationService[] = [];
+
+function makeService(): NotificationService {
+  const service = new NotificationService();
+  services.push(service);
+  return service;
+}
+
 // ── tests ──────────────────────────────────────────────────────────
 
 describe("NotificationService", () => {
@@ -40,7 +48,8 @@ describe("NotificationService", () => {
     originalEnv = { ...process.env };
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    for (const service of services.splice(0)) await service.dispose();
     // Restore original env vars
     for (const key of Object.keys(originalEnv)) {
       if (process.env[key] !== originalEnv[key]) {
@@ -70,7 +79,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       process.env.ROLEBOX_NOTIFICATIONS_ENABLED = "false";
       delete process.env.ROLEBOX_NOTIFICATIONS_CONFIG;
 
-      const svc = new NotificationService();
+      const svc = makeService();
       const ctx = makeContext();
       await svc.init(ctx);
 
@@ -84,7 +93,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       process.env.ROLEBOX_NOTIFICATIONS_ENABLED = "0";
       delete process.env.ROLEBOX_NOTIFICATIONS_CONFIG;
 
-      const svc = new NotificationService();
+      const svc = makeService();
       const ctx = makeContext();
       await svc.init(ctx);
 
@@ -97,7 +106,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       delete process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
       delete process.env.ROLEBOX_NOTIFICATIONS_CONFIG;
 
-      const svc = new NotificationService();
+      const svc = makeService();
       const ctx = makeContext();
       await svc.init(ctx);
 
@@ -119,7 +128,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
         process.env.ROLEBOX_NOTIFICATIONS_CONFIG = tmpFile;
         delete process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
 
-        const svc = new NotificationService();
+        const svc = makeService();
         const ctx = makeContext();
         await svc.init(ctx);
 
@@ -146,7 +155,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
         process.env.ROLEBOX_NOTIFICATIONS_CONFIG = tmpFile;
         delete process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
 
-        const svc = new NotificationService();
+        const svc = makeService();
         const ctx = makeContext();
         await svc.init(ctx);
 
@@ -166,7 +175,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       process.env.ROLEBOX_NOTIFICATIONS_CONFIG = "/tmp/nonexistent-notif-config.yaml";
       delete process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
 
-      const svc = new NotificationService();
+      const svc = makeService();
       const ctx = makeContext();
 
       // Should not throw despite missing file
@@ -182,7 +191,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
 
   describe("dispose", () => {
     it("unsubscribes all event bus listeners", async () => {
-      const svc = new NotificationService();
+      const svc = makeService();
       const bus = new EventBus();
       const ctx = makeContext({ bus });
 
@@ -214,7 +223,7 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
     });
 
     it("is safe to call twice (idempotent)", async () => {
-      const svc = new NotificationService();
+      const svc = makeService();
       const bus = new EventBus();
       const ctx = makeContext({ bus });
 
@@ -226,27 +235,27 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
     });
 
     it("is safe to call without init (no crash)", async () => {
-      const svc = new NotificationService();
+      const svc = makeService();
       await expect(svc.dispose()).resolves.toBeUndefined();
     });
   });
 
   describe("health", () => {
     it("reports unhealthy before init", () => {
-      const svc = new NotificationService();
+      const svc = makeService();
 
       expect(svc.health()).toEqual({ status: "unhealthy", detail: "NotificationManager not initialized" });
     });
 
     it("reports healthy after init once the bus subscriptions exist", async () => {
-      const svc = new NotificationService();
+      const svc = makeService();
       await svc.init(makeContext());
 
       expect(svc.health()).toEqual({ status: "healthy" });
     });
 
     it("reports degraded after dispose drops the bus subscriptions", async () => {
-      const svc = new NotificationService();
+      const svc = makeService();
       await svc.init(makeContext());
       await svc.dispose();
 
