@@ -44,6 +44,18 @@ function createTestStore(): { store: TaskStateStore; dir: string } {
   return { store, dir };
 }
 
+/** Wait for the fire-and-forget migration save to reach `version`. */
+async function waitForPersistedVersion(path: string, version: number, timeoutMs = 5000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  let parsed: any;
+  do {
+    try { parsed = JSON.parse(readFileSync(path, "utf-8")); } catch { parsed = undefined; }
+    if (parsed?.version === version) return parsed;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+  return parsed ?? JSON.parse(readFileSync(path, "utf-8"));
+}
+
 const dirs: string[] = [];
 
 afterEach(() => {
@@ -253,11 +265,7 @@ describe("TaskStateStore", () => {
       expect(t.messageCountAtStart).toBe(0);
 
       // Wait for the fire-and-forget async v1→v2 migration save to complete
-      await new Promise((r) => setTimeout(r, 50));
-
-      // Verify disk file is now v5
-      const raw = readFileSync(path, "utf-8");
-      const parsed = JSON.parse(raw);
+      const parsed = await waitForPersistedVersion(path, 5);
       expect(parsed.version).toBe(5);
       expect(parsed.tasks[0].concurrencyKey).toBeUndefined();
       expect(parsed.tasks[0].messageCountAtStart).toBe(0);
@@ -590,11 +598,7 @@ describe("TaskStateStore", () => {
       expect(t.result).toBeUndefined();
 
       // Wait for the fire-and-forget async v3→v4 migration save
-      await new Promise((r) => setTimeout(r, 50));
-
-      // Verify disk file is now v5
-      const raw = readFileSync(path, "utf-8");
-      const parsed = JSON.parse(raw);
+      const parsed = await waitForPersistedVersion(path, 5);
       expect(parsed.version).toBe(5);
       expect(parsed.tasks[0].id).toBe("bg_v3mig");
       expect(parsed.tasks[0].result).toBeUndefined();
@@ -734,8 +738,7 @@ describe("TaskStateStore", () => {
       }), "utf-8");
       const loaded = store.load();
       expect(loaded!.outbox).toEqual(["bg_migrate_outbox"]);
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      const persisted = JSON.parse(readFileSync(path, "utf-8"));
+      const persisted = await waitForPersistedVersion(path, 5);
       expect(persisted.version).toBe(5);
       expect(persisted.outbox).toEqual(["bg_migrate_outbox"]);
     });
