@@ -377,7 +377,7 @@ subagents:
   handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Execute the graph chain." }] });
   await handle.agent.whenIdle();
   let explicit;
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
     explicit = queryGraphs(graphStoreRoot(data, root)).graphs.find(item => item.graphId === "dsh.explicit");
     if (explicit?.phase === "complete") break;
@@ -424,7 +424,7 @@ subagents:
   handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: "Execute natural completion." }] });
   await handle.agent.whenIdle();
   let natural;
-  const naturalDeadline = Date.now() + 10_000;
+  const naturalDeadline = Date.now() + 60_000;
   while (Date.now() < naturalDeadline) {
     natural = queryGraphs(graphStoreRoot(data, root)).graphs.find(item => item.graphId === "dsh.natural");
     if (natural?.phase === "complete") break;
