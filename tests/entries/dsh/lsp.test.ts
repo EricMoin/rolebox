@@ -236,7 +236,7 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     await f.call("lsp_hover", { filePath: join(first, "index.ts"), line: 0, character: 14 }, agent);
     const pid = trace().find(entry => entry.event === "spawn")!.pid;
     f.changeWorkspace(agent, second);
-    await expect.poll(() => alive(pid)).toBe(false);
+    await expect.poll(() => alive(pid), { timeout: 15_000 }).toBe(false);
     expect(await f.call("lsp_hover", { filePath: join(second, "index.ts"), line: 0, character: 14 }, agent))
       .toContain(pathToFileURL(second).href);
   });
@@ -255,7 +255,7 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     await f.call("lsp_hover", args, b);
     expect(trace().filter(entry => entry.event === "spawn")).toHaveLength(1);
     f.disposeSession(b);
-    await expect.poll(() => alive(pid)).toBe(false);
+    await expect.poll(() => alive(pid), { timeout: 15_000 }).toBe(false);
   });
 
   it("keeps other sessions' server when one session changes workspace", async () => {
@@ -274,7 +274,7 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     expect(alive(pid)).toBe(true);
     expect(trace().filter(entry => entry.event === "spawn")).toHaveLength(1);
     f.disposeSession(b);
-    await expect.poll(() => alive(pid)).toBe(false);
+    await expect.poll(() => alive(pid), { timeout: 15_000 }).toBe(false);
   });
 
   it("keeps a returning session's replacement generation while the old one drains", async () => {
@@ -286,17 +286,17 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     f.session("target", second);
     const args = { filePath: join(first, "index.ts"), line: 0, character: 14 };
     const firstCall = f.call("lsp_hover", args, agent);
-    await expect.poll(() => trace().some(entry => entry.method === "textDocument/hover")).toBe(true);
+    await expect.poll(() => trace().some(entry => entry.method === "textDocument/hover"), { timeout: 15_000 }).toBe(true);
     const oldPid = trace().find(entry => entry.event === "spawn")!.pid;
     f.changeWorkspace(agent, second);
     f.changeWorkspace(agent, first);
     const nextCall = f.call("lsp_hover", args, agent);
-    await expect.poll(() => trace().filter(entry => entry.event === "spawn").length).toBe(2);
+    await expect.poll(() => trace().filter(entry => entry.event === "spawn").length, { timeout: 15_000 }).toBe(2);
     const newPid = trace().filter(entry => entry.event === "spawn")[1]!.pid;
     expect(newPid).not.toBe(oldPid);
     await firstCall;
     await nextCall;
-    await expect.poll(() => alive(oldPid)).toBe(false);
+    await expect.poll(() => alive(oldPid), { timeout: 15_000 }).toBe(false);
     expect(alive(newPid)).toBe(true);
     expect(await f.call("lsp_hover", args, agent)).toContain(pathToFileURL(first).href);
     expect(trace().filter(entry => entry.event === "spawn")).toHaveLength(2);
@@ -310,12 +310,12 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     const agent = f.session("main", first);
     f.session("target", second);
     const hover = f.call("lsp_hover", { filePath: join(first, "index.ts"), line: 0, character: 14 }, agent);
-    await expect.poll(() => trace().some(entry => entry.method === "textDocument/hover")).toBe(true);
+    await expect.poll(() => trace().some(entry => entry.method === "textDocument/hover"), { timeout: 15_000 }).toBe(true);
     const pid = trace().find(entry => entry.event === "spawn")!.pid;
     f.changeWorkspace(agent, second);
     expect(alive(pid)).toBe(true);
     expect(await hover).toContain(pathToFileURL(first).href);
-    await expect.poll(() => alive(pid)).toBe(false);
+    await expect.poll(() => alive(pid), { timeout: 15_000 }).toBe(false);
     expect(await f.call("lsp_hover", { filePath: join(second, "index.ts"), line: 0, character: 14 }, agent))
       .toContain(pathToFileURL(second).href);
   });

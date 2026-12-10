@@ -18,7 +18,12 @@ afterAll(async () => {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
-  await rm(temporaryDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // The runner's temp tree is disposable, but Windows keeps fixture handles
+  // open past the test that created them. Deleting the whole worker tree there
+  // can hang the teardown hook, so leave it to the ephemeral runner instead.
+  if (process.platform !== "win32") {
+    await rm(temporaryDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }, 120_000);
 
 expect.extend({

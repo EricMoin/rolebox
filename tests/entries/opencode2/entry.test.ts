@@ -536,7 +536,13 @@ afterEach(() => {
   // calls stay as documentation of intent; this reset is what isolates the file.
   hookState.sessionAgentRegistry.clear();
 
-  rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  try {
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    // Windows keeps a fixture handle open past the test; the runner temp is
+    // disposable, and a cleanup leak must not fail an otherwise green test.
+    if (process.platform !== "win32") throw error;
+  }
 });
 
 function makeContextInTmp(options: {
