@@ -179,7 +179,13 @@ afterEach(async () => {
   // Windows can briefly keep a directory locked after a terminated descendant
   // closes, which surfaces as EPERM on an immediate recursive removal.
   for (const directory of directories.splice(0)) {
-    rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (error) {
+      // The runner temp is disposable; a lingering Windows handle must not fail
+      // an otherwise green test.
+      if (process.platform !== "win32") throw error;
+    }
   }
   vi.unstubAllEnvs();
 });
