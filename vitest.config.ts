@@ -18,6 +18,10 @@ export default defineConfig({
   test: {
     include: ["tests/**/*.test.ts"],
     pool: "forks", isolate: true, maxWorkers: 4,
+    // Workers on Windows can close while a forwarded console record is still
+    // in flight, which Vitest reports as an EnvironmentTeardownError even when
+    // every test passed. Print console output directly instead of proxying it.
+    disableConsoleIntercept: true,
     execArgv: ["--experimental-ffi", "--import", "tsx"],
     sequence: { sequencer: FileOrderSequencer },
     setupFiles: ["./tests/helpers/node-setup.ts"],
