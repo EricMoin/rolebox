@@ -28,6 +28,7 @@ import { PiEventBridge } from "../../../../../src/platform/adapters/pi/hooks/eve
 import { wirePiSessionStatusEvents } from "../../../../../src/entries/pi.ts";
 import type { PiStatusWireResult } from "../../../../../src/entries/pi.ts";
 import type { CanonicalEvent } from "../../../../../src/platform/types.ts";
+import type { PiExtensionApi } from "../../../../../src/platform/adapters/pi/extension-api.ts";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -216,7 +217,7 @@ describe("wirePiSessionStatusEvents", () => {
     const spy = createDispatchSpy();
     expect(() =>
       wirePiSessionStatusEvents({
-        pi: {},
+        pi: {} as PiExtensionApi,
         eventBridge,
         dispatchManager: spy.dispatchManager,
       }),

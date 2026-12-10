@@ -33,6 +33,11 @@ import {
   CodexMcpToolFactory,
   type McpToolCallResult,
 } from "../../../../../src/platform/adapters/codex/mcp/tool-factory.ts";
+import {
+  __resetForTests as resetTerminalSessions,
+  listSessions,
+  openSession,
+} from "../../../../../src/terminal/session-registry.ts";
 
 // Every server in this file runs in-process over PassThrough streams: no
 // subprocess, no real stdin/stdout, nothing written outside the harness. The
@@ -967,6 +972,69 @@ describe("CodexMcpServer", () => {
     harness.input.end();
     await serving;
     expect(harness.messages().length).toBe(1);
+  });
+
+  it("close() awaits terminal cleanup before invoking onClose", async () => {
+    const session = await openSession("codex-close-test", {
+      command: process.execPath,
+      args: ["-e", "console.log('ready'); setInterval(() => {}, 1000)"],
+      backend: "pipe",
+    });
+    const order: string[] = [];
+    const harness = createHarness(makeTools(), {});
+    // Rebuild through the option seam so onClose is observable.
+    const input = new PassThrough();
+    const server = createCodexMcpServer({
+      tools: makeTools(), serverVersion: "9.9.9-test", input,
+      output: new PassThrough(), onClose: () => { order.push(session.alive ? "alive" : "dead"); order.push("closed"); },
+    });
+    try {
+      await server.close();
+      expect(session.alive).toBe(false);
+      expect(listSessions("codex-close-test")).toEqual([]);
+      expect(order).toEqual(["dead", "closed"]);
+    } finally {
+      input.end();
+      await harness.server.close();
+      resetTerminalSessions();
+    }
+  });
+
+  it("serve() waits for terminal cleanup before resolving", async () => {
+    resetTerminalSessions();
+    const session = await openSession("codex-serve-test", {
+      command: process.execPath,
+      args: ["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000)"],
+      backend: "pipe",
+    });
+    const input = new PassThrough();
+    const server = createCodexMcpServer({
+      tools: makeTools(), serverVersion: "9.9.9-test", input,
+      output: new PassThrough(),
+    });
+    try {
+      input.end();
+      await server.serve();
+      expect(session.alive).toBe(false);
+      expect(listSessions("codex-serve-test")).toEqual([]);
+    } finally {
+      await server.close();
+      resetTerminalSessions();
+    }
+  }, 10_000);
+
+  it("reports an onClose failure through onError without rejecting close", async () => {
+    const errors: string[] = [];
+    const input = new PassThrough();
+    const server = createCodexMcpServer({
+      tools: makeTools(), serverVersion: "9.9.9-test", input,
+      output: new PassThrough(),
+      onError: (message) => errors.push(message),
+      onClose: () => { throw new Error("close handler exploded"); },
+    });
+    await expect(server.close()).resolves.toBeUndefined();
+    expect(errors.join("\n")).toContain("close handler exploded");
+    input.end();
   });
 
   it("serve() resolves for an input that already ended", async () => {

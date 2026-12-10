@@ -187,7 +187,13 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
   private readonly handles = new Map<string, DshTeamAgentHandle>();
   private readonly loading = new Map<string, Promise<DshTeamAgent>>();
   private readonly forgetting = new Map<string, Promise<void>>();
-  private readonly requestOptions = new Map<string, { agent: DshTeamAgent; options?: DshTeamAgentOptions }>();
+  private readonly durableMarkers = new Map<string, string>();
+  private readonly readFlushMarkers = new Map<string, string>();
+  private readonly requestOptions = new Map<string, {
+    agent: DshTeamAgent;
+    options?: DshTeamAgentOptions;
+    dispose?: () => void;
+  }>();
   private readonly creating = new Set<Promise<SessionInfo | null>>();
   /**
    * Team channel. Deliberately not named `_log`: the base adapter already owns
@@ -201,6 +207,21 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     super(options.sessions);
     this.directory = resolve(options.directory);
     this.leases = new DshTeamSessionLease(this.directory);
+  }
+
+  /** Dispose the per-agent request hook and drop the override record. */
+  private releaseRequestOptions(id: string): void {
+    const entry = this.requestOptions.get(id);
+    if (!entry) return;
+    this.requestOptions.delete(id);
+    try {
+      entry.dispose?.();
+    } catch (error) {
+      this._teamLog.debug("Team session request hook disposer failed", {
+        sessionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private descriptorPath(id: string): string | undefined {
@@ -249,9 +270,39 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     }
   }
 
+  private sessionMarker(session: DshSessionLike): string {
+    const events = sessionEvents(session);
+    const last = events.at(-1);
+    return `${events.length}:${last?.seq ?? ""}:${last?.time ?? ""}`;
+  }
+
   private async flush(session: DshSessionLike): Promise<void> {
     if (!this.options.sessions.flush || !await this.options.sessions.flush(session)) {
       throw new Error("DSH did not confirm durable team session storage");
+    }
+    const marker = this.sessionMarker(session);
+    this.durableMarkers.set(session.id, marker);
+    this.readFlushMarkers.set(session.id, marker);
+  }
+
+  /**
+   * Read path: flush only when the in-memory transcript changed since the last
+   * durable flush, and never fail the read when durability cannot be
+   * confirmed. Write/boundary paths keep the strict {@link flush} failure.
+   */
+  private async flushForRead(session: DshSessionLike): Promise<void> {
+    if (!this.options.sessions.flush) return;
+    const marker = this.sessionMarker(session);
+    if (this.durableMarkers.get(session.id) === marker) return;
+    if (this.readFlushMarkers.get(session.id) === marker) return;
+    this.readFlushMarkers.set(session.id, marker);
+    try {
+      await this.flush(session);
+    } catch (error) {
+      this._teamLog.debug("Team session read degraded to in-memory transcript", {
+        sessionId: session.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -357,10 +408,17 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
         if (!resident.ctx?.on && typeof resident.model?.select !== "function") {
           throw new Error("DSH host cannot update a resident member's model");
         }
-        const override: { agent: DshTeamAgent; options?: DshTeamAgentOptions } = { agent: resident };
+        // A host that swapped the resident agent must not accumulate listeners
+        // on the previous one.
+        this.releaseRequestOptions(id);
+        const override: {
+          agent: DshTeamAgent;
+          options?: DshTeamAgentOptions;
+          dispose?: () => void;
+        } = { agent: resident };
         // The driver reuses logged request config. Model selection fixes the
         // route; this hook updates sampling controls without losing the inbox.
-        resident.ctx?.on?.("agent/request", async (_payload, next) => {
+        override.dispose = resident.ctx?.on?.("agent/request", async (_payload, next) => {
           const proposed = await next();
           const selected = override.options;
           if (!selected) return proposed;
@@ -488,14 +546,17 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       const handle = this.handles.get(id);
       const resident = this.options.agents.get(id);
       if (handle) {
+        this.releaseRequestOptions(id);
         await handle.dispose();
         this.handles.delete(id);
-        this.requestOptions.delete(id);
       } else if (resident) {
+        this.releaseRequestOptions(id);
         removePendingTeamDeliveries(resident);
         await this.flush(resident.session);
       }
       rmSync(path, { force: true });
+      this.durableMarkers.delete(id);
+      this.readFlushMarkers.delete(id);
       this.leases.release(id);
     }).finally(() => { this.forgetting.delete(id); });
     this.forgetting.set(id, forgetting);
@@ -521,8 +582,9 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
   private async events(id: string): Promise<readonly DshSessionEventLike[] | undefined> {
     const session = this.options.sessions.get(id);
     if (session) {
-      // Completion cannot advance a durable team cursor before its transcript is durable.
-      await this.flush(session);
+      // Flush only when the transcript changed; a failed flush degrades the
+      // read to the live in-memory transcript instead of failing history/status.
+      await this.flushForRead(session);
       return sessionEvents(session);
     }
     return this.options.readExecutionEvents(id);
@@ -600,7 +662,10 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     const results = await Promise.allSettled([...this.handles.values()].map(handle => handle.dispose()));
     if (results.some(result => result.status === "rejected")) throw new Error("DSH team agents did not finish disposal");
     this.handles.clear();
+    for (const id of [...this.requestOptions.keys()]) this.releaseRequestOptions(id);
     this.requestOptions.clear();
+    this.durableMarkers.clear();
+    this.readFlushMarkers.clear();
     this.leases.dispose();
   }
 }

@@ -56,24 +56,47 @@ import { COPILOT_MARKER } from "../../../../copilot/constants.ts";
 import { createSubLogger } from "../../../../logger.ts";
 import { extractPiSessionId, extractPiAgent } from "./system-transform.ts";
 import type { PiEventType } from "./event-bridge.ts";
+import { setBoundedMap } from "../../../collections.ts";
+
+/** Upper bound on dedup fingerprints remembered per pipeline instance. */
+export const PI_CHAT_ACTIVATION_DEDUP_LIMIT = 512;
 
 const log = createSubLogger("pi-chat-activation");
 
 // ── Per-session dedup ────────────────────────────────────────────────────────
 
 /**
- * Per-session dedup map: `sessionID → fingerprint` of the last user message
- * fed through the chat-message pipeline. Prevents double-processing when Pi
- * re-emits a `message_start` event or the JSONL fallback re-reads a message
- * that the live event path already handled.
+ * Per-pipeline fallback dedup maps for direct `runPiChatActivation` callers
+ * that do not pass an explicit map. Keyed by the HookDeps instance (one per
+ * wired pipeline), never module-global, and bounded by
+ * {@link PI_CHAT_ACTIVATION_DEDUP_LIMIT}.
  */
-const processedUserMessages = new Map<string, string>();
+let fallbackDedup = new WeakMap<object, Map<string, string>>();
+
+function dedupFor(
+  explicit: Map<string, string> | undefined,
+  options: PiChatActivationRunOptions,
+): Map<string, string> {
+  if (explicit !== undefined) return explicit;
+  const key: object = options.deps;
+  let map = fallbackDedup.get(key);
+  if (map === undefined) {
+    map = new Map<string, string>();
+    fallbackDedup.set(key, map);
+  }
+  return map;
+}
+
+function rememberFingerprint(dedup: Map<string, string>, sessionID: string, fingerprint: string): void {
+  setBoundedMap(dedup, sessionID, fingerprint, PI_CHAT_ACTIVATION_DEDUP_LIMIT);
+}
 
 /**
- * Clear the per-session dedup map (test/teardown helper).
+ * Clear the fallback per-pipeline dedup registry (test/teardown helper).
+ * Explicit per-wiring maps are owned and cleared by their wiring.
  */
 export function resetPiChatActivationDedup(): void {
-  processedUserMessages.clear();
+  fallbackDedup = new WeakMap<object, Map<string, string>>();
 }
 
 // ── Synthetic-injection predicate (chat-message.ts:26-29) ───────────────────
@@ -169,6 +192,12 @@ export interface PiChatActivationRunOptions {
   deps: HookDeps;
   /** Pi active-agent ref (role switcher) used as the agent fallback. */
   activeAgent?: { get(): string | null } | undefined;
+  /**
+   * Optional per-pipeline dedup map (`sessionID → fingerprint`). Wiring owns
+   * one map per subscription so two pipelines in one process cannot suppress
+   * each other's messages.
+   */
+  dedup?: Map<string, string>;
 }
 
 export interface PiChatActivationResult {
@@ -201,6 +230,7 @@ export async function runPiChatActivation(
     return { processed: false };
   }
   const agent = extractPiAgent(event, activeAgent, options.ctx);
+  const dedup = dedupFor(options.dedup, options);
 
   // ── Primary: the event itself is a user message ────────────────────────
   // pi 0.81.x message_start carries message.role; legacy events may carry a
@@ -214,7 +244,7 @@ export async function runPiChatActivation(
   if (isEventUserMessage) {
     const text = extractUserText(rawMessage?.content ?? event.text);
     const fingerprint = eventFingerprint(event, text);
-    if (fingerprint && processedUserMessages.get(sessionID) === fingerprint) {
+    if (fingerprint && dedup.get(sessionID) === fingerprint) {
       // Re-emitted message — already handled.
       return { processed: false };
     }
@@ -224,7 +254,7 @@ export async function runPiChatActivation(
       state,
       deps,
     );
-    if (fingerprint) processedUserMessages.set(sessionID, fingerprint);
+    if (fingerprint) rememberFingerprint(dedup, sessionID, fingerprint);
     return { processed: true };
   }
 
@@ -251,7 +281,7 @@ export async function runPiChatActivation(
   if (isSyntheticInjection(last.text)) return { processed: false };
 
   const fingerprint = last.id ? last.id : `jsonl:${last.text}`;
-  if (processedUserMessages.get(sessionID) === fingerprint) {
+  if (dedup.get(sessionID) === fingerprint) {
     return { processed: false };
   }
 
@@ -261,7 +291,7 @@ export async function runPiChatActivation(
     state,
     deps,
   );
-  processedUserMessages.set(sessionID, fingerprint);
+  rememberFingerprint(dedup, sessionID, fingerprint);
   return { processed: true };
 }
 
@@ -316,6 +346,9 @@ export function wirePiChatActivation(
     return { unsubscribe: () => {} };
   }
 
+  // One dedup map per wiring/pipeline instance; bounded per map.
+  const dedup = new Map<string, string>();
+
   // `satisfies PiEventType` keeps the hook name checked against the host's Extension API
   // union even though `pi` itself is loosely typed (optional peer).
   pi.on("message_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
@@ -327,6 +360,7 @@ export function wirePiChatActivation(
           state,
           deps,
           activeAgent,
+          dedup,
         },
       );
     } catch (err) {
@@ -341,7 +375,8 @@ export function wirePiChatActivation(
 
   return {
     unsubscribe: () => {
-      // No Pi-side unsubscribe API — kept as a no-op.
+      // No Pi-side unsubscribe API; drop the pipeline's dedup state.
+      dedup.clear();
     },
   };
 }

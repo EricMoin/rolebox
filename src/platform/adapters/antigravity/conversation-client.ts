@@ -100,6 +100,23 @@ export interface AntigravityConversationClientOptions {
   timeoutMs?: number;
 }
 
+/** Structured HTTP failure from a ConversationService Connect call. */
+export class AntigravityHttpError extends Error {
+  readonly method: string;
+  readonly status: number;
+  readonly statusText: string;
+
+  constructor(method: string, status: number, statusText: string, body: string) {
+    super(
+      `Antigravity ConversationService/${method} failed (HTTP ${status} ${statusText}): ${body || "empty response"}`,
+    );
+    this.name = "AntigravityHttpError";
+    this.method = method;
+    this.status = status;
+    this.statusText = statusText;
+  }
+}
+
 export class AntigravityConversationClient {
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly explicitAddress?: string;
@@ -174,9 +191,7 @@ export class AntigravityConversationClient {
 
       const raw = await response.text();
       if (!response.ok) {
-        throw new Error(
-          `Antigravity ConversationService/${method} failed (HTTP ${response.status} ${response.statusText}): ${raw || "empty response"}`,
-        );
+        throw new AntigravityHttpError(method, response.status, response.statusText, raw);
       }
       return (raw ? JSON.parse(raw) : {}) as T;
     } finally {

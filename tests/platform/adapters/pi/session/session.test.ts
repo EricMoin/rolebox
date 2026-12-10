@@ -236,9 +236,10 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
     expect(messages).toHaveLength(3);
   });
 
-  it("messages() respects the limit option", async () => {
+  it("messages() respects the tail-window limit option", async () => {
     const messages = await adapter.messages(SESSION_A_ID, { limit: 2 });
     expect(messages).toHaveLength(2);
+    expect(messages.map((m) => m.info.id)).toEqual(["msg-2", "msg-3"]);
   });
 
   it("messages() returns correct message roles and content", async () => {

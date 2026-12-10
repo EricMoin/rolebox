@@ -600,6 +600,12 @@ describe("Codex graph host integration", () => {
     await runtime.declare(graph);
     await vi.advanceTimersByTimeAsync(0);
     const delivery = await runtime.delivered();
+    const internals = runtime.host.host as unknown as {
+      vault: { size: number };
+      executions: { claimCount: number };
+      runtimes: { pinnedCount: number };
+    };
+    expect(internals.vault.size).toBeGreaterThan(0);
     await vi.advanceTimersByTimeAsync(101);
     const status = await runtime.status();
     const timeout = status.decisions.find(decision => decision.command === "timeout");
@@ -607,6 +613,11 @@ describe("Codex graph host integration", () => {
     expect(delivery.rpc.calls.filter(call => call.method === "turn/interrupt").length).toBe(1);
     expect(status.nodes[0]?.outcomeId).toBeUndefined();
     expect(runtime.sessions.executionState(delivery.threadId).kind).toBe("running");
+    await eventually(
+      () => ({ vault: internals.vault.size, claims: internals.executions.claimCount, pins: internals.runtimes.pinnedCount }),
+      value => value.vault === 0 && value.claims === 0 && value.pins === 0,
+      "timeout resource release",
+    );
     finish(delivery, "interrupted");
   });
 

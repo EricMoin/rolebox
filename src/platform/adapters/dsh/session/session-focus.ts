@@ -29,9 +29,22 @@ import type { MemoryEntry } from "../../../../memory/types.ts";
 import { MemoryStore } from "../../../../memory/store.ts";
 import { memoryToolEnabled } from "../../../../memory/tool-policy.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
-import { resolveDshSessionContext, type DshContextAgent, type DshContextOptions } from "../context/session-context.ts";
+import { resolveDshSessionContext, type DshContextOptions } from "../context/session-context.ts";
 import { readDshSessionEvents } from "./session-events.ts";
 import type { DshSystemPromptContext } from "../context/system-prompt.ts";
+import {
+  FOCUS_TAG,
+  FOCUS_TITLE,
+  isSessionFocusEntry,
+} from "../memory/focus-entry.ts";
+import {
+  promptAgent,
+  promptSessionId,
+  registeredTools,
+  sessionOf,
+  toolAliases,
+  toolName,
+} from "../context/prompt-context-helpers.ts";
 
 const log = createSubLogger("dsh-session-focus");
 
@@ -40,15 +53,6 @@ const DEFAULT_MAX_CHARS = 4000;
 
 /** Marker appended when the entry content exceeds the budget. */
 const TRUNCATION_MARKER = "\n\n… (truncated)";
-
-/** Tag every agent-curated session-focus entry carries. */
-const FOCUS_TAG = "session-focus";
-
-/** Fallback title prefix for entries written without the tag. */
-const FOCUS_TITLE_PREFIX = "session focus";
-
-/** Memory title prefix the create recipe asks the agent to use. */
-const FOCUS_TITLE = "Session focus";
 
 /** dsh's session-id prefix; it carries no identity by itself. */
 const SESSION_ID_PREFIX = "session-";
@@ -271,7 +275,7 @@ function readFocusEntry(directory: string, sessionId: string, roleId: string): M
     let bestUpdated = Number.NEGATIVE_INFINITY;
     for (const entry of entries) {
       if (entry.session_id !== sessionId) continue;
-      if (!isFocusEntry(entry)) continue;
+      if (!isSessionFocusEntry(entry)) continue;
       if (best !== undefined && updatedAtMs(entry) <= bestUpdated) continue;
       best = entry;
       bestUpdated = updatedAtMs(entry);
@@ -282,11 +286,6 @@ function readFocusEntry(directory: string, sessionId: string, roleId: string): M
   }
 }
 
-/** True when the entry carries the focus tag or the contractual title. */
-function isFocusEntry(entry: MemoryEntry): boolean {
-  return entry.tags.includes(FOCUS_TAG) || entry.title.toLowerCase().startsWith(FOCUS_TITLE_PREFIX);
-}
-
 /** Parse an entry's `updated_at`, treating an unparseable stamp as oldest. */
 function updatedAtMs(entry: MemoryEntry): number {
   const parsed = Date.parse(entry.updated_at);
@@ -294,56 +293,6 @@ function updatedAtMs(entry: MemoryEntry): number {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Resolve the session id from a dsh prompt context. */
-function promptSessionId(ctx: DshSystemPromptContext): string | undefined {
-  if (typeof ctx.sessionID === "string" && ctx.sessionID) return ctx.sessionID;
-  if (typeof ctx.sessionId === "string" && ctx.sessionId) return ctx.sessionId;
-  if (typeof ctx.agent?.id === "string" && ctx.agent.id) return ctx.agent.id;
-  return undefined;
-}
-
-/**
- * Resolve the agent for a prompt context: the model-facing agent, the assembly
- * scope when it is an object, or a minimal id-only agent.
- */
-function promptAgent(ctx: DshSystemPromptContext, sessionId: string): DshContextAgent {
-  const candidate = ctx.agent ?? ctx.scope;
-  if (typeof candidate === "object" && candidate !== null) return candidate as DshContextAgent;
-  return { id: sessionId };
-}
-
-/** Resolve the host's session object, tolerating a resolver that throws. */
-function sessionOf(context: DshContextOptions, sessionId: string): DshContextAgent["session"] {
-  try {
-    return context.session(sessionId);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Registered tool names for the acting agent, tolerating a resolver that throws. */
-function registeredTools(context: DshContextOptions, agent: DshContextAgent): ReadonlySet<string> {
-  try {
-    return new Set(context.tools(agent));
-  } catch {
-    return new Set<string>();
-  }
-}
-
-/** The host's canonical → registered tool-name map (empty when absent). */
-function toolAliases(context: DshContextOptions): ReadonlyMap<string, string> {
-  try {
-    return context.names?.() ?? new Map<string, string>();
-  } catch {
-    return new Map<string, string>();
-  }
-}
-
-/** Resolve a tool's ACTUAL registered name. */
-function toolName(names: ReadonlyMap<string, string>, name: string): string {
-  return names.get(name) ?? name;
-}
 
 /** Clamp the configured content budget to a positive integer. */
 function contentBudget(maxChars: number | undefined): number {

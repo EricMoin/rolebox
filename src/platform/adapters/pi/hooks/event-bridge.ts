@@ -24,10 +24,10 @@ import type {
 
 import type {
   CanonicalEvent,
-  CanonicalEventHandler,
   CanonicalEventType,
   IEventBridge,
 } from "../../../ports/event-bridge.ts";
+import { CanonicalEventFanout } from "../../../event-fanout.ts";
 
 // ── Pi vocabulary ───────────────────────────────────────────────────────────
 
@@ -132,52 +132,18 @@ export function mapPiEventType(piType: string): CanonicalEventType {
  * and a map of type-specific handlers (invoked only for matching types).
  */
 export class PiEventBridge implements IEventBridge {
-  /** General-purpose handlers invoked for every emitted event. */
-  private readonly handlers: Set<CanonicalEventHandler> = new Set();
-
-  /** Type-specific handlers, keyed by canonical event type. */
-  private readonly typeHandlers: Map<
-    CanonicalEventType,
-    Set<CanonicalEventHandler>
-  > = new Map();
+  private readonly fanout = new CanonicalEventFanout("PiEventBridge");
 
   // ── IEventBridge implementation ─────────────────────────────────────────
 
-  /**
-   * Subscribe a general-purpose event handler.
-   * The handler receives all emitted canonical events.
-   *
-   * @param handler - Callback receiving the canonical event.
-   * @returns An unsubscribe function that removes the handler.
-   */
-  on(handler: CanonicalEventHandler): () => void {
-    this.handlers.add(handler);
-    return () => {
-      this.handlers.delete(handler);
-    };
+  /** Subscribe a general-purpose event handler. */
+  on(handler: (event: CanonicalEvent) => void | Promise<void>): () => void {
+    return this.fanout.on(handler);
   }
 
-  /**
-   * Subscribe a type-specific event handler.
-   * The handler only receives events matching the specified canonical type.
-   *
-   * @param type  - The canonical event type to subscribe to.
-   * @param handler - Callback receiving the canonical event.
-   * @returns An unsubscribe function that removes the handler.
-   */
-  onType(type: CanonicalEventType, handler: CanonicalEventHandler): () => void {
-    let handlers = this.typeHandlers.get(type);
-    if (!handlers) {
-      handlers = new Set();
-      this.typeHandlers.set(type, handlers);
-    }
-    handlers.add(handler);
-    return () => {
-      handlers!.delete(handler);
-      if (handlers!.size === 0) {
-        this.typeHandlers.delete(type);
-      }
-    };
+  /** Subscribe a type-specific event handler. */
+  onType(type: CanonicalEventType, handler: (event: CanonicalEvent) => void | Promise<void>): () => void {
+    return this.fanout.onType(type, handler);
   }
 
   /**
@@ -202,47 +168,9 @@ export class PiEventBridge implements IEventBridge {
     };
   }
 
-  /**
-   * Emit a canonical event to all matching subscribers.
-   *
-   * Dispatches to both general-purpose handlers and type-specific handlers.
-   * All handlers are invoked and awaited; if any handler rejects, the
-   * error is captured and re-thrown after all handlers have settled.
-   *
-   * @param event - The canonical event to dispatch.
-   */
-  async emit(event: CanonicalEvent): Promise<void> {
-    const errors: unknown[] = [];
-
-    // Dispatch to general-purpose handlers.
-    for (const handler of this.handlers) {
-      try {
-        await handler(event);
-      } catch (err) {
-        errors.push(err);
-      }
-    }
-
-    // Dispatch to type-specific handlers.
-    const typeHandlerSet = this.typeHandlers.get(event.type);
-    if (typeHandlerSet) {
-      for (const handler of typeHandlerSet) {
-        try {
-          await handler(event);
-        } catch (err) {
-          errors.push(err);
-        }
-      }
-    }
-
-    if (errors.length > 0) {
-      // Rethrow the first error; additional errors are aggregated for debugging.
-      const aggregate = new AggregateError(
-        errors,
-        `PiEventBridge.emit: ${errors.length} handler(s) failed for event "${event.type}"`,
-      );
-      throw aggregate;
-    }
+  /** Emit a canonical event to all matching subscribers. */
+  emit(event: CanonicalEvent): Promise<void> {
+    return this.fanout.emit(event);
   }
 
   // ── Private helpers ─────────────────────────────────────────────────────

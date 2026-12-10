@@ -11,28 +11,15 @@
  * neutral CLI never imports a Codex module or names Codex itself.
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   registerCodexPlugin,
   resolveRoleboxPackageRoot,
   writeCodexPluginBundle,
 } from "./plugin-bundle.ts";
+import { readPackageVersion } from "../../shared/installation-files.ts";
 import { syncCodexAgents } from "./agents.ts";
 import { codexPlatformPaths } from "../../../paths.ts";
 import { initializeRoleboxRuntime, resolveRoleboxDirectories } from "../../../factory.ts";
-
-/**
- * Read the package version from the package.json at the resolved package
- * root, so the Codex plugin manifest is stamped with the real released
- * version instead of a hardcoded one.
- */
-function readPackageVersion(packageRoot: string): string {
-  const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf-8")) as {
-    version: string;
-  };
-  return pkg.version;
-}
 
 /**
  * The warning shown when the bundle points Codex at an MCP server entry that

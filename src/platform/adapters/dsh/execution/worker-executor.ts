@@ -1,19 +1,13 @@
-import type { DshGraphWorkerRegistry, DshWorkerAgent, DshWorkerToolSchema } from "./graph-worker.ts";
+import type {
+  DshGraphWorkerRegistry,
+  DshWorkerAgent,
+  DshWorkerRoot,
+  DshWorkerToolExecution,
+  DshWorkerToolExecutor,
+  DshWorkerToolSchema,
+} from "./graph-worker-types.ts";
 import type { DshToolDefinition } from "../tools/tool-factory.ts";
-
-export type DshWorkerToolExecution = Parameters<NonNullable<DshGraphWorkerRegistry["execute"]>>[0];
-
-export interface DshWorkerToolExecutor {
-  describe(tools: readonly DshToolDefinition[]): { schemas: readonly DshWorkerToolSchema[]; knownNames?: readonly string[] };
-  execute(input: unknown): Promise<unknown>;
-}
-
-export interface DshWorkerRoot {
-  include(source: Pick<DshWorkerRoot, "get" | "getAll">): () => void;
-  register(tool: DshToolDefinition): () => void;
-  get(name: string, scope?: DshWorkerAgent): DshToolDefinition | undefined;
-  getAll(scope?: DshWorkerAgent): readonly DshToolDefinition[];
-}
+export type { DshWorkerRoot, DshWorkerToolExecution, DshWorkerToolExecutor };
 
 type NativeToolBackend = {
   invoke(execution: DshWorkerToolExecution): Promise<unknown>;

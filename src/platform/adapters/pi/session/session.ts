@@ -22,6 +22,7 @@
  */
 
 import { readdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, basename, extname, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Logger } from "../../../../logger.ts";
@@ -41,12 +42,16 @@ import type {
   PiRuntimeOnlyEventType,
 } from "../hooks/event-bridge.ts";
 import { readSession } from "./sidecar-persister.ts";
+import { piPlatformPaths } from "../../../paths.ts";
+import { applyPiTranscriptEvent } from "./message-reducer.ts";
 
 /**
- * Default directory where Pi stores session JSONL files.
- * Organized by working directory (workspace subdirectory).
+ * Resolve the default Pi session directory from `PlatformPaths`
+ * (`$PI_CODING_AGENT_DIR/sessions` or `~/.pi/agent/sessions`).
  */
-const DEFAULT_PI_SESSION_DIR = "~/.pi/agent/sessions/";
+function defaultPiSessionDir(): string {
+  return piPlatformPaths().sessionsDir ?? join(homedir(), ".pi", "agent", "sessions");
+}
 
 /**
  * Separator character used by Pi to encode paths into
@@ -58,8 +63,12 @@ const PI_PATH_SEPARATOR = ";";
  * Safely expand a file path, handling the ~ prefix.
  */
 function expandPath(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) {
+    return join(homedir(), p.slice(2));
+  }
   if (p.startsWith("~")) {
-    return join(process.env.HOME ?? "/tmp", p.slice(1));
+    return join(homedir(), p.slice(1));
   }
   return p;
 }
@@ -108,11 +117,17 @@ export class PiSessionAdapter implements ISessionClient {
   private _log: Logger<ILogObj>;
 
   constructor(
-    /** Directory where Pi stores session JSONL files. */
-    public readonly sessionDir: string = DEFAULT_PI_SESSION_DIR,
+    /**
+     * Directory where Pi stores session JSONL files. When omitted, resolved at
+     * call time from `PlatformPaths` so `$PI_CODING_AGENT_DIR` is honored.
+     */
+    public readonly sessionDir?: string,
   ) {
+    this._resolvedOverride = sessionDir;
     this._log = createSubLogger("pi-session");
   }
+
+  private readonly _resolvedOverride?: string;
 
   // ── Private helpers ──────────────────────────────────────────────────────
 
@@ -120,7 +135,7 @@ export class PiSessionAdapter implements ISessionClient {
    * Resolve the session directory, expanding ~ if present.
    */
   private _resolvedDir(): string {
-    return expandPath(this.sessionDir);
+    return expandPath(this._resolvedOverride ?? defaultPiSessionDir());
   }
 
   /**
@@ -501,7 +516,7 @@ export class PiSessionAdapter implements ISessionClient {
       const sidecarMessages = await this._messagesFromSidecar(id);
       if (sidecarMessages !== null) {
         if (options?.limit && options.limit > 0) {
-          return sidecarMessages.slice(0, options.limit);
+          return sidecarMessages.slice(-options.limit);
         }
         return sidecarMessages;
       }
@@ -511,7 +526,7 @@ export class PiSessionAdapter implements ISessionClient {
 
     const messages = this._parseMessages(filePath);
     if (options?.limit && options.limit > 0) {
-      return messages.slice(0, options.limit);
+      return messages.slice(-options.limit);
     }
     return messages;
   }
@@ -693,276 +708,9 @@ export class PiSessionAdapter implements ISessionClient {
 
     const messages: Message[] = [];
     for (const rawEvent of events) {
-      const event = rawEvent as Record<string, unknown>;
-      const type = typeof event.type === "string" ? event.type : "";
-      // Sidecar lines are replayed structurally, so `type` is an arbitrary string; the
-      // assertion narrows only the switch LABEL set to the host vocabulary. Unknown names
-      // still fall through to `default`.
-      switch (type as PiJsonEventType) {
-        case "message_start": {
-          // pi 0.81.x payload: { type, message } — adopt a message shell.
-          // Classify as assistant ONLY when the role is exactly "assistant"
-          // (mirror of process-session.ts): pi emits tool results as
-          // separate messages with role "toolResult", and those must never
-          // surface as assistant text. Ambiguous/absent roles stay
-          // non-assistant.
-          const m = (event.message ?? {}) as { role?: string; timestamp?: number };
-          const rawRole = m.role;
-          const role: MessageInfo["role"] =
-            rawRole === "user"
-              ? "user"
-              : rawRole === "assistant"
-                ? "assistant"
-                : typeof rawRole === "string" && rawRole.length > 0
-                  ? rawRole
-                  : "unknown";
-          const msgInfo = {
-            id: String(event.messageID ?? event.id ?? `msg-${messages.length}-${Date.now()}`),
-            sessionID: String(event.sessionID ?? ""),
-            role,
-            time: { created: (m.timestamp as number) ?? Date.now() },
-          };
-          // Adopt an empty shell instead of stacking a duplicate.
-          const last = messages[messages.length - 1];
-          if (last && last.parts.length === 0 && last.info.role === role) {
-            last.info = msgInfo;
-          } else {
-            messages.push({ info: msgInfo, parts: [] });
-          }
-          break;
-        }
-        case "message_update": {
-          // Streaming text_delta / thinking_delta.
-          const sub = (event.assistantMessageEvent ?? {}) as {
-            type?: string;
-            contentIndex?: number;
-            delta?: string;
-          };
-          const last = messages[messages.length - 1];
-          if (!last || typeof sub.delta !== "string" || !sub.delta) break;
-          const isText = sub.type === "text_delta";
-          if (!isText && sub.type !== "thinking_delta") break;
-          const contentIndex = typeof sub.contentIndex === "number" ? sub.contentIndex : 0;
-          const slotId = `${isText ? "text" : "reasoning"}-slot-${contentIndex}`;
-          let part = last.parts.find((p) => p.id === slotId);
-          if (!part) {
-            part = {
-              id: slotId,
-              sessionID: last.info.sessionID,
-              messageID: last.info.id,
-              type: isText ? "text" : "reasoning",
-              text: "",
-              time: { start: Date.now() },
-            };
-            last.parts.push(part as Part);
-          }
-          (part as { text: string }).text += sub.delta;
-          break;
-        }
-        case "message_end": {
-          // Finalized message replaces parts wholesale.
-          const m = (event.message ?? {}) as {
-            role?: string;
-            content?: string | Array<Record<string, unknown>>;
-            stopReason?: string;
-            errorMessage?: string;
-          };
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          if (m.role === "user" || m.role === "assistant") last.info.role = m.role;
-          last.info.time = { ...last.info.time, completed: Date.now() };
-          const rebuilt: Part[] = [];
-          if (typeof m.content === "string") {
-            rebuilt.push({
-              id: `text-0-${Date.now()}`,
-              sessionID: last.info.sessionID,
-              messageID: last.info.id,
-              type: "text",
-              text: m.content,
-              time: { start: Date.now() },
-            });
-          } else if (Array.isArray(m.content)) {
-            for (const entry of m.content) {
-              const partId = `p-${rebuilt.length}-${Date.now()}`;
-              // Content-entry types come off the wire as arbitrary strings; the assertion
-              // narrows the LABEL set to the runtime-only pi content vocabulary, so a dead
-              // label is a compile error while unknown entries still hit `default`.
-              switch (entry.type as PiRuntimeOnlyEventType) {
-                case "text":
-                  rebuilt.push({
-                    id: partId,
-                    sessionID: last.info.sessionID,
-                    messageID: last.info.id,
-                    type: "text",
-                    text: String(entry.text ?? ""),
-                    time: { start: Date.now() },
-                  });
-                  break;
-                case "thinking":
-                  rebuilt.push({
-                    id: partId,
-                    sessionID: last.info.sessionID,
-                    messageID: last.info.id,
-                    type: "reasoning",
-                    text: String(entry.thinking ?? ""),
-                    time: { start: Date.now() },
-                  });
-                  break;
-                case "toolCall": {
-                  // Reuse the live tool part (built by tool_execution_* events)
-                  // so its completed/error state survives the wholesale
-                  // replacement — mirrors process-session.ts _handleJsonEvent.
-                  const tcId = String(entry.id ?? "");
-                  const live = last.parts.find(
-                    (p) => p.type === "tool" &&
-                      "callID" in p &&
-                      (p as { callID: string }).callID === tcId,
-                  );
-                  rebuilt.push(live ?? {
-                    id: partId,
-                    sessionID: last.info.sessionID,
-                    messageID: last.info.id,
-                    type: "tool",
-                    callID: tcId || `call-${Date.now()}`,
-                    tool: String(entry.name ?? "unknown"),
-                    state: {
-                      status: "running",
-                      input: (entry.arguments as Record<string, unknown>) ?? {},
-                    },
-                  });
-                  break;
-                }
-                default:
-                  break;
-              }
-            }
-          }
-          if (rebuilt.length > 0) last.parts = rebuilt;
-          if (typeof m.stopReason === "string" && m.stopReason) {
-            last.info.finish = m.stopReason;
-          }
-          if (m.stopReason === "error") {
-            last.info.error = typeof m.errorMessage === "string" && m.errorMessage
-              ? m.errorMessage
-              : "error";
-          }
-          break;
-        }
-        case "text": {
-          // Legacy/plain text event — append to the last message.
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          const text = typeof event.text === "string" ? event.text : "";
-          const existing = last.parts.find((p) => p.type === "text");
-          if (existing) {
-            (existing as { text: string }).text += text;
-          } else {
-            last.parts.push({
-              id: String(event.id ?? `text-${Date.now()}`),
-              sessionID: last.info.sessionID,
-              messageID: last.info.id,
-              type: "text",
-              text,
-              time: { start: Date.now() },
-            });
-          }
-          break;
-        }
-        case "tool_execution_start": {
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          const callID = String(event.toolCallId ?? event.callID ?? "");
-          if (!callID) break;
-          if (!last.parts.some((p) => p.type === "tool" && "callID" in p && (p as { callID: string }).callID === callID)) {
-            last.parts.push({
-              id: String(event.id ?? `tool-${Date.now()}`),
-              sessionID: last.info.sessionID,
-              messageID: last.info.id,
-              type: "tool",
-              callID,
-              tool: String(event.toolName ?? "unknown"),
-              state: {
-                status: "running",
-                input: (event.args as Record<string, unknown>) ?? {},
-              },
-            });
-          }
-          break;
-        }
-        case "tool_execution_end": {
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          const callID = String(event.toolCallId ?? event.callID ?? "");
-          const match = last.parts.find(
-            (p) => p.type === "tool" && "callID" in p && (p as { callID: string }).callID === callID,
-          ) as (Part & { state?: Record<string, unknown> }) | undefined;
-          if (!match) break;
-          const output = event.result === undefined
-            ? ""
-            : typeof event.result === "string"
-              ? event.result
-              : JSON.stringify(event.result);
-          if (event.isError === true) {
-            match.state = {
-              status: "error",
-              error: output || "Tool execution failed",
-              time: { start: Date.now(), end: Date.now() },
-            };
-          } else {
-            match.state = {
-              ...match.state,
-              status: "completed",
-              output,
-              time: { start: Date.now(), end: Date.now() },
-            };
-          }
-          break;
-        }
-        case "tool_call": {
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          last.parts.push({
-            id: String(event.id ?? `tool-${Date.now()}`),
-            sessionID: last.info.sessionID,
-            messageID: last.info.id,
-            type: "tool",
-            callID: String(event.callID ?? `call-${Date.now()}`),
-            tool: String(event.tool ?? "unknown"),
-            state: {
-              status: "running",
-              input: (event.input as Record<string, unknown>) ?? {},
-            },
-          });
-          break;
-        }
-        case "tool_result": {
-          const last = messages[messages.length - 1];
-          if (!last) break;
-          const callID = String(event.callID ?? "");
-          const match = last.parts.find(
-            (p) => p.type === "tool" && "callID" in p && (p as { callID: string }).callID === callID,
-          ) as (Part & { state?: Record<string, unknown> }) | undefined;
-          if (!match) break;
-          match.state = {
-            ...match.state,
-            status: "completed",
-            output: String(event.output ?? ""),
-            title: String(event.title ?? ""),
-            metadata: (event.metadata as Record<string, unknown>) ?? {},
-            time: {
-              start: Date.now(),
-              end: Date.now(),
-            },
-          };
-          break;
-        }
-        default:
-          // Non-message events (turn_end, agent_*, session.*,
-          // tool_execution_update, ...) do not change the transcript.
-          break;
-      }
+      if (typeof rawEvent !== "object" || rawEvent === null || Array.isArray(rawEvent)) continue;
+      applyPiTranscriptEvent(messages, rawEvent as Record<string, unknown>);
     }
-
     return messages;
   }
 

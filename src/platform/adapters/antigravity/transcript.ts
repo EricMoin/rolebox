@@ -13,9 +13,9 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Message, Part } from "../../../session/types.ts";
+import { antigravityAppDataDirs } from "../../paths.ts";
 
 export interface TranscriptReadOptions {
   /** Explicit transcript file path (e.g. captured from a hook payload). */
@@ -26,11 +26,8 @@ export interface TranscriptReadOptions {
   limit?: number;
 }
 
-const DEFAULT_PRODUCT_DIRS = ["antigravity", "antigravity-cli", "antigravity-ide"] as const;
-
 function defaultAppDataDirs(): string[] {
-  const geminiRoot = join(homedir(), ".gemini");
-  return DEFAULT_PRODUCT_DIRS.map((dir) => join(geminiRoot, dir));
+  return antigravityAppDataDirs();
 }
 
 function isSafeConversationId(id: string): boolean {
@@ -219,7 +216,7 @@ export function readAntigravityTranscript(
     index++;
   }
 
-  if (options.limit !== undefined && options.limit >= 0 && messages.length > options.limit) {
+  if (options.limit !== undefined && options.limit > 0 && messages.length > options.limit) {
     return messages.slice(-options.limit);
   }
   return messages;

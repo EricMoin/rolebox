@@ -1,16 +1,21 @@
-import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { ResolvedRole, ResolvedSubAgent } from "../../../../types.ts";
 import { escapeTomlString } from "./plugin-bundle.ts";
+import {
+  pathExists,
+  readAgentManifest,
+  sameManagedFile,
+  sha256Digest,
+  writeFileAtomic,
+} from "../../shared/installation-files.ts";
+import type { ManagedAgentFile } from "../../shared/installation-files.ts";
 
 export interface CodexAgentMappingOptions {
   /** The effective inherited provider; absent means qualified models cannot be projected. */
@@ -51,7 +56,7 @@ export function codexAgentName(roleId: string): string {
   if (roleId.length === 0) throw new Error("A Codex rolebox agent requires a non-empty role ID");
   if (/^[a-z0-9][a-z0-9_-]{0,54}$/.test(roleId)) return `rolebox--${roleId}`;
   const slug = roleId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "agent";
-  return `rolebox--${slug}-${digest(roleId).slice(0, 12)}`;
+  return `rolebox--${slug}-${sha256Digest(roleId).slice(0, 12)}`;
 }
 
 function mapModel(
@@ -166,57 +171,11 @@ export function renderCodexAgent(descriptor: CodexAgentDescriptor): string {
   return `${lines.join("\n")}\n`;
 }
 
-interface ManagedAgentFile {
-  name: string;
-  sha256: string;
-}
-
-function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function readManifest(path: string): ManagedAgentFile[] {
-  if (!pathExists(path)) return [];
-  if (!lstatSync(path).isFile()) throw new Error("The Codex rolebox agent manifest must be a regular file");
-  const value: unknown = JSON.parse(readFileSync(path, "utf-8"));
-  if (typeof value !== "object" || value === null || !("version" in value) || value.version !== 1 ||
-    !("files" in value) || !Array.isArray(value.files)) throw new Error("Invalid Codex rolebox agent manifest");
-  const files: ManagedAgentFile[] = [];
-  for (const entry of value.files) {
-    if (typeof entry !== "object" || entry === null || typeof entry.name !== "string" ||
-      !/^rolebox--[a-z0-9_-]+\.toml$/.test(entry.name) || typeof entry.sha256 !== "string" ||
-      !/^[a-f0-9]{64}$/.test(entry.sha256) || files.some(file => file.name === entry.name)) {
-      throw new Error("Invalid Codex rolebox agent manifest entry");
-    }
-    files.push({ name: entry.name, sha256: entry.sha256 });
-  }
-  return files;
-}
-
-function sameManagedFile(path: string, previous: ManagedAgentFile | undefined): boolean {
-  try {
-    return previous !== undefined && lstatSync(path).isFile() &&
-      digest(readFileSync(path, "utf-8")) === previous.sha256;
-  } catch { return false; }
-}
-
-function pathExists(path: string): boolean {
-  try { lstatSync(path); return true; } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return false;
-    throw error;
-  }
-}
-
-function writeAtomic(path: string, content: string): void {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, content, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-    renameSync(temporary, path);
-  } finally {
-    try { unlinkSync(temporary); } catch (error) {
-      if (!(typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")) throw error;
-    }
-  }
+  return readAgentManifest(path, {
+    hostLabel: "Codex",
+    fileNamePattern: /^rolebox--[a-z0-9_-]+\.toml$/,
+  });
 }
 
 export interface SyncCodexAgentsOptions extends CodexAgentMappingOptions {
@@ -263,10 +222,10 @@ export function syncCodexAgents(
       continue;
     }
     if (!pathExists(path) || readFileSync(path, "utf-8") !== content) {
-      writeAtomic(path, content);
+      writeFileAtomic(path, content);
       result.written++;
     }
-    next.set(name, { name, sha256: digest(content) });
+    next.set(name, { name, sha256: sha256Digest(content) });
   }
   for (const prior of previous) {
     if (desiredNames.has(prior.name)) continue;
@@ -281,6 +240,6 @@ export function syncCodexAgents(
     }
   }
   const manifest = `${JSON.stringify({ version: 1, files: [...next.values()].sort((a, b) => a.name.localeCompare(b.name)) }, null, 2)}\n`;
-  if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf-8") !== manifest) writeAtomic(manifestPath, manifest);
+  if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf-8") !== manifest) writeFileAtomic(manifestPath, manifest);
   return result;
 }

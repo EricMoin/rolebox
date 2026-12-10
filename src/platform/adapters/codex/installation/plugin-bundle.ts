@@ -13,19 +13,21 @@
 
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   readFileSync,
-  readlinkSync,
   rmSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createDirSymlink } from "../../../../utils/symlink.ts";
+import { dirname, join } from "node:path";
 import { PLUGIN_ID } from "../../../../constants.ts";
+import {
+  ensureSkillsLink,
+  normalizeLinkTarget,
+  resolvePackageRoot,
+  writeJsonFile,
+} from "../../shared/installation-files.ts";
+
+export { normalizeLinkTarget };
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -286,70 +288,15 @@ function buildMarketplaceManifest(): Record<string, unknown> {
   };
 }
 
-/** Write JSON with the 2-space indent + trailing newline the Codex bundle uses. */
-function writeJson(filePath: string, value: unknown): void {
-  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf-8");
-}
-
-/**
- * Normalize a symlink readback path: Windows junctions read back with a
- * \\?\ prefix, and a UNC junction as \\?\UNC\server\share, which must collapse
- * to \\server\share for a path comparison to work.
- */
-export function normalizeLinkTarget(raw: string): string {
-  return raw.replace(/^\\\\\?\\/, "").replace(/^UNC\\/i, "\\\\");
-}
-
-/** Whether the existing symlink at `linkPath` already points at `targetDir`. */
-function linkPointsAt(linkPath: string, targetDir: string): boolean {
-  try {
-    return resolve(normalizeLinkTarget(readlinkSync(linkPath))) === resolve(targetDir);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Expose `{codexHome}/skills` to the plugin as `{pluginDir}/skills`.
- *
- * Only a symlink is ever created here: a correct link is left untouched
- * (idempotent re-sync), a wrong link is replaced, and a real directory/file is
- * never destroyed.
- */
-function ensureSkillsLink(linkPath: string, targetDir: string): void {
-  let linkStat: Stats | null = null;
-  try {
-    linkStat = lstatSync(linkPath);
-  } catch {
-    linkStat = null;
-  }
-
-  if (linkStat === null) {
-    createDirSymlink(targetDir, linkPath);
-    return;
-  }
-  if (!linkStat.isSymbolicLink()) return;
-  if (linkPointsAt(linkPath, targetDir)) return;
-  unlinkSync(linkPath);
-  createDirSymlink(targetDir, linkPath);
-}
-
-// ── Public API ──────────────────────────────────────────────────────────────
-
 /**
  * Walk up from a module URL to the directory containing package.json — bounded
  * because a missing package.json must fail loudly rather than walk to `/`.
  */
 export function resolveRoleboxPackageRoot(moduleUrl: string): string {
-  let dir = dirname(fileURLToPath(moduleUrl));
-  for (let i = 0; i < 8; i++) {
-    if (existsSync(join(dir, "package.json"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  throw new Error(`Could not resolve the rolebox package root from ${moduleUrl}`);
+  return resolvePackageRoot(moduleUrl);
 }
+
+// ── Public API ──────────────────────────────────────────────────────────────
 
 /**
  * Write the Codex plugin bundle (manifest, MCP config, marketplace manifest,
@@ -382,9 +329,9 @@ export function writeCodexPluginBundle(
   mkdirSync(dirname(paths.marketplaceManifestPath), { recursive: true });
   mkdirSync(join(opts.codexHome, "skills"), { recursive: true });
 
-  writeJson(paths.manifestPath, buildPluginManifest(opts.version));
-  writeJson(paths.mcpConfigPath, buildMcpConfig(serverEntry, opts.runtimeCommand ?? "node"));
-  writeJson(paths.marketplaceManifestPath, buildMarketplaceManifest());
+  writeJsonFile(paths.manifestPath, buildPluginManifest(opts.version));
+  writeJsonFile(paths.mcpConfigPath, buildMcpConfig(serverEntry, opts.runtimeCommand ?? "node"));
+  writeJsonFile(paths.marketplaceManifestPath, buildMarketplaceManifest());
   ensureSkillsLink(paths.skillsLinkPath, join(opts.codexHome, "skills"));
 
   return paths;

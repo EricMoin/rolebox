@@ -1154,6 +1154,61 @@ describe("terminating-signal parity on dsh completion settlement", () => {
   });
 });
 
+describe("dsh dispatch bounded registries and outcome cleanup (M-4)", () => {
+  it("evicts oldest terminal task records and dispatch-parent edges past their caps", async () => {
+    service.seedProvider("bounded-agent");
+    service.autoComplete.set("bounded-agent", {
+      stopReason: "completed",
+      output: outputBlock("ok"),
+    });
+    const bounded = new DshDispatchAdapter({
+      subagents: service,
+      directory: tmpDir,
+      parentResolver: () => fakeParent,
+      maxRetainedTasks: 1,
+      maxChildParentEntries: 1,
+    });
+    const first = await bounded.dispatchRound({
+      originSessionId: "origin-bounded-1",
+      agent: "bounded-agent",
+      prompt: "one",
+    });
+    await settle();
+    const second = await bounded.dispatchRound({
+      originSessionId: "origin-bounded-2",
+      agent: "bounded-agent",
+      prompt: "two",
+    });
+    await settle();
+
+    expect(bounded.getTask(first.workerTaskId)).toBeUndefined();
+    expect(bounded.getTask(second.workerTaskId)?.status).toBe("completed");
+    expect(bounded.resolveSessionChain(first.workerSessionId)).toEqual([first.workerSessionId]);
+    expect(bounded.resolveSessionChain(second.workerSessionId)).toEqual([
+      second.workerSessionId,
+      "origin-bounded-2",
+    ]);
+  });
+
+  it("clears terminal, live, derived and child-listing maps on close", () => {
+    const delivery = new DshOutcomeDelivery({
+      subagents: service,
+      onSettled: () => {},
+      onStartFailed: () => {},
+    });
+    (delivery as any).terminalRuns.set("e1", { stopReason: "completed" });
+    (delivery as any).derivedOutcomes.set("e1", { kind: "unavailable", reason: "x" });
+    (delivery as any).childListings.set("p1", []);
+    (delivery as any).liveRuns.set("e2", {});
+    delivery.close();
+    expect((delivery as any).terminalRuns.size).toBe(0);
+    expect((delivery as any).derivedOutcomes.size).toBe(0);
+    expect((delivery as any).childListings.size).toBe(0);
+    expect((delivery as any).liveRuns.size).toBe(0);
+    delivery.close();
+  });
+});
+
 // ── Import hygiene ──────────────────────────────────────────────────────────
 
 describe("dsh dispatch code import hygiene", () => {

@@ -365,6 +365,7 @@ function openHost(
     notifyClient?: Pick<ISessionClient, "prompt">;
     /** Whether this port's read names a terminal outcome (the v2 shape). */
     sessionOutcomeRead?: boolean;
+    maxTrackedSessions?: number;
   } = {},
 ): { readonly host: OpencodeGraphHost; readonly workspace: string } {
   const workspace = options.workspace ?? makeTmpDir("opencode-graph-ws-");
@@ -377,6 +378,7 @@ function openHost(
       ...(options.sessionEndFeed === true ? { sessionEndFeed: true } : {}),
       ...(options.notifyClient === undefined ? {} : { notifyClient: options.notifyClient }),
       ...(options.sessionOutcomeRead === true ? { sessionOutcomeRead: true } : {}),
+      ...(options.maxTrackedSessions === undefined ? {} : { maxTrackedSessions: options.maxTrackedSessions }),
     }),
   );
   return { host, workspace };
@@ -1482,3 +1484,18 @@ function makeV2Client(): {
     sessions,
   };
 }
+
+describe("opencode graph host bounded session caches (M-4)", () => {
+  it("bounds status/end maps and clears them on close", () => {
+    const { host } = openHost(makeSession(), { maxTrackedSessions: 2 });
+    host.noteSessionStatus("s1", "busy");
+    host.noteSessionStatus("s2", "idle");
+    host.noteSessionStatus("s3", "retry");
+    expect((host as any).statusEvents.size).toBe(2);
+    expect(host.noteSessionEnded).toBeTypeOf("function");
+    host.close();
+    expect((host as any).statusEvents.size).toBe(0);
+    expect((host as any).ended.size).toBe(0);
+    expect((host as any).settled.size).toBe(0);
+  });
+});

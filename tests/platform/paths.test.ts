@@ -123,6 +123,13 @@ describe("piPlatformPaths", () => {
     process.env.PI_CODING_AGENT_DIR = "   ";
     expect(piPlatformPaths().configDir).toBe(fallback);
   });
+
+  it("trims a whitespace-padded PI_CODING_AGENT_DIR instead of preserving the raw value (M-14)", () => {
+    process.env.PI_CODING_AGENT_DIR = `  ${tempDshHome}  `;
+    const paths = piPlatformPaths();
+    expect(paths.configDir).toBe(tempDshHome);
+    expect(paths.sessionsDir).toBe(join(tempDshHome, "sessions"));
+  });
 });
 
 describe("resolveRoleboxDirectories with platformId 'pi'", () => {

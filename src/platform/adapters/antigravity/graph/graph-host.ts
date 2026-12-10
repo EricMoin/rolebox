@@ -1252,7 +1252,10 @@ export class AntigravityGraphHost {
         principal: { sessionId: parentID, agentId: this.options.sessions.agentOf(parentID) || undefined },
         at: Date.now(),
       });
-      if (result.kind === "applied") await this.host.deliverCancelIntents(request.graphId);
+      if (result.kind === "applied") {
+        await this.host.releaseControlTerminatedAttempts(request.graphId);
+        await this.host.deliverCancelIntents(request.graphId);
+      }
     } finally {
       store.close();
     }

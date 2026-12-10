@@ -24,8 +24,8 @@ beforeEach(() => {
   delete process.env.ROLEBOX_SESSION_ID;
 });
 
-afterEach(() => {
-  for (const server of servers.splice(0)) server.close();
+afterEach(async () => {
+  for (const server of servers.splice(0)) await server.close();
   for (const [name, value] of saved) {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
@@ -150,7 +150,7 @@ describe("Codex MCP runtime integration", () => {
     const harness = await boot();
     await harness.request("tools/call", { name: "session_list", arguments: {} });
     expect(harness.closed()).toBe(false);
-    harness.server.close();
+    await harness.server.close();
     expect(harness.closed()).toBe(true);
   });
 

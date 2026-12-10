@@ -86,7 +86,11 @@ function metadata(threadId = "parent"): CodexRecord {
   };
 }
 
-function fixture(configuredRoles: ResolvedRole[] = roles(), workerMcpServers: CodexRecord[] = []) {
+function fixture(
+  configuredRoles: ResolvedRole[] = roles(),
+  workerMcpServers: CodexRecord[] = [],
+  options: { maxTrackedThreads?: number } = {},
+) {
   const threads = new Map<string, CodexRecord>([["parent", thread("parent", { agentRole: "rolebox--reviewer" })]]);
   const reader = new MemoryRpc();
   const connections: Array<{ authority: CodexLaunchAuthority; rpc: MemoryRpc }> = [];
@@ -104,6 +108,7 @@ function fixture(configuredRoles: ResolvedRole[] = roles(), workerMcpServers: Co
   const adapter = new CodexSessionAdapter({
     directory: WORKSPACE,
     roles: configuredRoles,
+    ...options,
     rpcFactory(authority) {
       if (!authority) return reader;
       const rpc = new MemoryRpc();
@@ -228,7 +233,7 @@ describe("Codex session discovery and history", () => {
     expect(messages[4].parts).toMatchObject([{ state: { output: "dynamic output" } }]);
     expect(messages[5]).toMatchObject({ info: { role: "assistant", model: { modelID: "parent-model", providerID: "example-provider" } }, parts: [{ type: "text", text: "Final answer." }] });
     expect(reader.calls.filter(call => call.method === "thread/items/list").map(call => call.params.cursor)).toEqual([undefined, "item-page"]);
-    expect((await adapter.messages("parent", { limit: 2 })).map(message => message.info.id)).toEqual(["question", "reasoning"]);
+    expect((await adapter.messages("parent", { limit: 2 })).map(message => message.info.id)).toEqual(["dynamic", "answer"]);
   });
 
   it("returns no history or patches outside the requested workspace", async () => {
@@ -655,6 +660,27 @@ describe("Codex managed execution lifecycle", () => {
     rpc.emit("turn/completed", { threadId: session.id, turn: { id: "turn-1", status: "completed" } });
     rpc.responses.set("turn/start", () => { throw new Error("turn start refused"); });
     await expect(adapter.prompt(session.id, { parts: [{ type: "text", text: "Second turn." }] })).rejects.toThrow("turn start refused");
+    expect(adapter.executionState(session.id)).toEqual({ kind: "completed" });
+  });
+});
+
+describe("Codex session bounded registries (M-4)", () => {
+  it("bounds remembered thread maps and clears heavy thread state on close while preserving outcomes", async () => {
+    const { adapter, create } = fixture(roles(), [], { maxTrackedThreads: 2 });
+    for (const id of ["t1", "t2", "t3"]) {
+      adapter.rememberInvocation(id, { threadId: id });
+    }
+    expect(adapter.hasThreadIdentity("t1")).toBe(false);
+    expect(adapter.hasThreadIdentity("t3")).toBe(true);
+
+    const { session, rpc } = await create();
+    await adapter.prompt(session.id, { parts: [{ type: "text", text: "Work." }] });
+    rpc.emit("turn/completed", { threadId: session.id, turn: { id: "turn-1", status: "completed" } });
+    adapter.close();
+    expect((adapter as any).managed.size).toBe(0);
+    expect((adapter as any).actors.size).toBe(0);
+    expect((adapter as any).trustedThreads.size).toBe(0);
+    expect((adapter as any).plans.size).toBe(0);
     expect(adapter.executionState(session.id)).toEqual({ kind: "completed" });
   });
 });

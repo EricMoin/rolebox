@@ -7,6 +7,7 @@
  */
 
 import type { PluginInput } from "@opencode-ai/plugin";
+import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
 import type { ISessionClient } from "../../ports/session-client.ts";
 import { SessionCreateRejectedError } from "../../types.ts";
 import type {
@@ -19,22 +20,46 @@ import type {
 
 type SdkClient = PluginInput["client"];
 
-function extractListResponse<T>(result: unknown): T[] {
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null) {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized && serialized !== "{}") return serialized;
+    } catch {
+      /* non-serializable — fall back to String */
+    }
+  }
+  return String(error);
+}
+
+function extractListResponse<T>(result: unknown, log: Logger<ILogObj>, operation: string): T[] {
   try {
     const r = result as { data?: T[]; error?: unknown };
-    if (r.error) return [];
+    if (r.error) {
+      log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
+      return [];
+    }
     return r.data ?? [];
-  } catch {
+  } catch (error) {
+    log.debug(`opencode session ${operation} response unreadable`, { error: errorText(error) });
     return [];
   }
 }
 
-function extractSingularResponse<T>(result: unknown): T | null {
+function extractSingularResponse<T>(result: unknown, log: Logger<ILogObj>, operation: string): T | null {
   try {
     const r = result as { data?: T; error?: unknown };
-    if (r.error) return null;
+    if (r.error) {
+      log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
+      return null;
+    }
     return r.data ?? null;
-  } catch {
+  } catch (error) {
+    log.debug(`opencode session ${operation} response unreadable`, { error: errorText(error) });
     return null;
   }
 }
@@ -86,9 +111,15 @@ function extractCreateErrorReason(error: unknown): { reason: string; code?: stri
  */
 export class OpencodeSessionAdapter implements ISessionClient {
   private session: NonNullable<SdkClient["session"]>;
+  private readonly _log: Logger<ILogObj>;
 
-  constructor(client: SdkClient) {
+  constructor(client: SdkClient, options?: { logger?: Logger<ILogObj> }) {
     this.session = client.session;
+    this._log = options?.logger ?? createSubLogger("opencode-session");
+  }
+
+  private logFailure(operation: string, error: unknown, extra: Record<string, unknown> = {}): void {
+    this._log.debug(`opencode session ${operation} failed`, { ...extra, error: errorText(error) });
   }
 
   async list(directory?: string): Promise<SessionInfo[]> {
@@ -96,8 +127,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
       const result = await this.session.list({
         query: directory ? { directory } : undefined,
       });
-      return extractListResponse<SessionInfo>(result);
-    } catch {
+      return extractListResponse<SessionInfo>(result, this._log, "list");
+    } catch (error) {
+      this.logFailure("list", error);
       return [];
     }
   }
@@ -108,8 +140,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
         path: { id },
         query: directory ? { directory } : undefined,
       });
-      return extractSingularResponse<SessionInfo>(result);
-    } catch {
+      return extractSingularResponse<SessionInfo>(result, this._log, "get");
+    } catch (error) {
+      this.logFailure("get", error, { id });
       return null;
     }
   }
@@ -126,8 +159,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
           ...(options?.limit ? { limit: options.limit } : {}),
         },
       });
-      return extractListResponse<Message>(result);
-    } catch {
+      return extractListResponse<Message>(result, this._log, "messages");
+    } catch (error) {
+      this.logFailure("messages", error, { id });
       return [];
     }
   }
@@ -138,8 +172,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
         path: { id },
         query: directory ? { directory } : undefined,
       });
-      return extractListResponse<SessionInfo>(result);
-    } catch {
+      return extractListResponse<SessionInfo>(result, this._log, "children");
+    } catch (error) {
+      this.logFailure("children", error, { id });
       return [];
     }
   }
@@ -150,8 +185,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
         path: { id },
         query: directory ? { directory } : undefined,
       });
-      return extractListResponse<Todo>(result);
-    } catch {
+      return extractListResponse<Todo>(result, this._log, "todo");
+    } catch (error) {
+      this.logFailure("todo", error, { id });
       return [];
     }
   }
@@ -168,8 +204,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
           ...(options?.messageID ? { messageID: options.messageID } : {}),
         },
       });
-      return extractListResponse<FileDiff>(result);
-    } catch {
+      return extractListResponse<FileDiff>(result, this._log, "diff");
+    } catch (error) {
+      this.logFailure("diff", error, { id });
       return [];
     }
   }
@@ -184,8 +221,9 @@ export class OpencodeSessionAdapter implements ISessionClient {
         body: options?.messageID ? { messageID: options.messageID } : undefined,
         query: options?.directory ? { directory: options.directory } : undefined,
       });
-      return extractSingularResponse<SessionInfo>(result);
-    } catch {
+      return extractSingularResponse<SessionInfo>(result, this._log, "fork");
+    } catch (error) {
+      this.logFailure("fork", error, { id });
       return null;
     }
   }
@@ -199,11 +237,15 @@ export class OpencodeSessionAdapter implements ISessionClient {
         data?: Record<string, SessionStatus>;
         error?: unknown;
       };
-      if (r.error) return null;
+      if (r.error) {
+        this.logFailure("status", r.error);
+        return null;
+      }
       const statusMap = r.data;
       if (!statusMap) return null;
       return statusMap[id] ?? null;
-    } catch {
+    } catch (error) {
+      this.logFailure("status", error);
       return null;
     }
   }
@@ -230,7 +272,10 @@ export class OpencodeSessionAdapter implements ISessionClient {
         },
       });
       const r = result as { data?: { id: string }; error?: unknown };
-      if (r.error) return null;
+      if (r.error) {
+        this.logFailure("prompt", r.error, { id });
+        return null;
+      }
       // opencode's promptAsync returns HTTP 204 (void data) on success — an
       // accepted async prompt has no response body. Treat the ABSENCE of an
       // error as success and return a truthy sentinel carrying the session id.
@@ -239,7 +284,8 @@ export class OpencodeSessionAdapter implements ISessionClient {
       // failure. Only a thrown exception or an explicit `error` field is a
       // real failure.
       return r.data ?? { id };
-    } catch {
+    } catch (error) {
+      this.logFailure("prompt", error, { id });
       return null;
     }
   }
@@ -262,9 +308,13 @@ export class OpencodeSessionAdapter implements ISessionClient {
         ...(options.signal ? { signal: options.signal } : {}),
       });
       const r = result as { data?: { parts: Array<{ type: string; text?: string }> }; error?: unknown };
-      if (r.error) return null;
+      if (r.error) {
+        this.logFailure("promptSync", r.error, { id });
+        return null;
+      }
       return r.data ?? null;
-    } catch {
+    } catch (error) {
+      this.logFailure("promptSync", error, { id });
       return null;
     }
   }
@@ -319,6 +369,7 @@ export class OpencodeSessionAdapter implements ISessionClient {
       // server-side rejection path above (`r.error`), which is a REAL,
       // non-transient error and must NOT be retried. See task-launcher
       // startBackgroundTask for the retry policy that keys off this distinction.
+      this.logFailure("create", err);
       throw err;
     }
   }
@@ -327,7 +378,8 @@ export class OpencodeSessionAdapter implements ISessionClient {
     try {
       await this.session.abort({ path: { id } });
       return true;
-    } catch {
+    } catch (error) {
+      this.logFailure("abort", error, { id });
       return false;
     }
   }
@@ -338,8 +390,13 @@ export class OpencodeSessionAdapter implements ISessionClient {
         path: { id },
       });
       const r = result as { error?: unknown };
-      return !r.error;
-    } catch {
+      if (r.error) {
+        this.logFailure("compact", r.error, { id });
+        return false;
+      }
+      return true;
+    } catch (error) {
+      this.logFailure("compact", error, { id });
       return false;
     }
   }

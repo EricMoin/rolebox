@@ -12,12 +12,20 @@ import type { ResolvedRole } from "../../../types.ts";
 import { findGraphWorkerRole } from "../../../prompt/graph-worker.ts";
 import {
   AntigravityConversationClient,
+  AntigravityHttpError,
   type AntigravityConversation,
+  type ListConversationsRequest,
 } from "./conversation-client.ts";
 import { AntigravitySessionStateStore } from "./hooks/state.ts";
 import { formatWorkerLaunchMarker } from "./hooks/handler.ts";
 import { readAntigravityTranscript } from "./transcript.ts";
 import { mapAntigravityModelTier } from "./installation/agents.ts";
+import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
+
+const DEFAULT_MANAGED_RETENTION_MS = 5 * 60_000;
+const MAX_LOCAL_CHILD_SESSIONS = 512;
+const MAX_CONVERSATION_PAGES = 200;
+const IDLE_POLLS_BEFORE_RUNNING = 5;
 
 export interface AntigravitySessionOptions {
   directory: string;
@@ -30,6 +38,10 @@ export interface AntigravitySessionOptions {
   pollIntervalMs?: number;
   /** Maximum consecutive GetConversation poll failures before failing the worker (default 10). */
   maxConsecutivePollErrors?: number;
+  /** How long a settled managed worker stays queryable before eviction (default 5 min). */
+  managedRetentionMs?: number;
+  /** Optional injected logger. */
+  logger?: Logger<ILogObj>;
 }
 
 interface ManagedWorker {
@@ -43,7 +55,9 @@ interface ManagedWorker {
   outcome?: "completed" | "failed";
   failureReason?: string;
   waiters: Set<() => void>;
-  timer?: ReturnType<typeof setInterval>;
+  timer?: ReturnType<typeof setTimeout>;
+  retentionTimer?: ReturnType<typeof setTimeout>;
+  settledAt?: number;
 }
 
 function parseIsoMs(value?: string): number {
@@ -52,25 +66,40 @@ function parseIsoMs(value?: string): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
-function toSessionInfo(conv: AntigravityConversation, fallbackDirectory: string): SessionInfo {
+function toSessionInfo(
+  conv: AntigravityConversation,
+  fallbackDirectory: string,
+  localParentId?: string,
+): SessionInfo {
   const created = parseIsoMs(conv.metadata?.createTime);
   const updated = parseIsoMs(conv.state?.updateTime) || created;
   const title =
     conv.annotations?.title?.trim() ||
     conv.state?.summary?.trim() ||
     conv.id;
+  const parentID = conv.metadata?.parentConversationId ?? localParentId;
 
   return {
     id: conv.id,
     ...(conv.metadata?.projectId ? { projectID: conv.metadata.projectId } : {}),
     directory: fallbackDirectory,
-    ...(conv.metadata?.parentConversationId
-      ? { parentID: conv.metadata.parentConversationId }
-      : {}),
+    ...(parentID ? { parentID } : {}),
     title,
     version: "antigravity",
     time: { created, updated },
   };
+}
+
+function isFatalPollError(error: unknown): boolean {
+  if (error instanceof AntigravityHttpError) {
+    return error.status === 401 || error.status === 403 || error.status === 404;
+  }
+  if (typeof error === "object" && error !== null) {
+    const status = (error as { status?: unknown; httpStatus?: unknown }).status
+      ?? (error as { httpStatus?: unknown }).httpStatus;
+    if (typeof status === "number") return status === 401 || status === 403 || status === 404;
+  }
+  return false;
 }
 
 export class AntigravitySessionAdapter implements ISessionClient {
@@ -81,7 +110,16 @@ export class AntigravitySessionAdapter implements ISessionClient {
   private readonly appDataDirs?: readonly string[];
   private readonly pollIntervalMs: number;
   private readonly maxConsecutivePollErrors: number;
+  private readonly managedRetentionMs: number;
   private readonly managed = new Map<string, ManagedWorker>();
+  private readonly _log: Logger<ILogObj>;
+  /**
+   * Local child-session index. The ConversationService CreateConversation
+   * payload has no parentConversationId field, so the host cannot group these
+   * children itself; the adapter exposes the accepted parentID locally and
+   * merges these entries into `children()` instead of silently dropping it.
+   */
+  private readonly localChildSessions = new Map<string, SessionInfo>();
   private closed = false;
 
   constructor(options: AntigravitySessionOptions) {
@@ -92,6 +130,56 @@ export class AntigravitySessionAdapter implements ISessionClient {
     this.appDataDirs = options.appDataDirs;
     this.pollIntervalMs = options.pollIntervalMs ?? 500;
     this.maxConsecutivePollErrors = options.maxConsecutivePollErrors ?? 10;
+    this.managedRetentionMs = options.managedRetentionMs ?? DEFAULT_MANAGED_RETENTION_MS;
+    this._log = options.logger ?? createSubLogger("antigravity-session");
+  }
+
+  /** Remember a locally created child session (bounded oldest-eviction). */
+  private rememberLocalChild(info: SessionInfo, parentID: string | undefined): void {
+    if (!parentID) return;
+    this.localChildSessions.delete(info.id);
+    this.localChildSessions.set(info.id, { ...info, parentID });
+    while (this.localChildSessions.size > MAX_LOCAL_CHILD_SESSIONS) {
+      const oldest = this.localChildSessions.keys().next();
+      if (oldest.done) break;
+      this.localChildSessions.delete(oldest.value);
+    }
+  }
+
+  private localChildrenOf(parentID: string): SessionInfo[] {
+    return [...this.localChildSessions.values()].filter((info) => info.parentID === parentID);
+  }
+
+  /** Read every page of ListConversations with a replayed-cursor guard. */
+  private async listAllConversations(
+    request: Omit<ListConversationsRequest, "pageToken">,
+  ): Promise<AntigravityConversation[]> {
+    const collected: AntigravityConversation[] = [];
+    const seenTokens = new Set<string>();
+    let pageToken: string | undefined;
+    for (let page = 0; page < MAX_CONVERSATION_PAGES; page++) {
+      const response = await this.client.listConversations({
+        ...request,
+        ...(pageToken === undefined ? {} : { pageToken }),
+      });
+      collected.push(...response.conversations);
+      const next = response.nextPageToken;
+      if (!next) return collected;
+      if (seenTokens.has(next)) {
+        this._log.warn("Antigravity conversation listing returned a repeated page token", {
+          parentConversationId: request.parentConversationId,
+          page: page + 1,
+        });
+        return collected;
+      }
+      seenTokens.add(next);
+      pageToken = next;
+    }
+    this._log.warn("Antigravity conversation listing exceeded the page cap", {
+      parentConversationId: request.parentConversationId,
+      pages: MAX_CONVERSATION_PAGES,
+    });
+    return collected;
   }
 
   /** Resolve the currently active role ID for a conversation (from managed workers or shared hook state). */
@@ -116,13 +204,16 @@ export class AntigravitySessionAdapter implements ISessionClient {
   async list(directory?: string): Promise<SessionInfo[]> {
     if (!this.client.configured) return [];
     try {
-      const response = await this.client.listConversations({
+      const conversations = await this.listAllConversations({
         pageSize: 50,
         ...(this.client.defaultProjectId ? { projectId: this.client.defaultProjectId } : {}),
       });
       const dir = directory ?? this.directory;
-      return response.conversations.map((conv) => toSessionInfo(conv, dir));
-    } catch {
+      return conversations.map((conv) => toSessionInfo(conv, dir));
+    } catch (error) {
+      this._log.debug("Antigravity session list failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       return [];
     }
   }
@@ -133,7 +224,11 @@ export class AntigravitySessionAdapter implements ISessionClient {
       const conv = await this.client.getConversation(id);
       if (!conv) return null;
       return toSessionInfo(conv, directory ?? this.directory);
-    } catch {
+    } catch (error) {
+      this._log.debug("Antigravity session get failed", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   }
@@ -151,16 +246,25 @@ export class AntigravitySessionAdapter implements ISessionClient {
   }
 
   async children(id: string, directory?: string): Promise<SessionInfo[]> {
-    if (!this.client.configured) return [];
+    const dir = directory ?? this.directory;
+    const local = this.localChildrenOf(id);
+    if (!this.client.configured) return local;
     try {
-      const response = await this.client.listConversations({
+      const conversations = await this.listAllConversations({
         pageSize: 50,
         parentConversationId: id,
       });
-      const dir = directory ?? this.directory;
-      return response.conversations.map((conv) => toSessionInfo(conv, dir));
-    } catch {
-      return [];
+      const seen = new Set(conversations.map((conv) => conv.id));
+      return [
+        ...conversations.map((conv) => toSessionInfo(conv, dir)),
+        ...local.filter((info) => !seen.has(info.id)),
+      ];
+    } catch (error) {
+      this._log.debug("Antigravity child session list failed", {
+        parentId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return local;
     }
   }
 
@@ -189,7 +293,11 @@ export class AntigravitySessionAdapter implements ISessionClient {
         return { type: "idle" };
       }
       return null;
-    } catch {
+    } catch (error) {
+      this._log.debug("Antigravity session status failed", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return null;
     }
   }
@@ -203,7 +311,11 @@ export class AntigravitySessionAdapter implements ISessionClient {
       if (runState === "RUN_STATE_IDLE") return "idle";
       if (runState === "RUN_STATE_CANCELLING") return "interrupted";
       return "unknown";
-    } catch {
+    } catch (error) {
+      this._log.debug("Antigravity session activity probe failed", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return "unknown";
     }
   }
@@ -215,6 +327,8 @@ export class AntigravitySessionAdapter implements ISessionClient {
     parentID?: string;
   }): Promise<SessionInfo | null> {
     if (!this.client.configured) return null;
+    // `agentPreset` has no Antigravity ConversationService counterpart; the
+    // host preset cannot be mounted on a direct conversation create.
     const role = options.agent ? findGraphWorkerRole(this.roles, options.agent) : undefined;
     const model = role ? mapAntigravityModelTier(role.id, role.config.model, []) : undefined;
     const conv = await this.client.createConversation({
@@ -229,7 +343,9 @@ export class AntigravitySessionAdapter implements ISessionClient {
         workspaceDir: options.directory,
       });
     }
-    return toSessionInfo(conv, options.directory);
+    const info = toSessionInfo(conv, options.directory, options.parentID);
+    this.rememberLocalChild(info, options.parentID);
+    return info;
   }
 
   /**
@@ -288,7 +404,9 @@ export class AntigravitySessionAdapter implements ISessionClient {
     this.managed.set(conv.id, worker);
     this.startPolling(worker);
 
-    return toSessionInfo(conv, options.directory);
+    const info = toSessionInfo(conv, options.directory, options.parentID);
+    this.rememberLocalChild(info, options.parentID);
+    return info;
   }
 
   executionState(id: string): { kind: "running" | "completed" | "failed" | "unknown"; reason?: string } {
@@ -329,20 +447,35 @@ export class AntigravitySessionAdapter implements ISessionClient {
     if (this.closed) return;
     this.closed = true;
     for (const worker of this.managed.values()) {
-      if (worker.timer) clearInterval(worker.timer);
+      if (worker.timer) {
+        clearTimeout(worker.timer);
+        worker.timer = undefined;
+      }
+      if (worker.retentionTimer) {
+        clearTimeout(worker.retentionTimer);
+        worker.retentionTimer = undefined;
+      }
       for (const resolve of worker.waiters) resolve();
       worker.waiters.clear();
     }
+    this.managed.clear();
   }
 
   private startPolling(worker: ManagedWorker): void {
-    const poll = async () => {
-      if (this.closed || worker.outcome !== undefined) {
-        if (worker.timer) clearInterval(worker.timer);
-        return;
-      }
+    const scheduleNext = (): void => {
+      if (this.closed || worker.outcome !== undefined) return;
+      worker.timer = setTimeout(() => {
+        void poll();
+      }, this.pollIntervalMs);
+      worker.timer.unref?.();
+    };
+
+    const poll = async (): Promise<void> => {
+      if (this.closed || worker.outcome !== undefined) return;
       try {
         const conv = await this.client.getConversation(worker.conversationId);
+        // Discard a response that landed after close/settlement.
+        if (this.closed || worker.outcome !== undefined) return;
         worker.consecutiveErrors = 0;
         if (!conv) {
           this.settleWorker(worker, "failed", "Antigravity worker conversation no longer exists");
@@ -356,30 +489,33 @@ export class AntigravitySessionAdapter implements ISessionClient {
           const updateChanged =
             conv.state?.updateTime !== undefined &&
             conv.state.updateTime !== worker.initialUpdateTime;
-          if (worker.sawRunning || updateChanged || ++worker.idlePollsBeforeRunning >= 2) {
+          // Without an observed RUNNING or update change, require a small
+          // grace window so lagging IDLE responses cannot settle early.
+          if (worker.sawRunning || updateChanged || ++worker.idlePollsBeforeRunning >= IDLE_POLLS_BEFORE_RUNNING) {
             this.settleWorker(worker, "completed");
+            return;
           }
         } else if (runState === "RUN_STATE_CANCELLING") {
           this.settleWorker(worker, "failed", "Antigravity worker conversation was cancelled");
+          return;
         }
       } catch (err) {
+        if (this.closed || worker.outcome !== undefined) return;
         worker.consecutiveErrors++;
         const message = err instanceof Error ? err.message : String(err);
-        const isFatalHttp = /HTTP (401|403|404)\b/.test(message);
-        if (isFatalHttp || worker.consecutiveErrors >= this.maxConsecutivePollErrors) {
+        if (isFatalPollError(err) || worker.consecutiveErrors >= this.maxConsecutivePollErrors) {
           this.settleWorker(
             worker,
             "failed",
             `Antigravity worker status poll failed: ${message}`,
           );
+          return;
         }
       }
+      scheduleNext();
     };
 
-    worker.timer = setInterval(() => {
-      void poll();
-    }, this.pollIntervalMs);
-    worker.timer.unref();
+    scheduleNext();
   }
 
   private settleWorker(
@@ -390,11 +526,20 @@ export class AntigravitySessionAdapter implements ISessionClient {
     if (worker.outcome !== undefined) return;
     worker.outcome = outcome;
     worker.failureReason = failureReason;
+    worker.settledAt = Date.now();
     if (worker.timer) {
-      clearInterval(worker.timer);
+      clearTimeout(worker.timer);
       worker.timer = undefined;
     }
     for (const resolve of worker.waiters) resolve();
     worker.waiters.clear();
+    if (!this.closed && this.managedRetentionMs >= 0) {
+      worker.retentionTimer = setTimeout(() => {
+        if (this.managed.get(worker.conversationId) === worker) {
+          this.managed.delete(worker.conversationId);
+        }
+      }, this.managedRetentionMs);
+      worker.retentionTimer.unref?.();
+    }
   }
 }

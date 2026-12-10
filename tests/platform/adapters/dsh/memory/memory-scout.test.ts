@@ -410,6 +410,20 @@ describe("DSH memory query scout", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("treats lowercase untagged session-focus titles as focus entries (not strong hits)", async () => {
+    const f = fixture();
+    seedLarge();
+    seed({ title: "session focus — first", content: "Deployment migration lowercase focus one." });
+    seed({ title: "session focus — second", content: "Deployment migration lowercase focus two." });
+    f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
+    const { llm, calls } = fakeLlm(fenced(["release notes"]));
+    f.install(llm);
+
+    await f.invoke(f.listeners[0], f.payload());
+
+    expect(calls).toHaveLength(1);
+  });
+
   it("calls the model in always mode even with small memory", async () => {
     const f = fixture();
     f.first.config.memory = { recall_mode: "always" };

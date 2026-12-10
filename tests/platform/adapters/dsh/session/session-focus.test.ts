@@ -334,6 +334,23 @@ describe("DSH session focus", () => {
     expect(rendered).toContain('scope "workspace_role"');
   });
 
+  it("recognizes a lowercase untagged focus title as the existing focus entry", () => {
+    const f = fixture();
+    f.active.set(SESSION, "role-a");
+    f.setSession(session(SESSION, root));
+    seedFocus({
+      title: "session focus — lower",
+      tags: [],
+      content: "Goal: keep the lowercase focus entry visible.",
+    });
+
+    const rendered = f.render();
+
+    expect(rendered).toContain("## Session focus");
+    expect(rendered).toContain("Goal: keep the lowercase focus entry visible.");
+    expect(rendered).not.toContain("write the single session-focus memory entry");
+  });
+
   it("renders '' when the role sets session_focus: false", () => {
     const f = fixture();
     f.first.config.memory = { session_focus: false };

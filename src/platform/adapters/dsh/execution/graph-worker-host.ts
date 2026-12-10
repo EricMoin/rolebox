@@ -1,6 +1,6 @@
 import type { OutcomeHost } from "../../../../graph/host/outcome-host.ts";
 import type { OutcomeWorkerPrincipal } from "../../../../graph/host/tool-binding.ts";
-import type { DshGraphWorkerGrantHost } from "./graph-worker.ts";
+import type { DshGraphWorkerGrantHost } from "./graph-worker-types.ts";
 
 type WorkerHost = Pick<OutcomeHost, "workerPrincipalOf" | "workerToolGrantOf">;
 

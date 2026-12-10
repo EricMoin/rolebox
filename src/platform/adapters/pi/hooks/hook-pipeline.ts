@@ -39,6 +39,7 @@ import { handleEvent } from "../../../../hooks/event-handler.ts";
 import type { HookDeps } from "../../../../hooks/deps.ts";
 import { functionRuntime } from "../../../../function/runtime-state.ts";
 import { sessionSignalLedger } from "../../../../signal/session-signal-ledger.ts";
+import { MemoryStore } from "../../../../memory/store.ts";
 import { createSubLogger } from "../../../../logger.ts";
 import type { CanonicalEvent } from "../../../types.ts";
 import type { ISessionClient } from "../../../ports/session-client.ts";
@@ -160,6 +161,7 @@ export async function createPiHookPipeline(
   const roleMap = new Map(resolvedRoles.map((r) => [r.id, r]));
 
   // ── HookDeps (builtInHooks intentionally omitted on Pi) ────────────────
+  let memoryStore: MemoryStore | undefined;
   const deps: HookDeps = {
     session,
     roleFunctionsMap,
@@ -170,6 +172,12 @@ export async function createPiHookPipeline(
     customHooks,
     notificationManager,
     resolvedSubagents,
+    // Same lazy single-connection contract as HookService: reused across
+    // system-prompt transforms and closed with the pipeline.
+    memoryStoreProvider: () => {
+      if (memoryStore === undefined) memoryStore = MemoryStore.open(dir);
+      return memoryStore;
+    },
   };
   log.debug("Pi HookDeps assembled", { roles: resolvedRoles.length });
 
@@ -198,6 +206,8 @@ export async function createPiHookPipeline(
       } catch {
         // best effort — never throw during teardown
       }
+      try { memoryStore?.close(); } catch { /* best effort */ }
+      memoryStore = undefined;
     },
   };
 }

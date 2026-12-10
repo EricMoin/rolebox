@@ -68,12 +68,12 @@
  * decision — the typed event and the outcome enum are the platform's own words.
  *
  * THE STORE ROOT IS THE HOST'S OWN (src/graph/store/schema.ts:58-60):
- * `graphStoreRoot(getDataDir(), directory)` under the rolebox data directory,
+ * `graphStoreRoot(roleboxDataDir(), directory)` under the rolebox data directory,
  * deliberately OUTSIDE the workspace, because a dispatched worker runs with the
  * workspace as its root (the same choice the dsh and Pi entries make).
  */
 
-import { getDataDir } from "../../../cli/paths.ts";
+import { roleboxDataDir } from "../../paths.ts";
 import { graphStoreRoot } from "../../../graph/store/schema.ts";
 import type { ISessionClient } from "../../ports/session-client.ts";
 import {
@@ -119,7 +119,7 @@ export function openOpencode2GraphHost(options: {
     defaultWorkerToolPresentation: { mode: "native" },
     workspaceDir: options.directory,
     ...(options.workerTools === undefined ? {} : { workerTools: options.workerTools }),
-    storeRoot: graphStoreRoot(getDataDir(), options.directory),
+    storeRoot: graphStoreRoot(roleboxDataDir(), options.directory),
     // NO CUSTOM INTERRUPT: `ISessionClient.abort` is the platform's own
     // interrupt on this adapter, so the shared port installs it. `observe` is
     // installed ONLY when the entry supplied one — a v2 entry with no raw-domain

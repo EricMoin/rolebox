@@ -13,8 +13,9 @@
  * this adapter uses loose typing (no direct import from Pi).
  */
 
-import { z, toJSONSchema } from "zod";
+import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
+import { parseImageDataUri, zodShapeToJsonSchema } from "../../../tool-factory-helpers.ts";
 import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
 import { interceptToolBefore } from "./tool-interceptor.ts";
 import type { ToolInterceptorHooks } from "./tool-interceptor.ts";
@@ -33,18 +34,6 @@ function toLabel(name: string): string {
 }
 
 /**
- * Convert a ZodRawShape to a JSON Schema object using zod's built-in
- * toJSONSchema utility. Wraps the shape in a ZodObject first so that
- * zod generates a complete object-level JSON Schema with `properties`,
- * `required`, and per-field schemas (including defaults, descriptions,
- * enums, min/max constraints, etc.).
- */
-function zodShapeToJsonSchema(shape: z.ZodRawShape): Record<string, unknown> {
-  const obj = z.object(shape);
-  return toJSONSchema(obj) as Record<string, unknown>;
-}
-
-/**
  * Pi's model-facing content-block vocabulary for tool results
  * (`@earendil-works/pi-ai/dist/types.d.ts:256-260`): text plus a base64 image.
  * `data` is the bare base64 payload — Pi adds the data-URI header itself from
@@ -55,13 +44,7 @@ type PiContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 
-/**
- * Base64 image data URI, `data:<image/*>;base64,<payload>`. Anything else — a
- * non-data URL, a non-base64 encoding, a non-image media type — is not
- * convertible to a Pi image block and is skipped. Same narrow boundary as the
- * codex adapter's MCP projection (src/platform/adapters/codex/mcp/tool-factory.ts).
- */
-const IMAGE_DATA_URI = /^data:(image\/[^;,]+);base64,([A-Za-z0-9+/=]+)$/;
+
 
 /**
  * Map a canonical ToolResult to Pi's { content, details } format.
@@ -86,9 +69,9 @@ export function toPiResult(
   const content: PiContentBlock[] = [{ type: "text", text: result.output }];
   for (const attachment of result.attachments ?? []) {
     if (attachment.type !== "file" || !attachment.mime.startsWith("image/")) continue;
-    const match = IMAGE_DATA_URI.exec(attachment.url);
-    if (!match) continue;
-    content.push({ type: "image", data: match[2], mimeType: match[1] });
+    const image = parseImageDataUri(attachment.url);
+    if (!image) continue;
+    content.push({ type: "image", data: image.data, mimeType: image.mimeType });
   }
   return { content, details: result.metadata ?? {} };
 }

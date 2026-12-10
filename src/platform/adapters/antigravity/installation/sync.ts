@@ -8,23 +8,15 @@
  * custom-agent `.md` files plus role skill symlinks.
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   resolveAntigravityPackageRoot,
   writeAntigravityPluginBundle,
 } from "./plugin-bundle.ts";
+import { readPackageVersion } from "../../shared/installation-files.ts";
 import { syncAntigravityAgents } from "./agents.ts";
 import { antigravityPlatformPaths } from "../../../paths.ts";
 import { initializeRoleboxRuntime, resolveRoleboxDirectories } from "../../../factory.ts";
 import { syncSkillSymlinks } from "../../../../sync/skill-symlinks.ts";
-
-function readPackageVersion(packageRoot: string): string {
-  const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf-8")) as {
-    version: string;
-  };
-  return pkg.version;
-}
 
 /** Warning shown when the built Antigravity MCP server or hook runner does not exist yet. */
 export function antigravityEntryWarnings(bundle: {

@@ -39,7 +39,7 @@ import {
 import type { CopilotDraftFragment } from "../../../../copilot/types.ts";
 import type { ISessionClient } from "../../../ports/session-client.ts";
 import { assembleTranscript } from "../../../../copilot/transcript.ts";
-import type { DraftIntent } from "../../../../copilot/draft/prompt.ts";
+import type { CopilotDraftIntent } from "./copilot-intent.ts";
 import type { DraftLlm, SuggestDraftResult } from "../../../../copilot/draft/suggest.ts";
 import { suggestDraft } from "../../../../copilot/draft/suggest.ts";
 
@@ -91,7 +91,7 @@ export type CopilotSuggestOutcome =
 export type CopilotSuggester = (
   sessionId: string,
   signal: AbortSignal,
-  intent?: DraftIntent,
+  intent?: CopilotDraftIntent,
 ) => Promise<CopilotSuggestOutcome>;
 
 /**

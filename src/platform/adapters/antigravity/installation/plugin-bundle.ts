@@ -18,18 +18,17 @@
 
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
-  readlinkSync,
   rmSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import type { Stats } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { createDirSymlink } from "../../../../utils/symlink.ts";
+import { dirname, join } from "node:path";
 import { PLUGIN_ID } from "../../../../constants.ts";
+import {
+  ensureSkillsLink,
+  resolvePackageRoot,
+  writeJsonFile,
+} from "../../shared/installation-files.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -95,57 +94,11 @@ export function formatHookCommand(
   return `${quoteHookArg(runtimeCommand, platform)} ${quoteHookArg(hookEntry, platform)}`;
 }
 
-/** Normalize a Windows junction target read back by `readlinkSync`. */
-function normalizeLinkTarget(raw: string): string {
-  return raw.replace(/^\\\\\?\\/, "").replace(/^UNC\\/i, "\\\\");
-}
-
-function linkPointsAt(linkPath: string, targetDir: string): boolean {
-  try {
-    return resolve(normalizeLinkTarget(readlinkSync(linkPath))) === resolve(targetDir);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Expose `{configDir}/skills` to the plugin as `{pluginDir}/skills`.
- * Only a symlink is ever created or replaced; a real directory/file is left untouched.
- */
-function ensureSkillsLink(linkPath: string, targetDir: string): void {
-  let linkStat: Stats | null = null;
-  try {
-    linkStat = lstatSync(linkPath);
-  } catch {
-    linkStat = null;
-  }
-
-  if (linkStat === null) {
-    createDirSymlink(targetDir, linkPath);
-    return;
-  }
-  if (!linkStat.isSymbolicLink()) return;
-  if (linkPointsAt(linkPath, targetDir)) return;
-  unlinkSync(linkPath);
-  createDirSymlink(targetDir, linkPath);
-}
-
-function writeJson(filePath: string, value: unknown): void {
-  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf-8");
-}
-
 /**
  * Walk up from a module URL to the directory containing package.json.
  */
 export function resolveAntigravityPackageRoot(moduleUrl: string): string {
-  let dir = dirname(fileURLToPath(moduleUrl));
-  for (let i = 0; i < 8; i++) {
-    if (existsSync(join(dir, "package.json"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  throw new Error(`Could not resolve the rolebox package root from ${moduleUrl}`);
+  return resolvePackageRoot(moduleUrl);
 }
 
 // ── Bundle Builders ──────────────────────────────────────────────────────────
@@ -313,9 +266,9 @@ export function writeAntigravityPluginBundle(
   mkdirSync(dirname(paths.rulesPath), { recursive: true });
   mkdirSync(join(opts.configDir, "skills"), { recursive: true });
 
-  writeJson(paths.manifestPath, buildAntigravityPluginManifest(opts.version));
-  writeJson(paths.mcpConfigPath, buildAntigravityMcpConfig(serverEntry, runtimeCommand));
-  writeJson(paths.hooksConfigPath, buildAntigravityHooksConfig(hookEntry, runtimeCommand, platform));
+  writeJsonFile(paths.manifestPath, buildAntigravityPluginManifest(opts.version));
+  writeJsonFile(paths.mcpConfigPath, buildAntigravityMcpConfig(serverEntry, runtimeCommand));
+  writeJsonFile(paths.hooksConfigPath, buildAntigravityHooksConfig(hookEntry, runtimeCommand, platform));
   writeFileSync(paths.rulesPath, buildAntigravityPluginRules(), "utf-8");
   ensureSkillsLink(paths.skillsLinkPath, join(opts.configDir, "skills"));
 

@@ -33,6 +33,7 @@ import {
   runPiChatActivation,
   wirePiChatActivation,
   resetPiChatActivationDedup,
+  PI_CHAT_ACTIVATION_DEDUP_LIMIT,
 } from "../../../../../src/platform/adapters/pi/hooks/chat-activation.ts";
 import { HookState } from "../../../../../src/hooks/state.ts";
 import type { HookDeps } from "../../../../../src/hooks/deps.ts";
@@ -432,6 +433,49 @@ describe("runPiChatActivation — live-event guards", () => {
       { state, deps, activeAgent: { get: () => "agent-a" } },
     );
     expect(state.sessionAgentRegistry.get(SID)).toBe("agent-a");
+  });
+});
+
+// ── pipeline-scoped dedup (M-5) ─────────────────────────────────────────────
+
+describe("runPiChatActivation — pipeline-scoped bounded dedup (M-5)", () => {
+  it("keeps dedup state per pipeline instance instead of sharing a module-global map", async () => {
+    const depsA = makeDeps(tmpDir);
+    const depsB = makeDeps(tmpDir);
+    const event = {
+      type: "message_start",
+      sessionID: SID,
+      messageID: "shared-msg-id",
+      message: { role: "user", content: "hello" },
+    };
+    const first = await runPiChatActivation(event, {
+      state: new HookState(),
+      deps: depsA,
+      activeAgent: { get: () => "agent-a" },
+    });
+    const second = await runPiChatActivation(event, {
+      state: new HookState(),
+      deps: depsB,
+      activeAgent: { get: () => "agent-a" },
+    });
+    expect(first.processed).toBe(true);
+    expect(second.processed).toBe(true);
+    expect(pipelineRuns(depsA)).toBe(1);
+    expect(pipelineRuns(depsB)).toBe(1);
+  });
+
+  it("bounds an explicit per-wiring dedup map", async () => {
+    const dedup = new Map<string, string>();
+    for (let i = 0; i < PI_CHAT_ACTIVATION_DEDUP_LIMIT + 50; i += 1) {
+      dedup.set(`old-session-${i}`, `msg-${i}`);
+    }
+    const deps = makeDeps(tmpDir);
+    await runPiChatActivation(
+      { type: "message_start", sessionID: "new-session", messageID: "new-msg", message: { role: "user", content: "hi" } },
+      { state: new HookState(), deps, activeAgent: { get: () => "agent-a" }, dedup },
+    );
+    expect(dedup.size).toBe(PI_CHAT_ACTIVATION_DEDUP_LIMIT);
+    expect(dedup.get("new-session")).toBe("new-msg");
   });
 });
 

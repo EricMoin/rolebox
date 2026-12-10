@@ -35,18 +35,17 @@
  *       - `loops`        — summary of every live loop, projected from
  *                          `LoopCoordinator.getAllLoopStates()` (count +
  *                          per-loop {@link LoopSummaryDto}).
- *       - `engineGraphs` — the live engine-graph snapshots, reusing the
- *                          monitor reader helper `readLiveEngineGraphs`
- *                          (`src/cli/commands/monitor/monitor-reader-engine.ts`)
- *                          against the state directory derived from the
- *                          workspace (`<workspaceDir>/.rolebox/state`).
+ *       - `engineGraphs` — the live engine-graph snapshots returned by the
+ *                          injected `readEngineGraphs(workspaceDir, sessionId)`
+ *                          seam (the dsh entry wires the CLI monitor reader;
+ *                          the platform route itself imports no CLI module).
  *       - `sessions`     — session count + most recent session id (from
  *                          `DshSessionStoreLike.list()`), plus the active
  *                          role id per session (from
  *                          `DshRoleSwitcher.getActive`).
- *   - `GET /rolebox/metrics` — the dispatch metrics snapshot
- *                          (`metrics.snapshot()` from
- *                          `src/dispatch/persistence/metrics.ts`).
+ *   - `GET /rolebox/metrics` — the snapshot returned by the injected
+ *                          `metricsSnapshot()` seam (the dsh entry injects the
+ *                          dispatch metrics registry snapshot).
  *
  * Error contract — identical to the role-switch route: every non-2xx
  * response is JSON with the stable shape `{ "ok": false, "error": string }`.
@@ -69,22 +68,17 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createSubLogger, formatError } from "../../../../../logger.ts";
-import { readLiveEngineGraphs } from "../../../../../cli/commands/monitor/monitor-reader-engine.ts";
-import { stateDirFor } from "../../../../../utils/state-paths.ts";
-import type { EngineGraphSnapshot } from "../../../../../cli/commands/monitor/monitor-reader-types.ts";
-import { metrics } from "../../../../../dispatch/persistence/metrics.ts";
 import type { LoopCoordinator } from "../../../../../loop/coordinator.ts";
 import type { LoopState } from "../../../../../loop/types.ts";
 import type { DshRoleSwitcher } from "../../roles/role-switcher.ts";
-import type {
-  DshSessionLike,
-  DshSessionStoreLike,
-} from "../../session/session.ts";
+import type { DshSessionStoreLike } from "../../session/session.ts";
 import {
   ROLE_SWITCH_ROUTE_PREFIX,
   type DshWebRouteLike,
   type DshWebServerRouteRegistrar,
 } from "./web-role-switch-route.ts";
+import { errorBody, sendJson } from "./web-route-http.ts";
+import { mostRecentSessionId } from "./web-session-recency.ts";
 
 /** Route prefix registered on the dsh host web server (shared with the role-switch route). */
 export const ROLEBOX_MONITOR_ROUTE_PREFIX = ROLE_SWITCH_ROUTE_PREFIX;
@@ -160,6 +154,18 @@ export interface LoopSummaryDto {
   errorReason?: string;
 }
 
+/** Minimal engine-graph snapshot shape the route serializes. */
+export interface DshMonitorEngineGraphSnapshot {
+  graphId: string;
+}
+
+/** Minimal metrics snapshot shape the route serializes. */
+export interface DshMonitorMetricsSnapshot {
+  counters: Record<string, unknown>;
+  gauges: Record<string, unknown>;
+  histograms: Record<string, unknown>;
+}
+
 /** The `GET /rolebox/status` composed response body. */
 export interface DshRoleboxStatusBody {
   ok: true;
@@ -168,8 +174,8 @@ export interface DshRoleboxStatusBody {
     count: number;
     states: LoopSummaryDto[];
   };
-  /** Live engine-graph snapshots (see `readLiveEngineGraphs`). */
-  engineGraphs: EngineGraphSnapshot[];
+  /** Live engine-graph snapshots (from the injected reader). */
+  engineGraphs: readonly DshMonitorEngineGraphSnapshot[];
   /** Session census — count, most recent id, and per-session active roles. */
   sessions: {
     count: number;
@@ -196,6 +202,21 @@ export interface DshRoleboxMonitorRouteOptions {
    * which answers 200 for its own sub-paths and 404/405 for anything else.
    */
   delegate?: DshWebRouteLike["handler"];
+  /**
+   * Snapshot-reader seam for live engine graphs. The platform route does not
+   * import the CLI monitor reader; the dsh entry injects it (resolving the
+   * workspace `.rolebox/state` directory there). Omitted → `[]`.
+   */
+  readEngineGraphs?: (
+    workspaceDir: string,
+    sessionId?: string,
+  ) => readonly DshMonitorEngineGraphSnapshot[];
+  /**
+   * Metrics-snapshot seam. The platform route does not depend on the dispatch
+   * metrics singleton; the dsh entry injects `() => metrics.snapshot()`.
+   * Omitted → an empty snapshot shape.
+   */
+  metricsSnapshot?: () => DshMonitorMetricsSnapshot;
 }
 
 /**
@@ -217,6 +238,11 @@ export class DshRoleboxMonitorWebRoute {
   private readonly loopCoordinator: LoopCoordinator;
   private readonly workspaceDir: string;
   private readonly delegate: DshWebRouteLike["handler"] | undefined;
+  private readonly readEngineGraphs: (
+    workspaceDir: string,
+    sessionId?: string,
+  ) => readonly DshMonitorEngineGraphSnapshot[];
+  private readonly metricsSnapshot: () => DshMonitorMetricsSnapshot;
   private readonly _log;
   /**
    * Every open `/events` response.
@@ -241,12 +267,9 @@ export class DshRoleboxMonitorWebRoute {
    *                          census (`list()`).
    * @param loopCoordinator - The loop coordinator providing live loop states
    *                          (`getAllLoopStates()`).
-   * @param workspaceDir    - The workspace/project directory whose
-   *                          `.rolebox/state` engine store backs the
-   *                          engine-graph snapshot: the route resolves it
-   *                          with `stateDirFor` before handing it to
-   *                          `readLiveEngineGraphs` (the same directory the
-   *                          graph tools persist under).
+   * @param workspaceDir    - The workspace/project directory handed to the
+   *                          injected `readEngineGraphs` seam (the entry
+   *                          resolves its `.rolebox/state` directory there).
    * @param options         - Optional tuning (logger name, delegate).
    */
   constructor(
@@ -261,6 +284,12 @@ export class DshRoleboxMonitorWebRoute {
     this.loopCoordinator = loopCoordinator;
     this.workspaceDir = workspaceDir;
     this.delegate = options.delegate;
+    this.readEngineGraphs = options.readEngineGraphs ?? (() => []);
+    this.metricsSnapshot = options.metricsSnapshot ?? (() => ({
+      counters: {},
+      gauges: {},
+      histograms: {},
+    }));
     this._log = createSubLogger(
       options.loggerName ?? "dsh-rolebox-monitor-route",
     );
@@ -474,10 +503,10 @@ export class DshRoleboxMonitorWebRoute {
         count: loopStates.length,
         states: loopStates.map(toLoopSummary),
       },
-      engineGraphs: readLiveEngineGraphs(stateDirFor(this.workspaceDir), sessionId),
+      engineGraphs: this.readEngineGraphs(this.workspaceDir, sessionId),
       sessions: {
         count: sessions.length,
-        mostRecentId: mostRecentSessionId(this.store) ?? null,
+        mostRecentId: mostRecentSessionId(sessions) ?? null,
         activeRoles,
       },
     };
@@ -486,7 +515,7 @@ export class DshRoleboxMonitorWebRoute {
 
   /** `GET /rolebox/metrics` — the dispatch metrics snapshot, as-is. */
   private serveMetrics(res: ServerResponse): void {
-    sendJson(res, 200, metrics.snapshot());
+    sendJson(res, 200, this.metricsSnapshot());
   }
 
   /**
@@ -596,11 +625,6 @@ function toLoopSummary(state: LoopState): LoopSummaryDto {
 
 // ── Serialization helpers ────────────────────────────────────────────────────
 
-/** Stable error body for every non-2xx response. */
-function errorBody(message: string): RoleboxMonitorErrorBody {
-  return { ok: false, error: message };
-}
-
 /**
  * Write one server-sent event frame. SSE frames are `field: value` lines ended
  * by a blank line; `data` carries JSON so a frame can grow fields later
@@ -608,51 +632,4 @@ function errorBody(message: string): RoleboxMonitorErrorBody {
  */
 function sendSse(res: ServerResponse, frame: RoleboxEventFrame): void {
   res.write("data: " + JSON.stringify(frame) + "\n\n");
-}
-
-/** Send a JSON response with the proper Content-Type and length. */
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(text),
-  });
-  res.end(text);
-}
-
-/** Structural record guard. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Find the most recently active session in the store, derived from the last
- * timestamped event in each session's log (the same recency rule the
- * role-switch route uses). Sessions without any timestamped event rank as
- * inactive (`0`). Returns `undefined` when the store has no sessions.
- */
-function mostRecentSessionId(store: DshSessionStoreLike): string | undefined {
-  let best: { id: string; at: number } | undefined;
-  for (const session of store.list()) {
-    const at = sessionLastActivity(session);
-    if (!best || at > best.at) best = { id: session.id, at };
-  }
-  return best?.id;
-}
-
-/** Latest event timestamp for a session (best-effort, `0` when unknown). */
-function sessionLastActivity(session: DshSessionLike): number {
-  let latest = 0;
-  for (const evt of session.events ?? []) {
-    const ts =
-      typeof evt.timestamp === "number"
-        ? evt.timestamp
-        : typeof evt.at === "number"
-          ? evt.at
-          : isRecord(evt.time) && typeof evt.time.created === "number"
-            ? evt.time.created
-            : 0;
-    if (ts > latest) latest = ts;
-  }
-  return latest;
 }

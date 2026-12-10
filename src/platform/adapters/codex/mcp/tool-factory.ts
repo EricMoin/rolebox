@@ -13,8 +13,14 @@
  * @module
  */
 
-import { z, toJSONSchema } from "zod";
+import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
+import {
+  formatArgCorrection,
+  parseImageDataUri,
+  withDeprecation,
+  zodShapeToJsonSchema,
+} from "../../../tool-factory-helpers.ts";
 import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
 import { formatError } from "../../../../logger.ts";
 
@@ -40,56 +46,21 @@ export interface McpToolCallResult {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Deprecation notice appended to the model-facing description. */
-function withDeprecation(
-  description: string,
-  deprecated: CanonicalToolDef["deprecated"],
-): string {
-  if (!deprecated) return description;
-  if (deprecated === true) return `${description}\n\n[DEPRECATED]`;
-  return `${description}\n\n[DEPRECATED] ${deprecated.message}`;
-}
-
-/**
- * Convert a ZodRawShape to a JSON Schema object using zod's built-in
- * `toJSONSchema` utility, in `io: "input"` mode so defaults and coercions are
- * described as the caller must send them. The top-level `type` is forced to
- * `"object"` (MCP requires an object schema for `inputSchema`).
- */
-function zodShapeToJsonSchema(shape: z.ZodRawShape): Record<string, unknown> {
-  const schema = toJSONSchema(z.object(shape), { io: "input" }) as Record<string, unknown>;
-  return { ...schema, type: "object" };
-}
-
-/**
- * Base64 image data URI, `data:<image/*>;base64,<payload>`. Anything else — a
- * non-data URL, a non-base64 encoding, a non-image media type — is not
- * convertible to an MCP image block and is skipped.
- */
-const IMAGE_DATA_URI = /^data:(image\/[^;,]+);base64,([A-Za-z0-9+/=]+)$/;
-
 /**
  * Map a canonical ToolResult to an MCP result — metadata never rides the text.
- *
- * Image attachments become MCP `image` blocks (the base64 payload without its
- * data-URI header) so a fetched picture reaches the model as an image instead
- * of the bare `[image: ...]` text line; the text block always comes first. The
- * conversion boundary is deliberately narrow: only a `type: "file"` attachment
- * whose `mime` starts with `image/` AND whose `url` is a base64 `data:` URI is
- * converted. Every other attachment — PDFs included, which keep arriving as
- * their existing text line — and every malformed data URI is skipped silently.
+ * Image attachments become MCP `image` blocks (base64 payload without the
+ * data-URI header); the text block always comes first.
  */
 function toMcpResult(result: ToolResult): McpToolCallResult {
   if (typeof result === "string") {
     return { content: [{ type: "text", text: result }] };
   }
-
   const content: McpContentBlock[] = [{ type: "text", text: result.output }];
   for (const attachment of result.attachments ?? []) {
     if (attachment.type !== "file" || !attachment.mime.startsWith("image/")) continue;
-    const match = IMAGE_DATA_URI.exec(attachment.url);
-    if (!match) continue;
-    content.push({ type: "image", data: match[2], mimeType: match[1] });
+    const image = parseImageDataUri(attachment.url);
+    if (!image) continue;
+    content.push({ type: "image", data: image.data, mimeType: image.mimeType });
   }
   return { content, ...(result.metadata?.error === true ? { isError: true } : {}) };
 }
@@ -97,68 +68,6 @@ function toMcpResult(result: ToolResult): McpToolCallResult {
 /** An `isError` result carrying one text block. */
 function errorResult(text: string): McpToolCallResult {
   return { content: [{ type: "text", text }], isError: true };
-}
-
-// ── Incoming args validation ─────────────────────────────────────────────────
-
-/**
- * Whether the value addressed by a zod issue path is ABSENT from the raw
- * incoming args (as opposed to present-but-invalid). Walks the path so a
- * missing nested property is also recognized. An explicit `undefined` at the
- * leaf counts as absent, matching zod's own missing-value semantics.
- */
-function isAbsentAtPath(input: unknown, path: readonly PropertyKey[]): boolean {
-  let cursor: unknown = input;
-  for (const segment of path) {
-    if (cursor === null || typeof cursor !== "object") return true;
-    const record = cursor as Record<PropertyKey, unknown>;
-    if (!(segment in record)) return true;
-    cursor = record[segment];
-  }
-  return cursor === undefined;
-}
-
-/**
- * The model-facing type phrase for the expected-type token zod reports: the
- * right article plus a readable noun ("an object", "an array", "an integer" —
- * zod names the integer token "int").
- */
-function expectedTypePhrase(expected: string): string {
-  const word = expected === "int" ? "integer" : expected;
-  return `${/^[aeiou]/i.test(word) ? "an" : "a"} ${word}`;
-}
-
-/**
- * Render a zod validation failure as a model-facing correction STRING naming
- * the offending fields, e.g.
- *   invalid arguments: missing required property "text"
- *   invalid arguments: "offset" must be a number
- *
- * Mirrors the dsh adapter's correction style so the model self-corrects within
- * the same turn instead of seeing an opaque tool error.
- */
-function formatArgCorrection(
-  issues: readonly z.core.$ZodIssue[],
-  input: unknown,
-): string {
-  const clauses: string[] = [];
-  for (const issue of issues) {
-    if (issue.code === "unrecognized_keys") {
-      for (const key of issue.keys) clauses.push(`unrecognized property "${key}"`);
-      continue;
-    }
-    const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-    if (isAbsentAtPath(input, issue.path)) {
-      clauses.push(`missing required property "${path}"`);
-      continue;
-    }
-    if (issue.code === "invalid_type") {
-      clauses.push(`"${path}" must be ${expectedTypePhrase(issue.expected)}`);
-      continue;
-    }
-    clauses.push(`"${path}" ${issue.message}`);
-  }
-  return `invalid arguments: ${clauses.join("; ")}`;
 }
 
 // ── Factory ──────────────────────────────────────────────────────────────────

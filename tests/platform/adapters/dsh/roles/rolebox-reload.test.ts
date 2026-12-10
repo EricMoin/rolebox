@@ -31,6 +31,12 @@ import type {
   DshToolRunContext,
 } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import type { IAgentRegistrar } from "../../../../../src/platform/ports/agent-registrar.ts";
+import {
+  initModelResolver,
+  resolveModel,
+  restoreModelResolverSnapshot,
+  snapshotModelResolver,
+} from "../../../../../src/resolver/model-resolver.ts";
 import type { AgentDefinition } from "../../../../../src/platform/types.ts";
 import { RoleMode, SkillScope } from "../../../../../src/constants.ts";
 import { roleOpenRegistry } from "../../../../../src/resolver/registry.ts";
@@ -511,5 +517,99 @@ describe("DshRoleboxReloader", () => {
     const currentTools = generations.at(-1)!;
     expect(await runAssetSearch(currentTools, "stale-skill")).toContain("stale-role");
     expect(await runAssetSearch(currentTools, "fresh-skill")).not.toContain("live-role");
+  });
+
+  it("rolls back agent catalog when registrar sync fails mid-way (H-3)", async () => {
+    writeRole("live-role", ["fresh-skill"]);
+    const stale = staleRole("stale-role", "stale-skill");
+    const roles: ResolvedRole[] = [stale];
+    const catalog = new Map<AgentDefinition, unknown>();
+    const staleDef: AgentDefinition = {
+      id: "stale-role",
+      name: "stale-role",
+      description: "stale",
+      systemPrompt: "stale",
+      mode: RoleMode.Primary,
+    };
+    catalog.set(staleDef as never, true);
+    const liveDef: AgentDefinition = {
+      id: "live-role",
+      name: "live-role",
+      description: "live",
+      systemPrompt: "live",
+      mode: RoleMode.Primary,
+    };
+    let failLiveSync = true;
+    const registrar: IAgentRegistrar = {
+      async register(agents) {
+        for (const agent of agents) catalog.set(agent as never, true);
+      },
+      async unregister(ids) {
+        for (const id of ids) {
+          for (const key of [...catalog.keys()]) {
+            if ((key as unknown as AgentDefinition).id === id) catalog.delete(key);
+          }
+        }
+      },
+      async sync(agents) {
+        if (failLiveSync && agents.some((agent) => agent.id === "live-role")) {
+          // Partial mutation before failure: the new agent is already registered.
+          catalog.set(liveDef as never, true);
+          throw new Error("provider registration failed mid-sync");
+        }
+        catalog.clear();
+        for (const agent of agents) catalog.set(agent as never, true);
+        return { added: [], removed: [], unchanged: [] };
+      },
+      async list() {
+        return [...catalog.keys()].map((key) => (key as unknown as AgentDefinition).id).sort();
+      },
+    };
+
+    const reloader = new DshRoleboxReloader({
+      directories: directories(),
+      resolvedRoles: roles,
+      roleFunctionsMap: new Map(),
+      registrar,
+      refreshRoleSnapshotTools: () => 1,
+      refreshSkills: () => {},
+    });
+    const result = await reloader.reload();
+    expect(result).toEqual({ kind: "failed", reason: "provider registration failed mid-sync" });
+    expect(roles.map((role) => role.id)).toEqual(["stale-role"]);
+    expect([...catalog.keys()].map((key) => (key as unknown as AgentDefinition).id)).toEqual(["stale-role"]);
+  });
+
+  it("restores the model-resolver cache when reload fails after init (H-3)", async () => {
+    const snapshot = snapshotModelResolver();
+    try {
+      const stale = staleRole("stale-role", "stale-skill");
+      const roles: ResolvedRole[] = [stale];
+      const aliasPath = join(configDir, "role_config.yaml");
+      writeFileSync(aliasPath, 'model_aliases:\n  demo-alias: example-provider/old-model\n', "utf-8");
+      initModelResolver(configDir, "dsh");
+      expect(resolveModel("demo-alias")).toBe("example-provider/old-model");
+
+      // Change the alias on disk, then make the reload fail after initModelResolver.
+      writeFileSync(aliasPath, 'model_aliases:\n  demo-alias: example-provider/new-model\n', "utf-8");
+      writeRole("live-role", []);
+      const reloader = new DshRoleboxReloader({
+        directories: directories(),
+        resolvedRoles: roles,
+        roleFunctionsMap: new Map(),
+        registrar: createRegistrarSpy(),
+        refreshRoleSnapshotTools: () => {
+          throw new Error("refresh failed");
+        },
+        refreshSkills: () => {},
+      });
+      const result = await reloader.reload();
+      expect(result).toEqual({ kind: "failed", reason: "refresh failed" });
+      expect(roles.map((role) => role.id)).toEqual(["stale-role"]);
+      // The resolver was rolled back to the pre-reload cache generation.
+      expect(resolveModel("demo-alias")).toBe("example-provider/old-model");
+    } finally {
+      restoreModelResolverSnapshot(snapshot);
+    }
   });
 });

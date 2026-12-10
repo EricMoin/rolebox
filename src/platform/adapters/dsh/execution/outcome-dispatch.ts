@@ -131,9 +131,13 @@ import type {
   HostExecutionObservationPort,
 } from "../../../../graph/host/outcome-host.ts";
 import { buildAttemptDeliveryPrompt } from "../../../../graph/host/delivery.ts";
-import { dshWorkerTaskToolAllowed } from "./graph-worker.ts";
+import { dshWorkerTaskToolAllowed } from "./graph-worker-helpers.ts";
 import type { DeliveredInputView } from "../../../../graph/host/input-view.ts";
 import { createSubLogger } from "../../../../logger.ts";
+import { setBoundedMap } from "../../../collections.ts";
+
+const DEFAULT_MAX_RETAINED_EXECUTIONS = 500;
+const DEFAULT_MAX_CHILD_LISTINGS = 200;
 import { errorText } from "../../../../utils/error-text.ts";
 
 /** Direct-child catalog fields used to correlate graph workers. */
@@ -205,6 +209,10 @@ export type DshOutcomeSettlement =
   };
 
 export interface DshOutcomeDeliveryOptions {
+  /** Cap on retained terminal/derived executions (default 500). */
+  readonly maxRetainedExecutions?: number;
+  /** Cap on cached child-session listings (default 200). */
+  readonly maxChildListings?: number;
   readonly readExecutionEvents?: (id: string) => Promise<readonly DshSessionEventLike[] | undefined>;
   /**
    * Build execution guidance for the dispatch message, without role content.
@@ -396,12 +404,24 @@ export class DshOutcomeDelivery {
    */
   private closed = false;
   private readonly watchers = new Set<() => void>();
-  close(): void { this.closed = true; for (const stop of this.watchers) stop(); this.watchers.clear(); this.derivedOutcomes.clear(); }
+  close(): void {
+    this.closed = true;
+    for (const stop of this.watchers) stop();
+    this.watchers.clear();
+    this.childListings.clear();
+    this.derivedOutcomes.clear();
+    this.terminalRuns.clear();
+    this.liveRuns.clear();
+  }
   private readonly terminalRuns = new Map<string, DshRunObservation>();
   private readonly liveRuns = new Map<string, DshLiveRun>();
+  private readonly maxRetainedExecutions: number;
+  private readonly maxChildListings: number;
 
   constructor(private readonly opts: DshOutcomeDeliveryOptions) {
     this.log = createSubLogger(opts.loggerName ?? "dsh-outcome-dispatch");
+    this.maxRetainedExecutions = opts.maxRetainedExecutions ?? DEFAULT_MAX_RETAINED_EXECUTIONS;
+    this.maxChildListings = opts.maxChildListings ?? DEFAULT_MAX_CHILD_LISTINGS;
   }
 
   private childListing(): DshSubagentCatalogLike["listChildren"] {
@@ -509,7 +529,7 @@ export class DshOutcomeDelivery {
       for (const parentSessionId of parents) {
         try {
           const children = await listing.call(this.opts.subagents, parentSessionId);
-          this.childListings.set(parentSessionId, Object.freeze([...children]));
+          setBoundedMap(this.childListings, parentSessionId, Object.freeze([...children]), this.maxChildListings);
           const labels = new Set(probes
             .filter(probe => probe.execution === undefined && probe.invocation?.sessionId === parentSessionId)
             .map(probe => dispatchIdempotencyKeyOf(probe.effect)));
@@ -541,9 +561,9 @@ export class DshOutcomeDelivery {
       const reading = observation.kind === "completed"
         ? derivedOutcomeOfReading(readDshLastTurnDeclaration(events, label))
         : undefined;
-      if (observation.kind === "completed") this.terminalRuns.set(executionId, { stopReason: "completed" });
-      if (observation.kind === "failed") this.terminalRuns.set(executionId, { failure: observation.reason });
-      if (reading !== undefined) this.derivedOutcomes.set(executionId, reading);
+      if (observation.kind === "completed") setBoundedMap(this.terminalRuns, executionId, { stopReason: "completed" }, this.maxRetainedExecutions);
+      if (observation.kind === "failed") setBoundedMap(this.terminalRuns, executionId, { failure: observation.reason }, this.maxRetainedExecutions);
+      if (reading !== undefined) setBoundedMap(this.derivedOutcomes, executionId, reading, this.maxRetainedExecutions);
     } catch (error) {
       this.log.warn("dsh outcome dispatch: execution events unreadable", { executionId, error: errorText(error) });
     }
@@ -626,8 +646,8 @@ export class DshOutcomeDelivery {
         });
         return;
       }
-      this.terminalRuns.set(entry.executionId, observation.kind === "completed" ? { stopReason: "completed" } : { failure: observation.reason });
-      if (reading !== undefined) this.derivedOutcomes.set(entry.executionId, reading);
+      setBoundedMap(this.terminalRuns, entry.executionId, observation.kind === "completed" ? { stopReason: "completed" } : { failure: observation.reason }, this.maxRetainedExecutions);
+      if (reading !== undefined) setBoundedMap(this.derivedOutcomes, entry.executionId, reading, this.maxRetainedExecutions);
       stop(); this.watchers.delete(stop);
       onEnded();
     });
@@ -884,7 +904,7 @@ export class DshOutcomeDelivery {
         );
         this.liveRuns.set(run.id, { controller, run, observed });
         void observed.then((outcome) => {
-          this.terminalRuns.set(run.id, outcome);
+          setBoundedMap(this.terminalRuns, run.id, outcome, this.maxRetainedExecutions);
           this.liveRuns.delete(run.id);
           if (this.closed) return;
           this.opts.onSettled(

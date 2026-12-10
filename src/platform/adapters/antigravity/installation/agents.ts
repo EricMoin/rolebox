@@ -11,20 +11,25 @@
  * `graph_declare`.
  */
 
-import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { dump as dumpYaml } from "js-yaml";
 import { PLUGIN_ID, ROLEBOX_AGENT_MARKER, RoleMode } from "../../../../constants.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../../../types.ts";
+import {
+  pathExists,
+  readAgentManifest,
+  sameManagedFile,
+  sha256Digest,
+  writeFileAtomic,
+} from "../../shared/installation-files.ts";
+import type { ManagedAgentFile } from "../../shared/installation-files.ts";
 import {
   ALL_ANTIGRAVITY_NATIVE_ALIASES,
   ANTIGRAVITY_NATIVE_TOOLS,
@@ -75,16 +80,7 @@ export interface SyncAntigravityAgentsResult extends AntigravityAgentMappings {
   removed: number;
 }
 
-interface ManagedAgentFile {
-  name: string;
-  sha256: string;
-}
-
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
 
 /** Map a role ID to a stable Antigravity native agent identifier. */
 export function antigravityAgentName(roleId: string): string {
@@ -96,7 +92,7 @@ export function antigravityAgentName(roleId: string): string {
       .replace(/[^a-z0-9_-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 40) || "agent";
-  return `rolebox--${slug}-${digest(roleId).slice(0, 12)}`;
+  return `rolebox--${slug}-${sha256Digest(roleId).slice(0, 12)}`;
 }
 
 /**
@@ -249,78 +245,11 @@ export function renderAntigravityAgent(descriptor: AntigravityAgentDescriptor): 
 
 // ── Fingerprinted Atomic Sync ────────────────────────────────────────────────
 
-function pathExists(filePath: string): boolean {
-  try {
-    lstatSync(filePath);
-    return true;
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
-}
-
 function readManifest(manifestPath: string): ManagedAgentFile[] {
-  if (!pathExists(manifestPath)) return [];
-  if (!lstatSync(manifestPath).isFile()) {
-    throw new Error("The Antigravity rolebox agent manifest must be a regular file");
-  }
-  const value: unknown = JSON.parse(readFileSync(manifestPath, "utf-8"));
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    !("version" in value) ||
-    value.version !== 1 ||
-    !("files" in value) ||
-    !Array.isArray(value.files)
-  ) {
-    throw new Error("Invalid Antigravity rolebox agent manifest");
-  }
-  const files: ManagedAgentFile[] = [];
-  for (const entry of value.files) {
-    if (
-      typeof entry !== "object" ||
-      entry === null ||
-      typeof entry.name !== "string" ||
-      !/^rolebox--[a-z0-9_-]+\.md$/.test(entry.name) ||
-      typeof entry.sha256 !== "string" ||
-      !/^[a-f0-9]{64}$/.test(entry.sha256) ||
-      files.some((file) => file.name === entry.name)
-    ) {
-      throw new Error("Invalid Antigravity rolebox agent manifest entry");
-    }
-    files.push({ name: entry.name, sha256: entry.sha256 });
-  }
-  return files;
-}
-
-function sameManagedFile(filePath: string, previous: ManagedAgentFile | undefined): boolean {
-  try {
-    return (
-      previous !== undefined &&
-      lstatSync(filePath).isFile() &&
-      digest(readFileSync(filePath, "utf-8")) === previous.sha256
-    );
-  } catch {
-    return false;
-  }
-}
-
-function writeAtomic(filePath: string, content: string): void {
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, content, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-    renameSync(temporary, filePath);
-  } finally {
-    try {
-      unlinkSync(temporary);
-    } catch (error) {
-      if (!(typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")) {
-        throw error;
-      }
-    }
-  }
+  return readAgentManifest(manifestPath, {
+    hostLabel: "Antigravity",
+    fileNamePattern: /^rolebox--[a-z0-9_-]+\.md$/,
+  });
 }
 
 /**
@@ -381,10 +310,10 @@ export function syncAntigravityAgents(
       continue;
     }
     if (!pathExists(filePath) || readFileSync(filePath, "utf-8") !== content) {
-      writeAtomic(filePath, content);
+      writeFileAtomic(filePath, content);
       result.written++;
     }
-    next.set(name, { name, sha256: digest(content) });
+    next.set(name, { name, sha256: sha256Digest(content) });
   }
 
   for (const prior of previous) {
@@ -408,7 +337,7 @@ export function syncAntigravityAgents(
     2,
   )}\n`;
   if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf-8") !== manifest) {
-    writeAtomic(manifestPath, manifest);
+    writeFileAtomic(manifestPath, manifest);
   }
 
   return result;

@@ -32,10 +32,19 @@ import { MemoryStore } from "../../../../memory/store.ts";
 import { memoryPromptQuery, memoryPromptTerms } from "../../../../memory/normalize.ts";
 import { memoryToolEnabled } from "../../../../memory/tool-policy.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
-import { resolveDshSessionContext, type DshContextAgent, type DshContextOptions } from "../context/session-context.ts";
+import { resolveDshSessionContext, type DshContextOptions } from "../context/session-context.ts";
 import { readDshSessionEvents } from "../session/session-events.ts";
 import { latestUserPrompt, type DshPrompt } from "../context/session-prompt.ts";
 import type { DshSystemPromptContext } from "../context/system-prompt.ts";
+import { isSessionFocusEntry } from "./focus-entry.ts";
+import { sanitizeRecallQueries } from "./query-sanitize.ts";
+import {
+  promptAgent,
+  promptSessionId,
+  registeredTools,
+  sessionOf,
+  toolAliases,
+} from "../context/prompt-context-helpers.ts";
 
 const log = createSubLogger("dsh-memory-recall");
 
@@ -57,18 +66,8 @@ const MIN_PROMPT_TERMS = 2;
 /** Max scout queries folded into one render. */
 const MAX_SCOUT_QUERIES = 3;
 
-/** Max queries one offer may carry. */
-const MAX_OFFERED_QUERIES = 5;
-
-/** Longest accepted scout query, in characters. */
-const MAX_QUERY_CHARS = 80;
-
 /** Smallest useful content excerpt; below this an entry is dropped. */
 const MIN_EXCERPT = 20;
-
-/** Entries the session-focus block owns are never repeated here. */
-const FOCUS_TAG = "session-focus";
-const FOCUS_TITLE_PREFIX = "Session focus";
 
 /** Heading and standing copy of the block. */
 const HEADING = "## Relevant memory";
@@ -350,8 +349,7 @@ function recallEntries(
       for (const hits of ranked) {
         const entry = hits[rank];
         if (entry === undefined) continue;
-        if (entry.tags.includes(FOCUS_TAG)) continue;
-        if (entry.title.startsWith(FOCUS_TITLE_PREFIX)) continue;
+        if (isSessionFocusEntry(entry)) continue;
         if (seen.has(entry.id)) continue;
         seen.add(entry.id);
         entries.push(entry);
@@ -396,7 +394,7 @@ function offerQueries(
   queries: readonly string[],
 ): void {
   if (!sessionId || !promptKey) return;
-  const sanitized = sanitizeQueries(queries);
+  const sanitized = sanitizeRecallQueries(queries);
   if (sanitized.length === 0) return;
   offers.set(`${sessionId}:${promptKey}`, sanitized);
   while (offers.size > CACHE_LIMIT) {
@@ -449,75 +447,7 @@ function notePrompt(
   }
 }
 
-/**
- * Trim, whitespace-collapse and bound offered queries, dropping empties and
- * case-insensitive duplicates in first-seen order.
- *
- * @param queries - Candidate queries.
- * @returns At most {@link MAX_OFFERED_QUERIES} usable queries.
- */
-function sanitizeQueries(queries: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const kept: string[] = [];
-  for (const query of queries) {
-    if (typeof query !== "string") continue;
-    const normalized = query.replace(/\s+/g, " ").trim();
-    if (normalized.length === 0 || normalized.length > MAX_QUERY_CHARS) continue;
-    const folded = normalized.toLowerCase();
-    if (seen.has(folded)) continue;
-    seen.add(folded);
-    kept.push(normalized);
-    if (kept.length >= MAX_OFFERED_QUERIES) break;
-  }
-  return kept;
-}
-
 // ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Resolve the session id from a dsh prompt context. */
-function promptSessionId(ctx: DshSystemPromptContext): string | undefined {
-  if (typeof ctx.sessionID === "string" && ctx.sessionID) return ctx.sessionID;
-  if (typeof ctx.sessionId === "string" && ctx.sessionId) return ctx.sessionId;
-  if (typeof ctx.agent?.id === "string" && ctx.agent.id) return ctx.agent.id;
-  return undefined;
-}
-
-/**
- * Resolve the agent for a prompt context: the model-facing agent, the assembly
- * scope when it is an object, or a minimal id-only agent.
- */
-function promptAgent(ctx: DshSystemPromptContext, sessionId: string): DshContextAgent {
-  const candidate = ctx.agent ?? ctx.scope;
-  if (typeof candidate === "object" && candidate !== null) return candidate as DshContextAgent;
-  return { id: sessionId };
-}
-
-/** Resolve the host's session object, tolerating a resolver that throws. */
-function sessionOf(context: DshContextOptions, sessionId: string): DshContextAgent["session"] {
-  try {
-    return context.session(sessionId);
-  } catch {
-    return undefined;
-  }
-}
-
-/** Registered tool names for the acting agent, tolerating a resolver that throws. */
-function registeredTools(context: DshContextOptions, agent: DshContextAgent): ReadonlySet<string> {
-  try {
-    return new Set(context.tools(agent));
-  } catch {
-    return new Set<string>();
-  }
-}
-
-/** The host's canonical → registered tool-name map (empty when absent). */
-function toolAliases(context: DshContextOptions): ReadonlyMap<string, string> {
-  try {
-    return context.names?.() ?? new Map<string, string>();
-  } catch {
-    return new Map<string, string>();
-  }
-}
 
 /** The tool's ACTUAL registered name when it is authorized and registered. */
 function availableTool(

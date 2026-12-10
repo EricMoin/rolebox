@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DshWorkerAgent } from "./graph-worker.ts";
+import type { DshWorkerAgent } from "./graph-worker-types.ts";
 
 const MAX_REPAIRS_PER_TURN = 2;
 const MAX_DRAFT_CHARS = 128 * 1024;

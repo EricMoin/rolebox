@@ -974,3 +974,68 @@ describe("AntigravityGraphHost", () => {
     }
   });
 });
+
+describe("AntigravityGraphHost timeout resource lifecycle", () => {
+  it("releases the timed-out attempt's credential and process caches", async () => {
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const sessions = new AntigravitySessionAdapter({
+      directory: workspaceDir,
+      roles: [leadRole],
+      env: {},
+      stateStore,
+      pollIntervalMs: 15,
+    });
+    const graphHost = new AntigravityGraphHost({
+      directory: workspaceDir,
+      storeRoot,
+      roles: [leadRole],
+      sessions,
+      env: {},
+      pollIntervalMs: 15,
+    });
+    try {
+      const tools = graphHost.createTools();
+      const parentCtx = makeContext("parent-timeout", "lead");
+      await tools.graph_declare.execute({
+        declaration: {
+          version: 3,
+          name: "host-driven-timeout",
+          nodes: [{
+            id: "only",
+            agent: "lead--worker",
+            prompt: "Work.",
+            outcomes: [{ id: "done" }],
+            completion: { mode: "explicit" },
+            budget: { timeout_ms: 25 },
+          }],
+          edges: [],
+        },
+      }, parentCtx);
+      const internals = graphHost.host as unknown as {
+        vault: { size: number };
+        executions: { claimCount: number };
+        runtimes: { pinnedCount: number };
+      };
+      expect(internals.vault.size).toBeGreaterThan(0);
+      const deadline = Date.now() + 2_000;
+      let timedOut = false;
+      while (Date.now() < deadline && !timedOut) {
+        const status = JSON.parse(String(await tools.graph_status.execute(
+          { graph_id: "host-driven-timeout", format: "json" }, parentCtx,
+        ))) as { decisions?: { command: string }[] };
+        timedOut = status.decisions?.some(decision => decision.command === "timeout") === true;
+        if (!timedOut) await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(timedOut).toBe(true);
+      while (Date.now() < deadline && (internals.vault.size > 0 || internals.executions.claimCount > 0 || internals.runtimes.pinnedCount > 0)) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(internals.vault.size).toBe(0);
+      expect(internals.executions.claimCount).toBe(0);
+      expect(internals.runtimes.pinnedCount).toBe(0);
+    } finally {
+      graphHost.close();
+      sessions.close();
+    }
+  });
+});

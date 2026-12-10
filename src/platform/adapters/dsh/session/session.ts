@@ -281,7 +281,7 @@ export class DshSessionAdapter implements ISessionClient {
       this.toMessage(m, id, messageTimes, toolCallNames),
     );
     if (options?.limit && options.limit > 0) {
-      return messages.slice(0, options.limit);
+      return messages.slice(-options.limit);
     }
     return messages;
   }

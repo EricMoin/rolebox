@@ -83,6 +83,11 @@
 
 import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
+import {
+  formatArgCorrection,
+  parseImageDataUri,
+  withDeprecation,
+} from "../../../tool-factory-helpers.ts";
 import { isDshImageMediaType } from "./attachment.ts";
 import type { DshAttachmentService, DshImageAttachmentRef } from "./attachment.ts";
 import type { DshContentBlock } from "../roles/agent-registrar.ts";
@@ -383,6 +388,38 @@ function defOf(schema: z.ZodTypeAny): ZodDef {
   return (schema as unknown as { _def?: ZodDef })._def ?? {};
 }
 
+let zodSchemaContractVerified = false;
+
+/**
+ * Runtime guard for the private zod `_def` structural contract this mapper
+ * reads. The mapping tests are the primary contract; this assertion makes a
+ * future zod upgrade that changes the internal shape fail loudly at compile
+ * time instead of silently degrading every schema to `{ type: "json" }`.
+ */
+export function verifyZodSchemaContract(): void {
+  if (zodSchemaContractVerified) return;
+  const stringDef = defOf(z.string());
+  const numberDef = defOf(z.number());
+  const optionalDef = defOf(z.string().optional());
+  const objectDef = defOf(z.object({ value: z.string() }));
+  const arrayDef = defOf(z.array(z.string()));
+  if (
+    stringDef.type !== "string" ||
+    numberDef.type !== "number" ||
+    optionalDef.type !== "optional" ||
+    optionalDef.innerType === undefined ||
+    objectDef.type !== "object" ||
+    typeof objectDef.shape !== "object" ||
+    arrayDef.type !== "array" ||
+    arrayDef.element === undefined
+  ) {
+    throw new Error(
+      "DshToolFactory requires zod's structural _def contract; the installed zod version is incompatible with the schema mapper",
+    );
+  }
+  zodSchemaContractVerified = true;
+}
+
 /** Coerce any zod instance (incl. internal `$ZodType` from ZodRawShape) to
  * the public `ZodTypeAny` surface this mapper reads. */
 function asZodType(schema: unknown): z.ZodTypeAny {
@@ -506,6 +543,7 @@ function zodToDsh(schema: unknown): DshValueSchemaSpec {
 
 /** Map a zod args shape (ZodRawShape) to the DSL parameter map. */
 function zodShapeToDsh(shape: z.ZodRawShape): DshParameterSchemaSpec {
+  verifyZodSchemaContract();
   const parameters: DshParameterSchemaSpec = {};
   for (const [key, schema] of Object.entries(shape)) {
     const mapped = zodToDsh(schema);
@@ -640,15 +678,6 @@ function toTextContent(value: unknown): DshContentBlock[] {
 export const DSH_IMAGE_ATTACHMENT_REFS_KEY = "imageAttachments";
 
 /**
- * Base64 image data URI, `data:<image/*>;base64,<payload>`. Anything else — a
- * non-data URL, a non-base64 encoding, a non-image media type — is not
- * convertible to a dsh `ImageBlock` and is skipped. Same narrow boundary as
- * the codex adapter's MCP projection
- * (src/platform/adapters/codex/mcp/tool-factory.ts `toMcpResult`).
- */
-const IMAGE_DATA_URI = /^data:(image\/[^;,]+);base64,([A-Za-z0-9+/=]+)$/;
-
-/**
  * Structural validation of a ref before it may become an `ImageBlock`: dsh's
  * `ImageBlock.attachment` is a harness `ImageAttachmentRef` whose `mediaType`
  * is one of the four accepted raster types, so a replay-restored or
@@ -732,19 +761,17 @@ async function saveImageAttachments(
     };
     if (attachment.type !== "file") continue;
     if (typeof attachment.mime !== "string" || !attachment.mime.startsWith("image/")) continue;
-    if (typeof attachment.url !== "string") continue;
-    const match = IMAGE_DATA_URI.exec(attachment.url);
-    if (!match) continue;
-    const mediaType = match[1];
-    if (!isDshImageMediaType(mediaType)) continue;
+    const image = parseImageDataUri(attachment.url);
+    if (!image) continue;
+    if (!isDshImageMediaType(image.mimeType)) continue;
     const name =
       typeof attachment.filename === "string" && attachment.filename.length > 0
         ? attachment.filename
         : undefined;
     refs.push(
       await service.saveImage({
-        data: Buffer.from(match[2], "base64"),
-        mediaType,
+        data: Buffer.from(image.data, "base64"),
+        mediaType: image.mimeType,
         ...(name === undefined ? {} : { name }),
       }),
     );
@@ -784,66 +811,6 @@ function toCanonicalContext(exec: DshToolRunContext): CanonicalToolContext {
       // pipeline, not in the tool body — documented no-op.
     },
   };
-}
-
-/** Deprecation notice ride the description (dsh has no native deprecation
- * field; the canonical contract promises the LLM sees a notice). */
-function withDeprecation(
-  description: string,
-  deprecated: CanonicalToolDef["deprecated"],
-): string {
-  if (!deprecated) return description;
-  if (deprecated === true) return `${description}\n\n[DEPRECATED]`;
-  return `${description}\n\n[DEPRECATED] ${deprecated.message}`;
-}
-
-// ── Incoming args validation ─────────────────────────────────────────────────
-
-/**
- * Whether the value addressed by a zod issue path is ABSENT from the raw
- * incoming args (as opposed to present-but-invalid). Walks the path so a
- * missing nested property is also recognized. An explicit `undefined` at the
- * leaf counts as absent, matching zod's own missing-value semantics.
- */
-function isAbsentAtPath(input: unknown, path: readonly PropertyKey[]): boolean {
-  let cursor: unknown = input;
-  for (const segment of path) {
-    if (cursor === null || typeof cursor !== "object") return true;
-    const record = cursor as Record<PropertyKey, unknown>;
-    if (!(segment in record)) return true;
-    cursor = record[segment];
-  }
-  return cursor === undefined;
-}
-
-/**
- * Render a zod validation failure as a model-facing correction STRING in the
- * dsh host's native style, e.g.
- *   invalid arguments: missing required property "objective"
- *   invalid arguments: "text" must be a string
- *
- * Returning this instead of throwing lets the model self-correct within the
- * same turn (a thrown TypeError surfaced as an opaque tool error).
- */
-function formatArgCorrection(issues: readonly z.core.$ZodIssue[], input: unknown): string {
-  const clauses: string[] = [];
-  for (const issue of issues) {
-    if (issue.code === "unrecognized_keys") {
-      for (const key of issue.keys) clauses.push(`unrecognized property "${key}"`);
-      continue;
-    }
-    const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-    if (isAbsentAtPath(input, issue.path)) {
-      clauses.push(`missing required property "${path}"`);
-      continue;
-    }
-    if (issue.code === "invalid_type") {
-      clauses.push(`"${path}" must be a ${issue.expected}`);
-      continue;
-    }
-    clauses.push(`"${path}" ${issue.message}`);
-  }
-  return `invalid arguments: ${clauses.join("; ")}`;
 }
 
 // ── Reserved tool names ──────────────────────────────────────────────────────

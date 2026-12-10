@@ -40,6 +40,8 @@ function fixture() {
   let cancellationAccepted = true;
   let disposalAccepted = true;
   let designerOptions: { provider?: string; model?: string } | undefined = { provider: "example-provider", model: "design-model" };
+  let hookDisposals = 0;
+  let flushCalls = 0;
 
   function makeSession(id: string, initial: readonly DshSessionEventLike[] = []): DshSessionLike {
     const events = structuredClone(initial) as DshSessionEventLike[];
@@ -54,7 +56,11 @@ function fixture() {
       ctx: { on(_event, listener) {
         const hooks = requestHooks.get(session.id)!;
         hooks.push(listener);
-        return () => { hooks.splice(hooks.indexOf(listener), 1); };
+        return () => {
+          const index = hooks.indexOf(listener);
+          if (index >= 0) hooks.splice(index, 1);
+          hookDisposals++;
+        };
       } },
       inbox: { get nextTurn() { return pending.get(session.id)!; }, nextStep: [],
         remove(messageId) { const messages = pending.get(session.id)!; const index = messages.findIndex(message => message.id === messageId);
@@ -112,7 +118,12 @@ function fixture() {
     get: id => sessions.get(id), list: () => [...sessions.values()],
     create() { throw new Error("SessionStore.create must never execute team work"); },
     fork() { throw new Error("unused"); },
-    async flush(session) { if (!flushAccepted) return false; stored.set(session.id, structuredClone(session.events) as DshSessionEventLike[]); return true; },
+    async flush(session) {
+      flushCalls++;
+      if (!flushAccepted) return false;
+      stored.set(session.id, structuredClone(session.events) as DshSessionEventLike[]);
+      return true;
+    },
   };
   const options = { directory, sessions: store, agents: registry,
     bindRole(id: string, role: string) { roles.set(id, role); },
@@ -155,6 +166,9 @@ function fixture() {
   }
   return { directory, sessions, store, agents, registry, roles, pending, created, resumed, cleared, stored, makeAdapter, complete, requestOptions,
     attachCalls, composeCalls, mounted, contexts,
+    hookDisposals: () => hookDisposals,
+    flushCalls: () => flushCalls,
+    requestHookCount: (id: string) => requestHooks.get(id)?.length ?? 0,
     setFlush(value: boolean) { flushAccepted = value; }, setCancellation(value: boolean) { cancellationAccepted = value; },
     setDisposal(value: boolean) { disposalAccepted = value; },
     setAttach(value: boolean) { attachAccepted = value; },
@@ -483,7 +497,8 @@ describe("DSH team execution sessions", () => {
     expect(await adapter.abort(id)).toBe(false);
     f.setCancellation(true); f.setFlush(false);
     expect(await adapter.abort(id)).toBe(false);
-    await expect(adapter.messages(id)).rejects.toThrow("durable team session storage");
+    // Reads degrade to the in-memory transcript; writes still require durability.
+    await expect(adapter.messages(id)).resolves.toEqual(expect.any(Array));
     await expect(adapter.prompt(id, { parts: [{ type: "text", text: "again" }] })).rejects.toThrow("durable team session storage");
   });
 
@@ -737,5 +752,48 @@ describe("DSH team execution sessions", () => {
     expect(messages.find(message => message.info.id === "actual-prompt")?.parts[0]).toMatchObject({ text: "[rolebox-team actual-delivery]" });
     expect(messages.find(message => message.info.id === "actual-answer")?.parts[0]).toMatchObject({ text: "Actual output" });
     expect(messages.at(-1)?.info).toMatchObject({ role: "idle", finish: "failed", error: { message: "model failed" } });
+  });
+
+  it("disposes the resident agent/request hook on adapter dispose (M-6)", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    expect(f.requestHookCount(id)).toBe(0);
+    f.setRoleOptions({ provider: "example-provider", model: "updated-model" });
+    await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team run]" }] });
+    expect(f.requestHookCount(id)).toBe(1);
+    expect(f.hookDisposals()).toBe(0);
+    await adapter.dispose();
+    expect(f.hookDisposals()).toBe(1);
+  });
+
+  it("flushes changed session state once on read and degrades without retrying failed flushes (M-6)", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    const afterCreate = f.flushCalls();
+    f.sessions.get(id)!.append("turn/start", { turn: 1 });
+    await adapter.messages(id);
+    const afterChangedRead = f.flushCalls();
+    expect(afterChangedRead).toBe(afterCreate + 1);
+    await adapter.messages(id);
+    await adapter.get(id);
+    expect(f.flushCalls()).toBe(afterChangedRead);
+
+    f.sessions.get(id)!.append("turn/end", { turn: 1, reason: { kind: "completed" } });
+    f.setFlush(false);
+    const beforeFailedRead = f.flushCalls();
+    await expect(adapter.messages(id)).resolves.toEqual(expect.any(Array));
+    expect(f.flushCalls()).toBe(beforeFailedRead + 1);
+    await expect(adapter.messages(id)).resolves.toEqual(expect.any(Array));
+    expect(f.flushCalls()).toBe(beforeFailedRead + 1);
+  });
+
+  it("messages(limit) returns the most recent tail window (H-1)", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    f.complete(id);
+    const all = await adapter.messages(id);
+    expect(all.length).toBeGreaterThan(1);
+    const limited = await adapter.messages(id, { limit: 1 });
+    expect(limited).toEqual(all.slice(-1));
   });
 });

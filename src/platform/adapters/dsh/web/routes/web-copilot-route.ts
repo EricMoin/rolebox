@@ -52,8 +52,15 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createSubLogger, formatError } from "../../../../../logger.ts";
-import type { DraftIntent } from "../../../../../copilot/draft/prompt.ts";
+import type { CopilotDraftIntent } from "../copilot-intent.ts";
 import type { CopilotSuggester } from "../copilot-suggest.ts";
+import {
+  errorBody,
+  isRecord,
+  readRequestBody,
+  removeListener,
+  sendJson,
+} from "./web-route-http.ts";
 
 /** Exact path owned by this route under the composed `/rolebox` prefix. */
 export const COPILOT_SUGGEST_ROUTE_PATH = "/rolebox/copilot/suggest";
@@ -136,7 +143,7 @@ export class DshCopilotSuggestWebRoute {
         return sendJson(res, 405, errorBody("Method not allowed"));
       }
 
-      const body = await readBody(req, this.maxBodyBytes);
+      const body = await readRequestBody(req, this.maxBodyBytes);
       if (body.aborted) return; // client is gone; nothing can be written
       if (body.tooLarge) {
         return sendJson(res, 413, errorBody("Request body too large"));
@@ -171,7 +178,7 @@ export class DshCopilotSuggestWebRoute {
           errorBody("Invalid 'intent' field; expected 'auto' or 'manual'"),
         );
       }
-      const intent: DraftIntent = rawIntent === "manual" ? "manual" : "auto";
+      const intent: CopilotDraftIntent = rawIntent === "manual" ? "manual" : "auto";
 
       const controller = new AbortController();
       const onRequestClose = (): void => {
@@ -236,90 +243,4 @@ export class DshCopilotSuggestWebRoute {
       return sendJson(res, 500, errorBody("Internal server error"));
     }
   }
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** One body-read result; `aborted` means the client left before `end`. */
-interface ReadBodyResult {
-  text: string;
-  tooLarge: boolean;
-  aborted: boolean;
-}
-
-/**
- * Read the request body up to `maxBytes`. Oversized bodies are drained and
- * discarded (never buffered). A premature client close resolves as `aborted`
- * so the caller can stop without writing.
- */
-function readBody(
-  req: IncomingMessage,
-  maxBytes: number,
-): Promise<ReadBodyResult> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    let tooLarge = false;
-    let settled = false;
-
-    const settle = (aborted: boolean): void => {
-      if (settled) return;
-      settled = true;
-      resolve({
-        text: tooLarge ? "" : Buffer.concat(chunks).toString("utf8"),
-        tooLarge,
-        aborted,
-      });
-    };
-
-    req.on("data", (chunk: Buffer) => {
-      if (settled || tooLarge) return; // keep draining, discard
-      total += chunk.length;
-      if (total > maxBytes) {
-        tooLarge = true;
-        chunks.length = 0;
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => settle(false));
-    req.on("error", () => settle(true));
-    req.on("close", () => {
-      if (!req.complete) settle(true);
-    });
-  });
-}
-
-/** Remove a listener when the emitter exposes the modern API. */
-function removeListener(
-  req: IncomingMessage,
-  event: string,
-  listener: () => void,
-): void {
-  if (typeof req.off === "function") {
-    req.off(event, listener);
-  } else if (typeof req.removeListener === "function") {
-    req.removeListener(event, listener);
-  }
-}
-
-/** Stable error body for every non-2xx response. */
-function errorBody(message: string): CopilotSuggestErrorBody {
-  return { ok: false, error: message };
-}
-
-/** Send a JSON response unless the response is already finished. */
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  if (res.writableEnded) return;
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(text),
-  });
-  res.end(text);
-}
-
-/** Structural record guard. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

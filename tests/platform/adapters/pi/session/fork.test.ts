@@ -173,7 +173,7 @@ describe("PiSessionAdapter — fork()", () => {
 
     const forkMessages = await adapter.messages(forkInfo!.id);
     expect(forkMessages).toHaveLength(2);
-    expect(forkMessages).toEqual(await adapter.messages(SESSION_ID, { limit: 2 }));
+    expect(forkMessages).toEqual((await adapter.messages(SESSION_ID)).slice(0, 2));
     expect(forkMessages.map((m) => m.info?.id)).toEqual(["msg-1", "msg-2"]);
   });
 

@@ -48,6 +48,7 @@ import { CodexMcpToolFactory } from "./tool-factory.ts";
 import type { McpToolCallResult, McpToolDescriptor } from "./tool-factory.ts";
 import type { CanonicalToolContext, CanonicalToolDef } from "../../../types.ts";
 import { formatError } from "../../../../logger.ts";
+import { disposeTerminalSessions } from "../../../../terminal/session-registry.ts";
 
 /** Default serverInfo.name reported in the initialize result. */
 export const DEFAULT_MCP_SERVER_NAME = "rolebox";
@@ -64,7 +65,8 @@ export interface CodexMcpServerOptions {
   instructions?: string;
   /** Request Codex's opaque per-call sandbox state for delegated execution. */
   sandboxState?: boolean;
-  onClose?: () => void;
+  onClose?: () => void | Promise<void>;
+
   /** Protocol input stream; defaults to process.stdin. */
   input?: NodeJS.ReadableStream;
   /** Protocol output stream; defaults to process.stdout. */
@@ -127,7 +129,7 @@ function createDefaultContext(signal: AbortSignal): CanonicalToolContext {
  */
 export class CodexMcpServer {
   #sandboxState: boolean;
-  #onClose: (() => void) | undefined;
+  #onClose: (() => void | Promise<void>) | undefined;
   #closed = false;
   #input: NodeJS.ReadableStream;
   #output: NodeJS.WritableStream;
@@ -149,6 +151,7 @@ export class CodexMcpServer {
   /** Ordinary requests remain ordered; graph waits do not extend this chain. */
   #chain: Promise<void> = Promise.resolve();
   #servePromise: Promise<void> | undefined;
+  #closePromise: Promise<void> | undefined;
 
   constructor(opts: CodexMcpServerOptions) {
     this.#sandboxState = opts.sandboxState === true;
@@ -227,11 +230,23 @@ export class CodexMcpServer {
     return this.#servePromise;
   }
 
-  close(): void {
-    if (this.#closed) return;
+  close(): Promise<void> {
+    if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
     for (const controller of this.#inflight.values()) controller.abort(new Error("MCP server closed"));
-    this.#onClose?.();
+    this.#closePromise = (async () => {
+      try {
+        await disposeTerminalSessions();
+      } catch (error) {
+        this.#report("terminal session dispose failed: " + formatError(error).message);
+      }
+      try {
+        await this.#onClose?.();
+      } catch (error) {
+        this.#report("close handler failed: " + formatError(error).message);
+      }
+    })();
+    return this.#closePromise;
   }
 
   async #run(): Promise<void> {

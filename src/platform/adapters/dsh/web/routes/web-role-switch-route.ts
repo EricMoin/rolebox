@@ -79,7 +79,9 @@ import { createSubLogger, formatError } from "../../../../../logger.ts";
 import type { AgentDefinition } from "../../../../types.ts";
 import type { DshRoleSwitcher } from "../../roles/role-switcher.ts";
 import type { DshRoleboxReloadResult } from "../../roles/rolebox-reload.ts";
-import type { DshSessionLike, DshSessionStoreLike } from "../../session/session.ts";
+import type { DshSessionStoreLike } from "../../session/session.ts";
+import { errorBody, isRecord, readRequestBody, sendJson } from "./web-route-http.ts";
+import { mostRecentSessionId } from "./web-session-recency.ts";
 
 /**
  * Serialized switchable role — the `GET /rolebox/roles` list item shape.
@@ -274,14 +276,15 @@ export class DshRoleSwitchWebRoute {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const { body, tooLarge } = await this.readBody(req);
-    if (tooLarge) {
+    const body = await readRequestBody(req, this.maxBodyBytes);
+    if (body.aborted) return;
+    if (body.tooLarge) {
       return sendJson(res, 413, errorBody("Request body too large"));
     }
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(body);
+      parsed = JSON.parse(body.text);
     } catch {
       return sendJson(res, 400, errorBody("Invalid JSON body"));
     }
@@ -371,38 +374,11 @@ export class DshRoleSwitchWebRoute {
    */
   private resolveSessionId(explicit: string | null | undefined): string {
     if (explicit && explicit.length > 0) return explicit;
-    return mostRecentSessionId(this.store) ?? DEFAULT_SESSION_KEY;
+    return mostRecentSessionId(this.store.list()) ?? DEFAULT_SESSION_KEY;
   }
 
-  /**
-   * Read the request body up to {@link maxBodyBytes}. Oversized bodies are
-   * drained and discarded (never buffered) and reported via `tooLarge` so the
-   * caller can answer `413` after the request completes cleanly.
-   */
-  private readBody(
-    req: IncomingMessage,
-  ): Promise<{ body: string; tooLarge: boolean }> {
-    return new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      let tooLarge = false;
-      req.on("data", (chunk: Buffer) => {
-        total += chunk.length;
-        if (tooLarge) return; // keep draining, discard
-        if (total > this.maxBodyBytes) {
-          tooLarge = true;
-          chunks.length = 0;
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on("end", () => {
-        if (tooLarge) resolve({ body: "", tooLarge: true });
-        else resolve({ body: Buffer.concat(chunks).toString("utf8"), tooLarge: false });
-      });
-      req.on("error", reject);
-    });
-  }
+
+
 }
 
 // ── Routing constants ────────────────────────────────────────────────────────
@@ -435,56 +411,4 @@ function toRoleDto(role: AgentDefinition): RoleSwitchRoleDto {
       : null,
     maxSteps: role.maxSteps ?? null,
   };
-}
-
-/** Stable error body for every non-2xx response. */
-function errorBody(message: string): RoleSwitchErrorBody {
-  return { ok: false, error: message };
-}
-
-/** Send a JSON response with the proper Content-Type and length. */
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(text),
-  });
-  res.end(text);
-}
-
-/** Structural record guard. */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/**
- * Find the most recently active session in the store, derived from the last
- * timestamped event in each session's log. Sessions without any timestamped
- * event rank as inactive (`0`). Returns `undefined` when the store has no
- * sessions.
- */
-function mostRecentSessionId(store: DshSessionStoreLike): string | undefined {
-  let best: { id: string; at: number } | undefined;
-  for (const session of store.list()) {
-    const at = sessionLastActivity(session);
-    if (!best || at > best.at) best = { id: session.id, at };
-  }
-  return best?.id;
-}
-
-/** Latest event timestamp for a session (best-effort, `0` when unknown). */
-function sessionLastActivity(session: DshSessionLike): number {
-  let latest = 0;
-  for (const evt of session.events ?? []) {
-    const ts =
-      typeof evt.timestamp === "number"
-        ? evt.timestamp
-        : typeof evt.at === "number"
-          ? evt.at
-          : isRecord(evt.time) && typeof evt.time.created === "number"
-            ? evt.time.created
-            : 0;
-    if (ts > latest) latest = ts;
-  }
-  return latest;
 }

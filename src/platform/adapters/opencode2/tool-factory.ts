@@ -130,12 +130,12 @@ export class Opencode2ToolFactory implements IToolFactory {
     this.#worktree = options.worktree ?? options.directory;
   }
 
-  compile<Args extends z.ZodRawShape>(def: CanonicalToolDef<Args>): unknown {
+  compile<Args extends z.ZodRawShape>(def: CanonicalToolDef<Args>): Opencode2CompiledTool {
     return this.#compileNamed("", def);
   }
 
-  compileAll(defs: Record<string, CanonicalToolDef>): Record<string, unknown> {
-    const result: Record<string, unknown> = {};
+  compileAll(defs: Record<string, CanonicalToolDef>): Record<string, Opencode2CompiledTool> {
+    const result: Record<string, Opencode2CompiledTool> = {};
     for (const [name, def] of Object.entries(defs)) {
       result[name] = this.#compileNamed(name, def);
     }

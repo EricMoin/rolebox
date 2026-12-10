@@ -23,7 +23,7 @@
  * @module
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -32,6 +32,9 @@ import { createPiHookPipeline } from "../../../../../src/platform/adapters/pi/ho
 import { PiEventBridge } from "../../../../../src/platform/adapters/pi/hooks/event-bridge.ts";
 import { functionRuntime } from "../../../../../src/function/runtime-state.ts";
 import { functionSessionState } from "../../../../../src/function/session-state.ts";
+import { runPiSystemTransform } from "../../../../../src/platform/adapters/pi/hooks/system-transform.ts";
+import { HookState } from "../../../../../src/hooks/state.ts";
+import { MemoryStore } from "../../../../../src/memory/store.ts";
 import type { ISessionClient } from "../../../../../src/platform/ports/session-client.ts";
 import type { DispatchManager } from "../../../../../src/dispatch/core/manager.ts";
 import type { LoopCoordinator } from "../../../../../src/loop/coordinator.ts";
@@ -214,6 +217,7 @@ beforeEach(() => {
 
 afterEach(() => {
   functionRuntime.resetAll();
+  vi.restoreAllMocks();
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -569,6 +573,73 @@ describe("Pi hook pipeline — HookDeps assembly", () => {
       // Recovery/built-in engine is opencode-only — omitted on Pi.
       expect(pipeline.deps.builtInHooks).toBeUndefined();
       expect(pipeline.deps.recoveryEngine).toBeUndefined();
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+});
+
+
+describe("Pi hook pipeline — memory store lifecycle", () => {
+  function roleWithMemory(inject: boolean): ResolvedRole {
+    return makeRole({
+      config: {
+        name: "Test Role",
+        description: "memory role",
+        prompt: "You are a test role.",
+        memory: { inject, max_inject: 5, min_relevance: "medium", scope: "both" },
+      },
+    });
+  }
+
+  it("opens one lazy store across system transforms and closes it on dispose", async () => {
+    const open = vi.spyOn(MemoryStore, "open");
+    const sid = "sess-pipeline-memory";
+    const disabledBridge = new PiEventBridge();
+    const disabled = await buildPipeline({
+      bridge: disabledBridge,
+      client: makeSessionClient(),
+      roles: [roleWithMemory(false)],
+      roleFunctionsMap: new Map(),
+      dispatch: makeDispatchManager().manager,
+      dir: tmpDir,
+    });
+    try {
+      await runPiSystemTransform(
+        { event: { systemPrompt: "base", sessionID: sid }, activeAgent: { get: () => "test-role" } },
+        new HookState(),
+        disabled.deps,
+      );
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      await disabled.dispose();
+    }
+
+    const bridge = new PiEventBridge();
+    const pipeline = await buildPipeline({
+      bridge,
+      client: makeSessionClient(),
+      roles: [roleWithMemory(true)],
+      roleFunctionsMap: new Map(),
+      dispatch: makeDispatchManager().manager,
+      dir: tmpDir,
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        const prompt = await runPiSystemTransform(
+          { event: { systemPrompt: "base", sessionID: sid }, activeAgent: { get: () => "test-role" } },
+          new HookState(),
+          pipeline.deps,
+        );
+        expect(prompt).toContain("## Memory workflow");
+      }
+      expect(open).toHaveBeenCalledTimes(1);
+      const first = pipeline.deps.memoryStoreProvider!();
+      const second = pipeline.deps.memoryStoreProvider!();
+      expect(first).toBe(second);
+      const close = vi.spyOn(first as MemoryStore, "close");
+      await pipeline.dispose();
+      expect(close).toHaveBeenCalledTimes(1);
     } finally {
       await pipeline.dispose();
     }

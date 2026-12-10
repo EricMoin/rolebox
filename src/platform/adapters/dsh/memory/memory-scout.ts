@@ -54,6 +54,8 @@ import { resolveDshSessionContext, type DshContextAgent, type DshContextOptions 
 import { latestPayloadPrompt, type DshPrompt } from "../context/session-prompt.ts";
 import type { DshCordisContext } from "../hooks/event-bridge.ts";
 import type { DshMemoryRecall } from "./memory-recall.ts";
+import { isSessionFocusEntry } from "./focus-entry.ts";
+import { sanitizeRecallQueries } from "./query-sanitize.ts";
 
 const log = createSubLogger("dsh-memory-scout");
 
@@ -84,15 +86,8 @@ const MAX_PROMPT_CHARS = 4000;
 /** Response characters collected from the scout stream. */
 const MAX_RESPONSE_CHARS = 2000;
 
-/** Longest accepted query, in characters. */
-const MAX_QUERY_CHARS = 80;
-
 /** Upper bound on remembered offer keys (oldest evicted). */
 const OFFERED_LIMIT = 128;
-
-/** Entries the session-focus block owns are never counted as recall hits. */
-const FOCUS_TAG = "session-focus";
-const FOCUS_TITLE_PREFIX = "Session focus";
 
 /** Instruction sent as the scout request's system prompt. */
 const SCOUT_INSTRUCTION =
@@ -466,7 +461,7 @@ function isSearchWeak(
     const hits = store.search({ query, roleId, limit: AUTO_HIT_PROBE_LIMIT });
     let strong = 0;
     for (const hit of hits) {
-      if (isFocusEntry(hit)) continue;
+      if (isSessionFocusEntry(hit)) continue;
       strong += 1;
       if (strong >= AUTO_WEAK_HITS) return false;
     }
@@ -620,9 +615,9 @@ function parseQueries(text: string, maxQueries: number): ScoutExtraction {
   const raw = payload.queries;
   const list = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : undefined;
   if (list === undefined) return { ok: false, reason: "invalid-json" };
-  const queries = sanitizeQueries(
+  const queries = sanitizeRecallQueries(
     list.filter((entry): entry is string => typeof entry === "string"),
-    maxQueries,
+    { maxQueries },
   );
   return queries.length === 0
     ? { ok: false, reason: "empty-queries" }
@@ -671,29 +666,6 @@ function firstJsonObject(text: string): unknown {
   return undefined;
 }
 
-/**
- * Trim, whitespace-collapse and bound extracted queries, dropping empties and
- * case-insensitive duplicates in first-seen order.
- *
- * @param queries - Candidate queries.
- * @param maxQueries - Cap on accepted queries.
- * @returns The usable queries.
- */
-function sanitizeQueries(queries: readonly string[], maxQueries: number): string[] {
-  const seen = new Set<string>();
-  const kept: string[] = [];
-  for (const query of queries) {
-    const normalized = query.replace(/\s+/g, " ").trim();
-    if (normalized.length === 0 || normalized.length > MAX_QUERY_CHARS) continue;
-    const folded = normalized.toLowerCase();
-    if (seen.has(folded)) continue;
-    seen.add(folded);
-    kept.push(normalized);
-    if (kept.length >= maxQueries) break;
-  }
-  return kept;
-}
-
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 /** Call the waterfall's `next` when it is a function, else report absence. */
@@ -718,11 +690,6 @@ function isSubagentSession(session: NonNullable<DshContextAgent["session"]>): bo
   if (header === undefined) return false;
   if (header.origin === "subagent") return true;
   return typeof header.parentSession === "string" && header.parentSession.length > 0;
-}
-
-/** True for the session-focus entry recall must never repeat. */
-function isFocusEntry(entry: MemoryEntry): boolean {
-  return entry.tags.includes(FOCUS_TAG) || entry.title.startsWith(FOCUS_TITLE_PREFIX);
 }
 
 /** Clamp an option to a positive integer, else its default. */

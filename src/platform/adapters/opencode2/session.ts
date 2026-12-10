@@ -23,6 +23,7 @@
  */
 
 import type { Plugin as Opencode2Plugin } from "@opencode/plugin";
+import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
 import type { ISessionClient } from "../../ports/session-client.ts";
 import type { Opencode2AgentModelRef } from "./agents.ts";
 import { SessionCreateRejectedError } from "../../types.ts";
@@ -468,6 +469,7 @@ function classifyCreateFailure(error: unknown): { reason: string; code?: string 
  */
 export interface Opencode2SessionAdapterOptions {
   readonly agentModels?: ReadonlyMap<string, Opencode2AgentModelRef>;
+  readonly logger?: Logger<ILogObj>;
 }
 
 /**
@@ -482,10 +484,19 @@ export class Opencode2SessionAdapter implements ISessionClient {
   readonly #session: Opencode2SessionApi;
   /** Empty when the caller passed none — then no created session gets a model. */
   readonly #agentModels: ReadonlyMap<string, Opencode2AgentModelRef>;
+  readonly #log: Logger<ILogObj>;
 
   constructor(session: Opencode2SessionApi, options?: Opencode2SessionAdapterOptions) {
     this.#session = session;
     this.#agentModels = options?.agentModels ?? new Map();
+    this.#log = options?.logger ?? createSubLogger("opencode2-session");
+  }
+
+  #logFailure(operation: string, error: unknown, extra: Record<string, unknown> = {}): void {
+    this.#log.debug(`opencode2 session ${operation} failed`, {
+      ...extra,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 
   /**
@@ -503,7 +514,8 @@ export class Opencode2SessionAdapter implements ISessionClient {
       // has no counterpart on SessionGetInput (…/effect/api/api.d.ts:264-266).
       const info = await this.#session.get({ sessionID: id });
       return toSessionInfo(info);
-    } catch {
+    } catch (error) {
+      this.#logFailure("get", error, { id });
       return null;
     }
   }
@@ -518,12 +530,13 @@ export class Opencode2SessionAdapter implements ISessionClient {
       // …/effect/api/api.d.ts:389-392).
       const messages = await this.#session.context({ sessionID: id });
       const mapped = messages.map((message) => toCanonicalMessage(id, message));
-      // `context()` takes no limit, so the port's limit is applied client-side
-      // as a TAIL window — the same window the existing caller enforces
-      // defensively (src/copilot/transcript.ts:60 does msgs.slice(-windowSize)).
+      // `context()` takes no limit, so the port's tail-window limit is applied
+      // client-side — the contract shared by every adapter (see
+      // ISessionClient.messages).
       if (options?.limit === undefined || options.limit <= 0) return mapped;
       return mapped.slice(-options.limit);
-    } catch {
+    } catch (error) {
+      this.#logFailure("messages", error, { id });
       return [];
     }
   }
@@ -601,8 +614,9 @@ export class Opencode2SessionAdapter implements ISessionClient {
     let current: string | undefined;
     try {
       current = (await this.#session.get({ sessionID: id }, request)).agent;
-    } catch {
+    } catch (error) {
       // Unknown is not "already selected": fall through to the switch below.
+      this.#logFailure("selectAgent.get", error, { id });
       current = undefined;
     }
     if (current === agent) return;
@@ -651,7 +665,8 @@ export class Opencode2SessionAdapter implements ISessionClient {
       // inbox id never collapses a successful prompt to null (which the
       // dispatch launcher reads as a spawn failure).
       return { id: inbox.id !== "" ? inbox.id : id };
-    } catch {
+    } catch (error) {
+      this.#logFailure("prompt", error, { id });
       return null;
     }
   }
@@ -689,7 +704,8 @@ export class Opencode2SessionAdapter implements ISessionClient {
           ...(typeof content.text === "string" ? { text: content.text } : {}),
         })),
       };
-    } catch {
+    } catch (error) {
+      this.#logFailure("promptSync", error, { id });
       return null;
     }
   }
@@ -738,6 +754,7 @@ export class Opencode2SessionAdapter implements ISessionClient {
       }
       // Transport/network failure (or anything unrecognized): re-throw so the
       // caller keeps seeing a transient failure it can retry with backoff.
+      this.#logFailure("create", err, { directory: options.directory });
       throw err;
     }
   }
@@ -749,7 +766,8 @@ export class Opencode2SessionAdapter implements ISessionClient {
       // boolean is that acknowledgement, so the host's answer is propagated.
       const result = await this.#session.interrupt({ sessionID: id });
       return result.interrupted;
-    } catch {
+    } catch (error) {
+      this.#logFailure("abort", error, { id });
       return false;
     }
   }

@@ -26,7 +26,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  * @module
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,6 +58,18 @@ import type {
 import type { AgentDefinition } from "../../../../../../src/platform/types.ts";
 import type { LoopCoordinator } from "../../../../../../src/loop/coordinator.ts";
 import type { LoopState } from "../../../../../../src/loop/types.ts";
+import { readLiveEngineGraphs } from "../../../../../../src/cli/commands/monitor/monitor-reader-engine.ts";
+import { stateDirFor } from "../../../../../../src/utils/state-paths.ts";
+import { metrics } from "../../../../../../src/dispatch/persistence/metrics.ts";
+
+/** Production monitor providers (mirrors src/entries/dsh.ts wiring). */
+function monitorOptions() {
+  return {
+    readEngineGraphs: (workspaceDir: string, sessionId?: string) =>
+      readLiveEngineGraphs(stateDirFor(workspaceDir), sessionId),
+    metricsSnapshot: () => metrics.snapshot(),
+  };
+}
 
 // ── Fakes (platform-test convention) ────────────────────────────────────────
 
@@ -365,7 +377,7 @@ async function createFixture() {
     makeLoopState({ originSessionId: "origin-1", agent: "emperor", current: 2, total: 3 }),
   ]);
   const stateDir = mkdtempSync(join(tmpdir(), "dsh-monitor-route-"));
-  const route = new DshRoleboxMonitorWebRoute(switcher, store, loopCoordinator, stateDir);
+  const route = new DshRoleboxMonitorWebRoute(switcher, store, loopCoordinator, stateDir, monitorOptions());
   return { switcher, store, route, stateDir, s1, s2 };
 }
 
@@ -544,6 +556,36 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/status", () => {
     expect(body.sessions.activeRoles).toEqual({ s1: null, s2: null });
   });
 
+  it("uses injected snapshot providers and lists sessions only once per status request (M-7/M-8)", async () => {
+    const fixture = await createFixture();
+    const listSpy = vi.fn(() => fixture.store.list());
+    const store = { ...fixture.store, list: listSpy };
+    const engineSnapshot = Object.freeze([{ graphId: "injected-graph" }]);
+    const readEngineGraphs = vi.fn(() => engineSnapshot);
+    const metricsSnapshot = vi.fn(() => ({ counters: { c: 1 }, gauges: {}, histograms: {} }));
+    const route = new DshRoleboxMonitorWebRoute(
+      fixture.switcher,
+      store,
+      makeLoopCoordinator([]),
+      "/injected-workspace",
+      { readEngineGraphs, metricsSnapshot },
+    );
+    const { webServer, registered } = createFakeWebServer();
+    route.register(webServer);
+
+    const res = await invoke(registered[0].handler, "GET", "/rolebox/status?sessionId=s1");
+    expect(res.status).toBe(200);
+    const body = json<{ engineGraphs: Array<{ graphId: string }>; sessions: { count: number; mostRecentId: string | null } }>(res);
+    expect(body.engineGraphs).toEqual([{ graphId: "injected-graph" }]);
+    expect(body.sessions.mostRecentId).toBe("s2");
+    expect(readEngineGraphs).toHaveBeenCalledWith("/injected-workspace", "s1");
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    const metricsRes = await invoke(registered[0].handler, "GET", "/rolebox/metrics");
+    expect(metricsRes.status).toBe(200);
+    expect(metricsSnapshot).toHaveBeenCalledTimes(1);
+  });
+
   it("reflects per-session active roles from the switcher", async () => {
     const fixture = await createFixture();
     const { webServer, registered } = createFakeWebServer();
@@ -588,6 +630,7 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/status", () => {
       fixture.store,
       loopCoordinator,
       fixture.stateDir,
+      monitorOptions(),
     );
     const { webServer, registered } = createFakeWebServer();
     route.register(webServer);
@@ -620,6 +663,7 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/status", () => {
       emptyStore,
       loopCoordinator,
       fixture.stateDir,
+      monitorOptions(),
     );
     const { webServer, registered } = createFakeWebServer();
     route.register(webServer);
@@ -661,6 +705,7 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/status", () => {
         fixture.store,
         makeLoopCoordinator([]),
         workspaceDir,
+        monitorOptions(),
       );
       const { webServer, registered } = createFakeWebServer();
       route.register(webServer);

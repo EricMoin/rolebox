@@ -10,6 +10,9 @@ import {
 } from "./app-server/app-server.ts";
 import { CodexMcpToolFactory } from "./mcp/tool-factory.ts";
 import { codexRoleToolAllowed } from "./tool-policy.ts";
+import { addBoundedSet, setBoundedMap } from "../../collections.ts";
+
+const DEFAULT_MAX_TRACKED_THREADS = 500;
 
 const RESOURCE_TOOLS = new Set([
   "load_role_skill", "load_reference", "reference_search", "asset_search", "asset_inspect", "asset_validate",
@@ -20,6 +23,8 @@ export interface CodexSessionOptions {
   directory: string;
   roles: readonly ResolvedRole[];
   rpcFactory?: (authority?: CodexLaunchAuthority) => CodexRpc;
+  /** Cap on remembered thread-scoped maps/sets (default 500). */
+  maxTrackedThreads?: number;
 }
 
 interface ManagedThread {
@@ -58,15 +63,35 @@ export class CodexSessionAdapter implements ISessionClient {
   private readonly factory = new CodexMcpToolFactory();
   private descriptors: ReturnType<CodexMcpToolFactory["compileAll"]> = {};
   private closed = false;
+  private readonly maxTrackedThreads: number;
+  /** Lightweight terminal/connection state retained after close (bounded). */
+  private readonly closedThreadStates = new Map<string, {
+    outcome?: "completed" | "failed" | "interrupted";
+    failureReason?: string;
+    connectionLost?: boolean;
+    turnId?: string;
+  }>();
 
-  constructor(private readonly options: CodexSessionOptions) {}
+  constructor(private readonly options: CodexSessionOptions) {
+    this.maxTrackedThreads = options.maxTrackedThreads ?? DEFAULT_MAX_TRACKED_THREADS;
+  }
+
+  /** Bound terminal managed-thread records, preserving live/active threads. */
+  private pruneManagedThreads(): void {
+    if (this.managed.size <= this.maxTrackedThreads) return;
+    for (const [id, managed] of this.managed) {
+      if (this.managed.size <= this.maxTrackedThreads) break;
+      if (managed.starting === true || managed.outcome === undefined && !managed.connectionLost) continue;
+      this.managed.delete(id);
+    }
+  }
 
   rememberInvocation(threadId: string, meta: CodexRecord | undefined): void {
-    if (meta?.threadId === threadId) this.trustedThreads.add(threadId);
+    if (meta?.threadId === threadId) addBoundedSet(this.trustedThreads, threadId, this.maxTrackedThreads);
     const executable = codexRecord(meta?.["codex/sandbox-launcher"])?.codexExecutable;
     if (typeof executable === "string" && isAbsolute(executable)) this.readerExecutable = executable;
     const authority = codexLaunchAuthority(meta);
-    if (authority && authority.threadId === threadId) this.authorities.set(threadId, authority);
+    if (authority && authority.threadId === threadId) setBoundedMap(this.authorities, threadId, authority, this.maxTrackedThreads);
     else this.authorities.delete(threadId);
   }
 
@@ -94,7 +119,7 @@ export class CodexSessionAdapter implements ISessionClient {
     if (!role && typeof thread.agentRole === "string" && thread.agentRole.startsWith("rolebox--")) {
       throw new Error("This native Codex rolebox agent is no longer present in the resolved role tree. Sync and restart Codex.");
     }
-    this.actors.set(threadId, role);
+    setBoundedMap(this.actors, threadId, role, this.maxTrackedThreads);
     return role;
   }
 
@@ -105,19 +130,23 @@ export class CodexSessionAdapter implements ISessionClient {
   }
 
   executionState(id: string): { kind: "running" | "completed" | "failed" | "unknown"; reason?: string } {
-    const managed = this.managed.get(id);
-    if (!managed) return { kind: "unknown", reason: "This app-server does not own the execution" };
-    if (managed.connectionLost && !managed.outcome) return { kind: "unknown", reason: "Codex connection lost before a terminal turn event" };
-    if (managed.outcome === "completed") return { kind: "completed" };
-    if (managed.outcome) return { kind: "failed", reason: managed.failureReason ?? `Codex turn ${managed.outcome}` };
-    if (managed.turnId) return { kind: "running" };
+    const state = this.managed.get(id) ?? this.closedThreadStates.get(id);
+    if (!state) return { kind: "unknown", reason: "This app-server does not own the execution" };
+    if (state.connectionLost && !state.outcome) return { kind: "unknown", reason: "Codex connection lost before a terminal turn event" };
+    if (state.outcome === "completed") return { kind: "completed" };
+    if (state.outcome) return { kind: "failed", reason: state.failureReason ?? `Codex turn ${state.outcome}` };
+    if (state.turnId) return { kind: "running" };
     return { kind: "unknown", reason: "No Codex turn has been accepted" };
   }
 
-  wasInterrupted(id: string): boolean { return this.managed.get(id)?.outcome === "interrupted"; }
+  wasInterrupted(id: string): boolean {
+    return (this.managed.get(id) ?? this.closedThreadStates.get(id))?.outcome === "interrupted";
+  }
 
   async wait(id: string): Promise<void> {
     const managed = this.managed.get(id);
+    const closedState = this.closedThreadStates.get(id);
+    if (!managed && closedState) return;
     if (!managed) throw new Error("Cannot watch a Codex thread owned by another app-server");
     if (managed.outcome || managed.connectionLost) return;
     await new Promise<void>(resolveWait => managed.waiters.add(resolveWait));
@@ -146,7 +175,8 @@ export class CodexSessionAdapter implements ISessionClient {
     const result = turns.flatMap(turn => records(turn.items).map(item => this.projectMessage(thread, turn, item)).filter(
       (message): message is Message => message !== undefined,
     ));
-    return options?.limit === undefined ? result : result.slice(0, options.limit);
+    if (options?.limit === undefined || options.limit <= 0) return result;
+    return result.slice(-options.limit);
   }
 
   async children(id: string, directory?: string): Promise<SessionInfo[]> {
@@ -322,13 +352,23 @@ export class CodexSessionAdapter implements ISessionClient {
     this.closed = true;
     this.reader?.close();
     for (const rpc of this.connections.values()) rpc.close();
-    for (const managed of this.managed.values()) {
+    for (const [id, managed] of this.managed) {
       managed.connectionLost = true;
       managed.abort.abort(new Error("Codex session runtime closed"));
       for (const waiter of managed.waiters) waiter();
+      setBoundedMap(this.closedThreadStates, id, {
+        ...(managed.outcome === undefined ? {} : { outcome: managed.outcome }),
+        ...(managed.failureReason === undefined ? {} : { failureReason: managed.failureReason }),
+        connectionLost: managed.connectionLost,
+        ...(managed.turnId === undefined ? {} : { turnId: managed.turnId }),
+      }, this.maxTrackedThreads);
     }
     this.connections.clear();
     this.authorities.clear();
+    this.managed.clear();
+    this.actors.clear();
+    this.trustedThreads.clear();
+    this.plans.clear();
   }
 
   private readRpc(): CodexRpc {
@@ -499,7 +539,8 @@ export class CodexSessionAdapter implements ISessionClient {
   private rememberManaged(thread: CodexRecord, rpc: CodexRpc, role: string, parentID?: string): void {
     const id = text(thread.id);
     this.managed.set(id, { rpc, role, parentID, thread, abort: new AbortController(), waiters: new Set() });
-    this.actors.set(id, role);
+    this.pruneManagedThreads();
+    setBoundedMap(this.actors, id, role, this.maxTrackedThreads);
   }
 
   private async dynamicCall(params: CodexRecord, rpc?: CodexRpc): Promise<unknown> {
@@ -553,9 +594,9 @@ export class CodexSessionAdapter implements ISessionClient {
       for (const waiter of managed.waiters) waiter();
       managed.waiters.clear();
     } else if (method === "turn/plan/updated") {
-      this.plans.set(text(params.threadId), records(params.plan).map((step, index) => ({
+      setBoundedMap(this.plans, text(params.threadId), records(params.plan).map((step, index) => ({
         id: String(index), content: text(step.step), status: text(step.status), priority: "medium",
-      })));
+      })), this.maxTrackedThreads);
     }
   }
 }

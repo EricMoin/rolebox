@@ -111,6 +111,7 @@ import type {
 } from "../../../graph/outcome/dispatch-effects.ts";
 import { buildGraphWorkerToolGrantBlock } from "../../../prompt/graph-worker.ts";
 import { createSubLogger } from "../../../logger.ts";
+import { addBoundedSet, setBoundedMap } from "../../collections.ts";
 import { errorText } from "../../../utils/error-text.ts";
 import { createGraphNotificationSender } from "../../graph-notifications.ts";
 import type { ISessionClient } from "../../ports/session-client.ts";
@@ -287,6 +288,8 @@ export interface OpencodeGraphHostOptions {
   /** Resolves the acting agent for a session, as the entries' own resolver does. */
   readonly getEffectiveAgent?: (sessionID?: string) => string;
   readonly defaultWorkerToolPresentation?: WorkerToolPresentation;
+  /** Cap on per-session status/end caches retained by this host (default 512). */
+  readonly maxTrackedSessions?: number;
 }
 
 /** One session end this host recorded, and the platform's own reason for it. */
@@ -358,6 +361,7 @@ export class OpencodeGraphHost {
    */
   private readonly statusEvents = new Map<string, "idle" | "busy" | "retry">();
   private closed = false;
+  private readonly maxTrackedSessions: number;
 
   /**
    * THE SYNCHRONOUS DELIVERY SEAM. It hands the request to the asynchronous
@@ -406,6 +410,7 @@ export class OpencodeGraphHost {
   private constructor(options: OpencodeGraphHostOptions) {
     this.options = options;
     this.session = options.session;
+    this.maxTrackedSessions = options.maxTrackedSessions ?? 512;
     this.platformNotes = Object.freeze(
       buildPlatformNotes(
         options.session,
@@ -481,7 +486,8 @@ export class OpencodeGraphHost {
   noteSessionEnded(sessionID: string, kind: "ended" | "errored" = "ended"): void {
     if (this.closed) return;
     if (!this.ended.has(sessionID)) {
-      this.ended.set(
+      setBoundedMap(
+        this.ended,
         sessionID,
         Object.freeze({
           kind,
@@ -494,6 +500,7 @@ export class OpencodeGraphHost {
                 JSON.stringify(sessionID) +
                 " ended (a session.idle event): the turn is over",
         }),
+        this.maxTrackedSessions,
       );
     }
     this.settleEndedSession(sessionID);
@@ -514,7 +521,7 @@ export class OpencodeGraphHost {
    */
   noteSessionStatus(sessionID: string, state: "idle" | "busy" | "retry"): void {
     if (this.closed) return;
-    this.statusEvents.set(sessionID, state);
+    setBoundedMap(this.statusEvents, sessionID, state, this.maxTrackedSessions);
   }
 
   /** Release the host and every wait/listener it armed. Idempotent. */
@@ -800,17 +807,17 @@ export class OpencodeGraphHost {
     try {
       read = status.call(this.session, { sessionID: executionId });
     } catch (error) {
-      this.statusFailures.set(executionId, errorText(error));
+      setBoundedMap(this.statusFailures, executionId, errorText(error), this.maxTrackedSessions);
       return Promise.resolve(undefined);
     }
     return (async () => {
       try {
         const reading = (await read) ?? null;
-        this.statusReadings.set(executionId, reading);
+        setBoundedMap(this.statusReadings, executionId, reading, this.maxTrackedSessions);
         this.statusFailures.delete(executionId);
         return reading ?? undefined;
       } catch (error) {
-        this.statusFailures.set(executionId, errorText(error));
+        setBoundedMap(this.statusFailures, executionId, errorText(error), this.maxTrackedSessions);
         return undefined;
       }
     })();
@@ -892,7 +899,7 @@ export class OpencodeGraphHost {
     if (this.settled.has(sessionID)) return;
     const binding = this.inFlight.get(sessionID);
     if (binding === undefined) return;
-    this.settled.add(sessionID);
+    addBoundedSet(this.settled, sessionID, this.maxTrackedSessions);
     this.inFlight.delete(sessionID);
     // THE ARMED WATCH IS KEPT: the platform's wait may still be pending, and
     // "already armed for that session" must stay true so no second wait is ever

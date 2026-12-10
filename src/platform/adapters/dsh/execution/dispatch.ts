@@ -75,6 +75,10 @@ import { extractResultBlock, writeResultSidecar } from "../../../../dispatch/com
 import { sessionSignalLedger } from "../../../../signal/session-signal-ledger.ts";
 import { SYNTHETIC_ANSWER_SIGNAL } from "../../../../signal/signal-constants.ts";
 import { createSubLogger } from "../../../../logger.ts";
+import { setBoundedMap } from "../../../collections.ts";
+
+const DEFAULT_MAX_RETAINED_TASKS = 500;
+const DEFAULT_MAX_CHILD_PARENT_ENTRIES = 2_000;
 
 // Re-exported for existing consumers/tests that import the run-result shape
 // from the dispatch module; the single declaration lives in agent-registrar.ts.
@@ -200,6 +204,10 @@ export interface DshDispatchAdapterOptions {
   directory?: string;
   /** Optional logger name override. */
   loggerName?: string;
+  /** Cap on retained terminal task records (default 500). */
+  maxRetainedTasks?: number;
+  /** Cap on retained child-session → parent-session edges (default 2000). */
+  maxChildParentEntries?: number;
 }
 
 // ── Internal registry ───────────────────────────────────────────────────────
@@ -284,10 +292,25 @@ export class DshDispatchAdapter implements IDispatchAdapter {
    * agent's session has ended still resolves.
    */
   private readonly childToParent = new Map<string, string>();
+  private readonly maxRetainedTasks: number;
+  private readonly maxChildParentEntries: number;
 
   constructor(private readonly opts: DshDispatchAdapterOptions) {
     this.log = createSubLogger(opts.loggerName ?? "dsh-dispatch");
     this.directory = opts.directory ?? process.cwd();
+    this.maxRetainedTasks = opts.maxRetainedTasks ?? DEFAULT_MAX_RETAINED_TASKS;
+    this.maxChildParentEntries = opts.maxChildParentEntries ?? DEFAULT_MAX_CHILD_PARENT_ENTRIES;
+  }
+
+  /** Bound terminal task records, evicting the oldest completed entries first. */
+  private pruneTasks(keepId?: string): void {
+    if (this.tasks.size <= this.maxRetainedTasks) return;
+    for (const [id, entry] of this.tasks) {
+      if (this.tasks.size <= this.maxRetainedTasks) break;
+      if (id === keepId) continue;
+      if (entry.task.status === "running") continue;
+      this.tasks.delete(id);
+    }
   }
 
   // ── Shared run lifecycle ─────────────────────────────────────────────────
@@ -389,7 +412,7 @@ export class DshDispatchAdapter implements IDispatchAdapter {
     // Record the dispatch-parent edge BEFORE any settlement can fire so the
     // chain is resolvable even if the run completes immediately (a subagent
     // that drives a graph run ends its turn at once).
-    this.childToParent.set(id, liveParentSessionId);
+    setBoundedMap(this.childToParent, id, liveParentSessionId, this.maxChildParentEntries);
     const task: DispatchTask = {
       id,
       sessionId: id,
@@ -412,6 +435,7 @@ export class DshDispatchAdapter implements IDispatchAdapter {
       doneResolve: done.resolve,
     };
     this.tasks.set(id, entry);
+    this.pruneTasks(id);
     // Fire-and-forget: translate the run's result into a task status when the
     // provider settles it. The registry's `done` is resolved separately by the
     // terminal-settle paths, so cancellation never hangs `getRoundResult`.

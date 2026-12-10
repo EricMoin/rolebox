@@ -300,6 +300,7 @@ describe("DSH turn recall", () => {
     f.active.set(SESSION, "role-a");
     seed({ title: "Focus notes", content: "记忆机制 focus tag content", tags: ["session-focus"] });
     seed({ title: "Session focus — abcdefgh", content: "记忆机制 title prefix content" });
+    seed({ title: "session focus — lowercase untagged", content: "记忆机制 lowercase title content" });
     seed({ title: "记忆机制", content: "记忆机制 durable content" });
     f.setSession(session(SESSION, root, [userMessage("记忆机制的关键点", 1)]));
 
@@ -308,6 +309,7 @@ describe("DSH turn recall", () => {
     expect(rendered).toContain("记忆机制 durable content");
     expect(rendered).not.toContain("focus tag content");
     expect(rendered).not.toContain("title prefix content");
+    expect(rendered).not.toContain("lowercase title content");
   });
 
   it("renders '' when the role sets recall: false", () => {

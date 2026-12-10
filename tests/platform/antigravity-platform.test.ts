@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { antigravityPlatformPaths } from "../../src/platform/paths.ts";
+import { antigravityAppDataDirs, antigravityPlatformPaths } from "../../src/platform/paths.ts";
 import {
   PLATFORM_REGISTRY,
   getPlatformDescriptor,
@@ -71,6 +71,18 @@ describe("antigravityPlatformPaths", () => {
     } finally {
       rmSync(second, { recursive: true, force: true });
     }
+  });
+});
+
+describe("antigravityAppDataDirs", () => {
+  it("derives product roots from a custom ANTIGRAVITY_CONFIG_DIR's parent and trims it", () => {
+    const root = join(agyConfigDir, "gemini-root");
+    process.env.ANTIGRAVITY_CONFIG_DIR = `  ${join(root, "config")}  `;
+    expect(antigravityAppDataDirs()).toEqual([
+      join(root, "antigravity"),
+      join(root, "antigravity-cli"),
+      join(root, "antigravity-ide"),
+    ]);
   });
 });
 

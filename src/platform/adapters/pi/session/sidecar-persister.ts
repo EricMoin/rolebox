@@ -29,6 +29,9 @@ import {
   unlinkSync,
 } from "node:fs";
 import { join, extname, basename } from "node:path";
+import { createSubLogger } from "../../../../logger.ts";
+
+const log = createSubLogger("pi-sidecar");
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -90,13 +93,18 @@ function ensureSidecarDirSync(): void {
 export async function appendEvent(
   sessionId: string,
   event: unknown,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await ensureSidecarDir();
     const line = JSON.stringify(event) + "\n";
     await appendFile(getSidecarPath(sessionId), line, "utf-8");
-  } catch {
-    // Best-effort persistence — logging is left to the caller.
+    return true;
+  } catch (error) {
+    log.warn("Failed to append Pi session sidecar event", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
   }
 }
 
@@ -115,15 +123,23 @@ export async function readSession(
     const raw = await readFile(filePath, "utf-8");
     const lines = raw.split("\n").filter((l) => l.trim().length > 0);
     const events: unknown[] = [];
+    let corrupt = 0;
     for (const line of lines) {
       try {
         events.push(JSON.parse(line));
       } catch {
-        // Corrupt line — skip and continue.
+        corrupt++;
       }
     }
+    if (corrupt > 0) {
+      log.warn("Skipped corrupt lines in Pi session sidecar", { sessionId, corrupt });
+    }
     return events;
-  } catch {
+  } catch (error) {
+    log.warn("Failed to read Pi session sidecar", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }
@@ -275,12 +291,17 @@ export function getSystemPromptPath(sessionId: string): string {
 export async function writeSystemPrompt(
   sessionId: string,
   text: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await ensureSidecarDir();
     await writeFile(getSystemPromptPath(sessionId), text, "utf-8");
-  } catch {
-    // Best-effort persistence — logging is left to the caller.
+    return true;
+  } catch (error) {
+    log.warn("Failed to persist Pi session system prompt", {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
   }
 }
 

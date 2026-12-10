@@ -32,12 +32,12 @@
  * (`hot-reload-service.ts:327-334`).
  *
  * ── Atomicity ──────────────────────────────────────────────────────────────
- * Discovery, re-resolution and agent sync run against LOCAL containers, so a
- * failure in any of them leaves the live state untouched. Every mutation after
- * that point is guarded by an in-memory rollback: if the swap or any post-swap
- * refresh throws, the previous roles, functions and open-role registry are
- * restored and the agent catalog is re-synced, so no partially-swapped state
- * is observable.
+ * Re-initialization, discovery and re-resolution run against LOCAL containers
+ * and a captured model-resolver snapshot. The agent sync and every post-swap
+ * mutation run inside one rollback boundary: if any of them throws (including
+ * a registrar sync failure), the previous roles, functions, open-role registry
+ * and model-resolver state are restored and the previous agent catalog is
+ * re-synced, so no partially-swapped state is observable.
  *
  * This module performs NO filesystem or git mutation — role configs, skills
  * and memory files are only ever read.
@@ -54,7 +54,11 @@ import {
 import { collectOpenRoles } from "../../../../resolver/open-roles.ts";
 import type { OpenRoleEntry } from "../../../../resolver/open-roles.ts";
 import { roleOpenRegistry } from "../../../../resolver/registry.ts";
-import { initModelResolver } from "../../../../resolver/model-resolver.ts";
+import {
+  initModelResolver,
+  restoreModelResolverSnapshot,
+  snapshotModelResolver,
+} from "../../../../resolver/model-resolver.ts";
 import { syncAllAgents } from "../../../../sync/agent-files.ts";
 import { invalidateAssetIndex } from "../../../../asset/asset-search.ts";
 import { applyProjectConfig } from "../../../../project-config.ts";
@@ -204,39 +208,46 @@ export class DshRoleboxReloader {
   private async performFullReload(): Promise<DshRoleboxReloadResult> {
     log.info("Role reload — full re-discovery and re-resolution");
 
-    // 1. Re-initialize the model resolver so edits to the platform config take
-    //    effect without a process restart (:302-304).
-    initModelResolver(this.directories.configDir, this.directories.platformId);
-
-    // 2. Re-discover roles from disk.
-    const newRoles = await discoverRoles(this.directories.roleboxDir);
-
-    // 3. Resolve into LOCAL containers — the shared resolvedRoles array and
-    //    roleFunctionsMap stay untouched until every fallible step succeeded
-    //    (:309-320).
-    const localRoleFunctionsMap = new Map<string, ResolvedFunction[]>();
-    const resolverCtx: ResolveContext = {
-      roleboxDir: this.directories.roleboxDir,
-      globalSkillsDir: this.directories.globalSkillsDir,
-      configDir: this.directories.configDir,
-      builtinDir: this.directories.builtinDir,
-      roleFunctionsMap: localRoleFunctionsMap,
-    };
-    const newResolvedRoles = await resolveAllRoles(newRoles, resolverCtx);
-
-    // 4. Sync the agent catalog against the SAME registrar instance (:323).
-    //    The registrar diffs the new definitions against its catalog, so
-    //    unchanged agents are left registered untouched.
-    await syncAllAgents(newResolvedRoles, this.registrar);
-
-    // Snapshot the pre-swap state so ANY throw from here on is rolled back.
+    // Snapshot the pre-reload state BEFORE any global or registrar mutation.
     const previousRoles = [...this.resolvedRoles];
     const previousFunctions = new Map(this.roleFunctionsMap);
     const previousOpenRegistry = new Map(roleOpenRegistry);
+    const previousModelResolver = snapshotModelResolver();
+    let agentsSyncAttempted = false;
+    let swapAttempted = false;
 
     try {
+      // 1. Re-initialize the model resolver so edits to the platform config take
+      //    effect without a process restart (:302-304). This mutates module
+      //    globals; the enclosing catch restores the snapshot on failure.
+      initModelResolver(this.directories.configDir, this.directories.platformId);
+
+      // 2. Re-discover roles from disk.
+      const newRoles = await discoverRoles(this.directories.roleboxDir);
+
+      // 3. Resolve into LOCAL containers — the shared resolvedRoles array and
+      //    roleFunctionsMap stay untouched until every fallible step succeeded
+      //    (:309-320).
+      const localRoleFunctionsMap = new Map<string, ResolvedFunction[]>();
+      const resolverCtx: ResolveContext = {
+        roleboxDir: this.directories.roleboxDir,
+        globalSkillsDir: this.directories.globalSkillsDir,
+        configDir: this.directories.configDir,
+        builtinDir: this.directories.builtinDir,
+        roleFunctionsMap: localRoleFunctionsMap,
+      };
+      const newResolvedRoles = await resolveAllRoles(newRoles, resolverCtx);
+
+      // 4. Sync the agent catalog against the SAME registrar instance (:323).
+      //    The registrar diffs the new definitions against its catalog, so
+      //    unchanged agents are left registered untouched. Strict mode makes a
+      //    mid-sync registrar failure throw into the rollback boundary.
+      agentsSyncAttempted = true;
+      await syncAllAgents(newResolvedRoles, this.registrar, { strict: true });
+
       // 5. Swap the resolved roles in place, keeping the array reference
       //    stable for every consumer that captured it (:326-328).
+      swapAttempted = true;
       this.resolvedRoles.length = 0;
       this.resolvedRoles.push(...newResolvedRoles);
 
@@ -270,9 +281,19 @@ export class DshRoleboxReloader {
       //    refresh the skill catalog. There is no dispatch service on dsh.
       this.refreshRoleSnapshotTools(this.resolvedRoles);
       this.refreshSkills();
+
+      const discovered = newRoles.size;
+      const resolved = newResolvedRoles.length;
+      const skipped = discovered - resolved;
+      log.info("Role reload complete", { discovered, resolved, skipped });
+      return { kind: "reloaded", discovered, resolved, skipped };
     } catch (err) {
-      // Roll the swap back so no partially-swapped state is observable.
-      this.restore(previousRoles, previousFunctions, previousOpenRegistry);
+      // Roll back every mutation made after the snapshot so no partially
+      // swapped state is observable.
+      restoreModelResolverSnapshot(previousModelResolver);
+      if (swapAttempted) {
+        this.restore(previousRoles, previousFunctions, previousOpenRegistry);
+      }
       // The role-snapshot generation might already have been rebuilt from the
       // NEW roles — its asset closure is captured at build time, so it must be
       // rebuilt again from the restored array to stay consistent. Best effort:
@@ -285,21 +306,17 @@ export class DshRoleboxReloader {
           error: rebuildErr instanceof Error ? rebuildErr.message : String(rebuildErr),
         });
       }
-      try {
-        await syncAllAgents(previousRoles, this.registrar);
-      } catch (rollbackErr) {
-        log.warn("agent catalog rollback failed", {
-          error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
-        });
+      if (agentsSyncAttempted) {
+        try {
+          await syncAllAgents(previousRoles, this.registrar, { strict: true });
+        } catch (rollbackErr) {
+          log.warn("agent catalog rollback failed", {
+            error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
+          });
+        }
       }
       throw err;
     }
-
-    const discovered = newRoles.size;
-    const resolved = newResolvedRoles.length;
-    const skipped = discovered - resolved;
-    log.info("Role reload complete", { discovered, resolved, skipped });
-    return { kind: "reloaded", discovered, resolved, skipped };
   }
 
   /** Restore the pre-swap in-memory state, in place. */

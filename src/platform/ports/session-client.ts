@@ -25,7 +25,16 @@ export interface ISessionClient {
   /** Get a single session by ID. */
   get(id: string, directory?: string): Promise<SessionInfo | null>;
 
-  /** Get messages for a session. */
+  /**
+   * Get messages for a session.
+   *
+   * `limit` is a **tail window**: when omitted or non-positive, return the
+   * whole transcript oldest-to-newest; otherwise return at most the most
+   * recent `limit` messages, still ordered oldest-to-newest inside that
+   * window. Callers that need the beginning of a conversation must read the
+   * full transcript or require a separate paging API rather than relying on a
+   * host-specific head window.
+   */
   messages(
     id: string,
     options?: { directory?: string; limit?: number },

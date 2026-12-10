@@ -604,9 +604,10 @@ describe("DshSessionAdapter", () => {
     const store = makeStore([makeBaseSession()]);
     const adapter = new DshSessionAdapter(store);
 
+    const all = await adapter.messages("s1");
     const messages = await adapter.messages("s1", { limit: 1 });
     expect(messages).toHaveLength(1);
-    expect(messages[0].info.id).toBe("m1");
+    expect(messages[0].info.id).toBe(all.at(-1)!.info.id);
   });
 
   it("todo() extracts todo/write events from the event log", async () => {

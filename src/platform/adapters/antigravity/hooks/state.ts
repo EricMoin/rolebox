@@ -10,17 +10,23 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { getDataDir } from "../../../../cli/paths.ts";
+import { roleboxDataDir } from "../../../paths.ts";
+import { createSubLogger } from "../../../../logger.ts";
+
+const log = createSubLogger("antigravity-state");
 
 export interface AntigravityWorkerGraphBinding {
   graphId: string;
@@ -130,7 +136,7 @@ interface PendingWorkerLaunchEntry {
 }
 
 function defaultStateDir(): string {
-  return join(getDataDir(), "antigravity", "sessions");
+  return join(roleboxDataDir(), "antigravity", "sessions");
 }
 
 function sha256Hex(value: string): string {
@@ -217,6 +223,76 @@ function writeAtomic(filePath: string, content: string): void {
   }
 }
 
+// ── Cross-process lock ────────────────────────────────────────────────────
+
+const LOCK_STALE_MS = 10_000;
+const LOCK_TIMEOUT_MS = 250;
+const LOCK_RETRY_SLEEP_MS = 5;
+
+function sleepSync(ms: number): void {
+  // A tiny synchronous backoff; lock critical sections are synchronous, so
+  // waiting only ever happens on another PROCESS and blocks no in-process lock.
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(signal, 0, 0, ms);
+}
+
+/**
+ * Run a synchronous read-modify-write critical section under a cross-process
+ * lock file (`<target>.lock`, created with `wx`). Bounded wait; a stale lock
+ * older than {@link LOCK_STALE_MS} is taken over. If the lock cannot be
+ * acquired before the budget expires the section still runs unlocked as a
+ * best-effort fallback, mirroring ActiveRoleStore's durability policy.
+ */
+function withStateFileLock<T>(targetPath: string, fn: () => T): T {
+  const lockPath = `${targetPath}.lock`;
+  let locked = false;
+  try {
+    mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        closeSync(fd);
+        locked = true;
+        break;
+      } catch (error) {
+        const code = typeof error === "object" && error !== null && "code" in error
+          ? (error as NodeJS.ErrnoException).code
+          : undefined;
+        if (code !== "EEXIST") {
+          log.debug("Antigravity state lock unavailable; proceeding unlocked", { code });
+          break;
+        }
+        try {
+          if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue; // Vanished between create and stat — retry immediately.
+        }
+        if (Date.now() >= deadline) {
+          log.warn("Antigravity state lock wait timed out; writing unlocked", { lockPath });
+          break;
+        }
+        sleepSync(LOCK_RETRY_SLEEP_MS);
+      }
+    }
+    return fn();
+  } finally {
+    if (locked) {
+      try {
+        unlinkSync(lockPath);
+      } catch (error) {
+        log.debug("Antigravity state lock release failed", {
+          lockPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+}
+
 export class AntigravitySessionStateStore {
   private readonly stateDir: string;
 
@@ -262,27 +338,41 @@ export class AntigravitySessionStateStore {
   write(state: AntigravitySessionState): void {
     if (!state.conversationId) return;
     const filePath = sessionFilePath(this.stateDir, state.conversationId);
+    withStateFileLock(filePath, () => this.writeUnlocked(state));
+  }
+
+  private writeUnlocked(state: AntigravitySessionState): void {
+    if (!state.conversationId) return;
+    const filePath = sessionFilePath(this.stateDir, state.conversationId);
     writeAtomic(filePath, `${JSON.stringify({ ...state, updatedAt: Date.now() }, null, 2)}\n`);
   }
 
+  /**
+   * Merge `patch` into the conversation's current state under the file lock.
+   * The read happens inside the locked section so two hook/MCP processes
+   * updating disjoint fields cannot overwrite each other with a stale read.
+   */
   update(
     conversationId: string,
     patch: Partial<Omit<AntigravitySessionState, "conversationId">>,
   ): AntigravitySessionState {
-    const existing = this.read(conversationId) ?? {
-      conversationId,
-      activeRoleId: null,
-      injectedRoleId: null,
-      updatedAt: Date.now(),
-    };
-    const next: AntigravitySessionState = {
-      ...existing,
-      ...patch,
-      conversationId,
-      updatedAt: Date.now(),
-    };
-    this.write(next);
-    return next;
+    const filePath = sessionFilePath(this.stateDir, conversationId);
+    return withStateFileLock(filePath, () => {
+      const existing = this.read(conversationId) ?? {
+        conversationId,
+        activeRoleId: null,
+        injectedRoleId: null,
+        updatedAt: Date.now(),
+      };
+      const next: AntigravitySessionState = {
+        ...existing,
+        ...patch,
+        conversationId,
+        updatedAt: Date.now(),
+      };
+      this.writeUnlocked(next);
+      return next;
+    });
   }
 
   delete(conversationId: string): boolean {
@@ -346,16 +436,18 @@ export class AntigravitySessionStateStore {
   ): void {
     if (!workspaceDir || !toolName || !conversationId) return;
     const filePath = pendingCallsFilePath(this.stateDir);
-    const active = this.readPendingCalls(filePath, now);
-    active.push({
-      toolName,
-      conversationId,
-      workspaceDir: normalizeWorkspaceKey(workspaceDir),
-      expiresAt: now + ttlMs,
+    withStateFileLock(filePath, () => {
+      const active = this.readPendingCalls(filePath, now);
+      active.push({
+        toolName,
+        conversationId,
+        workspaceDir: normalizeWorkspaceKey(workspaceDir),
+        expiresAt: now + ttlMs,
+      });
+      // Keep a bounded queue so stale/abandoned calls never grow unbounded.
+      const trimmed = active.slice(-64);
+      writeAtomic(filePath, `${JSON.stringify({ calls: trimmed }, null, 2)}\n`);
     });
-    // Keep a bounded queue so stale/abandoned calls never grow unbounded.
-    const trimmed = active.slice(-64);
-    writeAtomic(filePath, `${JSON.stringify({ calls: trimmed }, null, 2)}\n`);
   }
 
   /**
@@ -375,52 +467,54 @@ export class AntigravitySessionStateStore {
   ): string | null {
     if (!workspaceDir || !toolName) return null;
     const filePath = pendingCallsFilePath(this.stateDir);
-    if (!existsSync(filePath)) return null;
-    const active = this.readPendingCalls(filePath, now);
-    const normalizedWorkspace = normalizeWorkspaceKey(workspaceDir);
+    return withStateFileLock(filePath, () => {
+      if (!existsSync(filePath)) return null;
+      const active = this.readPendingCalls(filePath, now);
+      const normalizedWorkspace = normalizeWorkspaceKey(workspaceDir);
 
-    const exactIndices: number[] = [];
-    const anyIndices: number[] = [];
-    for (let i = 0; i < active.length; i++) {
-      const entry = active[i]!;
-      if (entry.toolName !== toolName) continue;
-      anyIndices.push(i);
-      if (entry.workspaceDir === normalizedWorkspace) {
-        exactIndices.push(i);
+      const exactIndices: number[] = [];
+      const anyIndices: number[] = [];
+      for (let i = 0; i < active.length; i++) {
+        const entry = active[i]!;
+        if (entry.toolName !== toolName) continue;
+        anyIndices.push(i);
+        if (entry.workspaceDir === normalizedWorkspace) {
+          exactIndices.push(i);
+        }
       }
-    }
 
-    const candidates = exactIndices.length > 0 ? exactIndices : anyIndices;
-    if (candidates.length === 0) {
+      const candidates = exactIndices.length > 0 ? exactIndices : anyIndices;
+      if (candidates.length === 0) {
+        if (active.length === 0) {
+          try {
+            unlinkSync(filePath);
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+        return null;
+      }
+
+      if (options.failClosedOnAmbiguous) {
+        const distinctConversations = new Set(candidates.map((idx) => active[idx]!.conversationId));
+        if (distinctConversations.size > 1) {
+          return null;
+        }
+      }
+
+      const matchIndex = candidates[0]!;
+      const [matched] = active.splice(matchIndex, 1);
       if (active.length === 0) {
         try {
           unlinkSync(filePath);
         } catch {
           // Best-effort cleanup.
         }
+      } else {
+        writeAtomic(filePath, `${JSON.stringify({ calls: active }, null, 2)}\n`);
       }
-      return null;
-    }
-
-    if (options.failClosedOnAmbiguous) {
-      const distinctConversations = new Set(candidates.map((idx) => active[idx]!.conversationId));
-      if (distinctConversations.size > 1) {
-        return null;
-      }
-    }
-
-    const matchIndex = candidates[0]!;
-    const [matched] = active.splice(matchIndex, 1);
-    if (active.length === 0) {
-      try {
-        unlinkSync(filePath);
-      } catch {
-        // Best-effort cleanup.
-      }
-    } else {
-      writeAtomic(filePath, `${JSON.stringify({ calls: active }, null, 2)}\n`);
-    }
-    return matched?.conversationId ?? null;
+      return matched?.conversationId ?? null;
+    });
   }
 
   /**
@@ -431,22 +525,24 @@ export class AntigravitySessionStateStore {
   clearPendingToolCall(conversationId: string, toolName: string, now = Date.now()): void {
     if (!conversationId || !toolName) return;
     const filePath = pendingCallsFilePath(this.stateDir);
-    if (!existsSync(filePath)) return;
-    const active = this.readPendingCalls(filePath, now);
-    const idx = active.findIndex(
-      (entry) => entry.conversationId === conversationId && entry.toolName === toolName,
-    );
-    if (idx === -1) return;
-    active.splice(idx, 1);
-    if (active.length === 0) {
-      try {
-        unlinkSync(filePath);
-      } catch {
-        // Best-effort cleanup.
+    withStateFileLock(filePath, () => {
+      if (!existsSync(filePath)) return;
+      const active = this.readPendingCalls(filePath, now);
+      const idx = active.findIndex(
+        (entry) => entry.conversationId === conversationId && entry.toolName === toolName,
+      );
+      if (idx === -1) return;
+      active.splice(idx, 1);
+      if (active.length === 0) {
+        try {
+          unlinkSync(filePath);
+        } catch {
+          // Best-effort cleanup.
+        }
+      } else {
+        writeAtomic(filePath, `${JSON.stringify({ calls: active }, null, 2)}\n`);
       }
-    } else {
-      writeAtomic(filePath, `${JSON.stringify({ calls: active }, null, 2)}\n`);
-    }
+    });
   }
 
   /**
@@ -482,25 +578,27 @@ export class AntigravitySessionStateStore {
     if (!token) return false;
     const filePath = workerLaunchFilePath(this.stateDir, token);
     if (!existsSync(filePath)) return false;
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
-      const record = parsed as Record<string, unknown>;
-      if (
-        record.token !== token ||
-        typeof record.roleId !== "string" ||
-        typeof record.workspaceDir !== "string" ||
-        typeof record.expiresAt !== "number" ||
-        record.expiresAt < now
-      ) {
+    return withStateFileLock(filePath, () => {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+        const record = parsed as Record<string, unknown>;
+        if (
+          record.token !== token ||
+          typeof record.roleId !== "string" ||
+          typeof record.workspaceDir !== "string" ||
+          typeof record.expiresAt !== "number" ||
+          record.expiresAt < now
+        ) {
+          return false;
+        }
+        if (typeof record.dispatchedAt === "number") return true;
+        writeAtomic(filePath, `${JSON.stringify({ ...record, dispatchedAt: now }, null, 2)}\n`);
+        return true;
+      } catch {
         return false;
       }
-      if (typeof record.dispatchedAt === "number") return true;
-      writeAtomic(filePath, `${JSON.stringify({ ...record, dispatchedAt: now }, null, 2)}\n`);
-      return true;
-    } catch {
-      return false;
-    }
+    });
   }
 
   /** Inspect the current lifecycle state of a worker launch token (pruning expired files). */
@@ -553,45 +651,46 @@ export class AntigravitySessionStateStore {
     if (!token) return { kind: "absent" };
     const filePath = workerLaunchFilePath(this.stateDir, token);
     if (!existsSync(filePath)) return { kind: "absent" };
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
+    return withStateFileLock(filePath, () => {
       try {
-        unlinkSync(filePath);
-      } catch {
-        // Best-effort single-use cleanup.
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        return { kind: "absent" };
-      }
-      const record = parsed as Record<string, unknown>;
-      if (
-        record.token !== token ||
-        typeof record.roleId !== "string" ||
-        typeof record.workspaceDir !== "string" ||
-        typeof record.expiresAt !== "number"
-      ) {
-        return { kind: "absent" };
-      }
-      const workerGraph = parseWorkerGraphBinding(record.workerGraph);
-      if (record.expiresAt < now) {
+        const parsed: unknown = JSON.parse(readFileSync(filePath, "utf-8"));
+        try {
+          unlinkSync(filePath);
+        } catch {
+          // Best-effort single-use cleanup.
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          return { kind: "absent" } as const;
+        }
+        const record = parsed as Record<string, unknown>;
+        if (
+          record.token !== token ||
+          typeof record.roleId !== "string" ||
+          typeof record.workspaceDir !== "string" ||
+          typeof record.expiresAt !== "number"
+        ) {
+          return { kind: "absent" } as const;
+        }
+        const workerGraph = parseWorkerGraphBinding(record.workerGraph);
+        if (record.expiresAt < now) {
+          return {
+            kind: "expired",
+            roleId: record.roleId,
+            workspaceDir: record.workspaceDir,
+            ...(workerGraph ? { workerGraph } : {}),
+          } as const;
+        }
         return {
-          kind: "expired",
+          kind: "matched",
           roleId: record.roleId,
           workspaceDir: record.workspaceDir,
           ...(workerGraph ? { workerGraph } : {}),
-        };
+        } as const;
+      } catch {
+        return { kind: "absent" } as const;
       }
-      return {
-        kind: "matched",
-        roleId: record.roleId,
-        workspaceDir: record.workspaceDir,
-        ...(workerGraph ? { workerGraph } : {}),
-      };
-    } catch {
-      return { kind: "absent" };
-    }
+    });
   }
-
   /** Validate and consume a pending worker-launch token from a child lifecycle hook. */
   consumeWorkerLaunch(
     token: string,

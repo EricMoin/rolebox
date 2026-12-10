@@ -137,6 +137,7 @@ import {
   type DshWebRouteLike,
   type DshWebServerRouteRegistrar,
 } from "./web-role-switch-route.ts";
+import { errorBody, sendJson } from "./web-route-http.ts";
 
 /** Route prefix registered on the dsh host web server, under the shared `/rolebox` prefix. */
 export const ROLEBOX_LOGS_ROUTE_PREFIX = `${ROLE_SWITCH_ROUTE_PREFIX}/logs`;
@@ -446,32 +447,3 @@ export function parseLogsRouteQuery(
  * deliberately the SAME constant the view layer uses.
  */
 export const DEFAULT_LOGS_ROUTE_LIMIT = DEFAULT_LOG_VIEW_LIMIT;
-
-// ── Serialization helpers ────────────────────────────────────────────────────
-
-/** Stable error body for every non-2xx response. */
-function errorBody(message: string): RoleboxLogsErrorBody {
-  return { ok: false, error: message };
-}
-
-/**
- * Send a JSON response with the proper Content-Type and length.
- *
- * `noStore` is set for the view answer: it is a poll of files other processes
- * are appending to, so a cached copy is stale by definition and an intermediary
- * holding one would make the cursor walk backwards.
- */
-function sendJson(
-  res: ServerResponse,
-  status: number,
-  body: unknown,
-  options: { noStore?: boolean } = {},
-): void {
-  const text = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(text),
-    ...(options.noStore === true ? { "Cache-Control": "no-store" } : {}),
-  });
-  res.end(text);
-}
