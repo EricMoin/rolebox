@@ -633,31 +633,21 @@ describe("join feeders — a loop continuation edge is a routing edge, not a fee
     expect(REFUSAL_CODE).toBe(issues[0]?.code);
   });
 
-  it("refuses a GRAMMAR-LEGAL declaration whose join can never be satisfied", () => {
-    // THE REFUSAL IS REACHABLE, through `compileGraph` itself and on a body the
-    // grammar accepts: a loop group covers the cycle, the group's continuation
-    // edge stays inside it, and the join still waits for a node that can only
-    // run afterwards. Both the node that waits and the feeder it can never
-    // receive are named.
+  it("refuses the old deadlocking declaration at the loop-topology layer and keeps its satisfiable twin compiling", () => {
+    // The deadlocking witness's x -> y -> x cycle uses no edge carrying the
+    // group's continuation outcome "again", so GE-01 now refuses it before
+    // join satisfiability is evaluated: its max_traversals could never bound
+    // that cycle. The join-level rule itself is covered above on the synthetic
+    // compiled body via `unsatisfiableJoinsOf`.
     const refused = compileGraph(deadlockingJoinDeclaration());
     expect(refused.ok).toBe(false);
     if (refused.ok) throw new Error("the deadlocking declaration compiled");
     expect(refused.errors.map((entry) => entry.code)).toEqual([
-      "unsatisfiable-join",
-      "unsatisfiable-join",
+      "loop-cycle-without-continuation",
     ]);
-    expect(refused.errors.map((entry) => entry.path)).toEqual([
-      "nodes.x.inputs",
-      "nodes.y.inputs",
-    ]);
-    expect(refused.errors[0]?.message).toContain('"x"');
-    expect(refused.errors[0]?.message).toContain('"y"');
-    expect(refused.errors[0]?.message).toContain("can never be satisfied");
-    expect(REFUSAL_CODE).toBe(refused.errors[0]?.code);
 
-    // The refusal is about SATISFIABILITY, not about the shape: moving the
-    // continuation outcome onto the back-edge makes `y` a routing edge into
-    // `x` instead of a feeder of it, and the declaration compiles.
+    // Moving the continuation outcome onto the back-edge makes the cycle sound
+    // and the declaration compiles.
     const twin = compileGraph(satisfiableJoinTwinDeclaration());
     expect(twin.ok).toBe(true);
     if (!twin.ok) throw new Error("the satisfiable twin was refused");

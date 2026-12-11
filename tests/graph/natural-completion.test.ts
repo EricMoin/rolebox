@@ -995,15 +995,14 @@ async function withGatedLedger<T>(
 }
 
 /**
- * The acceptance core promises that a repeated identical submission answers
- * with the SAME PERSISTED decision. A completion fact is re-validated outside
- * the transaction like any submission, so its gates get a second answer — and
- * that answer must never overturn the receipt: a persisted rejection cannot
- * become an acceptance (no event, no advance, and the content-addressed key can
- * never be re-decided) and a persisted acceptance cannot become a rejection.
+ * A completion fact is re-validated outside the transaction like any
+ * submission, and a repeated identical delivery answers with the persisted
+ * receipt. A REJECTED receipt is open until an accepted event exists: a later
+ * passing re-validation of the identical content supersedes it (GE-04), after
+ * which the accepted decision stays idempotent and cannot become a rejection.
  */
-describe("settleNatural — a replay answers with the persisted decision", () => {
-  it("keeps answering the persisted rejection when the gate passes only later", async () => {
+describe("settleNatural — rejected receipts are open until accepted; accepted receipts are final", () => {
+  it("lets a passing natural re-validation supersede a rejection of the same content", async () => {
     await withGatedLedger(
       "natural-replay-rejected-",
       async ({ declared, ledger, requests, build }) => {
@@ -1017,48 +1016,42 @@ describe("settleNatural — a replay answers with the persisted decision", () =>
         const first = failing.settleNatural(delivery(), NOW + 1);
         expect(first.kind).toBe("rejected");
         if (first.kind !== "rejected") return;
+        expect(first.replayed).toBe(false);
         const stateAfterRejection = JSON.stringify(
           ledger.readGraphState(declared.graphId),
         );
         expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(0);
 
-        // The gate passes now, but the receipt already decided this
-        // content-addressed key: the persisted rejection governs every repeat.
-        const passing = build(gatedRegistry({ kind: "pass" }));
-        const second = passing.settleNatural(delivery(), NOW + 2);
-        expect(second.kind).toBe("rejected");
-        if (second.kind !== "rejected") return;
-        expect(second.decision.kind).toBe("rejected");
-        expect(second.receipt).toEqual(first.receipt);
-        expect(second.receipt.decision).toBe("rejected");
-        // The gate DID answer pass this time; the requirements are this
-        // delivery's re-evaluation evidence, and the receipt is the answer.
-        expect(second.decision.requirements).toMatchObject([
-          {
-            requirement: { id: GATE_ID, version: GATE_VERSION },
-            outcome: { kind: "pass" },
-          },
-        ]);
-
-        const third = passing.settleNatural(delivery(), NOW + 3);
-        expect(third.kind).toBe("rejected");
+        // Still failing: identical content replays the persisted rejection.
+        const replayedRejection = failing.settleNatural(delivery(), NOW + 2);
+        expect(replayedRejection.kind).toBe("rejected");
+        if (replayedRejection.kind !== "rejected") return;
+        expect(replayedRejection.replayed).toBe(true);
+        expect(replayedRejection.receipt).toEqual(first.receipt);
         expect(JSON.stringify(ledger.readGraphState(declared.graphId))).toBe(
           stateAfterRejection,
         );
-        expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(0);
+
+        // The gate passes now: the SAME content re-validates and commits,
+        // superseding the rejected receipt because no accepted event existed.
+        const passing = build(gatedRegistry({ kind: "pass" }));
+        const accepted = passing.settleNatural(delivery(), NOW + 3);
+        expect(accepted.kind).toBe("accepted");
+        if (accepted.kind !== "accepted") return;
+        expect(accepted.replayed).toBe(false);
+        expect(accepted.receipt.decision).toBe("accepted");
+        expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(1);
         const state = passing.state();
         expect(state === undefined ? undefined : nodeOf(state, "work").status).toBe(
-          "dispatched",
+          "settled",
         );
 
-        // A DIFFERENT logical submission (the worker's own claim) has its own
-        // key, so the persisted rejection never wedges the attempt.
-        expect(
-          passing.submit(
-            { nodeId: "work", outcomeId: "done", credential: credentialOf(requests, "work#1") },
-            NOW + 4,
-          ).kind,
-        ).toBe("accepted");
+        // Accepted is final: identical re-delivery replays it.
+        const replay = passing.settleNatural(delivery(), NOW + 4);
+        expect(replay.kind).toBe("accepted");
+        if (replay.kind !== "accepted") return;
+        expect(replay.replayed).toBe(true);
+        expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(1);
       },
     );
   });

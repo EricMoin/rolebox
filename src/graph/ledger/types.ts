@@ -20,9 +20,11 @@ export const LEDGER_FORMAT_VERSION = 9;
  * The triple `(graphId, attemptId, submissionId)` is the submission's stable
  * idempotency key. `proposalDigest` is the digest of the normalized proposal
  * as the protocol computed it; a repeated key with the SAME digest is a replay,
- * with a DIFFERENT digest a conflict. `decision` is terminal for the
- * submission: a rejected proposal writes its receipt but does not enter the
- * accepted-event stream and does not settle the attempt.
+ * with a DIFFERENT digest a conflict. A rejected decision writes a receipt but
+ * does not enter the accepted-event stream and does not settle the attempt; it
+ * remains OPEN until an accepted event exists, so a later passing decision for
+ * the same key/digest may supersede it. Once accepted, the receipt is final:
+ * the accepted decision is replayed idempotently and never overturned.
  */
 export interface ReceiptRecord {
   readonly graphId: string;

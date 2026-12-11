@@ -389,7 +389,7 @@ function overlappingGroupsDeclaration(maxInnerTraversals: number): GraphDeclarat
         id: "a-outer",
         nodes: ["work", "review"],
         max_traversals: 3,
-        continuation_outcome: "redo",
+        continuation_outcome: "revise",
         exit_outcome: "approve",
       },
       {
@@ -954,21 +954,19 @@ describe("shared loop groups carry the round's binding (R4)", () => {
 
 // ── Overlapping loop groups ─────────────────────────────────────────────────
 
-describe("overlapping loop groups advance the group that declares the continuation (R4)", () => {
+describe("overlapping loop groups advance every group declaring the continuation and bind inputs per round (R4)", () => {
   it("binds every round to its own producer and blocks the round whose outcome the input does not pin", async () => {
     await withHarness(overlappingGroupsDeclaration(5), (harness) => {
       harness.runtime.start(NOW);
 
-      // Only work is an entry: the back edge review -> work is b-inner's
+      // Only work is an entry: the back edge review -> work is the shared
       // continuation, so it does not make work a target.
       const opened = accept(harness, "work", "done", "work#1", NOW + 1, { report: "W1" });
       expect(attemptIds(opened.dispatched)).toEqual(["review#2"]);
       expect(boundRefs(nodeOf(opened.state, "review"))).toEqual(["work@work#1"]);
 
       const revised = accept(harness, "review", "revise", "review#2", NOW + 2, {});
-      // "revise" is b-inner's continuation, and a-outer is declared FIRST.
-      expect(revised.state.loopTraversals["b-inner"]).toBe(1);
-      expect(revised.state.loopTraversals["a-outer"]).toBeUndefined();
+      expect(revised.state.loopTraversals).toEqual({ "a-outer": 1, "b-inner": 1 });
       expect(attemptIds(revised.dispatched)).toEqual(["work#3"]);
 
       const second = accept(harness, "work", "done", "work#3", NOW + 3, { report: "W2" });
@@ -977,18 +975,18 @@ describe("overlapping loop groups advance the group that declares the continuati
       expect(boundRefs(rebound)).toEqual(["work@work#3"]);
       expect(boundPayloads(rebound)).toEqual([{ kind: "value", value: { report: "W2" } }]);
       expect(deliveredTo(harness, "review#4")?.inputs).toEqual(rebound.inputs);
-      expect(second.state.loopTraversals["a-outer"]).toBeUndefined();
 
       const revisedAgain = accept(harness, "review", "revise", "review#4", NOW + 4, {});
       expect(attemptIds(revisedAgain.dispatched)).toEqual(["work#5"]);
-      expect(revisedAgain.state.loopTraversals["b-inner"]).toBe(2);
+      expect(revisedAgain.state.loopTraversals).toEqual({ "a-outer": 2, "b-inner": 2 });
 
-      // a-outer's own continuation, emitted by work: the round moves a-outer's
-      // counter, and the consumer's declared input pins work/DONE while work#5
-      // settled on REDO — so the consumer is BLOCKED BY NAME, never started
-      // against an outcome its producer did not produce.
+      // work's non-continuation outcome re-enters review, but the consumer's
+      // declared input pins work/DONE while work#5 settled on REDO — so the
+      // consumer is BLOCKED BY NAME, never started against an outcome its
+      // producer did not produce, and no traversal counter moves for a
+      // non-cycle outcome.
       const redone = accept(harness, "work", "redo", "work#5", NOW + 5, { report: "W3" });
-      expect(redone.state.loopTraversals).toEqual({ "a-outer": 1, "b-inner": 2 });
+      expect(redone.state.loopTraversals).toEqual({ "a-outer": 2, "b-inner": 2 });
       expect(attemptIds(redone.dispatched)).toEqual([]);
       expect(nodeOf(redone.state, "review")).toMatchObject({
         status: "settled",

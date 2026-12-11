@@ -212,11 +212,17 @@ export type OutcomeSubmissionResult =
      */
     readonly progress?: readonly ProgressReport[];
   }
-  /** A gate failed: the receipt records the rejection, the attempt stays open. */
+  /**
+   * A gate failed: the receipt records the rejection, the attempt stays open.
+   * `replayed` distinguishes the first rejection from a repeated submission of
+   * the same content that returned the persisted rejected receipt without
+   * writing anything.
+   */
   | {
     readonly kind: "rejected";
     readonly decision: RejectedDecision;
     readonly receipt: ReceiptRecord;
+    readonly replayed: boolean;
   }
   /** A conflict or a settlement: this submission's decision was not committed. */
   | {
@@ -245,10 +251,10 @@ export type OutcomeNaturalSettlementResult =
   }
   /**
    * The natural completion settled the attempt through the shared transaction.
-   * Like a submission's replay, a repeated delivery answers with the PERSISTED
-   * receipt's decision: the completion fact's gates are re-evaluated for the
-   * record, but they can neither overturn a persisted rejection into an
-   * acceptance nor a persisted acceptance into a rejection.
+   * Like a submission's replay, an identical repeated delivery of an ACCEPTED
+   * decision answers with the persisted receipt; a previously rejected receipt
+   * may be superseded by a later passing evaluation of the same content while
+   * no accepted event exists, while a persisted acceptance is never overturned.
    */
   | {
     readonly kind: "accepted";
@@ -271,6 +277,7 @@ export type OutcomeNaturalSettlementResult =
     readonly completion: NaturalCompletionSettlement;
     readonly decision: RejectedDecision;
     readonly receipt: ReceiptRecord;
+    readonly replayed: boolean;
   }
   /**
    * The attempt was already settled by a DIFFERENT logical submission (the
@@ -306,10 +313,11 @@ export type OutcomeHostDerivedSettlementResult =
   }
   /**
    * The host-derived completion settled the attempt through the shared
-   * transaction. Like a submission's replay, a repeated delivery answers with
-   * the PERSISTED receipt's decision: the declaration's gates are re-evaluated
-   * for the record, but they can neither overturn a persisted rejection into an
-   * acceptance nor a persisted acceptance into a rejection.
+   * transaction. Like a submission's replay, an identical repeated delivery of
+   * an ACCEPTED decision answers with the persisted receipt; a previously
+   * rejected receipt may be superseded by a later passing evaluation of the
+   * same content while no accepted event exists, while a persisted acceptance
+   * is never overturned.
    */
   | {
     readonly kind: "accepted";
@@ -332,6 +340,7 @@ export type OutcomeHostDerivedSettlementResult =
     readonly completion: HostDerivedSettlement;
     readonly decision: RejectedDecision;
     readonly receipt: ReceiptRecord;
+    readonly replayed: boolean;
   }
   /**
    * The attempt was already settled by a DIFFERENT logical submission (the

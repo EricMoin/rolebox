@@ -100,10 +100,11 @@ export interface SubmitOutcomeDiagnostic {
  * LEDGER committed. The answer is therefore a UNION OF TWO ARMS, and which arm
  * it is IS the fact:
  *
- * - {@link GraphSubmitOutcomeCommittedResult} — a decision was COMMITTED (an
- *   accepted or rejected submission): `decision`, `verdict`, the attempt and
- *   submission identities and the gates' own `requirements` are all PRESENT,
- *   and `stop` (an accepted outcome that ended the run) may be;
+ * - {@link GraphSubmitOutcomeCommittedResult} — a decision was COMMITTED or
+ *   REPLAYED (an accepted or rejected submission): `decision`, `verdict`, the
+ *   attempt and submission identities and the gates' own `requirements` are all
+ *   PRESENT, and `stop` (an accepted outcome that ended the run) may be; a
+ *   replayed rejection also carries a stable `replayed-decision` diagnostic;
  * - {@link GraphSubmitOutcomeUnwrittenResult} — NOTHING was written: a proposal
  *   refused before any decision, or a not-committed verdict the ledger refused
  *   to settle. `refusals` is NON-EMPTY (there is always a reason to repair or a
@@ -202,7 +203,8 @@ export type SubmitOutcomeRefusals = readonly [
 ];
 
 /**
- * The answer to a submission whose decision was COMMITTED.
+ * The answer to a submission whose decision was COMMITTED, or REPLAYED from the
+ * durable receipt.
  *
  * Every committed fact is REQUIRED: the attempt and submission the runtime
  * derived, the decision, the ledger's verdict and the gates' own answers. The
@@ -221,9 +223,10 @@ export interface GraphSubmitOutcomeCommittedResult extends GraphSubmitOutcomeAns
   /** The committed decision's gates, each with the exact identity it was run under. */
   readonly requirements: readonly SubmitRequirementOutcome[];
   /**
-   * ALWAYS EMPTY HERE: nothing was refused, so there is nothing to repair. The
-   * union is what makes "a decision with a non-empty refusal list" and "no
-   * decision with an empty one" the same unrepresentable state.
+   * Empty for a fresh committed decision and for an accepted replay: nothing
+   * was refused. A REPLAYED REJECTION carries one stable `replayed-decision`
+   * diagnostic so the model can tell the persisted rejection from a fresh
+   * evaluation (and this call wrote nothing).
    */
   readonly refusals: readonly SubmitOutcomeDiagnostic[];
   /** The graph phase after an accepted decision. */
@@ -977,13 +980,31 @@ function renderResult(
     };
   }
   if (result.kind === "rejected") {
+    // A REPLAYED REJECTION IS NOT A COMMIT. The persisted receipt already held
+    // `rejected`, so this call wrote nothing; rendering "committed" hid that
+    // replay behind a fresh-looking requirements list. Carry the ledger verdict
+    // and emit a stable `replayed-decision` diagnostic naming the durable
+    // decision slot this call replayed.
     return {
       ...base,
       ...identity,
       decision: "rejected",
-      verdict: "committed",
+      verdict: result.replayed ? "replayed" : "committed",
       requirements,
-      refusals: [],
+      refusals: result.replayed
+        ? [
+          {
+            code: "replayed-decision",
+            path: "$.decision",
+            message:
+              "graph_submit_outcome: the durable receipt already records decision " +
+              "\"rejected\" for this attempt and submission; this call replayed that " +
+              "persisted decision and wrote nothing. The requirements above are this " +
+              "call's fresh evaluation evidence, not a newly committed rejection — " +
+              "repair the failing gate or proposal before resubmitting",
+          },
+        ]
+        : [],
     };
   }
   return {

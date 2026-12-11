@@ -40,7 +40,7 @@ import {
   type DatabaseDriver,
 } from "../../src/memory/db-driver.ts";
 import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3.ts";
-import type { CompiledPlan } from "../../src/graph/compiler/plan.ts";
+import { createCompiledPlan, type CompiledPlan } from "../../src/graph/compiler/plan.ts";
 import { buildDeclaredOutcomeGraph } from "../../src/graph/tools/declare-graph.ts";
 import {
   SqliteAcceptanceLedger,
@@ -151,15 +151,9 @@ function loopDeclaration(maxTraversals: number): GraphDeclarationV3 {
 
 
 /**
- * A node that belongs to TWO declared loop groups, the earlier one (by id)
- * declaring a DIFFERENT continuation outcome.
- *
- * "review" emits the "revise" continuation of `b-inner`, but it is also a
- * member of `a-outer` — which the plan sorts first. Selecting "the first group
- * that contains review" therefore finds a group "revise" is not the
- * continuation of, and `b-inner`'s cap would never advance: the loop would run
- * unbounded. The compiler admits this shape (membership in two loop groups and
- * two distinct continuation outcomes are both legal).
+ * Two loop groups over the same two nodes with DIFFERENT continuation
+ * outcomes: the unsound overlap shape GE-01 refuses at compile time (each
+ * group's in-group non-continuation subgraph still contains a cycle).
  */
 function overlappingLoopDeclaration(maxInnerTraversals: number): GraphDeclarationV3 {
   return {
@@ -436,6 +430,64 @@ function joinCycleDeclaration(): GraphDeclarationV3 {
   };
 }
 
+/**
+ * Build the plan a declaration describes WITHOUT running the plan inspector.
+ * Used only by fixtures whose runtime property (join arming on a cyclic
+ * candidate dependency) predates a compile-time topology rule that now refuses
+ * the declaration; the legacy plan still exercises the runtime path directly.
+ */
+function planWithoutInspector(declaration: GraphDeclarationV3): CompiledPlan {
+  const nodes = [...declaration.nodes]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map((node) => ({
+      id: node.id,
+      agent: node.agent,
+      prompt: node.prompt,
+      outcomes: [...node.outcomes]
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((outcome) => ({ id: outcome.id, acceptance: [] as { validator: string; version?: number }[] })),
+      ...(node.join === undefined ? {} : { join: node.join }),
+    }));
+  const edges = [...declaration.edges]
+    .map((edge) => ({ from: edge.from, to: edge.to, outcome: edge.outcome }))
+    .sort((a, b) =>
+      a.from < b.from ? -1 : a.from > b.from ? 1
+        : a.to < b.to ? -1 : a.to > b.to ? 1
+          : a.outcome < b.outcome ? -1 : a.outcome > b.outcome ? 1 : 0);
+  const loopGroups = [...(declaration.loop_groups ?? [])]
+    .map((group) => ({
+      id: group.id,
+      nodes: [...group.nodes].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      maxTraversals: group.max_traversals,
+      continuationOutcome: group.continuation_outcome,
+      exitOutcome: group.exit_outcome,
+    }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const terminalOutcomes = nodes
+    .flatMap((node) =>
+      node.outcomes
+        .filter((outcome) => !edges.some((edge) => edge.from === node.id && edge.outcome === outcome.id))
+        .map((outcome) => ({ nodeId: node.id, outcome: outcome.id })),
+    )
+    .sort((a, b) =>
+      a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1
+        : a.outcome < b.outcome ? -1 : a.outcome > b.outcome ? 1 : 0);
+  return createCompiledPlan({
+    graphId: declaration.name,
+    declarationVersion: 3,
+    nodes,
+    edges,
+    loopGroups,
+    contractSnapshots: {},
+    contractIdentities: {},
+    completionPolicySnapshots: {},
+    completionPolicyIdentities: {},
+    completionAuthorizations: [],
+    terminalOutcomes,
+    executability: { kind: "executable" },
+  });
+}
+
 /** work's only outcome is gated by a validator the tests implement. */
 const GATED: GraphDeclarationV3 = {
   version: 3,
@@ -504,18 +556,22 @@ async function withHarness<T>(
     }[];
     readonly protocols?: ExecutionProtocolRegistry;
     readonly mintCredential?: AttemptCredentialSource;
+    /** Pre-built plan for runtime fixtures that bypass the compile-time topology gate. */
+    readonly plan?: CompiledPlan;
   } = {},
 ): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "outcome-runtime-"));
   let ledger: SqliteAcceptanceLedger | undefined;
   try {
     ledger = await SqliteAcceptanceLedger.create(dir);
-    const declared = buildDeclaredOutcomeGraph({
-      declaration,
-      ...(options.supportedValidators === undefined
-        ? {}
-        : { supportedValidators: [...options.supportedValidators] }),
-    });
+    const declared = options.plan === undefined
+      ? buildDeclaredOutcomeGraph({
+        declaration,
+        ...(options.supportedValidators === undefined
+          ? {}
+          : { supportedValidators: [...options.supportedValidators] }),
+      })
+      : { plan: options.plan, graphId: options.plan.graphId };
     const requests: OutcomeDispatchRequest[] = [];
     const runtime = new OutcomeGraphRuntime({
       plan: declared.plan,
@@ -1019,6 +1075,7 @@ describe("OutcomeGraphRuntime — refusals leave the graph exactly where it was"
         );
         expect(again.kind).toBe("rejected");
         if (again.kind !== "rejected") return;
+        expect(again.replayed).toBe(true);
         expect(again.receipt).toEqual(result.receipt);
         expect(await countTable(dir, "ledger_receipts")).toBe(1);
       },
@@ -1050,10 +1107,12 @@ describe("OutcomeGraphRuntime — refusals leave the graph exactly where it was"
     );
   });
 
-  it("answers a repeated submission with the persisted rejection when the gate passes later", async () => {
-    // Two runtimes over ONE ledger: the gate's answer changes between two
-    // submissions of the SAME content, which is the only way to reach a replay
-    // whose re-evaluation disagrees with the receipt the ledger already holds.
+  it("lets a passing re-evaluation supersede a rejection while no accepted event exists", async () => {
+    // Two runtimes over ONE ledger: a rejected gate is recorded first, then the
+    // same content is resubmitted while the gate still fails (a replay), and
+    // finally the external gate is repaired and the SAME content is resubmitted
+    // again. The acceptance must supersede the stale rejection; once accepted,
+    // later identical submissions stay idempotent replays.
     const dir = mkdtempSync(join(tmpdir(), "outcome-runtime-replay-decision-"));
     const ledger = await SqliteAcceptanceLedger.create(dir);
     try {
@@ -1086,31 +1145,48 @@ describe("OutcomeGraphRuntime — refusals leave the graph exactly where it was"
       const first = failing.submit(proposal(), NOW + 1);
       expect(first.kind).toBe("rejected");
       if (first.kind !== "rejected") return;
+      expect(first.replayed).toBe(false);
       const stateAfterRejection = JSON.stringify(
         ledger.readGraphState(declared.graphId),
       );
 
-      // The gate passes now, but the submission key was already decided: the
-      // SAME persisted rejection is the answer, not a fresh acceptance.
-      const passing = build(gatedRegistry({ kind: "pass" }));
-      const second = passing.submit(proposal(), NOW + 2);
-      expect(second.kind).toBe("rejected");
-      if (second.kind !== "rejected") return;
-      expect(second.decision.kind).toBe("rejected");
-      expect(second.receipt).toEqual(first.receipt);
-      expect(second.receipt.decision).toBe("rejected");
+      // The gate still fails: identical content replays the persisted rejection.
+      const rejectedReplay = failing.submit(proposal(), NOW + 2);
+      expect(rejectedReplay.kind).toBe("rejected");
+      if (rejectedReplay.kind !== "rejected") return;
+      expect(rejectedReplay.replayed).toBe(true);
+      expect(rejectedReplay.receipt).toEqual(first.receipt);
       expect(JSON.stringify(ledger.readGraphState(declared.graphId))).toBe(
         stateAfterRejection,
       );
       expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(0);
 
-      // A DIFFERENT submission — the worker repaired the input, so its content
-      // address is new — settles the attempt the rejection left open.
-      const repaired = passing.submit({ ...proposal(), data: { attempt: 2 } }, NOW + 3);
-      expect(repaired.kind).toBe("accepted");
-      if (repaired.kind === "accepted") {
-        expect(nodeOf(repaired.state, "work").status).toBe("settled");
-      }
+      // The external condition is repaired: the IDENTICAL proposal is
+      // re-evaluated and commits, superseding the rejected receipt.
+      const passing = build(gatedRegistry({ kind: "pass" }));
+      const accepted = passing.submit(proposal(), NOW + 3);
+      expect(accepted.kind).toBe("accepted");
+      if (accepted.kind !== "accepted") return;
+      expect(accepted.replayed).toBe(false);
+      expect(accepted.receipt.decision).toBe("accepted");
+      expect(accepted.receipt.submissionId).toBe(first.receipt.submissionId);
+      const receipt = ledger.lookupReceipt({
+        graphId: declared.graphId,
+        attemptId: "work#1",
+        submissionId: first.receipt.submissionId,
+      });
+      expect(receipt?.decision).toBe("accepted");
+      expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(1);
+      expect(nodeOf(accepted.state, "work").status).toBe("settled");
+
+      // Accepted is final: an identical resubmission replays the acceptance,
+      // even if the gate's answer changes later.
+      const replayed = build(gatedRegistry({ kind: "fail", reason: "late regression" }))
+        .submit(proposal(), NOW + 4);
+      expect(replayed.kind).toBe("accepted");
+      if (replayed.kind !== "accepted") return;
+      expect(replayed.replayed).toBe(true);
+      expect(ledger.acceptedEvents(declared.graphId)).toHaveLength(1);
     } finally {
       ledger.close();
       removeTempTree(dir);
@@ -1396,82 +1472,14 @@ describe("OutcomeGraphRuntime — loop continuation and its hard cap", () => {
     );
   });
 
-  it("enforces the cap of a continuation whose node also belongs to an earlier-declared loop group", async () => {
-    // The compiled plan sorts loop groups by id, so a positional "first group
-    // containing the emitting node" rule selects `a-outer` for `review` — a
-    // group whose continuation `revise` is NOT. b-inner's cap would then never
-    // advance and the loop would be unbounded.
-    const compiled = buildDeclaredOutcomeGraph({
-      declaration: overlappingLoopDeclaration(1),
-    });
-    expect(compiled.plan.loopGroups.map((group) => group.id)).toEqual([
-      "a-outer",
-      "b-inner",
-    ]);
-    expect(compiled.plan.loopGroups[0]?.continuationOutcome).toBe("redo");
-
-    await withHarness(
-      overlappingLoopDeclaration(1),
-      async ({ runtime, ledger, requests, graphId, dir }) => {
-        runtime.start(NOW);
-        runtime.submit(
-          { nodeId: "work", outcomeId: "done", credential: credentialOf(requests, "work#1") },
-          NOW + 1,
-        );
-
-        const firstRevision = runtime.submit(
-          { nodeId: "review", outcomeId: "revise", credential: credentialOf(requests, "review#2") },
-          NOW + 2,
-        );
-        expect(firstRevision.kind).toBe("accepted");
-        if (firstRevision.kind !== "accepted") return;
-        // The counter that moved is b-inner's — the loop `revise` re-enters.
-        expect(firstRevision.state.loopTraversals["b-inner"]).toBe(1);
-        expect(firstRevision.state.loopTraversals["a-outer"]).toBeUndefined();
-        expect(attemptIds(firstRevision.dispatched)).toEqual(["work#3"]);
-
-        runtime.submit(
-          { nodeId: "work", outcomeId: "done", credential: credentialOf(requests, "work#3") },
-          NOW + 3,
-        );
-        const before = runtime.state();
-        const receiptsBefore = await countTable(dir, "ledger_receipts");
-        const eventsBefore = ledger.acceptedEvents(graphId).length;
-        const dispatchesBefore = attemptIds(requests);
-
-        const overCap = runtime.submit(
-          { nodeId: "review", outcomeId: "revise", credential: credentialOf(requests, "review#4") },
-          NOW + 4,
-        );
-        // CHANGED (defect 3): accepted, not refused — and the stop NAMES the
-        // group whose cap actually binds (`b-inner`), which is the assertion the
-        // old refusal message carried. `a-outer` is declared FIRST but does not
-        // take `revise` as its continuation, so its counter must not move.
-        expect(overCap.kind).toBe("accepted");
-        if (overCap.kind !== "accepted") return;
-        expect(overCap.stop?.reason).toBe("loop-exhausted");
-        // The stop union is discriminated by reason: narrow before reading the
-        // fields a hard-cap stop alone defines.
-        if (overCap.stop?.reason !== "loop-exhausted") {
-          throw new Error("fixture: expected a loop-exhausted stop");
-        }
-        expect(overCap.stop?.loopGroupId).toBe("b-inner");
-        expect(overCap.stop.traversals).toBe(1);
-        expect(overCap.stop.maxTraversals).toBe(1);
-        expect(overCap.state.loopTraversals["b-inner"]).toBe(1);
-        expect(overCap.state.loopTraversals["a-outer"]).toBeUndefined();
-        // CHANGED: the state DID move — it now carries the stop and the settled
-        // trigger — while the counters, the receipts before this submission and
-        // the dispatches are what stays put. One receipt and one accepted event
-        // commit with the stop; no successor is armed.
-        expect(before?.phase).toBe("executing");
-        expect(overCap.state.phase).toBe("stopped");
-        expect(overCap.dispatched).toEqual([]);
-        expect(await countTable(dir, "ledger_receipts")).toBe(receiptsBefore + 1);
-        expect(ledger.acceptedEvents(graphId)).toHaveLength(eventsBefore + 1);
-        expect(attemptIds(requests)).toEqual(dispatchesBefore);
-      },
-    );
+  it("refuses an overlapping loop group whose non-continuation subgraph still contains a cycle", () => {
+    // The earlier-declared a-outer declares continuation "redo", while the
+    // repeating cycle work --done--> review --revise--> work never traverses
+    // "redo"; a-outer's max_traversals could not bound it. GE-01 refuses the
+    // declaration with its dedicated code before any plan exists.
+    expect(() =>
+      buildDeclaredOutcomeGraph({ declaration: overlappingLoopDeclaration(1) }),
+    ).toThrow(/loop-cycle-without-continuation/);
   });
 
   it("advances every group that declares the continuation and binds the tightest cap", async () => {
@@ -3229,7 +3237,7 @@ describe("OutcomeGraphRuntime — a cyclic candidate dependency does not arm its
           " state=" +
           stateSummary(runtime.state()),
       );
-    });
+    }, { plan: planWithoutInspector(joinCycleDeclaration()) });
   });
 });
 

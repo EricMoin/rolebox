@@ -427,6 +427,35 @@ describe("SqliteAcceptanceLedger — commit outcomes", () => {
     });
   });
 
+  it("lets an accepted decision supersede a rejected receipt for the same submission key", async () => {
+    await withLedger(async (ledger) => {
+      const rejected = ledger.commitAccepted(makeBatch({ decision: "rejected" }));
+      expect(rejected.kind).toBe("committed");
+      expect(ledger.lookupReceipt(keyOf(makeReceipt()))?.decision).toBe("rejected");
+      expect(ledger.acceptedEvents(GRAPH)).toEqual([]);
+
+      const accepted = ledger.commitAccepted(makeBatch());
+      expect(accepted.kind).toBe("committed");
+      const stored = ledger.lookupReceipt(keyOf(makeReceipt()));
+      expect(stored?.decision).toBe("accepted");
+      expect(stored?.proposalDigest).toBe("digest-a");
+      expect(ledger.acceptedEvents(GRAPH)).toEqual([makeEvent()]);
+
+      // Accepted is final: an identical replay returns it, and a fresh
+      // rejection cannot overwrite the accepted receipt.
+      const replay = ledger.commitAccepted(makeBatch());
+      expect(replay.kind).toBe("replayed");
+      if (replay.kind !== "replayed") return;
+      expect(replay.receipt.decision).toBe("accepted");
+
+      const lateRejection = ledger.commitAccepted(makeBatch({ decision: "rejected" }));
+      expect(lateRejection.kind).toBe("replayed");
+      if (lateRejection.kind !== "replayed") return;
+      expect(lateRejection.receipt.decision).toBe("accepted");
+      expect(ledger.acceptedEvents(GRAPH)).toEqual([makeEvent()]);
+    });
+  });
+
   it("enforces at most one accepted event per attempt in the schema itself", async () => {
     await withLedger(async (ledger, dir) => {
       expect(ledger.commitAccepted(makeBatch()).kind).toBe("committed");

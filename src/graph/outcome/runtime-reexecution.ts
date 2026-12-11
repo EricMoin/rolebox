@@ -76,6 +76,27 @@ export function prepareReexecution(input: ReexecutionPreparationInput): Reexecut
       },
     ]) };
   }
+  if (run.planRevision !== input.planRevision) {
+    return { kind: "refusal", result: refused([
+      {
+        code: "plan-revision-mismatch",
+        path: "$.planRevision",
+        message:
+          "outcome-runtime: run " +
+          JSON.stringify(run.runId) +
+          " of graph " +
+          JSON.stringify(graphId) +
+          " was recorded under plan revision " +
+          JSON.stringify(run.planRevision) +
+          ", but this runtime carries plan revision " +
+          JSON.stringify(input.planRevision) +
+          " — a re-executed run may only repeat the plan revision its predecessor " +
+          "executed, because the durable store keeps no plan body per historical run; " +
+          "a changed plan is refused rather than minting a run no reader could decode, " +
+          "and nothing was re-executed",
+      },
+    ]) };
+  }
   const order = runs.readReexecution(graphId, run.runId);
   if (order === undefined) {
     return { kind: "refusal", result: refused([
@@ -143,9 +164,11 @@ export function prepareReexecution(input: ReexecutionPreparationInput): Reexecut
     ]) };
   }
   // A snapshot THIS plan can verify is read fully, so the terminal check and
-  // the blocking-effect check below use the state's own node entries; a
-  // snapshot of ANOTHER revision is not this plan's state and is read
-  // defensively instead (the plan a re-execution runs may be a new revision).
+  // the blocking-effect check below use the state's own node entries. A snapshot
+  // whose revision disagrees with this plan is read defensively instead: the
+  // run row above must match (a changed-revision re-execution is refused), but
+  // a legacy or manually written state/revision disagreement must not crash the
+  // terminal-position check.
   let state: OutcomeGraphState | undefined;
   try {
     state = readOutcomeGraphState(record, input.plan);

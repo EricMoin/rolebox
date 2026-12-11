@@ -731,7 +731,8 @@ export function persistDeclaredGraph(
           `plan (revision ${written.definition.planRevision}) and the incoming declaration compiles to ` +
           `${graph.plan.planRevision}. The persisted plan is authoritative for the declaration ` +
           "it was compiled from — it is neither overwritten nor silently dropped. Declare " +
-          "under a new graph name; replacing a plan is a separate replanning decision.",
+          "under a new graph name; re-execution of an existing graph repeats its persisted " +
+          "plan revision, and replacing a plan in place is not supported.",
         );
       }
       if (

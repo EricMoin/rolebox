@@ -220,6 +220,26 @@ describe("prepareReexecution refusals", () => {
     expect(unordered.readStateRecord).not.toHaveBeenCalled();
   });
 
+  it("refuses a run recorded under a different plan revision", () => {
+    const fixture = prepareFixture({
+      run: storedRun({ planRevision: "other-plan-revision" }),
+    });
+    const refusal = refusalOf(prepareReexecution(fixture.input));
+    expect(refusal).toEqual({
+      code: "plan-revision-mismatch",
+      path: "$.planRevision",
+      message:
+        'outcome-runtime: run "run-1" of graph "graph.reexecute" was recorded under plan ' +
+        'revision "other-plan-revision", but this runtime carries plan revision "' +
+        PLAN.planRevision +
+        '" — a re-executed run may only repeat the plan revision its predecessor executed, ' +
+        "because the durable store keeps no plan body per historical run; a changed plan is " +
+        "refused rather than minting a run no reader could decode, and nothing was re-executed",
+    });
+    expect(fixture.readReexecution).not.toHaveBeenCalled();
+    expect(fixture.readStateRecord).not.toHaveBeenCalled();
+  });
+
   it("refuses an already-consumed order as a race before reading state", () => {
     const fixture = prepareFixture({ orderRecord: { successorRunId: "run-2" } });
     const refusal = refusalOf(prepareReexecution(fixture.input));

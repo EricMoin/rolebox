@@ -298,20 +298,31 @@ export function classifySubmissionVerdict(input: {
   // EVALUATION. Validation runs outside the transaction, so a repeated
   // submission's gates are evaluated again; but a replay writes nothing, and
   // the receipt is the durable decision. Reporting the fresh evaluation would
-  // claim a settlement the ledger does not hold — an acceptance for a
-  // persisted rejection (no accepted event, no state advance, and the
-  // content-addressed submission key can never be re-decided) or a rejection
-  // for a settlement that did happen. The receipt's decision therefore
-  // selects the result variant and `decision.kind`; `requirements` stays this
-  // delivery's re-evaluation evidence, which nothing persisted. The ARM is
-  // constructed, never spread from a computed kind: each branch names its own
-  // literal `kind`, so a replayed answer is the type it says it is.
+  // claim something the ledger does not hold — e.g. a rejection for a
+  // settlement that did happen (or a fresh evaluation whose status disagrees
+  // with the durable receipt in a race). A previously REJECTED receipt with no
+  // accepted event is not final: a passing re-evaluation commits through the
+  // ledger as a new decision (verdict `committed`, never `replayed`), so the
+  // replay arm only ever returns the durable decision that won. The receipt's
+  // decision therefore selects the result variant and `decision.kind`;
+  // `requirements` stays this delivery's re-evaluation evidence, which nothing
+  // persisted. The ARM is constructed, never spread from a computed kind: each
+  // branch names its own literal `kind`, so a replayed answer is the type it
+  // says it is.
   const decision: AcceptanceDecision =
     verdict.kind === "replayed" && verdict.receipt.decision !== evaluated.kind
       ? replayedDecision(evaluated, verdict.receipt.decision)
       : evaluated;
   if (decision.kind === "rejected") {
-    return { kind: "result", result: { kind: "rejected", decision, receipt: verdict.receipt } };
+    return {
+      kind: "result",
+      result: {
+        kind: "rejected",
+        decision,
+        receipt: verdict.receipt,
+        replayed: verdict.kind === "replayed",
+      },
+    };
   }
 
   return {

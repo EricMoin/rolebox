@@ -967,18 +967,33 @@ export class LedgerTables {
     const receipt = batch.receipt;
 
     const existing = this.lookupReceipt(receipt);
+    // A REJECTION IS OPEN UNTIL AN ACCEPTED EVENT EXISTS (GE-04). A rejected
+    // decision wrote a receipt — the durable record of that decision — but it
+    // settled nothing, and the repair for a failing artifact, command or schema
+    // gate often changes facts OUTSIDE the proposal. Replaying the stale
+    // rejection forever would block that repair for the same proposal content.
+    // Therefore an ACCEPTED conclusion for the same submission key/digest may
+    // supersede a prior rejection while no accepted event exists for the
+    // attempt; once accepted, the receipt stays idempotent (replayed), and a
+    // fresh rejection after acceptance still replays the accepted receipt.
     if (existing !== undefined) {
-      if (existing.proposalDigest === receipt.proposalDigest) {
+      if (existing.proposalDigest !== receipt.proposalDigest) {
+        return {
+          kind: "conflict",
+          reason:
+            `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
+            `is already committed with proposal digest ${existing.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
+            "a submission key is bound to the proposal committed under it, and nothing was written",
+        };
+      }
+      if (existing.decision === "accepted" || receipt.decision === "rejected") {
         return { kind: "replayed", receipt: existing };
       }
-      return {
-        kind: "conflict",
-        reason:
-          `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
-          `is already committed with proposal digest ${existing.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
-          "a submission key is bound to the proposal committed under it, and nothing was written",
-      };
     }
+    const replacingRejected =
+      existing !== undefined &&
+      existing.decision === "rejected" &&
+      receipt.decision === "accepted";
 
     const settlement = this.selectAcceptedEvent(
       receipt.graphId,
@@ -1045,7 +1060,22 @@ export class LedgerTables {
     if (blocked !== undefined) return approvalBlockedVerdict(blocked);
 
     const write = (): CommitResult => {
-      if (!this.writeBatch(batch)) {
+      if (!this.writeBatch(batch, replacingRejected)) {
+        const racedReceipt = this.lookupReceipt(receipt);
+        if (racedReceipt !== undefined) {
+          if (racedReceipt.proposalDigest !== receipt.proposalDigest) {
+            return {
+              kind: "conflict",
+              reason:
+                `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
+                `is already committed with proposal digest ${racedReceipt.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
+                "a submission key is bound to the proposal committed under it, and nothing was written",
+            };
+          }
+          if (racedReceipt.decision === "accepted" || receipt.decision === "rejected") {
+            return { kind: "replayed", receipt: racedReceipt };
+          }
+        }
         // THE GUARD REFUSED THE BATCH: the run carried no control fact, the
         // attempt carried no superseding retry and no stopping decision when the
         // fast path read them, and the guarded write found one — a command
@@ -1090,66 +1120,135 @@ export class LedgerTables {
    * Write the receipt, the accepted event, the accepted result and every
    * pending effect — and answer whether the batch actually landed.
  */
-  private writeBatch(batch: GraphAcceptanceBatch): boolean {
+  private writeBatch(batch: GraphAcceptanceBatch, replacingRejected = false): boolean {
     try {
       const receipt = batch.receipt;
-      this.db.run(
-        `INSERT INTO ${GRAPH_STORE_TABLES.receipts}
-           (graph_id, attempt_id, submission_id, plan_revision, proposal_digest, decision, committed_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?
-         WHERE NOT EXISTS (
-           SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
-           WHERE graph_id = ? AND control_command IS NOT NULL
-             AND run_id = (
-               SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-               WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+      if (replacingRejected) {
+        // Supersede a prior rejection in place, guarded by the SAME run,
+        // supersession, closed-run, approval and stopping conditions as the
+        // insert below, plus: the row must still be the rejected receipt with
+        // this exact digest and no accepted event for the attempt may exist.
+        // The guarded UPDATE changes no row when any condition fails, so
+        // nothing of the replacement (or of the batch) is written.
+        this.db.run(
+          `UPDATE ${GRAPH_STORE_TABLES.receipts}
+             SET plan_revision = ?, proposal_digest = ?, decision = ?, committed_at = ?
+           WHERE graph_id = ? AND attempt_id = ? AND submission_id = ?
+             AND decision = 'rejected' AND proposal_digest = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.acceptedEvents}
+               WHERE graph_id = ? AND attempt_id = ?
              )
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-           WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
-           WHERE graph_id = ? AND attempt_id = ?
-             AND run_id <> (
-               SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-               WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
+               WHERE graph_id = ? AND control_command IS NOT NULL
+                 AND run_id = (
+                   SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
+                   WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+                 )
              )
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
-           WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-           WHERE graph_id = ? AND attempt_id = ?
-             AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
-         )`,
-        receipt.graphId,
-        receipt.attemptId,
-        receipt.submissionId,
-        receipt.planRevision,
-        receipt.proposalDigest,
-        receipt.decision,
-        receipt.committedAt,
-        receipt.graphId,
-        receipt.graphId,
-        receipt.graphId,
-        receipt.attemptId,
-        receipt.graphId,
-        receipt.attemptId,
-        receipt.graphId,
-        // The approval guard: the attempt's request, if any.
-        receipt.graphId,
-        receipt.attemptId,
-        // The stopping guard: the attempt's own stopping decision, if any. Its
-        // command list is generated from `STOPPING_CONTROL_COMMANDS`, the one
-        // owner of the classification.
-        receipt.graphId,
-        receipt.attemptId,
-      );
-      // A conditional INSERT that matched nothing changed no row. A PRIMARY KEY
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+               WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
+               WHERE graph_id = ? AND attempt_id = ?
+                 AND run_id <> (
+                   SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
+                   WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+                 )
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
+               WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+               WHERE graph_id = ? AND attempt_id = ?
+                 AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
+             )`,
+          receipt.planRevision,
+          receipt.proposalDigest,
+          receipt.decision,
+          receipt.committedAt,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.submissionId,
+          receipt.proposalDigest,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          receipt.graphId,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          receipt.attemptId,
+        );
+      } else {
+        this.db.run(
+          `INSERT INTO ${GRAPH_STORE_TABLES.receipts}
+             (graph_id, attempt_id, submission_id, plan_revision, proposal_digest, decision, committed_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
+             WHERE graph_id = ? AND control_command IS NOT NULL
+               AND run_id = (
+                 SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
+                 WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+               )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+             WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
+             WHERE graph_id = ? AND attempt_id = ?
+               AND run_id <> (
+                 SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
+                 WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
+               )
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
+             WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+             WHERE graph_id = ? AND attempt_id = ?
+               AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
+           )`,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.submissionId,
+          receipt.planRevision,
+          receipt.proposalDigest,
+          receipt.decision,
+          receipt.committedAt,
+          receipt.graphId,
+          receipt.graphId,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          receipt.attemptId,
+          receipt.graphId,
+          // The approval guard: the attempt's request, if any.
+          receipt.graphId,
+          receipt.attemptId,
+          // The stopping guard: the attempt's own stopping decision, if any. Its
+          // command list is generated from `STOPPING_CONTROL_COMMANDS`, the one
+          // owner of the classification.
+          receipt.graphId,
+          receipt.attemptId,
+        );
+      }
+      // A conditional write that matched nothing changed no row. A PRIMARY KEY
       // violation is NOT this case: the guard passing means the row was
       // selected, and a duplicate key throws and rolls the batch back instead.
       if (this.changes() === 0) return false;

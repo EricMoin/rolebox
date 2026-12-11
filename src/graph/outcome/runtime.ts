@@ -81,6 +81,7 @@ import {
 import {
   OutcomeStateError,
   entryNodesOf,
+  loopGroupsTraversedBy,
   readOutcomeGraphState,
   type OutcomeAdvance,
   type OutcomeGraphState
@@ -425,8 +426,14 @@ export class OutcomeGraphRuntime {
 
   /**
    * RE-EXECUTE one terminal run as a NEW RUN (P3 item 2; plan §4 "终态图重新执行：
-   * 创建新 run，保留旧 run 和回执；修改有效 plan 形成新 revision，不能改写旧 attempt
-   * 的语义").
+   * 创建新 run，保留旧 run 和回执").
+   *
+   * The successor repeats the plan revision its predecessor executed. A runtime
+   * carrying a DIFFERENT plan revision refuses with `plan-revision-mismatch`:
+   * the durable store does not keep a plan body per historical run, so minting a
+   * changed-revision run would produce state no definition-driven reader could
+   * decode. Changing a graph's plan requires a new graph id rather than a
+   * silent in-place replan.
  */
   reexecute(now?: number, options?: OutcomeStartGuardOptions): OutcomeReexecutionResult {
     // THE RUN PREFLIGHT, in its one order (see {@link runPreflight}).
@@ -611,7 +618,7 @@ export class OutcomeGraphRuntime {
     const validation = validateSubmission(submission);
     let projections: readonly ProgressProjection[] = Object.freeze([]);
     if (validation.kind === "validated" && validation.decision.kind === "accepted") {
-      const projected = this.progressProjections(proposal, identity);
+      const projected = this.progressProjections(proposal, identity, state);
       if ("refusal" in projected) return refused([projected.refusal]);
       projections = projected;
     }
@@ -1356,15 +1363,13 @@ export class OutcomeGraphRuntime {
   private progressProjections(
     proposal: unknown,
     identity: ExecutionIdentity,
+    state: OutcomeGraphState,
   ): readonly ProgressProjection[] | { readonly refusal: OutcomeRuntimeRefusal } {
     const reading = readOutcomeProposal(proposal);
     if (reading.kind !== "ok") return Object.freeze([]);
     const { nodeId, outcomeId, data } = reading.proposal;
-    const groups = this.plan.loopGroups.filter(
-      (group) =>
-        group.progress !== undefined &&
-        group.continuationOutcome === outcomeId &&
-        group.nodes.includes(nodeId),
+    const groups = loopGroupsTraversedBy(this.plan, state.nodes, nodeId, outcomeId).filter(
+      (group) => group.progress !== undefined,
     );
     if (groups.length === 0) return Object.freeze([]);
     let digest: string;

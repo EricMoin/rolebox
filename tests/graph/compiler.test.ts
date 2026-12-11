@@ -1180,6 +1180,27 @@ describe("compileGraph — error codes", () => {
       path: "$plan",
     },
     {
+      code: "loop-cycle-without-continuation",
+      input: declaration(
+        [node("a", ["go", "halt"]), node("b", ["again", "rework", "exit"])],
+        [
+          edge("a", "b", "go"),
+          edge("b", "a", "again"),
+          edge("b", "a", "rework"),
+        ],
+        [
+          {
+            id: "L",
+            nodes: ["a", "b"],
+            max_traversals: 2,
+            continuation_outcome: "again",
+            exit_outcome: "exit",
+          },
+        ],
+      ),
+      path: "$plan",
+    },
+    {
       code: "cycle-not-in-loop-group",
       input: declaration(
         [node("a", ["x"]), node("b", ["y"]), node("c", ["z"])],
@@ -1237,6 +1258,7 @@ describe("compileGraph — error codes", () => {
       "unknown-loop-continuation-outcome",
       "loop-continuation-outside-group",
       "loop-continuation-without-edge",
+      "loop-cycle-without-continuation",
       "cycle-not-in-loop-group",
       "missing-terminal-outcome",
       "terminal-outcomes-inconsistent",
@@ -1602,6 +1624,127 @@ describe("compileGraph — the plan-level inspector owns the rules (B9)", () => 
     const plan = expectPlan(result);
     expect(plan.loopGroups).toHaveLength(1);
     expect(plan.terminalOutcomes).toEqual([{ nodeId: "a", outcome: "done" }]);
+  });
+
+  it("refuses a second in-group back-edge outside the continuation outcome (GE-01)", () => {
+    const result = compileFixture(
+      declaration(
+        [node("a", ["go", "halt"]), node("b", ["again", "rework", "exit"])],
+        [
+          edge("a", "b", "go"),
+          edge("b", "a", "again"),
+          edge("b", "a", "rework"),
+        ],
+        [
+          {
+            id: "L",
+            nodes: ["a", "b"],
+            max_traversals: 2,
+            continuation_outcome: "again",
+            exit_outcome: "exit",
+          },
+        ],
+      ),
+    );
+    const errors = expectErrors(result);
+    expect(errors.map((error) => error.code)).toEqual(["loop-cycle-without-continuation"]);
+    expect(errors[0]?.message).toContain("L");
+    expect(errors[0]?.message).toContain("again");
+  });
+
+  it("refuses a loop group whose continuation outcome is not on the repeating cycle (GE-01)", () => {
+    const result = compileFixture(
+      declaration(
+        [
+          node("a", ["go", "halt"]),
+          node("b", ["back", "stop"]),
+          node("c", ["again", "done"]),
+        ],
+        [
+          edge("a", "b", "go"),
+          edge("b", "a", "back"),
+          edge("c", "a", "again"),
+        ],
+        [
+          {
+            id: "L",
+            nodes: ["a", "b", "c"],
+            max_traversals: 2,
+            continuation_outcome: "again",
+            exit_outcome: "done",
+          },
+        ],
+      ),
+    );
+    const errors = expectErrors(result);
+    expect(errors.map((error) => error.code)).toEqual(["loop-cycle-without-continuation"]);
+    expect(errors[0]?.message).toContain("again");
+  });
+
+  it("refuses a cycle split across two loop groups instead of the union of members (GE-02)", () => {
+    const input = declaration(
+      [
+        node("A", ["x", "halt"]),
+        node("B", ["y", "e2"]),
+        node("C", ["z"]),
+      ],
+      [edge("A", "B", "x"), edge("B", "C", "y"), edge("C", "A", "z")],
+      [
+        {
+          id: "g1",
+          nodes: ["A", "B"],
+          max_traversals: 2,
+          continuation_outcome: "x",
+          exit_outcome: "halt",
+        },
+        {
+          id: "g2",
+          nodes: ["B", "C"],
+          max_traversals: 2,
+          continuation_outcome: "y",
+          exit_outcome: "e2",
+        },
+      ],
+    );
+    const result = compileFixture(input);
+    const errors = expectErrors(result);
+    expect(errors.map((error) => error.code)).toEqual(["cycle-not-in-loop-group"]);
+    expect(errors[0]?.message).toContain("single");
+    // Self-consistency: the SAME topology handed straight to the plan
+    // inspector produces the SAME code (writer and load gate agree).
+    const inspection = inspectCompiledTopology(
+      [
+        { id: "A", outcomes: [{ id: "halt", acceptance: [] }, { id: "x", acceptance: [] }] },
+        { id: "B", outcomes: [{ id: "e2", acceptance: [] }, { id: "y", acceptance: [] }] },
+        { id: "C", outcomes: [{ id: "z", acceptance: [] }] },
+      ],
+      [
+        { from: "A", to: "B", outcome: "x" },
+        { from: "B", to: "C", outcome: "y" },
+        { from: "C", to: "A", outcome: "z" },
+      ],
+      [
+        {
+          id: "g1",
+          nodes: ["A", "B"],
+          maxTraversals: 2,
+          continuationOutcome: "x",
+          exitOutcome: "halt",
+        },
+        {
+          id: "g2",
+          nodes: ["B", "C"],
+          maxTraversals: 2,
+          continuationOutcome: "y",
+          exitOutcome: "e2",
+        },
+      ],
+      [{ nodeId: "A", outcome: "halt" }, { nodeId: "B", outcome: "e2" }],
+      { kind: "executable" },
+    );
+    expect(inspection.issues.map((found) => found.code)).toEqual([
+      "cycle-not-in-loop-group",
+    ]);
   });
 
   it("reports a node with no outcomes from the inspector's own rule", () => {

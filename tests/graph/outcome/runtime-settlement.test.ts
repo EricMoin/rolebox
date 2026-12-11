@@ -645,6 +645,7 @@ describe("classifySubmissionVerdict", () => {
         requirements,
       },
       receipt: receiptValue,
+      replayed: true,
     });
     if (fixture.result.result.kind !== "rejected") throw new Error("expected rejected");
     expect(Object.isFrozen(fixture.result.result.decision)).toBe(true);
@@ -674,7 +675,12 @@ describe("classifySubmissionVerdict", () => {
     const rejected = classify({ kind: "replayed", receipt: receipt("rejected") }, decision("rejected"));
     expect(rejected.result).toEqual({
       kind: "result",
-      result: { kind: "rejected", decision: decision("rejected"), receipt: receipt("rejected") },
+      result: {
+        kind: "rejected",
+        decision: decision("rejected"),
+        receipt: receipt("rejected"),
+        replayed: true,
+      },
     });
   });
 

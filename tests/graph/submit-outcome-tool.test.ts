@@ -590,6 +590,79 @@ describe("graph_submit_outcome — the vertical path", () => {
       afterAcceptance.close();
     }
   });
+
+  it("renders a replayed rejection as replayed with replayed-decision and lets a repaired identical submission commit", async () => {
+    const dir = makeTmpDir("submit-outcome-replay-rejection-");
+    let gate: ValidationOutcome = { kind: "fail", reason: "the artifact is not there yet" };
+    const toolRequests: OutcomeDispatchRequest[] = [];
+    const ts = createGraphToolSet({
+      stateDir: dir,
+      outcomeNow: NOW,
+      outcomeDispatch: recorder(toolRequests),
+      credentialIsolation: testHostCredentialIsolation(engineStateDir(dir)),
+      outcomeValidators: createValidatorRegistry([
+        { id: GATE_ID, version: GATE_VERSION, implementation: () => gate },
+      ]),
+    });
+    const declared = ts.graph_declare({
+      declaration: GATED,
+      supported_validators: [{ validator: GATE_ID, version: GATE_VERSION }],
+    });
+    const graphId = declared.graph_id;
+    const startRequests: OutcomeDispatchRequest[] = [];
+    await sweep(dir, startRequests);
+    const workCredential = credentialOf(startRequests, "work#1");
+    const args = {
+      graph_id: graphId,
+      node_id: "work",
+      outcome_id: "done",
+      credential: workCredential,
+    };
+
+    const first = await ts.graph_submit_outcome(args);
+    expect(first.decision).toBe("rejected");
+    expect(first.verdict).toBe("committed");
+    expect(first.refusals).toEqual([]);
+
+    // Same content while the gate still fails: the persisted rejection is
+    // replayed, and the model-facing verdict says so with a stable diagnostic.
+    const replayedRejection = await ts.graph_submit_outcome(args);
+    expect(replayedRejection.decision).toBe("rejected");
+    expect(replayedRejection.verdict).toBe("replayed");
+    expect(replayedRejection.refusals.map((entry) => entry.code)).toContain(
+      "replayed-decision",
+    );
+    expect(
+      replayedRejection.refusals.find((entry) => entry.code === "replayed-decision")?.path,
+    ).toBe("$.decision");
+
+    // Repair the external gate; the IDENTICAL proposal now commits and
+    // supersedes the prior rejection while no accepted event existed.
+    gate = { kind: "pass" };
+    const accepted = await ts.graph_submit_outcome(args);
+    expect(accepted.decision).toBe("accepted");
+    expect(accepted.verdict).toBe("committed");
+    expect(accepted.requirements).toEqual([
+      { validator: GATE_ID, version: GATE_VERSION, outcome: "pass" },
+    ]);
+    const afterAcceptance = await openLedger(dir);
+    try {
+      expect(afterAcceptance.acceptedEvents(graphId)).toHaveLength(1);
+    } finally {
+      afterAcceptance.close();
+    }
+
+    // After acceptance, the identical submission replays idempotently.
+    const replayedAcceptance = await ts.graph_submit_outcome(args);
+    expect(replayedAcceptance.decision).toBe("accepted");
+    expect(replayedAcceptance.verdict).toBe("replayed");
+    const afterReplay = await openLedger(dir);
+    try {
+      expect(afterReplay.acceptedEvents(graphId)).toHaveLength(1);
+    } finally {
+      afterReplay.close();
+    }
+  });
 });
 
 // ── The report agrees with the durable state ────────────────────────────────

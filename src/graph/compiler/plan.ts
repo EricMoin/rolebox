@@ -575,6 +575,7 @@ export type CompiledTopologyIssueCode =
   | "loop-group-missing-limits"
   | "malformed-progress-policy"
   | "loop-continuation-without-edge"
+  | "loop-cycle-without-continuation"
   | "cycle-not-in-loop-group"
   | "missing-terminal-outcome"
   | "terminal-outcomes-inconsistent"
@@ -754,8 +755,14 @@ export function inspectCompiledTopology(
     }
   });
 
-  /** Every node a declared loop group covers — the containment set. */
-  const loopMembers = new Set<string>();
+  /**
+   * Every READABLE loop group's member set. Cycle containment asks whether a
+   * cyclic SCC is contained in ONE of these sets — never in their union: the
+   * runtime accepts a re-entry only when the two endpoints share a single
+   * declared group, so a cycle spanning two groups would compile and then be
+   * refused at run time.
+   */
+  const loopGroupMemberSets: Set<string>[] = [];
 
   loopGroups.forEach((raw, index) => {
     if (
@@ -785,11 +792,13 @@ export function inspectCompiledTopology(
     }
     const memberIds: string[] = [];
     const memberSet = new Set<string>();
+    let memberIssue = false;
     raw.nodes.forEach((member, memberIndex) => {
       if (!isText(member)) {
         malformed(
           `loopGroups[${index}].nodes[${memberIndex}] is not a non-empty node id`,
         );
+        memberIssue = true;
         return;
       }
       if (!declaredNodeIds.has(member)) {
@@ -797,12 +806,12 @@ export function inspectCompiledTopology(
           code: "unknown-loop-member",
           message: `loop group ${JSON.stringify(groupId)} names ${JSON.stringify(member)} as a member, which is not a topology node id`,
         });
+        memberIssue = true;
         return;
       }
       if (!memberSet.has(member)) {
         memberSet.add(member);
         memberIds.push(member);
-        loopMembers.add(member);
       }
     });
     const routes: readonly [string, string, CompiledTopologyIssueCode][] = [
@@ -839,14 +848,47 @@ export function inspectCompiledTopology(
         }
       }
     }
+
+    // A loop group's declared hard cap counts its traversal outcomes. Every
+    // cycle among its members must therefore traverse at least one
+    // continuation-outcome edge — the subgraph induced by the members with
+    // this group's continuation-outcome edges removed must be acyclic.
+    // Otherwise a second in-group back-edge could repeat forever without ever
+    // spending a traversal. Skipped for a structurally malformed group so a
+    // broken member or cap is reported once, without cascading cycle noise.
+    if (!memberIssue && isPositiveSafeInteger(raw.maxTraversals)) {
+      loopGroupMemberSets.push(memberSet);
+      const residual = readableEdges.filter(
+        (edge) =>
+          memberSet.has(edge.from) &&
+          memberSet.has(edge.to) &&
+          edge.outcome !== raw.continuationOutcome,
+      );
+      const residualScc = stronglyConnectedComponents(residual);
+      const residualCycles: string[][] = [];
+      for (const component of residualScc.components.values()) {
+        if (!isCyclicComponent(component, residualScc.selfLoop)) continue;
+        residualCycles.push([...component].sort(compareText));
+      }
+      residualCycles.sort((a, b) => compareText(a.join("\u0000"), b.join("\u0000")));
+      for (const component of residualCycles) {
+        issues.push({
+          code: "loop-cycle-without-continuation",
+          message: `loop group ${JSON.stringify(groupId)} contains a cycle involving node(s) [${component.join(", ")}] that does not traverse its continuation outcome ${JSON.stringify(raw.continuationOutcome)} — every cycle inside a loop group must use its continuation outcome, otherwise maxTraversals cannot bound it`,
+        });
+      }
+    }
   });
 
-  // (a) CYCLE CONTAINMENT — every cycle in the compiled edge set must lie
-  // inside a declared loop group. The SCC computation is the SAME ONE the v2
-  // validator uses (`../cycle-detection.ts`, imported), so the tree holds one
-  // cycle semantics. Only edges between declared nodes are considered: an edge
-  // with an undeclared endpoint is already reported above and cannot be part of
-  // a contained cycle.
+  // (a) CYCLE CONTAINMENT — every cyclic SCC in the compiled edge set must lie
+  // inside ONE declared loop group (not merely in the union of their members).
+  // The runtime's re-entry rule requires a SINGLE shared group for the edge's
+  // two endpoints; accepting a cycle split across overlapping groups would
+  // compile a plan whose re-entry is refused mid-run. The SCC computation is
+  // the SAME ONE the v2 validator uses (`../cycle-detection.ts`, imported), so
+  // the tree holds one cycle semantics. Only edges between declared nodes are
+  // considered: an edge with an undeclared endpoint is already reported above
+  // and cannot be part of a contained cycle.
   const cycleEdges = readableEdges.filter(
     (edge) => declaredNodeIds.has(edge.from) && declaredNodeIds.has(edge.to),
   );
@@ -854,7 +896,9 @@ export function inspectCompiledTopology(
   const uncontained: string[][] = [];
   for (const component of components.values()) {
     if (!isCyclicComponent(component, selfLoop)) continue;
-    if (component.every((nodeId) => loopMembers.has(nodeId))) continue;
+    if (loopGroupMemberSets.some((members) => component.every((nodeId) => members.has(nodeId)))) {
+      continue;
+    }
     uncontained.push([...component].sort(compareText));
   }
   // Canonical order: sort the components by their sorted member lists, so a
@@ -863,7 +907,7 @@ export function inspectCompiledTopology(
   for (const component of uncontained) {
     issues.push({
       code: "cycle-not-in-loop-group",
-      message: `cycle involving node(s) [${component.join(", ")}] is not contained in any declared loop group`,
+      message: `cycle involving node(s) [${component.join(", ")}] is not contained in any single declared loop group`,
     });
   }
 

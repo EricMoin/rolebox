@@ -4,6 +4,7 @@
 import type {
   CompiledPlan
 } from "../compiler/plan.ts";
+import { isCyclicComponent, stronglyConnectedComponents } from "../cycle-detection.ts";
 import type { AcceptedDecision } from "./acceptance.ts";
 import {
   attemptCredentialBinding,
@@ -110,15 +111,87 @@ function sharedLoopGroup(
   return undefined;
 }
 
-function continuationGroups(
+/**
+ * The loop groups ONE accepted outcome traverses.
+ *
+ * A group is traversed when:
+ * - the outcome is the group's declared `continuationOutcome` and the source
+ *   node is a member (the declared round trigger), OR
+ * - the outcome routes along an in-group edge that lies on a directed cycle of
+ *   the group's non-continuation subgraph AND re-enters an already-settled
+ *   member (or the settling node itself). The compiler now refuses declarations
+ *   with such a cycle, but a plan persisted by an older build (or a hand-built
+ *   legacy plan) can still carry one; counting that member→member re-entry
+ *   against the group's traversals — and measuring it for progress — is what
+ *   keeps the hard cap honest instead of letting a second back-edge repeat for
+ *   free.
+ *
+ * `nodes` is the state BEFORE this advance's accepted outcome is reflected,
+ * except that the settling node (`nodeId`) is treated as settled for a
+ * self-loop edge. Progress measurement outside the transaction and traversal
+ * accounting inside it BOTH call this function with that same pre-advance
+ * node status view, so a group's progress policy governs exactly the rounds
+ * its cap counts.
+ */
+export function loopGroupsTraversedBy(
   plan: CompiledPlan,
+  nodes: readonly OutcomeNodeState[],
   nodeId: string,
   outcomeId: string,
 ): readonly CompiledPlan["loopGroups"][number][] {
-  return plan.loopGroups.filter(
-    (group) =>
-      group.continuationOutcome === outcomeId && group.nodes.includes(nodeId),
+  const traversed = new Set<CompiledPlan["loopGroups"][number]>();
+  for (const group of plan.loopGroups) {
+    if (group.nodes.includes(nodeId) && group.continuationOutcome === outcomeId) {
+      traversed.add(group);
+    }
+  }
+  const successors = plan.edges.filter(
+    (edge) => edge.from === nodeId && edge.outcome === outcomeId,
   );
+  if (successors.length > 0) {
+    const statusOf = new Map(nodes.map((node) => [node.nodeId, node.status]));
+    for (const edge of successors) {
+      const settled = edge.to === nodeId || statusOf.get(edge.to) === "settled";
+      if (!settled) continue;
+      for (const group of plan.loopGroups) {
+        if (!group.nodes.includes(nodeId) || !group.nodes.includes(edge.to)) continue;
+        if (group.continuationOutcome === outcomeId) continue;
+        if (isNonContinuationCycleEdge(plan, group, edge)) traversed.add(group);
+      }
+    }
+  }
+  // Canonical plan order, independent of how a group qualified.
+  return Object.freeze(plan.loopGroups.filter((group) => traversed.has(group)));
+}
+
+/**
+ * Whether `edge` lies inside the group's non-continuation subgraph on a
+ * directed cycle (its endpoints are in one cyclic residual SCC).
+ */
+function isNonContinuationCycleEdge(
+  plan: CompiledPlan,
+  group: CompiledPlan["loopGroups"][number],
+  edge: CompiledPlan["edges"][number],
+): boolean {
+  if (edge.outcome === group.continuationOutcome) return false;
+  const members = new Set(group.nodes);
+  if (!members.has(edge.from) || !members.has(edge.to)) return false;
+  const residualEdges = plan.edges.filter(
+    (candidate) =>
+      candidate.outcome !== group.continuationOutcome &&
+      members.has(candidate.from) &&
+      members.has(candidate.to),
+  );
+  const { components, selfLoop } = stronglyConnectedComponents(residualEdges);
+  const componentOf = new Map<string, number>();
+  for (const [componentId, component] of components) {
+    for (const member of component) componentOf.set(member, componentId);
+  }
+  const fromComponent = componentOf.get(edge.from);
+  if (fromComponent === undefined) return false;
+  if (componentOf.get(edge.to) !== fromComponent) return false;
+  const component = components.get(fromComponent) ?? [];
+  return isCyclicComponent(component, selfLoop);
 }
 
 function measureProgress(
@@ -360,7 +433,7 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
         "the plan is inconsistent and nothing was applied",
       );
     }
-    const groups = continuationGroups(plan, decision.nodeId, decision.outcomeId);
+    const groups = loopGroupsTraversedBy(plan, state.nodes, decision.nodeId, decision.outcomeId);
     if (groups.length > 0) {
       const next: Record<string, number> = { ...loopTraversals };
       let bound: CompiledPlan["loopGroups"][number] | undefined;

@@ -19,9 +19,10 @@ import { spawnProcess } from "../../scripts/node-process.ts";
  *   by B's OWN attempt id, never by the settled feeder whose acceptance armed it;
  * - the ORDER is idempotent and outlives the process that decided it: the boot sweep
  *   honours an owed order, and a second sweep does not execute it twice;
- * - a changed effective plan forms a NEW revision: the successor's row and state record the
- *   revision it executes, and every earlier run keeps the revision its receipts were
- *   accepted under;
+ * - a changed effective plan cannot be re-executed in place: the runtime refuses with
+ *   `plan-revision-mismatch` and writes nothing, so every run shares the store's persisted
+ *   plan revision and no state-plan-mismatch record is minted; the earlier run stays
+ *   readable and the owed order is still honoured under that same revision;
  * - G3 IS LIVE HERE: with TWO runs on one graph, the effect and control reads answer ONE
  *   run — the current one by default, any run by its own id.
  *
@@ -49,6 +50,7 @@ import { OutcomeGraphRuntime } from "../../src/graph/outcome/runtime.ts";
 import { createValidatorRegistry } from "../../src/graph/outcome/validators.ts";
 import { SqliteAcceptanceLedger } from "../../src/graph/ledger/sqlite-ledger.ts";
 import { GraphStore } from "../../src/graph/store/graph-store.ts";
+import { queryGraphs, readGraphView } from "../../src/graph/query/graph-query.ts";
 import { GRAPH_STORE_TABLES } from "../../src/graph/store/index.ts";
 import { buildDeclaredOutcomeGraph } from "../../src/graph/tools/declare-graph.ts";
 import { runGraphControlEntry } from "../../src/graph/tools/control-entry.ts";
@@ -1093,10 +1095,10 @@ describe("terminal-graph re-execution — the order outlives its process", () =>
   });
 });
 
-// ── A changed effective plan forms a NEW revision ──────────────────────────
+// ── A changed effective plan is refused, not minted as a mixed revision ───
 
-describe("terminal-graph re-execution — a changed plan is a NEW revision", () => {
-  it("records the revision it executes while every earlier run keeps its own", async () => {
+describe("terminal-graph re-execution — a changed plan revision is refused", () => {
+  it("leaves the old run readable and recoverable and mints no mixed-revision successor", async () => {
     const fixture = await openReexecFixture();
     try {
       expect(await settleWork(fixture, "work#1")).toBe("accepted");
@@ -1112,9 +1114,6 @@ describe("terminal-graph re-execution — a changed plan is a NEW revision", () 
       if (firstReceipt === undefined) throw new Error("fixture: no receipt for work#1");
       orderReexecution(fixture);
 
-      // THE SAME GRAPH ID, A DIFFERENT PLAN BODY: the compiled revision is
-      // content-addressed, so an edited plan is a NEW revision rather than a new
-      // meaning for the stored one.
       const changed = buildDeclaredOutcomeGraph({
         declaration: {
           ...SOLO,
@@ -1142,39 +1141,26 @@ describe("terminal-graph re-execution — a changed plan is a NEW revision", () 
           mintCredential: credentialSource,
           credentialIsolation: fixture.host.credentialIsolation,
         });
-        const reexecuted = runtime.reexecute(REEXECUTE_AT);
-        expect(reexecuted.kind).toBe("reexecuted");
-        if (reexecuted.kind !== "reexecuted") {
-          throw new Error("fixture: the re-execution was refused");
+        const refusedExecution = runtime.reexecute(REEXECUTE_AT);
+        expect(refusedExecution.kind).toBe("refused");
+        if (refusedExecution.kind !== "refused") {
+          throw new Error("fixture: the changed-plan re-execution was not refused");
         }
-        expect(reexecuted.planRevision).toBe(changed.plan.planRevision);
-        expect(reexecuted.fromRunId).toBe(firstRunId);
-        expect(reexecuted.runSeq).toBe(2);
-        // The successor's attempt sequence CONTINUES, so no attempt id is reused.
-        expect(reexecuted.state.nodes.map((node) => node.attemptId)).toEqual(["work#2"]);
-
-        // THE ORDER IS CONSUMED: a second re-execution has nothing to authorize it.
-        const again = runtime.reexecute(REEXECUTE_AT + 1);
-        expect(again.kind).toBe("refused");
-        if (again.kind !== "refused") throw new Error("fixture: expected a refusal");
-        expect(again.refusals.map((refusal) => refusal.code)).toEqual([
-          "reexecution-not-authorized",
+        expect(refusedExecution.refusals.map((refusal) => refusal.code)).toEqual([
+          "plan-revision-mismatch",
         ]);
+        expect(refusedExecution.refusals[0]?.path).toBe("$.planRevision");
       } finally {
         ledger.close();
       }
 
+      // Nothing was minted, the old run/state/receipt are intact, and the order
+      // is still owed under the persisted plan revision.
       withStore(fixture, (store) => {
         const runs = store.runs.runsOf(fixture.graphId);
-        expect(runs.map((run) => run.runSeq)).toEqual([1, 2]);
-        // THE NEW RUN ROW AND STATE RECORD THE NEW REVISION...
-        expect(runs[1]?.planRevision).toBe(changed.plan.planRevision);
-        expect(store.readGraphState(fixture.graphId)?.planRevision).toBe(
-          changed.plan.planRevision,
-        );
-        // ...AND THE OLD RUN KEEPS ITS OWN, in its row, its state and its receipt.
+        expect(runs.map((run) => run.runSeq)).toEqual([1]);
         expect(runs[0]?.planRevision).toBe(firstReceipt.planRevision);
-        expect(store.readGraphStateOf(fixture.graphId, firstRunId)?.planRevision).toBe(
+        expect(store.readGraphState(fixture.graphId)?.planRevision).toBe(
           firstReceipt.planRevision,
         );
         expect(store.lookupReceipt({
@@ -1182,6 +1168,35 @@ describe("terminal-graph re-execution — a changed plan is a NEW revision", () 
           attemptId: firstReceipt.attemptId,
           submissionId: firstReceipt.submissionId,
         })).toEqual(firstReceipt);
+        expect(
+          store.runs.readReexecution(fixture.graphId, firstRunId)?.successorRunId,
+        ).toBeUndefined();
+        // readGraphView/queryGraphs still decode the old run cleanly.
+        const view = readGraphView(store, fixture.graphId);
+        expect(view.runs.map((run) => run.runId)).toEqual([firstRunId]);
+        expect(view.current?.runId).toBe(firstRunId);
+        // The trusted run-scoped retry already closed this run's control fact.
+        expect(view.phase).toBe("stopped");
+        expect(view.current?.recordedPhase).toBe("complete");
+      });
+      const inventory = queryGraphs(fixture.storeRoot);
+      expect(inventory.graphs.map((graph) => graph.graphId)).toContain(fixture.graphId);
+      expect(inventory.refused).toEqual([]);
+
+      // The owed order is still honoured by the shipped host, using the
+      // persisted definition's plan revision (R1), never a mixed revision.
+      const recovered = await fixture.host.recoverDeclaredGraphs();
+      expect(recovered.reexecuted).toHaveLength(1);
+      withStore(fixture, (store) => {
+        const runs = store.runs.runsOf(fixture.graphId);
+        expect(runs.map((run) => run.runSeq)).toEqual([1, 2]);
+        expect(runs[1]?.planRevision).toBe(firstReceipt.planRevision);
+        expect(store.readGraphState(fixture.graphId)?.planRevision).toBe(
+          firstReceipt.planRevision,
+        );
+        const view = readGraphView(store, fixture.graphId);
+        expect(view.runs).toHaveLength(2);
+        expect(view.current?.runId).toBe(runs[1]?.runId);
       });
     } finally {
       fixture.host.close();
