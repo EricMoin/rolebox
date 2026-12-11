@@ -1,4 +1,4 @@
-import { writeFile, rename, unlink, readFile, realpath, stat } from "node:fs/promises";
+import { writeFile, rename, unlink, readFile, realpath, stat, chmod } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join, dirname } from "node:path";
 import { canonicalizeFileContent, computeFileVersion } from "./hash.ts";
@@ -24,7 +24,7 @@ import { normalizeLockKey } from "./path-lock.ts";
  */
 async function resolveWriteTarget(
   filePath: string
-): Promise<{ target: string; inPlace: boolean }> {
+): Promise<{ target: string; inPlace: boolean; mode?: number }> {
   let resolved: string;
   try {
     resolved = await realpath(filePath);
@@ -32,7 +32,23 @@ async function resolveWriteTarget(
     return { target: filePath, inPlace: false };
   }
   const st = await stat(resolved);
-  return { target: resolved, inPlace: st.nlink > 1 };
+  return { target: resolved, inPlace: st.nlink > 1, mode: st.mode & 0o7777 };
+}
+
+/**
+ * Preserve the original permission bits on a temp file before rename.
+ *
+ * Best effort matching the role-model writer: some filesystems/platforms
+ * reject chmod; the content write still succeeds, but POSIX files keep their
+ * private/executable bits instead of inheriting the process umask.
+ */
+async function preserveModeBestEffort(path: string, mode: number | undefined): Promise<void> {
+  if (mode === undefined) return;
+  try {
+    await chmod(path, mode);
+  } catch {
+    // Best-effort across filesystems and platforms.
+  }
 }
 
 /**
@@ -47,9 +63,13 @@ async function resolveWriteTarget(
  * D16: through a symlink the rename lands on the link's TARGET (the link
  * survives, the target updates); a hardlinked file (nlink > 1) is written in
  * place so the shared inode observes the edit.
+ *
+ * Permission preservation: an existing target's mode bits (0o7777 mask,
+ * including 0600 privacy and executable bits) are copied onto the temp file
+ * before rename. New files keep the default umask-derived mode.
  */
 export async function atomicWriteFile(filePath: string, content: string): Promise<void> {
-  const { target, inPlace } = await resolveWriteTarget(filePath);
+  const { target, inPlace, mode } = await resolveWriteTarget(filePath);
   if (inPlace) {
     await writeFile(target, content, "utf-8");
     return;
@@ -57,6 +77,7 @@ export async function atomicWriteFile(filePath: string, content: string): Promis
   const tmpPath = join(dirname(target), `.${randomBytes(8).toString("hex")}.tmp`);
   try {
     await writeFile(tmpPath, content, "utf-8");
+    await preserveModeBestEffort(tmpPath, mode);
     await rename(tmpPath, target); // atomic on same filesystem
   } catch (error) {
     // Clean up temp file if anything went wrong
@@ -88,7 +109,8 @@ export async function atomicWriteFile(filePath: string, content: string): Promis
  * D16: every entry resolves its write target exactly like atomicWriteFile —
  * symlinks are replaced at the link target, hardlinked files (nlink > 1) are
  * written in place. In-place members are committed during COMMIT (in batch
- * order), not during STAGE.
+ * order), not during STAGE. Existing file mode bits are preserved on every
+ * staged temp before commit.
  */
 export class BatchWriteError extends Error {
   /** filePaths whose content landed (temp renamed or in-place written) before the failure. */
@@ -124,11 +146,12 @@ export async function atomicWriteBatch(writes: Array<{ filePath: string; content
     seen.add(key);
   }
 
-  // RESOLVE: compute the write target for every entry before touching disk.
-  const resolved: Array<{ filePath: string; content: string; target: string; inPlace: boolean }> = [];
+  // RESOLVE: compute the write target (and its mode) for every entry before
+  // touching disk.
+  const resolved: Array<{ filePath: string; content: string; target: string; inPlace: boolean; mode?: number }> = [];
   for (const { filePath, content } of writes) {
-    const { target, inPlace } = await resolveWriteTarget(filePath);
-    resolved.push({ filePath, content, target, inPlace });
+    const { target, inPlace, mode } = await resolveWriteTarget(filePath);
+    resolved.push({ filePath, content, target, inPlace, mode });
   }
 
   // STAGE: write temp files for non-inPlace entries only. In-place members are
@@ -141,6 +164,7 @@ export async function atomicWriteBatch(writes: Array<{ filePath: string; content
     temps.push(tmpPath);
     try {
       await writeFile(tmpPath, entry.content, "utf-8");
+      await preserveModeBestEffort(tmpPath, entry.mode);
     } catch (error) {
       await cleanupTemps(temps);
       throw new BatchWriteError({ written: [], failed: entry.filePath, phase: "staging", cause: error });

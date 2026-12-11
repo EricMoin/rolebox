@@ -1,6 +1,6 @@
 import { computeFileVersion } from "../../src/hashline/hash.ts";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdir, writeFile, readFile, chmod } from "node:fs/promises";
+import { mkdir, writeFile, readFile, chmod, stat } from "node:fs/promises";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -99,6 +99,34 @@ describe("atomicWriteFile", () => {
       }
     });
   });
+
+  // Mode preservation is a POSIX permission contract; Windows chmod only
+  // toggles a read-only bit and cannot represent 0600/0755 faithfully.
+  it.skipIf(process.platform === "win32")("preserves 0600 privacy bits across replace", async () => {
+    await withTempDir(async (dir) => {
+      const filePath = join(dir, "secret.txt");
+      await writeFile(filePath, "old secret\n", "utf-8");
+      await chmod(filePath, 0o600);
+
+      await atomicWriteFile(filePath, "new secret\n");
+
+      expect(await readFile(filePath, "utf-8")).toBe("new secret\n");
+      expect((await stat(filePath)).mode & 0o777).toBe(0o600);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("preserves 0755 executable bits across replace", async () => {
+    await withTempDir(async (dir) => {
+      const filePath = join(dir, "script.sh");
+      await writeFile(filePath, "#!/bin/sh\necho old\n", "utf-8");
+      await chmod(filePath, 0o755);
+
+      await atomicWriteFile(filePath, "#!/bin/sh\necho new\n");
+
+      expect(await readFile(filePath, "utf-8")).toBe("#!/bin/sh\necho new\n");
+      expect((await stat(filePath)).mode & 0o777).toBe(0o755);
+    });
+  });
 });
 
 // ── atomicWriteBatch ──────────────────────────────────────────────
@@ -164,6 +192,27 @@ describe("atomicWriteBatch", () => {
         const tmpFiles = entries.filter((e) => e.endsWith(".tmp"));
         expect(tmpFiles).toHaveLength(0);
       }
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("preserves each file's mode across a batch write", async () => {
+    await withTempDir(async (dir) => {
+      const secret = join(dir, "secret.txt");
+      const executable = join(dir, "run.sh");
+      await writeFile(secret, "old secret\n", "utf-8");
+      await writeFile(executable, "old run\n", "utf-8");
+      await chmod(secret, 0o600);
+      await chmod(executable, 0o755);
+
+      await atomicWriteBatch([
+        { filePath: secret, content: "new secret\n" },
+        { filePath: executable, content: "new run\n" },
+      ]);
+
+      expect(await readFile(secret, "utf-8")).toBe("new secret\n");
+      expect(await readFile(executable, "utf-8")).toBe("new run\n");
+      expect((await stat(secret)).mode & 0o777).toBe(0o600);
+      expect((await stat(executable)).mode & 0o777).toBe(0o755);
     });
   });
 

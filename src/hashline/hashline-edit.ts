@@ -503,7 +503,8 @@ export function createHashlineEditTool(hooks: HashlineEditToolHooks = {}) {
       "Returns version, per-file diff with additions/deletions, and a reanchored map of old -> new hashes. " +
       "Concurrency: edits to the same file are serialized within this process, and each file is re-checked " +
       "against its version immediately before writing — a stale version is rejected without writing anything. " +
-      "Duplicate file paths in one batch are rejected. Limits: serialization is in-process only (no cross-process locking); " +
+      "Duplicate file paths in one batch are rejected. Existing file permission bits (including 0600 privacy and executable bits) are preserved on write. " +
+      "Limits: serialization is in-process only (no cross-process locking); " +
       "batches are not cross-file transactions; writes are not fsync-durable.",
     args: {
       files: z

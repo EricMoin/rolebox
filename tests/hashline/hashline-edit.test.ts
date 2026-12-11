@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalizeFileContent, computeFileVersion } from "../../src/hashline/hash.ts";
@@ -72,5 +72,38 @@ describe("hashline edit pipeline seams", () => {
     expect(result).toContain("+two");
     expect(await readFile(first, "utf8")).toBe("alpha\none\n");
     expect(await readFile(second, "utf8")).toBe("beta\ntwo\n");
+  });
+
+  it.skipIf(process.platform === "win32")("preserves executable and private mode bits through hashline_edit", async () => {
+    const root = await temporaryDirectory();
+    const script = join(root, "run.sh");
+    const secret = join(root, "secret.env");
+    await writeFile(script, "#!/bin/sh\necho hi\n");
+    await writeFile(secret, "TOKEN=old\n");
+    await chmod(script, 0o755);
+    await chmod(secret, 0o600);
+    const tool = createHashlineEditTool();
+    const result = await tool.execute({
+      files: [
+        {
+          filePath: script,
+          version: computeFileVersion(canonicalizeFileContent("#!/bin/sh\necho hi\n")),
+          edits: [{ op: "append", lines: "echo done" }],
+        },
+        {
+          filePath: secret,
+          version: computeFileVersion(canonicalizeFileContent("TOKEN=old\n")),
+          edits: [{ op: "append", lines: "KEY=new" }],
+        },
+      ],
+    }, makeToolContext(root));
+    expect(result).toMatch(/^version: /);
+    expect((await stat(script)).mode & 0o777).toBe(0o755);
+    expect((await stat(secret)).mode & 0o777).toBe(0o600);
+  });
+
+  it("documents the permission-preservation guarantee in the tool description", () => {
+    const tool = createHashlineEditTool();
+    expect(tool.description).toMatch(/permission bits/i);
   });
 });
