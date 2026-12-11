@@ -112,6 +112,39 @@ describe("createEventBridge lifecycle and baseline", () => {
     }
   });
 
+  it("prunes deleted task/function registries so a re-created id emits fresh", async () => {
+    writeTasks([task("completed")]);
+    writeFileSync(
+      join(stateDir, "fnstate-one.json"),
+      JSON.stringify({ sessions: [{ sessionId: "sess-1", fns: [{ name: "build", state: { phase: "active" } }] }] }),
+    );
+    const host = makeHost({ workspaceDir });
+    const bridge = createEventBridge(host.api, workspaceDir);
+    try {
+      expect(bridge.buffer.size).toBe(0);
+
+      // Delete the dispatch file and remove the function: both registries prune.
+      rmSync(dispatchFile());
+      writeFileSync(join(stateDir, "fnstate-one.json"), JSON.stringify({ sessions: [] }));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(bridge.buffer.drain()).toHaveLength(0);
+
+      // Re-create with the same ids: without pruning these look like old entries
+      // and produce no lifecycle event.
+      writeTasks([task("running")]);
+      writeFileSync(
+        join(stateDir, "fnstate-one.json"),
+        JSON.stringify({ sessions: [{ sessionId: "sess-1", fns: [{ name: "build", state: { phase: "active" } }] }] }),
+      );
+      await vi.advanceTimersByTimeAsync(250);
+      const events = bridge.buffer.drain();
+      expect(events.some((event) => event.type === "dispatch_start" && event.taskId === "task-1")).toBe(true);
+      expect(events.some((event) => event.type === "function_activate" && event.name === "build")).toBe(true);
+    } finally {
+      bridge.dispose();
+    }
+  });
+
   it("reads attention availability from the host API/config", () => {
     const noNotify = makeHost({ workspaceDir, notify: false });
     const disabled = makeHost({ workspaceDir, attentionEnabled: false });

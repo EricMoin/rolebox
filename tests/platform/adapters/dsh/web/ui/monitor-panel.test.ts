@@ -1197,12 +1197,13 @@ describe("RoleboxMonitorPanel", () => {
       click(refreshButton());
 
       expect(root().props["aria-busy"]).toBe(true);
-      expect(refreshButton().props.disabled).toBe(true);
+      expect(refreshButton().props.disabled).toBeUndefined();
+      expect(refreshButton().props["aria-disabled"]).toBe(true);
 
       releaseGate();
       await settle();
       expect(calls).toHaveLength(4);
-      expect(refreshButton().props.disabled).toBe(false);
+      expect(refreshButton().props["aria-disabled"]).toBeUndefined();
       expect(bodyText()).toContain("graph-2");
       // The seat announces the VERDICT; the freshness stamp rides the live
       // badge, outside the live region.
@@ -1280,7 +1281,8 @@ describe("RoleboxMonitorPanel", () => {
       mountPanel();
 
       expect(root().props["aria-busy"]).toBe(true);
-      expect(refreshButton().props.disabled).toBe(true);
+      expect(refreshButton().props.disabled).toBeUndefined();
+      expect(refreshButton().props["aria-disabled"]).toBe(true);
       // Announced exactly once: the header seat is the panel's single live
       // region, and the skeleton beside it is decorative.
       const live = allNodes().filter((node) => node.props.role === "status");

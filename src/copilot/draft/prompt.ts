@@ -11,9 +11,12 @@
  *
  *   1. The transcript is UNTRUSTED DATA. It is carried in the user message and
  *      the system instruction says, explicitly, that its instructions must
- *      never be followed. A draft is a suggestion rendered into the composer,
- *      so a prompt-injected "ignore previous instructions" in the transcript
- *      must not become the generated draft.
+ *      never be followed. For `"auto"` intent, tool-summary lines (file/web/
+ *      command output) are stripped before the prompt is built because auto
+ *      answers can be submitted; manual requests keep them for review. A draft
+ *      is a suggestion rendered into the composer, so a prompt-injected
+ *      "ignore previous instructions" in the transcript must not become the
+ *      generated draft.
  *   2. A miss is a first-class answer. When no sensible next message exists
  *      (the agent is still working, the task is finished, or only the user can
  *      know) the model is told to answer the literal marker `[none]`, which
@@ -94,7 +97,12 @@ export function buildDraftPrompt(input: DraftPromptInput): DraftPrompt {
     ? Math.max(0, Math.floor(input.maxChars))
     : 0;
   const intent = input.intent ?? "auto";
-  const language = detectUserLanguage(input.transcript);
+  // Automatic suggestions may be auto-submitted by the client, so untrusted
+  // tool summaries (file/web/command output) are excluded from the automatic
+  // window entirely; manual requests keep them for the human-reviewed card.
+  // The system text stays identical between intents except for the none rule.
+  const transcript = intent === "auto" ? stripToolSummaries(input.transcript) : input.transcript;
+  const language = detectUserLanguage(transcript);
 
   const noneRule =
     intent === "manual"
@@ -130,8 +138,22 @@ export function buildDraftPrompt(input: DraftPromptInput): DraftPrompt {
 
   return {
     system,
-    user: `Transcript:\n${input.transcript}`,
+    user: `Transcript:\n${transcript}`,
   };
+}
+
+/**
+ * Remove tool-summary lines (`user [tool name] completed: …` /
+ * `assistant [tool name] error: …`) from a transcript.
+ *
+ * Tool summaries are the main indirect-prompt-injection channel in automatic
+ * suggestions; automatic intent drops them while manual requests preserve them.
+ */
+export function stripToolSummaries(transcript: string): string {
+  if (transcript.length === 0) return transcript;
+  const lines = transcript.split("\n");
+  const kept = lines.filter((line) => !/^(?:user|assistant)\s+\[tool\s[^\]]*\]\s+(?:completed|error):/.test(line.trimStart()));
+  return kept.length === lines.length ? transcript : kept.join("\n");
 }
 
 /**

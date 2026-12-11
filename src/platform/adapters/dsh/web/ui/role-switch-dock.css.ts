@@ -435,7 +435,8 @@ export const dockCss = `
   outline-offset: -2px;
 }
 
-.rolebox-dock-row:disabled {
+.rolebox-dock-row:disabled,
+.rolebox-dock-row[aria-disabled="true"] {
   cursor: default;
   opacity: 0.45;
 }

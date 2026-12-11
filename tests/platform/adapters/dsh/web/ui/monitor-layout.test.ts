@@ -81,10 +81,20 @@ describe.skipIf(!live)("DSH monitor browser layout", () => {
 
   beforeAll(async () => {
     const host = readFileSync(resolve(root, "node_modules/@deepseek-ai/dsh-client-ui-conversation/lib/client.js"), "utf8");
-    const cssModule = host.slice(host.indexOf("ConversationRoot.module.css"));
-    const cssLiteral = /const css\$\d+ = ("(?:[^"\\]|\\.)*");/.exec(cssModule)?.[1];
+    // The bundled host bundle emits each CSS module as `const css$N=...;`
+    // (minified template literal or quoted string) immediately before its
+    // `tagId$N` marker. Find the last CSS literal before the ConversationRoot
+    // marker rather than assuming spacing or quote style.
+    const marker = host.indexOf("ConversationRoot.module.css");
+    if (marker === -1) throw new Error("Conversation stylesheet marker not found");
+    const cssDeclarations = [
+      ...host.slice(0, marker).matchAll(
+        /const css\$\d+\s*=\s*(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*")\s*;/g,
+      ),
+    ];
+    const cssLiteral = cssDeclarations.at(-1)?.[1];
     if (!cssLiteral) throw new Error("Conversation stylesheet not found");
-    hostCss = JSON.parse(cssLiteral) as string;
+    hostCss = new Function(`return ${cssLiteral};`)() as string;
     prefix = /\.([\w]+)_root\{/.exec(hostCss)![1]!;
     const result = await build({
       stdin: {

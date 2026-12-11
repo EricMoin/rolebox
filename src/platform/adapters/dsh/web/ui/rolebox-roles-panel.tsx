@@ -53,6 +53,7 @@
 import { useEffect, useState } from "react";
 import { rolesClass } from "./rolebox-roles-panel.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
+import { dockCopy, type DockKey, type DockTranslate } from "./dock-locales.ts";
 
 // ── Endpoint contract ──────────────────────────────────────────────────────
 
@@ -124,7 +125,7 @@ export interface RoleboxRolesPanelProps {
   close?: () => void;
   /** Optional callback to open the monitoring view (error line or null). */
   openMonitor?: () => string | null;
-  /** Locale seat; accepted, unused (hardcoded English copy). */
+  /** Locale seat of the registered `rolebox.dock` namespace. */
   t?: (key: string, params?: Record<string, unknown>) => string;
 }
 
@@ -168,11 +169,11 @@ function asStringList(value: unknown): string[] {
  * partially populated or older backend renders a truthful card instead of
  * crashing the page.
  */
-function normalizeRole(item: Record<string, unknown>): RoleboxRoleDto {
+function normalizeRole(item: Record<string, unknown>, copy?: DockTranslate): RoleboxRoleDto {
   const id = asString(item.id) ?? "";
   return {
     id,
-    name: asString(item.name) ?? (id !== "" ? id : "Unnamed role"),
+    name: asString(item.name) ?? (id !== "" ? id : (copy?.("roles.card.unnamed") ?? "Unnamed role")),
     description: asString(item.description) ?? "",
     model: asString(item.model),
     mode: asString(item.mode),
@@ -193,11 +194,11 @@ function normalizeRole(item: Record<string, unknown>): RoleboxRoleDto {
  * empty list would claim "no roles are loaded" about a payload that says
  * nothing of the sort.
  */
-export function normalizeRoles(body: unknown): RoleboxRoleDto[] {
+export function normalizeRoles(body: unknown, copy?: DockTranslate): RoleboxRoleDto[] {
   if (!Array.isArray(body)) return [];
   const roles: RoleboxRoleDto[] = [];
   for (const item of body) {
-    if (isRecord(item)) roles.push(normalizeRole(item));
+    if (isRecord(item)) roles.push(normalizeRole(item, copy));
   }
   return roles;
 }
@@ -223,14 +224,13 @@ function renderValue(value: string | null, fallback: string) {
  * rather than rendering nothing — an absent row would be indistinguishable
  * from "this half was not reported".
  */
-function renderToolRow(label: string, names: string[]) {
+function renderToolRow(label: string, names: string[], copy: DockTranslate) {
   const full = names.join(", ");
   const capped =
     names.length > TOOL_NAME_LIMIT
       ? names.slice(0, TOOL_NAME_LIMIT).join(", ") +
-        " +" +
-        (names.length - TOOL_NAME_LIMIT) +
-        " more"
+        " " +
+        copy("roles.tools.more", { count: names.length - TOOL_NAME_LIMIT })
       : full;
   return (
     <div className={rolesClass.toolRow}>
@@ -238,7 +238,7 @@ function renderToolRow(label: string, names: string[]) {
         {label} ({names.length})
       </span>
       {names.length === 0 ? (
-        <span className={rolesClass.toolEmpty}>none</span>
+        <span className={rolesClass.toolEmpty}>{copy("roles.tools.none")}</span>
       ) : (
         <span className={rolesClass.toolNames} title={full}>
           {capped}
@@ -249,15 +249,15 @@ function renderToolRow(label: string, names: string[]) {
 }
 
 /** The card's tool-policy block, including the explicit "none declared" state. */
-function renderToolPolicy(tools: RoleboxRoleToolsDto | null) {
+function renderToolPolicy(tools: RoleboxRoleToolsDto | null, copy: DockTranslate) {
   if (tools === null) {
-    return <p className={rolesClass.toolsNone}>Tool policy: none declared</p>;
+    return <p className={rolesClass.toolsNone}>{copy("roles.tools.noneDeclared")}</p>;
   }
   return (
     <div className={rolesClass.tools}>
-      <span className={rolesClass.toolsTitle}>Tool policy</span>
-      {renderToolRow("Allow", tools.allow)}
-      {renderToolRow("Deny", tools.deny)}
+      <span className={rolesClass.toolsTitle}>{copy("roles.tools.title")}</span>
+      {renderToolRow(copy("roles.tools.allow"), tools.allow, copy)}
+      {renderToolRow(copy("roles.tools.deny"), tools.deny, copy)}
     </div>
   );
 }
@@ -266,7 +266,7 @@ function renderToolPolicy(tools: RoleboxRoleToolsDto | null) {
  * One role card. Plain render function (called directly, not as a JSX
  * component — the dock convention keeps the render tree flat).
  */
-function renderRoleCard(role: RoleboxRoleDto, index: number) {
+function renderRoleCard(role: RoleboxRoleDto, index: number, copy: DockTranslate) {
   return (
     <article
       className={rolesClass.card}
@@ -278,35 +278,35 @@ function renderRoleCard(role: RoleboxRoleDto, index: number) {
         </h2>
         <span
           className={rolesClass.roleId}
-          title={role.id === "" ? "no id reported" : role.id}
+          title={role.id === "" ? copy("roles.card.noId") : role.id}
         >
-          {role.id === "" ? "no id reported" : role.id}
+          {role.id === "" ? copy("roles.card.noId") : role.id}
         </span>
       </div>
       <p
         className={rolesClass.description}
-        title={role.description === "" ? "No description" : role.description}
+        title={role.description === "" ? copy("roles.card.noDescription") : role.description}
       >
-        {role.description === "" ? "No description" : role.description}
+        {role.description === "" ? copy("roles.card.noDescription") : role.description}
       </p>
       <dl className={rolesClass.kv}>
         <div className={rolesClass.kvRow}>
-          <dt>Model</dt>
-          <dd>{renderValue(role.model, "default")}</dd>
+          <dt>{copy("roles.kv.model")}</dt>
+          <dd>{renderValue(role.model, copy("roles.value.default"))}</dd>
         </div>
         <div className={rolesClass.kvRow}>
-          <dt>Mode</dt>
-          <dd>{renderValue(role.mode, "primary")}</dd>
+          <dt>{copy("roles.kv.mode")}</dt>
+          <dd>{renderValue(role.mode, copy("roles.value.primary"))}</dd>
         </div>
         <div className={rolesClass.kvRow}>
-          <dt>Max steps</dt>
+          <dt>{copy("roles.kv.maxSteps")}</dt>
           <dd>
             {role.maxSteps === null ? (
               <span
                 className={rolesClass.fallback}
-                title="No maxSteps declared on the definition"
+                title={copy("roles.kv.noMaxStepsTitle")}
               >
-                not set
+                {copy("roles.kv.notSet")}
               </span>
             ) : (
               <span className={rolesClass.value}>{role.maxSteps}</span>
@@ -314,14 +314,14 @@ function renderRoleCard(role: RoleboxRoleDto, index: number) {
           </dd>
         </div>
       </dl>
-      {renderToolPolicy(role.tools)}
+      {renderToolPolicy(role.tools, copy)}
     </article>
   );
 }
 
 /** The "no roles loaded" state — explicit, never an empty page. */
-function renderEmptyState() {
-  return <p className={rolesClass.state}>No roles loaded</p>;
+function renderEmptyState(copy: DockTranslate) {
+  return <p className={rolesClass.state}>{copy("roles.state.empty")}</p>;
 }
 
 /**
@@ -364,6 +364,7 @@ function AlertGlyph() {
  * @param props - composed settings-page props (see {@link RoleboxRolesPanelProps}).
  */
 export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
+  const copy: DockTranslate = (key, params) => dockCopy(props.t, key, params);
   /**
    * `null` means "never rendered": it is what distinguishes the first load
    * (skeleton, alert-capable error state) from a refresh with data on screen.
@@ -371,7 +372,7 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
   const [roles, setRoles] = useState<RoleboxRoleDto[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<PanelStatus>({
-    text: "Loading roles…",
+    text: copy("roles.status.loading"),
     error: false,
   });
   /** Manual-refresh trigger; bumping it re-runs the load effect. */
@@ -404,7 +405,7 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
     setReloadNotice(null);
     setLoading(true);
     setStatus({
-      text: isInitialLoad ? "Loading roles…" : "Refreshing…",
+      text: isInitialLoad ? copy("roles.status.loading") : copy("roles.status.refreshing"),
       error: false,
     });
 
@@ -419,23 +420,22 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
         // response, not an empty catalogue — report it instead of claiming
         // "No roles loaded". Per-item malformation is tolerated inside
         // normalizeRoles.
-        if (!Array.isArray(data)) throw new Error("Invalid server response");
-        const next = normalizeRoles(data);
+        if (!Array.isArray(data)) throw new Error(copy("roles.error.invalidResponse"));
+        const next = normalizeRoles(data, copy);
         setRoles(next);
         setStatus({
           text:
             reloadNoticeText ??
-            "Loaded " +
-              next.length +
-              (next.length === 1 ? " role" : " roles") +
-              " · " +
-              new Date().toLocaleTimeString(),
+            copy(next.length === 1 ? "roles.status.loadedOne" : "roles.status.loadedOther", {
+              count: next.length,
+              time: new Date().toLocaleTimeString(),
+            }),
           error: false,
         });
       } catch (err) {
         if (!cancelled) {
           setStatus({
-            text: "Failed to load roles: " + toMessage(err),
+            text: copy("roles.status.loadFailed", { error: toMessage(err) }),
             error: true,
           });
         }
@@ -476,9 +476,9 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
    * follow-up fetch.
    */
   const reloadRoles = async (): Promise<void> => {
-    if (reloading) return;
+    if (loading || reloading) return;
     setReloading(true);
-    setStatus({ text: "Reloading roles…", error: false });
+    setStatus({ text: copy("roles.status.reloading"), error: false });
     try {
       const res = await fetch(RELOAD_ENDPOINT, { method: "POST" });
       const body = (await res.json().catch(() => null)) as unknown;
@@ -489,24 +489,22 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
           isRecord(body) && typeof body.error === "string"
             ? body.error
             : "HTTP " + res.status;
-        setStatus({ text: "Role reload failed: " + message, error: true });
+        setStatus({ text: copy("roles.status.reloadFailed", { error: message }), error: true });
         return;
       }
       const record = isRecord(body) ? body : {};
       setReloadNotice(
-        "Reloaded roles — " +
-          (asNumber(record.discovered) ?? 0) +
-          " discovered, " +
-          (asNumber(record.resolved) ?? 0) +
-          " resolved, " +
-          (asNumber(record.skipped) ?? 0) +
-          " skipped",
+        copy("roles.status.reloaded", {
+          discovered: asNumber(record.discovered) ?? 0,
+          resolved: asNumber(record.resolved) ?? 0,
+          skipped: asNumber(record.skipped) ?? 0,
+        }),
       );
       // Re-fetch the list through the same path the Refresh control uses; the
       // notice rides that fetch so the seat reports the outcome.
       setRefreshToken((count) => count + 1);
     } catch (err) {
-      setStatus({ text: "Role reload failed: " + toMessage(err), error: true });
+      setStatus({ text: copy("roles.status.reloadFailed", { error: toMessage(err) }), error: true });
     } finally {
       setReloading(false);
     }
@@ -557,14 +555,18 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
         </span>
         <span className={rolesClass.errorText}>{status.text}</span>
         <button type="button" className={rolesClass.retry} onClick={refresh}>
-          Retry
+          {copy("roles.action.retry")}
         </button>
       </div>
     );
   } else if (roles === null || roles.length === 0) {
-    body = renderEmptyState();
+    body = renderEmptyState(copy);
   } else {
-    body = <div className={rolesClass.body}>{roles.map(renderRoleCard)}</div>;
+    body = (
+      <div className={rolesClass.body}>
+        {roles.map((role, index) => renderRoleCard(role, index, copy))}
+      </div>
+    );
   }
 
   return (
@@ -574,29 +576,31 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
       aria-busy={loading || reloading}
     >
       <header className={rolesClass.header}>
-        <h1 className={rolesClass.title}>Rolebox</h1>
+        <h1 className={rolesClass.title}>{copy("roles.title")}</h1>
         <span className={rolesClass.count}>
           {roles === null
             ? "…"
-            : roles.length + (roles.length === 1 ? " role" : " roles")}
+            : copy(roles.length === 1 ? "roles.count.one" : "roles.count.other", {
+                count: roles.length,
+              })}
         </span>
         <button
           type="button"
           className={rolesClass.refresh}
-          disabled={loading || reloading}
+          aria-disabled={loading || reloading ? true : undefined}
           onClick={refresh}
         >
           {loading && renderLoadingSpinner()}
-          Refresh
+          {copy("roles.action.refresh")}
         </button>
         <button
           type="button"
           className={rolesClass.reload}
-          disabled={loading || reloading}
+          aria-disabled={loading || reloading ? true : undefined}
           onClick={() => void reloadRoles()}
         >
           {reloading && renderLoadingSpinner()}
-          Reload roles
+          {copy("roles.action.reload")}
         </button>
         {props.openMonitor ? (
           <button
@@ -604,11 +608,11 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
             className={rolesClass.openMonitor}
             onClick={openMonitorTab}
           >
-            Open monitor
+            {copy("roles.action.openMonitor")}
           </button>
         ) : (
           <span className={rolesClass.description}>
-            Open the Rolebox tab next to Chat and Trajectory to monitor this session.
+            {copy("roles.description.monitorHint")}
           </span>
         )}
         {/* The live region is a text seat and never wraps a control: an

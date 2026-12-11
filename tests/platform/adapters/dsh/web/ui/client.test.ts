@@ -50,6 +50,7 @@ const toolRow = await import("../../../../../../src/platform/adapters/dsh/web/ui
 const descriptors = await import("../../../../../../src/platform/adapters/dsh/web/ui/tool-view-descriptors.ts");
 const toolLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/tool-view-locales.ts");
 const suggestLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/suggest-locales.ts");
+const dockLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/dock-locales.ts");
 
 // ── Fakes ──────────────────────────────────────────────────────────────────
 
@@ -147,7 +148,8 @@ describe("dsh web-UI client plugin entry", () => {
     expect(call.options.name).toBe("conversation.input.right");
     expect(call.options.id).toBe("rolebox");
     expect(call.options.order).toBe(40);
-    expect(call.options.locale).toBe("conversation");
+    expect(call.options.locale).toBe(dockLocales.DOCK_NS);
+    expect(dockLocales.DOCK_NS).toBe("rolebox.dock");
 
     // the registered component is the RoleSwitchDock component.
     expect(call.component).toBe(dock.RoleSwitchDock);
@@ -203,7 +205,7 @@ describe("dsh web-UI client plugin entry", () => {
     client.apply({ slots: ctx.slots.slots, locale: ctx.locale.locale });
     ctx.slots.injected.find((entry) => entry.key === "settings.section")!.callback();
     expect(ctx.slots.registered[0]).toMatchObject({
-      options: { name: "settings.section", id: "rolebox", order: 90, label: "Rolebox" },
+      options: { name: "settings.section", id: "rolebox", order: 90, label: "Rolebox", locale: dockLocales.DOCK_NS },
       component: roles.RoleboxRolesPanel,
     });
     expect(ctx.slots.registered[0]!.options.inject).toBeUndefined();
@@ -221,7 +223,13 @@ describe("dsh web-UI client plugin entry", () => {
         component: monitor.RoleboxMonitorPanel,
       },
       {
-        options: { name: "conversation.view", id: "rolebox-logs", order: 40, label: "Logs" },
+        options: {
+          name: "conversation.view",
+          id: "rolebox-logs",
+          order: 40,
+          label: "Logs",
+          locale: dockLocales.DOCK_NS,
+        },
         component: logs.RoleboxLogsPanel,
       },
     ]);
@@ -241,8 +249,8 @@ describe("dsh web-UI client plugin entry", () => {
     expect(ctx.slots.injected).toHaveLength(waits);
     dispose();
     expect(ctx.slots.injectedDisposers).toEqual(Array(waits).fill(1));
-    // TWO locale registrations: the tool-view rows and the suggestion pill.
-    expect(ctx.locale.disposed()).toBe(2);
+    // THREE locale registrations: tool views, suggestion pill, dock/panels.
+    expect(ctx.locale.disposed()).toBe(3);
   });
 
   it("registers one localized tool-call row per rolebox tool name", () => {
@@ -254,7 +262,7 @@ describe("dsh web-UI client plugin entry", () => {
 
     // The dictionaries land in the namespace the rows declare as `locale`,
     // BEFORE the first row renders (a late dictionary would paint raw keys).
-    expect(ctx.locale.registered).toHaveLength(2);
+    expect(ctx.locale.registered).toHaveLength(3);
     const dictionaries = ctx.locale.registered.find(
       (registration) => registration.namespace === toolLocales.TOOL_VIEW_NS,
     )!;
@@ -365,6 +373,25 @@ describe("dsh web-UI client plugin entry", () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("settings unavailable"));
       dispose!();
     } finally { warn.mockRestore(); }
+  });
+
+  it("registers complete en/zh rolebox.dock dictionaries for every copy key", () => {
+    const ctx = createFakeContext();
+    client.apply({ slots: ctx.slots.slots, locale: ctx.locale.locale });
+    const registration = ctx.locale.registered.find(
+      (entry) => entry.namespace === dockLocales.DOCK_NS,
+    );
+    expect(registration).toBeDefined();
+    expect(Object.keys(registration!.dictionaries)).toEqual(["en", "zh"]);
+    expect(dockLocales.DOCK_KEYS.length).toBeGreaterThan(0);
+    for (const key of dockLocales.DOCK_KEYS) {
+      expect(registration!.dictionaries.en![key]).toEqual(expect.any(String));
+      expect(registration!.dictionaries.zh![key]).toEqual(expect.any(String));
+      expect(registration!.dictionaries.en![key]!.length).toBeGreaterThan(0);
+      expect(registration!.dictionaries.zh![key]!.length).toBeGreaterThan(0);
+    }
+    expect(Object.keys(registration!.dictionaries.en!)).toEqual([...dockLocales.DOCK_KEYS]);
+    expect(Object.keys(registration!.dictionaries.zh!)).toEqual([...dockLocales.DOCK_KEYS]);
   });
 
   it("declares the same-origin rolebox API contract on the dock module", () => {

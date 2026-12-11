@@ -153,7 +153,8 @@ export interface SuggestDraftInput {
   model: string;
   /**
    * Why this draft was requested (`"auto"` timer vs `"manual"` button click).
-   * Defaults to `"auto"`; it only selects the prompt's `[none]` rule.
+   * Defaults to `"auto"`. Selects the prompt's `[none]` rule and, for
+   * `"auto"`, strips untrusted tool-summary lines before prompt assembly.
    */
   intent?: DraftIntent;
   /** Caller cancellation (turn/HTTP client). */

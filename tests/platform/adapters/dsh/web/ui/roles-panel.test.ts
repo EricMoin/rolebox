@@ -231,6 +231,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
 const panel = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-roles-panel.tsx");
+const dockLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/dock-locales.ts");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-roles-panel.css.ts");
 const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
@@ -374,6 +375,17 @@ describe("RoleboxRolesPanel", () => {
   });
 
   describe("API contract", () => {
+    it("localizes the settings panel through the rolebox.dock locale seat", async () => {
+      mountPanel({ t: (key: string) => dockLocales.zh[key] ?? key });
+      await settle();
+      expect(textOf(root())).toContain("刷新");
+      expect(textOf(root())).toContain("重新加载角色");
+      expect(textOf(root())).toContain("已加载 2 个角色");
+      expect(textOf(root())).toContain("模型");
+      expect(textOf(root())).toContain("最大步数");
+      expect(textOf(root())).toContain("工具策略");
+    });
+
     it("declares the same-origin roles and reload endpoints", () => {
       expect(panel.ROLES_ENDPOINT).toBe("/rolebox/roles");
       expect(panel.RELOAD_ENDPOINT).toBe("/rolebox/reload");
@@ -498,10 +510,12 @@ describe("RoleboxRolesPanel", () => {
       cfg.roles = [ROLES_BODY[1]!];
       cfg.gate = true;
       click(refreshButton());
-      // In flight: the page is busy and the controls are disabled.
+      // In flight: the page is busy; controls stay focusable via aria-disabled.
       expect(root().props["aria-busy"]).toBe(true);
-      expect(refreshButton().props.disabled).toBe(true);
-      expect(reloadButton().props.disabled).toBe(true);
+      expect(refreshButton().props.disabled).toBeUndefined();
+      expect(reloadButton().props.disabled).toBeUndefined();
+      expect(refreshButton().props["aria-disabled"]).toBe(true);
+      expect(reloadButton().props["aria-disabled"]).toBe(true);
       expect(textOf(statusSeat())).toBe("Refreshing…");
       // The in-flight control uses the shared DSH-shaped loader, not a
       // hand-rolled border spinner.
@@ -518,7 +532,7 @@ describe("RoleboxRolesPanel", () => {
       await settle();
 
       expect(calls).toHaveLength(2);
-      expect(refreshButton().props.disabled).toBe(false);
+      expect(refreshButton().props["aria-disabled"]).toBeUndefined();
       expect(cards()).toHaveLength(1);
       expect(textOf(cards()[0]!)).toContain("QA");
       expect(textOf(statusSeat())).toContain("Loaded 1 role");
@@ -533,9 +547,10 @@ describe("RoleboxRolesPanel", () => {
       expect(calls).toEqual(["GET /rolebox/roles"]);
 
       click(reloadButton());
-      // In flight: the page is busy and both controls are gated.
+      // In flight: the page is busy and both controls are gated via aria-disabled.
       expect(root().props["aria-busy"]).toBe(true);
-      expect(reloadButton().props.disabled).toBe(true);
+      expect(reloadButton().props.disabled).toBeUndefined();
+      expect(reloadButton().props["aria-disabled"]).toBe(true);
       expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(1);
       await settle();
 

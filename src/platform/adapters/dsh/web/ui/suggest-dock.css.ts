@@ -64,7 +64,7 @@ export const suggestCss = `
     color var(--rolebox-dur-fast, 130ms) var(--rolebox-ease, cubic-bezier(0.4, 0, 0.2, 1));
 }
 
-.rolebox-suggest-button:hover:not(:disabled) {
+.rolebox-suggest-button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--rolebox-surface-hover, rgba(38, 49, 72, 0.06));
   color: var(--rolebox-ink-glyph, rgb(129, 133, 140));
 }
@@ -80,7 +80,8 @@ export const suggestCss = `
   border-radius: var(--rolebox-radius-control, 8px);
 }
 
-.rolebox-suggest-button:disabled {
+.rolebox-suggest-button:disabled,
+.rolebox-suggest-button[aria-disabled="true"] {
   cursor: default;
   color: var(--rolebox-ink-glyph, rgb(129, 133, 140));
 }

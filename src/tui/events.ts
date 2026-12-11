@@ -18,7 +18,7 @@
  * @module
  */
 
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   tryReadJson,
@@ -263,32 +263,64 @@ function toGraphEvent(record: GraphEvent): RoleboxEvent | null {
  *   `graph_node_start` (status `running`) and `graph_node_end` (its terminal
  *   `status` field).
  *
- * Pure and total — never throws, never mutates the input maps; callers hold
- * the returned copies as the new live state.
+ * The fold mutates the caller-owned maps IN PLACE and returns them, avoiding a
+ * full-map copy on every 250ms batch. `changed` says whether any stored value
+ * actually changed so the caller can avoid publishing a no-op render update.
+ * Total — never throws.
  */
 export function foldGraphSignals(
   events: readonly RoleboxEvent[],
-  graphSignals: ReadonlyMap<string, string>,
-  nodeSignals: ReadonlyMap<string, string>,
-): { graphSignals: Map<string, string>; nodeSignals: Map<string, string> } {
-  const nextGraph = new Map(graphSignals);
-  const nextNodes = new Map(nodeSignals);
+  graphSignals: Map<string, string>,
+  nodeSignals: Map<string, string>,
+): { graphSignals: Map<string, string>; nodeSignals: Map<string, string>; changed: boolean } {
+  let changed = false;
+  const setIfChanged = (map: Map<string, string>, key: string, status: string): void => {
+    if (map.get(key) === status) return;
+    map.set(key, status);
+    changed = true;
+  };
   for (const e of events) {
     switch (e.type) {
       case "graph_signal":
-        if (e.status) nextGraph.set(e.graphId, e.status);
+        if (e.status) setIfChanged(graphSignals, e.graphId, e.status);
         break;
       case "graph_node_start":
-        nextNodes.set(`${e.graphId}::${e.nodeId}`, e.status);
-        break;
       case "graph_node_end":
-        nextNodes.set(`${e.graphId}::${e.nodeId}`, e.status);
+        setIfChanged(nodeSignals, `${e.graphId}::${e.nodeId}`, e.status);
         break;
       default:
         break;
     }
   }
-  return { graphSignals: nextGraph, nodeSignals: nextNodes };
+  return { graphSignals, nodeSignals, changed };
+}
+
+/**
+ * Prune live graph/node signals against the current snapshot (plus any graph
+ * events observed this tick, so a graph that just appeared is not dropped
+ * before the snapshot catches up). Mutates the maps; returns whether anything
+ * was removed.
+ */
+export function pruneGraphSignals(
+  graphSignals: Map<string, string>,
+  nodeSignals: Map<string, string>,
+  keepGraphIds: ReadonlySet<string>,
+  keepNodeKeys: ReadonlySet<string>,
+): boolean {
+  let changed = false;
+  for (const graphId of graphSignals.keys()) {
+    if (!keepGraphIds.has(graphId)) {
+      graphSignals.delete(graphId);
+      changed = true;
+    }
+  }
+  for (const key of nodeSignals.keys()) {
+    if (!keepNodeKeys.has(key)) {
+      nodeSignals.delete(key);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /**
@@ -305,26 +337,60 @@ export function foldGraphSignals(
  *
  * Never throws: a missing directory / unreadable file degrades to no events.
  */
+/** One window read per poll step keeps memory bounded for large event logs. */
+const READ_WINDOW_BYTES = 64 * 1024;
+
+/** Bound on tracked graph-event files; oldest entries are evicted past this cap. */
+const MAX_TRACKED_GRAPH_FILES = 64;
+
+interface GraphFileCursor {
+  /** Byte offset of the first byte after the last complete line consumed. */
+  offset: number;
+  /** File size observed on the previous poll (skip unchanged files). */
+  size: number;
+  mtimeMs: number;
+  ino: number;
+}
+
 export class GraphEventPoll {
   private readonly stateDir: string;
-  private readonly offsets = new Map<string, number>();
+  private readonly offsets = new Map<string, GraphFileCursor>();
+  private bytesReadTotal = 0;
 
   constructor(stateDir: string) {
     this.stateDir = stateDir;
   }
 
+  /** Number of files currently tracked (pruned against the live file set). */
+  get trackedFileCount(): number {
+    return this.offsets.size;
+  }
+
+  /** Total bytes read from disk by this poller (diagnostic/test probe). */
+  get totalBytesRead(): number {
+    return this.bytesReadTotal;
+  }
+
   /** Return new {@link RoleboxEvent}s since the last poll (empty on none). */
   poll(): RoleboxEvent[] {
     const events: RoleboxEvent[] = [];
+    const paths = listNDJSONFiles(this.stateDir, "graph-events-");
+    const present = new Set(paths);
 
-    for (const path of listNDJSONFiles(this.stateDir, "graph-events-")) {
-      let offset = this.offsets.get(path) ?? 0;
+    // Prune cursors for files that disappeared (GC/rotation).
+    for (const trackedPath of this.offsets.keys()) {
+      if (!present.has(trackedPath)) this.offsets.delete(trackedPath);
+    }
 
-      let content: string;
+    for (const path of paths) {
+      let stat;
       try {
-        content = readFileSync(path, "utf-8");
+        stat = statSync(path);
       } catch (err) {
-        if (err instanceof Error && "code" in err && err.code === "ENOENT") continue;
+        if (err instanceof Error && "code" in err && err.code === "ENOENT") {
+          this.offsets.delete(path);
+          continue;
+        }
         log.debug("the graph-event file could not be read, so this poll skipped it", {
           path,
           reason: describeFailure(err),
@@ -332,28 +398,87 @@ export class GraphEventPoll {
         continue;
       }
 
-      if (offset > content.length) {
-        // File truncated below the tracked offset — restart from the top.
-        offset = 0;
-      }
-
-      const rest = content.slice(offset);
-      const nlIdx = rest.lastIndexOf("\n");
-      if (nlIdx === -1) {
-        // No complete line in the remaining tail (empty or a lone partial).
-        this.offsets.set(path, offset);
+      const previous = this.offsets.get(path);
+      if (
+        previous !== undefined &&
+        previous.size === stat.size &&
+        previous.mtimeMs === stat.mtimeMs &&
+        previous.ino === stat.ino
+      ) {
+        // Unchanged file: skip opening/reading it entirely.
         continue;
       }
 
-      const completeLines = rest.slice(0, nlIdx).split("\n");
-      this.offsets.set(path, offset + nlIdx + 1);
+      let offset = previous?.offset ?? 0;
+      if (previous !== undefined && (stat.size < previous.offset || stat.ino !== previous.ino)) {
+        // File truncated/replaced below the tracked offset — restart at byte 0.
+        offset = 0;
+      }
 
-      for (const line of completeLines) {
-        if (line.trim() === "") continue;
-        const parsed = parseGraphEventLine(line);
-        if (!parsed) continue; // corrupted complete line — skip, never re-emit
-        const evt = toGraphEvent(parsed);
-        if (evt) events.push(evt);
+      let committed = offset;
+      if (stat.size > offset) {
+        let fd: number;
+        try {
+          fd = openSync(path, "r");
+        } catch (err) {
+          if (err instanceof Error && "code" in err && err.code === "ENOENT") {
+            this.offsets.delete(path);
+            continue;
+          }
+          log.debug("the graph-event file could not be opened, so this poll skipped it", {
+            path,
+            reason: describeFailure(err),
+          });
+          continue;
+        }
+        try {
+          const window = Buffer.allocUnsafe(READ_WINDOW_BYTES);
+          let position = offset;
+          let leftover = Buffer.alloc(0);
+          while (position < stat.size) {
+            const toRead = Math.min(READ_WINDOW_BYTES, stat.size - position);
+            let bytes: number;
+            try {
+              bytes = readSync(fd, window, 0, toRead, position);
+            } catch (err) {
+              log.debug("the graph-event file could not be read, so this poll skipped its tail", {
+                path,
+                reason: describeFailure(err),
+              });
+              break;
+            }
+            if (bytes <= 0) break;
+            this.bytesReadTotal += bytes;
+            const chunk = window.subarray(0, bytes);
+            const chunkStart = position - leftover.length;
+            const combined = leftover.length === 0 ? chunk : Buffer.concat([leftover, chunk]);
+            position += bytes;
+            const lastNewline = combined.lastIndexOf(0x0a);
+            if (lastNewline === -1) {
+              leftover = combined;
+              continue;
+            }
+            const complete = combined.subarray(0, lastNewline + 1);
+            committed = chunkStart + complete.length;
+            consumeCompleteLines(complete, events);
+            leftover = combined.subarray(lastNewline + 1);
+          }
+        } finally {
+          closeSync(fd);
+        }
+      }
+
+      this.offsets.delete(path);
+      this.offsets.set(path, {
+        offset: committed,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ino: stat.ino,
+      });
+      while (this.offsets.size > MAX_TRACKED_GRAPH_FILES) {
+        const oldest = this.offsets.keys().next().value;
+        if (oldest === undefined || oldest === path) break;
+        this.offsets.delete(oldest);
       }
     }
 
@@ -363,6 +488,17 @@ export class GraphEventPoll {
   /** Forget all tracked offsets (e.g. on dispose). */
   reset(): void {
     this.offsets.clear();
+  }
+}
+
+/** Parse complete newline-terminated lines from one decoded buffer window. */
+function consumeCompleteLines(complete: Buffer, events: RoleboxEvent[]): void {
+  for (const line of complete.toString("utf-8").split("\n")) {
+    if (line.trim() === "") continue;
+    const parsed = parseGraphEventLine(line);
+    if (!parsed) continue; // corrupted complete line — skip, never re-emit
+    const evt = toGraphEvent(parsed);
+    if (evt) events.push(evt);
   }
 }
 
@@ -423,12 +559,18 @@ export function createEventBridge(
 
   function readDispatchEvents(): RoleboxEvent[] {
     const events: RoleboxEvent[] = [];
+    const seenTasks = new Set<string>();
+    let scanComplete = true;
     try {
       for (const dispatchPath of listStateFiles(stateDir, "dispatch-")) {
         const raw = tryReadJson(dispatchPath);
-        if (raw === null) continue;
+        if (raw === null) {
+          scanComplete = false;
+          continue;
+        }
         const file = parseDispatchFile(raw);
         if (file === null) {
+          scanComplete = false;
           log.warn("a dispatch state file was ignored because it has no tasks array", {
             path: dispatchPath,
           });
@@ -442,6 +584,7 @@ export function createEventBridge(
         }
 
         for (const st of file.tasks) {
+          seenTasks.add(st.id);
           const sessionId = st.sessionId ?? "";
           const prev = knownTasks.get(st.id);
           const now: TaskState = {
@@ -510,6 +653,11 @@ export function createEventBridge(
           }
         }
       }
+      if (scanComplete) {
+        for (const id of knownTasks.keys()) {
+          if (!seenTasks.has(id)) knownTasks.delete(id);
+        }
+      }
     } catch (err) {
       if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
         log.warn("dispatch state polling failed; this tick skipped task transitions", {
@@ -522,12 +670,18 @@ export function createEventBridge(
 
   function readFunctionEvents(): RoleboxEvent[] {
     const events: RoleboxEvent[] = [];
+    const seenFunctions = new Set<string>();
+    let scanComplete = true;
     try {
       for (const fnstatePath of listStateFiles(stateDir, "fnstate-")) {
         const raw = tryReadJson(fnstatePath);
-        if (raw === null) continue;
+        if (raw === null) {
+          scanComplete = false;
+          continue;
+        }
         const file = parseFunctionStateFile(raw);
         if (file === null) {
+          scanComplete = false;
           log.warn("a function state file was ignored because it has no sessions array", {
             path: fnstatePath,
           });
@@ -544,6 +698,7 @@ export function createEventBridge(
         for (const session of file.sessions) {
           for (const fn of session.fns) {
             const key = `${session.sessionId}\u0000${fn.name}`;
+            seenFunctions.add(key);
             const prev = knownFunctions.get(key);
             const now: FunctionState = { phase: fn.state.phase };
 
@@ -579,6 +734,11 @@ export function createEventBridge(
               }
             }
           }
+        }
+      }
+      if (scanComplete) {
+        for (const key of knownFunctions.keys()) {
+          if (!seenFunctions.has(key)) knownFunctions.delete(key);
         }
       }
     } catch (err) {

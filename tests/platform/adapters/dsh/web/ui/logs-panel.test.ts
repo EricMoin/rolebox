@@ -184,6 +184,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
 const panel = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-logs-panel.tsx");
+const dockLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/dock-locales.ts");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/rolebox-logs-panel.css.ts");
 const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
@@ -1057,6 +1058,8 @@ describe("RoleboxLogsPanel", () => {
       queue = [{ body: page([rec({ message: "next" })], "c2"), hold: true }];
       click(refreshButton());
       expect(byClass(css.logsClass.root)[0]!.props["aria-busy"]).toBe(true);
+      // Refresh stays natively focusable while busy (no disabled focus drop).
+      expect(refreshButton().props.disabled).toBeUndefined();
       expect(byClass(css.logsClass.skeleton)).toHaveLength(0);
       expect(emptyText()).toBe("");
       expect(rows()).toHaveLength(1);
@@ -1233,6 +1236,36 @@ describe("RoleboxLogsPanel", () => {
       expect(cssText).not.toContain("animation-delay");
     });
 
+    it("announces state changes only and keeps timestamps outside the live region", async () => {
+      queue = [{ body: page([rec({ message: "one" })], "c1") }];
+      mountPanel();
+      await settle();
+
+      expect(textOf(statusSeat())).toBe("Log view live");
+      expect(textOf(statusSeat())).not.toContain("Updated");
+      expect(textOf(statusSeat())).not.toMatch(/\d{2}:\d{2}/);
+      const stamp = byClass("rolebox-logs-live-time")[0]!;
+      expect(textOf(stamp)).toMatch(/\d{2}:\d{2}:\d{2}/);
+      expect(textOf(statusSeat())).not.toContain(textOf(stamp));
+
+      // Another successful poll updates records/time but not the live region text.
+      queue = [{ body: page([rec({ message: "two" })], "c2") }];
+      await tick();
+      expect(rowTexts().join(" ")).toContain("two");
+      expect(textOf(statusSeat())).toBe("Log view live");
+
+      // Failure and recovery are state changes and are announced once each.
+      queue = [{ status: 503, body: { ok: false, error: "gone" } }];
+      await tick();
+      expect(textOf(statusSeat())).toBe("Read failed");
+      queue = [{ body: page([rec({ message: "three" })], "c3") }];
+      await tick();
+      expect(textOf(statusSeat())).toBe("Log view recovered — live updates resumed");
+      queue = [{ body: page([rec({ message: "four" })], "c4") }];
+      await tick();
+      expect(textOf(statusSeat())).toBe("Log view recovered — live updates resumed");
+    });
+
     it("announces the poll outcome in one live region, not many", async () => {
       // Render the panel this test asserts on rather than inheriting whichever
       // render a sibling test happened to leave in the harness's shared tree.
@@ -1243,6 +1276,23 @@ describe("RoleboxLogsPanel", () => {
       await settle();
       expect(allNodes().filter((node) => node.props.role === "status")).toHaveLength(1);
     });
+  });
+});
+
+describe("RoleboxLogsPanel locale", () => {
+  it("localizes panel copy through the rolebox.dock locale seat", async () => {
+    queue = [{ body: page([rec()], "c1") }];
+    mountPanel({ t: (key: string) => dockLocales.zh[key] ?? key });
+    await settle();
+
+    expect(textOf(byClass(css.logsClass.title)[0]!)).toBe("日志");
+    expect(textOf(statusSeat())).toBe("日志视图已连接");
+    const buttons = byClass(css.logsClass.button).map((node) => textOf(node));
+    expect(buttons.some((text) => text.includes("刷新"))).toBe(true);
+    expect(buttons).toContain("暂停");
+    expect(textOf(byClass(css.logsClass.source)[0]!)).toContain("来源");
+    expect(textOf(byClass(css.logsClass.factLabel)[0]!)).toBe("记录");
+    expect(textOf(byClass("rolebox-logs-select")[0]!)).toContain("所有通道");
   });
 });
 

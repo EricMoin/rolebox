@@ -94,6 +94,7 @@
 import { useState, useEffect, useRef } from "react";
 import { dockClass } from "./role-switch-dock.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
+import { dockCopy, type DockKey } from "./dock-locales.ts";
 
 /**
  * Structural role DTO — the `GET /rolebox/roles` list item. Mirrors the
@@ -185,7 +186,7 @@ export interface RoleSwitchDockProps {
   useSessions?: <T>(selector: (snapshot: RoleSwitchSessionsSnapshot | undefined) => T) => T;
   /** Global workspaces selector (standard DSH global seat; optional in standalone tests). */
   useWorkspaces?: <T>(selector: (snapshot: RoleSwitchWorkspacesSnapshot | undefined) => T) => T;
-  /** Locale seat (declared `locale: 'conversation'`); accepted, not used. */
+  /** Locale seat of the registered `rolebox.dock` namespace. */
   t?: (key: string, params?: Record<string, unknown>) => string;
 }
 
@@ -283,7 +284,10 @@ interface RoleboxMutation {
 }
 
 /** Parse a rolebox mutation response into a normalized {@link RoleboxMutation}. */
-async function readMutation(res: Response): Promise<RoleboxMutation> {
+async function readMutation(
+  res: Response,
+  invalidResponse = "Invalid server response",
+): Promise<RoleboxMutation> {
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   return {
     ok: res.ok && data.ok === true,
@@ -293,7 +297,7 @@ async function readMutation(res: Response): Promise<RoleboxMutation> {
       typeof data.error === "string"
         ? data.error
         : res.ok
-          ? "Invalid server response"
+          ? invalidResponse
           : "HTTP " + res.status,
   };
 }
@@ -502,6 +506,11 @@ export function resetStagedBlankRoleForTests(): void {
   stagedBlankRole = null;
 }
 
+/** Snapshot the staged blank-session handoff state for unit tests. */
+export function getStagedBlankRoleForTests(): StagedBlankRole | null {
+  return stagedBlankRole === null ? null : { ...stagedBlankRole };
+}
+
 const NOOP_USE_SESSION: NonNullable<RoleSwitchDockProps["useSession"]> = (selector) =>
   selector(undefined);
 const NOOP_USE_SESSIONS: NonNullable<RoleSwitchDockProps["useSessions"]> = (selector) =>
@@ -618,7 +627,9 @@ export function RoleSwitchDock({
   useSession,
   useSessions,
   useWorkspaces,
+  t,
 }: RoleSwitchDockProps) {
+  const copy = (key: DockKey, params?: Record<string, unknown>): string => dockCopy(t, key, params);
   const readSession = useSession ?? NOOP_USE_SESSION;
   const readSessions = useSessions ?? NOOP_USE_SESSIONS;
   const readWorkspaces = useWorkspaces ?? NOOP_USE_WORKSPACES;
@@ -657,7 +668,7 @@ export function RoleSwitchDock({
     { kind: "switch"; role: string } | { kind: "clear" } | null
   >(null);
   const [status, setStatus] = useState<DockStatus>({
-    text: "Loading roles…",
+    text: copy("dock.status.loading"),
     error: false,
   });
   /**
@@ -684,6 +695,15 @@ export function RoleSwitchDock({
   /** Latest session/workspace snapshot for async load completion without extra reloads. */
   const sessionMetaRef = useRef({ blankStatus, subagent, workspaceId, cwd });
   sessionMetaRef.current = { blankStatus, subagent, workspaceId, cwd };
+  /** Latest session id, read by in-flight mutation continuation guards. */
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  /**
+   * Monotonic mutation token. Incremented on every session change and every
+   * new switch/clear request so a stale response can never write into the
+   * current session's state or staged blank-session handoff.
+   */
+  const mutationTokenRef = useRef(0);
 
   /** Popover openness — derived from `collapsed` and read by both handlers. */
   const open = !collapsed;
@@ -710,6 +730,8 @@ export function RoleSwitchDock({
   // session switch must never render stale state, but a Reload must not throw
   // away the user's filter or the open list.
   useEffect(() => {
+    mutationTokenRef.current += 1;
+    setBusy(false);
     setLoadedSessionId(null);
     setRoleState("loading");
     setRoles([]);
@@ -717,7 +739,7 @@ export function RoleSwitchDock({
     setFailedAction(null);
     setCollapsed(true);
     setQuery("");
-    setStatus({ text: "Loading roles…", error: false });
+    setStatus({ text: copy("dock.status.loading"), error: false });
   }, [sessionId]);
 
   // Load the role list and the session's persisted active role. Re-runs on a
@@ -727,12 +749,24 @@ export function RoleSwitchDock({
   useEffect(() => {
     let cancelled = false;
     setRoleState("loading");
-    setStatus({ text: "Loading roles…", error: false });
+    setStatus({ text: copy("dock.status.loading"), error: false });
+
+    /** Best-effort active-role probe: never rejects, malformed/error -> base. */
+    async function probeActiveRole(targetSessionId: string): Promise<string | null> {
+      try {
+        const res = await fetch(ACTIVE_ENDPOINT + "?session=" + encodeURIComponent(targetSessionId));
+        if (!res.ok) return null;
+        const data = (await res.json()) as unknown;
+        return isActiveBody(data) ? data.role : null;
+      } catch {
+        return null;
+      }
+    }
 
     async function loadDockState(): Promise<void> {
-      const [rolesRes, activeRes] = await Promise.all([
+      const [rolesRes, probeActive] = await Promise.all([
         fetch(ROLES_ENDPOINT),
-        fetch(ACTIVE_ENDPOINT + "?session=" + encodeURIComponent(sessionId)),
+        probeActiveRole(sessionId),
       ]);
       if (cancelled) return;
       if (!rolesRes.ok) throw new Error("HTTP " + rolesRes.status);
@@ -742,14 +776,10 @@ export function RoleSwitchDock({
         ? (rolesData as RoleSwitchRoleDto[])
         : [];
 
-      // Best-effort active-role probe: a non-ok or malformed response (e.g.
-      // an older backend without the endpoint) just leaves the seat
-      // unhighlighted — it must not fail the whole dock.
-      let active: string | null = null;
-      if (activeRes.ok) {
-        const activeData = (await activeRes.json()) as unknown;
-        if (isActiveBody(activeData)) active = activeData.role;
-      }
+      // Best-effort active-role probe: a non-ok, malformed or network-failed
+      // response just leaves the seat unhighlighted — it must not fail the
+      // whole dock or discard a good role list.
+      let active: string | null = probeActive;
 
       const live = sessionMetaRef.current;
       const staged = stagedBlankRole;
@@ -799,7 +829,7 @@ export function RoleSwitchDock({
       if (cancelled) return;
       setRoleState("unknown");
       setStatus({
-        text: "Failed to load roles: " + toMessage(err),
+        text: copy("dock.status.loadFailed", { error: toMessage(err) }),
         error: true,
       });
     });
@@ -886,21 +916,26 @@ export function RoleSwitchDock({
    * row.
    */
   async function switchRole(role: string): Promise<void> {
-    if (busy) return;
+    if (busy || sessionIdRef.current !== sessionId) return;
+    const requestSessionId = sessionId;
+    const requestToken = ++mutationTokenRef.current;
+    const isCurrent = (): boolean =>
+      mutationTokenRef.current === requestToken && sessionIdRef.current === requestSessionId;
     const switchedName = roles.find((item) => item.id === role)?.name ?? role;
     setBusy(true);
-    setStatus({ text: "Switching to " + switchedName + "…", error: false });
+    setStatus({ text: copy("dock.status.switching", { name: switchedName }), error: false });
     try {
       const res = await fetch(SWITCH_ENDPOINT, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ role, session: sessionId }),
+        body: JSON.stringify({ role, session: requestSessionId }),
       });
-      const result = await readMutation(res);
+      const result = await readMutation(res, copy("dock.error.invalidResponse"));
+      if (!isCurrent()) return;
       if (!result.ok) {
         setFailedAction({ kind: "switch", role });
         setStatus({
-          text: "Switch failed: " + result.error + " — retry below",
+          text: copy("dock.status.switchFailed", { error: result.error }),
           error: true,
         });
         return;
@@ -910,7 +945,7 @@ export function RoleSwitchDock({
       const live = sessionMetaRef.current;
       if (live.subagent === null && live.blankStatus === "blank") {
         stagedBlankRole = {
-          sessionId,
+          sessionId: requestSessionId,
           workspaceId: live.workspaceId,
           cwd: live.cwd,
           role: result.role,
@@ -923,7 +958,7 @@ export function RoleSwitchDock({
       // but the live region still announces the change for assistive
       // technology.
       setStatus({
-        text: switchedName + " is now the active role",
+        text: copy("dock.status.switched", { name: switchedName }),
         error: false,
         srOnly: true,
       });
@@ -932,13 +967,14 @@ export function RoleSwitchDock({
       // focus to <body>; return it to the toggle the user came from.
       headerRef.current?.focus?.();
     } catch (err) {
+      if (!isCurrent()) return;
       setFailedAction({ kind: "switch", role });
       setStatus({
-        text: "Switch failed: " + toMessage(err) + " — retry below",
+        text: copy("dock.status.switchFailed", { error: toMessage(err) }),
         error: true,
       });
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }
 
@@ -950,19 +986,24 @@ export function RoleSwitchDock({
    * previous active role and leaves `failedAction` set for the Retry row.
    */
   async function clearRole(): Promise<void> {
-    if (busy) return;
+    if (busy || sessionIdRef.current !== sessionId) return;
+    const requestSessionId = sessionId;
+    const requestToken = ++mutationTokenRef.current;
+    const isCurrent = (): boolean =>
+      mutationTokenRef.current === requestToken && sessionIdRef.current === requestSessionId;
     setBusy(true);
-    setStatus({ text: "Returning to base agent…", error: false });
+    setStatus({ text: copy("dock.status.clearing"), error: false });
     try {
       const res = await fetch(
-        CLEAR_ENDPOINT + "?session=" + encodeURIComponent(sessionId),
+        CLEAR_ENDPOINT + "?session=" + encodeURIComponent(requestSessionId),
         { method: "DELETE" },
       );
-      const result = await readMutation(res);
+      const result = await readMutation(res, copy("dock.error.invalidResponse"));
+      if (!isCurrent()) return;
       if (!result.ok) {
         setFailedAction({ kind: "clear" });
         setStatus({
-          text: "Clear failed: " + result.error + " — retry below",
+          text: copy("dock.status.clearFailed", { error: result.error }),
           error: true,
         });
         return;
@@ -972,27 +1013,28 @@ export function RoleSwitchDock({
       const live = sessionMetaRef.current;
       if (live.subagent === null && live.blankStatus === "blank") {
         stagedBlankRole = {
-          sessionId,
+          sessionId: requestSessionId,
           workspaceId: live.workspaceId,
           cwd: live.cwd,
           role: null,
         };
       }
       setStatus({
-        text: "Returned to the base agent",
+        text: copy("dock.status.cleared"),
         error: false,
         srOnly: true,
       });
       setCollapsed(true);
       headerRef.current?.focus?.();
     } catch (err) {
+      if (!isCurrent()) return;
       setFailedAction({ kind: "clear" });
       setStatus({
-        text: "Clear failed: " + toMessage(err) + " — retry below",
+        text: copy("dock.status.clearFailed", { error: toMessage(err) }),
         error: true,
       });
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }
 
@@ -1030,23 +1072,22 @@ export function RoleSwitchDock({
       : (roles.find((role) => role.id === activeRole)?.name ?? activeRole);
   const valueLabel =
     roleState === "loading"
-      ? "Loading…"
+      ? copy("dock.value.loading")
       : roleState === "unknown"
-        ? "Unknown"
-        : (activeName ?? "Base agent");
+        ? copy("dock.value.unknown")
+        : (activeName ?? copy("dock.value.base"));
   const chipKind: "active" | "base" | null =
     roleState === "ready" ? (activeRole === null ? "base" : "active") : null;
-  const spokenValue = chipKind === "base" ? "base agent" : valueLabel;
+  const spokenValue = chipKind === "base" ? copy("dock.value.baseSpoken") : valueLabel;
   const headerLabel =
-    "Role picker: " +
-    spokenValue +
-    (chipKind === "active" ? " is active" : "") +
-    (collapsed ? ". Expand role list." : ". Collapse role list.");
+    copy("dock.header.picker", { value: spokenValue }) +
+    (chipKind === "active" ? copy("dock.header.activeSuffix") : "") +
+    (collapsed ? copy("dock.header.expand") : copy("dock.header.collapse"));
 
   const countText =
     needle === ""
       ? String(roles.length)
-      : visibleRoles.length + " of " + roles.length;
+      : copy("dock.count.filtered", { shown: visibleRoles.length, total: roles.length });
 
   return (
     <div
@@ -1086,7 +1127,7 @@ export function RoleSwitchDock({
                 className={dockClass.chip + " " + dockClass.chipActive}
                 aria-hidden="true"
               >
-                Active
+                {copy("dock.chip.active")}
               </span>
             )}
             {roleState === "loading" ? renderLoadingSpinner() : (
@@ -1138,8 +1179,8 @@ export function RoleSwitchDock({
                   type="text"
                   className={dockClass.filterInput}
                   value={query}
-                  placeholder="Filter roles"
-                  aria-label="Filter roles"
+                  placeholder={copy("dock.filter.placeholder")}
+                  aria-label={copy("dock.filter.placeholder")}
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(event: { target: { value: string } }) =>
@@ -1164,7 +1205,7 @@ export function RoleSwitchDock({
                   <button
                     type="button"
                     className={dockClass.filterClear}
-                    aria-label="Clear filter"
+                    aria-label={copy("dock.filter.clear")}
                     onClick={() => setQuery("")}
                   >
                     <ClearGlyph />
@@ -1175,7 +1216,7 @@ export function RoleSwitchDock({
             <div
               className={dockClass.list}
               role="group"
-              aria-label="Switchable roles"
+              aria-label={copy("dock.list.label")}
             >
               {visibleRoles.map((role) => {
                 const meta = [role.description, role.model, role.mode]
@@ -1187,7 +1228,7 @@ export function RoleSwitchDock({
                     key={role.id}
                     type="button"
                     className={dockClass.row}
-                    disabled={busy}
+                    aria-disabled={busy ? true : undefined}
                     aria-current={isActive ? "true" : undefined}
                     onClick={() => {
                       void switchRole(role.id);
@@ -1216,7 +1257,7 @@ export function RoleSwitchDock({
               })}
               {needle !== "" && visibleRoles.length === 0 && (
                 <div className={dockClass.empty} role="status">
-                  No roles match “{query.trim()}”
+                  {copy("dock.empty.noMatch", { query: query.trim() })}
                 </div>
               )}
               {roles.length === 0 && needle === "" && roleState === "loading" && (
@@ -1241,7 +1282,7 @@ export function RoleSwitchDock({
                 (roleState === "unknown" ? (
                   <div className={dockClass.empty}>
                     <span className={dockClass.emptyTitle}>
-                      Couldn&apos;t load roles
+                      {copy("dock.empty.loadFailedTitle")}
                     </span>
                     <span className={dockClass.emptyBody}>{status.text}</span>
                     <button
@@ -1249,20 +1290,20 @@ export function RoleSwitchDock({
                       className={dockClass.emptyAction}
                       onClick={reload}
                     >
-                      Reload
+                      {copy("dock.action.reload")}
                     </button>
                   </div>
                 ) : (
                   <div className={dockClass.empty}>
                     <span className={dockClass.emptyBody}>
-                      No switchable roles in this project.
+                      {copy("dock.empty.none")}
                     </span>
                     <button
                       type="button"
                       className={dockClass.emptyAction}
                       onClick={reload}
                     >
-                      Reload
+                      {copy("dock.action.reload")}
                     </button>
                   </div>
                 ))}
@@ -1270,16 +1311,18 @@ export function RoleSwitchDock({
                 <button
                   type="button"
                   className={dockClass.row}
-                  disabled={busy}
-                  onClick={retryLastAction}
+                aria-disabled={busy ? true : undefined}
+                onClick={retryLastAction}
                 >
-                  <span className={dockClass.name}>Retry</span>
+                  <span className={dockClass.name}>{copy("dock.action.retry")}</span>
                   <span className={dockClass.meta}>
                     {failedAction.kind === "clear"
-                      ? "Return to base agent"
-                      : "Switch to " +
-                        (roles.find((item) => item.id === failedAction.role)
-                          ?.name ?? failedAction.role)}
+                      ? copy("dock.action.clear")
+                      : copy("dock.action.switchTo", {
+                          name:
+                            roles.find((item) => item.id === failedAction.role)?.name ??
+                            failedAction.role,
+                        })}
                   </span>
                 </button>
               )}
@@ -1287,14 +1330,14 @@ export function RoleSwitchDock({
                 <button
                   type="button"
                   className={dockClass.row}
-                  disabled={busy}
+                  aria-disabled={busy ? true : undefined}
                   onClick={() => {
                     void clearRole();
                   }}
                 >
-                  <span className={dockClass.name}>Return to base agent</span>
+                  <span className={dockClass.name}>{copy("dock.action.clear")}</span>
                   <span className={dockClass.meta} aria-hidden="true">
-                    clear active role
+                    {copy("dock.action.clearMeta")}
                   </span>
                 </button>
               )}

@@ -28,6 +28,7 @@ import { formatLogLine } from "../../src/log/sinks/console.ts";
 import type { LogRecord } from "../../src/log/types.ts";
 import { SIDEBAR_WIDTH } from "../../src/tui/layout.ts";
 import { type ThemeColors } from "../../src/tui/helpers.ts";
+import { displayWidth } from "../../src/utils/text-format.ts";
 import type { LogsProps } from "../../src/tui/components/Logs.tsx";
 
 // Same transform the TUI build applies (`scripts/build-tui.ts`). It has to be
@@ -212,6 +213,19 @@ describe("the line format", () => {
     // a marker like `tail-marker` sits — the tail is what a right-truncation
     // would have thrown away.
     expect(line).toContain("l-marker");
+  });
+
+  it("keeps CJK and emoji records inside the display-cell budget", () => {
+    const cjk = rec(1_000, "info", "alpha", "角色配置加载与字段名需要按显示列宽截断才能放进四十格侧栏并且保持单行 🚀🚀");
+    const line = logs.renderLogRecordLine(cjk, 36);
+    expect(displayWidth(line)).toBeLessThanOrEqual(36);
+    expect(line.startsWith("[info] alpha")).toBe(true);
+    expect(line).toContain("\u2026");
+
+    for (let width = 8; width <= 40; width += 1) {
+      const cut = logs.renderLogRecordLine(cjk, width);
+      expect(displayWidth(cut)).toBeLessThanOrEqual(width);
+    }
   });
 
   it("keeps one row per record even for a message that cannot be shortened", () => {

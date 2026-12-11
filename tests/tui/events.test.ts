@@ -4,7 +4,7 @@ import { mkdirSync, appendFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-import { GraphEventPoll, foldGraphSignals } from "../../src/tui/events.ts";
+import { GraphEventPoll, foldGraphSignals, pruneGraphSignals } from "../../src/tui/events.ts";
 import type { RoleboxEvent } from "../../src/tui/events.ts";
 
 // ── Test helpers ─────────────────────────────────────────────────────
@@ -198,6 +198,64 @@ describe("GraphEventPoll (TUI graph-events bridge)", () => {
     });
   });
 
+  it("skips unchanged files and reads only the appended byte window", () => {
+    const stateDir = setupStateDir();
+    const poll = new GraphEventPoll(stateDir);
+    const file = graphFile(stateDir);
+    appendFileSync(file, dispatchedLine({ nodeId: "n1" }));
+    expect(poll.poll()).toHaveLength(1);
+    const afterFirst = poll.totalBytesRead;
+    expect(afterFirst).toBeGreaterThan(0);
+
+    // Unchanged file: stat matches, so no bytes are read at all.
+    expect(poll.poll()).toHaveLength(0);
+    expect(poll.totalBytesRead).toBe(afterFirst);
+
+    const appended = dispatchedLine({ nodeId: "n2" });
+    appendFileSync(file, appended);
+    const events = poll.poll();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "graph_node_start", nodeId: "n2" });
+    expect(poll.totalBytesRead - afterFirst).toBe(Buffer.byteLength(appended));
+  });
+
+  it("consumes byte offsets safely across split multibyte UTF-8 and truncation", () => {
+    const stateDir = setupStateDir();
+    const file = graphFile(stateDir);
+    const poll = new GraphEventPoll(stateDir);
+    const line = Buffer.from(dispatchedLine({ nodeId: "节点-一" }), "utf-8");
+    // Split inside a multibyte character and with no newline: nothing complete yet.
+    const splitAt = line.length - 12;
+    writeFileSync(file, line.subarray(0, splitAt));
+    expect(poll.poll()).toHaveLength(0);
+    appendFileSync(file, line.subarray(splitAt));
+    const events = poll.poll();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ nodeId: "节点-一" });
+    expect(poll.poll()).toHaveLength(0);
+
+    // Truncate below the tracked byte offset: restart from byte 0 and emit the new line.
+    const replacement = dispatchedLine({ nodeId: "n9" });
+    writeFileSync(file, replacement);
+    const restarted = poll.poll();
+    expect(restarted).toHaveLength(1);
+    expect(restarted[0]).toMatchObject({ nodeId: "n9" });
+  });
+
+  it("prunes tracked offsets for files that disappeared and caps the map", () => {
+    const stateDir = setupStateDir();
+    const poll = new GraphEventPoll(stateDir);
+    const first = graphFile(stateDir, "one");
+    const second = graphFile(stateDir, "two");
+    appendFileSync(first, dispatchedLine({ nodeId: "n1" }));
+    appendFileSync(second, dispatchedLine({ nodeId: "n2" }));
+    expect(poll.poll()).toHaveLength(2);
+    expect(poll.trackedFileCount).toBe(2);
+    rmSync(first);
+    expect(poll.poll()).toHaveLength(0);
+    expect(poll.trackedFileCount).toBe(1);
+  });
+
   it("surfaces each appended line exactly once across a batch", () => {
     const stateDir = setupStateDir();
     const poll = new GraphEventPoll(stateDir);
@@ -292,5 +350,54 @@ describe("foldGraphSignals (live-signal fold)", () => {
     // running → completed in place; the graph-level phase survives untouched.
     expect(nodeSignals.get("g1::n1")).toBe("completed");
     expect(graphSignals.get("g1")).toBe("executing");
+  });
+});
+
+describe("foldGraphSignals in-place and pruning", () => {
+  const ts = "2026-08-20T00:00:00.000Z";
+
+  it("mutates and returns the provided maps without copying them", () => {
+    const graphSignals = new Map<string, string>([["g-old", "executing"]]);
+    const nodeSignals = new Map<string, string>([["g1::n0", "completed"]]);
+    const result = foldGraphSignals(
+      [
+        { type: "graph_node_start", graphId: "g1", nodeId: "n1", agent: "a", status: "running", ts },
+      ],
+      graphSignals,
+      nodeSignals,
+    );
+    expect(result.graphSignals).toBe(graphSignals);
+    expect(result.nodeSignals).toBe(nodeSignals);
+    expect(result.changed).toBe(true);
+    expect(graphSignals.get("g-old")).toBe("executing");
+    expect(nodeSignals.get("g1::n1")).toBe("running");
+
+    const unchanged = foldGraphSignals(
+      [{ type: "graph_node_start", graphId: "g1", nodeId: "n1", agent: "a", status: "running", ts }],
+      graphSignals,
+      nodeSignals,
+    );
+    expect(unchanged.changed).toBe(false);
+  });
+
+  it("prunes signals for graphs/nodes absent from the snapshot", () => {
+    const graphSignals = new Map<string, string>([
+      ["g1", "executing"],
+      ["g-gone", "complete"],
+    ]);
+    const nodeSignals = new Map<string, string>([
+      ["g1::n1", "running"],
+      ["g-gone::n1", "completed"],
+    ]);
+    const changed = pruneGraphSignals(
+      graphSignals,
+      nodeSignals,
+      new Set(["g1"]),
+      new Set(["g1::n1"]),
+    );
+    expect(changed).toBe(true);
+    expect([...graphSignals.keys()]).toEqual(["g1"]);
+    expect([...nodeSignals.keys()]).toEqual(["g1::n1"]);
+    expect(pruneGraphSignals(graphSignals, nodeSignals, new Set(["g1"]), new Set(["g1::n1"]))).toBe(false);
   });
 });

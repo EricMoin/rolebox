@@ -2725,7 +2725,10 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
     );
   };
 
-  const refresh = (): void => setRefreshToken((count) => count + 1);
+  const refresh = (): void => {
+    if (loading) return;
+    setRefreshToken((count) => count + 1);
+  };
 
   // Body posture: a full loading state only while nothing has rendered yet; the
   // full error state only when there is nothing to fall back on; the data body
@@ -2974,7 +2977,7 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
           <button
             type="button"
             className={monitorClass.refresh}
-            disabled={loading}
+            aria-disabled={loading ? true : undefined}
             onClick={refresh}
           >
             {loading ? renderLoadingSpinner() : (

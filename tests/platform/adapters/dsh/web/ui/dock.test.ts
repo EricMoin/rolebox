@@ -212,6 +212,7 @@ vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragmen
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
 const dock = await import("../../../../../../src/platform/adapters/dsh/web/ui/role-switch-dock.tsx");
+const dockLocales = await import("../../../../../../src/platform/adapters/dsh/web/ui/dock-locales.ts");
 const css = await import("../../../../../../src/platform/adapters/dsh/web/ui/role-switch-dock.css.ts");
 const loadingCss = await import("../../../../../../src/platform/adapters/dsh/web/ui/loading-indicator.css.ts");
 
@@ -234,6 +235,8 @@ interface FetchConfig {
   rolesOk: boolean;
   /** When true, the next POST /roles/switch hangs until `releaseSwitch` resolves it. */
   gateSwitch: boolean;
+  /** Active-role probe failure mode for best-effort probe tests. */
+  activeProbe?: "ok" | "invalid-json" | "http-error" | "network-error";
 }
 
 let cfg: FetchConfig;
@@ -259,6 +262,15 @@ globalThis.fetch = ((input: unknown, init?: RequestInit) => {
     return Promise.resolve(fakeResponse(200, cfg.roles));
   }
   if (url.startsWith(dock.ACTIVE_ENDPOINT + "?")) {
+    if (cfg.activeProbe === "network-error") return Promise.reject(new Error("network down"));
+    if (cfg.activeProbe === "http-error") return Promise.resolve(fakeResponse(500, { ok: false, error: "probe failed" }));
+    if (cfg.activeProbe === "invalid-json") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => { throw new SyntaxError("bad json"); },
+      } as unknown as Response);
+    }
     const session = new URL(url, "http://localhost").searchParams.get("session") ?? "sess-1";
     if (method === "DELETE") {
       if (!cfg.clearOk) {
@@ -397,7 +409,15 @@ function disclosureOpen(): boolean {
 
 describe("RoleSwitchDock", () => {
   beforeEach(() => {
-    cfg = { roles: ROLES, active: null, switchOk: true, clearOk: true, rolesOk: true, gateSwitch: false };
+    cfg = {
+      roles: ROLES,
+      active: null,
+      switchOk: true,
+      clearOk: true,
+      rolesOk: true,
+      gateSwitch: false,
+      activeProbe: "ok",
+    };
   });
 
   describe("collapsed posture", () => {
@@ -427,6 +447,29 @@ describe("RoleSwitchDock", () => {
       // is empty and therefore silent.
       expect(byClass("rolebox-dock-status")).toHaveLength(1);
       expect(textOf(statusSeat())).toBe("");
+    });
+
+    it("localizes the chip and popover copy through the rolebox.dock locale seat", async () => {
+      cfg.active = "engineer";
+      const t = (key: string) => dockLocales.zh[key] ?? key;
+      dock.resetStagedBlankRoleForTests();
+      calls.length = 0;
+      focusCalls.length = 0;
+      releaseSwitch = null;
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, {
+        sessionId: "sess-1",
+        t,
+      });
+      await settle();
+
+      expect(textOf(chipSeat()!)).toBe("激活");
+      expect(String(headerButton().props["aria-label"])).toContain("角色选择器：Engineer");
+      expect(String(headerButton().props["aria-label"])).toContain("处于激活状态");
+      expand();
+      expect(filterInput().props.placeholder).toBe("筛选角色");
+      expect(filterInput().props["aria-label"]).toBe("筛选角色");
+      const list = byClass("rolebox-dock-list")[0]!;
+      expect(list.props["aria-label"]).toBe("可切换角色");
     });
 
     it("reports the base agent without a dot when the session runs no role", async () => {
@@ -512,6 +555,94 @@ describe("RoleSwitchDock", () => {
       expand();
       expect(filterInput().props.value).toBe("");
       expect(roleRows()).toHaveLength(ROLES.length);
+    });
+  });
+
+  describe("best-effort probes and session races", () => {
+    function roleStateReady(): boolean {
+      return textOf(valueSeat()) !== "Loading…" && textOf(valueSeat()) !== "Unknown";
+    }
+
+    it.each(["invalid-json", "network-error", "http-error"] as const)(
+      "keeps the role list when the active probe fails with %s",
+      async (failure) => {
+        cfg.active = "engineer";
+        cfg.activeProbe = failure;
+        mountDock();
+        await settle();
+
+        expect(textOf(statusSeat())).not.toContain("Failed to load roles");
+        expect(textOf(valueSeat())).toBe("Base agent");
+        expect(roleStateReady()).toBe(true);
+        expand();
+        expect(roleRows()).toHaveLength(ROLES.length);
+        expect(byClass("rolebox-dock-empty-action")).toHaveLength(0);
+      },
+    );
+
+    it("drops a stale switch response after a session switch", async () => {
+      cfg.activeBySession = { "sess-1": null, "sess-2": "qa" };
+      cfg.gateSwitch = false;
+      mountDock("sess-1");
+      await settle();
+      expand();
+
+      // Gate the switch request manually by making the mock hang on the next POST.
+      cfg.gateSwitch = true;
+      click(roleRows()[0]!); // Engineer on sess-1
+      expect(calls.some((call) => call.method === "POST" && call.body?.includes("sess-1"))).toBe(true);
+
+      // The user switches session while the mutation is still in flight.
+      cfg.active = null;
+      rerender({ sessionId: "sess-2" });
+      await settle();
+      expect(textOf(headerButton())).toContain("QA Lead");
+
+      releaseSwitch!(fakeResponse(200, { ok: true, session: "sess-1", role: "engineer" }));
+      await settle();
+
+      // The old session's answer must not overwrite sess-2.
+      expect(textOf(valueSeat())).toBe("QA Lead");
+      expect(textOf(statusSeat())).not.toContain("is now the active role");
+      expect(textOf(statusSeat())).not.toContain("Switch failed");
+    });
+
+    it("never stages a stale blank-session mutation after switching sessions", async () => {
+      dock.resetStagedBlankRoleForTests();
+      cfg.gateSwitch = true;
+      cfg.activeBySession = { "sess-ws1": null, "sess-ws2": null };
+      const state = {
+        session: { blank: true, openState: "open", subagent: null },
+        sessionsById: {
+          "sess-ws1": { blank: true, cwd: "/path/to/ws-1" },
+          "sess-ws2": { blank: true, cwd: "/path/to/ws-2" },
+        },
+        workspaces: [
+          { workspaceId: "ws-1", sessionIds: ["sess-ws1"] },
+          { workspaceId: "ws-2", sessionIds: ["sess-ws2"] },
+        ],
+      };
+      const propsFor = (sessionId: string) => ({
+        sessionId,
+        useSession: <T,>(selector: (s: typeof state.session | undefined) => T) => selector(state.session),
+        useSessions: <T,>(selector: (s: { byId: typeof state.sessionsById } | undefined) => T) =>
+          selector({ byId: state.sessionsById }),
+        useWorkspaces: <T,>(selector: (s: { items: typeof state.workspaces } | undefined) => T) =>
+          selector({ items: state.workspaces }),
+      });
+      mount(dock.RoleSwitchDock as unknown as (props: unknown) => unknown, propsFor("sess-ws1"));
+      await settle();
+      expand();
+      click(roleRows()[0]!); // Engineer on sess-ws1, response gated
+
+      rerender(propsFor("sess-ws2"));
+      await settle();
+      releaseSwitch!(fakeResponse(200, { ok: true, session: "sess-ws1", role: "engineer" }));
+      await settle();
+
+      const staged = dock.getStagedBlankRoleForTests();
+      expect(staged?.role ?? null).not.toBe("engineer");
+      expect(textOf(headerButton())).toContain("Base agent");
     });
   });
 
@@ -706,7 +837,7 @@ describe("RoleSwitchDock", () => {
       expect(rows().some((row) => row.props["aria-current"] === "true")).toBe(false);
     });
 
-    it("disables rows while a mutation is in flight but keeps the filter usable", async () => {
+    it("keeps busy rows focusable with aria-disabled while keeping the filter usable", async () => {
       cfg.gateSwitch = true;
       mountDock();
       await settle();
@@ -715,8 +846,15 @@ describe("RoleSwitchDock", () => {
       click(rows().find((row) => textOf(row).includes("Engineer"))!);
       // The progress message names the DISPLAY NAME, never the id.
       expect(textOf(statusSeat())).toContain("Switching to Engineer…");
-      expect(rows().every((row) => row.props.disabled === true)).toBe(true);
+      // Native disabled would drop focus to <body>; keep the control focusable
+      // and gate activation in the handler instead.
+      expect(rows().every((row) => row.props["aria-disabled"] === true)).toBe(true);
+      expect(rows().every((row) => row.props.disabled === undefined)).toBe(true);
       expect(headerButton().props.disabled).toBeUndefined();
+
+      // A second activation while busy is ignored without another POST.
+      click(rows()[0]!);
+      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
 
       // Filtering is not a mutation — it stays usable while busy.
       changeInput(filterInput(), "arch");

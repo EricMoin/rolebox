@@ -9,6 +9,7 @@
  */
 
 import { truncate } from "../utils/display-helpers";
+import { displayWidth } from "../utils/text-format.ts";
 
 // ── Narrow-sidebar constants ────────────────────────────────────────────
 
@@ -61,11 +62,47 @@ export function valueBudget(totalCells: number, reservedCells: number): number {
  */
 export function truncateMiddle(value: string, maxCells: number, headCells = 0): string {
   if (maxCells <= 0) return "";
-  if (value.length <= maxCells) return value;
+  if (displayWidth(value) <= maxCells) return value;
   if (maxCells === 1) return ELLIPSIS;
-  const head = Math.max(0, Math.min(headCells, maxCells - 1));
+  const requestedHead = Number.isFinite(headCells) ? Math.floor(headCells) : 0;
+  const head = Math.max(0, Math.min(requestedHead, maxCells - 1));
   const tail = Math.max(0, maxCells - 1 - head);
-  return value.slice(0, head) + ELLIPSIS + (tail > 0 ? value.slice(value.length - tail) : "");
+  return takePrefixCells(value, head) + ELLIPSIS + takeSuffixCells(value, tail);
+}
+
+/** Longest prefix of whole code points whose display width fits `cells`. */
+function takePrefixCells(value: string, cells: number): string {
+  if (cells <= 0) return "";
+  let out = "";
+  let width = 0;
+  for (const char of value) {
+    const charWidth = displayWidth(char);
+    if (width + charWidth > cells) break;
+    out += char;
+    width += charWidth;
+  }
+  while (out.endsWith("\u200d")) out = out.slice(0, -1);
+  return out;
+}
+
+/** Longest suffix of whole code points whose display width fits `cells`. */
+function takeSuffixCells(value: string, cells: number): string {
+  if (cells <= 0) return "";
+  const chars = Array.from(value);
+  let out = "";
+  let width = 0;
+  let hasBase = false;
+  for (let index = chars.length - 1; index >= 0; index -= 1) {
+    const char = chars[index]!;
+    const charWidth = displayWidth(char);
+    if (width + charWidth > cells) break;
+    out = char + out;
+    width += charWidth;
+    if (charWidth > 0) hasBase = true;
+  }
+  if (!hasBase) return "";
+  while (out.startsWith("\u200d")) out = out.slice(1);
+  return out;
 }
 
 /**
@@ -97,7 +134,7 @@ export function wrapCells(value: string, width: number): string[] {
  */
 export function labelValue(label: string, value: string, totalBudget: number): string {
   const prefix = `${label}: `;
-  const valueCells = valueBudget(totalBudget, prefix.length);
+  const valueCells = valueBudget(totalBudget, displayWidth(prefix));
   const displayValue = valueCells > 0 ? truncate(value, valueCells) : "";
   return `${prefix}${displayValue}`;
 }

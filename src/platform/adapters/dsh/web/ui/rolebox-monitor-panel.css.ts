@@ -270,7 +270,8 @@ export const monitorCss = `
   outline-offset: -2px;
 }
 
-.rolebox-monitor-refresh:disabled {
+.rolebox-monitor-refresh:disabled,
+.rolebox-monitor-refresh[aria-disabled="true"] {
   cursor: default;
   opacity: 0.45;
 }

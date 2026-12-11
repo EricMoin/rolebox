@@ -16,7 +16,9 @@
  *     conservative rule: a `none` answer is legitimate). A `none` answer is
  *     final for that idle and mode: the next turn or a mode change can ask again.
  *     The user can always ask again with the button;
- *   - loading — the single request is in flight and the button is disabled;
+ *   - loading — the single request is in flight; the pill stays natively
+ *     focusable with `aria-disabled` + an activation guard so keyboard focus
+ *     and the root Escape handler survive activation;
  *   - suggestion ready — a `suggested` answer is held in component state and
  *     rendered as a HINT CARD above the pill: a small eyebrow, the text and
  *     two real buttons, Fill (`inputActions.setDraft(text)`) and Dismiss.
@@ -25,8 +27,10 @@
  *     overlap the card. The card clears on Fill, Dismiss, typing (any
  *     non-empty draft), a new turn (`running` true), a session change or
  *     unmount, and never reappears for the same idle;
- *   - full automation — automatic answers use `setDraft` and `submit` to send
- *     through the host's normal composer pipeline; manual asks still show a card;
+ *   - full automation — the first automatic answer is held for an explicit
+ *     per-session confirmation click; after that confirmation automatic answers
+ *     use `setDraft` and `submit` through the host's normal composer pipeline;
+ *     manual asks still show a card;
  *   - draft non-empty or attachments present — the user owns the composer;
  *     the button is disabled and never overwrites or submits that content.
  *
@@ -40,18 +44,23 @@
  *     this role/profile. That answer is remembered per session id and stops
  *     every further request for it.
  *
- * A MANUAL ask that ends in `none` or `disabled` must not look like a dead
- * button: the component raises a transient notice for {@link SUGGEST_NOTICE_MS}
- * in a separate status card.
- * Automatic requests never raise a notice, and any later state change — typing,
- * a new turn, a session change or unmount — clears it.
+ * A MANUAL ask that ends in `none`, `disabled`, a non-2xx response, an invalid
+ * response, a network error or a timeout must not look like a dead button: the
+ * component raises a transient notice for {@link SUGGEST_NOTICE_MS} in a
+ * separate status card (the error notice names the HTTP status or transport
+ * failure and keeps the pill re-clickable).
+ * Automatic requests never raise a notice (and true component aborts stay
+ * silent for manual too); any later state change — typing, a new turn, a
+ * session change or unmount — clears it.
  *
  * Concurrency and cancellation:
  *
  *   - one request at a time, per component;
- *   - every request is bounded by its own `AbortController`, and the effect
- *     cleanup aborts it when the user edits before the response, the session
- *     starts running again, the session id changes, or the component unmounts;
+ *   - every request is bounded by its own `AbortController` combined via
+ *     `AbortSignal.any` with a {@link SUGGEST_TIMEOUT_MS} deadline, and the
+ *     effect cleanup aborts it when the user edits before the response, the
+ *     session starts running again, the session id changes, or the component
+ *     unmounts;
  *   - before storing the answer, the LATEST values are re-read through a ref
  *     (draft still empty, phase still plain, still idle, same session, still
  *     mounted); a stale answer is dropped;
@@ -94,6 +103,9 @@ export const SUGGEST_DELAY_MS = 300;
 
 /** How long a manual request's transient notice stays visible (ms). */
 export const SUGGEST_NOTICE_MS = 4_000;
+
+/** Transport deadline for one suggestion request (ms). */
+export const SUGGEST_TIMEOUT_MS = 15_000;
 
 /**
  * Monotonic description-id source. A module-level counter rather than `useId`:
@@ -153,10 +165,47 @@ export type SuggestButtonState = "idle" | "loading" | "disabled";
 
 /**
  * A transient notice raised by a MANUAL request that produced no draft:
- * `"none"` (the model had nothing to propose) or `"disabled"` (the feature is
- * off for this session). Automatic requests never raise one.
+ * `"none"` (the model had nothing to propose), `"disabled"` (the feature is
+ * off for this session) or `"error"` (HTTP/network/timeout failure with a
+ * retry hint). Automatic requests never raise one.
  */
-export type SuggestNotice = "none" | "disabled";
+export type SuggestNotice = "none" | "disabled" | "error";
+
+interface SuggestErrorInfo {
+  reason: "http" | "network" | "timeout" | "invalid";
+  status?: number;
+}
+
+/** Build a combined request signal with a transport deadline via AbortSignal.any. */
+function requestSignal(controller: AbortController): {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  clear: () => void;
+} {
+  if (typeof AbortSignal === "undefined") {
+    return { signal: controller.signal, timedOut: () => false, clear: () => {} };
+  }
+  const timeoutController = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+    timer = null;
+    timeoutController.abort();
+  }, SUGGEST_TIMEOUT_MS);
+  const anyFactory = (AbortSignal as unknown as {
+    any?: (signals: readonly AbortSignal[]) => AbortSignal;
+  }).any;
+  return {
+    signal: typeof anyFactory === "function"
+      ? anyFactory.call(AbortSignal, [controller.signal, timeoutController.signal])
+      : controller.signal,
+    timedOut: () => timeoutController.signal.aborted && !controller.signal.aborted,
+    clear: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
 
 /** Structural record guard (no node builtins). */
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -218,17 +267,25 @@ export function SuggestDock({
   const [disabled, setDisabled] = useState(false);
   /** A manual request's transient explanation; `null` when none is showing. */
   const [notice, setNotice] = useState<SuggestNotice | null>(null);
+  /** Detail for an `"error"` notice (HTTP status / network / timeout). */
+  const [noticeError, setNoticeError] = useState<SuggestErrorInfo | null>(null);
+  /** True while an auto-mated suggestion waits for its first-use confirmation. */
+  const [autoConfirmPending, setAutoConfirmPending] = useState(false);
   const [mode, setMode] = useState(getCopilotMode);
   const [popoverDismissed, setPopoverDismissed] = useState(false);
 
   /** Session ids the host reported `disabled` for (survives a re-render). */
   const disabledRef = useRef<Set<string>>(new Set());
+  /** Sessions where the user confirmed automatic submission in auto-mated mode. */
+  const confirmedAutoSessionsRef = useRef<Set<string>>(new Set());
   /** Whether this idle episode already spent its one automatic request. */
   const autoRequestedRef = useRef(false);
   /** False once the component unmounts; every async write checks it. */
   const mountedRef = useRef(true);
   /** The in-flight request's controller (one request at a time). */
   const activeControllerRef = useRef<AbortController | null>(null);
+  /** Clears the in-flight request's deadline timer when it settles/cancels. */
+  const activeCleanupRef = useRef<(() => void) | null>(null);
   const activeIntentRef = useRef<DraftIntent | null>(null);
   const suggestionIntentRef = useRef<DraftIntent | null>(null);
   const autoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -257,6 +314,8 @@ export function SuggestDock({
     const controller = activeControllerRef.current;
     activeControllerRef.current = null;
     activeIntentRef.current = null;
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = null;
     controller?.abort();
     inflightRef.current = false;
     if (mountedRef.current) setInflight(false);
@@ -269,23 +328,26 @@ export function SuggestDock({
       noticeTimerRef.current = null;
     }
     setNotice(null);
+    setNoticeError(null);
   }
 
   /**
    * Raise one transient notice for a MANUAL request's non-draft outcome.
    * Never called for an automatic request; the status card takes no focus.
    */
-  function showNotice(kind: SuggestNotice): void {
+  function showNotice(kind: SuggestNotice, error?: SuggestErrorInfo): void {
     if (!mountedRef.current) return;
     if (noticeTimerRef.current !== null) {
       clearTimeout(noticeTimerRef.current);
     }
     setNotice(kind);
+    setNoticeError(kind === "error" ? (error ?? { reason: "network" }) : null);
     noticeTimerRef.current = setTimeout(() => {
       noticeTimerRef.current = null;
       if (mountedRef.current) {
         setPopoverDismissed(true);
         setNotice(null);
+        setNoticeError(null);
       }
     }, SUGGEST_NOTICE_MS);
   }
@@ -304,6 +366,7 @@ export function SuggestDock({
       rootRef.current?.focus();
     }
     setSuggestion(null);
+    setAutoConfirmPending(false);
     // Focus restoration must not reveal the settings underneath a closing card.
     setPopoverDismissed(true);
   }
@@ -327,6 +390,7 @@ export function SuggestDock({
     if (suggestionIntentRef.current === "auto" || mode === "none") {
       suggestionIntentRef.current = null;
       setSuggestion(null);
+      setAutoConfirmPending(false);
       // Closing a card must not strand keyboard focus on its mode selector.
       const card = cardRef.current;
       if (card !== null && typeof document !== "undefined" && card.contains(document.activeElement)) {
@@ -355,6 +419,7 @@ export function SuggestDock({
   useEffect(() => {
     autoRequestedRef.current = false;
     setSuggestion(null);
+    setAutoConfirmPending(false);
     suggestionIntentRef.current = null;
     setPopoverDismissed(false);
     setDisabled(disabledRef.current.has(sessionId));
@@ -370,6 +435,7 @@ export function SuggestDock({
     if (draft !== "" || attachmentCount > 0 || running || phase !== "plain") {
       suggestionIntentRef.current = null;
       setSuggestion(null);
+      setAutoConfirmPending(false);
     }
   }, [draft, attachmentCount, running, phase, draftRev]);
 
@@ -454,9 +520,12 @@ export function SuggestDock({
       setPopoverDismissed(true);
     } else {
       setSuggestion(null);
+      setAutoConfirmPending(false);
       suggestionIntentRef.current = null;
     }
     const previous = activeControllerRef.current;
+    activeCleanupRef.current?.();
+    activeCleanupRef.current = null;
     if (previous !== null) previous.abort();
     const controller = new AbortController();
     activeControllerRef.current = controller;
@@ -490,21 +559,34 @@ export function SuggestDock({
       (intent !== "auto" || latestRef.current.mode === requestMode) &&
       latestRef.current.sessionId === requestSessionId;
 
+    const combined = requestSignal(controller);
+    activeCleanupRef.current = combined.clear;
     try {
       const res = await fetch(SUGGEST_ENDPOINT, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session: requestSessionId, intent }),
-        signal: controller.signal,
+        signal: combined.signal,
       });
-      if (!isCurrent() || !res.ok) return;
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        if (intent === "manual") {
+          showNotice("error", { reason: "http", status: res.status });
+        }
+        return;
+      }
 
       const data = (await res.json().catch(() => null)) as unknown;
-      if (!isCurrent() || !isRecord(data) || data.ok !== true) return;
+      if (!isCurrent()) return;
+      if (!isRecord(data) || data.ok !== true) {
+        if (intent === "manual") showNotice("error", { reason: "invalid" });
+        return;
+      }
 
       if (data.status === "disabled") {
         setSuggestion(null);
+        setAutoConfirmPending(false);
         disabledRef.current.add(requestSessionId);
         if (latestRef.current.sessionId === requestSessionId) {
           // A manual ask that finds the feature off must not look like a dead
@@ -516,6 +598,7 @@ export function SuggestDock({
       }
       if (data.status === "none") {
         setSuggestion(null);
+        setAutoConfirmPending(false);
         // Manual `none` is the reported dead-button case: say so once, for a
         // few seconds. The automatic path keeps its documented silence.
         if (intent === "manual") showNotice("none");
@@ -545,19 +628,45 @@ export function SuggestDock({
       }
 
       if (intent === "auto" && requestMode === "auto-mated" && inputActions.submit) {
-        inputActions.setDraft(text);
-        inputActions.submit();
+        if (!confirmedAutoSessionsRef.current.has(requestSessionId)) {
+          // Conservative first-use confirmation per session: model output is
+          // never auto-submitted on the first automatic answer without an
+          // explicit user confirmation click.
+          suggestionIntentRef.current = "auto";
+          setAutoConfirmPending(true);
+          setSuggestion(text);
+          return;
+        }
+        submitAutomated(text);
         return;
       }
 
       // Manual asks always stay reviewable, even in full automation mode.
       // Hosts without a submit action also degrade to a reviewable card.
       suggestionIntentRef.current = intent;
+      setAutoConfirmPending(false);
       setSuggestion(text);
     } catch {
-      // Aborted, offline or a malformed transport: a miss. The next idle (or
-      // the button) may ask again.
+      // A manual request's transport failure must not look like a dead button.
+      // True component aborts (session/draft/unmount/mode change) stay silent,
+      // and automatic failures remain silent as documented.
+      const abortedByComponent = controller.signal.aborted;
+      const currentSession = latestRef.current.sessionId === requestSessionId;
+      if (
+        intent === "manual" &&
+        mountedRef.current &&
+        !abortedByComponent &&
+        activeControllerRef.current === controller &&
+        currentSession &&
+        latestRef.current.mode !== "none"
+      ) {
+        showNotice("error", {
+          reason: combined.timedOut() ? "timeout" : "network",
+        });
+      }
     } finally {
+      combined.clear();
+      if (activeCleanupRef.current === combined.clear) activeCleanupRef.current = null;
       const active = activeControllerRef.current;
       // An obsolete response must not clear its successor's loading state.
       if (active === controller) {
@@ -618,11 +727,55 @@ export function SuggestDock({
 
   // The `t` seat is optional: the unit-test harness (and a host without the
   // locale namespace) falls back to the shipped English copy.
-  const copy = (key: SuggestKey): string => t?.(key) ?? suggestEn[key] ?? key;
+  const copy = (key: SuggestKey, params?: Record<string, unknown>): string => {
+    const localized = t?.(key, params) ?? suggestEn[key] ?? key;
+    if (params === undefined) return localized;
+    return localized.replace(/\{(\w+)\}/g, (match, name: string) =>
+      name in params ? String(params[name]) : match);
+  };
   const label = copy(labelKey);
   const title = copy(titleKey);
   const description = bodyKey === undefined ? undefined : copy(bodyKey);
   const eyebrow = copy("card.eyebrow");
+
+  /** Auto-submit after the session has confirmed auto-mated sending. */
+  function submitAutomated(text: string): void {
+    try {
+      inputActions.setDraft(text);
+      inputActions.submit?.();
+    } catch {
+      // Host admission owns its error path; never retry silently.
+    }
+  }
+
+  /** First-use confirmation: enable auto-send for this session and submit. */
+  const onConfirmAuto = (): void => {
+    const text = suggestion;
+    if (text === null || !autoConfirmPending) return;
+    const latest = latestRef.current;
+    if (
+      latest.mode !== "auto-mated" ||
+      latest.running ||
+      latest.draft !== "" ||
+      latest.attachmentCount > 0 ||
+      latest.phase !== "plain" ||
+      latest.blank ||
+      latest.subagent !== null
+    ) {
+      return;
+    }
+    confirmedAutoSessionsRef.current.add(latest.sessionId);
+    const card = cardRef.current;
+    if (card !== null && typeof document !== "undefined" && card.contains(document.activeElement)) {
+      rootRef.current?.focus();
+    }
+    setSuggestion(null);
+    setAutoConfirmPending(false);
+    suggestionIntentRef.current = null;
+    clearNotice();
+    setPopoverDismissed(true);
+    submitAutomated(text);
+  };
 
   /** Fill leaves submission to the user, including in full automation mode. */
   const onFill = (): void => {
@@ -700,7 +853,8 @@ export function SuggestDock({
         aria-label={title}
         aria-busy={state === "loading" ? true : undefined}
         aria-describedby={description === undefined ? undefined : descriptionId}
-        disabled={state === "loading" || state === "disabled"}
+        disabled={state === "disabled"}
+        aria-disabled={state === "loading" || state === "disabled" ? true : undefined}
         onClick={onActivate}
       >
         <span className={suggestClass.glyph} aria-hidden="true">
@@ -725,6 +879,16 @@ export function SuggestDock({
           </span>
           <span className={suggestClass.cardText}>{suggestion}</span>
           <div className={suggestClass.cardActions}>
+            {autoConfirmPending ? (
+              <button
+                type="button"
+                className={suggestClass.cardAction + " " + suggestClass.cardFill}
+                data-action="auto-confirm"
+                onClick={onConfirmAuto}
+              >
+                {copy("card.autoConfirm")}
+              </button>
+            ) : null}
             <button
               type="button"
               className={suggestClass.cardAction + " " + suggestClass.cardFill}
@@ -745,10 +909,26 @@ export function SuggestDock({
       {noticeVisible ? (
         <div className={suggestClass.notice} role="status">
           <span className={suggestClass.noticeTitle}>
-            {copy(notice === "none" ? "notice.none" : "title.disabled")}
+            {copy(
+              notice === "none"
+                ? "notice.none"
+                : notice === "disabled"
+                  ? "title.disabled"
+                  : "notice.error.title",
+            )}
           </span>
           <span className={suggestClass.noticeBody}>
-            {copy(notice === "none" ? "notice.none.body" : "body.disabled.config")}
+            {notice === "none"
+              ? copy("notice.none.body")
+              : notice === "disabled"
+                ? copy("body.disabled.config")
+                : noticeError?.reason === "http"
+                  ? copy("notice.error.http", { status: noticeError.status ?? "?" })
+                  : noticeError?.reason === "timeout"
+                    ? copy("notice.error.timeout")
+                    : noticeError?.reason === "invalid"
+                      ? copy("notice.error.invalid")
+                      : copy("notice.error.network")}
           </span>
         </div>
       ) : null}

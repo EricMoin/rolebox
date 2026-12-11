@@ -345,6 +345,11 @@ describe.skipIf(!live)("DSH suggestion hover settings in a browser", () => {
       await modes.selectOption("auto-mated");
       await expect.poll(() => pill.textContent()).toBe("自动接续");
       await page.evaluate(() => (window as unknown as { setRunning(value: boolean): void }).setRunning(false));
+      // First automatic answer in auto-mated requires an explicit confirmation.
+      const card = page.locator(".rolebox-suggest-card");
+      await card.waitFor();
+      expect(await page.evaluate(() => (window as unknown as { submissions: string[] }).submissions)).toEqual([]);
+      await card.getByRole("button", { name: "确认自动发送", exact: true }).click();
       await page.waitForFunction(() => (window as unknown as { submissions: string[] }).submissions.length === 1);
       expect(await page.evaluate(() => (window as unknown as { submissions: string[] }).submissions)).toEqual(["补充取消场景的测试"]);
       expect(await page.locator(".rolebox-suggest-card").count()).toBe(0);

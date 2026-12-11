@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { logsClass } from "./rolebox-logs-panel.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
+import { dockCopy, type DockTranslate } from "./dock-locales.ts";
 
 // ── Endpoint and cadence ───────────────────────────────────────────────────
 
@@ -122,7 +123,7 @@ export interface LogsPanelFilter {
 export interface RoleboxLogsPanelProps {
   /** Session the tab is docked beside; enables the session filter. */
   sessionId?: string;
-  /** Locale seat (accepted, not used — hardcoded English copy). */
+  /** Locale seat of the registered `rolebox.dock` namespace. */
   t?: (key: string, params?: Record<string, unknown>) => string;
 }
 
@@ -132,6 +133,8 @@ export interface RoleboxLogsPanelProps {
 interface PanelStatus {
   text: string;
   error: boolean;
+  /** Lifecycle marker so state-change detection does not depend on copy language. */
+  phase?: "starting" | "live" | "error" | "recovered";
 }
 
 /** Render a value as a message string (browser-safe, no node builtins). */
@@ -339,6 +342,7 @@ function joinEntries(entries: Record<string, string>): string {
  * @param props - docked tab-body props (see {@link RoleboxLogsPanelProps}).
  */
 export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
+  const copy: DockTranslate = (key, params) => dockCopy(props.t, key, params);
   /** The bounded buffer, oldest first (the order the route answers in). */
   const [records, setRecords] = useState<LogsPanelRecord[]>([]);
   /** How many records the buffer cap dropped since the view started. */
@@ -350,8 +354,9 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
   /** True when the server said more matching records were waiting. */
   const [pending, setPending] = useState(false);
   const [status, setStatus] = useState<PanelStatus>({
-    text: "Starting the log view…",
+    text: copy("logs.status.starting"),
     error: false,
+    phase: "starting",
   });
   const [loading, setLoading] = useState(true);
   /** User-paused: the interval is gone, the buffer stays. */
@@ -447,7 +452,11 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
     let replacing = isNewFilter;
 
     const fail = (message: string): void => {
-      setStatus({ text: "Failed to read the log view: " + message, error: true });
+      const text = copy("logs.status.failedRead", { error: message });
+      setStatus((current) =>
+        current.error && current.text === text
+          ? current
+          : { text, error: true, phase: "error" });
     };
 
     /** One poll. Never throws, never overlaps another, never sets state when stale. */
@@ -489,7 +498,18 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
         setRecords(capped.records);
         if (capped.dropped > 0) setDropped((count) => count + capped.dropped);
         setPolledAt(Date.now());
-        setStatus({ text: "Updated " + clockTime(Date.now()), error: false });
+        // The timestamp lives in the header stamp OUTSIDE the live region; the
+        // role=status seat only changes on a state transition so screen readers
+        // are not re-announcing every poll.
+        setStatus((current) => {
+          if (current.error || current.phase === "error") {
+            return { text: copy("logs.status.recovered"), error: false, phase: "recovered" };
+          }
+          if (current.phase === "starting") {
+            return { text: copy("logs.status.live"), error: false, phase: "live" };
+          }
+          return current;
+        });
       } catch (err) {
         if (!cancelled) fail(toMessage(err));
       } finally {
@@ -558,7 +578,11 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
   // current view never returned would be an empty select entry pretending to be
   // a reading. "All channels" is always first and always refetches.
   const channels = Array.from(new Set(records.map((record) => record.channel))).sort();
-  const liveLabel = paused ? "Paused" : visible ? "Polling" : "Hidden";
+  const liveLabel = paused
+    ? copy("logs.live.paused")
+    : visible
+      ? copy("logs.live.polling")
+      : copy("logs.live.hidden");
   // The dot states the STREAM's health, not the moment of one request: off when
   // nothing is polling, amber while nothing has landed yet or the last read
   // failed, green once a page has arrived. (A per-poll flicker between amber and
@@ -593,7 +617,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
         </span>
         <span className={logsClass.errorText}>{status.text}</span>
         <button type="button" className={logsClass.retry} onClick={refresh}>
-          Retry
+          {copy("logs.action.retry")}
         </button>
       </div>
     );
@@ -620,15 +644,13 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
         <span className={logsClass.emptyIcon} aria-hidden="true">
           ▤
         </span>
-        <span className={logsClass.emptyTitle}>No records yet.</span>
+        <span className={logsClass.emptyTitle}>{copy("logs.empty.title")}</span>
         <span className={logsClass.emptyHint}>
           {source === null
-            ? "Waiting for the first answer from the log view."
-            : "Reading " +
-              source.path +
-              ". Records appear here as the platform logs them; a process that has not logged yet leaves this pane empty." +
+            ? copy("logs.empty.waiting")
+            : copy("logs.empty.reading", { path: source.path }) +
               (skippedLines > 0
-                ? " " + String(skippedLines) + " malformed line(s) were skipped at the source."
+                ? " " + copy("logs.empty.skipped", { count: skippedLines })
                 : "")}
         </span>
       </div>
@@ -646,19 +668,17 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
       <div className={logsClass.panel}>
         <header className={logsClass.header}>
           <div className={logsClass.titleRow}>
-            <h2 className={logsClass.title}>Logs</h2>
+            <h2 className={logsClass.title}>{copy("logs.title")}</h2>
             {/* How updates arrive and how fresh they are. Outside the live
                 region: it re-renders every poll and would re-announce itself. */}
             <span
               className={logsClass.live}
               title={
                 paused
-                  ? "Polling is paused — Resume continues from the same cursor."
+                  ? copy("logs.live.titlePaused")
                   : visible
-                    ? "The view refreshes when the log source changes; while this tab is visible it also re-reads every " +
-                      String(POLL_MS / 1000) +
-                      "s as a fallback."
-                    : "This tab is hidden — refreshing stops until it is visible again."
+                    ? copy("logs.live.titlePolling", { seconds: POLL_MS / 1000 })
+                    : copy("logs.live.titleHidden")
               }
             >
               <span className={logsClass.liveDot + " " + liveModifier} aria-hidden="true" />
@@ -670,7 +690,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
           </div>
           <div className={logsClass.controls}>
             <label className={logsClass.srOnly} htmlFor="rolebox-logs-channel">
-              Channel filter
+              {copy("logs.filter.channelLabel")}
             </label>
             <select
               id="rolebox-logs-channel"
@@ -678,7 +698,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
               value={channel}
               onChange={(event: { target: { value: string } }) => setChannel(event.target.value)}
             >
-              <option value="">All channels</option>
+              <option value="">{copy("logs.filter.allChannels")}</option>
               {channels.map((name) => (
                 <option value={name} key={name}>
                   {name}
@@ -691,9 +711,9 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
                 className={logsClass.button}
                 aria-pressed={sessionOnly}
                 onClick={() => setSessionOnly((value) => !value)}
-                title={"Only records whose scope carries session " + props.sessionId}
+                title={copy("logs.action.thisSessionTitle", { session: props.sessionId })}
               >
-                This session
+                {copy("logs.action.thisSession")}
               </button>
             )}
             <button
@@ -702,38 +722,41 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
               aria-pressed={paused}
               onClick={() => setPaused((value) => !value)}
             >
-              {paused ? "Resume" : "Pause"}
+              {paused ? copy("logs.action.resume") : copy("logs.action.pause")}
             </button>
-            <button type="button" className={logsClass.button} disabled={loading} onClick={refresh}>
+            {/* Kept natively enabled while a poll runs: disabling the focused
+                control drops focus to <body>, and a refresh during an in-flight
+                poll intentionally restarts the run from the cursor. */}
+            <button type="button" className={logsClass.button} onClick={refresh}>
               {loading ? renderLoadingSpinner() : (
                 <span className={logsClass.buttonGlyph} aria-hidden="true">
                   ↻
                 </span>
               )}
-              Refresh
+              {copy("logs.action.refresh")}
             </button>
           </div>
         </header>
 
         <div className={logsClass.source}>
-          <span>Source</span>
-          <span className={logsClass.sourcePath} title={source?.path ?? "not read yet"}>
-            {source === null ? "not read yet" : source.kind + ": " + source.path}
+          <span>{copy("logs.source.label")}</span>
+          <span className={logsClass.sourcePath} title={source?.path ?? copy("logs.source.notRead")}>
+            {source === null ? copy("logs.source.notRead") : source.kind + ": " + source.path}
           </span>
         </div>
 
         <div className={logsClass.facts}>
           <span className={logsClass.fact}>
-            <span className={logsClass.factLabel}>records</span>
+            <span className={logsClass.factLabel}>{copy("logs.fact.records")}</span>
             <span className={logsClass.factValue}>{String(records.length)}</span>
           </span>
           <span className={logsClass.fact}>
-            <span className={logsClass.factLabel}>skipped</span>
+            <span className={logsClass.factLabel}>{copy("logs.fact.skipped")}</span>
             <span className={logsClass.factValue}>{String(skippedLines)}</span>
           </span>
           {dropped > 0 && (
             <span className={logsClass.fact}>
-              <span className={logsClass.factLabel}>dropped by buffer cap</span>
+              <span className={logsClass.factLabel}>{copy("logs.fact.dropped")}</span>
               <span className={logsClass.factValue}>{String(dropped)}</span>
             </span>
           )}
@@ -741,7 +764,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
 
         {pending && (
           <p className={logsClass.more}>
-            More records are waiting at the cursor — the next poll continues from here.
+            {copy("logs.morePending")}
           </p>
         )}
 
@@ -752,7 +775,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
             </span>
             <span className={logsClass.errorText}>{status.text}</span>
             <button type="button" className={logsClass.retry} onClick={refresh}>
-              Retry
+              {copy("logs.action.retry")}
             </button>
           </div>
         )}
@@ -766,7 +789,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
             status.error ? logsClass.status + " " + logsClass.statusError : logsClass.status
           }
         >
-          {status.error ? "Read failed" : status.text}
+          {status.error ? copy("logs.status.readFailed") : status.text}
         </span>
       </div>
     </div>

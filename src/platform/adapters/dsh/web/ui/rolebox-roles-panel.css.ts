@@ -140,7 +140,9 @@ export const rolesCss = `
 }
 
 .rolebox-roles-refresh:disabled,
-.rolebox-roles-reload:disabled {
+.rolebox-roles-reload:disabled,
+.rolebox-roles-refresh[aria-disabled="true"],
+.rolebox-roles-reload[aria-disabled="true"] {
   cursor: default;
   opacity: 0.45;
 }

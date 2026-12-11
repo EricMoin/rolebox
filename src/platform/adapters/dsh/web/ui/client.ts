@@ -12,6 +12,7 @@ import { RoleboxToolRow } from "./tool-view-row.tsx";
 import { ROLEBOX_TOOL_VIEW_NAMES } from "./tool-view-descriptors.ts";
 import { TOOL_VIEW_NS, en as toolViewEn, zh as toolViewZh } from "./tool-view-locales.ts";
 import { SUGGEST_NS, en as suggestEn, zh as suggestZh } from "./suggest-locales.ts";
+import { DOCK_NS, en as dockEn, zh as dockZh } from "./dock-locales.ts";
 
 // ── Plugin metadata ────────────────────────────────────────────────────────
 
@@ -38,8 +39,12 @@ export const SUGGEST_SLOT_ID = "rolebox-suggest";
 /** List position of the draft-suggestion button — immediately after the chip. */
 export const SUGGEST_SLOT_ORDER = 41;
 
-/** Locale namespace declared by the entry (dsh-client-ui-conversation). */
-export const DOCK_LOCALE = "conversation";
+/**
+ * Locale namespace declared by the rolebox dock/panel entries. These entries
+ * own their dictionary (`rolebox.dock`) instead of borrowing the host's
+ * `conversation` namespace, so the chip/settings/logs follow en+zh.
+ */
+export const DOCK_LOCALE = DOCK_NS;
 
 /** The settings page slot this plugin contributes into (one page per feature). */
 export const SETTINGS_SLOT_NAME = "settings.section";
@@ -175,6 +180,12 @@ export function apply(ctx: DshClientContext): (() => void) | void {
     }
   };
 
+  // The dock/panel dictionaries are registered FIRST so the role chip,
+  // settings page and logs panel resolve their copy from the first paint.
+  contribute("rolebox dock dictionaries", () =>
+    ctx.locale.register(DOCK_NS, { en: dockEn, zh: dockZh }),
+  );
+
   contribute("role switch chip", () =>
     ctx.slots.inject(DOCK_SLOT_NAME, () =>
       ctx.slots.register(
@@ -224,6 +235,7 @@ export function apply(ctx: DshClientContext): (() => void) | void {
           id: SETTINGS_SLOT_ID,
           order: SETTINGS_SLOT_ORDER,
           label: SETTINGS_SLOT_LABEL,
+          locale: DOCK_LOCALE,
         },
         RoleboxRolesPanel,
       ),
@@ -242,7 +254,13 @@ export function apply(ctx: DshClientContext): (() => void) | void {
   contribute("logs conversation view", () =>
     ctx.slots.inject(CONVERSATION_VIEW_SLOT, () =>
       ctx.slots.register(
-        { name: CONVERSATION_VIEW_SLOT, id: LOGS_VIEW_ID, order: LOGS_VIEW_ORDER, label: LOGS_VIEW_LABEL },
+        {
+          name: CONVERSATION_VIEW_SLOT,
+          id: LOGS_VIEW_ID,
+          order: LOGS_VIEW_ORDER,
+          label: LOGS_VIEW_LABEL,
+          locale: DOCK_LOCALE,
+        },
         RoleboxLogsPanel,
       ),
     ),

@@ -61,7 +61,7 @@ import {
   type TuiView,
 } from "./logic";
 
-import { foldGraphSignals } from "./events";
+import { foldGraphSignals, pruneGraphSignals } from "./events";
 import { createTuiPanelHub, type TuiPanelHub } from "./controller.ts";
 const PACKAGE_VERSION = readPackageVersion();
 const log = createLogger("tui");
@@ -228,8 +228,13 @@ export function createSidebarRenderer(
       // engine-graph signal display:
       //   graphSignals — graphId → most recent ENGINE PHASE (graph_signal only)
       //   nodeSignals  — `${graphId}::${nodeId}` → most recent node status
-      const [graphSignals, setGraphSignals] = createSignal<ReadonlyMap<string, string>>(new Map());
-      const [nodeSignals, setNodeSignals] = createSignal<ReadonlyMap<string, string>>(new Map());
+      // The maps are mutated in place via foldGraphSignals; the signal holds a
+      // fresh wrapper to trigger reactivity without copying the whole maps.
+      const initialLiveSignals = {
+        graphSignals: new Map<string, string>(),
+        nodeSignals: new Map<string, string>(),
+      };
+      const [liveSignals, setLiveSignals] = createSignal(initialLiveSignals);
       let lastGood: MonitorSnapshot | null = null;
       let canceled = false;
 
@@ -279,12 +284,17 @@ export function createSidebarRenderer(
           // display: graphSignals carries engine phase only (graph_signal),
           // nodeSignals carries per-node status (`${graphId}::${nodeId}`) from
           // graph_node_start (running) / graph_node_end (terminal status).
+          const signalMaps = liveSignals();
+          let signalsChanged = false;
           if (liveEvents.some((e) =>
             e.type === "graph_signal" || e.type === "graph_node_start" || e.type === "graph_node_end"
           )) {
-            const folded = foldGraphSignals(liveEvents, graphSignals(), nodeSignals());
-            setGraphSignals(folded.graphSignals);
-            setNodeSignals(folded.nodeSignals);
+            const folded = foldGraphSignals(
+              liveEvents,
+              signalMaps.graphSignals,
+              signalMaps.nodeSignals,
+            );
+            signalsChanged = folded.changed;
           }
 
           const snap = readMonitorSnapshot(workspaceDir);
@@ -301,6 +311,40 @@ export function createSidebarRenderer(
             snap.engineGraphs,
             readLiveEngineGraphs(stateDirFor(workspaceDir)),
           );
+
+          // Prune live signals against the current snapshot plus this tick's
+          // live events, so finished graphs/nodes do not accumulate forever
+          // while a graph that just appeared is kept until the snapshot catches up.
+          const keepGraphIds = new Set<string>();
+          const keepNodeKeys = new Set<string>();
+          for (const graph of snap.engineGraphs) {
+            keepGraphIds.add(graph.graphId);
+            for (const node of graph.nodes ?? []) {
+              keepNodeKeys.add(`${graph.graphId}::${node.nodeId}`);
+            }
+          }
+          for (const event of liveEvents) {
+            if (event.type === "graph_signal") {
+              keepGraphIds.add(event.graphId);
+            } else if (event.type === "graph_node_start" || event.type === "graph_node_end") {
+              keepGraphIds.add(event.graphId);
+              keepNodeKeys.add(`${event.graphId}::${event.nodeId}`);
+            }
+          }
+          if (pruneGraphSignals(
+            signalMaps.graphSignals,
+            signalMaps.nodeSignals,
+            keepGraphIds,
+            keepNodeKeys,
+          )) {
+            signalsChanged = true;
+          }
+          if (signalsChanged) {
+            setLiveSignals({
+              graphSignals: signalMaps.graphSignals,
+              nodeSignals: signalMaps.nodeSignals,
+            });
+          }
           if (present) {
             lastGood = snap;
             const assembled = assembleSessionScope({
@@ -523,14 +567,15 @@ export function createSidebarRenderer(
                   {(() => {
                     const snap = snapshot();
                     const data = activityData();
+                    const live = liveSignals();
                     return renderActivity({
                       c: tc(),
                       ...data,
                       snap,
                       sessionScope: sessionScope(),
                       currentSessionId,
-                      graphSignals: graphSignals(),
-                      nodeSignals: nodeSignals(),
+                      graphSignals: live.graphSignals,
+                      nodeSignals: live.nodeSignals,
                       selectedIndex: selectedTaskIndex(),
                       onSelectTask: (index) => setSelectedTaskIndex(index),
                       onOpenDetail: (index) => {

@@ -12,6 +12,7 @@ import {
   truncateMiddle,
   wrapCells,
 } from "../../src/tui/layout.ts";
+import { displayWidth } from "../../src/utils/text-format.ts";
 
 describe("narrow-sidebar constants", () => {
   it("defines the expected narrow-sidebar widths", () => {
@@ -71,6 +72,13 @@ describe("labelValue", () => {
     expect(result.endsWith("\u2026")).toBe(true);
   });
 
+  it("uses display columns for CJK values so the composed row fits the cell budget", () => {
+    const result = labelValue("name", "角色配置加载与字段名加载", 16);
+    expect(displayWidth(result)).toBeLessThanOrEqual(16);
+    expect(result.startsWith("name: ")).toBe(true);
+    expect(result.endsWith("\u2026")).toBe(true);
+  });
+
   it("never exceeds the total budget when the label prefix fits", () => {
     const result = labelValue("name", "x".repeat(100), 30);
     expect(result).toHaveLength(30);
@@ -123,6 +131,26 @@ describe("truncateMiddle", () => {
     expect(truncateMiddle("anything", 0)).toBe("");
     expect(truncateMiddle("anything", -3)).toBe("");
     expect(truncateMiddle("anything", 1)).toBe(ELLIPSIS);
+  });
+
+
+  it("budgets display cells rather than UTF-16 code units for CJK text", () => {
+    const cjk = "角色配置加载与字段名需要按列宽截断才能放进侧栏";
+    const cut = truncateMiddle(cjk, 20, 10);
+    expect(displayWidth(cut)).toBeLessThanOrEqual(20);
+    expect(cut).toContain(ELLIPSIS);
+    expect(cut.startsWith("角色配置加")).toBe(true);
+    expect(cut.endsWith("侧栏")).toBe(true);
+  });
+
+  it("counts emoji as wide whole code points and never splits a surrogate pair", () => {
+    const emoji = "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀";
+    for (let budget = 1; budget <= 12; budget += 1) {
+      const cut = truncateMiddle(emoji, budget, Math.floor(budget / 2));
+      expect(displayWidth(cut)).toBeLessThanOrEqual(budget);
+      expect(cut).not.toMatch(/[\uD800-\uDBFF]$/);
+      expect(cut).not.toMatch(/^[\uDC00-\uDFFF]/);
+    }
   });
 
   it("spends a whole-cell head budget on the head, because no cells are left for a tail", () => {

@@ -70,9 +70,27 @@ export const SUGGEST_COPY = {
     en: "Try again after the next turn, or type your own message.",
     zh: "可以等下一轮再试，或直接输入你的内容。",
   },
+  "notice.error.title": { en: "Suggestion failed", zh: "建议请求失败" },
+  "notice.error.http": {
+    en: "The server returned HTTP {status}. Click Suggest to try again.",
+    zh: "服务器返回 HTTP {status}，点击“建议”重试。",
+  },
+  "notice.error.network": {
+    en: "Network unavailable. Click Suggest to try again.",
+    zh: "网络不可用，点击“建议”重试。",
+  },
+  "notice.error.timeout": {
+    en: "The request timed out. Click Suggest to try again.",
+    zh: "请求超时，点击“建议”重试。",
+  },
+  "notice.error.invalid": {
+    en: "The server returned an invalid response. Click Suggest to try again.",
+    zh: "服务器返回无效响应，点击“建议”重试。",
+  },
   "card.eyebrow": { en: "Suggestion", zh: "建议" },
   "card.fill": { en: "Fill", zh: "填入" },
   "card.dismiss": { en: "Dismiss", zh: "忽略" },
+  "card.autoConfirm": { en: "Confirm auto-send", zh: "确认自动发送" },
   "settings.title": { en: "Suggestion settings", zh: "建议设置" },
   "mode.label": { en: "Copilot mode", zh: "Copilot 模式" },
   "mode.none": { en: "Off", zh: "关闭" },

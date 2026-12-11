@@ -3,7 +3,7 @@
  * and its stylesheet no longer carries a bespoke spinner.
  */
 
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 interface VNode {
   type: unknown;
@@ -13,8 +13,10 @@ interface VNode {
 const FRAGMENT = Symbol.for("react.fragment");
 const jsx = (type: unknown, props: Record<string, unknown>): VNode => ({ type, props });
 
+let forcedOpen = false;
+
 vi.doMock("react", () => ({
-  useState: (initial: unknown) => [initial, () => undefined],
+  useState: (_initial: unknown) => [forcedOpen, () => undefined],
   useEffect: () => undefined,
   useRef: (initial: unknown) => ({ current: initial }),
   createElement: jsx,
@@ -127,5 +129,72 @@ describe("RoleboxToolRow CSS posture", () => {
         !frameVars.has(token),
     );
     expect(leaks).toEqual([]);
+  });
+});
+
+describe("RoleboxToolRow lazy details", () => {
+  beforeEach(() => {
+    forcedOpen = false;
+  });
+
+  it("does not stringify result parts or pretty-print args while collapsed", () => {
+    const toJSON = vi.fn(() => ({ payload: "big" }));
+    const argsRaw = JSON.stringify({ graph: "g1" });
+    // Build the fixture before installing the spy.
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      const tree = row.RoleboxToolRow({
+        callId: "call-collapsed",
+        toolName: "test_tool",
+        phase: "result",
+        block: {
+          call: { name: "test_tool", argsRaw },
+          isError: false,
+          content: [{ type: "image", toJSON }],
+        },
+      } as never) as unknown as VNode;
+      const nodes = allNodes(tree);
+      expect(toJSON).not.toHaveBeenCalled();
+      // prettyArgs re-serializes with JSON.stringify(parsed, null, 2); it must
+      // not run on a collapsed row.
+      expect(stringifySpy.mock.calls.some((call) => call[2] === 2)).toBe(false);
+      expect(byClass(nodes, css.toolViewClasses.details)).toHaveLength(0);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it("clips before joining and stringifies only consumed parts when open", () => {
+    forcedOpen = true;
+    const toJSON = vi.fn(() => ({ payload: "unreached" }));
+    const huge = "a".repeat(5_000);
+    const tree = row.RoleboxToolRow({
+      callId: "call-open",
+      toolName: "test_tool",
+      phase: "result",
+      block: {
+        isError: false,
+        content: [{ type: "text", text: huge }, { type: "image", toJSON }],
+      },
+    } as never) as unknown as VNode;
+    const nodes = allNodes(tree);
+    const pres = byClass(nodes, css.toolViewClasses.pre);
+    expect(pres).toHaveLength(1);
+    const text = String(pres[0]!.props.children);
+    expect(text.length).toBeLessThanOrEqual(4_002);
+    expect(text.endsWith("\n…")).toBe(true);
+    expect(text.startsWith("aaaa")).toBe(true);
+    // The second part is beyond the clip budget, so it is never joined/stringified.
+    expect(toJSON).not.toHaveBeenCalled();
+  });
+
+  it("clips result text through the exported bounded helper", () => {
+    const clipped = row.clippedResultText({
+      content: [
+        { type: "text", text: "x".repeat(20) },
+        { type: "text", text: "never reached" },
+      ],
+    } as never, 10);
+    expect(clipped).toBe("xxxxxxxxxx\n…");
   });
 });

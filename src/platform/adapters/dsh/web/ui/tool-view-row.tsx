@@ -75,19 +75,84 @@ function genericSummary(args: Readonly<Record<string, unknown>>): string | undef
   return undefined;
 }
 
-/** Flatten a settled result's content to display text. */
-function resultText(block: ToolCallBlockLike): string {
-  const parts = (block.content ?? []).map((part) =>
-    part.type === "text" ? part.text ?? "" : JSON.stringify(part));
-  const text = parts.join("\n").trim();
-  if (text !== "") return text;
-  return block.error === undefined ? "" : `${block.error.name}: ${block.error.code}`;
+/** Cheap presence probe: does the block carry any displayable result text? */
+function hasResultContent(block: ToolCallBlockLike): boolean {
+  if (block.error !== undefined) return true;
+  for (const part of block.content ?? []) {
+    if (part.type === "text") {
+      if (/\S/.test(part.text ?? "")) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
 
-/** Pretty-print the raw arguments for the details body. */
-function prettyArgs(props: RoleboxToolViewProps): string | undefined {
+/**
+ * Flatten a settled result's content to display text, clipping BEFORE joining
+ * so a huge transcript result never allocates its full joined string. The
+ * result is at most `limit` characters plus the ellipsis marker line.
+ */
+export function clippedResultText(block: ToolCallBlockLike, limit = RESULT_CLIP): string {
+  const parts = block.content ?? [];
+  const rawBudget = limit + 1;
+  let raw = "";
+  let complete = true;
+  for (let index = 0; index < parts.length; index += 1) {
+    if (index > 0) {
+      if (raw.length >= rawBudget) {
+        complete = false;
+        break;
+      }
+      raw += "\n";
+    }
+    if (raw.length >= rawBudget) {
+      complete = false;
+      break;
+    }
+    const part = parts[index]!;
+    const piece = part.type === "text" ? part.text ?? "" : JSON.stringify(part);
+    const room = rawBudget - raw.length;
+    if (piece.length > room) {
+      raw += piece.slice(0, room);
+      complete = false;
+      break;
+    }
+    raw += piece;
+  }
+  const text = raw.trim();
+  if (text === "") {
+    return block.error === undefined ? "" : `${block.error.name}: ${block.error.code}`;
+  }
+  if (!complete || text.length > limit) {
+    return (text.length > limit ? text.slice(0, limit) : text) + "\n…";
+  }
+  return text;
+}
+
+/** First non-whitespace line of a result, bounded for the collapsed error row. */
+function resultFirstLine(block: ToolCallBlockLike): string {
+  for (const part of block.content ?? []) {
+    const piece = part.type === "text" ? part.text ?? "" : JSON.stringify(part);
+    const start = piece.search(/\S/);
+    if (start === -1) continue;
+    const sample = piece.slice(start, start + 256);
+    const newline = sample.indexOf("\n");
+    const lineSample = newline === -1 ? sample : sample.slice(0, newline);
+    if (lineSample.trim() !== "") return firstLine(lineSample);
+  }
+  return "";
+}
+
+/** The raw argument JSON string for the current phase, if present. */
+function rawArgsOf(props: RoleboxToolViewProps): string | undefined {
   const raw = props.phase === "result" ? props.block.call?.argsRaw : props.block.argsRaw;
-  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  return typeof raw === "string" && raw.trim() !== "" ? raw : undefined;
+}
+
+/** Pretty-print the raw arguments for the details body (only while open). */
+function prettyArgs(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
   try {
     return JSON.stringify(JSON.parse(raw), null, 2);
   } catch {
@@ -114,14 +179,19 @@ export function RoleboxToolRow(props: RoleboxToolViewProps) {
     : running
       ? t("title.run", { verb: t(`verb.${descriptor.verb}.run`), noun: t(`noun.${descriptor.noun}`) })
       : t("title.done", { verb: t(`verb.${descriptor.verb}.done`), noun: t(`noun.${descriptor.noun}`) });
-  const body = props.phase === "result" ? resultText(props.block) : "";
-  const argsBody = prettyArgs(props);
-  const hasDetails = argsBody !== undefined || body !== "";
+  const rawArgs = rawArgsOf(props);
+  const hasDetails = rawArgs !== undefined || (props.phase === "result" && hasResultContent(props.block));
   const state = running ? "running" : failed ? "error" : "ok";
   const errorLine = failed
-    ? firstLine(body) || `${props.block.error?.name ?? "Error"}: ${props.block.error?.code ?? ""}`
+    ? resultFirstLine(props.block) ||
+      `${props.block.error?.name ?? "Error"}: ${props.block.error?.code ?? ""}`
     : undefined;
-  const clippedBody = body.length > RESULT_CLIP ? `${body.slice(0, RESULT_CLIP)}\n…` : body;
+  // Details are built lazily only when the row is open; collapsed rows pay no
+  // O(result bytes) string allocation.
+  const argsBody = open && hasDetails ? prettyArgs(rawArgs) : undefined;
+  const body = open && hasDetails && props.phase === "result"
+    ? clippedResultText(props.block)
+    : "";
   return (
     <div className={css.row} data-tool={props.toolName} data-state={state} data-open={open ? "true" : "false"}>
       <button
@@ -163,10 +233,10 @@ export function RoleboxToolRow(props: RoleboxToolViewProps) {
               <pre className={css.pre}>{argsBody}</pre>
             </section>
           )}
-          {clippedBody === "" ? null : (
+          {body === "" ? null : (
             <section className={css.section}>
               <h4 className={css.sectionLabel}>{t(failed ? "details.error" : "details.result")}</h4>
-              <pre className={css.pre}>{clippedBody}</pre>
+              <pre className={css.pre}>{body}</pre>
             </section>
           )}
         </div>

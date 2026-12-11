@@ -337,9 +337,25 @@ function cardNode(): VNode | undefined {
   return byClass(css.suggestClass.card)[0];
 }
 
-/** The card's Fill action. */
+/** The card's first-use auto-send confirmation action (auto-mated only). */
+function confirmAutoButton(): VNode | undefined {
+  return byClass(css.suggestClass.cardFill).find(
+    (node) => node.props["data-action"] === "auto-confirm",
+  );
+}
+
+/** Confirm first-use auto-send and let the component submit the held draft. */
+function confirmAutoSubmission(): void {
+  const node = confirmAutoButton();
+  expect(node).toBeDefined();
+  click(node!);
+}
+
+/** The card's Fill action (never the auto-confirm action). */
 function fillButton(): VNode {
-  return byClass(css.suggestClass.cardFill)[0]!;
+  return byClass(css.suggestClass.cardFill).find(
+    (node) => node.props["data-action"] !== "auto-confirm",
+  )!;
 }
 
 /** The card's Dismiss action. */
@@ -630,16 +646,26 @@ describe("SuggestDock — automatic continuation", () => {
     expect(root().props["data-popover-dismissed"]).toBe("true");
     responders[0]!(responseForMode());
     await settle();
+    expect(submissions).toEqual([]);
+    confirmAutoSubmission();
     expect(submissions).toEqual([SUGGESTION]);
   });
 
-  it("submits an automatic suggestion once through the composer and continues after the next turn", async () => {
+  it("requires a first-use confirmation, then submits automatic suggestions on later turns", async () => {
     preferences.setCopilotMode("auto-mated");
     mountDock();
     expect(textOf(button())).toBe("Auto continue");
     expect(textOf(settingsPanel())).toContain("Generates and sends messages");
     await advance(suggest.SUGGEST_DELAY_MS);
     expect(JSON.parse(calls[0]!.body!).intent).toBe("auto");
+    // First automatic answer is held for explicit confirmation; nothing sent yet.
+    expect(drafts).toEqual([]);
+    expect(submissions).toEqual([]);
+    expect(cardNode()).toBeDefined();
+    expect(confirmAutoButton()).toBeDefined();
+    expect(textOf(confirmAutoButton()!)).toBe("Confirm auto-send");
+
+    confirmAutoSubmission();
     expect(drafts).toEqual([SUGGESTION]);
     expect(submissions).toEqual([SUGGESTION]);
     expect(cardNode()).toBeUndefined();
@@ -653,6 +679,7 @@ describe("SuggestDock — automatic continuation", () => {
     rerender(propsFor());
     await advance(suggest.SUGGEST_DELAY_MS);
     expect(submissions).toEqual([SUGGESTION, SUGGESTION]);
+    expect(cardNode()).toBeUndefined();
   });
 
   it("keeps manual requests reviewable in full automation mode", async () => {
@@ -706,6 +733,10 @@ describe("SuggestDock — automatic continuation", () => {
     expect(submissions).toEqual([]);
     await advance(suggest.SUGGEST_DELAY_MS);
     expect(calls).toHaveLength(2);
+    // The first auto-mated answer still waits for the user's confirmation.
+    expect(submissions).toEqual([]);
+    expect(confirmAutoButton()).toBeDefined();
+    confirmAutoSubmission();
     expect(submissions).toEqual([SUGGESTION]);
   });
 
@@ -723,6 +754,8 @@ describe("SuggestDock — automatic continuation", () => {
     expect(button().props["data-state"]).toBe("loading");
     responders[1]!(responseForMode());
     await settle();
+    expect(submissions).toEqual([]);
+    confirmAutoSubmission();
     expect(submissions).toEqual([SUGGESTION]);
   });
 
@@ -793,6 +826,8 @@ describe("SuggestDock — automatic continuation", () => {
     props.inputActions.submit = vi.fn(() => { throw new Error("admission failed"); });
     mount(suggest.SuggestDock as unknown as (props: unknown) => unknown, props);
     await advance(3_000);
+    expect(confirmAutoButton()).toBeDefined();
+    confirmAutoSubmission();
     expect(props.inputActions.submit).toHaveBeenCalledOnce();
     expect(calls).toHaveLength(1);
     expect(host.input.draft).toBe(SUGGESTION);
@@ -925,7 +960,10 @@ describe("SuggestDock", () => {
     click(button());
 
     expect(button().props["data-state"]).toBe("loading");
-    expect(button().props.disabled).toBe(true);
+    // Loading keeps the button natively enabled (with aria-disabled) so focus
+    // is not dropped to <body> and Escape keeps reaching the root.
+    expect(button().props.disabled).toBe(false);
+    expect(button().props["aria-disabled"]).toBe(true);
     expect(button().props["aria-busy"]).toBe(true);
     expect(textOf(button())).toContain("Suggesting");
     expect(button().props["aria-label"]).toBe("Generating a suggestion");
@@ -946,6 +984,7 @@ describe("SuggestDock", () => {
     await settle();
     expect(button().props["aria-busy"]).toBeUndefined();
     expect(button().props.disabled).toBe(false);
+    expect(button().props["aria-disabled"]).toBeUndefined();
     expect(byClass(loadingCss.loadingIndicatorClass.spinner)).toHaveLength(0);
     const restoredGlyph = childNodes(byClass(css.suggestClass.glyph)[0]!)[0] as VNode;
     expect((restoredGlyph.type as { name?: string }).name).toBe("SuggestGlyph");
@@ -1439,5 +1478,179 @@ describe("SuggestDock — intent and manual notice", () => {
     expect(vi.getTimerCount()).toBe(0);
     await advance(suggest.SUGGEST_NOTICE_MS + 50);
     expect(tree).toBeNull();
+  });
+});
+
+// ── Transport failures, timeout, focus and confirmation safety ──────────────
+
+describe("SuggestDock — error notices, deadline and focus retention", () => {
+  it("shows a retryable error notice for a manual HTTP failure", async () => {
+    const originalFetch = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = ((_input: unknown, _init?: RequestInit) => {
+      requests += 1;
+      return Promise.resolve(fakeResponse(503, { ok: false, error: "down" }));
+    }) as typeof fetch;
+    try {
+      mountDock();
+      click(button());
+      await settle();
+
+      expect(root().props["data-notice"]).toBe("error");
+      expect(noticeNode()!.props.role).toBe("status");
+      expect(textOf(noticeNode())).toContain("HTTP 503");
+      expect(textOf(noticeNode())).toContain("Click Suggest to try again");
+      // The pill returns to idle and remains re-clickable for retry.
+      expect(button().props["data-state"]).toBe("idle");
+      expect(button().props.disabled).toBe(false);
+      expect(button().props["aria-disabled"]).toBeUndefined();
+      click(button());
+      await settle();
+      expect(requests).toBe(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps automatic HTTP failures silent", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => fakeResponse(500, { ok: false, error: "down" })) as typeof fetch;
+    try {
+      mountDock();
+      await advance(suggest.SUGGEST_DELAY_MS);
+      expect(root().props["data-notice"]).toBeUndefined();
+      expect(noticeNode()).toBeUndefined();
+      expect(cardNode()).toBeUndefined();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("shows a network notice for a manual transport error and stays silent for a true abort", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (() => Promise.reject(new TypeError("Failed to fetch"))) as typeof fetch;
+    try {
+      mountDock();
+      click(button());
+      await settle();
+      expect(root().props["data-notice"]).toBe("error");
+      expect(textOf(noticeNode())).toContain("Network unavailable");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // A component abort (user typed / session changed) stays silent.
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        }, { once: true });
+      })) as typeof fetch;
+    try {
+      mountDock();
+      click(button());
+      host.input.draft = "typing";
+      rerender(propsFor());
+      await settle();
+      expect(root().props["data-notice"]).toBeUndefined();
+      expect(noticeNode()).toBeUndefined();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("bounds a hung manual request with a deadline and reports a timeout notice", async () => {
+    const originalFetch = globalThis.fetch;
+    let receivedSignal: AbortSignal | undefined;
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        receivedSignal = init?.signal ?? undefined;
+        const abort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        if (receivedSignal?.aborted) abort();
+        else receivedSignal?.addEventListener("abort", abort, { once: true });
+      })) as typeof fetch;
+    try {
+      mountDock();
+      click(button());
+      expect(receivedSignal).toBeDefined();
+      expect(button().props["data-state"]).toBe("loading");
+      await advance(suggest.SUGGEST_TIMEOUT_MS);
+      await settle();
+
+      expect(receivedSignal!.aborted).toBe(true);
+      expect(root().props["data-notice"]).toBe("error");
+      expect(textOf(noticeNode())).toContain("timed out");
+      expect(button().props["data-state"]).toBe("idle");
+      expect(button().props.disabled).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps an automatic timeout silent and returns the pill to idle", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        const abort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+      })) as typeof fetch;
+    try {
+      mountDock();
+      await advance(suggest.SUGGEST_DELAY_MS);
+      expect(button().props["data-state"]).toBe("loading");
+      await advance(suggest.SUGGEST_TIMEOUT_MS);
+      await settle();
+      expect(root().props["data-notice"]).toBeUndefined();
+      expect(noticeNode()).toBeUndefined();
+      expect(button().props["data-state"]).toBe("idle");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("keeps the pill focusable during loading, ignores re-clicks, and lets Escape cancel", async () => {
+    autoRespond = false;
+    mountDock();
+    click(button());
+
+    expect(button().props.disabled).toBe(false);
+    expect(button().props["aria-disabled"]).toBe(true);
+    expect(root().props.tabIndex).toBe(0);
+    click(button());
+    expect(calls).toHaveLength(1);
+
+    const preventDefault = vi.fn();
+    (root().props.onKeyDown as (event: unknown) => void)({
+      key: "Escape",
+      preventDefault,
+      currentTarget: { focus() {} },
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(calls[0]!.signal!.aborted).toBe(true);
+    await settle();
+    expect(button().props["data-state"]).toBe("idle");
+    expect(button().props["aria-disabled"]).toBeUndefined();
+    expect(noticeNode()).toBeUndefined();
+  });
+
+  it("does not confirm auto-send when the held card is dismissed", async () => {
+    preferences.setCopilotMode("auto-mated");
+    mountDock();
+    await advance(suggest.SUGGEST_DELAY_MS);
+    expect(confirmAutoButton()).toBeDefined();
+    click(dismissButton());
+    expect(cardNode()).toBeUndefined();
+    expect(submissions).toEqual([]);
+
+    // Next idle asks again and still requires confirmation.
+    host.session.running = true;
+    rerender(propsFor());
+    host.session.running = false;
+    rerender(propsFor());
+    await advance(suggest.SUGGEST_DELAY_MS);
+    expect(confirmAutoButton()).toBeDefined();
+    expect(submissions).toEqual([]);
   });
 });

@@ -37,6 +37,7 @@ import type { ThemeColors } from "../helpers.ts";
 import { truncate, BOLD, DIM, DIM_ITALIC, G_SUB } from "../helpers.ts";
 import { ELLIPSIS, INDENT, RULE_WIDTH_NARROW, SIDEBAR_WIDTH, truncateMiddle, valueBudget } from "../layout.ts";
 import { logsLevelColor, logsStatusText, type LogsStatusCounts, type LogsViewMode } from "../logs.ts";
+import { displayWidth } from "../../utils/text-format.ts";
 import { LOGS_LEVEL_LOOSER_KEY, LOGS_PAUSE_KEY, LOGS_TOGGLE_KEY } from "../logic.ts";
 
 // ── Standing copy ────────────────────────────────────────────────────────
@@ -145,9 +146,10 @@ export function splitLogLine(record: LogRecord): { head: string; message: string
  * value is character-truncated — with the ellipsis, never a silent cut.
  */
 function fitHead(head: string, budget: number): string {
-  if (head.length <= budget) return head;
+  if (displayWidth(head) <= budget) return head;
   if (budget <= 0) return "";
   const segments = head.split(" ");
+  const ellipsisWidth = displayWidth(ELLIPSIS);
   if (segments[0] !== head) {
     // THE ELLIPSIS IS PART OF THE BUDGET. It is a display cell like every other
     // character here, so a head with dropped segments has to fit inside
@@ -156,10 +158,10 @@ function fitHead(head: string, budget: number): string {
     // production budget of 36 — and the pane wraps one record onto two rows,
     // breaking the one structural promise this module makes.
     let kept = head;
-    while (kept.length + ELLIPSIS.length > budget && kept.includes(" ")) {
+    while (displayWidth(kept) + ellipsisWidth > budget && kept.includes(" ")) {
       kept = kept.slice(0, kept.lastIndexOf(" "));
     }
-    if (kept.length + ELLIPSIS.length <= budget) return kept + ELLIPSIS;
+    if (displayWidth(kept) + ellipsisWidth <= budget) return kept + ELLIPSIS;
   }
   return truncateMiddle(head, budget, Math.max(1, budget - 1));
 }
@@ -202,17 +204,19 @@ const MIN_MESSAGE_CELLS = 8;
 function composeLogLine(head: string, message: string, width: number): string {
   if (width <= 0) return "";
   const separator = " \u2014 ";
+  const separatorWidth = displayWidth(separator);
   if (message.length === 0) return fitHead(head, width);
   const segments = head.split(" ");
+  const messageWidth = displayWidth(message);
   // As MANY head segments as fit while the message still gets MIN_MESSAGE_CELLS;
   // when nothing reaches the floor, the candidate with the most room wins, so the
   // message is never cut to nothing while a field could have given way.
   let fallback: { readonly candidate: string; readonly room: number } | null = null;
   for (let keep = segments.length; keep >= 1; keep -= 1) {
     const candidate = segments.slice(0, keep).join(" ") + (keep < segments.length ? ELLIPSIS : "");
-    const room = width - candidate.length - separator.length;
+    const room = width - displayWidth(candidate) - separatorWidth;
     if (room < 1) continue;
-    if (room >= message.length) return candidate + separator + message;
+    if (room >= messageWidth) return candidate + separator + message;
     if (room >= MIN_MESSAGE_CELLS) return candidate + separator + truncateMiddle(message, room, Math.ceil(room / 2));
     if (fallback === null || room > fallback.room) fallback = { candidate, room };
   }
@@ -234,7 +238,7 @@ function composeLogLine(head: string, message: string, width: number): string {
  */
 export function renderLogRecordLine(record: LogRecord, width: number): string {
   const line = formatLogLine(record);
-  if (width <= 0 || line.length <= width) return line;
+  if (width <= 0 || displayWidth(line) <= width) return line;
   const { head, message } = splitLogLine(record);
   return composeLogLine(head, message, width);
 }
