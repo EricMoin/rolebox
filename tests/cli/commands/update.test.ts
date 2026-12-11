@@ -189,6 +189,39 @@ describe("compareVersions", () => {
     expect(compareVersions("1.0", "1.0.0")).toBe(0);
     expect(compareVersions("1.0.1", "1.0")).toBeGreaterThan(0);
   });
+
+  it("orders prereleases below the corresponding release", () => {
+    expect(compareVersions("1.2.0", "1.2.0-beta.1")).toBeGreaterThan(0);
+    expect(compareVersions("1.2.0-beta.1", "1.2.0")).toBeLessThan(0);
+  });
+
+  it("compares prerelease identifiers numerically and lexically per semver", () => {
+    const ordered = [
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+    ];
+    for (let i = 0; i < ordered.length - 1; i++) {
+      expect(compareVersions(ordered[i]!, ordered[i + 1]!)).toBeLessThan(0);
+      expect(compareVersions(ordered[i + 1]!, ordered[i]!)).toBeGreaterThan(0);
+    }
+    expect(compareVersions("1.0.0-rc.10", "1.0.0-rc.2")).toBeGreaterThan(0);
+    expect(compareVersions("1.0.0-beta.2", "1.0.0-beta.1")).toBeGreaterThan(0);
+    expect(compareVersions("1.0.0-beta.1", "1.0.0-beta.1")).toBe(0);
+  });
+
+  it("tolerates a leading v and ignores build metadata", () => {
+    expect(compareVersions("v1.0.0", "1.0.0")).toBe(0);
+    expect(compareVersions("V2.1.0", "2.1.0")).toBe(0);
+    expect(compareVersions("v1.2.0", "1.2.0-beta.1")).toBeGreaterThan(0);
+    expect(compareVersions("1.0.0+abc", "1.0.0+xyz")).toBe(0);
+    expect(compareVersions("1.0.0-beta.1+build", "1.0.0-beta.1")).toBe(0);
+  });
 });
 
 describe("update", () => {
@@ -621,6 +654,81 @@ describe("update display safety", () => {
     const output = logs.join("\n");
     expect(output).not.toContain("\u001b");
     expect(output).toContain("upstream\\x1B[31m\\x0Afailure");
+  });
+
+  it("updates a prerelease install to the final release", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([{ role: "software-architect", registry: "oh-my-role", version: "2.0.0-beta.1" }]);
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => createMockExtractedDir("software-architect"));
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    expect(logs.some((l) => l.includes("Updated software-architect (oh-my-role) from 2.0.0-beta.1 to 2.0.0"))).toBe(true);
+  });
+
+  it("carries a configured model from the old installed version into the new one", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([{ role: "software-architect", registry: "oh-my-role", version: "1.0.0" }]);
+    const oldDir = join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0");
+    mkdirSync(oldDir, { recursive: true });
+    writeFileSync(
+      join(oldDir, "role.yaml"),
+      "name: software-architect\nmodel: provider/configured-model\n",
+      "utf-8",
+    );
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => {
+      const dir = createMockExtractedDir("software-architect");
+      writeFileSync(join(dir, "role.yaml"), "name: software-architect\nmodel: placeholder/default\n", "utf-8");
+      return dir;
+    });
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    const newYaml = readFileSync(
+      join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@2.0.0", "role.yaml"),
+      "utf-8",
+    );
+    expect(newYaml).toContain("model: provider/configured-model");
+    expect(newYaml).not.toContain("placeholder/default");
+    expect(existsSync(oldDir)).toBe(false);
+    const output = logs.join("\n");
+    expect(output).toMatch(/carried over configured model/i);
+    expect(output).toContain("provider/configured-model");
+  });
+
+  it("leaves the new install's model untouched when it already matches", async () => {
+    setupConfig([{ name: "oh-my-role", url: "https://github.com/EricMoin/oh-my-role" }]);
+    setupLock([{ role: "software-architect", registry: "oh-my-role", version: "1.0.0" }]);
+    const oldDir = join(tmpDataDir, "rolebox", "roles", "oh-my-role", "software-architect@1.0.0");
+    mkdirSync(oldDir, { recursive: true });
+    writeFileSync(join(oldDir, "role.yaml"), "name: software-architect\nmodel: same/model\n", "utf-8");
+    mockFetchManifest.mockImplementation(async () => sampleManifest);
+    mockDownloadRole.mockImplementation(async () => {
+      const dir = createMockExtractedDir("software-architect");
+      writeFileSync(join(dir, "role.yaml"), "name: software-architect\nmodel: same/model\n", "utf-8");
+      return dir;
+    });
+    mockComputeIntegrity.mockImplementation(async () => "sha256-abc123");
+
+    const { update } = await importUpdate();
+    const { logs, run } = captureLogs(async () => {
+      await update(undefined, false);
+    });
+    await run();
+
+    expect(logs.some((l) => /carried over configured model/i.test(l))).toBe(false);
   });
 
   it("escapes the manifest version in the success line", async () => {

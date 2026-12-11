@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { FunctionMetadata, ResolvedFunction } from "../types.ts";
 import { FunctionSource } from "../constants.ts";
-import { parseFrontmatter, validateFunctionMetadata } from "../resolver/frontmatter.ts";
+import { FrontmatterShapeError, parseFrontmatter, validateFunctionMetadata } from "../resolver/frontmatter.ts";
 import { functionPath, toPosixPath } from "../utils/paths.ts";
 import type { FunctionCall } from "./parser.ts";
 import { createSubLogger } from "../logger.ts";
@@ -57,7 +57,14 @@ export async function resolveFunctions(
         continue;
       }
 
-      const { metadata, body } = parseFrontmatter(content);
+      const { metadata, body, error: frontmatterError } = parseFrontmatter(content);
+      if (frontmatterError !== undefined) {
+        log.warn(`Skipping function "${name}": invalid frontmatter`, {
+          file: candidates[i].path,
+          error: frontmatterError,
+        });
+        continue;
+      }
 
       if (body.trim() === "") {
         continue;
@@ -174,7 +181,10 @@ export async function loadFunctionContent(
   }
 
   const content = await readTextFile(filePath);
-  const { metadata, body } = parseFrontmatter(content);
+  const { metadata, body, error: frontmatterError } = parseFrontmatter(content);
+  if (frontmatterError !== undefined) {
+    throw new FrontmatterShapeError([frontmatterError]);
+  }
   const validated = validateFunctionMetadata(metadata);
 
   return {

@@ -1,5 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { rmSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -732,5 +744,136 @@ describe("config target menu (interactive)", () => {
 
     expect(target).toBe("dsh");
     expect(select).not.toHaveBeenCalled();
+  });
+});
+
+
+// ── Atomic config/lock persistence ────────────────────────────────
+
+const CONFIG_LOCK_WORKER = fileURLToPath(
+  new URL("./fixtures/config-lock-worker.ts", import.meta.url),
+);
+
+function runLockWorker(prefix: string, count: number): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), CONFIG_LOCK_WORKER, prefix, String(count)],
+      { env: process.env, stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+}
+
+function leftoverTemps(): string[] {
+  return readdirSync(configDir()).filter((name) => name.includes(".tmp-"));
+}
+
+describe("atomic config and lock persistence", () => {
+  it.skipIf(process.platform === "win32")("saveConfig preserves mode, keeps .bak, and leaves no temp files", async () => {
+    const { saveConfig } = await importConfig();
+
+    saveConfig({ registries: [{ name: "first", url: "https://first.dev" }] });
+    chmodSync(configPath(), 0o600);
+    const firstRaw = readFileSync(configPath(), "utf-8");
+
+    saveConfig({ registries: [{ name: "second", url: "https://second.dev" }] });
+
+    expect(statSync(configPath()).mode & 0o777).toBe(0o600);
+    expect(readFileSync(configPath(), "utf-8")).toContain("second");
+    expect(readFileSync(`${configPath()}.bak`, "utf-8")).toBe(firstRaw);
+    expect(statSync(`${configPath()}.bak`).mode & 0o777).toBe(0o600);
+    expect(leftoverTemps()).toEqual([]);
+    expect(existsSync(`${configPath()}.lock`)).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("saveLock preserves mode, keeps .bak, and cleans up locks/temps", async () => {
+    const { addToLock } = await importConfig();
+
+    addToLock({
+      role: "first-role",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2026-01-01T00:00:00.000Z",
+      integrity: "sha256-first",
+    });
+    chmodSync(lockPath(), 0o600);
+    const firstRaw = readFileSync(lockPath(), "utf-8");
+
+    addToLock({
+      role: "second-role",
+      registry: "oh-my-role",
+      version: "1.0.0",
+      installedAt: "2026-01-01T00:00:00.000Z",
+      integrity: "sha256-second",
+    });
+
+    expect(statSync(lockPath()).mode & 0o777).toBe(0o600);
+    expect(readFileSync(lockPath(), "utf-8")).toContain("second-role");
+    expect(readFileSync(`${lockPath()}.bak`, "utf-8")).toBe(firstRaw);
+    expect(leftoverTemps()).toEqual([]);
+    expect(existsSync(`${lockPath()}.lock`)).toBe(false);
+  });
+
+  it("serializes concurrent addToLock read-modify-write across processes without losing entries", async () => {
+    const workers = ["w0", "w1", "w2", "w3", "w4"];
+    const perWorker = 20;
+    const results = await Promise.all(workers.map((w) => runLockWorker(w, perWorker)));
+    for (const result of results) {
+      expect(result.code, result.stderr).toBe(0);
+    }
+
+    const { loadLock } = await importConfig();
+    const lock = loadLock();
+    const roles = new Set(lock.roles.map((entry) => entry.role));
+    for (const worker of workers) {
+      for (let i = 0; i < perWorker; i++) {
+        expect(roles.has(`${worker}-${i}`)).toBe(true);
+      }
+    }
+    expect(lock.roles).toHaveLength(workers.length * perWorker);
+    expect(existsSync(`${lockPath()}.lock`)).toBe(false);
+    expect(leftoverTemps()).toEqual([]);
+  }, 30_000);
+});
+
+
+describe("config command role path safety", () => {
+  it("rejects traversal role operands before computing the target path", async () => {
+    const { resolveConfigTarget } = await importConfigCommand();
+    await expect(
+      resolveConfigTarget({ interactive: false, role: "../../other-repo" }),
+    ).rejects.toThrow(/path separator|path traversal|\.\./);
+  });
+
+  it("run() rejects a traversal role and does not rewrite the escaped role.yaml", async () => {
+    const savedPi = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = join(tmpDir, "pi-agent");
+    try {
+      const piRoot = join(tmpDir, "pi-agent");
+      const syncRoot = join(piRoot, "rolebox");
+      mkdirSync(syncRoot, { recursive: true });
+      const escapedRole = join(piRoot, "escaped-role");
+      mkdirSync(escapedRole, { recursive: true });
+      writeFileSync(
+        join(escapedRole, "role.yaml"),
+        "name: escaped-role\nmodel: original/model\n",
+        "utf-8",
+      );
+
+      const mod = (await importConfigCommand()) as unknown as {
+        default: { run: (ctx: { args: Record<string, unknown> }) => Promise<void> };
+      };
+      await expect(
+        mod.default.run({ args: { role: "../escaped-role", model: "new/model", target: "pi" } }),
+      ).rejects.toThrow(/path separator|path traversal|\.\./);
+      expect(readFileSync(join(escapedRole, "role.yaml"), "utf-8")).toContain("model: original/model");
+    } finally {
+      if (savedPi === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = savedPi;
+    }
   });
 });

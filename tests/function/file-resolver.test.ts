@@ -520,6 +520,16 @@ describe("function metadata validation", () => {
     expect(result.map((f) => f.name)).toEqual(["good"]);
   });
 
+  it("skips a function with YAML syntax-invalid frontmatter and keeps other functions", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    const builtinDir = tmpDir();
+    mkFuncFile(roleDir, "functions", "bad-yaml", "---\nname: [unterminated\n---\nBody");
+    mkFuncFile(roleDir, "functions", "good", "---\ndescription: Good\n---\nBody");
+    const result = await resolveFunctions(["bad-yaml", "good"], roleDir, globalDir, builtinDir);
+    expect(result.map((f) => f.name)).toEqual(["good"]);
+  });
+
   it("normalises scalar parameter defaults to strings", async () => {
     const roleDir = tmpDir();
     const globalDir = tmpDir();
@@ -534,5 +544,16 @@ describe("function metadata validation", () => {
     const roleDir = tmpDir();
     const filePath = mkFuncFile(roleDir, "functions", "bad-load", "---\nobserve: nope\n---\nBody");
     await expect(loadFunctionContent(filePath)).rejects.toThrow(/Invalid frontmatter/);
+  });
+
+  it("loadFunctionContent rejects YAML syntax-invalid frontmatter", async () => {
+    const roleDir = tmpDir();
+    const filePath = mkFuncFile(
+      roleDir,
+      "functions",
+      "bad-yaml-load",
+      "---\nname: [unterminated\n---\nBody",
+    );
+    await expect(loadFunctionContent(filePath)).rejects.toThrow(/Invalid frontmatter.*invalid YAML frontmatter/);
   });
 });

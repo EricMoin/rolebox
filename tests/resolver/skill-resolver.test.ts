@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveSkills, loadSkillContent } from "../../src/resolver/skill-resolver.js";
 import { parseFrontmatter } from "../../src/resolver/frontmatter.js";
+import { buildSkillBlock } from "../../src/prompt/builder.js";
 import { toPosixPath } from "../../src/utils/paths.js";
 
 let tmpRoots: string[] = [];
@@ -356,16 +357,41 @@ unclosed frontmatter`;
     expect(body).toBe(content);
   });
 
-  it("returns empty metadata and full content on invalid YAML", () => {
+  it("returns a distinguishable syntax error and full content on invalid YAML", () => {
     const content = `---
 \x00invalid: true
 ---
 body after bad frontmatter`;
 
-    const { metadata, body } = parseFrontmatter(content);
+    const { metadata, body, error } = parseFrontmatter(content);
 
     expect(metadata).toEqual({});
     expect(body).toBe(content);
+    expect(error).toMatch(/invalid YAML frontmatter/);
+  });
+
+  it("reports a syntax error for unparseable frontmatter YAML", () => {
+    const content = `---
+name: [unterminated
+---
+body`;
+
+    const { metadata, error } = parseFrontmatter(content);
+
+    expect(metadata).toEqual({});
+    expect(error).toMatch(/invalid YAML frontmatter/);
+  });
+
+  it("reports an error when frontmatter parses to a non-mapping value", () => {
+    const content = `---
+just-a-scalar
+---
+body`;
+
+    const { metadata, error } = parseFrontmatter(content);
+
+    expect(metadata).toEqual({});
+    expect(error).toMatch(/must be a mapping/);
   });
 
   it("handles empty frontmatter block", () => {
@@ -454,6 +480,33 @@ describe("resolveSkills validation hardening", () => {
     mkSkillFile(roleDir, "broken", "---\ndescription: 42\nreferences: nope\n---\n# Body", true);
     mkSkillFile(roleDir, "valid", "---\ndescription: fine\n---\n# Body", true);
     const result = await resolveSkills(["broken", "valid"], roleDir, globalDir);
+    expect(result.map((s) => s.name)).toEqual(["valid"]);
+  });
+
+  it("skips skills with a YAML syntax error in frontmatter and omits them from the prompt block", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    mkSkillFile(
+      roleDir,
+      "syntax-broken",
+      "---\nname: [unterminated\ndescription: \"also broken\n---\n# Raw\nname: hidden",
+      true,
+    );
+    mkSkillFile(roleDir, "valid", "---\ndescription: fine\n---\n# Body", true);
+    const result = await resolveSkills(["syntax-broken", "valid"], roleDir, globalDir);
+    expect(result.map((s) => s.name)).toEqual(["valid"]);
+    const block = buildSkillBlock(result);
+    expect(block).toContain("valid");
+    expect(block).not.toContain("syntax-broken");
+    expect(block).not.toContain("unterminated");
+  });
+
+  it("skips skills whose frontmatter parses to a non-mapping value", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    mkSkillFile(roleDir, "scalar", "---\nnot-a-mapping\n---\n# Body", true);
+    mkSkillFile(roleDir, "valid", "---\ndescription: fine\n---\n# Body", true);
+    const result = await resolveSkills(["scalar", "valid"], roleDir, globalDir);
     expect(result.map((s) => s.name)).toEqual(["valid"]);
   });
 

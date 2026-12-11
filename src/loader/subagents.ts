@@ -116,6 +116,32 @@ function parseSkillField(raw: unknown, context: string, field: string): string[]
   return parsed.names;
 }
 
+function formatConfigValue(value: unknown): string {
+  if (typeof value === "number") return String(value);
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function parseSamplingParam(
+  raw: unknown,
+  context: string,
+  field: "temperature" | "top_p",
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < min || raw > max) {
+    log.warn(
+      `Skipping ${context} ${field}: ${formatConfigValue(raw)} — must be a finite number between ${min} and ${max}`,
+    );
+    return undefined;
+  }
+  return raw;
+}
+
 function buildSubAgentFields(
   entry: Record<string, unknown>,
   resolvedPrompt: string,
@@ -125,6 +151,8 @@ function buildSubAgentFields(
   const tools = parseToolsField(entry.tools, `Subagent "${String(entry.name)}"`, message => log.warn(message));
   const skills = parseSkillField(entry.skills, context, "skills");
   const opencodeSkills = parseSkillField(entry.opencode_skills, context, "opencode_skills");
+  const temperature = parseSamplingParam(entry.temperature, context, "temperature", 0, 2);
+  const topP = parseSamplingParam(entry.top_p, context, "top_p", 0, 1);
   return {
     name: entry.name as string,
     description: (entry.description as string) ?? "",
@@ -138,10 +166,8 @@ function buildSubAgentFields(
     ...(typeof entry.variant === "string"
       ? { variant: entry.variant }
       : {}),
-    ...(typeof entry.temperature === "number"
-      ? { temperature: entry.temperature }
-      : {}),
-    ...(typeof entry.top_p === "number" ? { top_p: entry.top_p } : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(topP !== undefined ? { top_p: topP } : {}),
     ...(entry.permission != null &&
     typeof entry.permission === "object"
       ? { permission: entry.permission as SubAgentConfig["permission"] }

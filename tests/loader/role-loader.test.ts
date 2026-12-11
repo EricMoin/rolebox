@@ -988,6 +988,173 @@ describe("discoverRoles", () => {
 
       delete process.env.ROLEBOX_TEST_DISPATCH_STALE;
     });
+
+    it("rejects booleans, numeric strings, Infinity and NaN in dispatch fields with warnings", async () => {
+      await writeRoleYaml(
+        "strict-dispatch",
+        [
+          "name: StrictDispatch",
+          "description: Boundary values",
+          "prompt: I dispatch.",
+          "dispatch:",
+          "  maxInputTokensPerRequest: true",
+          "  maxOutputTokensPerRequest: \"300000\"",
+          "  maxCostPerRequest: .inf",
+          "  maxInputTokensPerSession: .nan",
+          "  maxCostPerSession: 0",
+          "  budgetSampleIntervalMs: -5",
+          "  backgroundStaleTimeoutMs: 300000",
+        ].join("\n"),
+      );
+
+      const roles = await discoverRoles(tmpDir);
+      const config = roles.get("strict-dispatch")!;
+      expect(config.dispatch).toEqual({ backgroundStaleTimeoutMs: 300000 });
+      const warnings = capturedLogs.map((args) => args.map(String).join(" ")).join("\n");
+      for (const field of [
+        "maxInputTokensPerRequest",
+        "maxOutputTokensPerRequest",
+        "maxCostPerRequest",
+        "maxInputTokensPerSession",
+        "maxCostPerSession",
+        "budgetSampleIntervalMs",
+      ]) {
+        expect(warnings).toContain(`dispatch.${field}`);
+      }
+    });
+
+    it("drops a dispatch block containing only invalid values and warns", async () => {
+      await writeRoleYaml(
+        "all-invalid-dispatch",
+        [
+          "name: AllInvalidDispatch",
+          "description: No valid numbers",
+          "prompt: I dispatch.",
+          "dispatch:",
+          "  syncPromptTimeoutMs: Infinity",
+          "  maxCostPerRequest: \"0.25\"",
+        ].join("\n"),
+      );
+      const roles = await discoverRoles(tmpDir);
+      expect(roles.get("all-invalid-dispatch")!.dispatch).toBeUndefined();
+      expect(capturedLogs.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  describe("sampling parameter validation", () => {
+    it("accepts inclusive temperature [0,2] and top_p [0,1] boundaries", async () => {
+      await writeRoleYaml(
+        "sampling-ok",
+        [
+          "name: SamplingOk", "description: ok", "prompt: hi",
+          "temperature: 0", "top_p: 0",
+        ].join("\n"),
+      );
+      await writeRoleYaml(
+        "sampling-max",
+        [
+          "name: SamplingMax", "description: ok", "prompt: hi",
+          "temperature: 2", "top_p: 1",
+        ].join("\n"),
+      );
+      const roles = await discoverRoles(tmpDir);
+      expect(roles.get("sampling-ok")!.temperature).toBe(0);
+      expect(roles.get("sampling-ok")!.top_p).toBe(0);
+      expect(roles.get("sampling-max")!.temperature).toBe(2);
+      expect(roles.get("sampling-max")!.top_p).toBe(1);
+      expect(capturedLogs.length).toBe(0);
+    });
+
+    it("omits NaN, Infinity, out-of-range and non-number sampling values with warnings", async () => {
+      await writeRoleYaml(
+        "sampling-bad",
+        [
+          "name: SamplingBad", "description: bad", "prompt: hi",
+          "temperature: .nan",
+          "top_p: .inf",
+        ].join("\n"),
+      );
+      await writeRoleYaml(
+        "sampling-high",
+        [
+          "name: SamplingHigh", "description: high", "prompt: hi",
+          "temperature: 2.1",
+          "top_p: 1.1",
+        ].join("\n"),
+      );
+      await writeRoleYaml(
+        "sampling-types",
+        [
+          "name: SamplingTypes", "description: types", "prompt: hi",
+          'temperature: "0.5"',
+          "top_p: true",
+        ].join("\n"),
+      );
+      await writeRoleYaml(
+        "sampling-neg",
+        [
+          "name: SamplingNeg", "description: neg", "prompt: hi",
+          "temperature: -0.1",
+          "top_p: -0.1",
+        ].join("\n"),
+      );
+
+      const roles = await discoverRoles(tmpDir);
+      for (const id of ["sampling-bad", "sampling-high", "sampling-types", "sampling-neg"]) {
+        const config = roles.get(id)!;
+        expect(config).not.toHaveProperty("temperature");
+        expect(config).not.toHaveProperty("top_p");
+      }
+      const warnings = capturedLogs.map((args) => args.map(String).join(" ")).join("\n");
+      expect(warnings).toContain("temperature");
+      expect(warnings).toContain("top_p");
+    });
+
+    it("keeps a valid sampling field when the sibling field is invalid", async () => {
+      await writeRoleYaml(
+        "sampling-mixed",
+        [
+          "name: SamplingMixed", "description: mixed", "prompt: hi",
+          "temperature: 42",
+          "top_p: 0.5",
+        ].join("\n"),
+      );
+      const config = (await discoverRoles(tmpDir)).get("sampling-mixed")!;
+      expect(config).not.toHaveProperty("temperature");
+      expect(config.top_p).toBe(0.5);
+    });
+
+    it("validates inline and file-based subagent sampling values and warns", async () => {
+      await writeRoleYaml(
+        "parent-sampling",
+        [
+          "name: ParentSampling",
+          "description: parent",
+          "prompt: hi",
+          "subagents:",
+          "  - name: ValidChild",
+          "    description: valid",
+          "    prompt: child",
+          "    temperature: 1.5",
+          "    top_p: 1",
+          "  - name: InvalidChild",
+          "    description: invalid",
+          "    prompt: child",
+          "    temperature: 42",
+          "    top_p: .nan",
+        ].join("\n"),
+      );
+      const config = (await discoverRoles(tmpDir)).get("parent-sampling")!;
+      const valid = config.subagents!.find((s) => s.name === "ValidChild")!;
+      const invalid = config.subagents!.find((s) => s.name === "InvalidChild")!;
+      expect(valid.temperature).toBe(1.5);
+      expect(valid.top_p).toBe(1);
+      expect(invalid).not.toHaveProperty("temperature");
+      expect(invalid).not.toHaveProperty("top_p");
+      const warnings = capturedLogs.map((args) => args.map(String).join(" ")).join("\n");
+      expect(warnings).toContain("temperature");
+      expect(warnings).toContain("top_p");
+    });
   });
 
   describe("graph block parsing", () => {

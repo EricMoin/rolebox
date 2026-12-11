@@ -11,7 +11,7 @@ import {
   statSync,
   chmodSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { load } from "js-yaml";
 import { runCommand } from "citty";
@@ -529,6 +529,22 @@ describe("init CLI (--yes mode)", () => {
     await expect(
       init("my-role", true, "nonexistent"),
     ).rejects.toThrow(/Unknown template/);
+  });
+
+  it("rejects traversal operands without scaffolding outside cwd (--yes and interactive)", async () => {
+    const parent = dirname(tmpDir);
+    const escapeTarget = join(parent, "rolebox-init-escape-target");
+    rmSync(escapeTarget, { recursive: true, force: true });
+    try {
+      const { init } = await import("../../../src/cli/commands/init.ts");
+      for (const name of ["../rolebox-init-escape-target", "../../etc/evil", "nested/../../evil"]) {
+        await expect(init(name, true, undefined)).rejects.toThrow(/path separator|path traversal|\.\./);
+        await expect(init(name, false, undefined)).rejects.toThrow(/path separator|path traversal|\.\./);
+      }
+      expect(existsSync(escapeTarget)).toBe(false);
+    } finally {
+      rmSync(escapeTarget, { recursive: true, force: true });
+    }
   });
 });
 

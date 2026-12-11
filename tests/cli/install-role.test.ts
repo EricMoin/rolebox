@@ -332,6 +332,41 @@ describe("installVerifiedRole rollback", () => {
     expect(leftovers(join(dataDir, "roles", "oh-my-role"))).toEqual([]);
   });
 
+  it("rolls back to the previous same-version tree when carry-over cannot be applied", async () => {
+    const target = targetDir();
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "role.yaml"), "name: previous-install\nmodel: provider/configured\n");
+    h.downloadRole.mockImplementationOnce(async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rolebox-install-role-extracted-"));
+      writeFileSync(join(dir, "role.yaml"), "name: new-install\n[unterminated\n");
+      return dir;
+    });
+    h.addToLock.mockImplementation(() => ({ version: 1, roles: [] }));
+
+    await expect(installVerifiedRole({ ...baseInput })).rejects.toThrow(
+      /failed to carry over the configured model/,
+    );
+    expect(readFileSync(join(target, "role.yaml"), "utf-8")).toContain("model: provider/configured");
+    expect(existsSync(targetDir("demo-role", "1.0.0"))).toBe(true);
+    expect(h.addToLock).not.toHaveBeenCalled();
+    expect(leftovers(join(dataDir, "roles", "oh-my-role"))).toEqual([]);
+  });
+
+  it("succeeds when the previous role.yaml cannot be parsed", async () => {
+    const old = makeOldVersion("demo-role", "0.9.0");
+    writeFileSync(join(old, "role.yaml"), "name: broken\n[unterminated\n");
+    const result = await installVerifiedRole({
+      ...baseInput,
+      version: "1.0.0",
+      existing: {
+        role: "demo-role", registry: "oh-my-role", version: "0.9.0",
+        installedAt: "x", integrity: "sha256-old",
+      },
+    });
+    expect(result.carriedOverModel).toBeUndefined();
+    expect(readFileSync(join(result.targetDir, "role.yaml"), "utf-8")).toContain("new: true");
+  });
+
   it("refuses unsafe path segments and cleans the extracted tree", async () => {
     const { progress, events } = progressSpy();
     await expect(installVerifiedRole({

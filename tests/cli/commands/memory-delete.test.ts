@@ -2,44 +2,26 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { MemoryStore } from "../../../src/memory/store.ts";
 
 // ── Per-suite setup ───────────────────────────────────────────────────────
 
 let tmpDir: string;
 let origCwd: typeof process.cwd;
-let origExit: typeof process.exit;
-let origPrompt: PromptFn | undefined;
-let origIsTTY: boolean | undefined;
 let origExitCode: typeof process.exitCode;
-
-type PromptFn = (message?: string, _default?: string) => string | null;
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "memory-delete-"));
   mkdirSync(join(tmpDir, ".rolebox"), { recursive: true });
   origCwd = process.cwd;
   process.cwd = (() => tmpDir) as typeof process.cwd;
-  origExit = process.exit;
   origExitCode = process.exitCode;
-  // Stub the blocking `prompt()` global so tests never read real stdin.
-  origPrompt = globalThis.prompt as PromptFn | undefined;
-  globalThis.prompt = (() => null) as PromptFn;
-  // Simulate an interactive terminal so the command's non-TTY guard passes.
-  origIsTTY = (process.stdin as { isTTY?: boolean }).isTTY;
-  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 });
 
 afterEach(() => {
   process.cwd = origCwd;
-  process.exit = origExit;
   process.exitCode = origExitCode ?? 0;
-  if (origPrompt === undefined) {
-    delete (globalThis as { prompt?: PromptFn }).prompt;
-  } else {
-    globalThis.prompt = origPrompt as PromptFn;
-  }
-  Object.defineProperty(process.stdin, "isTTY", { value: origIsTTY, configurable: true });
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -143,19 +125,19 @@ describe("memory delete", () => {
     expect(stdout.some((l) => l.includes("Deleted"))).toBe(false);
   });
 
-  it("without --yes shows confirmation prompt text", async () => {
+  it("without --yes shows confirmation prompt text and cancels on an empty answer", async () => {
     const entryId = await insertEntry();
 
-    const { deleteCommand } = await importDelete();
+    const { runDeleteCommand } = await importDelete();
     const { stdout } = await captureLogs(() =>
-        invoke(deleteCommand, { id: entryId, yes: false, _: [entryId] }),
+      runDeleteCommand(
+        { id: entryId, yes: false },
+        { projectDir: tmpDir, isInteractive: () => true, prompt: async () => "" },
+      ),
     );
 
-    // The prompt message is printed before any stdin read
+    // The prompt message is printed before reading the answer
     expect(stdout.some((l) => l.includes(`Delete memory ${entryId}? (y/N)`))).toBe(true);
-
-    // The stubbed prompt() returns null → falls to "" → not y/yes → "Cancelled."
-    // Entry should still exist
     expect(stdout.some((l) => l.includes("Cancelled."))).toBe(true);
     expect(stdout.some((l) => l.includes("Deleted"))).toBe(false);
 
@@ -170,11 +152,12 @@ describe("memory delete", () => {
   it("without --yes with a 'y' answer deletes the entry", async () => {
     const entryId = await insertEntry();
 
-    globalThis.prompt = (() => "y") as PromptFn;
-
-    const { deleteCommand } = await importDelete();
+    const { runDeleteCommand } = await importDelete();
     const { stdout } = await captureLogs(() =>
-        invoke(deleteCommand, { id: entryId, yes: false, _: [entryId] }),
+      runDeleteCommand(
+        { id: entryId, yes: false },
+        { projectDir: tmpDir, isInteractive: () => true, prompt: async () => "y" },
+      ),
     );
 
     expect(stdout.some((l) => l.includes(`Delete memory ${entryId}? (y/N)`))).toBe(true);
@@ -187,5 +170,55 @@ describe("memory delete", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("accepts a full 'yes' answer (trimmed and case-insensitive)", async () => {
+    const entryId = await insertEntry();
+
+    const { runDeleteCommand } = await importDelete();
+    await captureLogs(() =>
+      runDeleteCommand(
+        { id: entryId, yes: false },
+        { projectDir: tmpDir, isInteractive: () => true, prompt: async () => " YES \n" },
+      ),
+    );
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("refuses to prompt on a non-TTY stdin", async () => {
+    const entryId = await insertEntry();
+    const { runDeleteCommand } = await importDelete();
+    const { stderr } = await captureLogs(() =>
+      runDeleteCommand(
+        { id: entryId, yes: false },
+        { projectDir: tmpDir, isInteractive: () => false, prompt: async () => { throw new Error("must not prompt"); } },
+      ),
+    );
+    expect(stderr.join("\n")).toContain("interactive terminal");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+
+    const store = await MemoryStore.create(tmpDir);
+    try {
+      expect(store.read(entryId)).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("real readlinePrompt reads a line from injected streams without global prompt", async () => {
+    const { readlinePrompt } = await importDelete();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const pending = readlinePrompt("confirm: ", { input, output });
+    input.end("y\n");
+    await expect(pending).resolves.toBe("y");
+    expect(output.read()?.toString() ?? "").toContain("confirm: ");
   });
 });

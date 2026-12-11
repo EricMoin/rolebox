@@ -2,7 +2,7 @@ import { defineCommand } from "citty";
 import * as clack from "@clack/prompts";
 import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
-import { getSyncTarget } from "../paths.ts";
+import { assertSafePathSegment, getSyncTarget } from "../paths.ts";
 import { samePath } from "../../utils/paths.ts";
 import { SyncTarget, SYNC_TARGET_VALUES } from "../../constants.ts";
 import { scanModelsForTarget } from "../../platform/model-catalog/index.ts";
@@ -313,6 +313,8 @@ export async function resolveConfigTarget(opts: {
   prompts?: PromptApi;
 }): Promise<string | undefined> {
   const { explicitTarget, role, interactive, prompts = clack } = opts;
+  // Reject traversal/invalid role segments before any target path is computed.
+  if (role !== undefined) assertSafePathSegment(role, "role");
 
   if (explicitTarget) return explicitTarget;
   if (!interactive) return SyncTarget.Opencode;
@@ -410,6 +412,7 @@ export default defineCommand({
   },
   async run({ args }) {
     let role: string | undefined = args.role;
+    if (role !== undefined) assertSafePathSegment(role, "role");
 
     const target = await resolveConfigTarget({
       explicitTarget: args.target,
@@ -426,6 +429,7 @@ export default defineCommand({
       role = await configInteractive(clack, hint, target);
       if (!role) return;
     }
+    assertSafePathSegment(role, "role");
 
     const syncTarget = getSyncTarget(target);
     const roleDir = join(syncTarget, role);

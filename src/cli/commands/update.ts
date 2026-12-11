@@ -14,18 +14,79 @@ export interface UpdateOptions {
   noProgress?: boolean;  // force degraded line-based progress
 }
 
+interface ParsedVersion {
+  core: bigint[];
+  prerelease?: string[];
+}
+
 /**
- * Simple semver comparison: "1.0.0" < "1.1.0" < "2.0.0"
- * Returns positive if a > b, negative if a < b, 0 if equal.
+ * Parse a semver-like version for precedence comparison. Tolerates an optional
+ * leading `v`, ignores build metadata, and treats missing core segments as 0
+ * (so legacy "1.0" compares equal to "1.0.0").
  */
-export function compareVersions(a: string, b: string): number {
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff;
+function parseComparableVersion(input: string): ParsedVersion {
+  let text = input.trim();
+  if (/^[vV]\d/.test(text)) text = text.slice(1);
+  const plusIndex = text.indexOf("+");
+  if (plusIndex !== -1) text = text.slice(0, plusIndex);
+  const dashIndex = text.indexOf("-");
+  const coreText = dashIndex === -1 ? text : text.slice(0, dashIndex);
+  const prereleaseText = dashIndex === -1 ? undefined : text.slice(dashIndex + 1);
+  const core = coreText.split(".").map((segment) => {
+    const digits = /^\d+/.exec(segment);
+    return digits ? BigInt(digits[0]) : 0n;
+  });
+  const prerelease = prereleaseText === undefined
+    ? undefined
+    : prereleaseText.split(".");
+  return { core, prerelease };
+}
+
+function compareCoreVersions(a: bigint[], b: bigint[]): number {
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    const av = a[i] ?? 0n;
+    const bv = b[i] ?? 0n;
+    if (av !== bv) return av > bv ? 1 : -1;
   }
   return 0;
+}
+
+function comparePrereleaseIdentifiers(a?: string[], b?: string[]): number {
+  if (a === undefined && b === undefined) return 0;
+  if (a === undefined) return 1; // A release outranks any prerelease of it.
+  if (b === undefined) return -1;
+  const length = Math.max(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    if (i >= a.length) return -1; // Fewer identifiers lose when all prior match.
+    if (i >= b.length) return 1;
+    const left = a[i]!;
+    const right = b[i]!;
+    const leftNumeric = /^\d+$/.test(left);
+    const rightNumeric = /^\d+$/.test(right);
+    if (leftNumeric && rightNumeric) {
+      const l = BigInt(left);
+      const r = BigInt(right);
+      if (l !== r) return l > r ? 1 : -1;
+      continue;
+    }
+    if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1; // Numeric < alphanumeric.
+    if (left !== right) return left > right ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * Full semver precedence comparison (numeric core + prerelease identifiers,
+ * build metadata ignored, leading `v` tolerated, missing core segments = 0).
+ * Returns 1 if a > b, -1 if a < b, 0 if equal.
+ */
+export function compareVersions(a: string, b: string): number {
+  const parsedA = parseComparableVersion(a);
+  const parsedB = parseComparableVersion(b);
+  const coreDiff = compareCoreVersions(parsedA.core, parsedB.core);
+  if (coreDiff !== 0) return coreDiff;
+  return comparePrereleaseIdentifiers(parsedA.prerelease, parsedB.prerelease);
 }
 
 export async function update(specificRole: string | undefined, noCache: boolean, opts: UpdateOptions = {}): Promise<void> {
@@ -125,6 +186,11 @@ export async function update(specificRole: string | undefined, noCache: boolean,
       if (placed.oldVersionRemovalFailed) {
         console.warn(
           `Warning: could not remove the previous version directory ${escapeForDisplay(placed.oldVersionRemovalFailed)}; remove it manually.`,
+        );
+      }
+      if (placed.carriedOverModel) {
+        out(
+          `✓ Carried over configured model ${escapeForDisplay(placed.carriedOverModel.model)} to ${escapeForDisplay(entry.role)}@${escapeForDisplay(latestVersion)}`,
         );
       }
 

@@ -138,6 +138,17 @@ describe("resolveEnvConfig", () => {
     expect("materializeTimeoutMs" in result).toBe(false);
   });
 
+  it("ignores non-finite (Infinity) values so env cannot disable a budget cap", () => {
+    process.env.ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST = "Infinity";
+    process.env.ROLEBOX_DISPATCH_MAX_COST_PER_SESSION = "-Infinity";
+    process.env.ROLEBOX_DISPATCH_BG_STALE_MS = "Infinity";
+
+    const result = resolveEnvConfig();
+    expect("maxInputTokensPerRequest" in result).toBe(false);
+    expect("maxCostPerSession" in result).toBe(false);
+    expect("backgroundStaleTimeoutMs" in result).toBe(false);
+  });
+
   it("ignores empty string values", () => {
     process.env.ROLEBOX_DISPATCH_BG_STALE_MS = "";
     process.env.ROLEBOX_DISPATCH_RESULT_RETENTION_MS = "";

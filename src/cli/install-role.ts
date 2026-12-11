@@ -8,10 +8,12 @@
  * @module
  */
 
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { addToLock } from "./config.ts";
+import { parseYamlDocument } from "./schemas.ts";
+import { updateRoleModelFile, validateModelId } from "./role-models.ts";
 import { downloadRole, computeIntegrity } from "./registry-client.ts";
 import { getRolePath } from "./paths.ts";
 import { ensureWritableDir, moveDir, removeTreeBestEffort } from "./fs-utils.ts";
@@ -34,12 +36,36 @@ export interface InstallVerifiedRoleInput {
   operation: "install" | "update";
 }
 
+export interface CarriedOverModel {
+  /** The configured model preserved from the previously installed role.yaml. */
+  model: string;
+  /** The model the new install's role.yaml declared before the carry-over. */
+  replacedModel?: string;
+}
+
 export interface InstallVerifiedRoleResult {
   integrity: string;
   targetDir: string;
   removedOldPath?: string;
   /** Set when an old version directory could not be removed (warning material). */
   oldVersionRemovalFailed?: string;
+  /** Present when a user-configured model was carried into the new install. */
+  carriedOverModel?: CarriedOverModel;
+}
+
+/** Best-effort read of a role.yaml's top-level valid `model` value. */
+function readConfiguredModel(roleYamlPath: string): string | undefined {
+  try {
+    const raw = readFileSync(roleYamlPath, "utf-8");
+    const doc = parseYamlDocument(raw);
+    if (doc === null || typeof doc !== "object" || Array.isArray(doc)) return undefined;
+    const model = (doc as Record<string, unknown>).model;
+    if (typeof model !== "string") return undefined;
+    const validated = validateModelId(model);
+    return validated.ok ? validated.value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function uniqueSiblingPath(targetDir: string, roleId: string, version: string, kind: string): string {
@@ -129,7 +155,21 @@ export async function installVerifiedRole(
       throw new Error(escapeErrorForDisplay(err), { cause: sanitizeErrorForDisplay(err) });
     }
 
-    // 4. Stage into a sibling of the target.
+    // 4. Stage into a sibling of the target. Before the swap, best-effort read
+    // the currently installed role.yaml so a user-configured `model:` (written
+    // through the sync symlink by `rolebox config`) survives the version swap.
+    let previousModel: string | undefined;
+    if (existing) {
+      try {
+        const oldPath = getRolePath(existing.registry, existing.role, existing.version);
+        previousModel = readConfiguredModel(join(oldPath, "role.yaml"));
+      } catch {
+        previousModel = undefined;
+      }
+    }
+    if (previousModel === undefined) {
+      previousModel = readConfiguredModel(join(targetDir, "role.yaml"));
+    }
     try {
       ensureWritableDir(dirname(targetDir));
     } catch (error) {
@@ -193,8 +233,24 @@ export async function installVerifiedRole(
       throw new Error(msg);
     }
 
-    // 6. Record the lock entry; failure rolls the new tree back.
+    // 6. Carry over a differing configured model and record the lock entry;
+    // any failure before the lock lands rolls the new tree back, restoring the
+    // previous version's role.yaml (including its configured model).
+    let carriedOverModel: CarriedOverModel | undefined;
+    let rollbackReason = "lock";
     try {
+      if (previousModel !== undefined) {
+        const newModel = readConfiguredModel(join(targetDir, "role.yaml"));
+        if (newModel !== previousModel) {
+          rollbackReason = "model";
+          updateRoleModelFile(join(targetDir, "role.yaml"), previousModel);
+          carriedOverModel = {
+            model: previousModel,
+            ...(newModel !== undefined ? { replacedModel: newModel } : {}),
+          };
+        }
+      }
+      rollbackReason = "lock";
       addToLock({
         role: roleId,
         registry: registryName,
@@ -211,11 +267,13 @@ export async function installVerifiedRole(
           moveDir(backup, targetDir);
           backup = undefined;
         } catch {
-          // Leave the backup path for recovery; the lock error is the failure.
+          // Leave the backup path for recovery; the error still reports failure.
           preserveBackup = true;
         }
       }
-      const msg = `failed to update the lock file for role "${assetLabel}": ${escapeErrorForDisplay(err)}`;
+      const msg = rollbackReason === "model"
+        ? `failed to carry over the configured model for role "${assetLabel}": ${escapeErrorForDisplay(err)}`
+        : `failed to update the lock file for role "${assetLabel}": ${escapeErrorForDisplay(err)}`;
       progress?.phaseFail("installing", { asset, reason: msg, attempt: 1, maxAttempts: 1 });
       throw new Error(msg);
     }
@@ -239,7 +297,13 @@ export async function installVerifiedRole(
       backup = undefined;
     }
 
-    return { integrity, targetDir, removedOldPath, oldVersionRemovalFailed };
+    return {
+      integrity,
+      targetDir,
+      removedOldPath,
+      oldVersionRemovalFailed,
+      ...(carriedOverModel !== undefined ? { carriedOverModel } : {}),
+    };
   } finally {
     if (extractedDir !== undefined) removeTreeBestEffort(extractedDir);
     if (staging !== undefined) removeTreeBestEffort(staging);

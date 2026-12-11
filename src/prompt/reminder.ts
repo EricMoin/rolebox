@@ -23,6 +23,8 @@
  * - Action lines are prefixed with `→ ` and separated from the data block
  *   by a blank line. Multiple actions each get their own `→ ` line.
  * - Body is embedded as free text and may contain line breaks.
+ * - Untrusted fields/action/body have embedded `<system-reminder>` tag
+ *   delimiters neutralized (`&lt;`) so they cannot close the envelope early.
  */
 
 export interface ReminderField {
@@ -54,6 +56,17 @@ export interface BuildReminderOpts {
 const REMINDER_OPEN = "<system-reminder>";
 const REMINDER_CLOSE = "</system-reminder>";
 const ACTION_PREFIX = "→ ";
+const REMINDER_TAG_PATTERN = /<\s*\/?\s*system-reminder\b[^>]*>/gi;
+
+/**
+ * Neutralize any embedded `<system-reminder>` / `</system-reminder>` tag in
+ * untrusted content (child results, descriptions, payloads, actions) so it
+ * cannot close or reopen the envelope early. Visible text is preserved; only
+ * the leading `<` becomes `&lt;`.
+ */
+function neutralizeReminderTags(text: string): string {
+  return text.replace(REMINDER_TAG_PATTERN, (match) => `&lt;${match.slice(1)}`);
+}
 
 function isEmptyValue(field: ReminderField): boolean {
   return field.value === "" || field.value === undefined || (field.value as unknown) === null;
@@ -74,7 +87,7 @@ function renderFields(fields: ReminderField[]): string[] {
   let buf = "";
 
   for (const f of nonEmpty) {
-    const segment = `${f.label}: ${f.value}`;
+    const segment = `${neutralizeReminderTags(f.label)}: ${neutralizeReminderTags(f.value)}`;
     if (f.inline && buf.length > 0) {
       buf += " " + segment;
     } else if (buf.length > 0) {
@@ -126,11 +139,14 @@ export function buildReminder(opts: BuildReminderOpts): string {
 
     let body = data;
     if (opts.action !== undefined && opts.action !== "") {
-      const actionPart = opts.action.split("\n").map((s) => s.trim()).filter((s) => s.length > 0).join(" ");
+      const actionPart = neutralizeReminderTags(
+        opts.action.split("\n").map((s) => s.trim()).filter((s) => s.length > 0).join(" "),
+      );
       body = body.length > 0 ? `${body} ${ACTION_PREFIX}${actionPart}` : `${ACTION_PREFIX}${actionPart}`;
     }
     if (opts.body !== undefined && opts.body !== "") {
-      body = body.length > 0 ? `${body} ${opts.body}` : opts.body;
+      const sanitizedBody = neutralizeReminderTags(opts.body);
+      body = body.length > 0 ? `${body} ${sanitizedBody}` : sanitizedBody;
     }
 
     compactLines.push(body, REMINDER_CLOSE);
@@ -152,14 +168,14 @@ export function buildReminder(opts: BuildReminderOpts): string {
     for (const al of actionLines) {
       const trimmed = al.trim();
       if (trimmed.length > 0) {
-        lines.push(`${ACTION_PREFIX}${trimmed}`);
+        lines.push(`${ACTION_PREFIX}${neutralizeReminderTags(trimmed)}`);
       }
     }
   }
 
-  // Free-form body (embedded as-is)
+  // Free-form body (untrusted text is tag-neutralized inside the envelope)
   if (opts.body !== undefined && opts.body !== "") {
-    lines.push("", opts.body);
+    lines.push("", neutralizeReminderTags(opts.body));
   }
 
   lines.push(REMINDER_CLOSE);

@@ -181,11 +181,49 @@ function inheritSubagentMemory(child: SubAgentConfig, parentMemory: MemoryConfig
 
 // ── Dispatch parsing ───────────────────────────────────────────────────
 
+const ENV_PLACEHOLDER_EXACT = /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/;
+const NUMERIC_STRING = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+
+function formatConfigValue(value: unknown): string {
+  if (typeof value === "number") return String(value);
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * Accept only finite positive numbers as dispatch values.
+ *
+ * The one tolerated string form is a value that was originally an exact
+ * `{env:VAR}` placeholder (documented env interpolation) and resolved to a
+ * numeric string; arbitrary YAML numeric strings, booleans and Infinity are
+ * rejected so `true` cannot become 1ms and `.inf` cannot disable a budget cap.
+ */
+function parseDispatchPositiveNumber(resolved: unknown, rawValue: unknown): number | undefined {
+  if (typeof resolved === "number") {
+    return Number.isFinite(resolved) && resolved > 0 ? resolved : undefined;
+  }
+  if (
+    typeof resolved === "string" &&
+    typeof rawValue === "string" &&
+    ENV_PLACEHOLDER_EXACT.test(rawValue.trim()) &&
+    NUMERIC_STRING.test(resolved.trim())
+  ) {
+    const num = Number(resolved.trim());
+    return Number.isFinite(num) && num > 0 ? num : undefined;
+  }
+  return undefined;
+}
+
 function parseDispatchConfig(
   raw: Record<string, unknown> | null | undefined,
   roleId: string,
+  rawOriginal?: Record<string, unknown> | null,
 ): DispatchRoleConfig | undefined {
   if (raw == null || typeof raw !== "object") return undefined;
+  const original = rawOriginal != null && typeof rawOriginal === "object" ? rawOriginal : undefined;
 
   const validFields: Record<string, number> = {};
   const knownKeys = [
@@ -203,9 +241,11 @@ function parseDispatchConfig(
     const val = (raw as Record<string, unknown>)[key];
     if (val === undefined || val === null) continue;
 
-    const num = Number(val);
-    if (Number.isNaN(num) || num <= 0) {
-      log.warn(`Skipping "${roleId}" dispatch.${key}: ${JSON.stringify(val)} — must be a positive number`);
+    const num = parseDispatchPositiveNumber(val, original?.[key]);
+    if (num === undefined) {
+      log.warn(
+        `Skipping "${roleId}" dispatch.${key}: ${formatConfigValue(val)} — must be a finite positive number`,
+      );
       continue;
     }
 
@@ -214,6 +254,23 @@ function parseDispatchConfig(
 
   if (Object.keys(validFields).length === 0) return undefined;
   return validFields as unknown as DispatchRoleConfig;
+}
+
+function parseSamplingParam(
+  raw: unknown,
+  roleId: string,
+  field: "temperature" | "top_p",
+  min: number,
+  max: number,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < min || raw > max) {
+    log.warn(
+      `Skipping "${roleId}" ${field}: ${formatConfigValue(raw)} — must be a finite number between ${min} and ${max}`,
+    );
+    return undefined;
+  }
+  return raw;
 }
 
 // ── Graph config parsing ─────────────────────────────────────────────
@@ -359,6 +416,8 @@ function buildRoleConfig(
   const opencodeSkills = parseSkillNameField(resolved.opencode_skills, `Role "${roleId}"`, "opencode_skills");
   const tools = parseToolsField(resolved.tools, `Role "${roleId}"`, message => log.warn(message));
   const toolField = tools === undefined ? {} : { tools };
+  const temperature = parseSamplingParam(resolved.temperature, roleId, "temperature", 0, 2);
+  const topP = parseSamplingParam(resolved.top_p, roleId, "top_p", 0, 1);
   return {
     name: resolved.name as string,
     description: (resolved.description as string) ?? "",
@@ -386,12 +445,8 @@ function buildRoleConfig(
       : {}),
     ...toolField,
     ...roleToolPreloadField(resolved.tool_preload, resolved.name as string, message => log.warn(message)),
-    ...(typeof resolved.temperature === "number"
-      ? { temperature: resolved.temperature }
-      : {}),
-    ...(typeof resolved.top_p === "number"
-      ? { top_p: resolved.top_p }
-      : {}),
+    ...(temperature !== undefined ? { temperature } : {}),
+    ...(topP !== undefined ? { top_p: topP } : {}),
     ...(Array.isArray(resolved.functions)
       ? { functions: resolved.functions as string[] }
       : {}),
@@ -454,6 +509,7 @@ async function loadOneRole(
   const dispatchConfig = parseDispatchConfig(
     resolved.dispatch as Record<string, unknown> | null | undefined,
     roleId,
+    obj.dispatch as Record<string, unknown> | null | undefined,
   );
 
   const graphConfig = parseGraphConfig(

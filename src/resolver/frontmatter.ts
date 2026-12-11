@@ -233,6 +233,35 @@ export function validateFunctionMetadata(raw: Record<string, unknown>): Function
   return out as FunctionMetadata;
 }
 
+export interface FrontmatterParseResult {
+  /** Parsed frontmatter mapping (empty when absent or malformed). */
+  metadata: Record<string, unknown>;
+  /** Markdown body after the closing delimiter, or full content when absent. */
+  body: string;
+  /**
+   * Set when frontmatter delimiters were present but the YAML could not be
+   * parsed into a mapping. Consumers that require typed metadata must reject
+   * (and warn about) this state instead of silently treating it as `{}`.
+   */
+  error?: string;
+}
+
+/** Describe a YAML parse failure without leaking a snippet of user content. */
+function describeFrontmatterError(error: unknown): string {
+  if (error !== null && typeof error === "object") {
+    const reason = (error as { reason?: unknown }).reason;
+    const mark = (error as { mark?: { line?: unknown; column?: unknown } }).mark;
+    if (typeof reason === "string") {
+      const where = mark && typeof mark.line === "number" && typeof mark.column === "number"
+        ? ` (line ${mark.line + 1}, column ${mark.column + 1})`
+        : "";
+      return `invalid YAML frontmatter: ${reason.replace(/[\u0000-\u001f\u007f]/g, " ")}${where}`;
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return `invalid YAML frontmatter: ${message.split("\n")[0] ?? "parse error"}`.replace(/[\u0000-\u001f\u007f]/g, " ");
+}
+
 /**
  * Parse YAML frontmatter from markdown content.
  *
@@ -241,15 +270,14 @@ export function validateFunctionMetadata(raw: Record<string, unknown>): Function
  * @returns `metadata` — parsed frontmatter keys (empty object if none/invalid)
  *          `body`    — everything after the closing `---` (or the entire
  *                      content when no frontmatter is present).
+ *          `error`   — present when frontmatter YAML is syntactically invalid
+ *                      or not a mapping; callers must decide warn/reject.
  *
  * @remarks This only parses YAML and returns the raw mapping. Callers must
  * run {@link validateSkillMetadata} or {@link validateFunctionMetadata}
  * before using typed metadata fields.
  */
-export function parseFrontmatter(content: string): {
-  metadata: Record<string, unknown>;
-  body: string;
-} {
+export function parseFrontmatter(content: string): FrontmatterParseResult {
   // Normalize Windows CRLF line endings to LF. git's `core.autocrlf` on
   // Windows checks out .md files with CRLF, which would otherwise break the
   // literal `\n---` frontmatter-delimiter match and leave stray `\r` chars
@@ -276,11 +304,18 @@ export function parseFrontmatter(content: string): {
 
   try {
     const parsed = yaml.load(yamlStr);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return { metadata: parsed as Record<string, unknown>, body };
+    if (isPlainRecord(parsed)) {
+      return { metadata: parsed, body };
     }
-    return { metadata: {}, body };
-  } catch {
-    return { metadata: {}, body: content };
+    if (parsed === undefined || parsed === null) {
+      return { metadata: {}, body };
+    }
+    return {
+      metadata: {},
+      body,
+      error: "invalid YAML frontmatter: frontmatter must be a mapping",
+    };
+  } catch (error) {
+    return { metadata: {}, body: content, error: describeFrontmatterError(error) };
   }
 }

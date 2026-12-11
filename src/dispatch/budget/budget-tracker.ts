@@ -18,6 +18,15 @@ export interface BudgetCheckResult {
   reason?: string;
 }
 
+/**
+ * Budget caps are finite positive numbers. NaN, Infinity and non-positive
+ * values are treated as "not configured" so a malformed role/env value can
+ * never silently disable or invert a cap check.
+ */
+function isValidBudgetLimit(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
 // ── BudgetTracker ──────────────────────────────────────────────────────────
 
 /**
@@ -147,28 +156,28 @@ export class BudgetTracker {
    */
   isRequestBudgetExceeded(parentSessionId: string): BudgetCheckResult {
     const usage = this.getRequestUsage(parentSessionId);
+    const maxInput = this.config.maxInputTokensPerRequest;
+    const maxOutput = this.config.maxOutputTokensPerRequest;
+    const maxCost = this.config.maxCostPerRequest;
 
-    if (this.config.maxInputTokensPerRequest !== undefined &&
-        usage.inputTokens >= this.config.maxInputTokensPerRequest) {
+    if (isValidBudgetLimit(maxInput) && usage.inputTokens >= maxInput) {
       return {
         exceeded: true,
-        reason: `Request input token budget exhausted: ${usage.inputTokens} >= ${this.config.maxInputTokensPerRequest}`,
+        reason: `Request input token budget exhausted: ${usage.inputTokens} >= ${maxInput}`,
       };
     }
 
-    if (this.config.maxOutputTokensPerRequest !== undefined &&
-        usage.outputTokens >= this.config.maxOutputTokensPerRequest) {
+    if (isValidBudgetLimit(maxOutput) && usage.outputTokens >= maxOutput) {
       return {
         exceeded: true,
-        reason: `Request output token budget exhausted: ${usage.outputTokens} >= ${this.config.maxOutputTokensPerRequest}`,
+        reason: `Request output token budget exhausted: ${usage.outputTokens} >= ${maxOutput}`,
       };
     }
 
-    if (this.config.maxCostPerRequest !== undefined &&
-        usage.cost >= this.config.maxCostPerRequest) {
+    if (isValidBudgetLimit(maxCost) && usage.cost >= maxCost) {
       return {
         exceeded: true,
-        reason: `Request cost budget exhausted: ${usage.cost.toFixed(6)} >= ${this.config.maxCostPerRequest}`,
+        reason: `Request cost budget exhausted: ${usage.cost.toFixed(6)} >= ${maxCost}`,
       };
     }
 
@@ -182,20 +191,20 @@ export class BudgetTracker {
    */
   isSessionBudgetExceeded(sessionId: string): BudgetCheckResult {
     const usage = this.getSessionUsage(sessionId);
+    const maxInput = this.config.maxInputTokensPerSession;
+    const maxCost = this.config.maxCostPerSession;
 
-    if (this.config.maxInputTokensPerSession !== undefined &&
-        usage.inputTokens >= this.config.maxInputTokensPerSession) {
+    if (isValidBudgetLimit(maxInput) && usage.inputTokens >= maxInput) {
       return {
         exceeded: true,
-        reason: `Session input token budget exhausted: ${usage.inputTokens} >= ${this.config.maxInputTokensPerSession}`,
+        reason: `Session input token budget exhausted: ${usage.inputTokens} >= ${maxInput}`,
       };
     }
 
-    if (this.config.maxCostPerSession !== undefined &&
-        usage.cost >= this.config.maxCostPerSession) {
+    if (isValidBudgetLimit(maxCost) && usage.cost >= maxCost) {
       return {
         exceeded: true,
-        reason: `Session cost budget exhausted: ${usage.cost.toFixed(6)} >= ${this.config.maxCostPerSession}`,
+        reason: `Session cost budget exhausted: ${usage.cost.toFixed(6)} >= ${maxCost}`,
       };
     }
 
@@ -346,7 +355,7 @@ export class BudgetTracker {
     const lines: string[] = [];
 
     const limit = (v: number | undefined) =>
-      v !== undefined ? String(v) : "unlimited";
+      isValidBudgetLimit(v) ? String(v) : "unlimited";
 
     lines.push("### Budget Status");
     lines.push("");
@@ -379,9 +388,9 @@ export class BudgetTracker {
     return lines.join("\n");
   }
 
-  /** Format a percentage string, or "—" when limit is undefined. */
+  /** Format a percentage string, or "—" when the limit is not configured. */
   private _pct(value: number, limit: number | undefined): string {
-    if (limit === undefined || limit <= 0) return "—";
+    if (!isValidBudgetLimit(limit)) return "—";
     const pct = ((value / limit) * 100).toFixed(1);
     return `${pct}%`;
   }

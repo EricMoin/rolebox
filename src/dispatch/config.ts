@@ -186,8 +186,8 @@ export const DEFAULT_CONFIG: DispatchManagerConfig = {
 
 /**
  * Reads dispatch configuration from environment variables.
- * Only returns keys that are explicitly set and parse to positive numbers.
- * NaN, ≤0, and empty-string values are silently ignored.
+ * Only returns keys that are explicitly set and parse to finite positive
+ * numbers. NaN, ±Infinity, ≤0, and empty-string values are silently ignored.
  */
 export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
   const result: Partial<DispatchManagerConfig> = {};
@@ -196,7 +196,7 @@ export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
     const raw = process.env[key];
     if (raw === undefined || raw === "") return undefined;
     const n = Number(raw);
-    if (Number.isNaN(n) || n <= 0) return undefined;
+    if (!Number.isFinite(n) || n <= 0) return undefined;
     return n;
   };
 

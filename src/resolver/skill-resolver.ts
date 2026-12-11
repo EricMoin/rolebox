@@ -112,7 +112,15 @@ export async function resolveSkills(
         log.debug("Failed to read skill file", { filePath, error: formatError(err) });
         return { name, description: "", scope, filePath, references: [] };
       }
-      const { metadata } = parseFrontmatter(content);
+      const { metadata, error: frontmatterError } = parseFrontmatter(content);
+      if (frontmatterError !== undefined) {
+        log.warn("Skipping skill with invalid frontmatter", {
+          name,
+          filePath,
+          error: frontmatterError,
+        });
+        return null;
+      }
       let validMetadata: SkillMetadata;
       try {
         validMetadata = validateSkillMetadata(metadata);

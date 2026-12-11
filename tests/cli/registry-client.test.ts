@@ -665,7 +665,7 @@ describe("computeIntegrity", () => {
 // ── Integration test (skipped by default) ─────────────────────────
 
 describe("integration", () => {
-  it.skip("fetches a real registry manifest from GitHub", async () => {
+  it.skipIf(process.env.ROLEBOX_REGISTRY_LIVE !== "1")("fetches a real registry manifest from GitHub", async () => {
     // This test makes real network calls; only run manually
     const result = await fetchRegistryManifest(
       { name: "rolebox", url: "https://github.com/EricMoin/rolebox" },

@@ -1,6 +1,7 @@
 import { defineCommand } from "citty";
 import { basename, join } from "node:path";
 import { checkTargetDir, deriveRoleId, validateInitRoleId, validateInitSubagentName } from "./init/init-utils.ts";
+import { assertSafePathSegment } from "../paths.ts";
 import { scaffoldRole } from "./init/init-scaffold.ts";
 import { runInteractiveWizard } from "./init/init-prompts.ts";
 import { templates } from "../templates/index.ts";
@@ -101,6 +102,11 @@ export async function init(
   templateArg: string | undefined,
   subagentArg?: string | string[],
 ): Promise<void> {
+  // Validate the directory operand before any target path is computed so
+  // `../outside` or separator-bearing values cannot escape cwd. A simple
+  // legal relative name still creates ./<name>.
+  if (nameArg !== undefined) assertSafePathSegment(nameArg, "role name");
+
   // -----------------------------------------------------------------------
   // 1. Validate template type
   // -----------------------------------------------------------------------
