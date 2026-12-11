@@ -6,6 +6,7 @@ import type { ISessionClient, SessionActivity } from "../../../ports/session-cli
 import type { Message, SessionInfo, SessionStatus } from "../../../types.ts";
 import { getSystem } from "../../../system/index.ts";
 import { DshSessionAdapter, type DshSessionEventLike, type DshSessionLike, type DshSessionStoreLike } from "./session.ts";
+import { sessionEvents } from "./session-events.ts";
 import { DshTeamSessionLease } from "./team-session-lease.ts";
 import type { DshWorkerAgent } from "../execution/graph-worker.ts";
 
@@ -153,11 +154,6 @@ function requireAgentOptions(roleId: string, role: { agentOptions?: DshTeamAgent
     throw new Error(`DSH team member role "${roleId}" has no usable provider/model; set model in its role.yaml or configure a host default model`);
   }
   return role.agentOptions;
-}
-
-function sessionEvents(session: DshSessionLike): readonly DshSessionEventLike[] {
-  const current = session as unknown as { snapshotEvents?(): readonly DshSessionEventLike[] };
-  return current.snapshotEvents ? current.snapshotEvents() : session.events;
 }
 
 function sessionDirectory(session: DshSessionLike): string | undefined {
@@ -393,52 +389,59 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     if (!this.leases.acquire(id)) throw new Error("DSH team session is owned by another running host");
     const changed = !sameAgentOptions(descriptor.agentOptions, agentOptions);
     if (resident) {
-      if (!changed) return resident;
-      if (resident.status !== "idle") throw new Error("DSH team member must be idle before changing its model");
-      if (!this.handles.has(id)) throw new Error("DSH team session handle is not owned by this adapter");
-      if (typeof resident.model?.select === "function") {
-        resident.model.select({
-          provider: agentOptions.provider!,
-          model: agentOptions.model!,
-          ...(agentOptions.reasoningEffort === undefined ? {} : { reasoningEffort: agentOptions.reasoningEffort }),
-        });
-      }
-      let current = this.requestOptions.get(id);
-      if (!current || current.agent !== resident) {
-        if (!resident.ctx?.on && typeof resident.model?.select !== "function") {
-          throw new Error("DSH host cannot update a resident member's model");
+      try {
+        if (!changed) return resident;
+        if (resident.status !== "idle") throw new Error("DSH team member must be idle before changing its model");
+        if (!this.handles.has(id)) throw new Error("DSH team session handle is not owned by this adapter");
+        if (typeof resident.model?.select === "function") {
+          resident.model.select({
+            provider: agentOptions.provider!,
+            model: agentOptions.model!,
+            ...(agentOptions.reasoningEffort === undefined ? {} : { reasoningEffort: agentOptions.reasoningEffort }),
+          });
         }
-        // A host that swapped the resident agent must not accumulate listeners
-        // on the previous one.
-        this.releaseRequestOptions(id);
-        const override: {
-          agent: DshTeamAgent;
-          options?: DshTeamAgentOptions;
-          dispose?: () => void;
-        } = { agent: resident };
-        // The driver reuses logged request config. Model selection fixes the
-        // route; this hook updates sampling controls without losing the inbox.
-        override.dispose = resident.ctx?.on?.("agent/request", async (_payload, next) => {
-          const proposed = await next();
-          const selected = override.options;
-          if (!selected) return proposed;
-          if (typeof resident.model?.select === "function") {
-            const updated = { ...proposed };
-            if (selected.maxTokens === undefined) delete updated.maxTokens;
-            else updated.maxTokens = selected.maxTokens;
-            return updated;
+        let current = this.requestOptions.get(id);
+        if (!current || current.agent !== resident) {
+          if (!resident.ctx?.on && typeof resident.model?.select !== "function") {
+            throw new Error("DSH host cannot update a resident member's model");
           }
-          const updated = { ...proposed, ...selected };
-          if (selected.reasoningEffort === undefined) delete updated.reasoningEffort;
-          if (selected.maxTokens === undefined) delete updated.maxTokens;
-          return updated;
-        });
-        this.requestOptions.set(id, override);
-        current = override;
+          // A host that swapped the resident agent must not accumulate listeners
+          // on the previous one.
+          this.releaseRequestOptions(id);
+          const override: {
+            agent: DshTeamAgent;
+            options?: DshTeamAgentOptions;
+            dispose?: () => void;
+          } = { agent: resident };
+          // The driver reuses logged request config. Model selection fixes the
+          // route; this hook updates sampling controls without losing the inbox.
+          override.dispose = resident.ctx?.on?.("agent/request", async (_payload, next) => {
+            const proposed = await next();
+            const selected = override.options;
+            if (!selected) return proposed;
+            if (typeof resident.model?.select === "function") {
+              const updated = { ...proposed };
+              if (selected.maxTokens === undefined) delete updated.maxTokens;
+              else updated.maxTokens = selected.maxTokens;
+              return updated;
+            }
+            const updated = { ...proposed, ...selected };
+            if (selected.reasoningEffort === undefined) delete updated.reasoningEffort;
+            if (selected.maxTokens === undefined) delete updated.maxTokens;
+            return updated;
+          });
+          this.requestOptions.set(id, override);
+          current = override;
+        }
+        this.saveDescriptor({ ...descriptor, agentOptions });
+        current.options = { ...agentOptions };
+        return resident;
+      } catch (error) {
+        // Keep the descriptor and resident agent for a retry, but do not hold
+        // the cross-process peer lease after a failed refresh.
+        this.leases.release(id);
+        throw error;
       }
-      this.saveDescriptor({ ...descriptor, agentOptions });
-      current.options = { ...agentOptions };
-      return resident;
     }
     const loading = Promise.resolve().then(async () => {
       try {
@@ -503,11 +506,21 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       throw new Error("DSH team member's active role changed; restore its assigned role before resuming the team");
     }
     if (!this.leases.acquire(id)) throw new Error("DSH team session is owned by another running host");
-    const resident = this.options.agents.get(id);
-    const agent = resident?.status === "running" ? resident : await this.live(id, input.agent);
-    if (!agent || resolve(sessionDirectory(agent.session) ?? "") !== this.directory) return false;
-    await this.flush(agent.session);
-    return true;
+    try {
+      const resident = this.options.agents.get(id);
+      const agent = resident?.status === "running" ? resident : await this.live(id, input.agent);
+      if (!agent || resolve(sessionDirectory(agent.session) ?? "") !== this.directory) {
+        this.leases.release(id);
+        return false;
+      }
+      await this.flush(agent.session);
+      return true;
+    } catch (error) {
+      // Failure leaves the descriptor in place for a later resume attempt but
+      // must not strand the peer lease for the rest of this process.
+      this.leases.release(id);
+      throw error;
+    }
   }
 
   override async abort(id: string): Promise<boolean> {
@@ -542,22 +555,29 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     if (pending) return pending;
     if (!this.descriptor(id) || !this.leases.acquire(id)) return;
     const forgetting = Promise.resolve().then(async () => {
-      await this.loading.get(id)?.catch(() => undefined);
-      const handle = this.handles.get(id);
-      const resident = this.options.agents.get(id);
-      if (handle) {
-        this.releaseRequestOptions(id);
-        await handle.dispose();
-        this.handles.delete(id);
-      } else if (resident) {
-        this.releaseRequestOptions(id);
-        removePendingTeamDeliveries(resident);
-        await this.flush(resident.session);
+      try {
+        await this.loading.get(id)?.catch(() => undefined);
+        const handle = this.handles.get(id);
+        const resident = this.options.agents.get(id);
+        if (handle) {
+          this.releaseRequestOptions(id);
+          await handle.dispose();
+          this.handles.delete(id);
+        } else if (resident) {
+          this.releaseRequestOptions(id);
+          removePendingTeamDeliveries(resident);
+          await this.flush(resident.session);
+        }
+        rmSync(path, { force: true });
+        this.durableMarkers.delete(id);
+        this.readFlushMarkers.delete(id);
+        this.leases.release(id);
+      } catch (error) {
+        // Preserve the descriptor/handle for a retry, but release the lease on
+        // failure so another host process is not blocked until this one exits.
+        this.leases.release(id);
+        throw error;
       }
-      rmSync(path, { force: true });
-      this.durableMarkers.delete(id);
-      this.readFlushMarkers.delete(id);
-      this.leases.release(id);
     }).finally(() => { this.forgetting.delete(id); });
     this.forgetting.set(id, forgetting);
     return forgetting;

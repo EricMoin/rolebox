@@ -20,7 +20,7 @@
  * @module
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync, readdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -419,6 +419,48 @@ describe("loop mode dispatch through the dsh subagent seam", () => {
     // The run never settles on its own — the adapter's timer must force it.
     await new Promise((r) => setTimeout(r, 60));
     expect(await dispatch.getTaskStatus(workerTaskId)).toBe("timeout");
+  });
+
+  it("clears the per-run timeout timer when the run settles before its deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      service.seedProvider("worker-agent");
+      const { workerTaskId } = await dispatch.dispatchRound({
+        originSessionId: "origin-1",
+        agent: "worker-agent",
+        prompt: "p",
+        timeoutMs: 10_000,
+      });
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      service.completeRun(workerTaskId, {
+        stopReason: "completed",
+        output: outputBlock("done"),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await dispatch.getTaskStatus(workerTaskId)).toBe("completed");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the per-run timeout timer on cancelTask", async () => {
+    vi.useFakeTimers();
+    try {
+      service.seedProvider("worker-agent");
+      const { workerTaskId } = await dispatch.dispatchRound({
+        originSessionId: "origin-1",
+        agent: "worker-agent",
+        prompt: "p",
+        timeoutMs: 10_000,
+      });
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      await dispatch.cancelTask(workerTaskId);
+      expect(await dispatch.getTaskStatus(workerTaskId)).toBe("cancelled");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

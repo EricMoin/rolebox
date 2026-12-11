@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 
 /**
  * DshRoleboxMonitorWebRoute tests — the structural adapter exposing the
@@ -127,7 +126,10 @@ function makeSession(id: string, events: DshSessionEventLike[] = []): DshSession
   return {
     id,
     seq: events.length,
-    events,
+    // Pinned Session surface: snapshotEvents() with no public events array.
+    snapshotEvents() {
+      return events;
+    },
     header: { cwd: process.cwd() },
     append(type: string, data: unknown) {
       const evt = { id, seq: events.length, type, data } as DshSessionEventLike;
@@ -366,11 +368,10 @@ async function createFixture() {
     makeAgent("alpha", { mode: RoleMode.Primary }),
     makeAgent("beta", { mode: RoleMode.Primary }),
   ]);
-  // `timestamp` is what the route's recency rule reads
-  // (web-rolebox-monitor-route.ts sessionLastActivity); `time` is the rc.6
-  // event-envelope field DshSessionEventLike requires on every event.
-  const s1 = makeSession("s1", [{ type: "turn/start", timestamp: 1000, time: 1000 }]);
-  const s2 = makeSession("s2", [{ type: "turn/start", timestamp: 2000, time: 2000 }]);
+  // Real rc.5 envelope: {type, seq, time:number, data}; list() is creation
+  // order (oldest=s1 first), and recency must score `time:number`.
+  const s1 = makeSession("s1", [{ type: "turn/start", seq: 0, time: 1000, data: { turn: 1 } } as DshSessionEventLike]);
+  const s2 = makeSession("s2", [{ type: "turn/start", seq: 0, time: 2000, data: { turn: 1 } } as DshSessionEventLike]);
   const store = makeStore([s1, s2]);
   const switcher = new DshRoleSwitcher({ registrar, store, ctx });
   const loopCoordinator = makeLoopCoordinator([
@@ -460,7 +461,13 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/events", () => {
     fixture.route.notifyChanged("loop");
     expect(frames(res).filter((frame) => frame.type === "changed")).toHaveLength(1);
 
-    await sleep(EVENT_COALESCE_MS + 80);
+    // Wait for the observable trailing frame instead of a wall-clock sleep.
+    await expect
+      .poll(
+        () => frames(res).filter((frame) => frame.type === "changed").length,
+        { timeout: EVENT_COALESCE_MS + 2_000, interval: 20 },
+      )
+      .toBe(2);
     const changed = frames(res).filter((frame) => frame.type === "changed");
     expect(changed).toHaveLength(2);
     // The trailing frame carries the pending reason.

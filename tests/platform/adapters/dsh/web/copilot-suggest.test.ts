@@ -479,6 +479,19 @@ describe("createCopilotSuggester — config gating", () => {
       reason: "llm-unavailable",
     });
   });
+
+  it("re-probes llmProvider so a late-mounted llm enables suggestions", async () => {
+    let mounted: DraftLlm | undefined;
+    const suggest = createCopilotSuggester(
+      deps({ llm: undefined, llmProvider: () => mounted }),
+    );
+    expect(await suggest("s1", signal())).toEqual({
+      status: "disabled",
+      reason: "llm-unavailable",
+    });
+    mounted = fakeLlm().llm;
+    expect((await suggest("s1", signal())).status).toBe("suggested");
+  });
 });
 
 // ── Transcript and call ─────────────────────────────────────────────────────

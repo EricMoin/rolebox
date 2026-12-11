@@ -1125,27 +1125,38 @@ export interface DshToolFactoryOptions {
   memoryContext?: (exec: DshToolRunContext, name: string) => Pick<CanonicalToolContext, "agent" | "directory" | "worktree">;
   /**
    * The mounted harness image-attachment service, in the structural shape of
-   * {@link DshAttachmentService} (the dsh entry passes the host's
-   * `ctx.get('attachments')`). When present, `execute` saves every canonical
+   * {@link DshAttachmentService} (the dsh entry resolves it per call through
+   * `attachmentsProvider`). When present, `execute` saves every canonical
    * image attachment through `saveImage` and `output.render` emits one dsh
    * `ImageBlock` per saved ref; when absent the adapter keeps its text-only
    * output exactly — no throw, no placeholder, no fabricated ref.
    */
   attachments?: DshAttachmentService;
+  /**
+   * Per-execution attachment-service probe (late-mount aware). Wins over the
+   * static `attachments` value so a service mounted after plugin boot is still
+   * observed without recompiling the registered tool definitions.
+   */
+  attachmentsProvider?: () => DshAttachmentService | undefined;
 }
 
 export class DshToolFactory implements IToolFactory {
   /**
-   * Optional durable image-attachment service (see
-   * {@link DshToolFactoryOptions.attachments}). Captured once at construction:
-   * the compiled definitions are plain objects the dsh host registers
-   * directly, so there is no per-call seam to resolve it later.
+   * Optional durable image-attachment service resolver (see
+   * {@link DshToolFactoryOptions.attachments} / `attachmentsProvider`). The
+   * compiled execute closures resolve it per call so a late-mounted host
+   * service is observed without recompiling tools.
    */
-  readonly #attachments: DshAttachmentService | undefined;
+  readonly #resolveAttachments: () => DshAttachmentService | undefined;
+  readonly #imageCapable: boolean;
   readonly #memoryContext: DshToolFactoryOptions["memoryContext"];
 
   constructor(options: DshToolFactoryOptions = {}) {
-    this.#attachments = options.attachments;
+    const staticAttachments = options.attachments;
+    this.#resolveAttachments =
+      options.attachmentsProvider ?? (() => staticAttachments);
+    this.#imageCapable =
+      options.attachments !== undefined || options.attachmentsProvider !== undefined;
     this.#memoryContext = options.memoryContext;
   }
 
@@ -1189,10 +1200,11 @@ export class DshToolFactory implements IToolFactory {
     // are spread individually so an entry declaring only some of them never
     // emits the others as `undefined` placeholders.
     const presentation = DSH_TOOL_PRESENTATION[name];
-    // Image transport: captured per compile, because the returned execute and
-    // render closures run on the registered definition object, where `this` is
-    // not the factory.
-    const attachments = this.#attachments;
+    // Image transport: the execute closure resolves the service per call
+    // (late-mount aware); render is pure and only emits image blocks for refs
+    // the execute actually parked on the value.
+    const resolveAttachments = this.#resolveAttachments;
+    const imageCapable = this.#imageCapable;
 
     return {
       name,
@@ -1212,7 +1224,7 @@ export class DshToolFactory implements IToolFactory {
         // behavior before image transport existed. With one, the same text
         // blocks come first, followed by an `ImageBlock` per ref the execute
         // saved (never a ref the value does not actually carry).
-        render: attachments
+        render: imageCapable
           ? (_args, value) => toContentWithImages(value)
           : (_args, value) => toTextContent(value),
         ...(presentation?.presentationMeta
@@ -1284,6 +1296,7 @@ export class DshToolFactory implements IToolFactory {
         // appends the result — and park the refs on the value for the pure
         // render above. Without a service, or with no saveable image, the value
         // is returned exactly as today (no extra key, no fabricated ref).
+        const attachments = resolveAttachments();
         if (attachments !== undefined) {
           const refs = await saveImageAttachments(attachments, value);
           if (refs.length > 0) {

@@ -2,16 +2,23 @@
  * DshSessionAdapter — ISessionClient adapter over the dsh session service
  * (`ctx.sessions`, a `SessionStore` from `@deepseek-ai/dsh-session`).
  *
- * Verified dsh surface (`docs/dsh-plugin-contract.md` §4.1):
+ * Verified dsh surface (pinned `@deepseek-ai/dsh-session@0.2.2-rc.5`,
+ * `docs/dsh-plugin-contract.md` §4.1):
  *
- *   SessionStore: create(id?, options?) → Session | prepare(id?, options?) →
- *   Session | enter(session) | announce(session) | flush(session) |
- *   get(id) → Session | undefined | list() → Session[] |
- *   fork(source, boundary?, childSessionId?) → Session
+ *   SessionStore: create(id?, options?) → Session | get(id) → Session |
+ *   undefined | list() → Session[] (creation order, oldest first) |
+ *   fork(source, boundary?, childSessionId?) → Session | flush(session)
  *
- *   Session: id, seq, events (readonly SessionEvent[]), surface, header
- *   (cwd, version, ...), append(type, data, opts), deriveMessages(),
- *   requestHeader(), requestContext()
+ *   Session: id, seq, header (cwd, version, ...), snapshotEvents(fromSeq?,
+ *   toSeqExclusive?) → readonly SessionEvent[], eventAt(seq), ownEvents(),
+ *   surface, append(type, data, opts), deriveMessages(), requestHeader(),
+ *   requestContext()
+ *
+ *   `Session` does NOT expose a public `events` array on the pinned host.
+ *   Every event-log read in this module goes through the shared
+ *   {@link sessionEvents} helper, which prefers `snapshotEvents()` and only
+ *   falls back to a legacy/fixture `events` property when `snapshotEvents` is
+ *   absent. Events carry the `{ type, seq, time: number, data }` envelope.
  *
  * Mapping notes:
  *
@@ -20,7 +27,10 @@
  *   - `messages` maps `deriveMessages()` dsh messages
  *     (`{ id, role, content: ContentBlock[], source }`) into rolebox
  *     `{ info, parts }` messages; ContentBlocks become text/reasoning/tool
- *     parts.
+ *     parts. A `tool-result` block is paired with its `tool-call` by call id:
+ *     the call part is emitted once with the completed/error outcome, and the
+ *     paired result block is not emitted again (so analytics count one tool
+ *     part per call, and completed calls are not left marked running).
  *   - `todo` / `diff` are extracted best-effort from the session event log
  *     (`todo/write` and `tool/result` events).
  *   - `status` is derived from the event log (`turn/start` / `turn/end`).
@@ -50,6 +60,8 @@ import { randomUUID } from "node:crypto";
 import { createSubLogger } from "../../../../logger.ts";
 import type { ISessionClient } from "../../../ports/session-client.ts";
 import type { DshContentBlock } from "../roles/agent-registrar.ts";
+import { sessionEvents } from "./session-events.ts";
+export { sessionEvents } from "./session-events.ts";
 import type {
   SessionInfo,
   Message,
@@ -85,14 +97,29 @@ export interface DshMessageLike {
   readonly role: string;
   readonly content: DshContentBlock[];
   readonly source?: unknown;
+  /** Present on the pinned host's tool-role result message (`role === "tool"`). */
+  readonly toolCallId?: string;
+  /** Whether a tool-role result message is an error. */
+  readonly isError?: boolean;
   readonly [key: string]: unknown;
+}
+
+/** Normalized tool result paired to a tool-call, from either host surface shape. */
+interface DshToolOutcome {
+  readonly content: unknown;
+  readonly isError: boolean;
 }
 
 /** Structural `Session` from `@deepseek-ai/dsh-session` (§4.1). */
 export interface DshSessionLike {
   readonly id: string;
   readonly seq: number;
-  readonly events: readonly DshSessionEventLike[];
+  /**
+   * Legacy/structural fixture fallback only — the pinned host's `Session`
+   * has no public `events` property. Read the log through
+   * {@link sessionEvents} instead of touching this directly.
+   */
+  readonly events?: readonly DshSessionEventLike[];
   snapshotEvents?(): readonly DshSessionEventLike[];
   readonly header?: {
     readonly cwd?: string;
@@ -273,13 +300,27 @@ export class DshSessionAdapter implements ISessionClient {
       return [];
     }
 
-    const messageTimes = buildMessageTimes(session.events ?? []);
+    const messageTimes = buildMessageTimes(sessionEvents(session));
     // rc.6 `ToolResultBlock` has no `name` (types.d.ts:68-74); resolve the
-    // label by pairing each result's `toolCallId` with its `tool-call`.
+    // label and outcome by pairing each result's `toolCallId` with its
+    // `tool-call`, so one tool part per call carries the completed/error state
+    // instead of emitting a second part that double-counts analytics.
     const toolCallNames = buildToolCallNames(dshMessages);
-    const messages = dshMessages.map((m) =>
-      this.toMessage(m, id, messageTimes, toolCallNames),
-    );
+    const toolResults = buildToolResults(dshMessages);
+    const messages: Message[] = [];
+    for (const m of dshMessages) {
+      // The pinned host derives a tool result as its own `role: "tool"`
+      // message carrying the top-level `toolCallId`; it is merged into the
+      // paired tool-call part, so skip the standalone message.
+      if (
+        m.role === "tool" &&
+        typeof m.toolCallId === "string" &&
+        toolCallNames.has(m.toolCallId)
+      ) {
+        continue;
+      }
+      messages.push(this.toMessage(m, id, messageTimes, toolCallNames, toolResults));
+    }
     if (options?.limit && options.limit > 0) {
       return messages.slice(-options.limit);
     }
@@ -311,7 +352,7 @@ export class DshSessionAdapter implements ISessionClient {
     if (!session) return [];
 
     const todos: Todo[] = [];
-    for (const evt of session.events) {
+    for (const evt of sessionEvents(session)) {
       if (evt.type !== "todo/write") continue;
       const data = evt.data;
       // rc.6 declares `todo/write` data as `{ todos: TodoItem[] }`
@@ -338,15 +379,20 @@ export class DshSessionAdapter implements ISessionClient {
     if (!session) return [];
 
     const diffs: FileDiff[] = [];
-    for (const evt of session.events) {
+    for (const evt of sessionEvents(session)) {
       if (evt.type !== "tool/result") continue;
       const data = isRecord(evt.data) ? evt.data : {};
       const message = isRecord(data.message) ? data.message : {};
       const content = message.content;
       if (!Array.isArray(content)) continue;
       for (const block of content) {
-        if (!isRecord(block) || block.type !== "tool-result") continue;
-        collectDiffsFromText(extractBlockText(block.content), diffs);
+        if (!isRecord(block)) continue;
+        if (block.type === "tool-result") {
+          collectDiffsFromText(extractBlockText(block.content), diffs);
+        } else if (block.type === "text" && typeof block.text === "string") {
+          // Pinned host tool-role result messages carry text blocks directly.
+          collectDiffsFromText(block.text, diffs);
+        }
       }
     }
 
@@ -373,7 +419,7 @@ export class DshSessionAdapter implements ISessionClient {
 
     let lastStart = -1;
     let lastEnd = -1;
-    session.events.forEach((e, i) => {
+    sessionEvents(session).forEach((e, i) => {
       if (e.type === "turn/start") lastStart = i;
       if (e.type === "turn/end") lastEnd = i;
     });
@@ -577,7 +623,7 @@ export class DshSessionAdapter implements ISessionClient {
     session: DshSessionLike,
     messageID: string,
   ): number | undefined {
-    for (const evt of session.events) {
+    for (const evt of sessionEvents(session)) {
       let id: unknown;
       if (evt.type === "user/message") {
         id = isRecord(evt.data) ? evt.data.id : undefined;
@@ -620,7 +666,7 @@ export class DshSessionAdapter implements ISessionClient {
     const cwd =
       header && typeof header.cwd === "string" ? header.cwd : undefined;
     const dir = directory ?? cwd ?? session.id;
-    const events = session.events ?? [];
+    const events = sessionEvents(session);
     const title = deriveTitle(events) ?? session.id;
     const [created, updated] = deriveTimes(events);
 
@@ -652,6 +698,7 @@ export class DshSessionAdapter implements ISessionClient {
     sessionID: string,
     messageTimes: ReadonlyMap<string, number>,
     toolCallNames: ReadonlyMap<string, string>,
+    toolResults: ReadonlyMap<string, DshToolOutcome>,
   ): Message {
     const info: Message["info"] = {
       id: dshMessage.id,
@@ -669,9 +716,21 @@ export class DshSessionAdapter implements ISessionClient {
       if (typeof source.provider === "string") info.providerID = source.provider;
     }
 
-    const parts = (dshMessage.content ?? []).map((block, index) =>
-      this.toPart(block, sessionID, dshMessage.id, index, toolCallNames),
-    );
+    const parts: Message["parts"] = [];
+    (dshMessage.content ?? []).forEach((block, index) => {
+      // A paired tool-result is merged into its tool-call part (below); emit
+      // it once instead of as a second type:"tool" part.
+      if (
+        block.type === "tool-result" &&
+        typeof block.toolCallId === "string" &&
+        toolCallNames.has(block.toolCallId)
+      ) {
+        return;
+      }
+      parts.push(
+        this.toPart(block, sessionID, dshMessage.id, index, toolCallNames, toolResults),
+      );
+    });
     return { info, parts };
   }
 
@@ -690,6 +749,7 @@ export class DshSessionAdapter implements ISessionClient {
     messageID: string,
     index: number,
     toolCallNames: ReadonlyMap<string, string>,
+    toolResults: ReadonlyMap<string, DshToolOutcome>,
   ): Message["parts"][number] {
     const id =
       typeof block.id === "string" ? block.id : `${messageID}-part-${index}`;
@@ -729,13 +789,51 @@ export class DshSessionAdapter implements ISessionClient {
             );
           }
         }
+        const callID = typeof block.id === "string" ? block.id : id;
+        const tool = block.name ?? "unknown";
+        const result =
+          typeof block.id === "string" ? toolResults.get(block.id) : undefined;
+        if (result !== undefined) {
+          const output = extractBlockText(result.content);
+          if (result.isError) {
+            return {
+              id,
+              sessionID,
+              messageID,
+              type: "tool",
+              callID,
+              tool,
+              state: {
+                status: "error",
+                error: output || "tool failed",
+                time: { start: 0, end: 0 },
+              },
+            };
+          }
+          return {
+            id,
+            sessionID,
+            messageID,
+            type: "tool",
+            callID,
+            tool,
+            state: {
+              status: "completed",
+              input,
+              output,
+              title: tool,
+              metadata: {},
+              time: { start: 0, end: 0 },
+            },
+          };
+        }
         return {
           id,
           sessionID,
           messageID,
           type: "tool",
-          callID: block.id ?? id,
-          tool: block.name ?? "unknown",
+          callID,
+          tool,
           state: {
             status: "running",
             input,
@@ -899,17 +997,50 @@ function buildToolCallNames(
   const names = new Map<string, string>();
   for (const message of messages) {
     for (const block of message.content ?? []) {
-      if (
-        block.type === "tool-call" &&
-        typeof block.id === "string" &&
-        typeof block.name === "string" &&
-        !names.has(block.id)
-      ) {
-        names.set(block.id, block.name);
+      if (block.type === "tool-call" && typeof block.id === "string" && !names.has(block.id)) {
+        names.set(block.id, typeof block.name === "string" ? block.name : "unknown");
       }
     }
   }
   return names;
+}
+
+/**
+ * Build a `toolCallId → outcome` map from every result across the derived
+ * message set. Handles both the tool-result content-block shape and the
+ * pinned host's `role: "tool"` message shape (top-level `toolCallId`/`isError`,
+ * content blocks directly). The first result wins when a call id appears more
+ * than once; the tool-call part merges this result into its own state.
+ */
+function buildToolResults(
+  messages: readonly DshMessageLike[],
+): Map<string, DshToolOutcome> {
+  const results = new Map<string, DshToolOutcome>();
+  for (const message of messages) {
+    if (
+      message.role === "tool" &&
+      typeof message.toolCallId === "string" &&
+      !results.has(message.toolCallId)
+    ) {
+      results.set(message.toolCallId, {
+        content: message.content,
+        isError: message.isError === true,
+      });
+    }
+    for (const block of message.content ?? []) {
+      if (
+        block.type === "tool-result" &&
+        typeof block.toolCallId === "string" &&
+        !results.has(block.toolCallId)
+      ) {
+        results.set(block.toolCallId, {
+          content: block.content,
+          isError: block.isError === true,
+        });
+      }
+    }
+  }
+  return results;
 }
 
 /** Extract plain text from a ContentBlock `content` bag (string or blocks). */

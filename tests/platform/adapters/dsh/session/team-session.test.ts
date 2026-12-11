@@ -655,7 +655,7 @@ describe("DSH team execution sessions", () => {
     expect(f.agents.has(id)).toBe(false);
   });
 
-  it("retries host-owned peer cleanup after a failed flush and releases its lease only when durable", async () => {
+  it("releases the peer lease on a failed forget while keeping descriptor and handle for retry", async () => {
     const f = fixture(); const first = f.makeAdapter();
     const id = (await first.create({ directory: f.directory, agent: "designer" }))!.id;
     await first.dispose();
@@ -670,7 +670,9 @@ describe("DSH team execution sessions", () => {
     await expect(adapter.forget(id)).rejects.toThrow("durable team session storage");
     expect(existsSync(path)).toBe(true);
     expect(f.agents.get(id)).toBe(handle.agent);
-    expect(lease.acquire(id)).toBe(false);
+    // The failed path released the lease so another process may resume it.
+    expect(lease.acquire(id)).toBe(true);
+    lease.release(id);
     f.setFlush(true);
     await adapter.forget(id);
 
@@ -678,23 +680,64 @@ describe("DSH team execution sessions", () => {
     expect(f.agents.get(id)).toBe(handle.agent);
     expect(f.pending.get(id)).toEqual([]);
     expect(lease.acquire(id)).toBe(true);
+    lease.release(id);
   });
 
-  it("keeps the descriptor, handle and lease when disposal fails so cleanup can retry", async () => {
-    const f = fixture(); const owner = f.makeAdapter(); const other = f.makeAdapter();
+  it("releases the lease but keeps descriptor and handle when disposal fails so cleanup can retry", async () => {
+    const f = fixture(); const owner = f.makeAdapter();
     const id = (await owner.create({ directory: f.directory, agent: "designer" }))!.id;
     const path = join(f.directory, ".rolebox", "team-sessions", `${id}.json`);
     f.setDisposal(false);
+    const probe = new DshTeamSessionLease(f.directory);
+    cleanups.push(() => probe.dispose());
     try {
       await expect(owner.forget(id)).rejects.toThrow("Peer disposal failed");
       expect(existsSync(path)).toBe(true);
       expect(f.agents.has(id)).toBe(true);
-      expect(await other.status(id)).toEqual({ type: "busy" });
+      expect(probe.acquire(id)).toBe(true);
+      probe.release(id);
     } finally { f.setDisposal(true); }
 
     await owner.forget(id);
     expect(existsSync(path)).toBe(false);
     expect(f.agents.has(id)).toBe(false);
+  });
+
+  it("releases the lease on a failed resident refresh while keeping the descriptor", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    const path = join(f.directory, ".rolebox", "team-sessions", `${id}.json`);
+    await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team running]" }] });
+    f.setRoleOptions({ provider: "example-provider", model: "repaired-model" });
+    const probe = new DshTeamSessionLease(f.directory);
+    cleanups.push(() => probe.dispose());
+
+    await expect(adapter.prompt(id, { agent: "designer", parts: [{ type: "text", text: "[rolebox-team retry]" }] }))
+      .rejects.toThrow("idle");
+    expect(existsSync(path)).toBe(true);
+    expect(JSON.parse(readFileSync(path, "utf8")).agentOptions.model).toBe("design-model");
+    expect(probe.acquire(id)).toBe(true);
+    probe.release(id);
+
+    f.complete(id);
+    await adapter.prompt(id, { agent: "designer", parts: [{ type: "text", text: "[rolebox-team retry]" }] });
+    expect(await f.requestOptions(id)).toMatchObject({ model: "repaired-model" });
+  });
+
+  it("releases the lease when prepareResume fails while keeping the descriptor", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    const path = join(f.directory, ".rolebox", "team-sessions", `${id}.json`);
+    await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team running]" }] });
+    f.setFlush(false);
+    const probe = new DshTeamSessionLease(f.directory);
+    cleanups.push(() => probe.dispose());
+
+    await expect(adapter.prepareResume(id, { agent: "designer" }))
+      .rejects.toThrow("durable team session storage");
+    expect(existsSync(path)).toBe(true);
+    expect(probe.acquire(id)).toBe(true);
+    probe.release(id);
   });
 
   for (const operation of ["remove", "delete"] as const) {

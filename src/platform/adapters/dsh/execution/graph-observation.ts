@@ -1,9 +1,10 @@
 import type { HostExecutionObservation } from "../../../../graph/host/outcome-host.ts";
 import type { DshSessionEventLike, DshSessionStoreLike } from "../session/session.ts";
+import { sessionEvents } from "../session/session-events.ts";
 
 export async function readDshExecutionEvents(sessions: DshSessionStoreLike, persistence: unknown, id: string): Promise<readonly DshSessionEventLike[] | undefined> {
   const live = sessions.get(id);
-  if (live) return live.snapshotEvents?.() ?? live.events;
+  if (live) return sessionEvents(live);
   const storage = persistence as {
     inspect?(id: string): Promise<{ events: readonly DshSessionEventLike[] }>;
     open?(id: string, access: "read"): Promise<{ read(): Promise<{ events: readonly DshSessionEventLike[] }>; close(): Promise<void> }>;

@@ -2,6 +2,18 @@
  * DshHookProvider — IHookProvider adapter mapping rolebox hook kinds onto
  * dsh extension points.
  *
+ * ## Installation status on DSH (DH-03 owner decision)
+ *
+ * This adapter is NOT constructed by the DSH plugin entry (`src/entries/dsh.ts`):
+ * rolebox's DSH entry does not compose the core `HookService`/hook pipeline
+ * (dispatch manager, notification manager, custom-hook registry), and mounting
+ * an empty provider with no-op callbacks left inert listeners on the host bus
+ * while role declarations silently did nothing. Until the full hook pipeline is
+ * wired on DSH, rolebox hooks — including `hooks.custom`, `tool-before`,
+ * `tool-after` and `chat-message` callbacks — are NOT installed on DSH. The
+ * class remains for direct adapter use/tests; `src/entries/dsh.ts` must not
+ * construct it with `{}`.
+ *
  * Rolebox hook kinds (the lifecycle handlers produced by HookService for
  * opencode — see `src/core/services/hook-service.ts:buildHandlers`) map onto
  * the verified dsh extension points (`docs/dsh-plugin-contract.md` §3.5

@@ -62,7 +62,7 @@
  * (system-prompt.ts — the `rolebox:role` section + `rolebox:context` entry,
  * resolved per-session via `context.agent.id`). Spawn-time application for
  * subagents lives in {@link DshAgentRegistrar} (shared {@link ActiveRoleRef},
- * wired in `src/dsh-plugin.ts`): the switcher owns write/restore; the
+ * wired in `src/entries/dsh.ts`): the switcher owns write/restore; the
  * registrar and the prompt adapter own the read side.
  *
  * The dsh surface is consumed structurally (duck typing). This module does
@@ -78,6 +78,7 @@ import type { AgentDefinition } from "../../../types.ts";
 import type { ActiveRoleEntry } from "./active-role-store.ts";
 import type { DshAgentRegistrar } from "./agent-registrar.ts";
 import type { DshCordisContext } from "../hooks/event-bridge.ts";
+import { sessionEvents } from "../session/session-events.ts";
 import type {
   DshSessionEventLike,
   DshSessionLike,
@@ -115,7 +116,7 @@ export const ACTIVE_ROLE_FLUSH_TIMEOUT_MS = 2000;
  * Declared here (rather than importing the concrete {@link ActiveRoleStore})
  * so the switcher depends on an injected interface; the file-backed store in
  * `active-role-store.ts` satisfies it structurally, and the concrete wiring
- * lives in `src/dsh-plugin.ts`. All methods are synchronous on read and
+ * lives in `src/entries/dsh.ts`. All methods are synchronous on read and
  * best-effort on write — persistence must never fail a role switch.
  */
 export interface ActiveRolePersistence {
@@ -589,7 +590,7 @@ export class DshRoleSwitcher {
    */
   private readPersistedRole(session: DshSessionLike): string | null | undefined {
     if (this.activeRole.has(session.id)) return this.activeRole.get(session.id);
-    return scanLegacyActiveRole(session.snapshotEvents?.() ?? session.events);
+    return scanLegacyActiveRole(sessionEvents(session));
   }
 }
 
@@ -658,8 +659,7 @@ function isSubagentSession(session: DshSessionLike): boolean {
   if (session.header?.origin === "subagent") return true;
   const depth = session.header?.delegationDepth;
   if (typeof depth === "number" && depth > 0) return true;
-  const events = session.snapshotEvents?.() ?? session.events;
-  return events.some((evt) => evt.type === SUBAGENT_DESCRIPTOR_EVENT);
+  return sessionEvents(session).some((evt) => evt.type === SUBAGENT_DESCRIPTOR_EVENT);
 }
 
 /**

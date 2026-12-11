@@ -906,10 +906,13 @@ describe("dsh plugin apply()", () => {
     expect([...providers.keys()]).toContain("tester");
     expect(stats.registeredAgents).toBe(providers.size);
 
-    // Hooks mounted: the dsh extension-point listeners are subscribed.
-    expect(listeners.has("tools/pre-execute")).toBe(true);
-    expect(listeners.has("tools/post-execute")).toBe(true);
-    expect(listeners.has("tools/result")).toBe(true);
+    // Hooks are NOT installed on DSH: no empty DshHookProvider is constructed
+    // and no inert tool-hook listeners subscribe to the host bus (DH-03).
+    // `tools/pre-execute` is owned by role-tool-discovery; the hook provider's
+    // unique subscriptions (`post-execute` / `result`) are absent.
+    expect(listeners.has("tools/post-execute")).toBe(false);
+    expect(listeners.has("tools/result")).toBe(false);
+    // The session/event listener belongs to the LSP workspace-change bridge.
     expect(listeners.has("session/event")).toBe(true);
 
     disposer();
@@ -1069,6 +1072,72 @@ describe("dsh plugin apply()", () => {
       disposer?.();
       if (priorApprovalPolicy === undefined) delete process.env.ROLEBOX_GRAPH_APPROVAL_POLICY;
       else process.env.ROLEBOX_GRAPH_APPROVAL_POLICY = priorApprovalPolicy;
+      process.chdir(cwd);
+    }
+  });
+
+  it("re-probes late-mounted agents for graph dispatch parent resolution", async () => {
+    writeRoleYaml("tester", SIMPLE_ROLE);
+    const INVOKING_SESSION = "late-parent-session";
+    const parent = {
+      id: INVOKING_SESSION,
+      inject: () => undefined,
+      steer: () => undefined,
+    };
+    const requested: string[] = [];
+    const agents = {
+      get(id: string) {
+        requested.push(id);
+        return id === INVOKING_SESSION ? parent : undefined;
+      },
+    };
+    const { ctx, tools, started } = createFakeCtx(); // no agents at boot
+    const cwd = process.cwd();
+    process.chdir(tmpDir);
+    const workspace = join(tmpDir, "late-mount-workspace");
+    mkdirSync(workspace, { recursive: true });
+    let disposer: DshPluginDisposer | undefined;
+    try {
+      disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+      // Boot saw no live-agent registry; it mounts afterwards.
+      expect(disposer.stats.graphNotifyWired).toBe(false);
+      const originalGet = ctx.get.bind(ctx);
+      ctx.get = (name: string) => (name === "agents" ? agents : originalGet(name));
+
+      const byName = new Map(tools.registeredTools.map((tool) => [tool.name, tool]));
+      const exec = {
+        signal: new AbortController().signal,
+        callId: "late-call-1",
+        deferContext: () => {},
+        concludeTurn: () => {},
+        agent: {
+          id: INVOKING_SESSION,
+          session: { id: INVOKING_SESSION, header: { cwd: workspace } },
+        },
+      };
+      const declared = (await byName.get("graph_declare")!.execute(
+        {
+          declaration: {
+            version: 3,
+            name: "late-mount-graph",
+            nodes: [
+              { id: "N1", agent: "tester", prompt: "p", outcomes: [{ id: "done" }] },
+            ],
+            edges: [],
+          },
+        },
+        exec,
+      )) as { graph_id: string };
+
+      for (let i = 0; i < 50 && started.length === 0; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(declared.graph_id).toBe("late-mount-graph");
+      expect(started.length).toBeGreaterThanOrEqual(1);
+      expect(started[0]!.request.parent).toBe(parent);
+      expect(requested).toContain(INVOKING_SESSION);
+    } finally {
+      disposer?.();
       process.chdir(cwd);
     }
   });
@@ -2346,7 +2415,57 @@ describe("dsh plugin apply()", () => {
     disposer();
   });
 
-  it("disposer cleans up tool registrations and hook listeners", async () => {
+  it("re-probes a late-mounted llm service for the memory query scout", async () => {
+    writeRoleYaml("tester", SIMPLE_ROLE);
+    const workspace = join(tmpDir, "workspace-late-scout");
+    mkdirSync(workspace, { recursive: true });
+    seedWorkspaceMemory(workspace, {
+      title: "Deployment migration",
+      content: "Run the migration before restarting.",
+    });
+    seedWorkspaceMemory(workspace, {
+      title: "Release rollout",
+      content: "Release rollout checklist.",
+    });
+    for (let index = 0; index < 20; index += 1) {
+      seedWorkspaceMemory(workspace, {
+        title: `Misc note ${index}`,
+        content: `Unrelated workspace content number ${index}.`,
+      });
+    }
+    const requests: Array<{ provider: unknown; model: unknown }> = [];
+    const llm = {
+      listProviders: () => [],
+      stream: (options: unknown) => {
+        const request = options as { provider?: unknown; model?: unknown };
+        requests.push({ provider: request.provider, model: request.model });
+        return textDeltaStream('{"queries": ["release rollout"]}');
+      },
+    };
+    // Boot without llm, then mount it after apply().
+    const { ctx, listeners, contexts } = createFakeCtx({ systemPrompt: true });
+    const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+    const originalGet = ctx.get.bind(ctx);
+    ctx.get = (name: string) => (name === "llm" ? llm : originalGet(name));
+
+    const sessionId = "session-late-scout";
+    const agent = {
+      id: sessionId,
+      session: { id: sessionId, header: { cwd: workspace }, events: [], inheritedEventCount: 0 },
+    };
+    const recall = contexts.find((entry) => entry.name === "rolebox:recall");
+    expect(recall).toBeDefined();
+
+    await drivePreStep(listeners.get("agent/pre-step") ?? [], agent, "message-1", "deployment migration", {
+      modelSelection: { provider: "example-provider", model: "example-model" },
+    });
+
+    expect(requests).toEqual([{ provider: "example-provider", model: "example-model" }]);
+    expect(recall?.text({ agent }) ?? "").toContain("Release rollout checklist.");
+    disposer();
+  });
+
+  it("disposer cleans up tool registrations and session listeners", async () => {
     writeRoleYaml("tester", SIMPLE_ROLE);
     const { ctx, tools, listeners } = createFakeCtx();
 
@@ -2356,7 +2475,7 @@ describe("dsh plugin apply()", () => {
     disposer();
 
     expect(tools.registeredTools).toHaveLength(0);
-    expect(listeners.get("tools/pre-execute") ?? []).toHaveLength(0);
+    expect(listeners.has("tools/post-execute")).toBe(false);
     expect(listeners.get("session/event") ?? []).toHaveLength(0);
   });
 
@@ -3442,6 +3561,17 @@ describe("buildAgentPromptInjector (rc.6 delivery contract)", () => {
 
     expect(await injector.inject("session-1", "hello")).toBeNull();
     expect(calls).toHaveLength(0);
+  });
+
+  it("(e1) accepts a lazy registry source and resolves a late-mounted registry per inject", async () => {
+    const { agent, calls } = makeValidatingAgent("session-1");
+    let registry: FakeAgentRegistry | undefined;
+    const injector = buildAgentPromptInjector(() => registry)!;
+    expect(await injector.inject("session-1", "before mount")).toBeNull();
+    registry = makeRegistry(agent);
+    const result = await injector.inject("session-1", "after mount");
+    expect(result).not.toBeNull();
+    expect(calls).toHaveLength(1);
   });
 
   it("(e2) resolves null when the registry is absent or the session has no agent", async () => {

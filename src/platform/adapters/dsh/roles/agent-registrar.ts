@@ -538,7 +538,7 @@ export type DshSpawnContextProvider = (
  * routes registered" so a probe failure degrades safely instead of failing the
  * spawn. Tests inject a fake.
  */
-export type DshProviderRouteProbe = () => readonly string[];
+export type DshProviderRouteProbe = () => readonly string[] | undefined;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -663,7 +663,10 @@ function mergeAgentOptions(
   if (!definition.model) return base;
   const ref = splitModel(definition.model);
   if (!ref) return { ...(base ?? {}), model: definition.model };
-  if (providerRoutes && !isRouteRegistered(providerRoutes, ref.provider)) {
+  const routes = providerRoutes ? probeRoutes(providerRoutes) : undefined;
+  // `undefined` from the probe means the optional llm service is not mounted
+  // (possibly late); preserve the split unchanged rather than degrading it.
+  if (routes !== undefined && !routes.includes(ref.provider)) {
     log.warn(
       `DshAgentRegistrar: provider route '${ref.provider}' for agent ` +
         `'${definition.id}' (model '${definition.model}') has no registered dsh ` +
@@ -676,19 +679,16 @@ function mergeAgentOptions(
 }
 
 /**
- * Query a {@link DshProviderRouteProbe} for a route, degrading to `false` on a
- * throw. A failing probe is treated as "route not registered" so the spawn
- * takes the safe model-only path rather than surfacing a probe error as a new
- * hard failure.
+ * Query a {@link DshProviderRouteProbe} for registered routes, degrading to an
+ * empty route list on a throw. `undefined` is reserved for "llm service not
+ * mounted" so the split is emitted unchanged; a mounted service that throws is
+ * treated as "no routes" so the spawn takes the safe model-only path.
  */
-function isRouteRegistered(
-  probe: DshProviderRouteProbe,
-  provider: string,
-): boolean {
+function probeRoutes(probe: DshProviderRouteProbe): readonly string[] | undefined {
   try {
-    return probe().includes(provider);
+    return probe();
   } catch {
-    return false;
+    return [];
   }
 }
 

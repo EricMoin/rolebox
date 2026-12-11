@@ -209,6 +209,26 @@ describe("DshToolFactory image attachment transport", () => {
     expect(tool.execute({}, makeExec())).rejects.toThrow("attachment store offline");
   });
 
+  it("resolves attachmentsProvider per execute so a late-mounted service is used", async () => {
+    const { service, calls, refs } = makeFakeAttachments();
+    let mounted: DshAttachmentService | undefined;
+    const factory = new DshToolFactory({ attachmentsProvider: () => mounted });
+    const tool = compileOne(webFetchImageResult(), factory);
+
+    const before = await tool.execute({}, makeExec());
+    expect(before).not.toHaveProperty(DSH_IMAGE_ATTACHMENT_REFS_KEY);
+    expect(calls).toHaveLength(0);
+
+    mounted = service;
+    const value = (await tool.execute({}, makeExec())) as Record<string, unknown>;
+    expect(calls).toHaveLength(1);
+    expect(value[DSH_IMAGE_ATTACHMENT_REFS_KEY]).toEqual(refs);
+    expect(tool.output.render({}, value)).toEqual([
+      { type: "text", text: webFetchImageResult().output },
+      { type: "image", attachment: refs[0]! },
+    ]);
+  });
+
   it("without a service, execute and render are exactly the text-only behavior", async () => {
     const canonical = webFetchImageResult();
 

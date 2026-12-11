@@ -131,6 +131,8 @@ export interface DshMemoryScoutOptions {
    * installs and notes the prompt; only the scout call is skipped.
    */
   llm?: DshMemoryScoutLlm;
+  /** Per-event host llm probe (late-mount aware); wins over `llm` when set. */
+  llmProvider?: () => DshMemoryScoutLlm | undefined;
   /** Bound on one scout call, in milliseconds (default: 3000). */
   timeoutMs?: number;
   /** Minimum stored entries before `auto` scouts (default: 20). */
@@ -195,17 +197,20 @@ export function installDshMemoryScout(
   ctx: DshCordisContext,
   options: DshMemoryScoutOptions,
 ): () => void {
-  const llm = options.llm !== undefined && typeof options.llm.stream === "function"
-    ? options.llm
-    : undefined;
   const offered = new Set<string>();
+  const resolveLlm = (): DshMemoryScoutLlm | undefined => {
+    const candidate = options.llmProvider ? options.llmProvider() : options.llm;
+    return candidate !== undefined && typeof candidate.stream === "function"
+      ? candidate
+      : undefined;
+  };
   const listener = async (...args: unknown[]): Promise<unknown> => {
     const decisionPromise = nextDecision(args[1]);
     // Observe a rejection while the handoff/scout runs so a failing decision
     // is never reported as unhandled; the final await still rethrows it.
     decisionPromise?.catch(() => {});
     try {
-      await handoffStep(options, llm, offered, args[0]);
+      await handoffStep(options, resolveLlm(), offered, args[0]);
     } catch (error) {
       log.debug("Memory scout failed", { error: formatError(error) });
     }

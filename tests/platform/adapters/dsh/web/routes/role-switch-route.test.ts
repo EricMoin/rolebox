@@ -123,7 +123,10 @@ function makeSession(id: string, events: DshSessionEventLike[] = []): DshSession
   return {
     id,
     seq: events.length,
-    events,
+    // Pinned Session surface: snapshotEvents() with no public events array.
+    snapshotEvents() {
+      return events;
+    },
     header: { cwd: process.cwd() },
     append(type: string, data: unknown) {
       const evt = { id, seq: events.length, type, data } as DshSessionEventLike;
@@ -747,15 +750,14 @@ describe("DshRoleSwitchWebRoute session resolution", () => {
 
   it("falls back to the most recent session in the store", async () => {
     const fixture = await createFixture();
-    // `time` is the required rc.6 envelope stamp (`DshSessionEventLike.time`);
-    // the legacy `timestamp` alias is what production's recency scan reads, so
-    // both carry the same instant and the newer-wins ordering holds either way.
+    // Real rc.5 envelope: {type, seq, time:number, data} with snapshotEvents()
+    // and list() in creation order (oldest first).
     const older = makeSession("old", [
-      { type: "turn/start", timestamp: 100, time: 100 },
-    ]);
+      { seq: 0, type: "turn/start", time: 100, data: { turn: 1 } },
+    ] as DshSessionEventLike[]);
     const newer = makeSession("new", [
-      { type: "turn/start", timestamp: 200, time: 200 },
-    ]);
+      { seq: 0, type: "turn/start", time: 200, data: { turn: 1 } },
+    ] as DshSessionEventLike[]);
     fixture.store = makeStore([older, newer]) as typeof fixture.store;
     // Rebuild the route against the two-session store.
     const route = new DshRoleSwitchWebRoute(fixture.switcher, fixture.store);

@@ -75,6 +75,43 @@ describe.each(["flat", "nested"] as const)("DSH %s activation task options", (la
     }
   });
 
+  it("contains throwing onStarted/onSettled continuations without unhandled rejections", async () => {
+    const host = fixture();
+    const onStartFailed = vi.fn();
+    const onSettled = vi.fn(() => {
+      throw new Error("settled continuation boom");
+    });
+    const delivery = new DshOutcomeDelivery({
+      ...host,
+      onStarted: () => {
+        throw new Error("started continuation boom");
+      },
+      onStartFailed,
+      onSettled,
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    const request: OutcomeDispatchRequest = {
+      graphId: "activation-graph-throw", planRevision: "1", nodeId: "work", attemptId: "work#1",
+      agent: "worker", prompt: "Complete the assigned work.", credential: "fixture-credential",
+      outcomes: [{ id: "done", acceptance: [] }],
+    };
+    const effect = { graphId: request.graphId, attemptId: request.attemptId, effectId: "dispatch:work#1" };
+    try {
+      delivery.deliver(request, effect, { sessionId: "activation-parent" });
+      await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(onStartFailed).not.toHaveBeenCalled();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      delivery.close();
+    }
+  });
+
   it("starts a loop round once and returns the worker output", async () => {
     const directory = mkdtempSync(join(tmpdir(), "rolebox-activation-"));
     directories.push(directory);

@@ -65,8 +65,8 @@ describe("shared dsh web route HTTP helpers (M-8)", () => {
     await expect(pending).resolves.toEqual({ text: "", tooLarge: true, aborted: false });
 
     expect(mostRecentSessionId([
-      { id: "a", events: [{ timestamp: 10, time: 10 }] },
-      { id: "b", events: [{ time: { created: 20 } }] },
+      { id: "a", snapshotEvents: () => [{ type: "turn/start", seq: 0, time: 10, data: { turn: 1 } }] },
+      { id: "b", snapshotEvents: () => [{ type: "turn/start", seq: 0, time: 20, data: { turn: 1 } }] },
     ] as unknown as DshSessionLike[])).toBe("b");
   });
 });

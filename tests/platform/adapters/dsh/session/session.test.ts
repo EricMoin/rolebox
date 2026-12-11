@@ -1,6 +1,7 @@
 
 import { describe, it, expect } from "vitest";
 import { DshSessionAdapter } from "../../../../../src/platform/adapters/dsh/session/session.ts";
+import { collectSessionAnalytics } from "../../../../../src/session/tool-helpers.ts";
 import type {
   DshPromptInjector,
   DshSessionEventLike,
@@ -27,7 +28,10 @@ function makeSession(input: FakeSessionInput): DshSessionLike {
   return {
     id: input.id,
     seq: events.length,
-    events,
+    // The pinned Session exposes snapshotEvents() and no public events array.
+    snapshotEvents() {
+      return events;
+    },
     header: input.header,
     deriveMessages() {
       return (input.messages ?? []).map((m) => ({
@@ -378,6 +382,51 @@ describe("DshSessionAdapter", () => {
     expect((await adapter.get("vNone"))?.version).toBe("1.0");
   });
 
+  it("reads every log-backed operation from snapshotEvents() when events is absent", async () => {
+    const session = makeSession({
+      id: "snapshot-only",
+      events: RC6_MESSAGE_EVENTS,
+      messages: [
+        { id: "m1", role: "user", content: [{ type: "text", text: "Build the widget" }] },
+        { id: "m3", role: "user", content: [{ type: "text", text: "ok" }] },
+      ] as never[],
+      header: { cwd: "/repo", version: 1 },
+    });
+    expect(Object.hasOwn(session, "events")).toBe(false);
+    expect(session.events).toBeUndefined();
+
+    const boundaries: Array<number | undefined> = [];
+    const adapter = new DshSessionAdapter(makeStore([session], (b) => boundaries.push(b)));
+
+    const info = await adapter.get("snapshot-only");
+    expect(info?.title).toBe("Build the widget");
+    expect(info?.time).toEqual({ created: 1000, updated: 2500 });
+    expect((await adapter.list("/repo")).map((entry) => entry.id)).toEqual(["snapshot-only"]);
+
+    const messages = await adapter.messages("snapshot-only");
+    expect(messages[0].info.time.created).toBe(1000);
+    expect(messages[1].info.time.created).toBe(2500);
+
+    expect(await adapter.status("snapshot-only")).toEqual({ type: "idle" });
+    expect(await adapter.todo("snapshot-only")).toEqual([]);
+    expect(await adapter.diff("snapshot-only")).toEqual([]);
+    expect((await adapter.fork("snapshot-only", { messageID: "m1" }))?.id).toBe("snapshot-only-fork");
+    expect(boundaries).toEqual([0]);
+  });
+
+  it("still supports a legacy events-only fixture without snapshotEvents", async () => {
+    const legacy: DshSessionLike = {
+      id: "legacy-events",
+      seq: RC6_MESSAGE_EVENTS.length,
+      events: RC6_MESSAGE_EVENTS,
+      header: { cwd: "/repo", version: 1 },
+      append: () => RC6_MESSAGE_EVENTS[0]!,
+      deriveMessages: () => [],
+    };
+    const adapter = new DshSessionAdapter(makeStore([legacy]));
+    expect((await adapter.get("legacy-events"))?.title).toBe("Build the widget");
+  });
+
   it("messages() stamps info.time.created from the owning event time", async () => {
     const session = makeSession({
       id: "s1",
@@ -430,14 +479,14 @@ describe("DshSessionAdapter", () => {
     expect(await adapter.get("missing")).toBeNull();
   });
 
-  it("messages() maps deriveMessages() content blocks into parts", async () => {
+  it("messages() maps deriveMessages() content blocks and pairs tool-call with tool-result", async () => {
     const store = makeStore([makeBaseSession()]);
     const adapter = new DshSessionAdapter(store);
 
     const messages = await adapter.messages("s1");
     expect(messages).toHaveLength(2);
 
-    // user message: text part + tool-call part
+    // user message: text part + the ONE paired tool part
     expect(messages[0].info.role).toBe("user");
     expect(messages[0].info.sessionID).toBe("s1");
     expect(messages[0].parts).toHaveLength(2);
@@ -448,25 +497,18 @@ describe("DshSessionAdapter", () => {
       type: string;
       tool: string;
       callID: string;
-      state: { status: string; input: Record<string, unknown> };
+      state: { status: string; input: Record<string, unknown>; output: string };
     };
     expect(toolPart.type).toBe("tool");
     expect(toolPart.tool).toBe("bash");
     expect(toolPart.callID).toBe("call-1");
-    expect(toolPart.state.status).toBe("running");
+    expect(toolPart.state.status).toBe("completed");
+    expect(toolPart.state.input).toEqual({ command: "ls" });
+    expect(toolPart.state.output).toContain("a.ts");
 
-    // assistant message: tool-result part → completed tool part with output
+    // The paired result block is merged into the call part, not emitted twice.
     expect(messages[1].info.role).toBe("assistant");
-    const resultPart = messages[1].parts[0] as {
-      type: string;
-      tool: string;
-      state: { status: string; output: string };
-    };
-    expect(resultPart.type).toBe("tool");
-    // rc.6 tool-result has no `name`; the label is paired via toolCallId.
-    expect(resultPart.tool).toBe("bash");
-    expect(resultPart.state.status).toBe("completed");
-    expect(resultPart.state.output).toContain("a.ts");
+    expect(messages[1].parts).toEqual([]);
   });
 
   // ── : tool-call arguments are a raw JSON string (types.d.ts:59-66) ──
@@ -543,7 +585,7 @@ describe("DshSessionAdapter", () => {
 
   // ── : tool-result label resolves via toolCallId pairing ──────────────
 
-  it("tool-result gets the tool name of the tool-call it pairs with", async () => {
+  it("pairs a tool-result into its tool-call part with the resolved tool name and output", async () => {
     const session = makeSession({
       id: "paired",
       messages: [
@@ -571,8 +613,68 @@ describe("DshSessionAdapter", () => {
     const adapter = new DshSessionAdapter(makeStore([session]));
 
     const messages = await adapter.messages("paired");
-    const part = messages[1].parts[0] as { tool: string };
+    const part = messages[0].parts[0] as {
+      tool: string;
+      state: { status: string; output: string };
+    };
     expect(part.tool).toBe("read_file");
+    expect(part.state.status).toBe("completed");
+    expect(part.state.output).toBe("ok");
+    expect(messages[1].parts).toEqual([]);
+  });
+
+  it("counts a paired tool call once in session analytics and leaves it completed", async () => {
+    const session = makeSession({
+      id: "analytics",
+      events: RC6_MESSAGE_EVENTS,
+      messages: SESSION_MESSAGES as never[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+    const part = (await adapter.messages("analytics"))[0].parts[1] as {
+      state: { status: string; output: string };
+    };
+    expect(part.state.status).toBe("completed");
+
+    const info = (await adapter.get("analytics"))!;
+    const analytics = await collectSessionAnalytics(adapter, info);
+    expect(analytics.stats.toolFrequencies).toEqual({ bash: 1 });
+  });
+
+  it("pairs an error tool-result into a single error tool part", async () => {
+    const session = makeSession({
+      id: "errored",
+      messages: [
+        {
+          id: "m1",
+          role: "assistant",
+          content: [
+            { type: "tool-call", id: "call-e", name: "bash", arguments: "{}" },
+          ],
+        },
+        {
+          id: "m2",
+          role: "user",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-e",
+              isError: true,
+              content: [{ type: "text", text: "boom" }],
+            },
+          ],
+        },
+      ] as never[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+    const messages = await adapter.messages("errored");
+    expect(messages).toHaveLength(2);
+    expect(messages[0].parts).toHaveLength(1);
+    expect(messages[0].parts[0]).toMatchObject({
+      type: "tool",
+      tool: "bash",
+      state: { status: "error", error: "boom" },
+    });
+    expect(messages[1].parts).toEqual([]);
   });
 
   it("an unpaired tool-result stays labeled 'unknown'", async () => {

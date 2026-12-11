@@ -229,6 +229,8 @@ interface DshTaskEntry {
   done: Promise<void>;
   /** Resolves {@link DshTaskEntry.done} (terminal settle). */
   doneResolve: () => void;
+  /** Per-run hard-timeout timer; cleared on every terminal transition. */
+  timeoutTimer?: ReturnType<typeof setTimeout>;
 }
 
 /** A tiny deferred helper (settle `done` independently of run.result). */
@@ -456,6 +458,7 @@ export class DshDispatchAdapter implements IDispatchAdapter {
       if (typeof timer === "object" && timer !== null && "unref" in timer) {
         (timer as { unref?: () => unknown }).unref?.();
       }
+      entry.timeoutTimer = timer;
     }
 
     this.log.debug("dsh subagent run started", { id, agent, description });
@@ -591,8 +594,16 @@ export class DshDispatchAdapter implements IDispatchAdapter {
   private finishTerminal(id: string): void {
     const entry = this.tasks.get(id);
     if (!entry) return;
+    this.clearTimeoutTimer(entry);
     entry.doneResolve();
     this.fireTerminated(id);
+  }
+
+  /** Release a task's per-run timeout timer (idempotent). */
+  private clearTimeoutTimer(entry: DshTaskEntry): void {
+    if (entry.timeoutTimer === undefined) return;
+    clearTimeout(entry.timeoutTimer);
+    entry.timeoutTimer = undefined;
   }
 
   /** Fire every one-time termination listener for a settled task, then clear. */
@@ -644,6 +655,7 @@ export class DshDispatchAdapter implements IDispatchAdapter {
   async cancelTask(taskId: string): Promise<boolean> {
     const entry = this.tasks.get(taskId);
     if (!entry || entry.task.status !== "running") return false;
+    this.clearTimeoutTimer(entry);
     this.forceSettle(taskId, "cancelled", "dsh subagent run cancelled");
     return true;
   }

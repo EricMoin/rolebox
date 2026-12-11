@@ -24,10 +24,11 @@
  *
  * An optional `intent` separates the browser's automatic idle request
  * (`"auto"`, the default) from a human clicking the button (`"manual"`). It is
- * forwarded to {@link suggestDraft} and only selects the prompt's `[none]`
- * rule: `auto` may answer nothing when the task is finished, `manual` looks
- * for a grounded continuation and may also abstain. The model call, its bounds and its
- * single-attempt contract are identical for both.
+ * forwarded to {@link suggestDraft}: it selects the prompt's `[none]` rule and,
+ * for `"auto"`, strips untrusted tool-summary lines before prompt assembly
+ * (`auto` may answer nothing when the task is finished; `manual` keeps tool
+ * summaries for the human-reviewed card and may also abstain). The model call,
+ * its bounds and its single-attempt contract are identical for both.
  *
  * @module
  */
@@ -72,6 +73,8 @@ export interface CopilotSuggesterDeps {
   sessionClient: ISessionClient;
   /** Host llm service, when the profile mounts one. */
   llm?: DraftLlm;
+  /** Per-request host llm probe (late-mount aware); wins over `llm`. */
+  llmProvider?: () => DraftLlm | undefined;
 }
 
 /** Outcome of one suggestion request. */
@@ -85,8 +88,9 @@ export type CopilotSuggestOutcome =
  * A suggestion function bound to one host's dependencies.
  *
  * `intent` distinguishes the browser's automatic idle request (`"auto"`,
- * the default) from a human clicking the button (`"manual"`). It only selects
- * the prompt's `[none]` rule; the model call itself is unchanged.
+ * the default) from a human clicking the button (`"manual"`). It selects the
+ * prompt's `[none]` rule and, for `"auto"`, strips tool-summary lines before
+ * prompt assembly; the model call itself is unchanged.
  */
 export type CopilotSuggester = (
   sessionId: string,
@@ -162,7 +166,8 @@ export function createCopilotSuggester(
     if (!provider || !model) {
       return { status: "disabled", reason: "model-not-configured" };
     }
-    if (!deps.llm) return { status: "disabled", reason: "llm-unavailable" };
+    const llm = deps.llmProvider ? deps.llmProvider() : deps.llm;
+    if (!llm) return { status: "disabled", reason: "llm-unavailable" };
 
     const transcript = await assembleTranscript(deps.sessionClient, sessionId, {
       window_size: config.window_size,
@@ -177,7 +182,7 @@ export function createCopilotSuggester(
     const result: SuggestDraftResult = await suggestDraft({
       config,
       transcript,
-      llm: deps.llm,
+      llm,
       provider,
       model,
       intent,

@@ -51,6 +51,7 @@ import type {
   DshSessionLike,
   DshSessionStoreLike,
 } from "../../../../../src/platform/adapters/dsh/session/session.ts";
+import { sessionEvents } from "../../../../../src/platform/adapters/dsh/session/session-events.ts";
 import type { AgentDefinition } from "../../../../../src/platform/types.ts";
 
 // ── Fakes (platform-test convention) ────────────────────────────────────────
@@ -117,7 +118,9 @@ function makeSession(
   return {
     id,
     seq: events.length,
-    events,
+    snapshotEvents() {
+      return events;
+    },
     header,
     append(type: string, data: unknown) {
       const evt = { id, seq: events.length, type, data, time: Date.now() } as DshSessionEventLike;
@@ -852,12 +855,12 @@ describe("DshRoleSwitcher legacy-event adoption", () => {
       {},
       [makeLegacyEvent("alpha")],
     );
-    const before = s1.events.length;
+    const before = sessionEvents(s1).length;
 
     ctx.emit("session/created", s1);
 
     expect(switcher.getActive("s1")).toBe("alpha");
-    expect(s1.events.length).toBe(before);
+    expect(sessionEvents(s1).length).toBe(before);
   });
 
   it("a fork inherits its parent's legacy selection when the parent has no sidecar entry", async () => {

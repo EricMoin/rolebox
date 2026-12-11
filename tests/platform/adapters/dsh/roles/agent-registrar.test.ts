@@ -550,6 +550,33 @@ describe("DshAgentRegistrar", () => {
     expect(capturedWarns).toHaveLength(0);
   });
 
+  it("(g2) treats an undefined probe result as 'llm not mounted' and picks it up later", async () => {
+    let mounted = false;
+    const probe = () => (mounted ? ["other-provider"] : undefined);
+    const before = await startCapturing(
+      makeDef({ model: "openrouter/openai/gpt-4o-mini" }),
+      { provider: "openai" },
+      probe,
+    );
+    expect(before.agentOptions).toEqual({
+      provider: "openrouter",
+      model: "openai/gpt-4o-mini",
+    });
+    expect(capturedWarns).toHaveLength(0);
+    // Once mounted, the same probe now enforces the registered route list.
+    mounted = true;
+    const after = await startCapturing(
+      makeDef({ model: "openrouter/openai/gpt-4o-mini" }),
+      { provider: "openai" },
+      probe,
+    );
+    expect(after.agentOptions).toEqual({
+      provider: "openai",
+      model: "openai/gpt-4o-mini",
+    });
+    expect(capturedWarns).toHaveLength(1);
+  });
+
   it("(h) degrades a multi-segment model id safely when the provider is unregistered", async () => {
     const request = await startCapturing(
       makeDef({ model: "openrouter-anthropic/anthropic/claude-opus-5" }),

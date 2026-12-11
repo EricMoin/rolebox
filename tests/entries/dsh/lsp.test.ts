@@ -547,8 +547,14 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     writeFileSync(definitionPath, "export function double(value: number): number { return value * 2; }\n");
     writeFileSync(filePath, 'import { double } from "./math";\nexport const answer = double(21);\nexport const broken: number = "wrong";\n');
 
-    // Wait for project analysis before asserting a type inferred from an import.
-    expect(await f.call("lsp_diagnostics", { filePath }, agent)).toContain("not assignable to type 'number'");
+    // Wait for project analysis (observable barrier: diagnostics) before
+    // asserting types inferred from an import.
+    await expect
+      .poll(() => f.call("lsp_diagnostics", { filePath }, agent), {
+        timeout: 20_000,
+        interval: 100,
+      })
+      .toContain("not assignable to type 'number'");
     expect(await f.call("lsp_hover", { filePath, line: 1, character: 14 }, agent)).toContain("number");
     expect(await f.call("lsp_goto_definition", { filePath, line: 1, character: 23 }, agent)).toContain("math.ts");
     expect(await f.call("lsp_document_symbols", { filePath }, agent)).toContain("broken");

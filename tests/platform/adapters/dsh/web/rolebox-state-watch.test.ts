@@ -90,15 +90,47 @@ describe("watchRoleboxState", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("degrades to a no-op when there is no state directory yet", () => {
-    const dir = mkdtempSync(join(tmpdir(), "rolebox-watch-none-"));
+  it("arms the nearest existing ancestor and starts watching once the state directory appears", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rolebox-watch-late-"));
+    const stateDir = join(dir, ".rolebox", "state");
+    const signals: number[] = [];
+    const dispose = watchRoleboxState(dir, () => signals.push(Date.now()));
     try {
-      const dispose = watchRoleboxState(dir, () => {
-        throw new Error("must never be called without a directory");
-      });
-      expect(typeof dispose).toBe("function");
-      dispose();
+      // No .rolebox/state at boot: the watcher must not go permanently dead.
+      expect(signals).toHaveLength(0);
+      mkdirSync(stateDir, { recursive: true });
+      let attempt = 0;
+      await expect.poll(() => {
+        writeFileSync(join(stateDir, `engine-${attempt++}.json`), "{}");
+        return signals.length;
+      }, { timeout: 4000, interval: 100 }).toBeGreaterThanOrEqual(1);
+
+      // Once the root exists, later writes are delivered by the root watcher.
+      const before = signals.length;
+      await expect.poll(() => {
+        writeFileSync(join(stateDir, `engine-later-${attempt++}.json`), "{}");
+        return signals.length;
+      }, { timeout: 4000, interval: 100 }).toBeGreaterThanOrEqual(before + 1);
     } finally {
+      dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("signals changes under the results subdirectory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rolebox-watch-results-"));
+    const resultsDir = join(dir, ".rolebox", "state", "results");
+    mkdirSync(resultsDir, { recursive: true });
+    const signals: number[] = [];
+    const dispose = watchRoleboxState(dir, () => signals.push(Date.now()));
+    try {
+      let attempt = 0;
+      await expect.poll(() => {
+        writeFileSync(join(resultsDir, `task-${attempt++}.txt`), "done");
+        return signals.length;
+      }, { timeout: 3000, interval: 100 }).toBeGreaterThanOrEqual(1);
+    } finally {
+      dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   });

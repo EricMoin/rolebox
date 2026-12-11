@@ -94,10 +94,13 @@ import type { DshSessionEventLike } from "../session/session.ts";
  *   about it substantiates the run ending. When the runtime exposes it, it is
  *   issued for the confirmed execution id (which the dsh contract makes equal to
  *   the child session id) and the answer is `requested`; when it is absent, the
- *   answer is `unsupported`. THE `authority` ARGUMENT IS NOT DEFINED BY ANY
- *   DOCUMENT IN THIS REPOSITORY and `@deepseek-ai/dsh-subagent` is not
- *   installed, so rolebox passes none and claims nothing beyond "the interrupt
- *   was issued".
+ *   answer is `unsupported`. The authority rolebox passes is the live declaring
+ *   ancestor — `{ kind: "ancestor", agent: liveParentAgent }`, resolved from
+ *   `probe.invocation.sessionId` through `parentResolver`. When that parent is
+ *   unavailable the cancel answer is `unsupported` instead of issuing an
+ *   unauthorized interrupt. Since the structural host seam types `authority` as
+ *   `unknown` and `interrupt()` returns void, this still claims nothing beyond
+ *   "the interrupt was issued".
  */
 
 import type {
@@ -186,11 +189,12 @@ export interface DshSubagentCatalogLike {
    * OPTIONAL, like the listing above, because it belongs to the cancel port's
    * needs alone. THE RETURN TYPE IS THE POINT: `void`. An interrupt says "the
    * request was issued" and nothing about the run ending, so a caller can never
-   * read a confirmation out of it. The `authority` parameter is not defined by
-   * any document in this repository (the contract extract names the parameter and
-   * no shape for it) and the SDK is not installed, so rolebox passes none; a
-   * runtime that validates it fails the call, which the port reports as
-   * `unsupported` rather than as a cancellation.
+   * read a confirmation out of it. Rolebox passes the live declaring ancestor
+   * as `{ kind: "ancestor", agent: liveParentAgent }`; the argument stays typed
+   * `unknown` structurally because the contract extract does not publish a
+   * shape for it. A missing live parent yields `unsupported`; a runtime that
+   * validates the authority and rejects it also surfaces as `unsupported`
+   * rather than as a cancellation.
    */
   interrupt?(targetSessionId: string, authority: unknown): void;
 }
@@ -673,8 +677,10 @@ export class DshOutcomeDelivery {
    *    which returns `void` (contract §4.3), so it can only ever answer
    *    `requested` — and only when the runtime exposes it at all. The target is
    *    the execution id the HOST recorded, which the dsh contract makes equal to
-   *    the published child session id; the `authority` argument is passed as
-   *    none because no document in this repository defines its shape.
+   *    the published child session id; the `authority` argument is the live
+   *    declaring ancestor resolved from the invocation session
+   *    (`{ kind: "ancestor", agent: liveParentAgent }`). Without that live
+   *    parent the call is not issued and the answer is `unsupported`.
    *
    * A probe that names no execution is `unsupported`: there is nothing to
    * address. So is a runtime whose `interrupt` throws — the failure is reported
@@ -892,7 +898,16 @@ export class DshOutcomeDelivery {
         // The platform named the execution, so the host can record the fact it
         // created. Reported before the result is observed: a completion that
         // arrives immediately still finds a `created` row.
-        this.opts.onStarted?.(request, effect, { executionId: run.id });
+        try {
+          this.opts.onStarted?.(request, effect, { executionId: run.id });
+        } catch (err) {
+          this.log.warn("dsh outcome dispatch: onStarted continuation failed", {
+            graphId: request.graphId,
+            attemptId: request.attemptId,
+            executionId: run.id,
+            error: errorText(err),
+          });
+        }
         // THE RUN IS ADDRESSABLE HERE FROM NOW ON (P3 cancel). The observation
         // is the SAME result promise the delivery reports from, so the abort
         // confirmation the cancel port reads and the completion/failure report
@@ -903,24 +918,33 @@ export class DshOutcomeDelivery {
           (err: unknown) => Object.freeze({ failure: errorText(err) }),
         );
         this.liveRuns.set(run.id, { controller, run, observed });
-        void observed.then((outcome) => {
-          setBoundedMap(this.terminalRuns, run.id, outcome, this.maxRetainedExecutions);
-          this.liveRuns.delete(run.id);
-          if (this.closed) return;
-          this.opts.onSettled(
-            outcome.stopReason === "completed"
-              ? { kind: "completed", request }
-              : {
-                kind: "failed",
-                request,
-                reason:
-                  outcome.failure === undefined
-                    ? "the dsh subagent run ended with stopReason " +
-                    JSON.stringify(outcome.stopReason)
-                    : "the subagent run result rejected: " + outcome.failure,
-              },
-          );
-        });
+        void observed
+          .then((outcome) => {
+            setBoundedMap(this.terminalRuns, run.id, outcome, this.maxRetainedExecutions);
+            this.liveRuns.delete(run.id);
+            if (this.closed) return;
+            this.opts.onSettled(
+              outcome.stopReason === "completed"
+                ? { kind: "completed", request }
+                : {
+                  kind: "failed",
+                  request,
+                  reason:
+                    outcome.failure === undefined
+                      ? "the dsh subagent run ended with stopReason " +
+                      JSON.stringify(outcome.stopReason)
+                      : "the subagent run result rejected: " + outcome.failure,
+                },
+            );
+          })
+          .catch((err: unknown) => {
+            this.log.warn("dsh outcome dispatch: onSettled continuation failed", {
+              graphId: request.graphId,
+              attemptId: request.attemptId,
+              executionId: run.id,
+              error: errorText(err),
+            });
+          });
       },
       (err: unknown) => {
         this.log.warn("dsh outcome dispatch: subagent start rejected", {
@@ -930,6 +954,12 @@ export class DshOutcomeDelivery {
         });
         this.opts.onStartFailed(request, effect, errorText(err));
       },
-    );
+    ).catch((err: unknown) => {
+      this.log.warn("dsh outcome dispatch: start continuation failed", {
+        graphId: request.graphId,
+        attemptId: request.attemptId,
+        error: errorText(err),
+      });
+    });
   };
 }

@@ -6,6 +6,7 @@ import { apply, type DshPluginContext, type DshPluginDisposer } from "../../../s
 import type { DshSubagentProvider } from "../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type { DshTeamAgent, DshTeamAgents, DshTeamAgentHandle } from "../../../src/platform/adapters/dsh/session/team-session.ts";
 import type { DshSessionEventLike, DshSessionLike } from "../../../src/platform/adapters/dsh/session/session.ts";
+import { sessionEvents } from "../../../src/platform/adapters/dsh/session/session-events.ts";
 import type { DshSystemPromptSection } from "../../../src/platform/adapters/dsh/context/system-prompt.ts";
 import type { DshToolDefinition } from "../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import type { TeamState } from "../../../src/team/types.ts";
@@ -78,7 +79,7 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
   const emit = (event: string, ...args: unknown[]) => { for (const listener of listeners.get(event) ?? []) listener(...args); };
   const makeSession = (id: string, directory: string, initial: DshSessionEventLike[] = []): DshSessionLike => {
     const events = [...initial];
-    const session: DshSessionLike = { id, header: { cwd: directory }, get seq() { return events.length; }, events,
+    const session: DshSessionLike = { id, header: { cwd: directory }, get seq() { return events.length; }, snapshotEvents() { return events; },
       append(type, data) {
         const event = { type, data, seq: events.length + 1, time: Date.now() };
         events.push(event);
@@ -118,7 +119,7 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
     return { agent, async dispose() {
       await disposalBarrier;
       if (agent.status === "running") agent.cancel({ kind: "hook", reason: "disposed" });
-      persisted.set(agent.id, { cwd: agent.session.header!.cwd!, events: [...agent.session.events] });
+      persisted.set(agent.id, { cwd: agent.session.header!.cwd!, events: [...sessionEvents(agent.session)] });
       disposed.push(agent.id);
       sessions.delete(agent.id);
       live.delete(agent.id);
@@ -187,7 +188,7 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
     sessions: { get: id => sessions.get(id), list: () => [...sessions.values()],
       create: id => makeSession(id ?? "session", root), fork: source => source,
       ...(options.flush === false ? {} : { async flush(session: DshSessionLike) {
-        persisted.set(session.id, { cwd: session.header!.cwd!, events: [...session.events] }); return true;
+        persisted.set(session.id, { cwd: session.header!.cwd!, events: [...sessionEvents(session)] }); return true;
       } }),
     },
     subagents: {

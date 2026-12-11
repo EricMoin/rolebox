@@ -86,6 +86,8 @@ interface DshUserMessageLike {
 /** Minimal structural dsh `Agent` (the live agent backing a session). */
 export interface DshAgentLike {
   readonly id: string;
+  /** The session backing this live agent, when the host exposes it. */
+  readonly session?: NonNullable<ReturnType<DshSessionStoreLike["get"]>>;
   /** Wake the driver with steering (idle starts a turn). rc.6 runtime-types.d.ts:123. */
   steer?(message: DshUserMessageLike): unknown | Promise<unknown>;
   /** Queue a follow-up turn and wake the driver. rc.6 runtime-types.d.ts:115. */
@@ -322,9 +324,14 @@ function boundNoticeSummary(text: string): string {
  * silently drop the second of two consecutive reminders.
  */
 export function buildAgentPromptInjector(
-  registry: DshAgentRegistryLike | undefined,
+  registryOrSource:
+    | DshAgentRegistryLike
+    | (() => DshAgentRegistryLike | undefined)
+    | undefined,
 ): DshPromptInjector | undefined {
-  if (!registry) return undefined;
+  if (!registryOrSource) return undefined;
+  const resolveRegistry = (): DshAgentRegistryLike | undefined =>
+    typeof registryOrSource === "function" ? registryOrSource() : registryOrSource;
   return {
     async inject(
       sessionId: string,
@@ -333,6 +340,8 @@ export function buildAgentPromptInjector(
     ): Promise<{ id: string } | null> {
       let agent: DshAgentLike | undefined;
       try {
+        const registry = resolveRegistry();
+        if (!registry) return null;
         agent = registry.get(sessionId);
       } catch (error) {
         probeFailed("agents", error, "call");
