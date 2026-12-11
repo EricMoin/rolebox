@@ -198,3 +198,32 @@ describe("fetchJinaReader request contract", () => {
     expect(cancelled).toBe(true);
   }, 20000);
 });
+
+describe("IT-15 Jina credential protection", () => {
+  it("refuses to forward a target URL with userinfo or credential query params", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn((input: Parameters<typeof fetch>[0]) => {
+      calls.push(String(input));
+      return Promise.reject(new Error("third-party request must not happen"));
+    }) as typeof fetch;
+    const acquire = vi.spyOn(jinaBucket, "acquire");
+
+    for (const targetUrl of [
+      "https://user:pass@example.com/private",
+      "https://example.com/file?access_token=SECRET123",
+      "https://example.com/file?api_key=SECRET123",
+      "https://bucket.example/file?X-Amz-Signature=SIG&X-Amz-Credential=CRED",
+    ]) {
+      const result = await fetchJinaReader({
+        targetUrl,
+        timeoutSec: 5,
+        maxRetries: 0,
+        baseDelayMs: 1,
+      });
+      expect(result).toMatchObject({ ok: false, kind: "request-failed" });
+      if (!result.ok) expect(result.message).toMatch(/contains credentials|refused/i);
+    }
+    expect(calls).toEqual([]);
+    expect(acquire).not.toHaveBeenCalled();
+  });
+});

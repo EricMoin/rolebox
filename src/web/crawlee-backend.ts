@@ -1,7 +1,14 @@
 import type { CheerioAPI } from "cheerio";
 import { createSubLogger } from "../logger.ts";
-import { buildBrowserHeaders } from "./http-utils.ts";
-import { convertHtmlToMarkdown } from "./html-to-markdown.ts";
+import { buildBrowserHeaders, safeUrlForDisplay } from "./http-utils.ts";
+import { capHtmlToBytes, convertHtmlToMarkdown, MAX_BROWSER_CONTENT_BYTES } from "./html-to-markdown.ts";
+import { WebRequestSecurityError, validateResolvedUrl } from "./ssrf-guard.ts";
+import {
+  checkBrowserRequestUrl,
+  installBrowserRequestGuard,
+  type BrowserRequestGuard,
+  type BrowserRouteLike,
+} from "./browser-request-guard.ts";
 import { parseDuckDuckGoResults } from "./duckduckgo.ts";
 
 const log = createSubLogger("web:crawlee");
@@ -52,6 +59,14 @@ interface CrawleeElementHandleLike {
 interface CrawleePageLike {
   $(selector: string): Promise<CrawleeElementHandleLike | null>;
   content(): Promise<string>;
+  url?(): string;
+  route?(url: string, handler: (route: BrowserRouteLike) => Promise<void> | void): Promise<unknown> | unknown;
+}
+
+/** Context Crawlee passes to its pre-navigation hooks. */
+interface CrawleePlaywrightPreNavigationContext {
+  page?: CrawleePageLike;
+  request?: { url?: string };
 }
 
 /** Handler context Crawlee passes to a Playwright router. */
@@ -74,6 +89,9 @@ interface CrawleePlaywrightCrawlerOptions {
   maxRequestsPerCrawl?: number;
   maxConcurrency?: number;
   headless?: boolean;
+  preNavigationHooks?: Array<
+    (context: CrawleePlaywrightPreNavigationContext) => Promise<void> | void
+  >;
 }
 
 /** Structural view of the `crawlee` module. */
@@ -179,7 +197,21 @@ export async function fetchWithCrawlee(
   url: string,
   selector?: string,
 ): Promise<string | null> {
+  let guard: BrowserRequestGuard | null = null;
+  const securityErrorFromGuard = (): WebRequestSecurityError | null => {
+    const violation = guard?.violation();
+    if (violation === null || violation === undefined) return null;
+    return new WebRequestSecurityError(
+      "blocked-url",
+      `browser navigation to ${safeUrlForDisplay(violation.url)} blocked: ${violation.reason}`,
+    );
+  };
   try {
+    const initialCheck = await validateResolvedUrl(url);
+    if (!initialCheck.ok) {
+      throw new WebRequestSecurityError("blocked-url", `browser fetch blocked: ${initialCheck.error}`);
+    }
+
     const { PlaywrightCrawler, createPlaywrightRouter } = await loadCrawlee();
     if (PlaywrightCrawler === undefined || createPlaywrightRouter === undefined) {
       log.warn("Crawlee module exposes no PlaywrightCrawler", { url });
@@ -190,11 +222,19 @@ export async function fetchWithCrawlee(
     const router = createPlaywrightRouter();
 
     router.addDefaultHandler(async ({ page }) => {
+      // Defense in depth: refuse content if the final page URL is a blocked
+      // target even when the request hook did not see the navigation.
+      if (typeof page.url === "function") {
+        const finalCheck = await checkBrowserRequestUrl(page.url(), true);
+        if (!finalCheck.ok) {
+          throw new WebRequestSecurityError("blocked-url", `browser fetch blocked: ${finalCheck.error}`);
+        }
+      }
       if (selector) {
         const element = await page.$(selector);
-        html = element ? await element.innerHTML() : await page.content();
+        html = capHtmlToBytes(element ? await element.innerHTML() : await page.content(), MAX_BROWSER_CONTENT_BYTES);
       } else {
-        html = await page.content();
+        html = capHtmlToBytes(await page.content(), MAX_BROWSER_CONTENT_BYTES);
       }
     });
 
@@ -203,10 +243,28 @@ export async function fetchWithCrawlee(
       maxRequestsPerCrawl: 1,
       maxConcurrency: 1,
       headless: true,
+      preNavigationHooks: [
+        async (context) => {
+          const page = context?.page;
+          if (page === undefined) {
+            throw new Error("Crawlee pre-navigation context has no page; refusing unguarded navigation");
+          }
+          const route = page.route;
+          if (typeof route !== "function") {
+            throw new Error("Crawlee page exposes no route hook; refusing unguarded navigation");
+          }
+          guard = await installBrowserRequestGuard({
+            route: (pattern: string, handler: (route: BrowserRouteLike) => Promise<void> | void) =>
+              route.call(page, pattern, handler),
+          });
+        },
+      ],
     });
 
     await crawler.run([{ url, headers: buildBrowserHeaders() }]);
 
+    const violationError = securityErrorFromGuard();
+    if (violationError !== null) throw violationError;
     if (!html) return null;
 
     const markdown = convertHtmlToMarkdown(html, url);
@@ -214,6 +272,9 @@ export async function fetchWithCrawlee(
     log.info("Crawlee page fetch succeeded", { url, bytes: byteLen });
     return markdown;
   } catch (error) {
+    if (error instanceof WebRequestSecurityError) throw error;
+    const guardError = securityErrorFromGuard();
+    if (guardError !== null) throw guardError;
     log.warn("Crawlee page fetch failed", {
       url,
       error: error instanceof Error ? error.message : String(error),

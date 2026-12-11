@@ -33,7 +33,7 @@
 // the key-name rule lives in ./redact.ts and runs on every dispatch.
 
 import { currentLogScope } from "./context.ts";
-import { redactFields } from "./redact.ts";
+import { redactFields, redactText } from "./redact.ts";
 import { LOG_EVENTS, isLogEventCode, logEventDefinition, type LogEventCode } from "./registry.ts";
 import { logThrottle, logThrottleKey, logThrottleSubject } from "./throttle.ts";
 import {
@@ -311,7 +311,7 @@ export function emitLogRecord(
       level,
       channel: name,
       code,
-      message: typeof message === "string" ? message : String(message),
+      message: redactText(typeof message === "string" ? message : String(message)),
       scope: scopeSnapshot(),
       fields: Object.freeze(prepared),
       process: logProcessIdentity(),

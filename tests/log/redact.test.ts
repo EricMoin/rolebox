@@ -18,7 +18,16 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { __resetLoggingForTest, configureLogging, createLogger, withLogScope } from "../../src/log/index.ts";
-import { REDACTED_VALUE, SENSITIVE_KEY_TERMS, isSensitiveFieldKey, redactFields } from "../../src/log/redact.ts";
+import {
+  REDACTED_VALUE,
+  SENSITIVE_KEY_TERMS,
+  hasUrlCredentials,
+  isSensitiveFieldKey,
+  isSensitiveUrlParam,
+  redactFields,
+  redactText,
+  redactUrl,
+} from "../../src/log/redact.ts";
 import { createMemorySink, type MemorySink } from "../../src/log/sinks/memory.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
@@ -164,5 +173,87 @@ describe("key-name redaction", () => {
     const report = memory.records().find((record) => record.code === "log.sink.failed");
     expect(report?.fields.sink).toBe("sink#0");
     expect(report?.fields.error).toBe("Error");
+  });
+});
+
+
+describe("IT-03 URL-aware redaction", () => {
+  it("withholds URL userinfo and credential-shaped query parameters under a plain url key", () => {
+    const raw = "https://user:pass@example.com/path?access_token=SECRET123&q=keep&x-amz-signature=SIG123#frag";
+    const fields = redactFields({ url: raw, reason: "ok", nested: undefined });
+    const redactedUrl = String(fields.url);
+    expect(redactedUrl).not.toContain("user");
+    expect(redactedUrl).not.toContain("pass");
+    expect(redactedUrl).not.toContain("SECRET123");
+    expect(redactedUrl).not.toContain("SIG123");
+    expect(redactedUrl).toContain("example.com/path");
+    expect(redactedUrl).toContain("q=keep");
+    expect(redactedUrl).toContain(REDACTED_VALUE);
+    expect(fields.reason).toBe("ok");
+    expect("nested" in fields).toBe(true);
+    expect(fields.nested).toBeUndefined();
+  });
+
+  it("covers signed-URL and API-key query parameter spellings", () => {
+    for (const param of ["token", "access_token", "api_key", "apiKey", "api-key", "signature", "sig", "password", "private-token", "x-amz-credential", "X-Amz-Signature", "x-goog-signature", "key"]) {
+      const redacted = redactUrl(`https://example.com/file?${param}=SUPERSECRET&page=2`);
+      expect(redacted, param).not.toContain("SUPERSECRET");
+      expect(redacted, param).toContain("page=2");
+    }
+  });
+
+  it("leaves credential-free URLs and ordinary fields untouched", () => {
+    const clean = "https://example.com/path?q=hello&page=2#section";
+    expect(redactUrl(clean)).toBe(clean);
+    expect(redactText(clean)).toBe(clean);
+    expect(redactFields({ url: clean, executionId: "exec-1" })).toEqual({ url: clean, executionId: "exec-1" });
+    expect(redactText("nothing sensitive here")).toBe("nothing sensitive here");
+  });
+
+  it("sanitizes embedded URLs and free-text bearer/basic values in strings and arrays", () => {
+    const text = "curl -H 'Authorization: Bearer SECRET123' https://user:pass@example.com/a?token=TOKEN123&page=2";
+    const sanitized = redactText(text);
+    expect(sanitized).not.toContain("SECRET123");
+    expect(sanitized).not.toContain("TOKEN123");
+    expect(sanitized).not.toContain("user:pass");
+    expect(sanitized).toContain("example.com/a");
+    expect(sanitized).toContain("page=2");
+    const fields = redactFields({
+      text,
+      urls: ["https://example.com/?token=T1", "https://example.org/ok"],
+    });
+    expect(String(fields.text)).not.toContain("SECRET123");
+    expect((fields.urls as string[])[0]).not.toContain("T1");
+    expect((fields.urls as string[])[1]).toBe("https://example.org/ok");
+  });
+
+  it("detects credential-bearing URLs for third-party forwarding checks", () => {
+    expect(hasUrlCredentials("https://user:pass@example.com/")).toBe(true);
+    expect(hasUrlCredentials("https://example.com/?access_token=SECRET")).toBe(true);
+    expect(hasUrlCredentials("https://example.com/?X-Amz-Signature=SIG")).toBe(true);
+    expect(hasUrlCredentials("https://example.com/#access_token=SECRET")).toBe(true);
+    expect(hasUrlCredentials("https://example.com/?q=hello&page=2")).toBe(false);
+    expect(hasUrlCredentials("not a url")).toBe(false);
+    expect(isSensitiveUrlParam("access_token")).toBe(true);
+    expect(isSensitiveUrlParam("page")).toBe(false);
+  });
+
+  it("redacts the url field and message on the way out of the pipeline", async () => {
+    createLogger("web:fetch").warn(
+      "Fetching URL https://user:pass@example.com/?access_token=SECRET123",
+      {
+        url: "https://user:pass@example.com/path?access_token=SECRET123&q=ok",
+        reason: "blocked",
+      },
+    );
+    const record = memory.last();
+    expect(record?.fields.reason).toBe("blocked");
+    const url = String(record?.fields.url ?? "");
+    expect(url).not.toContain("user");
+    expect(url).not.toContain("pass");
+    expect(url).not.toContain("SECRET123");
+    expect(url).toContain("example.com/path");
+    expect(record?.message).not.toContain("user:pass");
+    expect(record?.message).not.toContain("SECRET123");
   });
 });

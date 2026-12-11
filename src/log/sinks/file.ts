@@ -29,7 +29,12 @@
 //   5. `<config dir>/logs`, mirroring src/cli/paths.ts getConfigDir()
 //      (ROLEBOX_CONFIG_DIR → XDG_CONFIG_HOME/rolebox → ~/.config/rolebox,
 //      APPDATA on win32);
-//   6. `<tmpdir>/rolebox-logs`, mirroring src/cli/paths.ts's fallbacks.
+//   6. the per-user state directory (`XDG_STATE_HOME/rolebox/logs`,
+//      `~/.local/state/rolebox/logs`, or `%LOCALAPPDATA%/rolebox/logs`);
+//   7. `<tmpdir>/rolebox-logs`, the shared fallback of last resort. The sink
+//      refuses a symlinked path, a directory/file not owned by the current
+//      user, a non-regular channel file and a hard-linked channel file, and
+//      opens every append with O_NOFOLLOW.
 // The directory is created lazily on the first write, so importing the kernel
 // creates nothing and a process that never logs opens nothing. The directory
 // is private (0700) and every file is private (0600): log records can contain
@@ -139,10 +144,11 @@
 // "What one write costs, measured". There is no asynchronous write path behind
 // a flag; this is the decision, not a stage still to come.
 
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeSync } from "node:fs";
+import type { Stats } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 
 import type { LogRecord, LogSink } from "../types.ts";
 
@@ -351,6 +357,21 @@ function configDirLogDir(): string | undefined {
   }
 }
 
+/** The per-user state directory, preferred over the shared tmp fallback. */
+function stateDirLogDir(): string | undefined {
+  try {
+    const explicit = nonBlank(readEnv("XDG_STATE_HOME"));
+    if (explicit !== undefined) return join(explicit, "rolebox", "logs");
+    if (typeof process !== "undefined" && process.platform === "win32") {
+      const local = nonBlank(readEnv("LOCALAPPDATA")) ?? join(homedir(), "AppData", "Local");
+      return join(local, "rolebox", "logs");
+    }
+    return join(homedir(), ".local", "state", "rolebox", "logs");
+  } catch {
+    return undefined;
+  }
+}
+
 /** The last-resort directory, mirroring src/logger.ts's tmpdir() fallback. */
 function tmpLogDir(): string {
   try {
@@ -384,6 +405,8 @@ export function resolveLogDir(options?: { readonly dir?: string; readonly cwd?: 
   if (workspace !== undefined) return workspace;
   const config = configDirLogDir();
   if (config !== undefined) return config;
+  const stateDir = stateDirLogDir();
+  if (stateDir !== undefined) return stateDir;
   return tmpLogDir();
 }
 
@@ -411,6 +434,228 @@ function fileSize(path: string): number {
     return statSync(path).size;
   } catch {
     return 0;
+  }
+}
+
+/** Current POSIX uid, or undefined on platforms without one (Windows). */
+function currentUid(): number | undefined {
+  try {
+    return typeof process.getuid === "function" ? process.getuid() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reject a directory/file inode owned by another user when ownership is available. */
+function assertOwnedByCurrentUser(info: Stats, label: string): void {
+  const uid = currentUid();
+  if (uid !== undefined && typeof info.uid === "number" && info.uid !== uid) {
+    throw new Error(`${label} is not owned by the current user (uid ${info.uid})`);
+  }
+}
+
+/** Known root-owned OS symlinks (macOS /tmp, /var, /etc; merged-/usr Linux). */
+const SYSTEM_SYMLINK_PATHS = new Set(["/tmp", "/var", "/etc", "/private", "/bin", "/lib", "/lib64", "/sbin"]);
+
+/** Reject user/attacker symbolic-link components in a log directory path. */
+function assertNoUntrustedSymlinkComponents(dir: string): void {
+  if (currentUid() === undefined) return;
+  let current = resolvePath(dir);
+  for (;;) {
+    let info: Stats;
+    try {
+      info = lstatSync(current);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return;
+      current = parent;
+      continue;
+    }
+    if (info.isSymbolicLink() && !(info.uid === 0 && SYSTEM_SYMLINK_PATHS.has(current))) {
+      throw new Error(`log directory path contains a symbolic link component: ${current}`);
+    }
+    const parent = dirname(current);
+    if (parent === current) return;
+    current = parent;
+  }
+}
+
+function directoryOpenFlags(): number {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const directory = typeof fsConstants.O_DIRECTORY === "number" ? fsConstants.O_DIRECTORY : 0;
+  return fsConstants.O_RDONLY | noFollow | directory;
+}
+
+function appendOpenFlags(): number {
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  return fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | noFollow;
+}
+
+/**
+ * Create and validate the private log directory one component at a time:
+ * reject a symlink or foreign-owned directory, refuse a non-directory and
+ * verify/chmod the opened inode rather than only a raced path. Existing system
+ * ancestors (for example a root-owned `/tmp` symlink) are traversed but only
+ * the log directory and components this call creates are owner-checked.
+ */
+function prepareLogDirectory(dir: string): void {
+  assertNoUntrustedSymlinkComponents(dir);
+  const target = resolvePath(dir);
+  const missing: string[] = [];
+  let existing = target;
+
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw new Error(`log directory is a symbolic link: ${target}`);
+    if (!info.isDirectory()) throw new Error(`log path is not a directory: ${target}`);
+    assertOwnedByCurrentUser(info, "log directory");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    missing.unshift(basename(target));
+    existing = dirname(target);
+    for (;;) {
+      try {
+        const info = lstatSync(existing);
+        if (info.isSymbolicLink()) {
+          // Only a known root-owned system symlink (e.g. /tmp or /var on macOS)
+          // is traversable; it must still resolve to a directory.
+          if (!(info.uid === 0 && SYSTEM_SYMLINK_PATHS.has(existing))) {
+            throw new Error(`log directory path contains a symbolic link component: ${existing}`);
+          }
+          const resolved = statSync(existing);
+          if (!resolved.isDirectory()) throw new Error(`log path is not a directory: ${existing}`);
+        } else if (!info.isDirectory()) {
+          throw new Error(`log path is not a directory: ${existing}`);
+        }
+        break;
+      } catch (ancestorError) {
+        if ((ancestorError as NodeJS.ErrnoException).code !== "ENOENT") throw ancestorError;
+        const parent = dirname(existing);
+        if (parent === existing) throw ancestorError;
+        missing.unshift(basename(existing));
+        existing = parent;
+      }
+    }
+  }
+
+  let current = existing;
+  for (const part of missing) {
+    current = join(current, part);
+    try {
+      mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const info = lstatSync(current);
+    if (info.isSymbolicLink()) throw new Error(`log directory is a symbolic link: ${current}`);
+    if (!info.isDirectory()) throw new Error(`log path is not a directory: ${current}`);
+    assertOwnedByCurrentUser(info, "log directory");
+  }
+
+  const dirFd = openSync(target, directoryOpenFlags());
+  try {
+    const info = fstatSync(dirFd);
+    if (!info.isDirectory()) throw new Error(`log path is not a directory: ${target}`);
+    assertOwnedByCurrentUser(info, "log directory");
+    try {
+      fchmodSync(dirFd, 0o700);
+    } catch {
+      // Platforms without POSIX mode bits already created it with the private mode.
+    }
+  } finally {
+    closeSync(dirFd);
+  }
+}
+
+/**
+ * Legacy single-file mode may intentionally name a file in an existing shared
+ * directory (for example a CI temp root). The file itself is still opened with
+ * O_NOFOLLOW and owner/hardlink checks; only a directory this call creates must
+ * be the current user's private directory.
+ */
+function prepareSingleFileDirectory(dir: string): void {
+  assertNoUntrustedSymlinkComponents(dir);
+  const target = resolvePath(dir);
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) {
+      // Allowed here only when it is a known system symlink (see assertNoUntrusted).
+      if (!statSync(target).isDirectory()) throw new Error(`log path is not a directory: ${target}`);
+      return;
+    }
+    if (!info.isDirectory()) throw new Error(`log path is not a directory: ${target}`);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const missing: string[] = [basename(target)];
+  let existing = dirname(target);
+  for (;;) {
+    try {
+      const info = lstatSync(existing);
+      if (info.isSymbolicLink()) {
+        if (!(info.uid === 0 && SYSTEM_SYMLINK_PATHS.has(existing))) {
+          throw new Error(`log directory path contains a symbolic link component: ${existing}`);
+        }
+        if (!statSync(existing).isDirectory()) throw new Error(`log path is not a directory: ${existing}`);
+      } else if (!info.isDirectory()) {
+        throw new Error(`log path is not a directory: ${existing}`);
+      }
+      break;
+    } catch (ancestorError) {
+      if ((ancestorError as NodeJS.ErrnoException).code !== "ENOENT") throw ancestorError;
+      const parent = dirname(existing);
+      if (parent === existing) throw ancestorError;
+      missing.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+  let current = existing;
+  for (const part of missing) {
+    current = join(current, part);
+    try {
+      mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const info = lstatSync(current);
+    if (info.isSymbolicLink()) throw new Error(`log directory is a symbolic link: ${current}`);
+    if (!info.isDirectory()) throw new Error(`log path is not a directory: ${current}`);
+    assertOwnedByCurrentUser(info, "log directory");
+  }
+}
+
+/** Reject a symlink/hardlink/foreign-owned channel file before touching it. */
+function assertSafeLogTarget(path: string): void {
+  try {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) throw new Error(`log file is a symbolic link: ${path}`);
+    if (!info.isFile()) throw new Error(`log path is not a regular file: ${path}`);
+    assertOwnedByCurrentUser(info, "log file");
+    if (info.nlink > 1) throw new Error(`refusing hard-linked log file: ${path}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+}
+
+/** Append one line through a no-follow descriptor and tighten its mode. */
+function appendLogLine(path: string, line: string): void {
+  assertSafeLogTarget(path);
+  const fd = openSync(path, appendOpenFlags(), 0o600);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`log path is not a regular file: ${path}`);
+    assertOwnedByCurrentUser(info, "log file");
+    if (info.nlink > 1) throw new Error(`refusing hard-linked log file: ${path}`);
+    writeSync(fd, line);
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // The create mode already applied 0600 where the platform honors it.
+    }
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -774,8 +1019,6 @@ interface FileState {
   readonly path: string;
   /** A write failed for this destination: skip it without affecting others. */
   failed: boolean;
-  /** Permissions were tightened on the existing file after the first append. */
-  secured: boolean;
   /**
    * The file's size as last OBSERVED ON DISK, refreshed from disk before every
    * record. It is deliberately not "the bytes this process appended": other
@@ -828,7 +1071,7 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
     const path = singleFile ?? join(dir, logChannelFileName(channel));
     const existing = files.get(path);
     if (existing !== undefined) return existing;
-    const created: FileState = { path, bytes: 0, failed: false, secured: false };
+    const created: FileState = { path, bytes: 0, failed: false };
     files.set(path, created);
     return created;
   };
@@ -850,8 +1093,8 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
 
       if (!directoryReady) {
         try {
-          mkdirSync(dir, { recursive: true, mode: 0o700 });
-          try { chmodSync(dir, 0o700); } catch { /* Created with the private mode. */ }
+          if (singleFile === undefined) prepareLogDirectory(dir);
+          else prepareSingleFileDirectory(dir);
           directoryReady = true;
         } catch (error) {
           disabled = true;
@@ -859,6 +1102,7 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
           return;
         }
       }
+      assertSafeLogTarget(state.path);
       // MEASURE, DO NOT COUNT. The file is shared with every other process
       // writing this channel, so this process's own byte tally is only a lower
       // bound on its size: gating on it lets the file grow to (writers x the
@@ -919,11 +1163,7 @@ export function createFileSink(options?: FileSinkOptions): FileSink {
       }
 
       const line = JSON.stringify(record) + "\n";
-      appendFileSync(state.path, line, { mode: 0o600 });
-      if (!state.secured) {
-        state.secured = true;
-        try { chmodSync(state.path, 0o600); } catch { /* Private create already applied the mode. */ }
-      }
+      appendLogLine(state.path, line);
       // The next record re-measures from disk; keeping the local view current
       // only saves nothing, so it is not kept current. A record that landed in
       // another process's append between the stat and this one is therefore

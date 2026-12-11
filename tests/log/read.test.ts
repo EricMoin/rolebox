@@ -20,6 +20,7 @@ import {
   DEFAULT_FOLLOW_POLL_MS,
   DEFAULT_LOG_CHANNEL,
   DEFAULT_LOG_QUERY_LIMIT,
+  MAX_LOG_QUERY_LIMIT,
   DEFAULT_LOG_ROLE,
   followLogRecords,
   listLogFiles,
@@ -877,5 +878,46 @@ describe("line-size rule uses UTF-8 bytes on both sides", () => {
     } finally {
       stop();
     }
+  });
+});
+
+
+describe("IT-08 bounded log queries", () => {
+  it("clamps an oversized limit to the hard maximum and reports truncation", () => {
+    const lines: string[] = [];
+    const total = MAX_LOG_QUERY_LIMIT + 50;
+    for (let index = 1; index <= total; index++) {
+      lines.push(JSON.stringify(rec(index, "many", "m" + index)));
+    }
+    writeFileSync(join(state.dir, "many.log"), lines.join("\n") + "\n");
+
+    const result = readLogRecords({ logDir: state.dir, limit: 1_000_000 });
+    expect(result.records).toHaveLength(MAX_LOG_QUERY_LIMIT);
+    expect(result.records[0]!.message).toBe("m1");
+    expect(result.records.at(-1)!.message).toBe("m" + MAX_LOG_QUERY_LIMIT);
+    expect(result.truncated).toBe(true);
+
+    const newest = readLogRecords({ logDir: state.dir, limit: 1_000_000, order: "desc" });
+    expect(newest.records).toHaveLength(MAX_LOG_QUERY_LIMIT);
+    expect(newest.records[0]!.message).toBe("m" + total);
+    expect(newest.truncated).toBe(true);
+  });
+
+  it("redacts URL credentials and embedded bearer tokens when reading old records", () => {
+    writeFileSync(join(state.dir, "legacy.log"), JSON.stringify(rec(1, "legacy", "see https://user:pass@example.com/?token=SECRET123", {
+      fields: {
+        url: "https://user:pass@example.com/path?access_token=SECRET123&q=keep",
+        text: "Authorization: Bearer SECRET123",
+      },
+    })) + "\n");
+    const result = readLogRecords({ logDir: state.dir });
+    expect(result.records).toHaveLength(1);
+    const record = result.records[0]!;
+    expect(record.message).not.toContain("user:pass");
+    expect(record.message).not.toContain("SECRET123");
+    expect(String(record.fields.url)).not.toContain("user");
+    expect(String(record.fields.url)).not.toContain("SECRET123");
+    expect(String(record.fields.url)).toContain("example.com/path");
+    expect(String(record.fields.text)).not.toContain("SECRET123");
   });
 });

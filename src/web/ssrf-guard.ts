@@ -178,6 +178,16 @@ function isInternalHostname(host: string): boolean {
   return false;
 }
 
+/** The URL without credentials, query or fragment, for log fields and messages. */
+function displayUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "[invalid url]";
+  }
+}
+
 /**
  * Validate a URL to protect against Server-Side Request Forgery (SSRF) attacks.
  *
@@ -237,7 +247,7 @@ export function validateUrl(url: string): Result<void, string> {
     return err(`IP address '${host}' is a private, loopback, or link-local address`);
   }
 
-  log.debug(`URL validated: ${trimmed}`);
+  log.debug("URL validated", { url: displayUrl(trimmed) });
   return ok();
 }
 

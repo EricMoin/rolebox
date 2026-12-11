@@ -2,6 +2,7 @@ import { TokenBucket, fetchWithRetry } from "./http-utils.ts";
 import { decodeText, readBodyCapped } from "./response-body.ts";
 import { isJinaErrorBody } from "./bot-detection.ts";
 import { WebRequestSecurityError } from "./ssrf-guard.ts";
+import { hasUrlCredentials } from "../log/redact.ts";
 
 /**
  * Shared Jina access: one anonymous rate-limit bucket for every tool and the
@@ -35,6 +36,14 @@ export type JinaReaderResult =
  * can terminate instead of falling back to another engine.
  */
 export async function fetchJinaReader(options: JinaReaderOptions): Promise<JinaReaderResult> {
+  // Never forward a credentialed target URL to the third-party reader.
+  if (hasUrlCredentials(options.targetUrl)) {
+    return {
+      ok: false,
+      kind: "request-failed",
+      message: "Jina Reader refused: target URL contains credentials",
+    };
+  }
   try {
     await acquireJinaSlot();
 

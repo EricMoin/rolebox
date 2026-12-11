@@ -41,6 +41,7 @@ import {
   DshRoleboxLogsWebRoute,
   DEFAULT_LOGS_ROUTE_LIMIT,
   LOGS_ROUTE_PARAMS,
+  MAX_LOGS_ROUTE_LIMIT,
   ROLEBOX_LOGS_ROUTE_PREFIX,
   parseLogsRouteQuery,
   type RoleboxLogsViewBody,
@@ -429,6 +430,20 @@ describe("DshRoleboxLogsWebRoute GET /rolebox/logs", () => {
     expect(view.truncated).toBe(true);
   });
 
+  it("clamps an unbounded ?limit to the hard ceiling and reports truncation", async () => {
+    const lines: string[] = [];
+    const total = MAX_LOGS_ROUTE_LIMIT + 25;
+    for (let index = 0; index < total; index++) {
+      lines.push(recordLine({ time: T0 + index, message: `record ${index}` }));
+    }
+    appendLines(fixtureDir, "graph-host", lines);
+
+    const view = await getView(makeRoute(), "?limit=1000000");
+    expect(view.records).toHaveLength(MAX_LOGS_ROUTE_LIMIT);
+    expect(view.truncated).toBe(true);
+    expect(view.records[0]!.message).toBe(`record ${total - MAX_LOGS_ROUTE_LIMIT}`);
+  });
+
   it("answers limit=0 with no records, never with a default window", async () => {
     appendLines(fixtureDir, "graph-host", SIX_RECORDS);
     const view = await getView(makeRoute(), "?limit=0");
@@ -662,6 +677,11 @@ describe("DshRoleboxLogsWebRoute parameter validation", () => {
       { logDir: "/tmp/fixture" },
     );
     expect(sourced).toEqual({ ok: true, query: { logDir: "/tmp/fixture", limit: 1 } });
+
+    // An oversized numeric limit is clamped to the hard ceiling.
+    const clamped = parseLogsRouteQuery(new URLSearchParams("limit=1000000"));
+    expect(clamped.ok).toBe(true);
+    if (clamped.ok) expect(clamped.query.limit).toBe(MAX_LOGS_ROUTE_LIMIT);
   });
 });
 
@@ -776,5 +796,24 @@ describe("DshRoleboxLogsWebRoute exposure", () => {
       flags: ["a", "b"],
       ok: true,
     });
+  });
+
+  it("redacts URL credentials and bearer tokens even from records already on disk", async () => {
+    appendLines(fixtureDir, "graph-host", [
+      recordLine({
+        time: T0,
+        message: "fetch https://user:pass@example.com/?access_token=SECRET123 failed",
+        fields: {
+          url: "https://user:pass@example.com/path?access_token=SECRET123&q=keep",
+          note: "Authorization: Bearer SECRET123",
+        },
+      }),
+    ]);
+    const result = await get(makeRoute());
+    expect(result.status).toBe(200);
+    expect(result.text).not.toContain("user:pass");
+    expect(result.text).not.toContain("SECRET123");
+    expect(result.text).toContain("example.com/path");
+    expect(result.text.toLowerCase()).toContain("redacted");
   });
 });

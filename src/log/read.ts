@@ -75,6 +75,7 @@ import { basename, dirname, join } from "node:path";
 import { DEFAULT_LOG_CHANNEL } from "./logger.ts";
 import { DEFAULT_LOG_ROLE } from "./runtime.ts";
 import { DEFAULT_RETAIN, RETAIN_ENV, resolveLogDir, resolveLogFile } from "./sinks/file.ts";
+import { redactText } from "./redact.ts";
 import {
   LOG_LEVEL_RANK,
   isLogLevel,
@@ -89,6 +90,14 @@ import {
 
 /** How many records a query answers with when it does not name a `limit`. */
 export const DEFAULT_LOG_QUERY_LIMIT = 1000;
+
+/**
+ * Hard ceiling on a query's `limit`. A larger request is clamped to this value
+ * and reported through `truncated` instead of materialising the whole source.
+ * It sits above the default window so callers can ask for a larger bounded
+ * page, while still refusing unbounded pagination.
+ */
+export const MAX_LOG_QUERY_LIMIT = 4096;
 
 /** How often a follower polls when it does not name a `pollMs`. */
 export const DEFAULT_FOLLOW_POLL_MS = 250;
@@ -556,6 +565,25 @@ function normaliseTime(value: unknown): number {
   return 0;
 }
 
+/** URL-aware redaction of string field values (no key-name withholding on read). */
+function redactUrlFields(fields: LogFields): LogFields {
+  const redacted: Record<string, LogFieldValue> = {};
+  for (const key of Object.keys(fields)) {
+    const value = fields[key];
+    if (value === undefined) continue;
+    if (typeof value === "string") {
+      redacted[key] = redactText(value);
+    } else if (Array.isArray(value)) {
+      redacted[key] = typeof value[0] === "string"
+        ? (value as readonly string[]).map((entry) => redactText(entry))
+        : value;
+    } else {
+      redacted[key] = value;
+    }
+  }
+  return redacted;
+}
+
 /**
  * Turn one parsed JSON value into a record, or `undefined` when it is not one.
  * A value is a record when it is an object carrying at least one of `time`,
@@ -570,8 +598,8 @@ function normaliseRecord(value: unknown): LogRecord | undefined {
     time: normaliseTime(source.time),
     level: parseLogLevel(source.level, "info"),
     channel: nonBlank(source.channel) ?? DEFAULT_LOG_CHANNEL,
-    message: typeof source.message === "string" ? source.message : "",
-    fields: normaliseFields(source.fields),
+    message: redactText(typeof source.message === "string" ? source.message : ""),
+    fields: redactUrlFields(normaliseFields(source.fields)),
     scope: normaliseScope(source.scope),
     process: normaliseProcess(source.process),
   };
@@ -785,9 +813,11 @@ function queryPaths(query: LogQuery): string[] {
   return scanLogFiles(query).map((file) => file.path);
 }
 
-/** The effective limit: a finite non-negative `limit`, else the default. */
+/** The effective limit: a finite non-negative `limit` clamped to the ceiling. */
 function resolveLimit(limit: number | undefined): number {
-  if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) return Math.floor(limit);
+  if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) {
+    return Math.min(MAX_LOG_QUERY_LIMIT, Math.floor(limit));
+  }
   return DEFAULT_LOG_QUERY_LIMIT;
 }
 

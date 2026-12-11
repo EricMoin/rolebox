@@ -97,7 +97,7 @@
 // once, through the reader's own {@link resolveLogSource}, and never a guess
 // (Stage 3a's lesson: the printed location must be the read location).
 
-import { DEFAULT_LOG_QUERY_LIMIT, readLogRecordsInternal, readLogRecordsRangeInternal, resolveLogSource, type LogQuery, type LogSource } from "./read.ts";
+import { DEFAULT_LOG_QUERY_LIMIT, MAX_LOG_QUERY_LIMIT, readLogRecordsInternal, readLogRecordsRangeInternal, resolveLogSource, type LogQuery, type LogSource } from "./read.ts";
 import type { LogRecord } from "./types.ts";
 
 /**
@@ -106,6 +106,9 @@ import type { LogRecord } from "./types.ts";
  * from the query API to the view API does not silently change its window.
  */
 export const DEFAULT_LOG_VIEW_LIMIT = DEFAULT_LOG_QUERY_LIMIT;
+
+/** Hard ceiling on a view's `limit`, matching the read layer's limit. */
+export const MAX_LOG_VIEW_LIMIT = MAX_LOG_QUERY_LIMIT;
 
 /** The separator between a cursor's timestamp and its occurrence count. */
 const CURSOR_SEPARATOR = "~";
@@ -286,9 +289,11 @@ function isDescending(query: LogViewQuery): boolean {
   return query.order === "desc";
 }
 
-/** The effective window: a finite non-negative `limit`, else the view default. */
+/** The effective window: a finite non-negative `limit`, clamped to the ceiling. */
 function resolveWindowLimit(limit: number | undefined): number {
-  if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) return Math.floor(limit);
+  if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) {
+    return Math.min(MAX_LOG_VIEW_LIMIT, Math.floor(limit));
+  }
   return DEFAULT_LOG_VIEW_LIMIT;
 }
 

@@ -1220,3 +1220,62 @@ describe("retry helpers treat security refusals as terminal", () => {
     expect(response.status).toBe(0);
   });
 });
+
+describe("IT-04 cross-origin credential headers", () => {
+  it("strips caller-supplied credential header spellings across origins and keeps non-credentials", async () => {
+    publicResolver();
+    const seen: RequestInit[] = [];
+    globalThis.fetch = fetchDouble((input, init = {}) => {
+      seen.push({
+        ...init,
+        headers: init.headers instanceof Headers
+          ? Object.fromEntries(init.headers.entries())
+          : { ...(init.headers as Record<string, string> | undefined) },
+      });
+      const url = String(input);
+      if (url.includes("origin.example.test/start")) return Promise.resolve(redirect("/same"));
+      if (url.includes("origin.example.test/same")) return Promise.resolve(redirect("https://other.example.test/final"));
+      return Promise.resolve(new Response("ok", { status: 200 }));
+    });
+
+    const headers = {
+      Authorization: "Bearer s3cret",
+      "proxy-authorization": "Basic abc",
+      Cookie: "session=1",
+      "X-API-Key": "api-key-secret",
+      "api-key": "api-key-secret-2",
+      "x-auth-token": "auth-token-secret",
+      "private-token": "private-token-secret",
+      "x-amz-security-token": "amz-secret",
+      "x-goog-api-key": "goog-secret",
+      "custom-bearer": "bearer-secret",
+      "X-Trace": "keep-me",
+    };
+    await fetchWithTimeout("https://origin.example.test/start", { headers }, 5000);
+
+    expect(seen).toHaveLength(3);
+    // Same-origin hop keeps every credential.
+    expect(headerValue(seen[1]!, "x-api-key")).toBe("api-key-secret");
+    expect(headerValue(seen[1]!, "authorization")).toBe("Bearer s3cret");
+    // Cross-origin hop strips all credential-shaped names and keeps X-Trace.
+    const final = seen[2]!;
+    for (const name of [
+      "authorization",
+      "proxy-authorization",
+      "cookie",
+      "x-api-key",
+      "api-key",
+      "x-auth-token",
+      "private-token",
+      "x-amz-security-token",
+      "x-goog-api-key",
+      "custom-bearer",
+    ]) {
+      expect(hasHeader(final, name), `${name} must be dropped cross-origin`).toBe(false);
+    }
+    expect(headerValue(final, "x-trace")).toBe("keep-me");
+    // Caller's object is untouched.
+    expect(headers.Authorization).toBe("Bearer s3cret");
+    expect(headers["X-API-Key"]).toBe("api-key-secret");
+  });
+});

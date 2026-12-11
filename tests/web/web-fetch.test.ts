@@ -895,3 +895,84 @@ describe("web-fetch output budget", () => {
     expect(cancelled).toBe(true);
   }, 30_000);
 });
+
+// -----------------------------------------------------------------------
+// IT-04 / IT-15: cross-origin credentials and Jina disclosure
+// -----------------------------------------------------------------------
+
+describe("web-fetch credential boundaries", () => {
+  it("does not forward caller credential headers across a cross-origin redirect", async () => {
+    publicDns();
+    const seen: RequestInit[] = [];
+    globalThis.fetch = fetchDouble((input, init = {}) => {
+      seen.push({
+        ...init,
+        headers: init.headers instanceof Headers
+          ? Object.fromEntries(init.headers.entries())
+          : { ...(init.headers as Record<string, string> | undefined) },
+      });
+      const url = String(input);
+      if (url.includes("origin.example.test/start")) {
+        return Promise.resolve(new Response(null, {
+          status: 302,
+          headers: { location: "https://other.example.test/final" },
+        }));
+      }
+      return Promise.resolve(mockResponse("<html><body><p>final page</p></body></html>", 200, "text/html"));
+    });
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://origin.example.test/start",
+      headers: {
+        "x-api-key": "API-SECRET",
+        "x-auth-token": "AUTH-SECRET",
+        Authorization: "Bearer BEARER-SECRET",
+        "X-Trace": "keep",
+      },
+    }), ctx());
+
+    expect(typeof result).not.toBe("string");
+    expect(seen).toHaveLength(2);
+    const finalHeaders = seen[1]!.headers as Record<string, string>;
+    for (const [key, value] of Object.entries(finalHeaders)) {
+      expect(value).not.toContain("SECRET");
+      if (key.toLowerCase() === "x-trace") expect(value).toBe("keep");
+    }
+    expect(Object.keys(finalHeaders).some((key) => key.toLowerCase() === "x-api-key")).toBe(false);
+  });
+
+  it("never forwards a credential-bearing URL to r.jina.ai from web_fetch", async () => {
+    publicDns();
+    const requested: string[] = [];
+    globalThis.fetch = fetchDouble((input) => {
+      const url = String(input);
+      requested.push(url);
+      return Promise.resolve(new Response("local content", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      }));
+    });
+
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const tool = createWebFetchTool();
+    const result = await tool.execute(toolArgs(tool.args, {
+      url: "https://user:pass@example.com/page?access_token=SECRET123",
+      engine: "jina",
+      format: "raw",
+    }), ctx());
+
+    expect(typeof result).not.toBe("string");
+    expect(requested.some((url) => url.includes("r.jina.ai"))).toBe(false);
+    expect(requested.some((url) => url.startsWith("https://user:pass@example.com/page"))).toBe(true);
+  });
+
+  it("discloses Jina third-party forwarding in the tool description", async () => {
+    const { createWebFetchTool } = await import("../../src/web/web-fetch.ts");
+    const description = createWebFetchTool().description;
+    expect(description).toContain("r.jina.ai");
+    expect(description).toMatch(/third-party/i);
+    expect(description).toMatch(/credentials/i);
+  });
+});

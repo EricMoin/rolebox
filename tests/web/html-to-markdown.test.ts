@@ -233,3 +233,29 @@ describe("convertHtmlToMarkdown byte limits (M8)", () => {
     expect(result).not.toContain("truncated");
   });
 });
+
+describe("IT-10 bounded HTML parsing", () => {
+  it("truncates the source HTML to the input cap before parsing", async () => {
+    const { convertHtmlToMarkdown, MAX_HTML_INPUT_BYTES } = await import("../../src/web/html-to-markdown.ts");
+    // A valid head/body with an oversized comment, then the meaningful tail.
+    // Parsing the whole document would find <main>; pre-parse truncation means
+    // the tail beyond the byte cap is never parsed at all.
+    const hugeComment = `<!--${"A".repeat(MAX_HTML_INPUT_BYTES + 4096)}-->`;
+    const html = `<html><body><p>HEADMARKER</p>${hugeComment}<main><p>TAILMARKER</p></main></body></html>`;
+    const result = convertHtmlToMarkdown(html);
+    expect(result).toContain("HEADMARKER");
+    expect(result).not.toContain("TAILMARKER");
+    expect(Buffer.byteLength(result, "utf8")).toBeLessThanOrEqual(30 * 1024);
+  });
+
+  it("caps HTML bytes without splitting a multi-byte character", async () => {
+    const { capHtmlToBytes } = await import("../../src/web/html-to-markdown.ts");
+    const text = "a".repeat(3) + "中文😀";
+    const capped = capHtmlToBytes(text, 4);
+    expect(capped).toBe("aaa");
+    expect(capped.includes("\uFFFD")).toBe(false);
+    const second = capHtmlToBytes(text, 7);
+    expect(second).toBe("aaa中");
+    expect(() => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(second))).not.toThrow();
+  });
+});

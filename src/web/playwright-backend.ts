@@ -1,6 +1,12 @@
 import { createSubLogger } from "../logger.ts";
-import { BROWSER_USER_AGENT, buildBrowserHeaders } from "./http-utils.ts";
-import { convertHtmlToMarkdown } from "./html-to-markdown.ts";
+import { BROWSER_USER_AGENT, buildBrowserHeaders, safeUrlForDisplay } from "./http-utils.ts";
+import { capHtmlToBytes, convertHtmlToMarkdown, MAX_BROWSER_CONTENT_BYTES } from "./html-to-markdown.ts";
+import { WebRequestSecurityError, validateResolvedUrl } from "./ssrf-guard.ts";
+import {
+  installBrowserRequestGuard,
+  type BrowserRequestGuard,
+  type BrowserRouteLike,
+} from "./browser-request-guard.ts";
 
 const log = createSubLogger("web:playwright");
 
@@ -27,6 +33,7 @@ interface PlaywrightPageLike {
 
 interface PlaywrightContextLike {
   newPage(): Promise<PlaywrightPageLike>;
+  route(url: string, handler: (route: BrowserRouteLike) => Promise<void> | void): Promise<unknown> | unknown;
   close(): Promise<void>;
 }
 
@@ -113,7 +120,23 @@ export async function fetchWithPlaywright(
   options?: { selector?: string; timeout?: number },
 ): Promise<string | null> {
   return runBrowserExclusive(async () => {
+    let guard: BrowserRequestGuard | null = null;
+    const securityErrorFromGuard = (): WebRequestSecurityError | null => {
+      const violation = guard?.violation();
+      if (violation === null || violation === undefined) return null;
+      return new WebRequestSecurityError(
+        "blocked-url",
+        `browser navigation to ${safeUrlForDisplay(violation.url)} blocked: ${violation.reason}`,
+      );
+    };
     try {
+      // Defense in depth: callers validate too, but a direct backend call must
+      // never start a browser for a blocked target.
+      const initialCheck = await validateResolvedUrl(url);
+      if (!initialCheck.ok) {
+        throw new WebRequestSecurityError("blocked-url", `browser fetch blocked: ${initialCheck.error}`);
+      }
+
       // The one assertion at this boundary: the ambient declarations for this
       // optional peer dependency are too narrow, so the import result is
       // narrowed to the contract used below.
@@ -143,6 +166,9 @@ export async function fetchWithPlaywright(
         });
 
         try {
+          // Intercept every request/redirect before any page exists, so a 302
+          // to a loopback/private target is aborted before it can be read.
+          guard = await installBrowserRequestGuard(context);
           const page = await context.newPage();
           try {
             await page.addInitScript(HIDE_WEBDRIVER_SCRIPT);
@@ -151,6 +177,8 @@ export async function fetchWithPlaywright(
               waitUntil: "domcontentloaded",
               timeout: options?.timeout ?? 30000,
             });
+            const navigationViolation = securityErrorFromGuard();
+            if (navigationViolation !== null) throw navigationViolation;
 
             try {
               await page.waitForLoadState("networkidle", { timeout: NETWORK_IDLE_TIMEOUT_MS });
@@ -161,6 +189,8 @@ export async function fetchWithPlaywright(
                 error: error instanceof Error ? error.message : String(error),
               });
             }
+            const requestViolation = securityErrorFromGuard();
+            if (requestViolation !== null) throw requestViolation;
 
             let html: string;
             if (options?.selector) {
@@ -170,7 +200,8 @@ export async function fetchWithPlaywright(
               html = await page.content();
             }
 
-            const markdown = convertHtmlToMarkdown(html, url);
+            const boundedHtml = capHtmlToBytes(html, MAX_BROWSER_CONTENT_BYTES);
+            const markdown = convertHtmlToMarkdown(boundedHtml, url);
             log.info("Playwright fetch succeeded", { url, bytes: Buffer.byteLength(markdown) });
             return markdown;
           } finally {
@@ -183,6 +214,9 @@ export async function fetchWithPlaywright(
         await closeQuietly(() => browser.close(), "browser", url);
       }
     } catch (error) {
+      if (error instanceof WebRequestSecurityError) throw error;
+      const guardError = securityErrorFromGuard();
+      if (guardError !== null) throw guardError;
       log.warn("Playwright fetch failed", {
         url,
         error: error instanceof Error ? error.message : String(error),

@@ -60,10 +60,12 @@
  *   |           | HAS SEEN and the walk continues forward from it — see the cursor  |
  *   |           | contract in src/log/view.ts.                                      |
  *   | `limit`   | Whole number of records, `0`+ (default: the view's own            |
- *   |           | `DEFAULT_LOG_VIEW_LIMIT` = 1000). The window can hold MORE than   |
- *   |           | `limit` records when a burst shares its edge millisecond — group   |
- *   |           | completion is what keeps the cursor exact; the real size is in    |
- *   |           | `records`.                                                        |
+ *   |           | `DEFAULT_LOG_VIEW_LIMIT` = 1000). Values above the hard ceiling   |
+ *   |           | `MAX_LOG_QUERY_LIMIT` (4096) are clamped to it and reflected in   |
+ *   |           | `truncated`; unbounded pagination is refused. The window can hold |
+ *   |           | MORE than `limit` records when a burst shares its edge            |
+ *   |           | millisecond — group completion is what keeps the cursor exact;    |
+ *   |           | the real size is in `records`.                                    |
  *   | `level`   | LOWEST level to keep (`warn` keeps warn/error/fatal), case-        |
  *   |           | insensitive; one of debug, info, warn, error, fatal. Same          |
  *   |           | semantics as the CLI's `--level`.                                 |
@@ -129,7 +131,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createSubLogger, formatError } from "../../../../../logger.ts";
-import { DEFAULT_LOG_VIEW_LIMIT, readLogView } from "../../../../../log/index.ts";
+import { DEFAULT_LOG_VIEW_LIMIT, MAX_LOG_QUERY_LIMIT, readLogView } from "../../../../../log/index.ts";
 import type { LogRecord, LogSource, LogViewQuery } from "../../../../../log/index.ts";
 import { isLogLevel, LOG_LEVELS, type LogLevel } from "../../../../../log/types.ts";
 import {
@@ -382,7 +384,14 @@ export function parseLogsRouteQuery(
         error: `limit must be a whole number of records, 0 or more (got "${limitText}")`,
       };
     }
-    limit = Number(limitText);
+    const requested = Number(limitText);
+    if (!Number.isFinite(requested)) {
+      return {
+        ok: false,
+        error: `limit is too large (maximum ${MAX_LOG_QUERY_LIMIT})`,
+      };
+    }
+    limit = Math.min(Math.floor(requested), MAX_LOG_QUERY_LIMIT);
   }
 
   let minLevel: LogLevel | undefined;
@@ -447,3 +456,6 @@ export function parseLogsRouteQuery(
  * deliberately the SAME constant the view layer uses.
  */
 export const DEFAULT_LOGS_ROUTE_LIMIT = DEFAULT_LOG_VIEW_LIMIT;
+
+/** Hard ceiling the route applies to `?limit=`; larger values are clamped. */
+export const MAX_LOGS_ROUTE_LIMIT = MAX_LOG_QUERY_LIMIT;

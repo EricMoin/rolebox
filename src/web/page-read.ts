@@ -11,6 +11,7 @@ import { fetchJinaReader } from "./jina.ts";
 import { truncateByBytes } from "./text-truncate.ts";
 import { fetchWithPlaywright } from "./playwright-backend.ts";
 import { fetchWithCrawlee } from "./crawlee-backend.ts";
+import { hasUrlCredentials } from "../log/redact.ts";
 
 const log = createSubLogger("web:read");
 
@@ -31,13 +32,17 @@ interface BlockContext {
 /**
  * Factory function to create the web_read tool.
  * Reads a URL and converts it to clean LLM-friendly Markdown.
- * Primary backend: Jina Reader (no API key needed).
- * Fallback: Local fetch + Cheerio + Turndown.
+ * Primary backend: local fetch (static or browser) with Cheerio/Turndown.
+ * Fallback: Jina Reader (r.jina.ai) for credential-free URLs only.
  */
 export function createPageReadTool() {
   return defineTool({
     description:
       "Fetch a URL and convert its content to clean, LLM-friendly Markdown. " +
+      "Reads locally first (static fetch; 'browser' renders JS-heavy pages with a local browser). " +
+      "If local reading fails and the URL carries no credentials, falls back to Jina Reader " +
+      "(r.jina.ai), which forwards the target URL to that third-party service; URLs containing " +
+      "userinfo or credential query parameters are never sent to Jina. " +
       "No API key required. Supports JS-rendered pages via 'browser' engine. " +
       "Use CSS selectors to extract specific content sections. " +
       "For simple page/article reads to clean markdown. For multi-format, multi-engine, or API fetching with custom headers, use web_fetch instead.",
@@ -71,39 +76,46 @@ export function createPageReadTool() {
       }
 
       try {
-        // Try Jina Reader first
-        const jinaResult = await tryJinaReader(url, selector, engine);
-        if (jinaResult) return jinaResult;
-        // Browser fallback: try Playwright/Crawlee when JS rendering is needed
-        // or when Jina failed and a browser engine is requested
-        const caps = await detectBrowserCapabilities();
-        const needsBrowser = engine === "browser";
+        // The Jina fallback is only allowed for URLs that carry no credentials;
+        // a credential-bearing URL is read locally and never sent to a third party.
+        const jinaAllowed = !hasUrlCredentials(url);
+        const block: BlockContext = { reason: null };
 
-        if (needsBrowser && caps.crawlee) {
-          log.info("Jina failed, falling back to Crawlee PlaywrightCrawler", { url });
-          const crawleeResult = await fetchWithCrawlee(url, selector);
-          if (crawleeResult) return crawleeResult;
-        } else if (needsBrowser && caps.playwright) {
-          log.info("Jina failed, falling back to raw Playwright", { url });
-          const pwResult = await fetchWithPlaywright(url, { selector });
-          if (pwResult) return pwResult;
+        // Browser engine: try the local browser renderers first.
+        if (engine === "browser") {
+          const caps = await detectBrowserCapabilities();
+          if (caps.crawlee) {
+            log.info("Trying Crawlee PlaywrightCrawler", { url });
+            const crawleeResult = await fetchWithCrawlee(url, selector);
+            if (crawleeResult) return crawleeResult;
+          } else if (caps.playwright) {
+            log.info("Trying raw Playwright", { url });
+            const pwResult = await fetchWithPlaywright(url, { selector });
+            if (pwResult) return pwResult;
+          }
+
+          log.info("Browser backends exhausted, falling back to local fetch", { url });
+          const localBrowserResult = await tryLocalFetch(url, block);
+          if (localBrowserResult) return localBrowserResult;
+
+          if (jinaAllowed) {
+            const jinaResult = await tryJinaReader(url, selector, engine);
+            if (jinaResult) return jinaResult;
+          }
+          return failedReadError(url, block, jinaAllowed);
         }
 
-        // Final fallback: local fetch + Turndown
-        log.info("All browser backends exhausted, falling back to local fetch", { url });
-        const block: BlockContext = { reason: null };
+        // Default engine: read locally first. Only when that fails do we
+        // degrade to Jina Reader (and only for credential-free URLs).
         const localResult = await tryLocalFetch(url, block);
         if (localResult) return localResult;
 
-        // All failed
-        if (block.reason !== null) {
-          return formatError(
-            url,
-            `All sources failed. The site appears to be blocking automated access (${block.reason}). ` +
-              'Try engine: "browser" to render the page with a real browser, or retry later.',
-          );
+        if (jinaAllowed) {
+          const jinaResult = await tryJinaReader(url, selector, engine);
+          if (jinaResult) return jinaResult;
         }
-        return formatError(url, "All sources failed. The URL may be inaccessible or blocking automated access.");
+
+        return failedReadError(url, block, jinaAllowed);
       } catch (error) {
         if (error instanceof WebRequestSecurityError) {
           log.warn("Request blocked during read", { url, reason: error.message });
@@ -113,6 +125,22 @@ export function createPageReadTool() {
       }
     },
   });
+}
+
+function failedReadError(url: string, block: BlockContext, jinaAllowed: boolean): string {
+  const jinaNote = jinaAllowed ? "" : " Jina Reader was skipped because the URL contains credentials.";
+  if (block.reason !== null) {
+    return formatError(
+      url,
+      `All sources failed. The site appears to be blocking automated access (${block.reason}). ` +
+        'Try engine: "browser" to render the page with a real browser, or retry later.' +
+        jinaNote,
+    );
+  }
+  return formatError(
+    url,
+    "All sources failed. The URL may be inaccessible or blocking automated access." + jinaNote,
+  );
 }
 
 async function tryJinaReader(

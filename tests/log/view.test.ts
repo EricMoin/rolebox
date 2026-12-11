@@ -25,6 +25,7 @@ import { join } from "node:path";
 import {
   DEFAULT_LOG_QUERY_LIMIT,
   DEFAULT_LOG_VIEW_LIMIT,
+  MAX_LOG_VIEW_LIMIT,
   listLogFiles,
   readLogRecords,
   readLogView,
@@ -875,5 +876,39 @@ describe("readLogView bounded reads", () => {
     const next = readLogView({ logDir: state.dir, cursor: first.cursor, limit: 2 });
     expect(next.records).toEqual([]);
     expect(next.cursor).toBe(first.cursor);
+  });
+});
+
+
+describe("IT-08 bounded log view windows", () => {
+  it("clamps an oversized limit instead of materialising the whole source", () => {
+    const total = MAX_LOG_VIEW_LIMIT + 50;
+    const records = Array.from({ length: total }, (_, index) => rec(index + 1, "bulk", `bulk-${index + 1}`));
+    writeThroughSink(records);
+
+    const huge = readLogView({ logDir: state.dir, limit: 1_000_000 });
+    expect(huge.records).toHaveLength(MAX_LOG_VIEW_LIMIT);
+    expect(huge.records[0]!.message).toBe(`bulk-${total - MAX_LOG_VIEW_LIMIT + 1}`);
+    expect(huge.truncated).toBe(true);
+
+    const oldest = readLogView({ logDir: state.dir, limit: 1_000_000, order: "desc" });
+    expect(oldest.records).toHaveLength(MAX_LOG_VIEW_LIMIT);
+    expect(oldest.truncated).toBe(true);
+  });
+
+  it("clamps the cursor-walk window too", () => {
+    const total = MAX_LOG_VIEW_LIMIT + 10;
+    const records = Array.from({ length: total }, (_, index) => rec(index + 1, "walk", `w-${index + 1}`));
+    writeThroughSink(records);
+    // Seed a cursor by reading one record, then start over just before everything.
+    const first = readLogView({ logDir: state.dir, limit: 1 });
+    expect(first.truncated).toBe(true);
+    const huge = readLogView({
+      logDir: state.dir,
+      limit: 1_000_000,
+      cursor: "000000000000000.000~0",
+    });
+    expect(huge.records).toHaveLength(MAX_LOG_VIEW_LIMIT);
+    expect(huge.truncated).toBe(true);
   });
 });

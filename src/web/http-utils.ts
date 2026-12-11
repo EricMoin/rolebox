@@ -428,15 +428,64 @@ function backoffDelayMs(attempt: number, baseDelayMs: number): number {
 /** Longest redirect chain accepted by the secure fetch primitive. */
 export const MAX_WEB_REDIRECTS = 5;
 
-/** Headers that authenticate a request: dropped on a cross-origin redirect hop. */
-const WEB_CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "cookie"];
+/** Headers always treated as credentials on a cross-origin redirect hop. */
+const WEB_CREDENTIAL_HEADERS: readonly string[] = [
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+];
+
+/**
+ * Credential terms matched against the normalized header name on a cross-origin
+ * redirect hop: covers caller extensions such as `x-api-key`, `api-key`,
+ * `x-auth-token`, `private-token`, `x-amz-security-token` and custom bearer
+ * headers, not just the three standard ones.
+ */
+const WEB_CREDENTIAL_HEADER_TERMS: readonly string[] = [
+  "authorization",
+  "token",
+  "apikey",
+  "accesskey",
+  "privatekey",
+  "auth",
+  "secret",
+  "credential",
+  "password",
+  "passwd",
+  "bearer",
+  "cookie",
+  "signature",
+  "private",
+];
+
+/**
+ * True when an HTTP header name names a credential that must not follow a
+ * cross-origin redirect. Matching is on the lowercased name with separators
+ * removed, so `x-api-key` and `X_API_KEY` normalize to the same comparison form.
+ */
+export function isCredentialHeaderName(name: string): boolean {
+  if (typeof name !== "string") return false;
+  const lowered = name.trim().toLowerCase();
+  if (WEB_CREDENTIAL_HEADERS.includes(lowered)) return true;
+  const normalized = lowered.replace(/[^a-z0-9]/g, "");
+  if (normalized.length === 0) return false;
+  return WEB_CREDENTIAL_HEADER_TERMS.some((term) => normalized.includes(term));
+}
+
+/** Drop every credential-shaped header from a mutable header record. */
+function stripCredentialHeaders(headers: Record<string, string>): void {
+  for (const key of Object.keys(headers)) {
+    if (isCredentialHeaderName(key)) delete headers[key];
+  }
+}
 
 function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
-/** The URL without userinfo, for error messages. */
-function safeUrlForDisplay(url: string): string {
+/** The URL without userinfo, query or fragment, for messages and logs. */
+export function safeUrlForDisplay(url: string): string {
   try {
     const parsed = new URL(url);
     return `${parsed.origin}${parsed.pathname}`;
@@ -578,7 +627,7 @@ export async function fetchWithTimeout(
     }
 
     if (target.origin !== new URL(currentUrl).origin) {
-      for (const header of WEB_CREDENTIAL_HEADERS) deleteHeader(headers, header);
+      stripCredentialHeaders(headers);
     }
 
     currentUrl = nextUrl;
@@ -622,7 +671,7 @@ export async function fetchWithRetry(
       lastError = error instanceof Error ? error : new Error(String(error));
       if (attempt === maxRetries) break;
       const delay = backoffDelayMs(attempt, baseDelayMs);
-      log.debug(`Fetch failed for ${url}: ${lastError.message}, retrying in ${Math.round(delay)}ms (attempt ${attempt + 1})`);
+      log.debug(`Fetch failed for ${safeUrlForDisplay(url)}: ${lastError.message}, retrying in ${Math.round(delay)}ms (attempt ${attempt + 1})`);
       await sleep(delay);
       continue;
     }
@@ -630,7 +679,7 @@ export async function fetchWithRetry(
     if (response.ok) return response;
 
     const status = response.status;
-    const statusError = new Error(`HTTP ${status} ${response.statusText} for ${url}`);
+    const statusError = new Error(`HTTP ${status} ${response.statusText} for ${safeUrlForDisplay(url)}`);
 
     if (!isRetryableStatus(status)) {
       // Client errors other than 408/425/429 are not retried: repeating a
@@ -646,11 +695,11 @@ export async function fetchWithRetry(
       status === 429 || status === 503
         ? parseRetryAfter(response.headers.get("Retry-After"), exponentialFallback, MAX_RETRY_AFTER_MS)
         : exponentialFallback;
-    log.debug(`HTTP ${status} for ${url}, retrying in ${Math.round(waitMs)}ms (attempt ${attempt + 1})`);
+    log.debug(`HTTP ${status} for ${safeUrlForDisplay(url)}, retrying in ${Math.round(waitMs)}ms (attempt ${attempt + 1})`);
     await sleep(waitMs);
   }
 
-  throw lastError ?? new Error(`Failed to fetch ${url} after ${maxRetries} retries`);
+  throw lastError ?? new Error(`Failed to fetch ${safeUrlForDisplay(url)} after ${maxRetries} retries`);
 }
 
 /** Longest Retry-After a Cloudflare-style retry will honour automatically. */
@@ -689,7 +738,7 @@ export async function fetchWithCloudflareRetry(
     response = await fetchWithTimeout(url, requestOptions, timeoutMs);
   } catch (error) {
     if (error instanceof WebRequestSecurityError) throw error;
-    log.debug(`Fetch failed for ${url}: ${error instanceof Error ? error.message : String(error)}`);
+    log.debug(`Fetch failed for ${safeUrlForDisplay(url)}: ${error instanceof Error ? error.message : String(error)}`);
     return Response.error();
   }
 
@@ -699,13 +748,13 @@ export async function fetchWithCloudflareRetry(
   const waitMs = retryAfter === null ? null : parseRetryAfterValue(retryAfter);
   if (waitMs === null || waitMs > CLOUDFLARE_RETRY_AFTER_MAX_MS) return response;
 
-  log.debug(`HTTP ${response.status} for ${url}, retrying once in ${Math.round(waitMs)}ms`);
+  log.debug(`HTTP ${response.status} for ${safeUrlForDisplay(url)}, retrying once in ${Math.round(waitMs)}ms`);
   await sleep(waitMs);
   try {
     return await fetchWithTimeout(url, requestOptions, timeoutMs);
   } catch (error) {
     if (error instanceof WebRequestSecurityError) throw error;
-    log.debug(`Retry failed for ${url}: ${error instanceof Error ? error.message : String(error)}`);
+    log.debug(`Retry failed for ${safeUrlForDisplay(url)}: ${error instanceof Error ? error.message : String(error)}`);
     return response;
   }
 }

@@ -94,6 +94,7 @@ export { FILE_ENV, LOG_DIR_ENV, MAX_BYTES_ENV, RETAIN_ENV } from "./sinks/file.t
 export {
   DEFAULT_FOLLOW_POLL_MS,
   DEFAULT_LOG_QUERY_LIMIT,
+  MAX_LOG_QUERY_LIMIT,
   followLogRecords,
   listLogFiles,
   pruneLogs,
@@ -120,7 +121,7 @@ export { LOG_WATCH_DEBOUNCE_MS, watchLogSource } from "./watch.ts";
 export type { WatchLogSourceOptions } from "./watch.ts";
 
 // The pollable view: the read layer plus a cursor, for the live surfaces.
-export { DEFAULT_LOG_VIEW_LIMIT, readLogView } from "./view.ts";
+export { DEFAULT_LOG_VIEW_LIMIT, MAX_LOG_VIEW_LIMIT, readLogView } from "./view.ts";
 export type { LogViewQuery, LogViewResult } from "./view.ts";
 
 /** What configureLogging accepts. Every field is optional; the call merges. */

@@ -568,9 +568,12 @@ export function createWebFetchTool() {
       "Fetch a URL and convert its content to the requested format. " +
       "Supports multiple rendering engines: 'default' (static HTTP), " +
       "'browser' (Playwright/Crawlee JS rendering), 'jina' (Jina Reader " +
-      "optimized markdown), and 'reader' (Mozilla Readability article " +
-      "extraction). Output formats include 'markdown', 'text', 'html', " +
-      "'json', 'raw', and 'auto' (smart format selection). CSS selectors " +
+      "optimized markdown; forwards the target URL to third-party r.jina.ai and " +
+      "refuses target URLs containing credentials), and 'reader' (Mozilla " +
+      "Readability article extraction). Output formats include 'markdown', 'text', 'html', " +
+      "'json', 'raw', and 'auto' (smart format selection). Automatic fallbacks " +
+      "may also use Jina Reader, which forwards the target URL to third-party " +
+      "r.jina.ai; credential-bearing target URLs are never sent to Jina. CSS selectors " +
       "extract specific sections. SSRF-protected. Smart truncation at " +
       "paragraph boundaries. Optional metadata extraction. " +
       "Versatile HTTP client with format/engine selection. For simple article reading to markdown, consider the lighter web_read.",
@@ -590,11 +593,12 @@ export function createWebFetchTool() {
         .enum(["default", "browser", "jina", "reader"])
         .optional()
         .default("default")
-        .describe(
+          .describe(
           "Rendering engine. 'default' for static fetch. 'browser' for " +
             "JS-rendered pages (requires playwright/crawlee). 'jina' uses " +
-            "Jina Reader. 'reader' uses Mozilla Readability for article " +
-            "extraction.",
+            "Jina Reader (r.jina.ai), which receives the target URL; URLs " +
+            "containing credentials are refused for Jina. 'reader' uses " +
+            "Mozilla Readability for article extraction.",
         ),
       selector: z
         .string()

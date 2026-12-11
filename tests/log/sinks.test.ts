@@ -21,7 +21,7 @@ import { spawnProcess, type NodeSubprocess } from "../../scripts/node-process.ts
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 
 import { getConfigDir } from "../../src/cli/paths.ts";
@@ -871,6 +871,76 @@ describe("rotation breaker ownership", () => {
       expect(readdirSync(state.dir).filter((name) => name.includes(".rotate.lock"))).toEqual([]);
     } finally {
       sink.close();
+    }
+  });
+});
+
+
+describe("IT-09 file sink filesystem hardening", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = tempDir("rolebox-log-security-");
+  });
+
+  afterEach(() => {
+    removeDir(dir);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a symlinked log directory and writes nothing through it", () => {
+    const victim = join(dir, "victim");
+    mkdirSync(victim);
+    const link = join(dir, "linked-logs");
+    symlinkSync(victim, link, "dir");
+    const failures: FileSinkFailure[] = [];
+    const sink = createFileSink({ dir: link, onFailure: (failure) => failures.push(failure) });
+
+    expect(() => sink(makeRecord({ level: "warn", message: "secret", channel: "dispatch" }))).not.toThrow();
+    expect(sink.disabled).toBe(true);
+    expect(failures.map((failure) => failure.code)).toEqual(["log.file.write-failed"]);
+    expect(existsSync(join(victim, "dispatch.log"))).toBe(false);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a symlinked channel file and leaves the target untouched", () => {
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "ORIGINAL", "utf8");
+    const logDir = join(dir, "logs");
+    mkdirSync(logDir);
+    symlinkSync(victim, join(logDir, "dispatch.log"), "file");
+    const failures: FileSinkFailure[] = [];
+    const sink = createFileSink({ dir: logDir, onFailure: (failure) => failures.push(failure) });
+
+    expect(() => sink(makeRecord({ level: "warn", message: "LEAK", channel: "dispatch" }))).not.toThrow();
+    expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+    expect(failures.map((failure) => failure.code)).toEqual(["log.file.write-failed"]);
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a hard-linked channel file and leaves the target untouched", () => {
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "ORIGINAL", "utf8");
+    const logDir = join(dir, "logs-hardlink");
+    mkdirSync(logDir);
+    linkSync(victim, join(logDir, "dispatch.log"));
+    const failures: FileSinkFailure[] = [];
+    const sink = createFileSink({ dir: logDir, onFailure: (failure) => failures.push(failure) });
+
+    expect(() => sink(makeRecord({ level: "warn", message: "LEAK", channel: "dispatch" }))).not.toThrow();
+    expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
+    expect(failures.map((failure) => failure.code)).toEqual(["log.file.write-failed"]);
+  });
+
+  it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")("refuses a log directory not owned by the current user", () => {
+    const currentUid = (process.getuid as () => number)();
+    const spy = vi.spyOn(process, "getuid").mockReturnValue(currentUid + 1);
+    try {
+      const failures: FileSinkFailure[] = [];
+      const sink = createFileSink({ dir, onFailure: (failure) => failures.push(failure) });
+      expect(() => sink(makeRecord({ level: "warn", message: "nope", channel: "dispatch" }))).not.toThrow();
+      expect(sink.disabled).toBe(true);
+      expect(failures.map((failure) => failure.code)).toEqual(["log.file.write-failed"]);
+      expect(existsSync(join(dir, "dispatch.log"))).toBe(false);
+    } finally {
+      spy.mockRestore();
     }
   });
 });
