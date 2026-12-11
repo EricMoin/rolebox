@@ -14,8 +14,14 @@ and private rolebox graph targets have different scopes. See
 
 ## Direct dispatch settings
 
-The effective role-level YAML `dispatch:` settings are positive numbers. Time
-values are milliseconds; cost values are USD and may be fractional:
+The effective role-level YAML `dispatch:` settings must be finite positive YAML
+numbers (`typeof number`, `Number.isFinite`, `> 0`). Time values are
+milliseconds; cost values are USD and may be fractional. Booleans (`true`),
+quoted or numeric strings (`"300000"`), `.nan`, `.inf`/`Infinity`, `0` and
+negative values are warned about and omitted instead of being coerced. Exact
+`{env:VAR}` placeholders that resolve to a numeric string remain accepted for
+the documented environment interpolation; arbitrary numeric strings in role YAML
+do not.
 
 ```yaml
 dispatch:
@@ -44,7 +50,8 @@ The manager takes these settings from the selected effective primary role's
 | `ROLEBOX_DISPATCH_MAX_COST_PER_SESSION` | Per-session cost limit (USD); unlimited |
 | `ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS` | Budget sampling interval; 30000 |
 
-Invalid, empty and non-positive environment values are ignored. Environment
+Invalid, empty, non-finite (`Infinity`/`NaN`) and non-positive environment
+values are ignored. Environment
 values take precedence over role settings, which take precedence over defaults.
 Budget sampling reads each running session's cumulative token/cost usage and
 records only the delta since the previous sample (at most once per configured
@@ -71,6 +78,26 @@ only expose tasks dispatched by the calling session;
 foreign IDs report the same not-found result as unknown IDs. `task_budget` only
 reports the current tool-context session's own request budget; passing another
 session ID returns the same no-budget/not-found result as an unknown session.
+
+**HITL pause, approval, rejection and reopen semantics.** When a dispatched
+subagent session carries a human-in-the-loop signal (`need_approval`, `blocked`
+or `need_clarification`), the task transitions to `awaiting_approval`. That state
+is a non-terminal pause, not a failure: the parent gets one
+`[HITL APPROVAL REQUIRED]` reminder, and termination listeners remain registered
+without firing at the pause. Approving resolves the task to `completed`;
+rejecting resolves it to `error` with the reason; the single terminal listener
+notification fires only after that transition. Approve/reject clear the session's
+HITL signals so a later continuation does not re-pause on an old signal.
+Reopening/retrying a terminal task starts a fresh notification run: its final
+notification dedup entry is cleared, a stale outbox entry from the prior
+completion is dropped, and a subsequent completion sends a new
+`<system-reminder>`. Loop workers paused in `awaiting_approval` remain
+`awaiting_worker` across restarts and resume on the terminal transition.
+Monitoring/CLI dispatch summaries count `timeout` as `error` and
+`awaiting_approval` as `running`, matching snapshot health (`timeout` is ERROR,
+`awaiting_approval` is ACTIVE). Limitation: the HITL reminder text mentions
+`approve_task`/`reject_task`, but this build registers neither tool; approval and
+rejection currently occur through the host/programmatic `DispatchManager` path.
 
 ## Graph engine v3
 
@@ -127,7 +154,13 @@ accepted upstream results. Fan-in uses `join: { strategy: "all" }`, `any`, or
 `quorum` plus a positive `quorum` number. A loop group declares `id`, member
 `nodes`, positive `max_traversals`, `continuation_outcome` and `exit_outcome`.
 Continuation edges stay inside that group; the exit must reach a valid terminal
-path. Use explicit outcomes and bounded groups for revision cycles.
+path. Use explicit outcomes and bounded groups for revision cycles. The subgraph
+induced by a group's members with its `continuation_outcome` edges removed must
+be acyclic, otherwise compilation refuses the declaration with
+`loop-cycle-without-continuation`. Every cyclic SCC must also fall completely
+inside a single declared loop group (not merely the union of overlapping groups),
+otherwise compilation refuses with `cycle-not-in-loop-group`; overlapping groups
+that share the same continuation outcome and satisfy both rules still compile.
 
 Root `budget.max_executions` caps all authorized dispatches in a run, including
 loop iterations and new manual retries. Omission declares no ceiling; zero
@@ -171,6 +204,14 @@ Its attempt handoff identifies the assigned node, permitted outcomes and
 credential. Use that credential only with `graph_submit_outcome` for the
 assigned attempt. Stop once the host accepts the submission. If it rejects
 the outcome or evidence, use the reported reason to correct the submission.
+A rejection is not permanently final while no accepted event exists: after
+repairing an external condition (`artifact-reference`, `command-exit`, or
+`schema`), resubmitting the same content is re-validated and a later accepted
+decision supersedes the earlier rejection; once an accepted decision exists,
+identical resubmissions replay that receipt idempotently. A replayed rejection
+keeps the persisted rejected decision but renders `verdict: "replayed"` and
+includes a stable `replayed-decision` refusal diagnostic at `$.decision`; its
+fresh `requirements` are re-check evidence only, not a new commit.
 
 On DSH Standard and Workbench, the declaring session's preset supplies the
 scoped tool catalog (including when a delegating worker starts a child worker,
@@ -287,6 +328,13 @@ Graph execution supports two automatic delivery modes:
 - **ConversationService mode** (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are
   present): worker conversations launch directly via `ConversationService/CreateConversation`,
   poll `GetConversation` until `RUN_STATE_IDLE`, and settle outcomes with `graph_submit_outcome`.
+  These direct launches use the same single-use launch marker with a 30-minute
+  default TTL: the token stays valid until the child `SessionStart` consumes it
+  or the TTL expires (not cleared on successful creation), and is cleared only on
+  creation failure or adapter close while creation is in flight. The adapter
+  records the confirmed conversation id and graph binding immediately after
+  creation for restart reconciliation; expired or replayed markers still fail
+  closed.
 
 Only native tool presentation is supported; node token/cost ceilings are refused
 (execution-count budgets and `timeout_ms` are supported). Host-driven mode relies on
@@ -405,7 +453,10 @@ does not redispatch persisted graphs. Fatal transport failure terminates its app
 local close and connection loss leave an execution without a native terminal event
 unknown, without inventing failure, completion or interruption. Uncertain create
 claims are retained; credentials are not retained durably. Diagnose the recorded state before
-an explicit retry instead of declaring a duplicate graph to recover it.
+an explicit retry instead of declaring a duplicate graph to recover it. A
+run-wide retry re-executes the same persisted plan revision; a changed plan
+revision is refused with `plan-revision-mismatch`, and changing the plan requires
+declaring a new graph name.
 
 On DSH, a model response rejected as `MALFORMED_RESPONSE` specifically because
 `graph_submit_outcome` contains invalid JSON gets up to two submission repairs
@@ -446,9 +497,13 @@ make a failing declaration pass.
 
 Read the audit and results before claiming success. A `stopped` run cannot be
 fixed with node-scoped retry; inspect existing effects before an authorized
-run-wide retry creates a successor run. Do not delete graph state to bypass a
-storage error or reset a budget. A store backup must include its matching
-`graph-store.identity`, and restoration requires stopping every holder first.
+run-wide retry creates a successor run. A run-wide retry keeps the same persisted
+plan revision in the successor run; a re-execution request against a changed plan
+revision is refused with `plan-revision-mismatch` (`$.planRevision`) and writes
+nothing. Changing the plan requires declaring a new graph name. Do not delete
+graph state to bypass a storage error or reset a budget. A store backup must
+include its matching `graph-store.identity`, and restoration requires stopping
+every holder first.
 
 ## Role teams (DSH)
 
@@ -471,8 +526,13 @@ identities, status and turn budget; it does not echo the submitted goal or retur
 the event history. `team_send_event` returns the event ID, sequence, type, sender,
 resolved recipient, task ID (when applicable), timestamp and effective wake flag,
 without echoing the submitted content. Full goals and event/task bodies remain
-stored and delivered to peers; retrieve them with `team_status(team_id, after_seq?)`
-when needed. These receipts do not mean a peer has already finished or even
+stored and delivered to peers; retrieve them with
+`team_status(team_id, after_seq?, limit?, include_deleted?)` when needed. Event
+reads are paginated: default page size is 50 events after `after_seq`, and
+`limit` accepts 1–500. The single-team response includes `eventsTotal`,
+`remainingEvents`, `hasMore` and `nextAfterSeq`; pass `nextAfterSeq` as
+`after_seq` to read the next page. Reading does not acknowledge or discard
+pending events. These receipts do not mean a peer has already finished or even
 started its turn. Restart DSH with the updated build to use the new responses.
 
 `team_create` accepts `max_turns` (1–100, default 40); a team has at most eight

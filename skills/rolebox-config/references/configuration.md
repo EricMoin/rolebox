@@ -24,6 +24,26 @@ Leading/trailing whitespace in these home-directory environment variables is
 trimmed before use. Pi session reads resolve `<harness-home>/sessions`
 (so `$PI_CODING_AGENT_DIR/sessions` when set, otherwise `~/.pi/agent/sessions`).
 
+Pi also enforces these host-side limits:
+
+- `resources_discover` receives the deduplicated union of every registered
+  role/subagent skill directory. A role with two distinct skills exposes both
+  directories; a later skill registration never overwrites an earlier one.
+- `session_*` tools validate the model-controlled `session_id`: non-empty,
+  at most 255 characters, characters `[A-Za-z0-9._-]` only, and no `.`, `..`,
+  `..` substring, path separator or absolute path. Invalid ids behave as
+  session not found/empty in the session tools; sidecar and system-prompt path
+  helpers reject them, and every resolved path stays under
+  `<workspace>/.rolebox/pi-sessions`.
+- The Pi prompt no longer advertises withheld `loop_*` tools or `/stop-loop`;
+  orchestration is graph-only. `/stop-loop` stays registered but unadvertised.
+  Chat activation's JSONL restore fallback runs only for legacy role-less
+  events or explicit resume/restore signals (booleans `resume`/`restore`/
+  `isResume`/`isRestore`, or matching reason/trigger/source/signal values);
+  ordinary live assistant `message_start` events do not read the transcript.
+  Known limitation: the public-agent collaboration paragraph can still mention
+  `team_*` tools conditionally ("when available"), which Pi does not register.
+
 The workspace's `rolebox/`, when present, replaces `<harness-home>/rolebox/` as
 the role discovery root. It does not relocate global skills, functions or
 `role_config.yaml`. DSH plugin options `roleboxDir` and `skillsDir` can override
@@ -44,6 +64,15 @@ Separate CLI state from runtime role settings:
 `config.yaml` and preserves every other top-level key, including the global
 feature gates and the `copilot` block.
 
+Persistence guarantees for `config.yaml` and `rolebox.lock`: saves write a
+sibling unique temp file, `fsync`, atomically rename, preserve the existing file
+mode, and keep the previous document as `<file>.bak`. `addToLock` and
+`removeFromLock` serialize their whole read-modify-write across processes via an
+advisory `<file>.lock` (bounded wait and dead-PID/stale-lock breaking). Callers
+that separately load, modify and save (such as direct config edits) are not
+transactionally merged across processes. `loadLock` stays strict and does not
+silently auto-fallback to `.bak`.
+
 Rolebox config home: `$ROLEBOX_CONFIG_DIR`, then `$XDG_CONFIG_HOME/rolebox`, then
 `%APPDATA%/rolebox` on Windows or `~/.config/rolebox` on Unix/macOS.
 Data home: `$ROLEBOX_DATA_DIR`, then `$XDG_DATA_HOME/rolebox`, then
@@ -57,7 +86,11 @@ config only projects all count), at most 64 levels. The result is realpath
 normalized, so the same physical directory has the same state hash. A `.rolebox`
 found directly under the user's home directory, or the shared role-memory
 directory (`ROLEBOX_ROLE_MEMORY_DIR` or `~/.rolebox`), is not treated as a
-project root; the normalized start directory is returned instead.
+project root; the normalized start directory is returned instead. Dispatch
+checkpoints under `.rolebox/state/checkpoints/` have no automatic dispatch
+lifecycle writer today; `rolebox checkpoint list|clean` and monitor snapshots
+operate on programmatically or externally written checkpoint files (see
+[Runtime features](runtime.md#dispatch-checkpoints)).
 
 Cross-project role memories use `~/.rolebox/memory.db` by default.
 `ROLEBOX_ROLE_MEMORY_DIR` overrides the containing directory. Project memories
@@ -109,6 +142,18 @@ and publishes the whole role transactionally: a new target appears with one
 rename, an existing target is updated with backups and rollback, and a failure
 leaves no half-written role or staging directory.
 
+`rolebox init <name>` and `rolebox config <role>` validate their operand with
+the shared safe-path-segment rule before computing any target path: path
+separators, `..`, a leading dot, control characters, and Windows-invalid or
+reserved names are refused without creating or rewriting files. Valid simple
+relative names keep their previous semantics (`./<name>` for init,
+`<sync-root>/<role>` for config). Traversal to scaffold outside the current
+directory is not supported; there is no `--dir` escape hatch in this version.
+
+`rolebox memory delete <id>` prompts for interactive confirmation through Node
+`node:readline/promises` on a TTY; non-TTY runs still require `--yes`. No
+browser-global `prompt` is used.
+
 `rolebox config` writes only the top-level `model` scalar of each scanned
 `role.yaml` (root and file-based children). Simple block-style model lines are
 edited in place preserving the rest of the file and comments; unusual structures
@@ -123,9 +168,17 @@ changes nothing. Paths in messages are shown relative to the project directory.
 `install` and `update` share one verified-placement transaction: the archive is
 downloaded and integrity-checked in a temp tree, staged beside the destination,
 then swapped with rollback; integrity failures and placement failures are reported
-as verifying/installing phase failures. `update` also removes the previous installed
-version directory after the new copy and lock entry are in place (the cleanup is
-best-effort and reports a path it could not remove).
+as verifying/installing phase failures. Before the version swap, `update`
+best-effort reads the previous installed role's top-level `role.yaml` `model:`;
+after placing the new tree and before committing the lock, a differing valid model
+is re-applied and reported as `Carried over configured model <model> to
+<role>@<version>`. A failure while carrying the model over or writing the lock
+rolls back the new tree and restores the previous copy/model; a malformed previous
+`role.yaml` is skipped best-effort. `update` compares versions with semantic
+precedence including prerelease suffixes, an optional `v` prefix, and ignored
+build metadata. `update` also removes the previous installed version directory
+after the new copy and lock entry are in place (the cleanup is best-effort and
+reports a path it could not remove).
 
 When one role ID is installed from several registry sources, `sync` fails before
 changing any target and lists the colliding `registry:role` specs to uninstall;
@@ -253,6 +306,13 @@ otherwise the config home itself), or `~/.gemini` by default. Conversation listi
 native parent field, so `parentID` on rolebox-created conversations is retained in the local
 adapter index and surfaced by `children()` while the host cannot group them itself.
 `session_fork`, `session_diff`, and worker abort are not exposed by `ConversationService`.
+ConversationService worker launches through `CreateConversation` use the same
+single-use launch marker with a 30-minute default TTL: the token remains valid
+until the child `SessionStart` consumes it or the TTL expires (it is not cleared
+when creation succeeds) and is cleared only on creation failure or adapter close
+while creation is in flight. Immediately after creation the adapter records the
+confirmed conversation id and any graph binding for restart reconciliation;
+expired or replayed markers still fail closed.
 Across hosts, `session_read` reads the complete transcript and applies `offset`
 then `limit` in chronological order (oldest first), so `limit: 10, offset: 5`
 starts at the sixth message and returns up to ten messages. The lower-level
@@ -334,10 +394,18 @@ with `rolebox sync codex` and `codex plugin add rolebox@rolebox`, then restart C
 to load the environment whitelist and new entry instructions.
 
 The runtime registers 30 base tools, including six `session_*` and six `graph_*`
-tools; gated desktop/browser families add up to 35. Per-call thread identity binds
-native role policy and graph submissions. Project `defaultRole` does not select a
-native agent or replace the current conversation's prompt. Codex native UI hooks,
-hot reload and an in-session role switcher are not installed by this integration.
+tools; the gated desktop (14) and browser (24) families add 38 for 68 total when
+both are enabled. Per-call thread identity binds native role policy and graph
+submissions. Project `defaultRole` does not select a native agent or replace the
+current conversation's prompt. Codex native UI hooks, hot reload and an in-session
+role switcher are not installed by this integration.
+
+`session_fork` with a completed turn or final-message fork point sends
+`thread/fork` with `excludeTurns: false` and `lastTurnId` (copying turns up to the
+fork point); without a `message_id` it sends `excludeTurns: true` and omits
+`lastTurnId` (turn-less fork). This request shape was inferred from the external
+Codex protocol description and has not been verified against a live Codex
+app-server/schema in this environment.
 
 #### Desktop launch adapter (experimental)
 
@@ -619,6 +687,13 @@ namespace allow-list to keep them, or use `["*", "!lsp"]` to exclude the family.
 See [LSP runtime setup](runtime.md#lsp) for server installation, session workspace
 scope and verification calls.
 
+DSH does not install rolebox host hooks: the DSH entry does not compose the
+shared hook pipeline, so `hooks.custom`, `hooks.builtin` and `hooks.recovery`
+declarations have no effect on DSH (see [Runtime features](runtime.md#hooks-and-recovery)).
+Role prompts/context reach DSH sessions through the host `systemPrompt`
+registry, tool policy through the DSH role-tool guard/discovery adapters, and
+memory recall/workflow through the DSH entry's own providers.
+
 ### Rolebox Workbench in DSH Web
 
 Install or update the rolebox bundle in the Web profile, then restart DSH.
@@ -710,7 +785,11 @@ For a targeted edit to local text, use `hashline_read` and pass its version and
 `LINE#HASH` anchors to `hashline_edit`. Read again after a version conflict.
 Hashline accesses files directly on the host. Use DSH's native file tools for
 images, remote filesystems and workspaces that require its sandbox or file
-observation policy.
+observation policy. Writes through `hashline_edit` (and the shared LSP edit
+atomic writer) preserve the target file's existing permission bits (for example
+`0600` privacy and `0755` execute bits) by applying the target mode to the sibling
+temp file before the atomic rename; newly created files receive the process's
+default umask mode.
 
 ## Model aliases
 
@@ -840,6 +919,24 @@ to the Rolebox Conversation tab for monitoring. No additional role fields are
 required. Restart DSH and refresh the web page after updating the built bundle.
 On narrow headers, DSH may place additional views in More.
 
+Loading/busy controls that remain actionable use `aria-disabled` plus handler
+guards rather than removing native focusability (the suggestion pill, busy role
+rows, roles refresh/reload and monitor refresh); Logs refresh stays natively
+enabled while polling. This keeps keyboard focus and Escape handling working
+while a request is in flight; genuinely unavailable states still use native
+`disabled` with the accessible reason description. Verified by component
+DOM-prop/keyboard unit tests; live browser focus behavior requires the gated
+Playwright layout lane.
+
+Localization: `rolebox.suggest` and `rolebox.tools` ship en+zh dictionaries, and
+`rolebox.dock` covers the composer role chip, the Rolebox settings/roles page and
+the Logs conversation view (en+zh; other languages fall back per key to English).
+Known limitation in this release: the Rolebox monitor conversation view remains
+English-only (its dynamic verdict/vocabulary helpers are not yet localized), and
+shell navigation labels registered by DSH (`Rolebox`, `Logs`) are literal
+English. Dictionaries are bundled in the browser client; refresh after updating
+the bundle, with no host restart needed for locale changes.
+
 ## Logs and diagnosis
 
 `rolebox logs` reads rolebox's structured logs; `rolebox monitor` opens the TUI.
@@ -860,3 +957,46 @@ directory selection on the writer. Explicit CLI read options can select another
 log source. The log directory is private (`0700`, files `0600`); a failing
 channel disables only its own file. Read `rolebox logs --help` before choosing
 filters or pruning logs.
+
+Log privacy and bounds:
+
+- Redaction is both key-aware and URL-aware. URL userinfo is removed and values
+  of credential-like query/fragment parameters (such as `token`,
+  `access_token`, `api_key`, `signature`, `key`, `private-token`, `x-amz-*`,
+  `x-goog-*`, `password`, `secret`) are replaced with `[redacted]` in field
+  values and messages; free-text `Bearer`/`Basic` credentials are also redacted.
+  Older on-disk records are sanitized on read, so CLI/TUI/`GET /rolebox/logs`
+  readers do not echo URL credentials. Call sites log safe origin/path instead of
+  raw URLs.
+- Log reads (CLI/read API, pollable view and DSH `GET /rolebox/logs`) default to
+  1000 records and clamp `limit` to a hard maximum of 4096, reporting
+  `truncated: true` when capped.
+- Before the shared `<tmpdir>/rolebox-logs` fallback, the sink prefers a
+  per-user state directory (`$XDG_STATE_HOME/rolebox/logs`,
+  `~/.local/state/rolebox/logs`, or `%LOCALAPPDATA%/rolebox/logs`). Directory
+  components are checked with `lstat`; user-controlled symlink components,
+  non-directories and foreign-owned directories are refused (only allowed
+  root-owned system symlinks are permitted). Channel files open with
+  `O_NOFOLLOW`, reject symlinks/hardlinks/non-regular/foreign-owned files, and
+  are kept `0600` inside `0700` directories. Legacy `ROLEBOX_LOG_FILE` allows an
+  existing shared parent but still validates the target file.
+
+### Runtime and operations environment variables
+
+These variables change runtime behavior or enable opt-in test paths. Invalid
+values fall back to the stated default unless noted.
+
+| Variable | Default | Scope and effect |
+| --- | --- | --- |
+| `ROLEBOX_HEALTH_CHECK` | enabled | PluginCore health monitor (OpenCode entries). Literal `false` or `0` disables periodic service health checks and supervised restarts; the health result reports detail `disabled`. Any other value leaves monitoring enabled. Read at service init. |
+| `ROLEBOX_HEALTH_CHECK_INTERVAL_MS` | `30000` | Same health monitor; interval in milliseconds between health polls. Positive numbers override; missing/NaN/non-positive falls back to 30000. Read at service init. |
+| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | PluginCore DispatchService startup (OpenCode entries); deletes stale `.rolebox/state/dispatch-*.json` and `.json.lock` files older than this many days by mtime. Sweep is fire-and-forget and logs failures; non-positive/NaN falls back to 7. Read at DispatchService init. |
+| `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default backend preference for `interactive_terminal` sessions when an open request does not set `backend`: `auto` prefers node-pty and falls back to pipes if unavailable/spawn fails; `pty` requires node-pty and errors if unavailable/failing; `pipe` forces the pipe backend. Unrecognized values behave like `auto`. Read when a session opens. |
+| `ROLEBOX_HASHLINE_WIDTH` | auto (`2` for ≤1000 lines, `3` for ≤10000, `4` above) | `hashline_read`/`hashline_edit` anchor hash width; integer `2`–`8`. Invalid or out-of-range values are ignored in favor of auto width. Read process-wide at each width computation; re-read files after changing so anchors match. |
+| `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default timeout (positive integer ms) for external client/session calls that use the timeout guard, including notification prompt delivery, copilot transcript reads, notification content and hook context. Invalid/non-positive falls back to 30000. Read once at module load; restart the host to change. |
+| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi extension boot sweep for declared graphs. Trimmed lowercase `off`, `0`, or `false` skips `recoverDeclaredGraphs`; any other value or unset keeps boot recovery enabled. Other hosts do not read this variable (DSH boot recovery is unconditional). |
+| `ROLEBOX_DEBUG` | unset/off | A truthy value lowers the dispatch subsystem compatibility logger's own gate to debug (the platform level gate still applies, so set `ROLEBOX_LOG_LEVEL=debug` or `ROLEBOX_LOG_LEVEL_DISPATCH=debug` to actually write those debug records), and enables one-line stderr diagnostics from postinstall catch paths (also enabled by npm lifecycle `verbose`/`silly` log level). Read at process/module initialization. |
+| `ROLEBOX_REGISTRY_LIVE` | unset (skip) | Test-only opt-in, not runtime configuration: `ROLEBOX_REGISTRY_LIVE=1 npm test -- tests/cli/registry-client.test.ts` runs the live-network registry manifest test; any other value keeps it skipped. |
+
+Do not use internal plumbing variables outside this table; they are implementation
+details and not supported configuration.

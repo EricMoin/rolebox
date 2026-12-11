@@ -49,7 +49,7 @@ conversations without a rolebox role do not receive this instruction.
 | `model` | Canonical provider/model string, alias, or inherited host default when absent |
 | `mode` | `primary` (default), `subagent` or `all` |
 | `color`, `variant` | Host-dependent display/model metadata |
-| `temperature`, `top_p` | Model sampling settings; keep within the provider's supported ranges |
+| `temperature`, `top_p` | Model sampling settings: finite `temperature` in inclusive `[0, 2]` and finite `top_p` in inclusive `[0, 1]`; invalid or out-of-range values warn and are omitted |
 | `skills`, `opencode_skills` | Role-local and harness-global skill names; each entry must be a single safe path component (see [Assets](assets.md)) |
 | `functions`, `disable_functions` | Add to default functions / remove named functions |
 | `auto_activate`, `locked` | Automatically activate listed functions / prevent their deactivation |
@@ -61,6 +61,13 @@ conversations without a rolebox role do not receive this instruction.
 | `dispatch` | Dispatch timeouts, request/session token-cost limits and budget sampling interval |
 | `hooks`, `copilot` | Lifecycle hooks and composer draft suggestions (`copilot.draft`; the removed turn-end `enabled`/`rules`/`llm` keys are ignored with a warning) |
 | `graph` | Legacy selector only; see [Orchestration](orchestration.md) for effective graph configuration |
+
+Sampling validation is strict for roles and for inline, nested and file-based
+subagents: `temperature` must be a finite number in `[0, 2]` and `top_p` a finite
+number in `[0, 1]`. `NaN`, `Infinity`, booleans, strings and out-of-range values
+are warned about and omitted rather than coerced, so the host/provider default
+applies. Dispatch numeric fields follow a separate finite-positive rule in
+[Orchestration](orchestration.md#direct-dispatch-settings).
 
 `open`, `exports` and `open_roles` are accepted legacy fields with no discovery
 effect. All resolved top-level roles are discoverable; children stay private to

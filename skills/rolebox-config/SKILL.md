@@ -13,11 +13,11 @@ an MCP prefix; use the names and schemas actually registered in the session.
 
 | Goal | Read |
 | --- | --- |
-| Locate configuration, install/sync roles, map Codex native agents, set model aliases, project defaults or automatic role activation | [Configuration and hosts](references/configuration.md) |
+| Locate configuration, install/sync roles, map Codex native agents, set model aliases, project defaults, automatic role activation, runtime environment variables or test-only opt-in gates | [Configuration and hosts](references/configuration.md) |
 | Author `role.yaml`, choose models, restrict tools, configure memory or private subagents | [Roles](references/roles.md) |
 | Add skills, reusable functions, activation rules or reference documents | [Assets and functions](references/assets.md) |
 | Dispatch work, declare outcome graphs, set worker budgets or form a role team | [Orchestration](references/orchestration.md) |
-| Configure hooks, error recovery, Copilot suggestions and automatic continuation, notifications, browser/desktop access, interactive terminals or LSP | [Runtime features](references/runtime.md) |
+| Configure hooks, error recovery, Copilot suggestions and automatic continuation, DSH web UI localization, notifications, browser/desktop/web safety limits, interactive terminals or LSP | [Runtime features](references/runtime.md) |
 
 ## Apply a change
 
@@ -49,3 +49,10 @@ Do not edit this installed skill to configure a role: it links into the package
 and updates with rolebox. Put user configuration in the locations described by
 the references. Configure only the task the user authorized; enabling a workflow
 does not grant permission for external actions or override host permissions.
+
+Host boundaries change what takes effect: DSH does not install rolebox host hooks,
+Codex installs no PluginCore hooks/hot-reload/extensions, and safety limits
+(web/browser SSRF and credential handling, LSP environment/project detection,
+terminal regex windows, screenshot path confinement) are enforced as described in
+[Runtime features](references/runtime.md). Do not claim a setting works because
+it parsed; reload or restart the named host surface and verify discovery.

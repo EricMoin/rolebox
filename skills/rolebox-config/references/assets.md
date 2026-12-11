@@ -67,10 +67,13 @@ references:
 The same `references` map can appear in skill frontmatter. Paths resolve from
 the declaring role/skill directory and must stay inside it: absolute paths,
 `..` escapes and symlink escapes are warned about and skipped. Malformed
-declarations are ignored. Frontmatter shape is validated: a skill with
-malformed known fields (for example a non-string `description` or a
-non-mapping `references`) is skipped with a warning, and references frontmatter
-is re-read when roles are resolved again, so hot reload picks up edits.
+declarations are ignored. Frontmatter is validated consistently for shape and
+parse failures: a skill with malformed known fields (for example a non-string
+`description` or a non-mapping `references`), invalid YAML syntax, or
+frontmatter that parses to a non-mapping value is skipped with a warning rather
+than loaded with an empty description and the raw frontmatter as its body.
+References frontmatter is re-read when roles are resolved again, so hot reload
+picks up edits.
 `load_reference({ name: "api-spec" })` loads the whole document;
 `reference_search` searches passages. Use names returned by discovery instead
 of guessing nested IDs. Read files directly when the loader is unavailable.
@@ -126,12 +129,12 @@ activates the listed functions without a user prefix; `locked: true` prevents
 deactivation by the user or transitions. Do not set it unless that behavior is
 wanted.
 
-Function frontmatter is shape-validated when resolved: known fields with the
-wrong type (for example `observe` not being an array or a malformed `when`
-condition) cause that function to be skipped with a warning instead of failing
-later at runtime. `handlers` modules and hook/extension modules are re-imported
-after hot reload; a failed import is not cached permanently and is retried on
-the next call.
+Function frontmatter is validated when resolved: known fields with the wrong
+type (for example `observe` not being an array or a malformed `when` condition),
+invalid YAML syntax, or frontmatter that parses to a non-mapping value cause
+that function to be skipped with a warning instead of failing later at runtime.
+`handlers` modules and hook/extension modules are re-imported after hot reload;
+a failed import is not cached permanently and is retried on the next call.
 
 ### Function state-machine metadata
 

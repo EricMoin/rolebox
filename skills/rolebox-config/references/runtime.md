@@ -117,6 +117,16 @@ after ten minutes, and the host retains at most 64; restart clears them. This
 does not freeze the desktop or detect scrolling/content changes within an
 unchanged frame. Observe the UI again after each action.
 
+Capture paths are workspace-confined: a custom `path` may be relative or
+absolute but must resolve inside the session worktree; `..` escapes, any
+symbolic-link component, and existing symlink/non-regular/multi-hard-linked
+destinations are refused. The dedicated `.rolebox/computer/` directory and
+capture files are owner-only on POSIX; the captured file is tightened to `0600`
+through a no-follow descriptor rather than a path `chmod`, and an existing custom
+parent directory's permissions are not changed. `dry_run` validates the same
+path rules; the same constraints cover host screenshots and `computer_virtual`
+Xvfb/VNC screenshots.
+
 macOS captures use the built-in `screencapture` through JXA. Window captures
 exclude shadows and preserve native raster resolution; display/region captures
 compose individual monitor tiles onto a uniform logical canvas. X11 geometry needs `xrandr`
@@ -129,6 +139,18 @@ installation. `browseUse: true` registers them even if the driver is missing so
 that the rolebox package cannot resolve is insufficient. Use the status tool's
 installation guidance rather than assuming the browser executable is present.
 These settings are global/project/host options, not `role.yaml` fields.
+
+`browse_open` accepts `allow_remote` (default `false`). `cdp_url` must be a valid
+`ws:`, `wss:`, `http:` or `https:` URL and, by default, must target a loopback
+host (`localhost`, `127.0.0.0/8`, `::1`, or an IPv4-mapped loopback address);
+attaching to any other host requires explicit `allow_remote: true`. Other schemes
+and non-loopback endpoints without opt-in fail with `invalid_arguments` before
+any connection. Explicit `allow_remote: true` still reuses that Chromium's
+cookies/logins and leaves it running. Browse artifact paths are revalidated
+after the component walk by opening parent directories with
+`O_NOFOLLOW|O_DIRECTORY`, checking descriptor identity and canonical realpath,
+and writing the target through a no-follow descriptor with `0600` permissions;
+an intermediate directory swapped to a symlink is refused.
 
 `browse_eval` runs `expression` in the selected page without automatically waiting
 for DOM elements or retrying failures. Its `metadata.code` distinguishes
@@ -237,9 +259,22 @@ them, exited records are bounded, and the idle timeout closes the process
 (escalating to SIGKILL) rather than leaving it live. The default idle timeout is
 ten minutes and can be set at creation with `idle_timeout_ms`. Child processes
 inherit the host environment and merge the optional `env` object; `shell: true`
-rejects non-empty `args` (put them in `command`). An `until` pattern is limited to
-512 characters and refuses backreferences, lookaround and nested/quantified
-repetition that could block the event loop.
+rejects non-empty `args` (put them in `command`). Set
+`ROLEBOX_TERMINAL_BACKEND=auto|pty|pipe` (default `auto`) to choose the default
+backend preference when an open call does not set `backend`: `auto` prefers
+node-pty and falls back to pipes if unavailable or failing to spawn; `pty`
+requires node-pty; `pipe` forces line-oriented pipes.
+
+An `until` pattern is limited to 512 characters and refuses backreferences,
+lookaround, named groups, nested repetition, quantified alternation, and patterns
+with more than one repetition quantifier (`a*a*a*b`, `.*foo.*bar`); a single
+quantifier such as `(?:read)+` is accepted. The pattern is matched only against
+the last 8,000 characters of the retained output (or the screen snapshot), so
+older output is not searched; unchanged text is not re-tested on every poll and
+the deadline is checked before each match attempt. Terminal `cols` are clamped
+to 2–1,000 and `rows` to 1–500 with a 100,000-cell total budget; the tool schema
+rejects `cols > 1000` or `rows > 500`, while direct registry calls are silently
+clamped and resize reports the actual clamped size.
 
 ## Web tools
 
@@ -254,19 +289,40 @@ repetition that could block the event loop.
 - Redirects are followed manually for at most five hops; every hop re-runs the URL
   and DNS checks. Cross-origin hops drop `Authorization`,
   `Proxy-Authorization` and `Cookie`; a 303 (and 301/302 from a non-GET/HEAD
-  request) becomes a bodyless GET. Security refusals are terminal: they are not
-  retried and never escalate to the Jina or browser engine.
+  request) becomes a bodyless GET. Cross-origin redirects strip standard
+  credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`,
+  `Set-Cookie`) and any header whose normalized name matches a credential term
+  (`authorization`, `auth`, `token`, `apikey`, `accesskey`, `privatekey`,
+  `secret`, `credential`, `password`, `passwd`, `bearer`, `cookie`, `signature`,
+  `private`), covering `x-api-key`, `api-key`, `x-auth-token`, `private-token`,
+  `x-amz-*`, `x-goog-*` and custom bearer headers; same-origin hops and
+  non-credential headers (such as `X-Trace`) are preserved. Security refusals
+  are terminal: they are not retried and never escalate to the Jina or browser
+  engine.
 - Host resolution is a pre-connection check, so a resolver may return a different
   address at connect time (DNS-rebinding TOCTOU); a resolver error is treated as
   "no result" and left to the connection to fail (fail-open). Playwright/Crawlee
-  browser engines run outside this per-hop boundary and have the machine's normal
-  network reachability, including internal redirects/subresources. Jina Reader
-  fetches the target from Jina's servers — the local checks protect the local
-  request, not the remote fetch.
+  browser engines install a per-request route guard that validates every
+  navigation, redirect and subresource with the same literal-URL plus DNS
+  `validateResolvedUrl` policy, allowing only `http:`/`https:` navigation plus
+  passive `about:`/`data:`/`blob:` schemes; blocked requests abort and any
+  violation terminates the fetch with a security error (no downgrade to another
+  engine). Only the pre-connection DNS-rebinding TOCTOU remains as a residual
+  browser risk.
+- `web_read` is local-first: default uses local static fetch, `browser` uses the
+  local browser, and only a local failure for a URL without credentials falls
+  back to Jina Reader (`r.jina.ai`). `web_read`, and `web_fetch` with
+  `engine: "jina"` or its automatic fallback, never send a URL containing
+  userinfo or credential-like query/fragment parameters to r.jina.ai; both tool
+  descriptions disclose the third-party forwarding and credential refusal. Jina
+  itself fetches the target from Jina's servers, so local SSRF checks do not
+  constrain the remote Jina request.
 - Response bodies are hard-capped (20 MiB shared reader, registry limits are
   separate) and streaming readers cancel on overflow; search providers fail a
-  provider on an oversized/truncated body. Page output is truncated by UTF-8 byte
-  budget, counting the truncation marker, never splitting a multi-byte character.
+  provider on an oversized/truncated body. Browser `page.content()` /
+  `innerHTML` and HTML-to-Markdown input are byte-capped at 2 MiB (UTF-8 safe
+  truncation) before parsing; page output is truncated by UTF-8 byte budget,
+  counting the truncation marker, never splitting a multi-byte character.
 - Jina Reader/Search share one anonymous 15 RPM token bucket across tools (burst
   capacity is 15), and DuckDuckGo parsing skips malformed/unsafe result entries
   (including bad percent-encoding and non-http(s) schemes) instead of failing the
@@ -282,9 +338,14 @@ hook is only an error hint and does not replace this SSRF protection.
 Antigravity installs native command lifecycle hooks (`SessionStart`, `PreInvocation`,
 `PreToolUse`, `PostToolUse`, `Stop`) via `<antigravity-config>/plugins/rolebox/hooks.json`.
 `SessionStart`, `PreInvocation`, and `PreToolUse` correlate graph worker conversations via
-single-use `<!-- rolebox-worker-launch:<token> -->` markers (30-minute default TTL for
-host-driven dispatches) and fail closed — blocking `defaultRole` takeover and denying tools
-— if a marker is expired or invalid. `SessionStart` otherwise activates project `defaultRole`,
+single-use `<!-- rolebox-worker-launch:<token> -->` markers with a 30-minute default TTL
+for both host-driven dispatches and direct `ConversationService/CreateConversation`
+launches. The token remains valid until the child `SessionStart` consumes it or its TTL
+expires (it is not cleared when creation succeeds), and is cleared only on creation failure
+or adapter close while creation is in flight; the adapter records the confirmed conversation
+id and graph binding immediately after creation so late `SessionStart` hooks are accepted and
+restart reconciliation can bind the execution. Expired or replayed markers still fail closed
+(blocking `defaultRole` takeover and denying tools). `SessionStart` otherwise activates project `defaultRole`,
 `PreInvocation` injects prompts after `role_switch`, `PreToolUse` enforces active role denials
 (recording pending MCP call attribution only on permitted calls and returning
 `{"decision": "allow"}` so Antigravity's default permission prompts remain unchanged),
@@ -299,6 +360,21 @@ not install rolebox's `chat.message`, native tool-interception or idle hooks int
 UI-owned Codex conversations, and it does not install PluginCore hot reload,
 extensions, recovery or a role switcher. Native-agent files and graph execution do
 not change that boundary.
+
+DSH does not install rolebox host hooks. Its plugin entry does not compose the shared
+`HookService`/hook pipeline, so `hooks.custom` declarations (and the built-in/recovery hook
+handlers behind `hooks.builtin` / `hooks.recovery`) have no effect on DSH, including
+`chat.message`, `tool.execute.before`, `tool.execute.after`, `system.transform` and `event`.
+DSH delivers role prompts/context through the host `systemPrompt` registry (full profiles),
+restricts tools through the DSH role-tool guard/discovery adapters, and wires memory
+recall/scout separately in the DSH entry; do not rely on hook modules for those behaviors on
+DSH.
+
+Pi runtime notes: the Pi system prompt no longer advertises withheld `loop_*` tools or
+`/stop-loop` (orchestration is graph-only; `/stop-loop` remains registered but unadvertised).
+Pi chat activation's JSONL restore fallback runs only for legacy role-less events or explicit
+resume/restore signals; ordinary live assistant `message_start` events do not read/parse the
+transcript.
 
 Declare custom hooks in `role.yaml`:
 
@@ -380,6 +456,29 @@ roles, the service uses the first supplied recovery configuration; configure a
 consistent policy rather than relying on role discovery order. Disabling
 `hooks.builtin.recovery` prevents creating the recovery engine.
 
+`fallback_model` and `summarize` require a real host `providerID` (or
+`provider_id`) and `model` in the step `config`:
+
+```yaml
+hooks:
+  recovery:
+    context_window:
+      chain:
+        - strategy: summarize
+          config:
+            providerID: example-provider
+            model: example-model
+```
+
+Without both fields, `fallback_model` skips to the next strategy and `summarize`
+injects the summarize directive and retries instead of sending an invalid
+`"fallback"` provider. A category block whose `chain` is missing, empty, or
+contains only unknown strategy names warns and falls back to the default chain
+for that category; an explicit `enabled: false` remains disabled. Recovery state
+files are pruned after 7 days (throttled opportunistic sweep) and session signal
+ledger sessions after 24 hours; those TTLs are code constants, not configurable
+through role YAML yet.
+
 ## Copilot suggestions and automatic continuation
 
 `copilot.draft` generates a possible next human message. Browser modes choose
@@ -447,6 +546,11 @@ closing text with a truncation marker and their role label. Whitespace is
 collapsed within each message. Only the last 12 tool-result summaries are
 eligible, using leftover space up to one eighth of the budget and at most 2000
 characters. Content already removed from the host's history cannot be recovered.
+Tool summaries are retained for `manual` requests (human-reviewed card). For
+`intent: "auto"`, the suggester strips tool-summary lines from the model prompt
+before language detection and prompt assembly (`stripToolSummaries`) because
+automatic answers can be submitted; dialogue excerpts remain in the prompt and
+remain untrusted data.
 
 Explicit settings still win: an existing `window_size: 8` or
 `transcript_max_chars: 4000` retains that smaller budget. Remove those fields to
@@ -470,10 +574,15 @@ call) and omits the field for a route with no reasoning metadata, because the
 host rejects an unsupported effort (`UNSUPPORTED_REASONING_EFFORT`) before the
 adapter runs; that route then uses the provider's own reasoning default instead
 of failing. In automatic modes, an eligible idle session with an empty draft
-and no attachments waits 300 ms and posts once. An automatic `none`, timeout or
-error is not retried until the next turn; choosing a different automatic mode
-can start a fresh attempt for the current idle. A manual click cancels the
-pending automatic timer and can ask again.
+and no attachments waits 300 ms and posts once. An automatic timeout, `none`,
+HTTP failure or network error is silent (no status card) and is not retried until
+the next turn or a mode change; choosing a different automatic mode can start a
+fresh attempt for the current idle. A manual click cancels the pending automatic
+timer and can ask again. The browser bounds each request with
+`SUGGEST_TIMEOUT_MS` (15 s) combined with the component `AbortController` via
+`AbortSignal.any` (or the controller signal where unavailable); a manual timeout
+is aborted at the deadline and reported as a retryable error notice, while an
+automatic timeout returns silently to idle.
 
 When no result is open, hover or keyboard-focus Suggest / 建议 to open the
 settings panel. This panel alone contains the **Copilot mode / Copilot 模式**
@@ -484,14 +593,20 @@ selector and a short description of the selected mode:
 | `none` | Off / 关闭 | No requests or automatic sends; the suggestion button is disabled, settings stay reachable. |
 | `manual` | Manual suggestions / 仅手动建议 | Clicking Suggest generates a hint card. Fill writes the draft; the user sends it. |
 | `auto-advise` (default) | Automatic suggestions / 自动建议 | An eligible idle automatically generates a hint card. The user chooses whether to fill and send it. |
-| `auto-mated` | Automatic continuation / 全自动接续 | An automatic answer is filled and submitted through the host's normal composer actions. After the next turn, the cycle repeats; no suggestion means it stops. Manual clicks still show a card. |
+| `auto-mated` | Automatic continuation / 全自动接续 | The first automatic answer per session is shown as a card with **Confirm auto-send** / 确认自动发送; clicking it enables automatic sending for that session and sends that message, and later turns keep auto-submitting. Dismiss/Fill never enable auto-send. Hosts without a composer submit action degrade to a card; manual clicks still show a normal card. |
 
 Full automation must be selected explicitly. Its pill reads Auto continue /
 自动接续. It runs in the mounted DSH browser control, not as a host background
 job, and has no separate turn budget. It still requires an enabled host config
 and a configured model. Host submission admission and failure handling apply;
 a failed send is not retried automatically. If the host lacks a composer submit
-action, the answer falls back to a hint card.
+action, the answer falls back to a hint card. The first-use confirmation is a
+per-session safety gate against indirect prompt injection; after confirmation the
+model output is submitted through the host composer with user authority. Residual
+risk remains because dialogue excerpts in the transcript are also untrusted input;
+keep `copilot.draft.enabled` off where untrusted content must not reach the
+configured provider. Confirmation is remembered in mounted component memory per
+session id, so a reload or new session re-confirms.
 
 All other answers appear as a card above the button with the eyebrow
 Suggestion / 建议, the text, Fill / 填入 and Dismiss / 忽略. Fill writes the
@@ -513,7 +628,12 @@ a manual request closes hover settings. Fill, Dismiss and Escape close the
 result directly and cancel a pending manual replacement, so late answers cannot
 reopen it or flash settings underneath. A fresh pointer entry or focus from
 outside the control can open settings again. Floating panels use a solid
-theme background and no opacity transition.
+theme background and no opacity transition. While the first automatic `auto-mated`
+answer awaits confirmation, the card adds **Confirm auto-send** / 确认自动发送
+alongside Fill and Dismiss; only that button enables auto-send for the session.
+When an auto-confirmed or auto-mated card holds focus and is filled, dismissed or
+auto-confirmed away, focus is restored to the control root rather than dropped to
+the document body.
 
 Changing modes cancels the pending automatic timer and request, drops late
 automatic responses and dismisses an automatic card. Switching to `none` also
@@ -525,8 +645,14 @@ Existing text and attachments are never submitted by Copilot.
 
 The pointer can move into the panel without closing it. Tab reaches the native
 mode selector, arrow keys choose a mode (Enter confirms where needed), and
-Escape closes the panel/card and restores focus. A disabled/loading button's
-wrapper remains focusable.
+Escape closes the panel/card and restores focus. Loading is conveyed with
+`aria-disabled` (the button stays natively enabled and focusable) and activation
+is guarded, so keyboard focus and Escape keep working while a request is in
+flight. Truly unavailable states (blank session, subagent, config off, draft
+already typed, attachments) still use native `disabled` with the accessible
+reason description. Busy role rows, roles refresh/reload and monitor refresh use
+the same `aria-disabled` + handler-guard pattern; Logs refresh stays natively
+enabled while polling so focus is not dropped.
 
 The preference is browser-local, stored in `localStorage` under
 `rolebox.copilot.mode`. A valid mode takes precedence over the former
@@ -542,7 +668,9 @@ no host restart.
 
 The request body is `{ "session": "<id>", "intent": "auto" | "manual" }`.
 `intent` is optional and defaults to `"auto"` (any other present value is a
-400). It selects only the prompt's miss rule: an automatic request is
+400). It selects the prompt's miss rule and, for `auto` only, strips
+tool-summary lines from the prompt (`stripToolSummaries`); manual keeps tool
+summaries for review. An automatic request is
 conservative and may answer nothing when the task looks finished, while a
 manual request (the button click) looks for a useful continuation of the current
 task but may answer nothing when no grounded candidate exists. Both intents
@@ -554,20 +682,41 @@ knows; an assistant's optional offer alone is not a new user request. A
 transcript without a usable user/assistant exchange returns `none` without a
 model call. A manual request that still yields no draft shows a separate
 4-second status card — "No suggestion right now" / 暂时没有合适的建议. A manual
-`disabled` answer shows the disabled title and reason the same way. Automatic
-requests never raise the notice. Typing, a new turn, a session switch, Escape
-or unmount clears it; expiry closes it without revealing hover settings.
+`disabled` answer shows the disabled title and reason the same way.
+A manual HTTP non-2xx (for example 404/405/413/500), invalid response, network
+failure or browser timeout shows a separate ~4-second error status card naming
+the condition (HTTP `{status}`, network unavailable, timed out, or invalid
+response) and keeps the button re-clickable; true component aborts (session/draft
+change/unmount) and all automatic failures stay silent. Typing, a new turn, a
+session switch, Escape or unmount clears the notice; expiry closes it without
+revealing hover settings.
 
 Privacy: selected excerpts from this session, including initial/latest user
 messages and the latest assistant reply even when outside `window_size`, plus
-recent dialogue and brief tool summaries within `transcript_max_chars`, are
-sent to the configured `provider`/`model` — which may differ from the model
-running the session.
+recent dialogue (and, for manual requests only, up to 12 recent tool summaries)
+within `transcript_max_chars`, are sent to the configured `provider`/`model` —
+which may differ from the model running the session. Automatic prompts omit
+tool-summary lines; even without them, transcript text is untrusted and prompt
+injection remains a residual risk in `auto-mated` after the first-use
+confirmation. Output is one-line/length sanitized but becomes a submitted user
+message in `auto-mated`.
 
 The old top-level `copilot.enabled`, `copilot.rules` and `copilot.llm` turn-end
 decision modes were removed. They are ignored with one warning per key; use
 `copilot.draft` instead. Built-in function auto-continuation is unchanged and
 independent of `copilot`.
+
+### DSH web UI localization
+
+`rolebox.suggest` and `rolebox.tools` are localized en+zh; `rolebox.dock` covers
+the composer role chip, the Rolebox settings/roles page and the Logs conversation
+view (en+zh, with per-key English fallback for other languages). Known
+limitations in this release: the Rolebox monitor conversation view remains
+English-only (its dynamic verdict/vocabulary helpers are not yet localized), and
+navigation labels registered by the shell (`Rolebox`, `Logs`) are literal
+English. Configure and expect English copy in the monitor view. Locale
+dictionaries are bundled in the browser client; refreshing the web bundle picks
+up changes without a host restart for locale selection.
 
 ## Codex session and worker runtime
 
@@ -575,9 +724,15 @@ The six Codex session tools browse native threads through app-server, with
 workspace filtering and paginated turns/items. `session_diff` shows recorded file
 patches. `session_fork` requires host sandbox metadata and a completed turn boundary:
 use a turn ID or that turn's final message ID, never a message in the middle of a
-turn. Live todos and execution state require events from an app-server this adapter
-owns; another process's thread may report `notLoaded` here and remains unknown.
-Token/cost telemetry is not supplied by this adapter.
+turn. With a completed turn/final-message fork point the `thread/fork` request
+carries `excludeTurns: false` and `lastTurnId` (copying turns up to the fork
+point); without a `message_id` it carries `excludeTurns: true` and omits
+`lastTurnId` (turn-less fork). This request shape was inferred from the external
+Codex protocol description and has not been verified against a live Codex
+app-server/schema in this environment. Live todos and execution state require
+events from an app-server this adapter owns; another process's thread may report
+`notLoaded` here and remains unknown. Token/cost telemetry is not supplied by
+this adapter.
 
 Fatal transport failure rejects pending calls and terminates the app-server process
 tree. MCP close, `SIGINT` and `SIGTERM` also clean up managed descendants. These
@@ -677,6 +832,18 @@ channel list, merging events by key. The current YAML role loader drops a
 `notifications:` field, so use the global file for file-authored roles. Do not
 claim a per-role YAML notification override will work in this version.
 
+## Dispatch checkpoints
+
+Dispatch checkpoints (`FileSystemCheckpointStore`,
+`.rolebox/state/checkpoints/{task_id}.json`) have no automatic writer in the
+current dispatch lifecycle: `task_retry` does not inject a checkpoint resume
+context, and `rolebox checkpoint list|clean` plus monitor snapshots operate on
+checkpoint files written explicitly through the exported programmatic API (or
+externally seeded files). Dispatch error/timeout/completion cleanup still deletes
+or prunes a task's checkpoint files when they exist. Checkpoint saves use a
+unique temp path plus rename-over and serialize read-modify-write per checkpoint
+file across store instances; cleanupExpired uses the same lock and temp path.
+
 ## Extensions
 
 The extension registry supports custom conditions, graph topologies, recovery
@@ -718,6 +885,31 @@ There is no general `lsp:` block in `role.yaml`. Install/configure the server
 through its own supported mechanisms, then restart the host if its environment
 was changed. TypeScript/JavaScript also needs a TypeScript installation that
 `typescript-language-server` can resolve.
+
+Language-server subprocesses do not inherit the full host environment. Rolebox
+forwards only an allowlist: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+`TMP`, `TEMP`, locale (`LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`,
+`LC_NUMERIC`, `LC_TIME`, `LC_COLLATE`, `LC_MONETARY`, `TZ`), Windows basics
+(`SystemRoot`, `SystemDrive`, `windir`, `COMSPEC`, `PATHEXT`, `APPDATA`,
+`LOCALAPPDATA`, `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`), and documented non-secret
+toolchain variables (`JAVA_HOME`, `JDK_HOME`, `GOROOT`, `GOPATH`, `GOMODCACHE`,
+`GOCACHE`, `GOFLAGS`, `GOTOOLCHAIN`, `CARGO_HOME`, `RUSTUP_HOME`,
+`RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYENV_ROOT`,
+`PYTHONPATH`, `NODE_PATH`, `NODE_ENV`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
+`XDG_CACHE_HOME`, `XDG_STATE_HOME`). API keys, tokens, secrets and other host
+variables are never passed to language servers. Auto-detection reports a language
+only when its executable is available and its project marker file exists in the
+workspace or host CWD (`tsconfig.json`/`package.json` for TypeScript;
+`pyproject.toml`/`setup.py`/`requirements.txt` for Python; `go.mod` for Go;
+`Cargo.toml` for Rust; `compile_commands.json`/`CMakeLists.txt` for C/C++;
+`pom.xml`/`build.gradle`/`build.gradle.kts` for Java; `Gemfile` for Ruby;
+`.luarc.json` for Lua; `build.gradle.kts`/`build.gradle`/`settings.gradle.kts`
+for Kotlin). Shell (`bash-language-server`) has no file patterns and is detected
+from the executable alone. Open LSP documents are bounded to the 32 most recently
+used documents and 4 MiB of UTF-8 content; least-recently-used documents receive
+`textDocument/didClose`, trigger `forgetDocument`, and drop cached diagnostics,
+while the current operation's document stays synchronized for edit/format
+baselines.
 
 On DSH the family is enabled by default. `enabledNamespaces: ["lsp"]` registers
 only LSP tools; `["*", "!lsp"]` excludes them. Exact names such as `lsp_hover`
