@@ -482,16 +482,7 @@ export function createTaskRetryTool(dispatchManager: DispatchManager) {
         return `Task \`${task_id}\` is still ${task.status}. Cancel it first before retrying.`;
       }
 
-      let prompt = modify_prompt ? modify_prompt + "\n" + task.prompt : task.prompt;
-
-      const checkpointStore = dispatchManager.getCheckpointStore();
-      if (await checkpointStore.hasCheckpoint(task_id)) {
-        const checkpointContext = await checkpointStore.buildRetryContext(task_id);
-        if (checkpointContext) {
-          log.debug(`task_retry id=${task_id}: injecting checkpoint context into retry prompt`);
-          prompt = checkpointContext + "\n\n---\n\n" + prompt;
-        }
-      }
+      const prompt = modify_prompt ? modify_prompt + "\n" + task.prompt : task.prompt;
 
       if (reset_budget) {
         dispatchManager.getBudgetTracker().resetSessionUsage(task.sessionId, task.parentSessionId);

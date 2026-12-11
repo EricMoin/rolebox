@@ -6,6 +6,7 @@ import {
   notifyCompletion,
   leaveRunning,
   notifyTerminated,
+  scheduleCleanup,
 } from "../core/lifecycle-shared.ts";
 import { detectCompletion, hasInflightToolPart } from "./completion-detector.ts";
 import { extractSessionErrorMessage } from "../core/error-utils.ts";
@@ -87,10 +88,9 @@ async function checkHitlSignals(d: TaskLifecycleDeps, taskId: string): Promise<b
     // Non-critical — parent may be offline
   }
 
-  // Do NOT schedule cleanup — the task remains in awaiting_approval state
-  // for the parent to approve or reject.
-
-  notifyTerminated(d, taskId, hitlType);
+  // Do NOT schedule cleanup and do NOT fire terminal listeners: awaiting_approval
+  // is a pause, not a terminal state. The single terminal notification fires
+  // from approveTask/rejectTask after the task leaves awaiting_approval.
   return true;
 }
 
@@ -754,4 +754,39 @@ export function handleTaskTimeout(d: TaskLifecycleDeps, taskId: string, reason: 
   cleanupTerminalError(d, taskId);
   void notifyCompletion(d, t, getInflightCount(d, t.parentSessionId));
   leaveRunning(d, taskId);
+}
+
+/**
+ * Resolve an awaiting_approval pause into its terminal state. Clears the
+ * session's HITL signals so a later continuation cannot re-pause on the same
+ * signal, persists/schedules cleanup, notifies the parent, and fires the
+ * single terminal listener notification after the status transition.
+ */
+async function resolveAwaitingTask(
+  d: TaskLifecycleDeps,
+  taskId: string,
+  to: "completed" | "error",
+  reason?: string,
+): Promise<boolean> {
+  const task = d.tasks.get(taskId);
+  if (!task || task.status !== "awaiting_approval") return false;
+  const fields = to === "error" ? { error: reason ?? "Rejected by parent" } : undefined;
+  if (!transition(d, taskId, ["awaiting_approval"], to, fields)) return false;
+  const t = d.tasks.get(taskId)!;
+  if (t.sessionId) sessionSignalLedger.clearHitlSignals(t.sessionId);
+  d.persistState();
+  scheduleCleanup(d, taskId);
+  notifyTerminated(d, taskId, to);
+  void notifyCompletion(d, t, getInflightCount(d, t.parentSessionId));
+  return true;
+}
+
+/** Approve a paused task: awaiting_approval → completed, then notify once. */
+export async function approveTask(d: TaskLifecycleDeps, taskId: string): Promise<boolean> {
+  return resolveAwaitingTask(d, taskId, "completed");
+}
+
+/** Reject a paused task: awaiting_approval → error, then notify once. */
+export async function rejectTask(d: TaskLifecycleDeps, taskId: string, reason?: string): Promise<boolean> {
+  return resolveAwaitingTask(d, taskId, "error", reason);
 }

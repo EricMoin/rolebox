@@ -19,6 +19,8 @@ import {
   handleTaskCompleted as evaluatorHandleCompleted,
   handleTaskError as evaluatorHandleTaskErr,
   handleTaskTimeout as evaluatorHandleTimeout,
+  approveTask as evaluatorApproveTask,
+  rejectTask as evaluatorRejectTask,
 } from "../completion/completion-evaluator.ts";
 
 /**
@@ -108,6 +110,14 @@ export class TaskLifecycleManager implements LifecycleBridge {
 
   handleTaskTimeout(taskId: string, reason: string): void {
     return evaluatorHandleTimeout(this.d, taskId, reason);
+  }
+
+  async approveTask(taskId: string): Promise<boolean> {
+    return evaluatorApproveTask(this.d, taskId);
+  }
+
+  async rejectTask(taskId: string, reason?: string): Promise<boolean> {
+    return evaluatorRejectTask(this.d, taskId, reason);
   }
 
   async materializeResult(taskId: string): Promise<MaterializedResultRef> {

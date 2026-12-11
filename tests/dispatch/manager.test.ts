@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import type { DispatchTask } from "../../src/dispatch/types.ts";
 import { TaskStateStore } from "../../src/dispatch/persistence/task-store.ts";
@@ -36,6 +36,8 @@ const lazyFetchConfig = {
 // after each test.
 const managerTempDirs: string[] = [];
 const managerDirs = new WeakMap<DispatchManager, string>();
+const originalMetricsEnv = process.env.ROLEBOX_METRICS;
+const metricsInitiallyEnabled = Boolean(process.env.ROLEBOX_METRICS);
 
 function makeManager(
   ...args: ConstructorParameters<typeof DispatchManager>
@@ -62,6 +64,19 @@ afterEach(() => {
 // ── tests ────────────────────────────────────────────────────────
 
 describe("DispatchManager", () => {
+  beforeAll(() => {
+    process.env.ROLEBOX_METRICS = "1";
+    metrics.setEnabled(true);
+    metrics.reset();
+  });
+
+  afterAll(() => {
+    metrics.reset();
+    metrics.setEnabled(metricsInitiallyEnabled);
+    if (originalMetricsEnv === undefined) delete process.env.ROLEBOX_METRICS;
+    else process.env.ROLEBOX_METRICS = originalMetricsEnv;
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -219,7 +234,6 @@ describe("DispatchManager", () => {
 
   describe("executeSync metrics", () => {
     it("T16: executeSync inflight gauge rises during, falls after", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
 
       let resolvePrompt!: (v: any) => void;
       const deferred = new Promise<any>((r) => { resolvePrompt = r; });
@@ -271,7 +285,6 @@ describe("DispatchManager", () => {
     });
 
     it("T16: executeSync records dispatch_completed_total and task_duration_ms on success", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
 
       const client = createMockClient();
       const manager = makeManager(client, fastConfig);
@@ -293,7 +306,6 @@ describe("DispatchManager", () => {
     });
 
     it("T16: executeSync records dispatch_error_total on error", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
 
       const client = createMockClient({
         sessionPrompt: () => Promise.reject(new Error("prompt failed")),
@@ -314,7 +326,6 @@ describe("DispatchManager", () => {
     });
 
     it("T16: executeSync inflight gauge balanced on error", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
 
       const client = createMockClient({
         sessionPrompt: () => Promise.reject(new Error("prompt failed")),
@@ -1704,7 +1715,6 @@ describe("DispatchManager", () => {
 
   describe("gauge leak prevention", () => {
     it("gauge returns to baseline after handleTaskCompleted", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
       const client = createMockClient();
       const manager = makeManager(client, fastConfig);
       const mgr = manager as any;
@@ -1722,7 +1732,6 @@ describe("DispatchManager", () => {
     });
 
     it("gauge returns to baseline after handleTaskError", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
       const client = createMockClient();
       const manager = makeManager(client, fastConfig);
       const mgr = manager as any;
@@ -1740,7 +1749,6 @@ describe("DispatchManager", () => {
     });
 
     it("gauge returns to baseline after handleTaskTimeout", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
       const client = createMockClient();
       const manager = makeManager(client, fastConfig);
       const mgr = manager as any;
@@ -1758,7 +1766,6 @@ describe("DispatchManager", () => {
     });
 
     it("gauge returns to baseline after cancelTask", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
       const client = createMockClient();
       const manager = makeManager(client, fastConfig);
       const mgr = manager as any;
@@ -1776,7 +1783,6 @@ describe("DispatchManager", () => {
     });
 
     it("gauge returns to baseline after launch catch (promptAsync failure)", async () => {
-      if (!process.env.ROLEBOX_METRICS) return;
       const client = createMockClient({
         sessionPromptAsync: () => Promise.reject(new Error("promptAsync failed")),
       });

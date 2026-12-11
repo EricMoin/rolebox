@@ -5,9 +5,9 @@ const log = createSubLogger("dispatch", DEBUG ? 2 /* debug */ : undefined);
 
 /**
  * Structured debug log for the dispatch subsystem.
- * Gated via ROLEBOX_DEBUG env var which lowers the sub-logger's
- * minLevel to debug (2). Without it, debug calls are filtered
- * by the root logger's default level (info=3).
+ * ROLEBOX_DEBUG lowers this compatibility logger's own gate to debug (2); the
+ * platform/channel level gate still applies, so set ROLEBOX_LOG_LEVEL=debug or
+ * ROLEBOX_LOG_LEVEL_DISPATCH=debug to actually emit these debug records.
  */
 export function debugLog(tag: string, taskId: string, msg: string): void {
   log.debug(msg, { tag, taskId });

@@ -3,7 +3,10 @@ import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, real
 import { join, resolve } from "node:path";
 import { createDatabaseSync, type DatabaseDriver } from "../memory/db-driver.ts";
 import { getSystem } from "../platform/system/index.ts";
+import { createSubLogger } from "../logger.ts";
 import type { TeamState } from "./types.ts";
+
+const log = createSubLogger("team:store");
 
 const safeId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const reservedId = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
@@ -133,6 +136,7 @@ export class TeamStore {
   private readonly directory: string;
   private readonly connections = new Map<string, DatabaseDriver>();
   private readonly listCache = new Map<string, CachedTeam>();
+  private readonly skipWarnings = new Set<string>();
   private scheduler?: DatabaseDriver;
   private closed = false;
 
@@ -319,47 +323,69 @@ export class TeamStore {
     return row.data_version;
   }
 
+  private warnSkippedRecord(id: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const key = `${id}\0${message}`;
+    if (this.skipWarnings.has(key)) return;
+    this.skipWarnings.add(key);
+    log.warn("Skipping unreadable team record during list", { teamId: id, error: message });
+  }
+
   list(): TeamState[] {
     this.assertOpen();
     const states: TeamState[] = [];
     const seen = new Set<string>();
     for (const entry of readdirSync(this.directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.isSymbolicLink()) throw new Error("Unsafe team directory");
-      if (entry.isDirectory() && stagingDirectory.test(entry.name)) continue;
-      if (!entry.isDirectory()) continue;
-      validateId(entry.name);
-      const dbPath = join(this.directory, entry.name, "team.sqlite");
-      let file;
-      try { file = lstatSync(dbPath); }
-      catch (error) {
-        // Let read() surface the precise corrupt/missing error.
-        states.push(this.read(entry.name));
+      if (entry.isSymbolicLink()) {
+        // One bad record (or hostile symlink) must not disable the whole team
+        // feature or the reconciliation pump; explicit read(id) still throws.
+        this.warnSkippedRecord(entry.name, new Error("Unsafe team directory"));
         continue;
       }
-      if (!file.isFile() || file.isSymbolicLink()) throw new Error("Unsafe team database path");
+      if (entry.isDirectory() && stagingDirectory.test(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
+      try { validateId(entry.name); }
+      catch (error) { this.warnSkippedRecord(entry.name, error); continue; }
+      const id = entry.name;
+      const dbPath = join(this.directory, id, "team.sqlite");
+      let file;
+      try { file = lstatSync(dbPath); }
+      catch (error) { this.warnSkippedRecord(id, error); continue; }
+      if (!file.isFile() || file.isSymbolicLink()) {
+        this.warnSkippedRecord(id, new Error("Unsafe team database path"));
+        continue;
+      }
       let stat;
       try { stat = statSync(dbPath, { bigint: true }); }
-      catch { states.push(this.read(entry.name)); continue; }
-      seen.add(entry.name);
-      const cached = this.listCache.get(entry.name);
+      catch (error) { this.warnSkippedRecord(id, error); continue; }
+      const cached = this.listCache.get(id);
       if (cached && cached.mtimeNs === stat.mtimeNs && cached.size === stat.size) {
         try {
-          if (this.dataVersion(entry.name) === cached.dataVersion) {
+          if (this.dataVersion(id) === cached.dataVersion) {
+            seen.add(id);
             states.push(structuredClone(cached.state));
             continue;
           }
-        } catch {
-          // Fall through to read(), which reports the precise storage error.
+        } catch (error) {
+          this.warnSkippedRecord(id, error);
+          this.listCache.delete(id);
+          continue;
         }
       }
-      const fresh = this.read(entry.name);
-      this.listCache.set(entry.name, {
-        mtimeNs: stat.mtimeNs,
-        size: stat.size,
-        dataVersion: this.dataVersion(entry.name),
-        state: structuredClone(fresh),
-      });
-      states.push(fresh);
+      try {
+        const fresh = this.read(id);
+        this.listCache.set(id, {
+          mtimeNs: stat.mtimeNs,
+          size: stat.size,
+          dataVersion: this.dataVersion(id),
+          state: structuredClone(fresh),
+        });
+        seen.add(id);
+        states.push(fresh);
+      } catch (error) {
+        this.warnSkippedRecord(id, error);
+        this.listCache.delete(id);
+      }
     }
     for (const id of this.listCache.keys()) {
       if (!seen.has(id)) this.listCache.delete(id);
@@ -392,6 +418,7 @@ export class TeamStore {
     }
     this.connections.clear();
     this.listCache.clear();
+    this.skipWarnings.clear();
     this.scheduler = undefined;
     if (failures.length) throw new AggregateError(failures, "Failed to close team storage");
   }

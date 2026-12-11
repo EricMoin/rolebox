@@ -5,6 +5,9 @@
  * `../types.checkpoint.ts`. This module provides the filesystem-based
  * implementation `FileSystemCheckpointStore`.
  *
+ * No dispatch lifecycle path writes checkpoints today; this is the explicit
+ * programmatic/CLI surface (`checkpoint list|clean`, monitor snapshots).
+ *
  * @module
  */
 

@@ -15,6 +15,7 @@ import { metrics } from "../persistence/metrics.ts";
 import { notifyParent } from "../notification.ts";
 import { withTimeout } from "./with-timeout.ts";
 import { MATERIALIZE_TIMEOUT_MS } from "../config.ts";
+import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
 import {
   SessionCreateRejectedError,
   isSessionCreateRejected,
@@ -246,6 +247,13 @@ export async function reopenForContinuation(
   if (!transition(d, taskId, ["completed", "error", "timeout"], "running", { completedAt: undefined })) {
     throw new Error(`Task '${taskId}' cannot be reopened from status '${task.status}'`);
   }
+  // A reopened run is a fresh completion run: clear the previous final-notify
+  // dedup entry (and any stale outbox entry from the prior completion) so the
+  // next completion sends a new <system-reminder>, and drop HITL signals left
+  // over from a resolved/abandoned pause.
+  d.notificationState.forget(taskId);
+  d.notifyOutbox.delete(taskId);
+  if (currentTask.sessionId) sessionSignalLedger.clearHitlSignals(currentTask.sessionId);
   const previousCleanup = d.cleanupTimers.get(taskId);
   if (previousCleanup) {
     clearTimeout(previousCleanup);

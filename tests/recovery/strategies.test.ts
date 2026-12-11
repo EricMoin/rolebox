@@ -214,26 +214,48 @@ describe("summarizeStrategy", () => {
     expect(injected[0]).toContain("SUMMARIZATION");
   });
 
-  it("returns success when prompt succeeds", async () => {
+  it("returns success when an explicitly configured provider/model pair succeeds", async () => {
     const prompt = vi.fn(() => Promise.resolve({ id: "msg-1" }));
     const ctx = makeCtx({
+      stepConfig: { providerID: "provider-a", model: "model-a" },
       sessionClient: { prompt } as any,
       error: makeError({ message: "too many tokens" }),
     });
     const result = await summarizeStrategy.execute(ctx);
     expect(result.status).toBe("success");
+    expect(prompt).toHaveBeenCalledWith(
+      "test-session",
+      expect.objectContaining({ model: { providerID: "provider-a", modelID: "model-a" } }),
+    );
   });
 
-  it("falls back to inject when prompt throws", async () => {
-    const prompt = vi.fn(() => Promise.reject(new Error("api down")));
+  it("injects the summarize directive instead of sending an invalid provider when provider is missing", async () => {
+    const prompt = vi.fn(() => Promise.resolve({ id: "msg-1" }));
     const injected: string[] = [];
     const ctx = makeCtx({
+      stepConfig: { model: "model-only" },
       sessionClient: { prompt } as any,
       inject: (t) => { injected.push(t); },
       error: makeError({ message: "too many tokens" }),
     });
     const result = await summarizeStrategy.execute(ctx);
     expect(result.status).toBe("retry");
+    expect(prompt).not.toHaveBeenCalled();
+    expect(injected[0]).toContain("SUMMARIZATION");
+  });
+
+  it("falls back to inject when prompt throws", async () => {
+    const prompt = vi.fn(() => Promise.reject(new Error("api down")));
+    const injected: string[] = [];
+    const ctx = makeCtx({
+      stepConfig: { providerID: "provider-a", model: "model-a" },
+      sessionClient: { prompt } as any,
+      inject: (t) => { injected.push(t); },
+      error: makeError({ message: "too many tokens" }),
+    });
+    const result = await summarizeStrategy.execute(ctx);
+    expect(result.status).toBe("retry");
+    expect(prompt).toHaveBeenCalled();
     expect(injected.length).toBeGreaterThan(0);
   });
 });
@@ -272,25 +294,41 @@ describe("fallbackModelStrategy", () => {
     expect(result.status).toBe("next_strategy");
   });
 
-  it("returns success when prompt succeeds", async () => {
+  it("returns success when an explicitly configured provider/model pair succeeds", async () => {
     const prompt = vi.fn(() => Promise.resolve({ id: "msg-1" }));
     const ctx = makeCtx({
-      stepConfig: { model: "claude-3-haiku" },
+      stepConfig: { providerID: "provider-a", model: "claude-3-haiku" },
       sessionClient: { prompt } as any,
       error: makeError({ message: "model overloaded" }),
     });
     const result = await fallbackModelStrategy.execute(ctx);
     expect(result.status).toBe("success");
+    expect(prompt).toHaveBeenCalledWith(
+      "test-session",
+      expect.objectContaining({ model: { providerID: "provider-a", modelID: "claude-3-haiku" } }),
+    );
+  });
+
+  it("skips without calling prompt when providerID is missing instead of sending the literal fallback provider", async () => {
+    const prompt = vi.fn(() => Promise.resolve({ id: "msg-1" }));
+    const ctx = makeCtx({
+      stepConfig: { model: "claude-3-haiku" },
+      sessionClient: { prompt } as any,
+    });
+    const result = await fallbackModelStrategy.execute(ctx);
+    expect(result.status).toBe("next_strategy");
+    expect(prompt).not.toHaveBeenCalled();
   });
 
   it("returns next_strategy when prompt throws", async () => {
     const prompt = vi.fn(() => Promise.reject(new Error("no fallback available")));
     const ctx = makeCtx({
-      stepConfig: { model: "gpt-3.5" },
+      stepConfig: { providerID: "provider-b", model: "gpt-3.5" },
       sessionClient: { prompt } as any,
     });
     const result = await fallbackModelStrategy.execute(ctx);
     expect(result.status).toBe("next_strategy");
+    expect(prompt).toHaveBeenCalled();
   });
 });
 

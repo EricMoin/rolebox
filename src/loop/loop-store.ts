@@ -299,6 +299,9 @@ export class LoopStore {
           break;
         case "running":
         case "pending":
+        case "awaiting_approval":
+          // awaiting_approval is a HITL pause, not a terminal worker outcome:
+          // keep the loop waiting for the approve/reject terminal transition.
           state.phase = "awaiting_worker";
           break;
         default:

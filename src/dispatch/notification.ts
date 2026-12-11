@@ -5,6 +5,8 @@ import { logEvent, withLogScope } from "../log/index.ts";
 import { metrics } from "./persistence/metrics.ts";
 import { buildReminder, type ReminderField } from "../prompt/reminder.ts";
 import { formatDuration } from "../utils/text-format.ts";
+import { withTimeout } from "./core/with-timeout.ts";
+import { DEFAULT_TIMEOUT_MS } from "../utils/timeout.ts";
 
 const log = createSubLogger("dispatch:notify");
 
@@ -13,11 +15,15 @@ const log = createSubLogger("dispatch:notify");
 export const NOTIFY_MAX_RETRIES = 3;
 export const NOTIFY_BASE_DELAY_MS = 500;
 export const NOTIFY_MAX_DELAY_MS = 5000;
+/** Deadline for one parent-session prompt call (a hung host must not block the queue). */
+export const NOTIFY_PROMPT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 
 export interface NotifyOpts {
   maxRetries?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Deadline for each client.prompt call (default NOTIFY_PROMPT_TIMEOUT_MS). */
+  promptTimeoutMs?: number;
   /** Per-manager notification state; standalone callers share the default state. */
   state?: NotificationState;
 }
@@ -83,6 +89,8 @@ export const MAX_SENT_FINAL_NOTIFIES = 2000;
 export class NotificationState {
   private readonly parentQueues = new Map<string, Promise<boolean>>();
   private readonly sentFinalNotifies = new Set<string>();
+  /** Per-task run epoch bumped by forget(); stale queued sends must not mark sent. */
+  private readonly epochs = new Map<string, number>();
 
   constructor(private readonly maxSentFinalNotifies: number = MAX_SENT_FINAL_NOTIFIES) {}
 
@@ -90,13 +98,36 @@ export class NotificationState {
     return this.sentFinalNotifies.has(taskId);
   }
 
-  markSent(taskId: string): void {
-    if (this.sentFinalNotifies.has(taskId)) return;
+  /** Current notification epoch for a task (bumped whenever the task is reopened). */
+  epoch(taskId: string): number {
+    return this.epochs.get(taskId) ?? 0;
+  }
+
+  /**
+   * Clear the final-notification dedup entry for a task so a reopened task can
+   * notify its parent again. Bumps the task epoch so a notification queued for
+   * the previous run cannot mark the new run as already sent.
+   */
+  forget(taskId: string): void {
+    this.sentFinalNotifies.delete(taskId);
+    const next = this.epoch(taskId) + 1;
+    this.epochs.set(taskId, next);
+  }
+
+  /**
+   * Mark a task's final notification sent. When `epoch` is supplied, a stale
+   * epoch (the task was reopened while this send was in flight) is ignored.
+   * Returns true when the state records the task as sent.
+   */
+  markSent(taskId: string, epoch?: number): boolean {
+    if (epoch !== undefined && epoch !== this.epoch(taskId)) return false;
+    if (this.sentFinalNotifies.has(taskId)) return true;
     this.sentFinalNotifies.add(taskId);
     if (this.sentFinalNotifies.size > this.maxSentFinalNotifies) {
       const oldest = this.sentFinalNotifies.values().next().value;
       if (oldest !== undefined) this.sentFinalNotifies.delete(oldest);
     }
+    return true;
   }
 
   seed(ids: Iterable<string>): void {
@@ -118,6 +149,7 @@ export class NotificationState {
   dispose(): void {
     this.parentQueues.clear();
     this.sentFinalNotifies.clear();
+    this.epochs.clear();
   }
 
   enqueue(parentSessionId: string, fn: () => Promise<boolean>): Promise<boolean> {
@@ -237,10 +269,14 @@ export async function notifyParent(
   const maxRetries = opts?.maxRetries ?? NOTIFY_MAX_RETRIES;
   const baseDelayMs = opts?.baseDelayMs ?? NOTIFY_BASE_DELAY_MS;
   const maxDelayMs = opts?.maxDelayMs ?? NOTIFY_MAX_DELAY_MS;
+  const promptTimeoutMs = opts?.promptTimeoutMs ?? NOTIFY_PROMPT_TIMEOUT_MS;
+  const scheduledEpoch = state.epoch(task.id);
 
   const isTaskFailure = task.status === "error" || task.status === "cancelled" || task.status === "timeout";
 
   const doNotify = async (): Promise<boolean> => {
+    // The task was reopened while this notification sat in the per-parent queue.
+    if (state.epoch(task.id) !== scheduledEpoch) return true;
     const remainingCount = typeof remainingProvider === "function"
       ? remainingProvider()
       : remainingProvider;
@@ -266,13 +302,17 @@ export async function notifyParent(
       let lastError: unknown;
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          await client.prompt(task.parentSessionId, {
-            ...(task.parentAgent ? { agent: task.parentAgent } : {}),
-            parts: [{ type: "text", text }],
-            noReply: false,
-          });
+          await withTimeout(
+            client.prompt(task.parentSessionId, {
+              ...(task.parentAgent ? { agent: task.parentAgent } : {}),
+              parts: [{ type: "text", text }],
+              noReply: false,
+            }),
+            promptTimeoutMs,
+            "notifyParent:prompt",
+          );
           metrics.counter("notify_sent_total").inc();
-          state.markSent(task.id);
+          state.markSent(task.id, scheduledEpoch);
           return true;
         } catch (err) {
           lastError = err;
@@ -296,11 +336,15 @@ export async function notifyParent(
       return false;
     } else {
       try {
-        await client.prompt(task.parentSessionId, {
-          ...(task.parentAgent ? { agent: task.parentAgent } : {}),
-          parts: [{ type: "text", text }],
-          noReply: true,
-        });
+        await withTimeout(
+          client.prompt(task.parentSessionId, {
+            ...(task.parentAgent ? { agent: task.parentAgent } : {}),
+            parts: [{ type: "text", text }],
+            noReply: true,
+          }),
+          promptTimeoutMs,
+          "notifyParent:prompt",
+        );
         metrics.counter("notify_sent_total").inc();
         return true;
       } catch (err) {

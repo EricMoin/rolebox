@@ -361,6 +361,19 @@ describe("LoopStore reconcile", () => {
     expect(loop.phase).toBe("awaiting_worker");
   });
 
+  it("keeps awaiting_worker when worker is awaiting human approval instead of marking failed", async () => {
+    const loop = makeLoop({ phase: "awaiting_worker" });
+    const loops = new Map<string, LoopState>([["l1", loop]]);
+
+    const getWorkerState = async (_taskId: string) =>
+      makeWorkerState("awaiting_approval", true);
+
+    await store.reconcile(loops, getWorkerState);
+
+    expect(loop.phase).toBe("awaiting_worker");
+    expect(loop.errorReason).toBeUndefined();
+  });
+
   it("marks interrupted when worker does not exist", async () => {
     const loop = makeLoop({ phase: "awaiting_worker" });
     const loops = new Map<string, LoopState>([["l1", loop]]);

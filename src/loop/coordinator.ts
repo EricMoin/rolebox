@@ -785,8 +785,10 @@ export class LoopCoordinator {
           continue;
         }
 
-        // Worker still running/pending — re-subscribe terminated listener
-        if (status === "running" || status === "pending") {
+        // Worker still running/pending or paused awaiting human approval —
+        // re-subscribe the terminated listener. awaiting_approval is a pause,
+        // not a failed end; approve/reject later fires the terminal callback.
+        if (status === "running" || status === "pending" || status === "awaiting_approval") {
           this._registerWorkerListener(loop);
           continue;
         }

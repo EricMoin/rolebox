@@ -26,6 +26,7 @@ import {
 } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
+import { uniqueTmpPath } from "../../function/fs-util.ts";
 
 import { createSubLogger } from "../../logger.ts";
 import { shortHash } from "../../utils/state-paths.ts";
@@ -65,6 +66,12 @@ export class MetricsPersister {
 
   private _saveLock: Promise<void> = Promise.resolve();
   /** Serialization lock — chains async writes so only one is in-flight at a time. */
+  /**
+   * Generation of the last started metrics-file write intent. A synchronous
+   * flushSync bumps it so an older in-flight async write discards its temp
+   * file instead of replacing the newer snapshot.
+   */
+  private writeGeneration = 0;
 
   constructor(
     directory: string,
@@ -186,6 +193,7 @@ export class MetricsPersister {
 
   private async _doPersist(): Promise<void> {
     try {
+      const generation = ++this.writeGeneration;
       const snap = metrics.snapshot();
       const json = this.serializeSnapshot(snap);
       const filePath = this.getMetricsFilePath();
@@ -193,11 +201,19 @@ export class MetricsPersister {
 
       mkdirSync(stateDir, { recursive: true });
 
-      const tmp = filePath + ".tmp";
-      await writeFile(tmp, json, "utf-8");
-
-      // Atomic replace: rename-over the destination (see task-store pattern).
-      renameSync(tmp, filePath);
+      const tmp = uniqueTmpPath(filePath);
+      try {
+        await writeFile(tmp, json, "utf-8");
+        if (generation !== this.writeGeneration) {
+          try { unlinkSync(tmp); } catch { /* best effort */ }
+          return;
+        }
+        // Atomic replace: rename-over the destination (see task-store pattern).
+        renameSync(tmp, filePath);
+      } catch (err) {
+        try { unlinkSync(tmp); } catch { /* best effort */ }
+        throw err;
+      }
 
       // Append NDJSON event log line
       this._appendEventLogSync();
@@ -208,6 +224,7 @@ export class MetricsPersister {
 
   /** Synchronous atomic write to the metrics file. */
   private _writeMetricsFileSync(): void {
+    this.writeGeneration++;
     const snap = metrics.snapshot();
     const json = this.serializeSnapshot(snap);
     const filePath = this.getMetricsFilePath();
@@ -215,11 +232,15 @@ export class MetricsPersister {
 
     mkdirSync(stateDir, { recursive: true });
 
-    const tmp = filePath + ".tmp";
-    writeFileSync(tmp, json, "utf-8");
-
-    // Atomic replace: rename-over the destination (see task-store pattern).
-    renameSync(tmp, filePath);
+    const tmp = uniqueTmpPath(filePath);
+    try {
+      writeFileSync(tmp, json, "utf-8");
+      // Atomic replace: rename-over the destination (see task-store pattern).
+      renameSync(tmp, filePath);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch { /* best effort */ }
+      throw err;
+    }
   }
 
   /**
@@ -276,15 +297,14 @@ export class MetricsPersister {
       const keep = Math.max(Math.floor(lines.length / 2), 1);
       const trimmed = lines.slice(lines.length - keep).join("\n") + "\n";
 
-      const tmp = eventPath + ".tmp";
-      writeFileSync(tmp, trimmed, "utf-8");
-
+      const tmp = uniqueTmpPath(eventPath);
       try {
-        unlinkSync(eventPath);
-      } catch {
-        // Ignore
+        writeFileSync(tmp, trimmed, "utf-8");
+        renameSync(tmp, eventPath);
+      } catch (err) {
+        try { unlinkSync(tmp); } catch { /* best effort */ }
+        throw err;
       }
-      renameSync(tmp, eventPath);
     } catch (err) {
       log.warn("Metrics NDJSON truncation failed", err);
     }

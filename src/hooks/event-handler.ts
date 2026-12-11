@@ -131,6 +131,7 @@ async function handleSessionIdle(sid: string, state: HookState, deps: HookDeps):
       log.debug("suppressing auto-continue: origin session in loop-owned phase", {
         sessionID: sid, phase: loopState.phase,
       });
+      return;
     }
   }
   const activeSet = functionSessionState.getActive(sid);

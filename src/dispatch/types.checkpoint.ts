@@ -1,6 +1,10 @@
 /**
  * Snapshot of a task's execution state, enabling mid-execution resume.
- * Saved at structured pause points during the task lifecycle.
+ *
+ * NOTE: rolebox does not currently write checkpoints automatically from the
+ * dispatch lifecycle. This file format is used by the exported programmatic
+ * API and the `rolebox checkpoint list|clean` / monitor surfaces; consumers
+ * that write checkpoints do so explicitly.
  */
 export interface CheckpointData {
   /** Task ID this checkpoint belongs to */

@@ -191,23 +191,47 @@ describe("handleEvent — session.idle", () => {
     expect(prompt).not.toHaveBeenCalled();
   });
 
-  it("suppresses continuation during loop-owned phases", async () => {
+  it("suppresses continuation during loop-owned phases even with an active function", async () => {
+    const sid = "sess-loop-owned";
+    const fnName = "test-fn";
+    const testFn = {
+      name: fnName,
+      description: "test function",
+      content: "test content",
+      filePath: "/tmp/test.ts",
+      source: "role-local" as any,
+      continue_until: "never_satisfied",
+    };
+    const roleFunctionsMap = new Map([["test-role", [testFn]]]);
+    functionRuntime.resetAll();
+    const st = functionRuntime.init(sid, fnName, 1);
+    st.phase = "active";
+    functionSessionState.clear(sid);
+    functionSessionState.activate(sid, [fnName]);
+
     const getLoopState = vi.fn(() => ({ phase: "summarizing" }));
     const isActiveLoopOrigin = vi.fn(() => true);
     const prompt = vi.fn(() => Promise.resolve({ id: "ok" }));
     const deps = minimalDeps({
+      roleFunctionsMap,
       dispatchManager: { handleSessionIdle: vi.fn(() => {}), isSyncSession: vi.fn(() => false), getInflightCount: vi.fn(() => 0) } as any,
       loopManager: { isActiveLoopOrigin, getLoopState } as any,
       session: { prompt } as any,
     });
 
-    await handleEvent(
-      makeEvent("session.idle", { sessionID: "sess-1" }),
-      makeState(),
-      deps,
-    );
+    try {
+      await handleEvent(
+        makeEvent("session.idle", { sessionID: sid }),
+        makeState(),
+        deps,
+      );
 
-    expect(prompt).not.toHaveBeenCalled();
+      expect(prompt).not.toHaveBeenCalled();
+      expect(functionRuntime.get(sid, fnName)!.continuationCount).toBe(0);
+    } finally {
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+    }
   });
 
   it("does not suppress continuation when loop phase is not owned", async () => {

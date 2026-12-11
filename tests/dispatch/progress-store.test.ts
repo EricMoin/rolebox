@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -270,7 +270,7 @@ describe("InMemoryProgressStore", () => {
       expect(parsed[0].stage).toBe("write");
     });
 
-    it("clearProgress writes empty array to disk", () => {
+    it("clearProgress removes the task's disk file instead of writing an empty array", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-disk-clear-"));
       dirs.push(dir);
       const store = new InMemoryProgressStore(dir);
@@ -278,15 +278,41 @@ describe("InMemoryProgressStore", () => {
       store.addProgressEvent("task_clr", makeEvent("task_clr", "a", "before clear"));
       store.flushSync();
 
-      store.clearProgress("task_clr");
-
       const progressDir = join(dir, ".rolebox", "state", "progress");
       const filePath = join(progressDir, "task_clr.json");
       expect(existsSync(filePath)).toBe(true);
 
-      const raw = readFileSync(filePath, "utf-8");
-      const parsed = JSON.parse(raw) as ProgressEvent[];
-      expect(parsed).toEqual([]);
+      store.clearProgress("task_clr");
+
+      expect(existsSync(filePath)).toBe(false);
+      expect(readdirSync(progressDir).filter((f) => f.includes("task_clr"))).toEqual([]);
+    });
+
+    it("clearProgress releases the per-task generation entry", () => {
+      const store = makeStore();
+      store.addProgressEvent("task_gen", makeEvent("task_gen", "a", "first"));
+      store.flushSync();
+      const internals = store as any;
+      expect(internals.generations.has("task_gen")).toBe(true);
+      store.clearProgress("task_gen");
+      expect(internals.generations.has("task_gen")).toBe(false);
+      store.dispose();
+    });
+
+    it("clearProgress on an unknown task removes its stale disk file and generation entry", () => {
+      const dir = mkdtempSync(join(tmpdir(), "progress-ghost-clear-"));
+      dirs.push(dir);
+      const progressDir = join(dir, ".rolebox", "state", "progress");
+      mkdirSync(progressDir, { recursive: true });
+      const ghostPath = join(progressDir, "ghost-task.json");
+      writeFileSync(ghostPath, "[]", "utf-8");
+      const store = new InMemoryProgressStore(dir);
+      const internals = store as any;
+      internals.generations.set("ghost-task", 4);
+      store.clearProgress("ghost-task");
+      expect(existsSync(ghostPath)).toBe(false);
+      expect(internals.generations.has("ghost-task")).toBe(false);
+      store.dispose();
     });
 
     it("no temporary file remains after write", () => {
@@ -311,7 +337,7 @@ describe("InMemoryProgressStore", () => {
       store.dispose();
     });
 
-    it("a pending async write cannot overwrite a newer clear", async () => {
+    it("a pending async write cannot recreate a cleared task's file", async () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-race-"));
       dirs.push(dir);
       const store = new InMemoryProgressStore(dir);
@@ -321,7 +347,8 @@ describe("InMemoryProgressStore", () => {
       store.clearProgress("task_race");
       await stale;
       const filePath = join(dir, ".rolebox", "state", "progress", "task_race.json");
-      expect(JSON.parse(readFileSync(filePath, "utf-8"))).toEqual([]);
+      expect(existsSync(filePath)).toBe(false);
+      expect(internals.generations.has("task_race")).toBe(false);
       store.dispose();
     });
   });

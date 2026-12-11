@@ -15,7 +15,7 @@
  * @module recovery/state
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { atomicWriteSync, renameWithReplacement, uniqueTmpPath } from "../function/fs-util.ts";
@@ -24,6 +24,10 @@ import { createSubLogger } from "../logger.ts";
 import type { RecoveryState, RecoveryAttempt } from "./types.ts";
 
 const log = createSubLogger("recovery:state");
+
+/** Default retention for persisted per-session recovery state files (7 days). */
+export const DEFAULT_RECOVERY_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const EXPIRY_SWEEP_INTERVAL_MS = 60_000;
 
 function cloneState(state: RecoveryState): RecoveryState {
   return structuredClone(state);
@@ -74,6 +78,7 @@ export class RecoveryStateStore {
    * superseded write can never clobber newer on-disk state.
    */
   private writeGen: Map<string, number> = new Map();
+  private lastExpirySweepAt = 0;
 
   constructor(workspaceDir: string) {
     this.workspaceDir = workspaceDir;
@@ -84,6 +89,17 @@ export class RecoveryStateStore {
     const next = (this.writeGen.get(sessionID) ?? 0) + 1;
     this.writeGen.set(sessionID, next);
     return next;
+  }
+
+  /**
+   * Drop generation/chain bookkeeping once a session has no pending or
+   * in-flight write and no retained transient state. Keeps long-lived hosts
+   * from accumulating one map entry per historical session.
+   */
+  private releaseSessionIfIdle(sessionID: string): void {
+    if (this.inFlight.has(sessionID) || this.dirty.has(sessionID) || this.latest.has(sessionID)) return;
+    this.writeChains.delete(sessionID);
+    this.writeGen.delete(sessionID);
   }
 
   /** Resolve the on-disk path for a given session's recovery state file. */
@@ -150,6 +166,7 @@ export class RecoveryStateStore {
           this.inFlight.delete(sessionID);
           if (this.writeChains.get(sessionID) === task) this.writeChains.delete(sessionID);
           if (!this.dirty.has(sessionID)) this.latest.delete(sessionID);
+          this.releaseSessionIfIdle(sessionID);
         }
       });
     this.writeChains.set(sessionID, task);
@@ -210,6 +227,7 @@ export class RecoveryStateStore {
       if (gen >= (this.writeGen.get(sessionID) ?? 0)) {
         this.dirty.delete(sessionID);
         if (!this.inFlight.has(sessionID)) this.latest.delete(sessionID);
+        this.releaseSessionIfIdle(sessionID);
       }
       return true;
     } catch (err) {
@@ -243,6 +261,7 @@ export class RecoveryStateStore {
    * back-to-back calls never lose each other's attempts to an in-flight write.
    */
   recordAttempt(sessionID: string, attempt: RecoveryAttempt): void {
+    this.maybeSweepExpired();
     const existing = this.dirty.get(sessionID)
       ?? this.loadDisk(sessionID)
       ?? emptyState(sessionID);
@@ -268,6 +287,7 @@ export class RecoveryStateStore {
     chainKey: string,
     update: { currentStep?: number; startTime?: number; totalAttempts?: number },
   ): void {
+    this.maybeSweepExpired();
     const existing = this.dirty.get(sessionID)
       ?? this.loadDisk(sessionID)
       ?? emptyState(sessionID);
@@ -297,6 +317,67 @@ export class RecoveryStateStore {
     } catch {
       // Silently ignore — nothing to clean up
     }
+    this.releaseSessionIfIdle(sessionID);
+  }
+
+  /** Throttled background prune of old per-session state files. */
+  private maybeSweepExpired(now: number = Date.now()): void {
+    if (now - this.lastExpirySweepAt < EXPIRY_SWEEP_INTERVAL_MS) return;
+    this.lastExpirySweepAt = now;
+    try {
+      this.cleanupExpired(DEFAULT_RECOVERY_STATE_TTL_MS, now);
+    } catch {
+      // Best-effort sweep — never break recovery on a scan failure.
+    }
+  }
+
+  /**
+   * Remove persisted recovery state files whose mtime is older than `ttlMs`.
+   * Sessions with pending or in-flight writes are skipped. Returns removed count.
+   */
+  cleanupExpired(
+    ttlMs: number = DEFAULT_RECOVERY_STATE_TTL_MS,
+    now: number = Date.now(),
+  ): number {
+    const dir = stateDirFor(this.workspaceDir);
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return 0;
+    }
+    const cutoff = now - Math.max(ttlMs, 0);
+    let removed = 0;
+    for (const name of names) {
+      if (!name.startsWith("recovery-") || !name.endsWith(".json")) continue;
+      const encoded = name.slice("recovery-".length, -".json".length);
+      let sessionID: string;
+      try {
+        sessionID = decodeURIComponent(encoded);
+      } catch {
+        continue;
+      }
+      if (this.dirty.has(sessionID) || this.latest.has(sessionID) || this.inFlight.has(sessionID)) {
+        continue;
+      }
+      const fp = join(dir, name);
+      let mtimeMs: number;
+      try {
+        mtimeMs = statSync(fp).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (mtimeMs >= cutoff) continue;
+      try {
+        rmSync(fp, { force: true });
+      } catch {
+        continue;
+      }
+      removed++;
+      this.writeChains.delete(sessionID);
+      this.writeGen.delete(sessionID);
+    }
+    return removed;
   }
 
   /**

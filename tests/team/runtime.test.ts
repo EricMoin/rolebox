@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ISessionClient } from "../../src/platform/ports/session-client.ts";
@@ -92,6 +92,17 @@ function setup(memberProblem?: (roleId: string) => string | undefined,
 }
 
 describe("durable team runtime", () => {
+  it("keeps reconciliation and listing working when another team record is corrupt", async () => {
+    const f = setup();
+    const teamDir = join(f.directory, ".rolebox", "team");
+    mkdirSync(join(teamDir, "broken"), { recursive: true });
+    writeFileSync(join(teamDir, "broken", "team.sqlite"), "not a SQLite database");
+    f.runtime.add(owner, f.team.id, "designer");
+    f.runtime.send(owner, f.team.id, { kind: "message", content: "Start collaboration" });
+    await expect(f.runtime.tick()).resolves.toBeUndefined();
+    expect(f.prompts.length).toBeGreaterThanOrEqual(1);
+    expect(f.runtime.list(owner).map(team => team.id)).toContain(f.team.id);
+  });
   it.each(["rolebox-workbench", undefined])("retains the team's initial preset (%s) when a peer first wakes after restart", async initial => {
     const creatorPreset = vi.fn((): string | undefined => initial);
     const f = setup(undefined, undefined, creatorPreset);

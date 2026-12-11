@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -450,4 +450,67 @@ describe("SessionSignalLedger store switching and timers", () => {
   });
 });
 
+});
+
+describe("SessionSignalLedger HITL clearing and retention", () => {
+  it("clearHitlSignals removes pausing signals while preserving terminating signals", () => {
+    const ledger = freshLedger();
+    ledger.record("s1", SIGNAL_TYPE.ANSWER, { ok: true });
+    ledger.record("s1", SIGNAL_TYPE.NEED_APPROVAL, { gate: 1 });
+    ledger.record("s1", SIGNAL_TYPE.BLOCKED, { gate: 2 });
+    expect(ledger.clearHitlSignals("s1")).toBe(true);
+    expect(ledger.getHitlSignal("s1")).toBeNull();
+    expect(ledger.hasSignal("s1", SIGNAL_TYPE.ANSWER)).toBe(true);
+    expect(ledger.clearHitlSignals("s1")).toBe(false);
+  });
+
+  it("clearSignal removes one signal type only", () => {
+    const ledger = freshLedger();
+    ledger.record("s1", SIGNAL_TYPE.ANSWER, {});
+    ledger.record("s1", SIGNAL_TYPE.NEED_APPROVAL, {});
+    expect(ledger.clearSignal("s1", SIGNAL_TYPE.NEED_APPROVAL)).toBe(true);
+    expect(ledger.hasSignal("s1", SIGNAL_TYPE.NEED_APPROVAL)).toBe(false);
+    expect(ledger.hasSignal("s1", SIGNAL_TYPE.ANSWER)).toBe(true);
+  });
+
+  it("prunes stale sessions and removes them from the persisted state file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "session-signalledger-prune-"));
+    try {
+      const ledger = freshLedger();
+      ledger.setStoreDirectory(dir);
+      ledger.record("stale", SIGNAL_TYPE.ANSWER, { old: true });
+      ledger.record("fresh", SIGNAL_TYPE.ESCALATE, { keep: true });
+      ledger.flushSync();
+      (ledger as any).lastActivity.set("stale", 1000);
+
+      expect(ledger.pruneExpired(5000, 10_000)).toBe(1);
+      expect(ledger.hasSignal("stale", SIGNAL_TYPE.ANSWER)).toBe(false);
+      expect(ledger.hasSignal("fresh", SIGNAL_TYPE.ESCALATE)).toBe(true);
+      ledger.flushSync();
+
+      const reloaded = freshLedger();
+      reloaded.setStoreDirectory(dir);
+      reloaded.recover();
+      expect(reloaded.hasSignal("stale", SIGNAL_TYPE.ANSWER)).toBe(false);
+      expect(reloaded.hasSignal("fresh", SIGNAL_TYPE.ESCALATE)).toBe(true);
+
+      const stateFile = readdirSync(join(dir, ".rolebox", "state"))
+        .find((name) => name.startsWith("signalledger-"));
+      expect(stateFile).toBeDefined();
+      const raw = readFileSync(join(dir, ".rolebox", "state", stateFile!), "utf-8");
+      expect(raw).not.toContain("stale");
+      expect(raw).toContain("fresh");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prunes expired sessions opportunistically on new records", () => {
+    const ledger = freshLedger();
+    ledger.record("old", SIGNAL_TYPE.ANSWER, {});
+    (ledger as any).lastActivity.set("old", 0);
+    ledger.record("new", SIGNAL_TYPE.ANSWER, {});
+    expect(ledger.hasSignal("old", SIGNAL_TYPE.ANSWER)).toBe(false);
+    expect(ledger.hasSignal("new", SIGNAL_TYPE.ANSWER)).toBe(true);
+  });
 });

@@ -143,7 +143,7 @@ export class Histogram {
  * empty structure.
  */
 export class MetricsRegistry {
-  private readonly enabled: boolean;
+  private enabled: boolean;
 
   private counters = new Map<string, Counter>();
   private gauges = new Map<string, Gauge>();
@@ -154,6 +154,11 @@ export class MetricsRegistry {
 
   constructor(enabled?: boolean) {
     this.enabled = enabled ?? !!process.env.ROLEBOX_METRICS;
+  }
+
+  /** Toggle collection at runtime (used by scoped tests and explicit hosts). */
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
   }
 
   counter(name: string, labels?: Record<string, string>): Counter {

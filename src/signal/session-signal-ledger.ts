@@ -9,6 +9,9 @@ export { SIGNAL_TYPE } from "./signal-constants.ts";
 
 const log = createSubLogger("session-signal-ledger");
 
+/** Default retention for per-session signal records (24 h). */
+export const DEFAULT_SIGNAL_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
 // ── Data shapes ────────────────────────────────────────────────────────────
 
 interface SignalRecord {
@@ -16,9 +19,20 @@ interface SignalRecord {
   payload: unknown;
 }
 
+interface PersistedSession {
+  sessionId: string;
+  signals: SignalRecord[];
+  updatedAt?: number;
+}
+
 interface LedgerFileShape {
   version: 1;
-  sessions: { sessionId: string; signals: SignalRecord[] }[];
+  sessions: PersistedSession[];
+}
+
+interface LedgerLoaded {
+  signals: Map<string, Map<string, SignalRecord>>;
+  activity: Map<string, number>;
 }
 
 // ── Persistent store (mirrors FunctionRuntimeStore) ────────────────────────
@@ -44,10 +58,12 @@ class SessionSignalLedgerStore {
 
   private toFile(
     signals: Map<string, Map<string, SignalRecord>>,
+    activity: Map<string, number>,
   ): string {
     const sessions = [...signals].map(([sessionId, sigMap]) => ({
       sessionId,
       signals: [...sigMap.values()],
+      ...(activity.has(sessionId) ? { updatedAt: activity.get(sessionId) } : {}),
     }));
     return JSON.stringify(
       { version: 1, sessions } satisfies LedgerFileShape,
@@ -58,33 +74,38 @@ class SessionSignalLedgerStore {
 
   async save(
     signals: Map<string, Map<string, SignalRecord>>,
+    activity: Map<string, number>,
   ): Promise<void> {
     this._lock = this._lock.then(
-      () => this._doSave(signals),
-      () => this._doSave(signals),
+      () => this._doSave(signals, activity),
+      () => this._doSave(signals, activity),
     );
     return this._lock;
   }
 
   private async _doSave(
     signals: Map<string, Map<string, SignalRecord>>,
+    activity: Map<string, number>,
   ): Promise<void> {
     try {
-      await atomicWrite(this.statePath(), this.toFile(signals));
+      await atomicWrite(this.statePath(), this.toFile(signals, activity));
     } catch (err) {
       log.warn("SessionSignalLedgerStore._doSave failed", err);
     }
   }
 
-  saveSync(signals: Map<string, Map<string, SignalRecord>>): void {
+  saveSync(
+    signals: Map<string, Map<string, SignalRecord>>,
+    activity: Map<string, number>,
+  ): void {
     try {
-      atomicWriteSync(this.statePath(), this.toFile(signals));
+      atomicWriteSync(this.statePath(), this.toFile(signals, activity));
     } catch (err) {
       log.warn("SessionSignalLedgerStore.saveSync failed", err);
     }
   }
 
-  load(): Map<string, Map<string, SignalRecord>> | null {
+  load(): LedgerLoaded | null {
     let raw: string;
     try {
       raw = readFileSync(this.statePath(), "utf-8");
@@ -97,15 +118,22 @@ class SessionSignalLedgerStore {
       if (parsed.version !== 1 || !Array.isArray(parsed.sessions)) {
         return null;
       }
-      const out = new Map<string, Map<string, SignalRecord>>();
+      const signals = new Map<string, Map<string, SignalRecord>>();
+      const activity = new Map<string, number>();
       for (const s of parsed.sessions) {
         const m = new Map<string, SignalRecord>();
         for (const sig of s.signals) {
           m.set(sig.type, sig);
         }
-        out.set(s.sessionId, m);
+        signals.set(s.sessionId, m);
+        // Legacy files without updatedAt keep their sessions until the next
+        // TTL sweep; new writes always stamp updatedAt.
+        activity.set(
+          s.sessionId,
+          typeof s.updatedAt === "number" ? s.updatedAt : Date.now(),
+        );
       }
-      return out;
+      return { signals, activity };
     } catch {
       return null;
     }
@@ -125,6 +153,8 @@ class SessionSignalLedgerStore {
  */
 export class SessionSignalLedger {
   private signals = new Map<string, Map<string, SignalRecord>>();
+  /** Epoch-ms last mutation per session — drives TTL pruning. */
+  private lastActivity = new Map<string, number>();
   private store?: SessionSignalLedgerStore;
   private _dirty = false;
   private _timer?: ReturnType<typeof setTimeout>;
@@ -143,7 +173,12 @@ export class SessionSignalLedger {
   recover(): void {
     if (!this.store) return;
     const loaded = this.store.load();
-    if (loaded) this.signals = loaded;
+    if (loaded) {
+      this.signals = loaded.signals;
+      this.lastActivity = loaded.activity;
+      const removed = this.pruneInternal(DEFAULT_SIGNAL_SESSION_TTL_MS, Date.now());
+      if (removed > 0) this._persist();
+    }
   }
 
   // ── Mutation ─────────────────────────────────────────────────────────────
@@ -153,8 +188,12 @@ export class SessionSignalLedger {
    *
    * - `payload` is normalized to `null` when absent or `undefined`.
    * - Recording the same type again overwrites the previous entry.
+   * - Expired sessions are pruned opportunistically so a long-lived host
+   *   does not accumulate per-session records forever.
    */
   record(sessionID: string, type: string, payload?: unknown): void {
+    const now = Date.now();
+    this.pruneInternal(DEFAULT_SIGNAL_SESSION_TTL_MS, now);
     let sessionSignals = this.signals.get(sessionID);
     if (!sessionSignals) {
       sessionSignals = new Map();
@@ -164,7 +203,45 @@ export class SessionSignalLedger {
       type,
       payload: payload !== undefined ? payload : null,
     });
+    this.lastActivity.set(sessionID, now);
     this._persist();
+  }
+
+  /** Remove one signal type for a session (per-type clear). */
+  clearSignal(sessionID: string, type: string): boolean {
+    const sessionSignals = this.signals.get(sessionID);
+    if (!sessionSignals || !sessionSignals.delete(type)) return false;
+    if (sessionSignals.size === 0) {
+      this.signals.delete(sessionID);
+      this.lastActivity.delete(sessionID);
+    } else {
+      this.lastActivity.set(sessionID, Date.now());
+    }
+    this._persist();
+    return true;
+  }
+
+  /**
+   * Remove every HITL (pausing) signal for a session while keeping other
+   * signals such as terminating results. Used when approve/reject resolves a
+   * paused task so a later continuation cannot re-pause on a stale signal.
+   */
+  clearHitlSignals(sessionID: string): boolean {
+    const sessionSignals = this.signals.get(sessionID);
+    if (!sessionSignals) return false;
+    let removed = false;
+    for (const type of HITL_SIGNALS_BY_PRIORITY) {
+      if (sessionSignals.delete(type)) removed = true;
+    }
+    if (!removed) return false;
+    if (sessionSignals.size === 0) {
+      this.signals.delete(sessionID);
+      this.lastActivity.delete(sessionID);
+    } else {
+      this.lastActivity.set(sessionID, Date.now());
+    }
+    this._persist();
+    return true;
   }
 
   // ── Query ────────────────────────────────────────────────────────────────
@@ -221,7 +298,36 @@ export class SessionSignalLedger {
   clearSession(sessionID: string): void {
     if (!this.signals.has(sessionID)) return;
     this.signals.delete(sessionID);
+    this.lastActivity.delete(sessionID);
     this._persist();
+  }
+
+  /**
+   * Prune sessions whose last mutation is older than `ttlMs`. Persists the
+   * pruned ledger when anything was removed. Returns the removed count.
+   */
+  pruneExpired(ttlMs: number = DEFAULT_SIGNAL_SESSION_TTL_MS, now: number = Date.now()): number {
+    const removed = this.pruneInternal(ttlMs, now);
+    if (removed > 0) this._persist();
+    return removed;
+  }
+
+  private pruneInternal(ttlMs: number, now: number): number {
+    if (this.signals.size === 0) return 0;
+    const cutoff = now - Math.max(ttlMs, 0);
+    let removed = 0;
+    for (const [sessionID] of this.signals) {
+      const last = this.lastActivity.get(sessionID);
+      // A session without activity metadata is treated as current until its
+      // next mutation stamps it.
+      if (last === undefined) continue;
+      if (last < cutoff) {
+        this.signals.delete(sessionID);
+        this.lastActivity.delete(sessionID);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   // ── Persistence (debounced, mirrors FunctionRuntimeManager) ──────────────
@@ -234,7 +340,7 @@ export class SessionSignalLedger {
       this._timer = undefined;
       if (!this._dirty) return;
       this._dirty = false;
-      this.store!.save(this.signals).catch((err) => {
+      this.store!.save(this.signals, this.lastActivity).catch((err) => {
         log.warn("Failed to persist session signal ledger", { err });
       });
     }, 500);
@@ -249,7 +355,7 @@ export class SessionSignalLedger {
     }
     if (!this._dirty || !this.store) return;
     this._dirty = false;
-    this.store.saveSync(this.signals);
+    this.store.saveSync(this.signals, this.lastActivity);
   }
 
   /**
@@ -263,6 +369,7 @@ export class SessionSignalLedger {
       this._timer = undefined;
     }
     this.signals.clear();
+    this.lastActivity.clear();
     this._dirty = false;
   }
 }

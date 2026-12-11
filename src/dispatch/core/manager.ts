@@ -240,14 +240,7 @@ export class DispatchManager {
    * Returns false if the task is not in awaiting_approval state or not found.
    */
   async approveTask(taskId: string): Promise<boolean> {
-    const task = this.tasks.get(taskId);
-    if (!task || task.status !== "awaiting_approval") return false;
-    task.status = "completed";
-    task.completedAt = new Date();
-    this.orchestrator.persistState();
-    this.orchestrator.scheduleCleanup(taskId);
-    void this.notifyCompletion(task, this.getInflightCount(task.parentSessionId));
-    return true;
+    return this.lifecycle.approveTask(taskId);
   }
 
   /**
@@ -256,15 +249,7 @@ export class DispatchManager {
    * Returns false if the task is not in awaiting_approval state or not found.
    */
   async rejectTask(taskId: string, reason?: string): Promise<boolean> {
-    const task = this.tasks.get(taskId);
-    if (!task || task.status !== "awaiting_approval") return false;
-    task.status = "error";
-    task.error = reason ?? "Rejected by parent";
-    task.completedAt = new Date();
-    this.orchestrator.persistState();
-    this.orchestrator.scheduleCleanup(taskId);
-    void this.notifyCompletion(task, this.getInflightCount(task.parentSessionId));
-    return true;
+    return this.lifecycle.rejectTask(taskId, reason);
   }
 
   async getResult(

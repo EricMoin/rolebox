@@ -258,7 +258,7 @@ describe("team store", () => {
     }
   });
 
-  it("ignores only reserved unpublished creation directories left by interrupted writers", async () => {
+  it("skips reserved/staging and invalid-named directories left in the team root", async () => {
     const { directory, store } = await fixture();
     const staging = join(directory, ".team-create-00000000-0000-0000-0000-000000000000");
     mkdirSync(staging);
@@ -266,7 +266,7 @@ describe("team store", () => {
     store.create(state());
     expect(store.list()).toEqual([state()]);
     mkdirSync(join(directory, ".team-create-invalid"));
-    expect(() => store.list()).toThrow("Invalid team ID");
+    expect(store.list()).toEqual([state()]);
   });
 
   it("rejects unsafe IDs and missing teams without creating database files", async () => {
@@ -281,7 +281,7 @@ describe("team store", () => {
     expect(store.list()).toEqual([]);
   });
 
-  it("refuses existing or incomplete team directories instead of overwriting or hiding them", async () => {
+  it("refuses existing or incomplete team directories for explicit operations while list skips them", async () => {
     const { directory, store } = await fixture();
     store.create(state());
     expect(() => store.create(state())).toThrow("already exists");
@@ -289,20 +289,21 @@ describe("team store", () => {
     mkdirSync(join(directory, "incomplete"));
     expect(() => store.create(state("incomplete"))).toThrow("already exists");
     expect(() => store.read("incomplete")).toThrow("corrupt");
-    expect(() => store.list()).toThrow("corrupt");
+    expect(store.list()).toEqual([state()]);
   });
 
-  it("refuses symbolic links for team directories and databases", async () => {
+  it("refuses symbolic links for explicit reads while list skips them", async () => {
     const { root, directory, store } = await fixture();
     const outside = join(root, "outside");
     mkdirSync(outside);
     symlinkSync(outside, join(directory, "linked-team"), "junction");
-    expect(() => store.read("linked-team")).toThrow("Unsafe");
-    expect(() => store.list()).toThrow("Unsafe");
     mkdirSync(join(directory, "linked-file"));
     writeFileSync(join(outside, "database"), "outside");
     symlinkSync(join(outside, "database"), join(directory, "linked-file", "team.sqlite"));
+    store.create(state());
+    expect(() => store.read("linked-team")).toThrow("Unsafe");
     expect(() => store.read("linked-file")).toThrow("Unsafe");
+    expect(store.list().map(team => team.id)).toEqual(["team-one"]);
   });
 
   it("rejects malformed or incompatible snapshots on reads, listing, and updates", async () => {
@@ -326,7 +327,7 @@ describe("team store", () => {
       for (const body of variants) {
         db.run("UPDATE team_state SET state = ? WHERE id = 1", body);
         expect(() => store.read("team-one")).toThrow();
-        expect(() => store.list()).toThrow();
+        expect(store.list()).toEqual([]);
         let invoked = false;
         expect(() => store.update("team-one", () => { invoked = true; })).toThrow();
         expect(invoked).toBe(false);
@@ -335,21 +336,44 @@ describe("team store", () => {
       db.run("DELETE FROM team_state WHERE id = 1");
       expect(() => store.read("team-one")).toThrow("corrupt");
       expect(() => store.update("team-one", () => {})).toThrow("corrupt");
+      expect(store.list()).toEqual([]);
     } finally { db.close(); }
   });
 
-  it("rejects invalid database contents and cannot be reused after close", async () => {
+  it("rejects invalid database contents on read while list skips it, and refuses reuse after close", async () => {
     const { directory, store } = await fixture();
     mkdirSync(join(directory, "broken"));
     writeFileSync(join(directory, "broken", "team.sqlite"), "not a SQLite database");
     expect(() => store.read("broken")).toThrow();
-    expect(() => store.list()).toThrow();
+    expect(store.list()).toEqual([]);
     expect(() => store.create(state("broken"))).toThrow("already exists");
     store.close();
     store.close();
     expect(() => store.create(state())).toThrow("closed");
     expect(() => store.read("team-one")).toThrow("closed");
     expect(() => store.list()).toThrow("closed");
+  });
+
+  it("lists healthy teams alongside corrupt, unsupported-version, unsafe and symlinked records", async () => {
+    const { root, directory, store } = await fixture();
+    store.create(state("good-one"));
+    store.create(state("good-two"));
+    store.create(state("future-version"));
+    const db = createDatabaseSync(join(directory, "future-version", "team.sqlite"));
+    try {
+      db.run("UPDATE team_state SET state = ? WHERE id = 1", JSON.stringify({ ...state("future-version"), version: 2 }));
+    } finally { db.close(); }
+    mkdirSync(join(directory, "broken"));
+    writeFileSync(join(directory, "broken", "team.sqlite"), "not a SQLite database");
+    const outside = join(root, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(directory, "linked-team"), "junction");
+
+    expect(store.list().map(team => team.id)).toEqual(["good-one", "good-two"]);
+    // Explicit reads still report the precise per-record error.
+    expect(() => store.read("future-version")).toThrow("Unsupported team state version");
+    expect(() => store.read("broken")).toThrow("corrupt");
+    expect(() => store.read("linked-team")).toThrow("Unsafe");
   });
   it("caches unchanged team snapshots for list and invalidates on updates", async () => {
     const { directory, store } = await fixture();

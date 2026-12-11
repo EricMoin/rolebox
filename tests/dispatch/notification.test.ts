@@ -300,18 +300,17 @@ describe("notifyParent", () => {
 
   it("does not throw when promptAsync fails", async () => {
     const client = {
-      
-        prompt: vi.fn(() => Promise.reject(new Error("network error"))),
-      
+      prompt: vi.fn(() => Promise.reject(new Error("network error"))),
     } as unknown as ISessionClient;
 
     const task = createTask();
 
-    notifyParent(client, task, 0);
+    const result = await notifyParent(client, task, 0, { maxRetries: 0 });
 
     await new Promise((r) => setTimeout(r, 10));
 
     // should not have thrown — error is caught internally
+    expect(result).toBe(false);
     expect(client.prompt).toHaveBeenCalledTimes(1);
   });
 
@@ -392,19 +391,18 @@ describe("notifyParent", () => {
 
 describe("notifyParent retry and idempotency", () => {
   let prevMetricsEnv: string | undefined;
-  let metricsActive = false;
+  const metricsInitiallyEnabled = Boolean(process.env.ROLEBOX_METRICS);
 
   beforeAll(() => {
     prevMetricsEnv = process.env.ROLEBOX_METRICS;
     process.env.ROLEBOX_METRICS = "1";
-    const probe = metrics.counter("_probe");
-    probe.inc();
-    const probe2 = metrics.counter("_probe");
-    metricsActive = probe2.peek() > 0;
+    metrics.setEnabled(true);
     metrics.reset();
   });
 
   afterAll(() => {
+    metrics.reset();
+    metrics.setEnabled(metricsInitiallyEnabled);
     if (prevMetricsEnv === undefined) {
       delete process.env.ROLEBOX_METRICS;
     } else {
@@ -442,11 +440,9 @@ describe("notifyParent retry and idempotency", () => {
     await new Promise((r) => setTimeout(r, 200));
 
     expect(promptAsyncMock).toHaveBeenCalledTimes(3);
-    if (metricsActive) {
-      expect(metrics.counter("notify_sent_total").peek()).toBe(1);
-      expect(metrics.counter("notify_retry_total").peek()).toBe(2);
-      expect(metrics.counter("notify_failed_total").peek()).toBe(0);
-    }
+    expect(metrics.counter("notify_sent_total").peek()).toBe(1);
+    expect(metrics.counter("notify_retry_total").peek()).toBe(2);
+    expect(metrics.counter("notify_failed_total").peek()).toBe(0);
   });
 
   it("increments notify_failed_total on final give-up after all retries exhausted", async () => {
@@ -469,11 +465,9 @@ describe("notifyParent retry and idempotency", () => {
     await new Promise((r) => setTimeout(r, 200));
 
     expect(promptAsyncMock).toHaveBeenCalledTimes(3);
-    if (metricsActive) {
-      expect(metrics.counter("notify_retry_total").peek()).toBe(2);
-      expect(metrics.counter("notify_failed_total").peek()).toBe(1);
-      expect(metrics.counter("notify_sent_total").peek()).toBe(0);
-    }
+    expect(metrics.counter("notify_retry_total").peek()).toBe(2);
+    expect(metrics.counter("notify_failed_total").peek()).toBe(1);
+    expect(metrics.counter("notify_sent_total").peek()).toBe(0);
   });
 
   it("final notification is idempotent — second call for same taskId is no-op", async () => {
@@ -570,9 +564,7 @@ describe("notifyParent retry and idempotency", () => {
     await new Promise((r) => setTimeout(r, 5000));
 
     expect(promptAsyncMock).toHaveBeenCalledTimes(NOTIFY_MAX_RETRIES + 1);
-    if (metricsActive) {
-      expect(metrics.counter("notify_sent_total").peek()).toBe(1);
-    }
+    expect(metrics.counter("notify_sent_total").peek()).toBe(1);
   }, 10000);
 
   it("retry delay obeys maxDelayMs upper bound", async () => {
@@ -699,6 +691,22 @@ describe("NotificationState isolation and bounds", () => {
     expect(state.hasSent("c")).toBe(true);
     state.dispose();
     expect(state.hasSent("c")).toBe(false);
+  });
+
+  it("forget clears the dedup entry and invalidates stale notify epochs", () => {
+    const state = createNotificationState();
+    const staleEpoch = state.epoch("task-reopen");
+    state.markSent("task-reopen", staleEpoch);
+    expect(state.hasSent("task-reopen")).toBe(true);
+    state.forget("task-reopen");
+    expect(state.hasSent("task-reopen")).toBe(false);
+    expect(state.epoch("task-reopen")).toBeGreaterThan(staleEpoch);
+    // A send queued for the previous run cannot mark the reopened task sent.
+    expect(state.markSent("task-reopen", staleEpoch)).toBe(false);
+    expect(state.hasSent("task-reopen")).toBe(false);
+    expect(state.markSent("task-reopen", state.epoch("task-reopen"))).toBe(true);
+    expect(state.hasSent("task-reopen")).toBe(true);
+    state.dispose();
   });
 });
 

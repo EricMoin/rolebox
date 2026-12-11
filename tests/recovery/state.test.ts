@@ -13,6 +13,7 @@ import {
   mkdirSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -371,5 +372,88 @@ describe("RecoveryStateStore — consistency hardening", () => {
     writeFileSync(join(dir, ".rolebox", "escape.json"), JSON.stringify({ attempts: [] }), "utf-8");
     const store = new RecoveryStateStore(dir);
     expect(store.load("x/../../escape")).toBeNull();
+  });
+});
+
+describe("RecoveryStateStore — bookkeeping retention", () => {
+  function emptyStateFor(sessionID: string): RecoveryState {
+    return {
+      sessionID,
+      attempts: [],
+      activeChains: {},
+      metrics: {
+        totalAttempts: 0,
+        successfulRecoveries: 0,
+        abortedChains: 0,
+        exhaustedChains: 0,
+        byCategory: {},
+        byStrategy: {},
+        errorTypeFrequency: {},
+      },
+    };
+  }
+
+  it("releases writeGen/inFlight/writeChains after an async save settles", async () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    store.recordAttempt("idle-session", makeAttempt());
+    const deadline = Date.now() + 2000;
+    while ((store as any).inFlight.has("idle-session") || (store as any).dirty.has("idle-session")) {
+      if (Date.now() > deadline) throw new Error("async save did not settle");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const internals = store as any;
+    expect(internals.writeGen.has("idle-session")).toBe(false);
+    expect(internals.inFlight.has("idle-session")).toBe(false);
+    expect(internals.writeChains.has("idle-session")).toBe(false);
+    expect(internals.latest.has("idle-session")).toBe(false);
+    expect(internals.dirty.has("idle-session")).toBe(false);
+  });
+
+  it("releases per-session bookkeeping on delete", () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    const internals = store as any;
+    store.saveSync("sync-delete", emptyStateFor("sync-delete"));
+    expect(internals.writeGen.has("sync-delete")).toBe(false);
+    store.recordAttempt("async-delete", makeAttempt());
+    store.delete("async-delete");
+    expect(internals.dirty.has("async-delete")).toBe(false);
+    expect(internals.latest.has("async-delete")).toBe(false);
+  });
+
+  it("cleans bookkeeping after delete supersedes an in-flight save", async () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    const internals = store as any;
+    store.recordAttempt("inflight-delete", makeAttempt());
+    store.delete("inflight-delete");
+    const deadline = Date.now() + 2000;
+    while (internals.inFlight.has("inflight-delete")) {
+      if (Date.now() > deadline) throw new Error("in-flight write did not settle");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(internals.writeGen.has("inflight-delete")).toBe(false);
+    expect(internals.writeChains.has("inflight-delete")).toBe(false);
+    expect(internals.inFlight.has("inflight-delete")).toBe(false);
+    expect(internals.dirty.has("inflight-delete")).toBe(false);
+    expect(internals.latest.has("inflight-delete")).toBe(false);
+  });
+
+  it("prunes expired recovery state files and keeps fresh ones", () => {
+    const dir = tmpDir();
+    const store = new RecoveryStateStore(dir);
+    store.saveSync("old-session", emptyStateFor("old-session"));
+    store.saveSync("fresh-session", emptyStateFor("fresh-session"));
+    const oldPath = join(dir, ".rolebox", "state", "recovery-old-session.json");
+    const freshPath = join(dir, ".rolebox", "state", "recovery-fresh-session.json");
+    const past = new Date("2020-01-01T00:00:00.000Z");
+    utimesSync(oldPath, past, past);
+
+    const removed = store.cleanupExpired(60_000, Date.now());
+    expect(removed).toBe(1);
+    expect(existsSync(oldPath)).toBe(false);
+    expect(existsSync(freshPath)).toBe(true);
+    expect(store.load("fresh-session")).not.toBeNull();
   });
 });

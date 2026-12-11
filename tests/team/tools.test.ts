@@ -183,4 +183,42 @@ describe("team tool receipts", () => {
     const { value: state } = await f.call<TeamState>("team_status", { team_id: team.id, after_seq: receipt.seq - 1 });
     expect(state.events).toEqual([{ ...receipt, content: "Peer delivery" }]);
   });
+
+  it("paginates team_status events by default and supports explicit paging", async () => {
+    const f = setup();
+    const { value: team } = await f.create();
+    for (let i = 0; i < 55; i++) {
+      f.runtime.send({ sessionID: "owner", agent: "developer" }, team.id, {
+        kind: "message", content: `event-${i}`, wake: false,
+      });
+    }
+    const total = f.runtime.status(f.context, team.id).events.length;
+    expect(total).toBeGreaterThan(50);
+
+    type StatusPage = TeamState & {
+      eventsTotal: number;
+      remainingEvents: number;
+      hasMore: boolean;
+      nextAfterSeq: number;
+    };
+    const { value: first } = await f.call<StatusPage>("team_status", { team_id: team.id });
+    expect(first.events).toHaveLength(50);
+    expect(first.eventsTotal).toBe(total);
+    expect(first.remainingEvents).toBe(total - 50);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextAfterSeq).toBe(first.events.at(-1)!.seq);
+
+    const { value: second } = await f.call<StatusPage>("team_status", {
+      team_id: team.id, after_seq: first.nextAfterSeq,
+    });
+    expect(second.events).toHaveLength(total - 50);
+    expect(second.remainingEvents).toBe(0);
+    expect(second.hasMore).toBe(false);
+
+    const { value: limited } = await f.call<StatusPage>("team_status", {
+      team_id: team.id, after_seq: 0, limit: 5,
+    });
+    expect(limited.events).toHaveLength(5);
+    expect(limited.remainingEvents).toBe(total - 5);
+  });
 });

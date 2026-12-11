@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, existsSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, existsSync, rmSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -323,5 +323,25 @@ describe("FileSystemCheckpointStore", () => {
     expect(ids).not.toContain("cp-0");
     // The newest checkpoint (cp-100) should be present
     expect(ids).toContain("cp-" + MAX_CHECKPOINTS_PER_TASK);
+  });
+
+  // ── Concurrent saves ───────────────────────────────────────────────
+
+  it("serializes concurrent saves and retains every checkpoint without temp collisions", async () => {
+    const taskId = "task-concurrent";
+    const saves = Array.from({ length: 20 }, (_, i) =>
+      store.saveCheckpoint(taskId, makeCheckpoint({
+        task_id: taskId,
+        checkpoint_id: `cp-${i}`,
+        created_at: new Date(Date.now() + i).toISOString(),
+      })),
+    );
+    await Promise.all(saves);
+
+    const list = await store.listCheckpoints(taskId);
+    expect(list).toHaveLength(20);
+    expect(new Set(list.map((c) => c.checkpoint_id)).size).toBe(20);
+    const checkpointDir = join(testDir, ".rolebox", "state", "checkpoints");
+    expect(readdirSync(checkpointDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 });

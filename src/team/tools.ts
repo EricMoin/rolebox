@@ -5,6 +5,11 @@ import type { TeamRuntime } from "./runtime.ts";
 
 const teamId = z.string().min(1).describe("Team ID returned by team_create or team_status");
 
+/** Default page size for team_status event reads (bounded tool payload). */
+export const TEAM_STATUS_DEFAULT_EVENT_LIMIT = 50;
+/** Maximum events a caller may request per team_status page. */
+export const TEAM_STATUS_MAX_EVENT_LIMIT = 500;
+
 export function createTeamTools(source: TeamRuntime | ((context: CanonicalToolContext) => TeamRuntime)): Record<string, CanonicalToolDef> {
   const resolve = (context: CanonicalToolContext) => typeof source === "function" ? source(context) : source;
   return {
@@ -44,14 +49,32 @@ export function createTeamTools(source: TeamRuntime | ((context: CanonicalToolCo
       },
     }),
     team_status: defineTool({
-      description: "Read your teams or one team's roster, claims, delivery errors and durable event stream. Closed teams are hidden from the team list unless include_deleted is set; reading one by team_id always works. A single team also reports budgetExhausted when its turn budget is spent. Reading does not acknowledge or discard pending events.",
-      args: { team_id: teamId.optional(), after_seq: z.number().int().min(0).optional(), include_deleted: z.boolean().optional() },
+      description: `Read your teams or one team's roster, claims, delivery errors and durable event stream. Event reads are paginated: by default up to ${TEAM_STATUS_DEFAULT_EVENT_LIMIT} events after after_seq are returned with remainingEvents, hasMore and nextAfterSeq; pass limit (max ${TEAM_STATUS_MAX_EVENT_LIMIT}) for a larger page and nextAfterSeq as after_seq for the next page. Closed teams are hidden from the team list unless include_deleted is set; reading one by team_id always works. A single team also reports budgetExhausted when its turn budget is spent. Reading does not acknowledge or discard pending events.`,
+      args: {
+        team_id: teamId.optional(),
+        after_seq: z.number().int().min(0).optional(),
+        limit: z.number().int().min(1).max(TEAM_STATUS_MAX_EVENT_LIMIT).optional()
+          .describe(`Maximum events to return in this page (default ${TEAM_STATUS_DEFAULT_EVENT_LIMIT}, max ${TEAM_STATUS_MAX_EVENT_LIMIT})`),
+        include_deleted: z.boolean().optional(),
+      },
       async execute(args, context) {
         const runtime = resolve(context);
         if (!args.team_id) return JSON.stringify(runtime.list(context, args.include_deleted).map(s => ({ id: s.id, name: s.name, status: s.status, turns: s.turns, maxTurns: s.maxTurns })));
         const state = runtime.status(context, args.team_id);
-        return JSON.stringify({ ...state, budgetExhausted: state.turns >= state.maxTurns,
-          events: state.events.filter(e => e.seq > (args.after_seq ?? 0)) });
+        const afterSeq = args.after_seq ?? 0;
+        const matched = state.events.filter(e => e.seq > afterSeq);
+        const limit = Math.min(args.limit ?? TEAM_STATUS_DEFAULT_EVENT_LIMIT, TEAM_STATUS_MAX_EVENT_LIMIT);
+        const page = matched.slice(0, limit);
+        const remainingEvents = matched.length - page.length;
+        return JSON.stringify({
+          ...state,
+          budgetExhausted: state.turns >= state.maxTurns,
+          events: page,
+          eventsTotal: matched.length,
+          remainingEvents,
+          hasMore: remainingEvents > 0,
+          nextAfterSeq: page.length > 0 ? page[page.length - 1]!.seq : afterSeq,
+        });
       },
     }),
     team_remove: defineTool({

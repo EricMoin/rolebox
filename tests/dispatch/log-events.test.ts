@@ -21,7 +21,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -177,14 +177,16 @@ describe("the dispatch slice's events come from the modules that own them", () =
         created_at: new Date().toISOString(),
         ttl_ms: 3_600_000,
       }));
-      // Block the rewrite: the store writes through "<file>.tmp", so a
-      // directory sitting there fails the write the way a permission error or a
-      // full disk would — after the expired entry was already dropped from the
-      // in-memory copy.
-      const filePath = join(dir, ".rolebox", "state", "checkpoints", "task-rewrite.json");
-      mkdirSync(filePath + ".tmp");
-
-      await store.cleanupExpired(1_000);
+      // Block the rewrite: make the checkpoints directory read-only so the
+      // unique temp file cannot be created — the same outcome as a permission
+      // error or full disk after the expired entry was dropped from memory.
+      const checkpointsDir = join(dir, ".rolebox", "state", "checkpoints");
+      chmodSync(checkpointsDir, 0o500);
+      try {
+        await store.cleanupExpired(1_000);
+      } finally {
+        chmodSync(checkpointsDir, 0o700);
+      }
 
       const record = memory.records().find((item) => item.code === "checkpoint.rewrite-failed");
       expect(record?.level).toBe("warn");

@@ -1096,5 +1096,45 @@ describe("LoopCoordinator", () => {
       expect(state.activeWorkerTaskId).toBe("task-1");
     });
 
+    it("reSubscribeListeners keeps an awaiting_approval worker subscribed instead of failing the round", async () => {
+      const { adapter, calls } = createFakeAdapter();
+      (adapter.getTaskStatus as any).mockResolvedValue("awaiting_approval");
+      const c = new LoopCoordinator(adapter);
+
+      c.restoreState({
+        originSessionId: "paused-origin",
+        agent: "test-agent",
+        basePrompt: "recover",
+        mode: "fresh",
+        total: 3,
+        current: 1,
+        phase: "awaiting_worker",
+        activeWorkerTaskId: "task-paused",
+        activeWorkerSessionId: "session-paused",
+        cancelRequested: false,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+        roundStartedAt: Date.now(),
+        schemaVersion: 1,
+      });
+
+      await c.reSubscribeListeners();
+
+      const state = c.getLoopState("paused-origin")!;
+      expect(state.phase).toBe("awaiting_worker");
+      expect(state.errorReason).toBeUndefined();
+      const registrations = calls.filter((call) => call.method === "registerTerminatedListener");
+      expect(registrations).toHaveLength(1);
+      expect(registrations[0]!.args[0]).toBe("task-paused");
+      expect(calls.filter((call) => call.method === "getRoundResult")).toHaveLength(0);
+
+      // Approve completes the task and fires the retained listener once.
+      const callback = registrations[0]!.args[1] as (taskId: string, status: string) => void;
+      callback("task-paused", "completed");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(calls.filter((call) => call.method === "getRoundResult")).toHaveLength(1);
+      expect(c.getLoopState("paused-origin")!.phase).not.toBe("error");
+    });
+
   });
 });

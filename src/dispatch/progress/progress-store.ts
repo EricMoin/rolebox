@@ -17,7 +17,8 @@ import {
  *
  * Disk writes are debounced (5 s per task) to avoid excessive I/O.
  * Files are written to `.rolebox/state/progress/{taskId}.json` using the
- * atomic write pattern (write to .tmp, then rename).
+ * atomic write pattern (unique .tmp, then rename); clearing a task deletes
+ * its file rather than leaving an empty array behind.
  */
 export class InMemoryProgressStore implements ProgressStore {
   private store = new Map<string, ProgressEvent[]>();
@@ -25,6 +26,8 @@ export class InMemoryProgressStore implements ProgressStore {
   private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Per-task write generation: a stale async write must not overwrite a newer one. */
   private generations = new Map<string, number>();
+  /** Async writes currently in flight per task (used to release generation bookkeeping). */
+  private inFlightWrites = new Map<string, number>();
   private readonly DEBOUNCE_MS = 5_000;
 
   /** Optional periodic sweeper timer. */
@@ -67,8 +70,9 @@ export class InMemoryProgressStore implements ProgressStore {
     this.store.delete(taskId);
     this.cancelPersist(taskId);
     this.bumpGeneration(taskId);
-    // Reflect the cleared state on disk (write empty file)
-    this.persistTaskSync(taskId, []);
+    // Remove the on-disk file instead of leaving an empty `[]` artifact behind.
+    this.removeDiskFile(taskId);
+    this.releaseGenerationIfIdle(taskId);
   }
 
   cleanupExpired(ttlMs: number = DEFAULT_PROGRESS_TTL_MS): void {
@@ -84,6 +88,7 @@ export class InMemoryProgressStore implements ProgressStore {
         this.cancelPersist(taskId);
         this.bumpGeneration(taskId);
         this.removeDiskFile(taskId);
+        this.releaseGenerationIfIdle(taskId);
       } else if (filtered.length < events.length) {
         // Some events expired — update and persist
         this.store.set(taskId, filtered);
@@ -151,6 +156,8 @@ export class InMemoryProgressStore implements ProgressStore {
       this.cancelPersist(taskId);
       const events = this.store.get(taskId);
       if (events) {
+        // Invalidate any older async write so it cannot land after this sync write.
+        this.bumpGeneration(taskId);
         this.persistTaskSync(taskId, events);
       }
     }
@@ -171,6 +178,27 @@ export class InMemoryProgressStore implements ProgressStore {
     const next = (this.generations.get(taskId) ?? 0) + 1;
     this.generations.set(taskId, next);
     return next;
+  }
+
+  /** Drop generation bookkeeping once the task is cleared and no async write is in flight. */
+  private releaseGenerationIfIdle(taskId: string): void {
+    if (this.inFlightWrites.has(taskId)) return;
+    if (this.store.has(taskId) || this.debounceTimers.has(taskId)) return;
+    this.generations.delete(taskId);
+  }
+
+  private beginAsyncWrite(taskId: string): void {
+    this.inFlightWrites.set(taskId, (this.inFlightWrites.get(taskId) ?? 0) + 1);
+  }
+
+  private endAsyncWrite(taskId: string): void {
+    const remaining = (this.inFlightWrites.get(taskId) ?? 1) - 1;
+    if (remaining > 0) {
+      this.inFlightWrites.set(taskId, remaining);
+    } else {
+      this.inFlightWrites.delete(taskId);
+      this.releaseGenerationIfIdle(taskId);
+    }
   }
 
   private schedulePersist(taskId: string): void {
@@ -208,6 +236,7 @@ export class InMemoryProgressStore implements ProgressStore {
     const dir = join(path, "..");
     mkdirSync(dir, { recursive: true });
 
+    this.beginAsyncWrite(taskId);
     const generation = this.generations.get(taskId) ?? 0;
     const json = JSON.stringify(events);
     const tmp = uniqueTmpPath(path);
@@ -221,6 +250,8 @@ export class InMemoryProgressStore implements ProgressStore {
     } catch (err) {
       try { unlinkSync(tmp); } catch {}
       throw err;
+    } finally {
+      this.endAsyncWrite(taskId);
     }
   }
 

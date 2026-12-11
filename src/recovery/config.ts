@@ -183,12 +183,23 @@ export function parseRecoveryConfig(
     const rawChain = obj[cat];
     if (rawChain && typeof rawChain === "object") {
       const chainObj = rawChain as Record<string, unknown>;
+      const chainEnabled = typeof chainObj.enabled === "boolean" ? chainObj.enabled : true;
       const chain = Array.isArray(chainObj.chain) ? parseChain(chainObj.chain, cat) : [];
       if (chain.length > 0) {
         config.chains[cat] = {
           chain,
-          enabled: typeof chainObj.enabled === "boolean" ? chainObj.enabled : true,
+          enabled: chainEnabled,
         };
+      } else if (!chainEnabled) {
+        // Explicitly disabled chain stays disabled even when its step list is empty.
+        config.chains[cat] = { chain: [], enabled: false };
+      } else if (DEFAULT_CHAINS[cat]) {
+        // A configured block that parses to no strategies (empty list, missing
+        // `chain`, or only unknown names) must not silently disable recovery.
+        log.warn(
+          `Recovery chain for ${cat} is empty or has no known strategies — falling back to the default chain`,
+        );
+        config.chains[cat] = DEFAULT_CHAINS[cat];
       }
     } else if (DEFAULT_CHAINS[cat]) {
       // Use default chain when no user chain is provided for this category
