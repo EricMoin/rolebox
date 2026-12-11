@@ -27,7 +27,7 @@ subagents:
     temperature: 0.1
 ```
 
-Each entry in `subagents:` takes the same fields as a regular `role.yaml` (name, description, prompt, model, etc.).
+Each entry in `subagents:` takes the same fields as a regular `role.yaml` (name, description, prompt, model, etc.). Sampling fields are validated for inline, nested and file-based subagents: `temperature` must be a finite number in `[0, 2]` and `top_p` a finite number in `[0, 1]`; `NaN`, `Infinity`, booleans, strings and out-of-range values are warned about and omitted.
 
 ## File-based declaration
 
@@ -99,6 +99,8 @@ A fifth tool, `dispatch_budget`, reports token/cost budget status for the curren
 **Background tasks** run asynchronously. The parent gets a task ID back immediately and receives a `<system-reminder>` notification when the task finishes. Call `dispatch_output` after the notification to collect results.
 
 **Sync tasks** block until the subagent finishes (10 min timeout). Use these for short work where the parent needs the result right away.
+
+**HITL pauses and reopen notifications.** When a dispatched session carries a HITL signal (`need_approval`, `blocked` or `need_clarification`), the task enters `awaiting_approval`, a non-terminal pause: the parent gets one `[HITL APPROVAL REQUIRED]` reminder and termination listeners stay registered (they do not fire at pause). Approving resolves the task to `completed`; rejecting resolves it to `error` with the reason; the single terminal listener notification fires only after that transition, and approve/reject clear the session's HITL signals so a later continuation does not re-pause on an old one. Retrying/reopening a terminal task clears the final-notification dedup and drops a stale outbox entry, so a second completion sends a new `<system-reminder>`. Monitoring/CLI dispatch summaries count `timeout` as `error` and `awaiting_approval` as `running`. Limitation: the reminder mentions `approve_task`/`reject_task`, but this build registers neither tool; approval/rejection currently happens through the host/programmatic path.
 
 ### Session continuation
 

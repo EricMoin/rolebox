@@ -150,7 +150,14 @@ It registers 33 base tools — the 30 Codex-equivalent base tools plus `role_lis
   and (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set)
   direct `graph_declare` worker creation call Antigravity's local Connect
   endpoint at `http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/<Method>`
-  using `ANTIGRAVITY_CSRF_TOKEN`.
+  using `ANTIGRAVITY_CSRF_TOKEN`. Direct `CreateConversation` worker launches use
+  the same single-use launch marker with a 30-minute default TTL: the token
+  remains valid until the child `SessionStart` consumes it or the TTL expires
+  (it is not cleared when creation succeeds) and is cleared only on creation
+  failure or adapter close while creation is in flight. Immediately after
+  creation the adapter records the confirmed conversation id and any graph
+  binding for restart reconciliation; expired or replayed markers still fail
+  closed.
 - **Transcripts**: `session_read` and `session_search` read Antigravity's local
   `transcript.jsonl` files from the hook-recorded `transcriptPath` or standard
   `~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript.jsonl`

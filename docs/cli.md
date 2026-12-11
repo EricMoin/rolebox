@@ -44,7 +44,11 @@ safely. `--subagents`/`--subagent` takes comma-separated names; the flag may be
 repeated and every occurrence is collected in command-line order. It is required
 for `-t subagents` with `--yes`; other templates reject it in that mode. Names use role-ID rules and must be unique after lowercasing and
 whitespace-to-hyphen normalization; path separators, control characters, reserved
-Windows names and `--` are refused before writing. Child directories use the
+Windows names and `--` are refused before writing. The positional target name is
+validated with the shared safe-path-segment rule before any target path is
+computed: separators, `..`, a leading dot, control characters and
+Windows-invalid/reserved names are refused, while valid simple relative names keep
+scaffolding at `./<name>`. Child directories use the
 normalized slug (`Researcher` -> `subagents/researcher`) while the YAML `name` and
 prompt title keep the display name. Scaffolding is transactional: a missing target
 is published with one rename, an existing target is updated with backups and
@@ -173,6 +177,14 @@ A bare role updates every copy (one per source) and each success line names the
 source it came from; `source:role` narrows the update to that copy. Updates use the
 same verified-placement transaction as installs, report integrity failures as
 verifying-phase failures, and remove the replaced version directory after success.
+Before the swap, `update` best-effort reads the previous installed role's
+top-level `role.yaml` `model:`; after placing the new tree and before committing
+the lock, a differing valid model is re-applied and reported as `Carried over
+configured model <model> to <role>@<version>`. Failure while carrying the model
+over or writing the lock rolls back the new tree and restores the previous
+copy/model; malformed previous `role.yaml` is skipped best-effort. Version
+comparison follows semantic precedence including prerelease suffixes, an optional
+`v` prefix, and ignored build metadata.
 
 ### `registry <subcommand>`
 
@@ -275,7 +287,10 @@ skips the menu; in the non-interactive `--model` path an omitted target still
 defaults to opencode.
 
 Model identifiers are trimmed, non-empty, limited to 500 characters and must not
-contain newlines/control characters. The command updates only the top-level `model`
+contain newlines/control characters. The role operand is validated with the shared
+safe-path-segment rule before any target path is computed: separators, `..`, a
+leading dot, control characters and Windows-invalid/reserved names are refused
+without rewriting files. The command updates only the top-level `model`
 field: a simple block-style line is replaced in place preserving the rest of the
 file and comments; flow/quoted-key/multi-line structures fall back to a semantic YAML
 rewrite (comments may be lost there). Invalid YAML and non-mapping files are refused
@@ -348,6 +363,8 @@ rolebox monitor --export json --output monitor.json
 
 The TUI dashboard shows: active loops, graph workflows, dispatch summary (queue depth, concurrent slots), and concurrency pool health. Use `--no-status` to hide the overview panel.
 
+Dispatch summaries count `timeout` as `error` and `awaiting_approval` as `running`, matching snapshot health (`timeout` is ERROR, `awaiting_approval` is ACTIVE).
+
 Watch mode redraws incrementally and prints a diff summary (`+added -removed ~changed`);
 `~` counts only tasks whose displayed state changed (not elapsed duration or activity
 age). `--full-redraw` forces a full frame each refresh and skips the diff line. Ctrl+C
@@ -355,6 +372,24 @@ exits the alternate screen through the normal cleanup path (errors during a refr
 also restore the terminal and propagate). `--export prometheus` writes Prometheus text
 whose HELP/TYPE appear once per metric family, label values are escaped per the
 exposition format, and histogram buckets merge `le` into the single label group.
+
+### `checkpoint`
+
+Manage dispatch checkpoint files under `.rolebox/state/checkpoints/`.
+
+```bash
+rolebox checkpoint list
+rolebox checkpoint clean --dry-run   # or omit --all for TTL-based cleanup
+rolebox checkpoint clean --all
+```
+
+Dispatch checkpoints have no automatic writer in the current dispatch lifecycle:
+`task_retry` does not load a checkpoint resume context, and these commands plus
+monitor snapshots operate on files written explicitly through the exported
+programmatic API (or externally seeded files). Checkpoint saves use a unique temp
+path plus rename-over and serialize read-modify-write per file across store
+instances. Dispatch error/timeout/completion cleanup still deletes or prunes a
+task's checkpoint files when they exist.
 
 ### `logs`
 
@@ -378,7 +413,7 @@ rolebox logs prune --max-total-bytes 50000000   # keep the whole log directory u
 | `--code <a,b>` | Only these event codes, exact match |
 | `--graph <id>` / `--session <id>` | Only records whose scope carries that id |
 | `--since <time>` / `--until <time>` | Time window: a duration (`30s`, `10m`, `2h`, `1d`, `1w`), an ISO 8601 instant, or epoch milliseconds |
-| `--limit <n>` | How many records to show (default: 100) |
+| `--limit <n>` | How many records to show (default: 100, hard maximum 4096; larger values clamp and mark the result truncated) |
 | `--order <asc\|desc>` | Newest first (`desc`, the default) or oldest first |
 | `--text <substring>` | Case-insensitive substring looked for in the message, the channel, the code and the field values |
 | `--log-dir <path>` | Read from exactly this directory instead of the resolved log directory. It beats `ROLEBOX_LOG_FILE`, so the files listed, read and pruned are the ones in `<path>`; without the flag the resolved chain applies, and `ROLEBOX_LOG_FILE` makes the one file it names the source |
@@ -500,6 +535,28 @@ The CLI stores its state in two files:
 
 - `~/.config/rolebox/config.yaml` — role sources (the built-in `oh-my-role` source plus any you add)
 - `~/.config/rolebox/rolebox.lock` — installed role manifest with version and integrity tracking
+
+Saves of both files write a sibling unique temp file, `fsync`, atomically rename,
+preserve the existing file mode, and keep the previous document as `<file>.bak`.
+`addToLock`/`removeFromLock` serialize their whole read-modify-write across
+processes with an advisory `<file>.lock` (bounded wait, stale/dead-PID breaking);
+callers that separately load, modify and save are not transactionally merged, and
+`loadLock` stays strict without silently falling back to `.bak`.
+
+Runtime/operations environment variables (see the shipped configuration skill for
+full scope notes):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ROLEBOX_HEALTH_CHECK` | enabled | Literal `false` or `0` disables PluginCore health monitoring on OpenCode. |
+| `ROLEBOX_HEALTH_CHECK_INTERVAL_MS` | `30000` | Health-monitor poll interval in ms; invalid/non-positive falls back to 30000. |
+| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | On DispatchService init, sweeps stale `.rolebox/state/dispatch-*.json{,.lock}` older than this many days. |
+| `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default interactive-terminal backend: `auto`, `pty`, or `pipe` (auto prefers node-pty and falls back to pipes). |
+| `ROLEBOX_HASHLINE_WIDTH` | auto (2/3/4) | Hash width 2–8 for hashline read/edit anchors; invalid values use automatic width by line count. |
+| `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default deadline for guarded external client/session calls (read once at module load). |
+| `ROLEBOX_ENGINE_RECOVERY` | enabled | Pi boot sweep for declared graphs; trimmed lowercase `off`/`0`/`false` disables it. Other hosts do not read it. |
+| `ROLEBOX_DEBUG` | unset | Lowers the dispatch compatibility logger's own gate to debug (the global/channel log-level gate still applies) and enables one-line postinstall stderr diagnostics (also npm verbose/silly level). |
+| `ROLEBOX_REGISTRY_LIVE` | unset | Test-only opt-in: `ROLEBOX_REGISTRY_LIVE=1 npm test -- tests/cli/registry-client.test.ts` runs the live-network registry test. |
 
 ```yaml
 registries:

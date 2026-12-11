@@ -110,7 +110,7 @@ terminating the host cannot guarantee release.
 | `computer_permissions` | `request?` | Probe input and capture permissions; optionally request missing OS grants |
 | `computer_windows` | `app?`, `session_id?` | List visible windows and the IDs used by capture/focus |
 | `computer_displays` | `session_id?` | Return JSON display IDs, bounds, scale and primary flag |
-| `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?`, `delivery?`, `session_id?` | Capture a PNG and return an image attachment (supports unoccluded background window capture and virtual sessions) |
+| `computer_screenshot` | `window_id?`, `region?`, `display?`, `path?`, `delivery?`, `session_id?` | Capture a PNG and return an image attachment (supports unoccluded background window capture and virtual sessions); `path?` is a PNG path inside the workspace (relative or absolute within the worktree; symlink components refused) |
 | `computer_record` | `action`, `window_id?`, `region?`, `display?`, `delivery?`, `session_id?`, `fps?`, `max_duration_ms?` | Start, inspect or stop an MP4 recording with a step timeline and local HTML replay (supports background window capture and virtual sessions) |
 | `computer_virtual` | `action`, `kind?`, `session_id?`, `width?`, `height?`, `host?`, `port?`, `password_env?`, `command?`, `args?` | Start, inspect, launch apps into (Xvfb), or stop isolated off-screen virtual display sessions (`xvfb` on Linux, `vnc` cross-platform) |
 | `computer_focus` | `window_id`, `session_id?` | Bring the selected window forward and verify focus, or report refusal |
@@ -269,12 +269,18 @@ secrets.
 
 ## Screenshots and coordinates
 
-By default captures are saved under the session workspace's
-`.rolebox/computer/` as timestamped PNGs. The dedicated directory and capture files are owner-only
-on POSIX systems. A custom `path` may be absolute or workspace-relative; rolebox
-does not change the permissions of an existing custom parent directory. The
-result includes the path, PNG dimensions, byte count, an image attachment and
-coordinate metadata. Images above 32 MiB are refused; capture a smaller region.
+By default captures are saved under the session workspace's `.rolebox/computer/`
+as timestamped PNGs. The dedicated directory and capture files are owner-only on
+POSIX systems. A custom `path` may be workspace-relative or absolute but must
+resolve **inside the workspace**; paths escaping the worktree, any symbolic-link
+component, and existing symlink/non-regular/multi-hard-linked destinations are
+refused. The captured file's permissions are tightened to `0600` through a
+no-follow descriptor rather than a path chmod, and rolebox does not change the
+permissions of an existing custom parent directory. The same path rules apply to
+host screenshots and `computer_virtual` Xvfb/VNC screenshots; `dry_run` validates
+them before returning a plan. The result includes the path, PNG dimensions, byte
+count, an image attachment and coordinate metadata. Images above 32 MiB are
+refused; capture a smaller region.
 
 A screenshot accepts one target: a window, a region (`{x, y, w, h}` in screen
 coordinates), or a display. Consult `computer_displays` for valid display IDs:

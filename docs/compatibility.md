@@ -21,8 +21,9 @@ Each target has a minimum version, and each minimum is a runtime contract rather
 | Codex | capability-based; protocol checked against `0.166.0-alpha.5.1` | session tools need app-server; delegation also needs sandbox metadata, exec-server, environment binding and dynamic tools; no Codex npm dependency |
 | [Antigravity](antigravity.md) | plugin + MCP + hooks (plus optional `ConversationService` Connect API) | native plugin bundle under `~/.gemini/config/plugins/rolebox`; `graph_*` runs via host-driven native subagents by default (no LS credentials needed); `session_*` and optional direct worker launch use `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`; no Antigravity npm dependency |
 
-rolebox's manifest also declares the optional `@deepseek-ai/cordis` peer (`4.0.2`), while the
-development dependencies and acceptance tests run against Cordis `4.1.0` with DSH `0.2.2-rc.5`.
+rolebox's manifest declares the optional `@deepseek-ai/cordis` peer as `^4.1.0`,
+matching the development dependency and acceptance tests run against Cordis
+`4.1.0` with DSH `0.2.2-rc.5` (the DSH packages require the `~4.1.0` line).
 
 ### Why dsh starts at 0.2.1-alpha.3
 
@@ -52,12 +53,22 @@ Rolebox's Pi extension (`src/entries/pi.ts`) registers the full shared opencode 
 
 On Pi, rolebox resolves its directories under the pi config directory (`$PI_CODING_AGENT_DIR` when set, otherwise `~/.pi/agent`): roles load from `{cwd}/rolebox` when present, else `~/.pi/agent/rolebox`; global skills resolve from `~/.pi/agent/skills`. Deploy installed roles there with `rolebox sync pi`. The dsh plugin resolves the same layout under `$DSH_HOME` / `~/.dsh` (see [dsh-plugin-contract.md](dsh-plugin-contract.md) §5.1); use `rolebox sync dsh`.
 
+Pi-specific behavior and limits:
+
+- `resources_discover` now returns the **deduplicated union** of every registered role/subagent skill directory; a role with two distinct skills exposes both directories instead of losing all but the last same-agent path.
+- The Pi prompt no longer advertises withheld `loop_*` tools or `/stop-loop`; orchestration is graph-only. `/stop-loop` remains registered but unadvertised. Known caveat: the public-agent collaboration paragraph can still conditionally mention `team_*` tools ("when available"), which Pi does not register.
+- Model-controlled session IDs passed to Pi `session_*` tools are validated (`[A-Za-z0-9._-]+`, at most 255 characters, no `.`/`..`/`..` substring, separators or absolute paths); invalid ids behave as not found/empty rather than reaching the filesystem, and sidecar/system-prompt paths are confined under `<workspace>/.rolebox/pi-sessions`.
+- Chat activation's JSONL restore fallback runs only for legacy role-less events or explicit resume/restore signals; ordinary live assistant `message_start` events do not read the transcript.
+
 ## Codex parity status
 
 Rolebox's Codex integration (`src/platform/adapters/codex/`, served by `rolebox mcp` /
 `src/entries/codex.ts`) supplies public native-agent files, scoped private-child
-execution, six session tools and six graph tools. It registers 30 base tools, or 65
-with both desktop and browser families. Protocol, sync and adapter tests cover native
+execution, six session tools and six graph tools. It registers 30 base tools, or 68
+with both desktop and browser families (14 desktop + 24 browser tools). Those
+counts are pinned against the runtime tool map by
+`tests/scripts/codex-tool-counts.test.ts`, which also checks this sentence.
+Protocol, sync and adapter tests cover native
 mapping, app-server transport, session projection and the shared graph application
 using local fixtures; they do not establish live model or OS sandbox behavior.
 

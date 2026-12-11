@@ -112,8 +112,11 @@ the browse gate. It cannot enable an unregistered family or override a denial.
 2. Call `browse_open` to create or reuse the named page, optionally navigating
    to a URL. The page defaults to the session's active page, initially `main`;
    a missing page is created and an existing one is reused. `browser`,
-   `headless`, `cdp_url` and `viewport` only apply before this session's browser
-   has launched — close the session first to change them.
+   `headless`, `cdp_url`, `allow_remote` and `viewport` only apply before this
+   session's browser has launched — close the session first to change them.
+   `cdp_url` accepts `ws`, `wss`, `http` or `https` endpoints and is
+   loopback-only unless `allow_remote: true`; other schemes or non-loopback
+   endpoints without opt-in fail with `invalid_arguments` before connecting.
 3. Call `browse_snapshot` to read the page and obtain element refs. Refs come
    only from a snapshot.
 4. Act on those refs with `browse_click`, `browse_drag`, `browse_type`, `browse_press`,
@@ -144,7 +147,7 @@ on the code. Every result also carries `driver`, `action`, `session`, `page`,
 | Tool | Key arguments | Purpose |
 | --- | --- | --- |
 | `browse_status` | None | Report driver availability and version, browser binary state, the session count, this session's pages and any pending dialog; never launches a browser |
-| `browse_open` | `url?`, `page?`, `browser?`, `headless?`, `cdp_url?`, `viewport?`, `wait_until?`, `timeout_ms?` | Launch or attach to a browser and create or reuse a named page, optionally navigating |
+| `browse_open` | `url?`, `page?`, `browser?`, `headless?`, `cdp_url?`, `allow_remote?`, `viewport?`, `wait_until?`, `timeout_ms?` | Launch or attach to a browser and create or reuse a named page, optionally navigating; `cdp_url` is loopback-only unless `allow_remote` is true |
 | `browse_snapshot` | `page?`, `selector?`, `full?`, `max_chars?` | Walk the page into an ARIA-shaped text tree and assign fresh element refs; the only source of refs |
 | `browse_read` | `page?`, `format?`, `selector?`, `max_chars?` | Read the page as markdown, text, HTML, a link list or markdown tables |
 | `browse_click` | `target`, `page?`, `button?`, `click_count?`, `modifiers?`, `position?`, `delay_ms?`, `repeat?`, `interval_ms?`, `force?`, `timeout_ms?` | Click one element once or repeatedly; refs are validated and a target matching several elements is refused |
@@ -329,8 +332,13 @@ name from `aria-labelledby`, `aria-label`, `<label>`, `alt`, `placeholder`,
   files are owner-only on POSIX systems. A custom `path` must stay inside the
   worktree and must end in an extension that matches the format (`.png` for
   `png`, `.jpg`/`.jpeg` for `jpeg`). Symbolic links below the worktree root are
-  refused, including in the default capture directory. A capture over 32 MiB is refused as
-  `too_large` instead of producing an unusable base64 payload.
+  refused, including in the default capture directory. Artifact paths are
+  revalidated after the component walk by opening parent directories with
+  `O_NOFOLLOW|O_DIRECTORY`, checking descriptor identity and canonical realpath,
+  and writing the target through a no-follow descriptor with `0600` permissions;
+  an intermediate directory swapped to a symlink is refused. A capture over
+  32 MiB is refused as `too_large` instead of producing an unusable base64
+  payload.
 - **Downloads** are saved automatically under
   `<worktree>/.rolebox/browse/downloads`, and `browse_downloads` reports each
   file's name, status, byte count and saved path. The per-page buffer keeps the
@@ -360,7 +368,10 @@ the saved path instead of pixels.
   useful for restoring a login.
 - **An attached browser is shared and left running.** `cdp_url` attaches to a
   Chromium that is already listening (Chromium only, and only before this
-  session's browser has launched). The driver reuses the existing context so
+  session's browser has launched). The endpoint must accept `ws:`/`wss:`/
+  `http:`/`https:` and must be loopback by default; pass `allow_remote: true` to
+  opt into a non-loopback CDP endpoint (other schemes are always rejected, and
+  the check runs before connecting). The driver reuses the existing context so
   cookies and logins survive, closes only the pages it created, and never sends
   `Browser.close` to a browser it did not launch. A launched Chromium keeps
   Playwright's Chromium sandbox enabled and the automation-controlled feature

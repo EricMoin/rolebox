@@ -63,6 +63,19 @@ The record is designed so that nothing sensitive can be logged by accident:
 * `detail` and `error` fields, where an event carries them, describe a LOCAL
   failure (a file that could not be written, an error's name and one bounded
   line) — not a remote error body.
+* Redaction is **key-aware and URL-aware**. On write, a field whose key names a
+  credential is withheld, while URL strings (in fields and messages) have
+  userinfo removed and credential-shaped query/fragment parameter values replaced
+  with `[redacted]` — covering `token`, `access_token`, `api_key`/`apiKey`/
+  `api-key`, `signature`, `sig`, `key`, `private-token`, `x-amz-*`, `x-goog-*`,
+  `access_key`, `credential`, `password`, `secret` and similar names. Free-text
+  `Bearer`/`Basic` credentials in messages are also redacted, and call sites log
+  only a safe origin/path instead of embedding raw URLs. The read side applies
+  URL-aware and free-text sanitization to older/external on-disk records too, so
+  CLI, TUI and `GET /rolebox/logs` do not echo URL credentials; it deliberately
+  does not retroactively redact historical field values by key name. Malformed
+  URLs and arbitrary free-text secrets that are neither URL-shaped nor
+  `Bearer`/`Basic` credentials cannot be reliably detected.
 
 Treat a log file as you would any other diagnostic artifact: it names graph,
 session and attempt ids, file paths and error names, and that is all it should
@@ -82,7 +95,9 @@ The log **directory** a writer uses is resolved in this order:
    directory that holds a `.rolebox` directory;
 5. `<config dir>/logs` (`ROLEBOX_CONFIG_DIR`, else `XDG_CONFIG_HOME/rolebox`, else
    `~/.config/rolebox`; `%APPDATA%` on Windows);
-6. `<tmpdir>/rolebox-logs`.
+6. a per-user state directory: `$XDG_STATE_HOME/rolebox/logs`, else
+   `~/.local/state/rolebox/logs`, or `%LOCALAPPDATA%/rolebox/logs` on Windows;
+7. `<tmpdir>/rolebox-logs`.
 
 `ROLEBOX_LOG_FILE` therefore beats a configured directory on the WRITE side: with
 it set, every channel of that process appends into the one file — that is the
@@ -118,6 +133,21 @@ character that is not a letter or a digit replaced by `-`: `graph:host` writes
 failing on the filesystem name limit. Two processes logging different channels therefore never race
 over one rotation, a channel can be followed on its own, and the file names stay
 stable enough to document.
+
+The sink hardens its filesystem boundary on POSIX. Directory creation walks each
+component with `lstat`: user-controlled symlink path components, non-directories
+and directories not owned by the current user are refused (only allowlisted
+root-owned system symlinks such as `/tmp` and `/var` are accepted), and the
+directory inode is validated through a descriptor with `fstat` plus
+`fchmod(0700)`. Before writing a channel file it rejects symlinks, non-regular
+files, foreign-owned files and hardlinks (`nlink > 1`), then opens with
+`O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW` (`0600`), re-validates `fstat`, writes
+synchronously and applies `fchmod(0600)`. Legacy `ROLEBOX_LOG_FILE` permits an
+existing shared parent directory (for compatibility, e.g. `/tmp`) but the target
+file still goes through the no-follow/owner/hardlink checks. Residual limits:
+Windows has no POSIX uid or `O_NOFOLLOW` (the owner check is skipped and
+junction/TOCTOU windows remain), and a same-user directory swap window exists
+between validation and rotation/rename.
 
 > **This replaces the old mental model.** Before the platform pipeline there was
 > one `rolebox.log` for everything. Historical files are **not** migrated: the
@@ -461,7 +491,7 @@ is the contract at the top of `src/log/view.ts`.
 | parameter | meaning |
 | --- | --- |
 | `cursor` | Opaque watermark from a previous answer; absent means "the newest window". Never rejected: one this build cannot **read** (a truncated or foreign spelling) is treated as absent, so the recent window is repainted instead of the request failing. A *well-formed but old* watermark is a different case: it is honoured, and the walk continues forward from it (the contract is in `src/log/view.ts`). |
-| `limit` | Whole number, `0` or more; default `1000`. The window can hold **more** than `limit` records when a burst shares its edge millisecond — that is what keeps a cursor exact; the real size is in `records`. |
+| `limit` | Whole number, `0` or more; default `1000`, hard maximum `4096`. A larger value clamps to `4096` and the answer reports `truncated: true`; the CLI/read API clamp at the same hard cap. The window can hold **more** than `limit` records when a burst shares its edge millisecond — that is what keeps a cursor exact; the real size is in `records`. |
 | `level` | **Lowest** level to keep (`warn` keeps warn, error, fatal); case-insensitive. |
 | `channel` | Channel name(s), exact match; comma-separated and/or repeated (`?channel=graph:host&channel=web-ui`). |
 | `code` | Event code(s), exact match; comma-separated and/or repeated. A record without a code never matches. |
@@ -472,7 +502,9 @@ is the contract at the top of `src/log/view.ts`.
 The filters are ANDed. A parameter that is present but illegible (`?limit=abc`,
 `?level=verbose`, `?channel=`) is a **`400`** with a message that names the
 parameter, its accepted form and the value it got — never a `500`, and never a
-silently different filter. A missing or empty log directory is a **`200` with an
+silently different filter. Route and read-side output is URL-aware redacted,
+including older records already on disk, so `GET /rolebox/logs` does not return
+credential-bearing URLs. A missing or empty log directory is a **`200` with an
 empty set**, the same philosophy as the CLI's exit codes: "nothing has been
 logged here yet" is a reading, not a failure, and `source` still names the
 directory that was looked in. Malformed lines are counted in `skippedLines`,

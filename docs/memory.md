@@ -55,7 +55,7 @@ Use `memory_read` after finding a relevant ID, and verify that the entry still a
 
 With an active role, `memory_write` defaults to `workspace_role`. Choose `role` explicitly for a memory the role should recall in other projects. Model-facing search, list, read and update enforce scope visibility, including reads by ID. With no active role, use `workspace` explicitly for writes.
 
-The administrative command `rolebox memory export` exports the current project's shared and role-private entries by default. Use `--scope role` for cross-project role entries or `--scope both` for all three scopes. Each export includes up to 1,000 of the most recently updated entries. `rolebox memory clean` applies to project entries.
+The administrative command `rolebox memory export` exports the current project's shared and role-private entries by default. Use `--scope role` for cross-project role entries or `--scope both` for all three scopes. Each export includes up to 1,000 of the most recently updated entries. `rolebox memory clean` applies to project entries (`--max-age-days`, default 180; `--min-relevance`, default `low`) and is a dry run unless `--yes`. `rolebox memory delete <id>` prompts for interactive confirmation through Node `node:readline/promises` on a TTY; non-TTY runs require `--yes`.
 
 Both write and update accept `source_sessions`. Pass the IDs of sessions supplying the evidence; the current session is also recorded automatically. Updates merge source IDs. Source attribution helps later consolidation but does not mean an entire session has already been processed.
 

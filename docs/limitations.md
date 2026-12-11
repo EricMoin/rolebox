@@ -15,6 +15,17 @@
 - **CLI display safety:** terminal output escapes control characters from untrusted
   fields, and URL credentials are redacted in human and JSON output; the underlying
   stored config/lock values are unchanged.
+- **CLI config/lock persistence boundaries:** `config.yaml`/`rolebox.lock` saves
+  use sibling temp + `fsync` + atomic rename, preserve existing mode, and retain
+  the previous document as `<file>.bak`; `loadLock` stays strict and does not
+  auto-fallback to `.bak`. `addToLock`/`removeFromLock` serialize their whole
+  read-modify-write across processes via an advisory `<file>.lock`, but callers
+  that separately load, modify and save are not transactionally merged across
+  processes.
+- **Host hook boundaries:** DSH and Codex do not install rolebox host hook handlers,
+  so `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect
+  there; Antigravity installs its native lifecycle hooks rather than custom hook
+  modules. See [hooks.md](hooks.md).
 
 ## Pi (plugin platform) parity
 
@@ -125,6 +136,7 @@ The Antigravity plugin runtime registers 33 base tools (plus gated `computer_*` 
 - **A batch is not a cross-file transaction**: temp files for all members are staged first and then committed. Hardlinked (in-place) members are written in the COMMIT phase after all temp files are staged, so a staging failure leaves zero writes; a commit-phase (rename) failure can still leave earlier files updated and later files untouched. In-place writes remain non-atomic. Writes are not fsync-durable; they protect against torn/partial writes within the process, not power loss. On a write failure, the error names the failed file and states which files were and were not written.
 - **All `hashline_edit` failure results start with `Error:` and identify the affected file** — including pre-write re-check I/O errors such as `EISDIR` — so a caller never has to guess which file or phase a failure came from.
 - **Ambiguous fuzzy anchor corrections are rejected, not silently resolved**: when multiple hash-equal candidate lines carry *differing* content (a width-2 hash collision), the edit fails with an explicit re-read error instead of picking the nearest line; same-position collisions remain accepted by the position+hash anchor contract.
+- **Writes preserve permission bits.** The normal temp+rename path captures the existing target's permission bits (`0o7777`) and applies them to the sibling temp file before the atomic rename; the shared LSP edit atomic writer uses the same helper. Newly created files receive the process's default umask mode. Hardlinked in-place writes already preserve inode mode. POSIX mode tests skip on Windows because Windows chmod cannot represent POSIX `0600`/`0755`.
 
 ## Computer use
 
@@ -160,6 +172,16 @@ Operating-system permissions and these platform limits still apply.
   recapture. This detects geometry changes, not every UI content change, and
   cannot lock out another process after the check or during a drag. IDs expire
   after ten minutes and are scoped to the session, workspace and platform.
+- **Screenshot paths are confined and owner-only.** A custom `path` must resolve
+  inside the worktree; traversal, any symbolic-link path component, and existing
+  symlink/non-regular/multi-hard-linked destinations are refused. The captured
+  file is tightened to `0600` through a no-follow descriptor rather than a path
+  chmod, and an existing custom parent directory's permissions are not changed.
+  The same rules cover host screenshots and `computer_virtual` Xvfb/VNC
+  screenshots, and `dry_run` validates paths too. On Windows there is no POSIX
+  `O_NOFOLLOW`/`O_DIRECTORY`, so checks fall back to `lstat`+`realpath`; a native
+  host screenshot helper still writes by path after validation, leaving a narrow
+  TOCTOU window outside rolebox's control.
 - **Capture support has platform limits.** macOS screenshots require Screen Recording
   permission for the application launching the host. Windows and X11 window
   captures include occluding content; focus first. X11 captures client areas
@@ -205,16 +227,44 @@ these residual limits:
   request, but the runtime resolves again when connecting, so a malicious resolver can
   change the answer between the two (DNS-rebinding TOCTOU). A resolver failure is
   fail-open (the connection failure is then reported) and this is not connection-level
-  IP pinning. Redirects are followed manually (max 5, every hop re-validated) and
-  cross-origin hops drop credential headers.
-- **Browser engines are outside the per-hop boundary.** Playwright/Crawlee have the
-  machine's normal network reachability, including internal redirects and subresources;
-  they are only reached after the initial URL validation, and a local security refusal
-  never escalates to them. Jina Reader fetches the target from Jina's servers, so the
-  local validation does not constrain Jina's remote request.
+  IP pinning. Redirects are followed manually (max 5, every hop re-validated).
+  Cross-origin hops strip standard credential headers (`Authorization`,
+  `Proxy-Authorization`, `Cookie`, `Set-Cookie`) and headers whose normalized names
+  match credential terms (authorization/auth/token/apikey/accesskey/privatekey/secret/
+  credential/password/passwd/bearer/cookie/signature/private), including `x-api-key`,
+  `api-key`, `x-auth-token`, `private-token`, `x-amz-*`, `x-goog-*` and custom bearer
+  headers; same-origin hops and non-credential headers are preserved. The heuristic
+  may over-strip benign custom headers whose names contain those terms.
+- **Browser engines enforce the same URL/DNS boundary per request.** Playwright and
+  Crawlee install a request route guard that validates every navigation, redirect and
+  subresource through the same literal-URL plus DNS `validateResolvedUrl` policy,
+  allowing only `http:`/`https:` navigation plus passive `about:`/`data:`/`blob:`
+  schemes. A blocked request aborts and any violation terminates the fetch with a
+  security error (no downgrade); a local security refusal never escalates. Only the
+  pre-connection DNS-rebinding TOCTOU remains as a residual browser risk. Crawlee
+  fails closed if its page route hook is unavailable.
+- **Jina Reader is a downgrade, never for credential URLs.** `web_read` is
+  local-first (default static fetch; `browser` uses the local browser) and falls
+  back to Jina Reader only when local reading fails and the target URL carries no
+  credentials. `web_read` and `web_fetch` (`engine: "jina"` and automatic fallback)
+  never send URLs containing userinfo or credential-like query/fragment parameters
+  to `r.jina.ai`, and their tool descriptions disclose the third-party forwarding.
+  A URL with no detected credentials may still be forwarded on local failure, and
+  Jina fetches it from Jina's servers, so local validation does not constrain
+  Jina's remote request.
 - **Bounds are byte-level.** Response bodies are capped (20 MiB shared reader; search
-  providers fail when truncated) and page output is truncated by UTF-8 byte budget with
-  the marker counted; very large legitimate pages are truncated, not fully returned.
+  providers fail when truncated); browser `page.content()`/`innerHTML` and
+  HTML-to-Markdown input are capped at 2 MiB (UTF-8-safe truncation) before parsing.
+  Page output is truncated by UTF-8 byte budget with the marker counted; very large
+  legitimate pages are truncated, not fully returned. Browser engines still
+  materialize the full DOM string before rolebox truncates it.
+- **Diagnostic log boundary.** Write-side and read-side redaction strip URL userinfo
+  and replace credential-like query/fragment values (plus free-text `Bearer`/`Basic`
+  credentials); field-name redaction still applies on write, while read-side
+  sanitization intentionally does not retroactively redact historical values by key.
+  CLI/read/route limits default to 1000 records and clamp at 4096 (reporting
+  `truncated`); same-millisecond bursts may exceed a cursor page slightly. Internal
+  scripts reading with an oversized limit are capped at 4096.
 - **Shared Jina quota and SERP skipping.** Jina Reader/Search share one 15 RPM anonymous
   token bucket (burst up to 15), so concurrent tools wait for the same quota.
   DuckDuckGo entries with invalid encoding or non-http(s) URLs are skipped instead of
@@ -244,7 +294,11 @@ when its `browseUse` gate is on (see
   logins and open tabs are the user's existing state. The family closes only the
   pages it created and never sends `Browser.close` to a browser it did not
   launch, which also means the user can see and change that browser between two
-  calls.
+  calls. `cdp_url` accepts `ws:`/`wss:`/`http:`/`https:` and must target a
+  loopback host (`localhost`, `127.0.0.0/8`, `::1`, IPv4-mapped loopback) by
+  default; a non-loopback endpoint requires explicit `allow_remote: true`, and
+  other schemes or remote endpoints without opt-in fail with `invalid_arguments`
+  before connecting.
 - **CDP attachment uses the Node runtime.** The supported CLI/MCP path runs on
   Node.js 26.4+. A host that embeds the plugin in another runtime needs its own
   transport compatibility verification; the Node acceptance suite does not
@@ -270,7 +324,13 @@ when its `browseUse` gate is on (see
   under `.rolebox/browse/` in owner-only files and directories, a screenshot
   above 32 MiB is refused, and a download's filename is sanitized — but its
   contents are whatever the page served. A capture can show a page that holds
-  sensitive data, so treat the directory like the page.
+  sensitive data, so treat the directory like the page. Screenshot writes
+  revalidate parent directories after the `lstat` walk by opening them with
+  `O_NOFOLLOW|O_DIRECTORY`, checking descriptor identity and canonical realpath,
+  then writing the target through a no-follow descriptor with `0600`
+  permissions; an intermediate directory swapped to a symlink is refused. This
+  leaves only a narrow final path-replacement race, and the download `saveAs`
+  path is not covered by the same descriptor pipeline.
 - **Browser builds are per engine, and only Chromium can be checked.**
   `browse_open` accepts `firefox` and `webkit`, and each fails at launch until
   its own Playwright build is installed. `browse_status` reports Chromium's
@@ -284,3 +344,19 @@ when its `browseUse` gate is on (see
   against an in-memory driver, and the live Playwright check is skipped unless
   `ROLEBOX_BROWSE_LIVE=1`. Unit tests establish the tool, session and result
   contracts; they do not establish how any particular site behaves.
+
+## Interactive terminal
+
+- **`until` regexes are restricted.** Patterns are limited to 512 characters and
+  reject backreferences, lookaround, named groups, nested repetition, quantified
+  alternation, and more than one repetition quantifier (`a*a*a*b`, `.*foo.*bar`);
+  a single quantifier such as `(?:read)+` is accepted.
+- **Matching is bounded to a tail window.** `until` matches only the last 8,000
+  characters of retained output (or the screen snapshot), so older output is not
+  searched. Unchanged text is not re-tested on every poll and the deadline is
+  checked before each match attempt.
+- **Dimensions are clamped.** `cols` are clamped to 2–1,000 and `rows` to 1–500
+  with a 100,000-cell total budget; the tool schema rejects `cols > 1000` or
+  `rows > 500`, while direct registry calls are clamped and resize reports the
+  actual clamped size. `ROLEBOX_TERMINAL_BACKEND=auto|pty|pipe` sets the default
+  backend preference (`auto` prefers node-pty and falls back to pipes).

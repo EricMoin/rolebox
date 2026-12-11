@@ -18,8 +18,15 @@ dispatch:
   syncPromptTimeoutMs: number       # Timeout for sync prompt (default: 600000)
 ```
 
-Positive role-level values are merged from the selected primary role's
-`dispatch:` block; invalid or non-positive values are ignored with a warning.
+Role-level YAML values must be finite positive numbers (`typeof number`,
+`Number.isFinite`, `> 0`); booleans (`true`), quoted/numeric strings
+(`"300000"`), `.nan`, `.inf`/`Infinity`, `0` and negative values are warned about
+and omitted instead of being coerced. Exact `{env:VAR}` placeholders that resolve
+to a numeric string remain accepted for the documented interpolation below;
+arbitrary numeric strings in role YAML do not. Valid values are merged from the
+selected primary role's `dispatch:` block. Environment overrides are parsed from
+environment strings as finite positive numbers; non-finite (`Infinity`/`NaN`),
+invalid, empty and non-positive values are ignored.
 Request-level limits are cumulative across all dispatched sessions of one parent
 request and are checked by launching/reopening dispatch and during sampling.
 When a request limit is exceeded, the parent's running tasks are cancelled; a
@@ -30,7 +37,7 @@ graph node budgets for declared graph execution.
 
 ## Dispatch environment variables
 
-Override dispatch configuration globally via environment variables (takes precedence over role.yaml `dispatch:` block; invalid, empty or non-positive values are ignored):
+Override dispatch configuration globally via environment variables (takes precedence over role.yaml `dispatch:` block; non-finite, invalid, empty or non-positive values are ignored):
 
 | Variable | Description | Default |
 |---|---|---|

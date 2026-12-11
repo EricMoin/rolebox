@@ -21,14 +21,14 @@ command reference is [cli.md](cli.md#logs).
 | `src/log/logger.ts` | `createLogger(channel)` → five level helpers plus `event(code, fields)` |
 | `src/log/runtime.ts` | The process-wide state and the dispatch order (gate → normalise → redact → throttle → sink) |
 | `src/log/context.ts` | `withLogScope` / `currentLogScope` — ambient identity over `AsyncLocalStorage` |
-| `src/log/redact.ts` | The last line of the privacy rule: a field whose **key** names a credential is withheld |
+| `src/log/redact.ts` | The last line of the privacy rule: key-aware redaction plus URL-aware/free-text credential redaction (userinfo stripped, credential-like query/fragment values replaced, free-text `Bearer`/`Basic` credentials sanitized) |
 | `src/log/throttle.ts` | The opt-in window for an entry that declares `throttleMs` |
 | `src/log/sinks/console.ts` | One line per record, gated by `ROLEBOX_LOG_CONSOLE_LEVEL` |
-| `src/log/sinks/file.ts` | JSON lines, one file per channel, rotation and retention |
+| `src/log/sinks/file.ts` | JSON lines, one file per channel, rotation and retention; POSIX no-follow/ownership/hardlink hardening and per-user state-directory fallback |
 | `src/log/sinks/memory.ts` | A bounded ring buffer plus `subscribe`, for in-process viewers |
 | `src/log/sinks/fanout.ts` | Fan-out to every destination with per-sink isolation |
 | `src/log/index.ts` | The public API: `logEvent`, `createLogger`, `withLogScope`, `configureLogging`, `subscribeLogRecords`, `getLogDir`, `getLogFilePath`, `__resetLoggingForTest` |
-| `src/log/read.ts` | The read side: `listLogFiles`, `readLogRecords`, `followLogRecords`, `pruneLogs`, `resolveLogSource` |
+| `src/log/read.ts` | The read side: `listLogFiles`, `readLogRecords`, `followLogRecords`, `pruneLogs`, `resolveLogSource`; clamps read limits to a hard maximum (4096) and URL-sanitizes historical records |
 | `src/log/view.ts` | `readLogView` — the same records as a **pollable view** with a cursor |
 | `src/logger.ts` | The compatibility shell the older call sites import (see the last section) |
 
@@ -41,7 +41,9 @@ A dispatch does five things, in this order (`src/log/runtime.ts`):
    frozen, and a value whose runtime shape the declared field type does not
    admit is dropped;
 3. **redaction** — a field whose key names a credential is replaced with
-   `[redacted]`;
+   `[redacted]`; URL values and messages strip userinfo and replace credential-like
+   query/fragment values with `[redacted]`, and free-text `Bearer`/`Basic`
+   credentials are sanitized (`src/log/redact.ts`);
 4. **the throttle gate**, only for an event code whose registry entry declares
    `throttleMs`; the window is keyed by the channel, the code and the SUBJECT the
    entry's `throttleBy` names (read out of the record's fields);
@@ -161,13 +163,19 @@ error body.**
 * An error is reported by its name and one bounded line (`error`, and `detail`
   where an entry declares it). The raw body of a remote error is not a
   diagnostic — it is the thing that carries whatever the payload carried.
-* `src/log/redact.ts` is the **last** line, not the first: it withholds the value
-  of a field whose key *contains* a sensitive term (`credential`, `token`,
-  `secret`, `password`/`passwd`, `apikey`, `authorization`, `cookie`, `bearer`),
-  after
-  folding case and stripping separators. It deliberately over-redacts
-  (`tokenCount` is withheld) rather than under-redact, and it never looks at
-  values, so an id like `executionId` survives.
+* `src/log/redact.ts` is the **last** line, not the first. It combines
+  name-based and value-aware redaction: a field whose key *contains* a sensitive
+  term (`credential`, `token`, `secret`, `password`/`passwd`, `apikey`,
+  `authorization`, `cookie`, `bearer`), after folding case and stripping
+  separators, is withheld (it deliberately over-redacts, e.g. `tokenCount`, and
+  preserves ids like `executionId`); URL strings in fields and messages have
+  userinfo removed and credential-shaped query/fragment parameter values replaced
+  with `[redacted]`; free-text `Bearer`/`Basic` credentials in messages are
+  sanitized. Call sites log only safe origin/path rather than raw URLs. The read
+  side applies URL-aware/free-text sanitization to historical records from disk as
+  well, while deliberately leaving historical field-name redaction alone so
+  existing raw log-read semantics are preserved. Malformed URLs and arbitrary
+  free-text secrets outside URL/`Bearer`/`Basic` shapes are residual limits.
 * The value that made the field type say no does **not** get logged by whatever
   reports the refusal. `log.field.narrowed` (below) is the worked example: it
   carries the key names, never the values.
@@ -282,12 +290,24 @@ directory is resolved in this order (`src/log/sinks/file.ts`):
 4. the workspace's `.rolebox/logs` — the nearest ancestor of the working
    directory that holds a `.rolebox` directory;
 5. `<config dir>/logs`;
-6. `<tmpdir>/rolebox-logs`.
+6. a per-user state directory (`$XDG_STATE_HOME/rolebox/logs`,
+   `~/.local/state/rolebox/logs`, or `%LOCALAPPDATA%/rolebox/logs`);
+7. `<tmpdir>/rolebox-logs`.
 
 The directory is created lazily on the first write, so a process that never logs
 opens nothing. It is kept private (`0700`; files `0600`) because records can
 contain paths and diagnostics; an overlong channel stem is truncated with a
 stable hash so one channel cannot make the whole sink fail with ENAMETOOLONG.
+On POSIX the sink validates every directory component with `lstat` and a
+descriptor `fstat`/`fchmod(0700)`: user-controlled symlink components,
+non-directories and foreign-owned directories are refused (only allowlisted
+root-owned system symlinks such as `/tmp` and `/var` pass). Channel files are
+validated before append (no symlink, non-regular file, foreign owner or
+`nlink > 1` hardlink), opened with `O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW` at
+`0600`, and re-validated with `fstat` before `fchmod(0600)` and writing. Legacy
+`ROLEBOX_LOG_FILE` allows an existing shared parent directory but validates the
+target file the same way. Windows lacks POSIX uid/`O_NOFOLLOW`, so owner checks
+are skipped and a narrow TOCTOU remains.
 
 **Rotation** happens before a line is appended, and the size it compares is read
 from the file itself, not counted per process: at `ROLEBOX_LOG_MAX_BYTES`

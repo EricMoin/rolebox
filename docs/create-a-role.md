@@ -2,7 +2,7 @@
 
 > Part of the rolebox documentation. See [README](../README.md) for overview.
 
-The example below uses opencode's config tree; other harnesses use the same role layout under their own config directories — see [Supported harnesses](../README.md#supported-harnesses) for the full table.
+The example below uses opencode's config tree; other harnesses use the same role layout under their own config directories — see [Supported harnesses](../README.md#install) for the full table.
 
 ```bash
 mkdir -p ~/.config/opencode/rolebox/copywriter
@@ -39,6 +39,10 @@ functions:
 permission:
   allow: [Read, Grep, Glob]
 ```
+
+Sampling fields are validated: `temperature` must be a finite number in `[0, 2]`
+and `top_p` a finite number in `[0, 1]`; `NaN`, `Infinity`, booleans, strings and
+out-of-range values are warned about and omitted for roles and subagents.
 
 ### Parameterized review function
 

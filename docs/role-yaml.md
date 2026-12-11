@@ -97,6 +97,12 @@ tools:
   Bash: false
 ```
 
+Sampling validation is strict: `temperature` must be a finite number in the
+inclusive range `[0, 2]` and `top_p` a finite number in `[0, 1]`. `NaN`,
+`Infinity`, booleans, strings and out-of-range values are warned about and omitted
+(never coerced) for roles and for inline/nested/file subagents. `dispatch:` values
+must be finite positive numbers; see [Dispatch Configuration](dispatch-config.md).
+
 ## Persistent memory
 
 `memory` controls the summaries included in the system prompt. All fields are optional: `inject` defaults to `true`, `max_inject` to `10` (allowed range `0`–`100`), `min_relevance` to `medium` (`low`, `medium`, or `high`), and `scope` to `both` (`role`, `workspace`, or `both`). Inline subagents inherit the parent block unless they declare their own.

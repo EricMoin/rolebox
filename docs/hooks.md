@@ -4,6 +4,8 @@
 
 Hooks are declared in `role.yaml` under the `hooks.custom` field and fire in two phases: `before` (before the built-in handler) and `after` (after the built-in handler). Each hook runs independently — a failure in one hook never crashes the agent.
 
+Host support: rolebox host hooks are installed by OpenCode (1.x and v2) and the Pi extension. Antigravity installs its own native lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) and does not run rolebox custom hook modules; Codex and DSH do not install rolebox hook handlers, so `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect there. On DSH, prompts/context flow through the host `systemPrompt` registry, tools through the DSH role-tool guard/discovery adapters, and memory recall/scout separately in the entry.
+
 ## Schema
 
 ```yaml
@@ -115,3 +117,8 @@ export default {
 - The `inject()` mechanism appends to the next system prompt via the existing `appendCorrection` system, the same pathway used by built-in guardrails.
 - Module loading failures (missing file, syntax error) are logged and the hook is skipped for that run; a failed import is not cached permanently and a later reload/event retries it.
 - Hot reload clears the hook module cache; hooks with the same `name` from different roles are each registered and each receive `onDispose`.
+- Custom hooks are trusted operator-authored in-process code; a hanging hook module has no timeout, though throws are isolated.
+
+## Built-in hooks and recovery chains
+
+Built-in hook flags live under `hooks.builtin` and recovery strategy chains under `hooks.recovery` (the schema is documented in the shipped `rolebox-config` skill). `fallback_model` and `summarize` require a real host `providerID` (or `provider_id`) and `model` in the step `config`: without both fields, `fallback_model` skips to the next strategy and `summarize` injects its summarize directive and retries instead of sending a literal `"fallback"` provider. A category block whose `chain` is missing, empty, or contains only unknown strategies warns and falls back to that category's default chain; an explicit `enabled: false` remains disabled. Recovery state files prune after 7 days and session signal ledger sessions after 24 hours (code constants, not yet role configuration). The recovery engine runs only on hosts that install the rolebox hook pipeline (OpenCode today; Pi's lightweight stack does not include the full recovery engine per [limitations.md](limitations.md)).

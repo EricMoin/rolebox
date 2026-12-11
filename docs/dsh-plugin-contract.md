@@ -44,6 +44,11 @@ extension points, so the adapter supports both APIs:
   duplicate matches remain ambiguous.
 - A worker published outside its async start scope recovers its startup role
   and tool grant from that descriptor label before its first prompt assembly.
+- Rolebox's DSH entry does not install the shared rolebox hook pipeline
+  (`HookService` / `DshHookProvider`); `hooks.custom`, `hooks.builtin` and
+  `hooks.recovery` declarations have no effect on DSH. Prompts/context flow
+  through `systemPrompt`, role tool policy through the DSH guards/discovery
+  adapters, and memory recall/scout separately in the entry.
 
 Run the deterministic SDK graph smoke against the installed packages:
 
@@ -621,12 +626,20 @@ class Session {
   get seq(): SessionLogOffset;                     // :662 — next seq == log length
   get surface(): SessionSurface;                   // :452
   readonly header: SessionHeader;                  // :464 — format version, cwd, lineage, seed boundary
+  snapshotEvents(fromSeq?, toSeqExclusive?): readonly SessionEvent[]; // pinned 0.2.2-rc.5
+  eventAt(seq): SessionEvent | undefined;          // pinned 0.2.2-rc.5
+  ownEvents(): readonly SessionEvent[];            // pinned 0.2.2-rc.5
   append<T>(type, data, ...opts): SessionEvent<T>; // :703 — message append
   deriveMessages(): Message[];                     // :825 — LLM history from surface
   requestHeader(): EpochHeader | undefined;        // :769
   requestContext(): RequestContext | undefined;    // :790
 }
 ```
+
+The pinned `@deepseek-ai/dsh-session@0.2.2-rc.5` `Session` exposes **no public
+`events` property**; read the log through `snapshotEvents()` / `eventAt()` /
+`ownEvents()`. Event envelopes carry `{ type, seq, time: number, data }`, and
+`SessionStore.list()` returns sessions in creation order (oldest first).
 
 **Message append** — `append(type, data, ...opts)`
 (`source:packages/core/session/src/index.ts`):
@@ -670,10 +683,14 @@ concern: subscribe `session/event`, drain on `session/flush`.
 rolebox is a downstream, out-of-repo plugin: it consumes the harness session log
 but must not extend the harness's event vocabulary. The boundary is:
 
-- **MAY read harness logs.** Reading `session.events` / subscribing to
-  `session/event` is permitted and is how rolebox derives session status, todos,
-  and diffs (`session.ts`). Reads are non-mutating and never affect a log's
-  reloadability.
+- **MAY read harness logs.** Reading the session log through
+  `session.snapshotEvents()` (or `eventAt()` / `ownEvents()`; the pinned
+  `@deepseek-ai/dsh-session@0.2.2-rc.5` `Session` has no public `events`
+  property) / subscribing to `session/event` is permitted and is how rolebox
+  derives session status, todos, and diffs (`session.ts`, via the shared
+  `sessionEvents()` helper which prefers `snapshotEvents()` and keeps a legacy
+  `events` fallback only for old fixtures). Reads are non-mutating and never
+  affect a log's reloadability.
 - **MUST NOT append rolebox-owned state.** rolebox MUST NOT write its own event
   types — anything outside `KNOWN_SESSION_EVENT_TYPES`, such as the former
   `rolebox/active-role` — into the session log. The persistence read path refuses
@@ -1303,7 +1320,11 @@ URL. `GET /rolebox/logs` answers one poll of the view:
 `readLogView` returns (`src/log/view.ts`), no envelope. Query parameters
 (`cursor`, `limit`, `level`, `channel`, `code`, `graph`, `session`, `text`) map
 onto that layer's own filters (`level` is a minimum, `channel`/`code` accept a
-comma list and repetition); an illegible parameter is `400` with a message that
+comma list and repetition). `limit` defaults to 1000 and is clamped to the hard
+maximum 4096, with `truncated: true` when the response was capped; a
+non-finite/illegible limit is `400`. Read-side log output is URL-aware redacted
+(including historical on-disk records), so credential-bearing URLs do not leak
+through the route. An illegible parameter is `400` with a message that
 names the parameter, its accepted form and the value it got, a missing log
 directory is `200` with an empty set, and every other status follows the shared
 error contract above. The source is FIXED at construction (`logDir` / `logFile`
@@ -1414,11 +1435,21 @@ ctx.slots.inject("conversation.view", () =>
 );
 ctx.slots.inject("conversation.view", () =>
   ctx.slots.register(
-    { name: "conversation.view", id: "rolebox-logs", order: 40, label: "Logs" },
+    { name: "conversation.view", id: "rolebox-logs", order: 40, label: "Logs", locale: "rolebox.dock" },
     RoleboxLogsPanel,
   ),
 );
 ```
+
+Locale namespaces: `client.ts` registers the derived `rolebox.dock` namespace
+(en+zh) and declares `locale: "rolebox.dock"` on the role chip
+(`conversation.input.right`, id `rolebox`, replacing the previous borrowed
+`conversation` namespace), the Rolebox `settings.section` page, and the
+`rolebox-logs` `conversation.view`. `rolebox-monitor` intentionally declares no
+locale namespace in this release: monitor conversation-view copy stays
+English-only, and shell-provided navigation labels (`Rolebox`, `Logs`) remain
+literal English. `rolebox.suggest` and `rolebox.tools` continue to register
+their own en+zh dictionaries; other UI languages resolve per key to English.
 
 The bodies retain the monitoring and log content, using their existing bounded
 scrolling layout in the Conversation view. The monitor graph picker selects one
@@ -2029,6 +2060,18 @@ and the host tool runtime. They are enabled by default, participate in
 without launching a language server; a file operation starts the appropriate
 server lazily. No role-level `lsp:` configuration or automatic server installer
 is provided.
+
+Language-server child processes receive only an allowlisted environment (basic
+shell/locale/Windows variables plus documented non-secret toolchain paths such as
+`JAVA_HOME`, Go, Rust, Python and XDG variables); API keys/tokens and other host
+variables are not inherited. Auto-detection requires both the server executable
+and the language's project marker in the workspace or CWD (for example
+`tsconfig.json`/`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`,
+`compile_commands.json`/`CMakeLists.txt`), except bash-language-server which has
+no file patterns. Open documents are bounded to the 32 most recently used
+documents and 4 MiB of UTF-8 content; LRU-evicted documents receive
+`textDocument/didClose`, forget document state and drop cached diagnostics, while
+the current operation's document stays synchronized.
 
 `DshLspService` owns managers per caller workspace. Workspace resolution uses
 the host working-directory service, then session directory-change events, then

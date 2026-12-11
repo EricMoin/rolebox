@@ -34,8 +34,8 @@ host's event loop.
 | Responsibility | Component |
 | --- | --- |
 | Declaration parsing, capability preflight, compilation | The compiler: the v3 declaration reader, the structural guard, the capability-set resolver and the plan builder |
-| Topology authority | The immutable compiled plan, carrying canonical node/edge/loop order, pinned acceptance requirements, contract bindings, completion authorizations and terminal outcomes |
-| State transitions | The outcome runtime's pure reducer: node-status transitions, arrival materialization, join evaluation (`all`, `any`, `quorum`) and loop progress comparison |
+| Topology authority | The immutable compiled plan, carrying canonical node/edge/loop order, pinned acceptance requirements, contract bindings, completion authorizations and terminal outcomes. The compiler's shared topology inspector is the single authority for loop topology: each loop group's induced member subgraph with continuation edges removed must be acyclic (`loop-cycle-without-continuation`), and every cyclic SCC must lie wholly within one declared loop group (`cycle-not-in-loop-group`). |
+| State transitions | The outcome runtime's pure reducer: node-status transitions, arrival materialization, join evaluation (`all`, `any`, `quorum`) and loop progress comparison. For legacy or hand-built plans that bypass the compiler, non-continuation member re-entries on residual in-group cycles are counted as traversals and included in the same progress projection. |
 | State shape | The outcome state model, its versioned body layouts and the strict state codec |
 | Acceptance and effect orchestration | The acceptance core and the outcome runtime |
 | Trusted controls and approvals | The control application service with its stop, retry and approval commands |
@@ -74,7 +74,10 @@ identity but never grant one; only the host installs capabilities. A worker's
 payload is data, never authority: it cannot route the graph, satisfy an approval,
 forge budget usage or choose a plan revision. And every identity the protocol
 compares — a plan revision, a validator version, a contract or policy revision, a
-storage format — is matched exactly, never by ordering or by "latest".
+storage format — is matched exactly, never by ordering or by "latest". Run
+re-execution preserves the persisted plan revision: a changed plan revision is
+refused with `plan-revision-mismatch` and writes nothing; changing the plan
+requires a new graph name.
 
 ## Worker authorization reads
 

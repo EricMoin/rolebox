@@ -4,6 +4,13 @@
 **Target:** rolebox v0.17.0
 **Objective:** Implement a cross-session, cross-role persistent knowledge system with instant memory writes and consolidation-mode memory review, backed by SQLite with full-text search.
 
+> **Historical design record.** This 2026-07-04 document is the original v0.17.0
+> implementation plan, kept for design context only. Several details below
+> (including the file layout, the fourth/fifth tool split, and eviction plans)
+> were superseded during implementation. The current implemented behavior is
+> documented in [memory.md](memory.md); §14 and §15 at the end summarize the
+> implemented controls and state.
+
 ---
 
 ## 1. Overview
@@ -226,7 +233,11 @@ export class MemoryStore {
 
 ## 4. Tools (Built-in, Available to All Roles)
 
-Four tools registered in the `tool:` object of `src/plugin-hooks.ts` alongside existing dispatch and session tools.
+The current implementation registers five memory tools (`memory_write`,
+`memory_recall`, `memory_list`, `memory_read`, `memory_update`) in the canonical
+tool assembly (`src/platform/tool-assembly.ts`) and exposes them through each
+host adapter; the historical monolithic hooks module mentioned by this plan no
+longer exists.
 
 ### 4.1 `memory_write`
 
@@ -367,27 +378,14 @@ export function createMemoryUpdateTool() {
 }
 ```
 
-### 4.5 Tool Registration in `src/plugin-hooks.ts`
+### 4.5 Tool Registration (current implementation)
 
-```typescript
-import {
-  createMemoryWriteTool,
-  createMemoryRecallTool,
-  createMemoryListTool,
-  createMemoryUpdateTool,
-} from "./memory/tools.ts";
-
-// Inside createPluginHooks, in the tools object:
-const tools = {
-  // ... existing tools ...
-  memory_write: createMemoryWriteTool(),
-  memory_recall: createMemoryRecallTool(),
-  memory_list: createMemoryListTool(),
-  memory_update: createMemoryUpdateTool(),
-};
-```
-
-All four tools need only `context.directory` and `context.agent` from the execution context — they do **not** require `client` or `HookDeps`. The tools create a `MemoryStore` instance per call, following the lightweight pattern of dispatch tools.
+`src/platform/tool-assembly.ts` wires all five memory tool creators into the
+canonical tool set used by the host entries, and `src/memory/tool-policy.ts`
+defines the `memory_*` vocabulary (including `memory_read`). The tools need only
+`context.directory` and `context.agent`; they do not require a host client or
+`HookDeps`. The former monolithic hooks module was removed when plugin wiring moved to the
+shared tool assembly and host hooks services.
 
 ---
 
@@ -450,7 +448,7 @@ Follows the standard rolebox function resolution order (same as all other functi
 2. `{globalFunctionsDir}/memory.md` — global user-defined
 3. Built-in `functions/memory.md` shipped with rolebox
 
-`{globalFunctionsDir}` follows the active harness's config dir — see [Supported harnesses](../README.md#supported-harnesses) for the per-harness paths.
+`{globalFunctionsDir}` follows the active harness's config dir — see [Supported harnesses](../README.md#install) for the per-harness paths.
 
 This is enforced by `resolveFunctions()` in `src/function-resolver.ts` with zero changes — it already checks role-local → global → built-in.
 
@@ -633,7 +631,7 @@ src/prompt-builder.ts  — Add buildMemoryBlock()
 src/types.ts           — Add MemoryConfig, MemoryEntry, MemorySummary; add memory to RoleConfig
 src/hooks/deps.ts      — Add roleMap: Map<string, ResolvedRole>
 src/hooks/system-transform.ts — Add memory injection block
-src/plugin-hooks.ts    — Register 4 memory tools, populate roleMap in deps
+src/platform/tool-assembly.ts — Register the memory tools in the canonical tool set
 ```
 
 ---
@@ -687,25 +685,26 @@ export const memoryCommand = defineCommand({
 
 ## 10. Capacity Management
 
-### 10.1 Eviction Strategy
+### 10.1 Cleanup Strategy (current implementation)
 
-The eviction mechanism keeps the database bounded and relevant:
+The shipped feature provides explicit cleanup rather than automatic
+env-configured eviction:
 
-- **Manual trigger:** `rolebox memory clean` CLI command initiates cleanup
-- **Eviction criteria** (configurable by CLI flags):
-  - `access_count = 0 AND accessed_at < (now - max_age_days)` → delete (never recalled, older than threshold)
-- **Relevance downgrade:** if `accessed_at < (now - 30 days)` and relevance is `high`, downgrade to `medium`; if `medium`, downgrade to `low`. Low-relevance entries with no recent access are prime eviction candidates.
-- **Default limits:** max 500 memories per scope (each workspace scope + each role scope), configurable via env var.
-- **Lazy auto-eviction:** auto-eviction runs opportunistically on `memory_write`, checking every 10 writes (`writeCount % 10 === 0`), not on every write.
+- **Manual trigger:** `rolebox memory clean` scans project entries (`workspace`
+  and `workspace_role`) with `access_count = 0` and `accessed_at IS NULL` or
+  older than `--max-age-days` (default 180), filtered by `--min-relevance`
+  (default `low`). It is a dry run unless `--yes` is passed.
+- There is no automatic maximum-entry cap, relevance downgrade job, or automatic
+  eviction triggered by `memory_write` in the current implementation. No
+  memory-specific environment variable controls capacity.
 
 ### 10.2 Configurable Parameters
 
-| Parameter | Default | Env Var |
+| Parameter | Default | Surface |
 |---|---|---|
-| Max entries per scope | 500 | `ROLEBOX_MEMORY_MAX_ENTRIES` |
-| Relevance downgrade window | 30 days | — |
-| Auto-eviction check interval | Every 10 writes | — |
-| Default eviction max age | 180 days | — |
+| Max age for never-accessed project entries | 180 days | `rolebox memory clean --max-age-days` |
+| Minimum relevance to delete | `low` | `rolebox memory clean --min-relevance` |
+| Perform deletion | dry run | `rolebox memory clean --yes` |
 
 ---
 
@@ -732,9 +731,11 @@ The eviction mechanism keeps the database bounded and relevant:
 - `createMemoryListTool` — filtered/sorted listing
 - `createMemoryUpdateTool` — partial field merge
 
-**Subtask 5** — Wire tools into `src/plugin-hooks.ts`:
-- Import 4 tool creators
-- Register in the `tools` object alongside existing dispatch/session tools
+**Subtask 5** — Wire tools into the canonical tool assembly
+(`src/platform/tool-assembly.ts`; the historical monolithic hooks module was
+later removed):
+- Import the tool creators (the shipped set adds `memory_read` to the original four)
+- Register them in the canonical tool map alongside existing dispatch/session tools
 
 ### Phase 3: Injection
 
@@ -804,7 +805,7 @@ The eviction mechanism keeps the database bounded and relevant:
  ├── [4] tools.ts ───────┐                   │ │
  └── [6] prompt-builder  │                   │ │
                          │                   │ │
-[5] WIRING (plugin-hooks)┤ ←── [4]           │ │
+[5] WIRING (tool-assembly)┤ ←── [4]         │ │
                          │                   │ │
 [7] system-transform ────┤ ←── [6] + [8] deps│ │
 [8] deps ────────────────┘                   │ │
@@ -840,26 +841,47 @@ The eviction mechanism keeps the database bounded and relevant:
 
 ---
 
-## 14. Environment Variables
+## 14. Environment and Storage Controls (current implementation)
 
-| Variable | Description | Default |
+There are no memory-specific environment variables. Capacity cleanup is
+explicit through the CLI, and role memory behavior is configured in `role.yaml`
+rather than through the environment.
+
+| Control | Default | Effect |
 |---|---|---|
-| `ROLEBOX_MEMORY_MAX_ENTRIES` | Max memories per scope (workspace + each role) | 500 |
-| `ROLEBOX_MEMORY_DB_PATH` | Override memory.db path (for testing, alternative locations) | (auto from workspace via `memoryDbPath`) |
+| Project memory database | `<project>/.rolebox/memory.db` | Stores `workspace` (shared project) and `workspace_role` (role-private project) entries. |
+| Cross-project role memory database | `~/.rolebox/memory.db`, or `<ROLEBOX_ROLE_MEMORY_DIR>/memory.db` when that general directory override is set | Stores `role` scope entries visible to the same role ID across workspaces/sessions. |
+| Role `memory:` block in `role.yaml` | `inject: true`, `max_inject: 10`, `min_relevance: medium`, `scope: both`, `session_focus: true`, `recall: true`, `recall_mode: auto` | Controls prompt summary injection, DSH session focus and DSH turn recall (validated fields: `inject`, `max_inject`, `min_relevance`, `scope`, `session_focus`, `recall`, `recall_mode`). |
+| Memory tools | `memory_write`, `memory_recall`, `memory_list`, `memory_read`, `memory_update` | Registered in the canonical tool assembly and scoped per host/role tool policy; a memory setting never grants a denied tool. |
 
 ---
 
-## 15. Acceptance Criteria
+## 15. Current Implemented State
 
-1. **4 memory tools** registered in `src/plugin-hooks.ts`: `memory_write`, `memory_recall`, `memory_list`, `memory_update`
-2. **`\|memory\|` function file** exists at `functions/memory.md` with correct frontmatter and consolidation instructions
-3. **`## Available memory` block** injected at session start when `memory.inject !== false`, using `buildMemoryBlock()` in `src/prompt-builder.ts`
-4. **`tsc --noEmit`** passes with zero errors
-5. **`npm test -- tests/memory/`** passes (store.test.ts + tools.test.ts, minimum 20+ test cases)
-6. **SQLite DB** created at `.rolebox/memory.db` with correct schema (WAL mode, FTS5, indexes, triggers)
-7. **FTS5 search** returns ranked results ordered by relevance
-8. **`rolebox memory`** CLI subcommands work: list, show, search, delete, export, clean, stats
-9. **Memory config** parsed from `role.yaml` with correct defaults (`inject: true`, `max_inject: 10`, `min_relevance: medium`, `scope: both`)
-10. **No regression** in existing tests: `npm test -- tests/dispatch/`, `npm test -- tests/session/`, `npm test -- tests/entries/opencode/hooks.test.ts` all pass
-11. **MemoryStore** uses the same logging pattern: `import { createSubLogger } from "../logger.ts"; const log = createSubLogger("memory:store");`
-12. **`memoryDbPath(dir)`** function added to `src/state-paths.ts` for single-source-of-truth path derivation
+1. **Five memory tools** (`memory_write`, `memory_recall`, `memory_list`,
+   `memory_read`, `memory_update`) are defined in `src/memory/tools.ts` and
+   assembled through `src/platform/tool-assembly.ts` / host adapters. There is no
+   legacy monolithic hooks module.
+2. **`functions/memory.md`** ships with frontmatter and consolidation
+   instructions. Activation (`|memory|`) works where function activation is
+   supported; DSH requests consolidation directly instead of assuming the
+   activation prefix works.
+3. **Prompt injection** uses the shared `src/memory/context.ts` builder (and
+   `src/prompt/builder.ts` / `src/hooks/system-transform.ts` for OpenCode/Pi,
+   plus the DSH prompt/recall/session-focus paths). The workflow guidance and
+   `## Available memory` summaries respect the role's `memory` config and granted
+   tools; `inject: false` / `max_inject: 0` disables automatic summaries, not the
+   tools.
+4. **Storage** uses `node:sqlite` in WAL mode with FTS5 and the CJK bigram
+   search index (`src/memory/schema.ts` migrates the earlier raw-column FTS
+   schema in place). Project entries live in `<workspace>/.rolebox/memory.db`;
+   cross-project role entries live in the role memory database under
+   `~/.rolebox` (or `ROLEBOX_ROLE_MEMORY_DIR`).
+5. **CLI** subcommands are `rolebox memory list|show|search|delete|export|clean|stats`
+   under `src/cli/commands/memory/`, resolving the project root with the shared
+   project-root rule. `memory delete` uses an interactive confirmation on a TTY
+   (Node `node:readline/promises`) and non-TTY runs require `--yes`; `memory
+   clean` is a dry run unless `--yes`.
+6. **Tests** mirror the implementation under `tests/memory/**` and
+   `tests/cli/commands/memory-*.test.ts`; there is no requirement to set any
+   memory-specific environment variable.

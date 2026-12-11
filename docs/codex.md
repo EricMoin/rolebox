@@ -315,8 +315,9 @@ and `SIGTERM` flush handlers on first evaluation.
 
 ## Tool surface on Codex
 
-The MCP server registers 30 base tools. With both optional families enabled, it
-registers 65; role and host policies can further restrict execution.
+The MCP server registers 30 base tools. With both optional families enabled
+(14 desktop `computer_*` and 24 browser `browse_*` tools), it registers 68;
+role and host policies can further restrict execution.
 
 | Group | Tools |
 |---|---|
@@ -336,7 +337,12 @@ Session tools read native Codex threads through app-server, including paginated 
 and item history. Queries default to the current workspace. `session_diff` returns
 recorded native file patches, not current file contents. `session_fork` accepts a
 completed turn ID or its final message ID; it rejects an in-progress turn or a
-mid-turn truncation. Live todos and execution state are available only where this
+mid-turn truncation. With a completed turn/final-message fork point the
+`thread/fork` request sends `excludeTurns: false` and `lastTurnId` (copying turns
+up to the fork point); without a `message_id` it sends `excludeTurns: true` and
+omits `lastTurnId` (turn-less fork). This request shape was inferred from the
+external Codex protocol description and has not been verified against a live
+Codex app-server/schema in this environment. Live todos and execution state are available only where this
 adapter owns the app-server events. Another process's loaded UI thread can report
 `notLoaded` here, which remains unknown rather than being treated as idle.
 

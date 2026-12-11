@@ -172,7 +172,7 @@ would hold a node that no advance can reach.
 | `id` | Yes | Unique loop-group identifier. |
 | `nodes` | Yes | The member node ids. A member that is not declared is an error. |
 | `max_traversals` | Yes, semantically | A hard positive cap on cycle traversals. A group that leaves it open is a structural defect. |
-| `continuation_outcome` | Yes, semantically | The outcome that re-enters the loop. It must be declared by a member, and every edge carrying it must stay inside the group. |
+| `continuation_outcome` | Yes, semantically | The outcome that re-enters the loop. It must be declared by a member, and every edge carrying it must stay inside the group. Every in-group cycle must be covered by this continuation edge: the subgraph induced by the members with the continuation edges removed must be acyclic. |
 | `exit_outcome` | Yes, semantically | The outcome that leaves the loop. It must be declared by a member. |
 | `progress` | No | `{ evaluator, version, subject, max_unchanged }`: the comparison semantics, the version of that semantics, the outcome-data field compared across rounds, and how many consecutive unchanged comparisons stop the run. |
 
@@ -200,6 +200,10 @@ weaker than what was written. The rules that decide this:
 - **Loops declare their routes and their cap.** A group that leaves its traversal
   cap, continuation outcome or exit outcome open, or whose continuation edge
   leaves the group, is refused as a structural defect, not deferred to run time.
+  The subgraph induced by a group's members with its `continuation_outcome`
+  edges removed must be acyclic; otherwise compilation refuses with
+  `loop-cycle-without-continuation`, naming the group, cycle members and
+  continuation outcome.
 - **A join must be satisfiable.** A non-entry node whose feeder can only run
   AFTER it — a feeder reachable only through the node it feeds — can never be
   armed, so the declaration is refused with `unsatisfiable-join`, naming the node
@@ -207,8 +211,13 @@ weaker than what was written. The rules that decide this:
   does, so a loop continuation edge is not treated as a feeder here either, and
   the benign shapes keep compiling: a feeder an entry node or an earlier round
   can reach is reachable, and a node with no feeder is never waited for.
-- **Cycles must be contained.** A cycle that no declared loop group covers cannot
-  be compiled; loop traversal is the engine's only bounded repetition.
+- **Cycles must be contained in one loop group.** A cycle that no declared loop
+  group covers cannot be compiled; loop traversal is the engine's only bounded
+  repetition. Each cyclic strongly connected component must lie completely inside
+  a single declared loop group, not merely inside the union of overlapping groups;
+  otherwise compilation refuses with `cycle-not-in-loop-group`. Overlapping loop
+  groups that share the same continuation outcome and satisfy the residual-cycle
+  and containment rules still compile.
 - **A graph must be able to terminate.** An outcome with no outbound edge is a
   declared exit. A graph in which every declared outcome is bound by an edge
   declares no exit at all and is refused; the plan states the terminal set
@@ -380,8 +389,15 @@ impersonate another session or address another attempt.
 A refusal returns structured repair diagnostics and writes nothing; the attempt
 stays exactly as it was, so the caller can repair the input and submit again. A
 rejection returns the per-requirement outcomes that failed and leaves the attempt
-open. A record that is not this build's declared outcome-protocol state is
-refused by name.
+open. Before any accepted event exists, a rejected proposal is not permanently
+final: repairing an external condition (`artifact-reference@1`,
+`command-exit@1`, `schema@1`) and resubmitting the same content is re-validated,
+and a later accepted decision supersedes the earlier rejection; after acceptance,
+identical resubmission replays the accepted receipt. A replayed rejection keeps
+the persisted rejected decision but renders `verdict: "replayed"` with a stable
+`replayed-decision` refusal at `$.decision`, and its fresh requirements are
+re-check evidence only. A record that is not this build's declared
+outcome-protocol state is refused by name.
 
 A dsh worker that cannot settle through this tool does not have to lose its claim:
 its prompt asks it to end its final turn with the outcome it reached, and the host
@@ -516,6 +532,18 @@ run keeps executing; `superseded` means a retry replaced the attempt. At most on
 accepted result can exist per attempt — the accepted-event key is
 `(graph, attempt)`, so settlement is single-shot.
 
+**Rejection supersession.** A rejected receipt is governed by the same
+content-addressed key, but it supersedes only while the attempt has no accepted
+event. Once an external gate input changes, an identical `(attempt,
+submissionId, digest)` resubmission that now passes is accepted in the same
+protected receipt row; the earlier rejection is not retained as a separate
+history row (format 9 has no second receipt row). The runtime rejected result
+carries `replayed: boolean`; `graph_submit_outcome` renders
+`verdict: "replayed"` for a replayed rejection and adds
+`{ code: "replayed-decision", path: "$.decision", ... }` to `refusals`, while a
+first-time rejected decision still renders `verdict: "committed"` with no such
+diagnostic and an accepted replay renders as an accepted replay.
+
 **Payload fidelity.** Absence is preserved. `absent` (the submission carried no
 `data` at all) and `value` (it carried `null`, `{}`, `""`, `0` or anything else)
 are distinct stored forms, and an empty object is not the same as no payload.
@@ -601,7 +629,7 @@ results and unsettled effects stay queryable.
 | `timeout` | One attempt | The attempt exceeded its time. Scoped to the attempt alone, exactly like `failure`: it never claims the run's control fact, so the run keeps executing and sibling attempts settle normally, while this attempt accepts nothing afterwards and its node waits for a node-scoped `retry` or a run-wide stop. |
 | `cancel` | Whole run | A stop plus a cancel intent for every attempt still in flight. Confirmation requires the platform to substantiate termination; an issued request remains visible as unsettled work. |
 | `budget-stop` | Whole run | Claims the run's control fact so no submission settles and no further dispatch is armed, records one decision per in-flight attempt, and reports the run's budget state including any actual overrun. It is not a platform cancellation. |
-| `retry` | One attempt, or one terminal run | Naming a node mints a successor attempt that carries the node forward, and is refused when the run was stopped or ended on a declared stop. Naming no node orders the named terminal run re-executed as a new run, and is refused unless the previous run is terminal and its external effects are accounted for: a run still executing, or one that still owes external work whose fate is unknown, cannot be retried. |
+| `retry` | One attempt, or one terminal run | Naming a node mints a successor attempt that carries the node forward, and is refused when the run was stopped or ended on a declared stop. Naming no node orders the named terminal run re-executed as a successor run, and is refused unless the previous run is terminal and its external effects are accounted for: a run still executing, or one that still owes external work whose fate is unknown, cannot be retried. Re-execution must use the run's persisted plan revision: a changed plan revision is refused with `plan-revision-mismatch` at `$.planRevision` and writes nothing; changing the plan requires declaring a new graph name. |
 | `approval-request` | One attempt | A durable pause naming the only session that may decide it and the deadline it expires at. |
 | `approve` / `reject` | One attempt | The decision itself; only the named approver may issue it, a repeat replays, a competing decision is refused, and a decision after the deadline is refused as expired. |
 
@@ -705,7 +733,11 @@ evaluators are kernel responsibilities. Only the outcome-data field the plan
 names as the comparison subject contributes to progress; an unknown or
 incomparable observation counts as neither improvement nor stagnation, so it
 never reaches the stagnation threshold itself and never lets a streak that spans
-it reach the threshold later.
+it reach the threshold later. For legacy or hand-built plans that bypass the
+current compiler, a non-continuation member edge that lies on a residual
+in-group cycle still counts as a traversal of that group when it re-enters a
+settled member (or a self-loop), and participates in the same progress
+projection/comparison so loop caps and stagnation remain enforceable.
 
 ### When a run may say `complete`
 

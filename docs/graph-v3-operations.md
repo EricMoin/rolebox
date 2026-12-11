@@ -25,7 +25,7 @@ This page is the operator's guide to the shipped Graph engine v3: the run-level 
 
 The allowance covers every node of the run, every loop iteration and every newly minted manual retry attempt: each entry dispatch, each successor an acceptance arms, and each attempt the `retry` control mints spends one execution. A re-delivery or a recovery of the *same* attempt spends nothing — that attempt already holds its claim, and the store answers the replay from the committed reservation. The dispatch effect, the attempt and the reservation commit in one SQLite transaction, so a claim that cannot be recorded is a dispatch that was never authorized.
 
-A reserved execution is never refunded. Settlement, cancellation and reconciliation all leave it counted; a released claim keeps its row and its place in the run's execution count. The ceiling therefore measures what the run was allowed to start, not what it finished. Re-executing a terminal run starts a new run with a fresh allowance: `retry` on a completed or stopped graph mints the successor run, and only that run's ceiling is read against it.
+A reserved execution is never refunded. Settlement, cancellation and reconciliation all leave it counted; a released claim keeps its row and its place in the run's execution count. The ceiling therefore measures what the run was allowed to start, not what it finished. Re-executing a terminal run starts a new run with a fresh allowance: `retry` on a completed or stopped graph mints the successor run, and only that run's ceiling is read against it. The successor run keeps the previous persisted plan revision; a re-execution request against a changed plan revision is refused with `plan-revision-mismatch` (`$.planRevision`) and writes nothing. Changing the plan requires declaring a new graph name.
 
 An absent `budget` field means no execution ceiling. `max_executions: 0` blocks the first dispatch.
 
@@ -64,14 +64,23 @@ directly rather than leaving it to be inferred from a phase.
 reached a declared terminal outcome while other nodes stood pending is NOT
 complete: it stops and names the nodes the exit never reached.
 
+Loop declarations are validated at compile time: each loop group's induced member
+subgraph with its `continuation_outcome` edges removed must be acyclic (otherwise
+refused with `loop-cycle-without-continuation`), and every cyclic SCC must lie
+completely inside a single declared loop group (otherwise refused with
+`cycle-not-in-loop-group`).
+
 **A stopped run takes no further step, and a node-scoped `retry` is refused on
 one.** Naming a node is rejected with `run-stopped`: a successor attempt minted
 in place could never settle, because a stopped run accepts no submission. The
 way forward is a RUN-wide `retry` — the command that names no node — which
 re-executes the graph as a successor run and dispatches its entry node again,
 under the ordinary re-execution rule that the previous run is terminal and its
-external effects are accounted for. Recovering the abandoned work therefore
-means re-executing the run, not nudging one stranded node.
+external effects are accounted for. The successor keeps the persisted plan
+revision; a changed plan revision is refused with `plan-revision-mismatch` and
+writes nothing, so changing the plan requires a new graph name. Recovering the
+abandoned work therefore means re-executing the run, not nudging one stranded
+node.
 
 ## Host-granted approval authority
 
