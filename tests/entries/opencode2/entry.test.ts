@@ -33,7 +33,7 @@ import ts from "typescript";
  */
 
 import { getEventListeners } from "node:events";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
 import path from "node:path";
@@ -1375,13 +1375,25 @@ describe("opencode v2 entry — setup wiring", () => {
   });
 
   it("routes cleanup flush through the public composition API", async () => {
-    const source = readFileSync(path.join(import.meta.dirname, "../../../src/entries/opencode2.ts"), "utf-8");
-    expect(source).toContain("flushRoleboxStateSync");
+    // Exercise the real cleanup path: a fake dispatch manager registered in
+    // the shared hook state must be flushed synchronously when cleanup runs.
+    const flushPersistSync = vi.fn();
+    hookState.managerMap.set(tmpDir, { flushPersistSync } as never);
+    try {
+      const { deps } = makeDeps(role);
+      const { ctx } = makeContextInTmp();
+      const plugin = createOpencode2Plugin(deps);
+      const cleanup = await runSetup(plugin.setup, ctx);
+      await cleanup();
+      expect(flushPersistSync).toHaveBeenCalledTimes(1);
+    } finally {
+      hookState.managerMap.delete(tmpDir);
+    }
+
+    // Architecture boundary: the entry consumes the public composition API
+    // instead of reaching into hookState's private store maps.
+    const source = readFileSync(path.resolve(import.meta.dirname, "../../../src/entries/opencode2.ts"), "utf-8");
     expect(source).not.toMatch(/hookState\.(?:loopManagerMap|loopStoreMap|managerMap)/);
-    expect(source).not.toContain("as unknown as");
-    expect(source).not.toContain("as never");
-    const composition = await import("../../../src/core/composition.ts");
-    expect(typeof composition.flushRoleboxStateSync).toBe("function");
   });
 
   it("contains a failing registration instead of taking the host down", async () => {

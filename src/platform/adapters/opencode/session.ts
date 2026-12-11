@@ -385,8 +385,18 @@ export class OpencodeSessionAdapter implements ISessionClient {
   }
 
   async compact(id: string): Promise<boolean> {
+    // `compact` is an optional capability not present on every generated SDK
+    // surface; model it structurally instead of reaching through `any`.
+    const sessionWithCompact = this.session as typeof this.session & {
+      compact?: (options: { path: { id: string } }) => Promise<unknown>;
+    };
+    const compact = sessionWithCompact.compact;
+    if (typeof compact !== "function") {
+      this._log.debug("opencode session compact unsupported — method absent", { id });
+      return false;
+    }
     try {
-      const result = await (this.session as any).compact({
+      const result = await compact.call(this.session, {
         path: { id },
       });
       const r = result as { error?: unknown };

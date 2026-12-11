@@ -340,22 +340,25 @@ describe("computeDispatchSummary", () => {
     });
   });
 
-  it("counts timeout status tasks as neither pending/running/completed/error/cancelled (falls into default)", async () => {
+  it("counts timeout status tasks as error and awaiting_approval as running", async () => {
     const { computeDispatchSummary } = await import(
       "../../src/cli/commands/monitor/monitor-reader.ts"
     );
     const tasks = [
       { id: "t1", status: "timeout" as const, agent: "a", startedAt: "", durationMs: 0, depth: 0, mode: "sync" as const },
+      { id: "t2", status: "awaiting_approval" as const, agent: "a", startedAt: "", durationMs: 0, depth: 0, mode: "sync" as const },
+      { id: "t3", status: "error" as const, agent: "a", startedAt: "", durationMs: 0, depth: 0, mode: "sync" as const },
+      { id: "t4", status: "completed" as const, agent: "a", startedAt: "", durationMs: 0, depth: 0, mode: "sync" as const },
     ];
 
     const summary = computeDispatchSummary(tasks);
 
-    // "timeout" falls to the default case in the switch, not counted anywhere
+    // timeout counts as error (matches health verdict), awaiting_approval is active
     expect(summary).toEqual({
       pending: 0,
-      running: 0,
-      completed: 0,
-      error: 0,
+      running: 1,
+      completed: 1,
+      error: 2,
       cancelled: 0,
     });
   });

@@ -228,9 +228,13 @@ export class PiToolFactory implements IToolFactory {
           hooks,
         );
         if (!check.ok) return toPiResult(check.error);
-        // Params arrive as Record<string, unknown> from Pi's runtime.
-        // The schema guarantees shape compatibility — cast through unknown.
-        const result = await def.execute(check.value as any, context);
+        // The interceptor validated/normalized the args against the registered
+        // zod schema; narrow the validated record to the tool's inferred args
+        // type once at this boundary.
+        const result = await def.execute(
+          check.value as z.infer<z.ZodObject<Args>>,
+          context,
+        );
         return toPiResult(result);
       },
     };

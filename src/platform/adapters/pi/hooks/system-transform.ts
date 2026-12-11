@@ -22,7 +22,7 @@
  * The adapter is intentionally thin: it extracts the session id and acting
  * agent from the loosely-typed Pi event / extension ctx / active-agent ref,
  * seeds `output.system` with `[currentSystemPrompt + baseSection]` (the
- * static available_roles/loop_tool guidance the caller already built), and
+ * static role guidance the caller already built), and
  * delegates the rest to the shared pipeline. It returns `undefined` when no
  * session id can be resolved so the caller falls back to the static prompt.
  *
@@ -100,7 +100,7 @@ export interface PiSystemTransformOptions {
   ctx?: Record<string, unknown> | undefined;
   /**
    * Static guidance appended verbatim after the base system prompt
-   * (the existing `## Available roles` / `## Loop tool` sections). The
+   * (the existing `## Available public agents` section). The
    * transform pipeline pushes its own blocks AFTER this section.
    */
   baseSection?: string;

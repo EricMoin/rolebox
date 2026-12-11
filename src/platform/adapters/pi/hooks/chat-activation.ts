@@ -22,13 +22,14 @@
  *      `message.content` (a plain string for UserMessage, or a content
  *      array of text entries).
  *   2. **Fallback (session restore):** when the event does not identify a
- *      user message (legacy Pi versions without `message.role`, or a
- *      resumed session that does not re-emit the current user message),
- *      the LAST user message of the invoking session is read from the Pi
- *      JSONL session file through `deps.session.messages(sessionID)` and
- *      replayed through the pipeline — this restores function activation
- *      state after an extension reload or `/resume`, when the in-memory
- *      hook state was lost.
+ *      user or assistant message (legacy Pi versions without `message.role`)
+ *      or carries an explicit resume/restore signal, the LAST user message
+ *      of the invoking session is read from the Pi JSONL session file through
+ *      `deps.session.messages(sessionID)` and replayed through the pipeline —
+ *      this restores function activation state after an extension reload or
+ *      `/resume`, when the in-memory hook state was lost. Ordinary live
+ *      assistant `message_start` events skip the fallback entirely (no
+ *      O(transcript) read).
  *
  * Synthetic injections are skipped **exactly as chat-message.ts:26-29**:
  *
@@ -177,6 +178,32 @@ function eventFingerprint(event: Record<string, unknown>, text: string): string 
   return `evt:${text}`;
 }
 
+/**
+ * Detect an explicit resume/restore signal on a message_start event. Only
+ * these (and legacy events without any role) may trigger the JSONL transcript
+ * fallback, so ordinary live assistant events never pay O(transcript) I/O.
+ */
+function isResumeOrRestoreEvent(event: Record<string, unknown>): boolean {
+  if (
+    event.resume === true ||
+    event.restore === true ||
+    event.isResume === true ||
+    event.isRestore === true
+  ) {
+    return true;
+  }
+  for (const key of ["reason", "trigger", "source", "signal"] as const) {
+    const value = event[key];
+    if (
+      typeof value === "string" &&
+      /^(?:resume|restore|session[_-]?resume|session[_-]?restore)$/i.test(value.trim())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 export interface PiChatActivationRunOptions {
@@ -258,10 +285,20 @@ export async function runPiChatActivation(
     return { processed: true };
   }
 
+  // Current Pi emits an assistant message_start for every assistant turn.
+  // Those are live events, not session-restore signals, so do not fall back
+  // to reading the whole JSONL transcript for them. The fallback remains for
+  // legacy events without a role and for explicit resume/restore signals.
+  const isEventAssistantMessage =
+    rawMessage?.role === "assistant" || event.role === "assistant";
+  if (isEventAssistantMessage && !isResumeOrRestoreEvent(event)) {
+    return { processed: false };
+  }
+
   // ── Fallback: replay the last JSONL user message of the invoking session ─
   // Fires for events that do not identify a user message (legacy Pi versions
-  // without message.role, or a resumed session). Restores function activation
-  // state that was lost when the extension reloaded mid-session.
+  // without message.role, or a resumed/restored session). Restores function
+  // activation state that was lost when the extension reloaded mid-session.
   let messages: JsonlMessage[];
   try {
     messages = (await deps.session.messages(sessionID)) as unknown as JsonlMessage[];

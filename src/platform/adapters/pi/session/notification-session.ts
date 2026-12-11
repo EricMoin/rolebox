@@ -210,12 +210,10 @@ export class PiNotificationSessionClient implements ISessionClient {
 
   /**
    * Check whether the inner adapter has a managed process for the
-   * given session ID. Uses the same private-field bypass pattern
-   * as the original Proxy implementation.
+   * given session ID through its public session-registry API.
    */
   private _hasProcess(id: string): boolean {
-    const adapter = this.inner as any;
-    return Boolean(adapter.processes?.has?.(id));
+    return this.inner.hasSession(id);
   }
 
   /**

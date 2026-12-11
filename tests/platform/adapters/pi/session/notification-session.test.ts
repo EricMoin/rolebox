@@ -18,7 +18,7 @@ import type { ILogObj, Logger } from "../../../../../src/logger.ts";
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 
-function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown> } {
+function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown>; hasSession: (id: string) => boolean } {
   const processes = new Map<string, unknown>();
   for (const id of processIds) {
     processes.set(id, { proc: null, messages: [], exitCode: 0 });
@@ -26,6 +26,7 @@ function createMockInner(processIds: string[] = []): ISessionClient & { processe
 
   return {
     processes,
+    hasSession: (id: string) => processes.has(id),
     list: vi.fn(async (_dir?: string) => []),
     get: vi.fn(async (_id: string, _dir?: string) => null),
     messages: vi.fn(async (_id: string, _opts?: { directory?: string; limit?: number }) => []),
@@ -233,6 +234,26 @@ describe("PiNotificationSessionClient", () => {
 
     expect(inner.promptSync).not.toHaveBeenCalled();
     expect(result).toBeNull();
+  });
+
+  it("recognizes managed sessions through the public hasSession API", async () => {
+    const innerPrompt = vi.fn(async (id: string) => ({ id }));
+    const publicOnlyInner = {
+      hasSession: (id: string) => id === "managed-public",
+      prompt: innerPrompt,
+    };
+    const publicClient = new PiNotificationSessionClient(
+      publicOnlyInner as never,
+      pi as never,
+      log,
+    );
+
+    const options = { parts: [{ type: "text", text: "hello" }] };
+    const result = await publicClient.prompt("managed-public", options);
+
+    expect(innerPrompt).toHaveBeenCalledWith("managed-public", options);
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(result).toEqual({ id: "managed-public" });
   });
 
   it("calls pi.sendMessage with triggerTurn=false when fromLoop:true and noReply:true", async () => {

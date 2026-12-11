@@ -146,6 +146,11 @@ export class PiProcessSessionAdapter implements ISessionClient {
     this.eventBridge = bridge;
   }
 
+  /** Whether this adapter currently holds a process record for the session. */
+  hasSession(id: string): boolean {
+    return this.processes.has(id);
+  }
+
   // Marker scope for "this launch is a graph worker": the ONLY thing it selects
   // now is the worker delivery grant below. The read-root list it used to carry
   // died with rolebox's own OS profile (docs/graph-outcome-protocol.md,

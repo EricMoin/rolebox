@@ -300,6 +300,19 @@ describe("AntigravityGraphHost", () => {
       expect(createdPrompts[0]?.text).toContain("Do the assigned task.");
       expect(createdPrompts[0]?.text).toContain("graph_submit_outcome");
 
+      // ConversationService launch keeps its marker token live for the late
+      // SessionStart hook and records the confirmed worker + graph binding so
+      // restart reconciliation can resolve the execution.
+      const launchMarker = /rolebox-worker-launch:([a-f0-9-]+)/i.exec(createdPrompts[0]!.text)?.[1];
+      expect(launchMarker).toBeTruthy();
+      expect(stateStore.inspectWorkerLaunch(launchMarker!).kind).toBe("pending");
+      const workerState = stateStore.read(createdPrompts[0]!.id);
+      expect(workerState?.isWorker).toBe(true);
+      expect(workerState?.workerGraph).toMatchObject({ graphId: "valid-graph", nodeId: "step1" });
+      expect(
+        stateStore.readConfirmedWorker("valid-graph", workerState!.workerGraph!.attemptId)?.conversationId,
+      ).toBe(createdPrompts[0]!.id);
+
       // Extract attempt credential from the delivered prompt and submit outcome as worker.
       const credMatch = /credential:\s*(\S+)/.exec(createdPrompts[0]!.text);
       const graphIdMatch = /graph_id:\s*(\S+)/.exec(createdPrompts[0]!.text);

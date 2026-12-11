@@ -10,16 +10,16 @@
  *   2. Constructs all standalone tools (hashline, memory, web, signal, etc.)
  *   3. Constructs session tools backed by PiSessionAdapter
  *   4. Constructs asset/metadata tools from resolved roles
- *   5. Creates stub dispatch tools returning "Not available on Pi"
- *   6. Compiles all tools into Pi's native format via PiToolFactory
- *   7. Registers them with pi.registerTool()
+ *   5. Compiles all tools into Pi's native format via PiToolFactory
+ *   6. Registers them with pi.registerTool()
+ *
+ * Dispatch/loop tools are omitted entirely when no real override is supplied.
  *
  * Must NOT import from @opencode-ai/plugin.
  *
  * @module
  */
 
-import { defineTool } from "../../ports/tool-factory.ts";
 import type { IHookProvider } from "../../ports/hook-provider.ts";
 import { PiToolFactory } from "./tools/tool-factory.ts";
 import type { ToolInterceptorHooks } from "./tools/tool-interceptor.ts";
@@ -28,12 +28,11 @@ import { z } from "zod";
 import { registerToolSchema, registerDeprecatedTool } from "../../../hooks/tool-before.ts";
 import type { DispatchManager } from "../../../dispatch/core/manager.ts";
 import type { ISessionClient } from "../../ports/session-client.ts";
-import type { CanonicalToolDef as CanonicalToolDefForGraph } from "../../types.ts";
 
 // ── Shared tool assembly ────────────────────────────────────────────────────
 
 import { buildCanonicalTools } from "../../tool-assembly.ts";
-import { piCapabilities, sessionCreateUnavailableMessage } from "../../capabilities.ts";
+import { piCapabilities } from "../../capabilities.ts";
 
 // ── Logger ──────────────────────────────────────────────────────────────────
 
@@ -43,61 +42,19 @@ import type { CanonicalToolDef } from "../../types.ts";
 
 const log = createSubLogger("pi-service-stack");
 
-// ── Stub dispatch tools ──────────────────────────────────────────────────────
-
 /**
- * Create a stub tool that returns an "unavailable" message for
- * platform-specific features that this host does not support (dispatch, etc.).
- */
-function stubTool(description: string): CanonicalToolDef {
-  return defineTool({
-    description,
-    args: {
-      _stub: z.string().optional().describe("This tool is unavailable on this host"),
-    },
-    async execute() {
-      return sessionCreateUnavailableMessage("pi");
-    },
-  });
-}
-
-const stubDispatch = stubTool(
-  "Dispatch work to a subagent. (Stub — not available on Pi)",
-);
-
-const stubDispatchOutput = stubTool(
-  "Retrieve output from a completed background task. (Stub — not available on Pi)",
-);
-
-const stubDispatchCancel = stubTool(
-  "Cancel a running background task. (Stub — not available on Pi)",
-);
-
-const stubDispatchMetrics = stubTool(
-  "Retrieve runtime metrics snapshot. (Stub — not available on Pi)",
-);
-
-const stubDispatchStatus = stubTool(
-  "Proactively check task liveness. (Stub — not available on Pi)",
-);
-
-/**
- * Registry of named canonical tool definitions before compilation.
- * Maps tool name → CanonicalToolDef.
+ * Tool registry shape before compilation (also used for constructor overrides).
  */
 type ToolRegistry = Record<string, CanonicalToolDef>;
 
-
-// ── Stub dispatch tools ─────────────────────────────────────────────────────
-
-function buildDispatchStubTools(): ToolRegistry {
-  return {
-    dispatch: stubDispatch,
-    dispatch_output: stubDispatchOutput,
-    dispatch_cancel: stubDispatchCancel,
-    dispatch_metrics: stubDispatchMetrics,
-    dispatch_status: stubDispatchStatus,
-  };
+/**
+ * Minimal Pi ExtensionAPI surface consumed by the stack: registerTool. The
+ * method parameter is deliberately `object` so a full `PiExtensionApi` (whose
+ * generic registerTool accepts ToolDefinition) is structurally assignable while
+ * compiled tool objects stay opaque at this boundary.
+ */
+export interface PiServiceStackHost {
+  registerTool?(tool: object): void;
 }
 
 // ── Service Stack ───────────────────────────────────────────────────────────
@@ -113,16 +70,12 @@ export class PiLightweightServiceStack implements IHookProvider {
   private _toolFactory: PiToolFactory;
   private _sessionAdapter: PiSessionAdapter;
   private _resolvedRoles: ResolvedRole[];
-  private _pi: any;
+  private _pi: PiServiceStackHost;
   private _dispatchTools?: Record<string, CanonicalToolDef>;
   private _loopTools?: Record<string, CanonicalToolDef>;
   private _taskTools?: Record<string, CanonicalToolDef>;
   private _extraTools?: Record<string, CanonicalToolDef>;
   private _dispatchManager?: DispatchManager;
-  private _graphNotifyClient?: ISessionClient;
-  private _stateDir: string;
-  /** Hook wiring consumed by the tool-execution interceptor (subtask S9). */
-  private _interceptorHooks: ToolInterceptorHooks | undefined;
   /**
    * The OUTCOME run path's tool face, built by the Pi entry from its own host
    * capability layer (`OutcomeHost` + `createOutcomeGraphTools`) and threaded
@@ -141,7 +94,7 @@ export class PiLightweightServiceStack implements IHookProvider {
   }
 
   constructor(
-    pi: any,
+    pi: PiServiceStackHost,
     resolvedRoles: ResolvedRole[],
     sessionDir?: string,
     dispatchTools?: Record<string, CanonicalToolDef>,
@@ -149,8 +102,8 @@ export class PiLightweightServiceStack implements IHookProvider {
     taskTools?: Record<string, CanonicalToolDef>,
     extraTools?: Record<string, CanonicalToolDef>,
     dispatchManager?: DispatchManager,
-    graphNotifyClient?: ISessionClient,
-    stateDir: string = process.cwd(),
+    _graphNotifyClient?: ISessionClient,
+    _stateDir: string = process.cwd(),
     interceptorHooks?: ToolInterceptorHooks,
     outcomeGraphTools?: Record<string, CanonicalToolDef>,
     memoryRoleFor?: (sessionID: string) => string | null | undefined,
@@ -164,9 +117,6 @@ export class PiLightweightServiceStack implements IHookProvider {
     this._taskTools = taskTools;
     this._extraTools = extraTools;
     this._dispatchManager = dispatchManager;
-    this._graphNotifyClient = graphNotifyClient;
-    this._stateDir = stateDir;
-    this._interceptorHooks = interceptorHooks;
     this._outcomeGraphTools = outcomeGraphTools;
     this._roleFor = memoryRoleFor;
   }
@@ -197,11 +147,11 @@ export class PiLightweightServiceStack implements IHookProvider {
    */
   async init(): Promise<number> {
     // 1. Build the dispatch tools override: use external dispatch tools when
-    //    provided (from real dispatch system), falling back to built-in stubs.
-    // dispatch_* tools are graph-superseded: when no real dispatch tools are
-    // provided, register NOTHING (previously stub tools). Registering stubs
-    // would still expose the dispatch_* names to the model, inviting bare
-    // dispatch calls that bypass the graph engine.
+    //    provided (from the real dispatch system). dispatch_* tools are
+    //    graph-superseded: when no real dispatch tools are provided, register
+    //    NOTHING — no stub tools. Registering stubs would still expose the
+    //    dispatch_* names to the model, inviting bare dispatch calls that
+    //    bypass the graph engine.
     const dispatchToolsOverride: ToolRegistry | undefined = this._dispatchTools && Object.keys(this._dispatchTools).length > 0
       ? this._dispatchTools
       : undefined;
@@ -227,7 +177,7 @@ export class PiLightweightServiceStack implements IHookProvider {
         : undefined,
       // Restored legacy task_* surface. Merged additive with the same
       // `.length > 0` degradation guard: real task_* tools when provided,
-      // omitted entirely otherwise (dispatch/loop still carry stubs).
+      // omitted entirely otherwise (as are dispatch/loop when absent).
       taskToolsOverride: this._taskTools && Object.keys(this._taskTools).length > 0
         ? this._taskTools
         : undefined,
@@ -262,9 +212,14 @@ export class PiLightweightServiceStack implements IHookProvider {
 
     // 5. Register each tool with pi.registerTool()
     let registeredCount = 0;
+    const registerTool = this._pi.registerTool;
     for (const [name, toolDef] of Object.entries(compiled)) {
-      if (typeof this._pi.registerTool === "function") {
-        this._pi.registerTool(toolDef);
+      if (typeof registerTool === "function") {
+        if (typeof toolDef !== "object" || toolDef === null) {
+          log.warn("compiled tool is not an object — cannot register tool", { name });
+          continue;
+        }
+        registerTool.call(this._pi, toolDef);
         registeredCount++;
       } else {
         log.warn("pi.registerTool is not a function — cannot register tool", { name });

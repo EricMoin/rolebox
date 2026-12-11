@@ -29,4 +29,26 @@ describe("OpencodeSessionAdapter failure logging (M-13)", () => {
       expect.objectContaining({ error: expect.stringContaining("denied") }),
     );
   });
+
+  it("calls compact through a structural optional capability and degrades when absent", async () => {
+    const debug = vi.fn();
+    const logger = { debug, info: vi.fn(), warn: vi.fn(), error: vi.fn() } as never;
+    const compact = vi.fn(async () => ({ data: {} }));
+    const withCompact = new OpencodeSessionAdapter(
+      { session: { compact } } as never,
+      { logger },
+    );
+    expect(await withCompact.compact("s1")).toBe(true);
+    expect(compact).toHaveBeenCalledWith({ path: { id: "s1" } });
+
+    const withoutCompact = new OpencodeSessionAdapter(
+      { session: {} } as never,
+      { logger },
+    );
+    expect(await withoutCompact.compact("s2")).toBe(false);
+    expect(debug).toHaveBeenCalledWith(
+      "opencode session compact unsupported — method absent",
+      expect.objectContaining({ id: "s2" }),
+    );
+  });
 });

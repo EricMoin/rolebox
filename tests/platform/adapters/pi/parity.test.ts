@@ -11,7 +11,7 @@
  * Documented exceptions — intentionally withheld on BOTH platforms:
  *   - dispatch_*  — bare dispatch calls bypass graph budget accounting,
  *     approval gates, and loop caps (orchestration is graph-only)
- *   - loop_*      — graph_add_loop replaces the bare loop tools
+ *   - loop_*      — orchestration is graph-only; bare loop tools are withheld
  *   - task_retry  — re-dispatches outside the graph engine (bare-dispatch risk)
  *
  * Documented opencode-only tool (NOT part of the shared surface):
@@ -119,7 +119,7 @@ const WITHHELD_ON_BOTH: readonly string[] = [
   "dispatch_cancel",
   "dispatch_metrics",
   "dispatch_status",
-  // loop_* — graph_add_loop replaces the bare loop tools
+  // loop_* — orchestration is graph-only; bare loop tools are withheld
   "loop_start",
   "loop_status",
   "loop_output",
@@ -252,7 +252,7 @@ async function initPiStack(): Promise<{ registeredNames: string[]; count: number
     [makeRole()],
     undefined, // sessionDir
     undefined, // dispatchTools (disabled — graph-only orchestration)
-    undefined, // loopTools (disabled — graph_add_loop replaces loop_*)
+    undefined, // loopTools (withheld — orchestration is graph-only)
     buildTaskTools(), // taskTools (task_retry withheld)
     buildPiExtraTools(), // extraTools (shared extras + Pi-only load_role_skill + lsp_*)
     makeDispatchManager(), // dispatchManager — gates the graph_* tools

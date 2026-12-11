@@ -72,6 +72,7 @@ function createMockPi(): {
  */
 function createMockInner(processIds: string[] = []): ISessionClient & {
   processes: Map<string, unknown>;
+  hasSession: (id: string) => boolean;
 } {
   const processes = new Map<string, unknown>();
   for (const id of processIds) {
@@ -80,6 +81,7 @@ function createMockInner(processIds: string[] = []): ISessionClient & {
 
   return {
     processes,
+    hasSession: (id: string) => processes.has(id),
     list: vi.fn(async (_dir?: string) => []),
     get: vi.fn(async (_id: string, _dir?: string) => null),
     messages: vi.fn(async (_id: string, _opts?: { directory?: string; limit?: number }) => []),

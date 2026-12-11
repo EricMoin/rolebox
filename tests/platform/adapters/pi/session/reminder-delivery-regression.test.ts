@@ -29,7 +29,7 @@ import type { ILogObj, Logger } from "../../../../../src/logger.ts";
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 
-function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown> } {
+function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown>; hasSession: (id: string) => boolean } {
   const processes = new Map<string, unknown>();
   for (const id of processIds) {
     processes.set(id, { proc: null, messages: [], exitCode: 0 });
@@ -37,6 +37,7 @@ function createMockInner(processIds: string[] = []): ISessionClient & { processe
 
   return {
     processes,
+    hasSession: (id: string) => processes.has(id),
     list: vi.fn(async (_dir?: string) => []),
     get: vi.fn(async (_id: string, _dir?: string) => null),
     messages: vi.fn(async (_id: string, _opts?: { directory?: string; limit?: number }) => []),

@@ -232,8 +232,13 @@ export class CodexSessionAdapter implements ISessionClient {
       lastTurnId = text(turn.id);
     }
     const result = await rpc.request("thread/fork", {
-      threadId: id, cwd: text(thread.cwd), excludeTurns: true,
-      config: await this.workerConfig(), ...(lastTurnId ? { lastTurnId } : {}),
+      threadId: id, cwd: text(thread.cwd),
+      // `excludeTurns: true` asks the server to omit turns from the fork, which
+      // cannot be combined with a `lastTurnId` fork point. Without a fork point
+      // keep the turn-less fork shape; with one, copy turns up to that point.
+      excludeTurns: lastTurnId === undefined,
+      config: await this.workerConfig(),
+      ...(lastTurnId === undefined ? {} : { lastTurnId }),
     });
     const forked = this.requireThread(result);
     await this.verifyWorkerTools(rpc, text(forked.id));

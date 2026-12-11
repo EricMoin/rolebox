@@ -1,7 +1,6 @@
 import { registerPiGraphWorker } from "../platform/adapters/pi/execution/graph-worker.ts";
 import { buildGraphWorkerRolePrompt, findGraphWorkerRole } from "../prompt/graph-worker.ts";
 import { buildPublicAgentsBlock } from "../prompt/builder.ts";
-import { renderInjectBlock } from "../prompt/blocks.ts";
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
 import { openGraphWorkerChannel } from "../graph/application/worker-channel.ts";
 import { piWorkerToolConfig, piWorkerToolAllowed, type PiWorkerToolConfig } from "../platform/adapters/pi/tools/worker-tools.ts";
@@ -487,10 +486,10 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // so the `resources_discover` handler below can report it. Both
     // role-local skills (`{roleDir}/skills/...`) and global skills
     // (`{globalSkillsDir}/...`) are registered, keyed by the owning agent
-    // id (role id, and recursively each subagent id). The registrar's
-    // skillPaths map is keyed by agent id, so registering the same
-    // directory twice for the same agent is a no-op — getSkillPaths()
-    // never contains duplicate entries (de-duplication by construction).
+    // id (role id, and recursively each subagent id). Each agent keeps a
+    // SET of skill directories, so a role with multiple distinct skills
+    // surfaces every directory; getSkillPaths() returns their unique union
+    // (de-duplication is by path value across all agents).
 
     let skillPathRegistrations = 0;
     const registerAgentSkillPaths = (
@@ -1227,17 +1226,16 @@ export default async function(pi: PiExtensionApi): Promise<void> {
 
     // ── 5. Tool registration via PiLightweightServiceStack ──────────────
     //
-    // Subtask 5: pass the REAL restored dispatch_*/loop_*/task_* tool sets
-    // (from the shared factories) instead of empty {} so pi.registerTool
-    // registers the live tools rather than Pi stub fallbacks. Each factory
-    // delegates to the live DispatchManager/LoopCoordinator and reads the
-    // platform active-agent ref as the context.agent fallback, since Pi
-    // never populates context.agent on tool contexts.
+    // Subtask 5: pass the REAL task_* tool set (from the shared factory) so
+    // pi.registerTool registers the live tools. The factory delegates to the
+    // live DispatchManager and reads the platform active-agent ref as the
+    // context.agent fallback, since Pi never populates context.agent on tool
+    // contexts.
     //
-    // Degradation: PiLightweightServiceStack.init() guards each override
-    // with `.length > 0` — if a factory returned empty, the built-in stub
-    // dispatch tools still register (dispatch only), and loop/task are
-    // simply omitted.
+    // Degradation: PiLightweightServiceStack.init() guards each override with
+    // `.length > 0`. With no real override, dispatch_*/loop_* are omitted
+    // entirely (no built-in stub tools are registered); task_* is omitted
+    // when its factory returns empty.
     //
     // graph_* tools are NOT registered by a separate tool-assembly layer:
     // buildCanonicalTools only assembles them when a dispatchManager is
@@ -1613,7 +1611,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     //
     // Skipped entirely in child-process mode (subtask S2): the spawned
     // subagent already received its dispatch prompt via
-    // --append-system-prompt — re-injecting available_roles / loop_tool /
+    // --append-system-prompt — re-injecting available_roles /
     // available_functions on top of it would duplicate the parent-side
     // prompt machinery.
     if (!isChildProcess && typeof pi.on === "function") {
@@ -1636,28 +1634,11 @@ export default async function(pi: PiExtensionApi): Promise<void> {
           }
           if (resolvedRoles.length === 0) return;
 
-          // ── Loop tool availability ────────────────────────────────────
-          //
-          // Tell the agent about the loop tool for multi-round iteration.
-          // The loop tool runs rounds in background dispatch sessions;
-          // progress is delivered via silent notification markers and
-          // the agent can use /stop-loop to cancel an active loop.
-          const loopToolGuidance = [
-            "The `loop_start(iterations, mode, prompt, objective?)` tool runs a task across",
-            "multiple sessions. All parameters except `objective` are required:",
-            "- `iterations` (1–50, default 5): number of rounds to execute.",
-            '- `mode` ("inherit", default): "inherit" shares context; "fresh" starts each round clean.',
-            "- `prompt`: the task to execute across every round (required).",
-            "- `objective` (optional): convergence criteria for nested loops — when",
-            "  the summary declares this done, the loop terminates early.",
-            "Register errors (duplicate task, budget exhausted) are returned as corrective",
-            "feedback. Track progress with `loop_status`, read output with `loop_output`,",
-            "view history with `loop_history`. Use `/stop-loop` to cancel an active loop.",
-          ].join("\n");
-
           // Both sections are rendered by the shared block constructor, so the
           // entry hands over declarations instead of assembling markdown. The
-          // id-first bullet intentionally omits the display name.
+          // id-first bullet intentionally omits the display name. Loop tools
+          // are withheld on Pi (orchestration is graph-only), so the prompt
+          // carries no loop-tool guidance.
           const agentSection = [
             "",
             buildPublicAgentsBlock(resolvedRoles.map((role) => ({
@@ -1665,8 +1646,6 @@ export default async function(pi: PiExtensionApi): Promise<void> {
               name: role.config.name,
               description: role.config.description,
             }))),
-            "",
-            renderInjectBlock({ title: "Loop tool", instruction: loopToolGuidance }),
             "",
           ].join("\n");
           const currentPrompt = extensionString(eventRecord, "systemPrompt") ?? "";
@@ -1679,10 +1658,10 @@ export default async function(pi: PiExtensionApi): Promise<void> {
           // event shape, using the S6 hook pipeline's state (so corrections
           // queued by handleChatMessage/tool hooks land in the next prompt)
           // and deps (the shared role maps + custom-hook registry). The
-          // static role/loop guidance above is preserved as baseSection —
-          // the pipeline appends its blocks AFTER it. If no session id can
-          // be resolved (or the transform throws), fall back to the static
-          // prompt unchanged.
+          // static role guidance above is preserved as baseSection — the
+          // pipeline appends its blocks AFTER it. If no session id can be
+          // resolved (or the transform throws), fall back to the static prompt
+          // unchanged.
           let augmentedPrompt: string | undefined;
           if (piHookPipeline) {
             const ctxRecord = typeof ctx === "object" && ctx !== null

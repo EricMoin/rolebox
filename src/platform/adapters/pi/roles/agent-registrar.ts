@@ -45,8 +45,8 @@ export class PiAgentRegistrar implements IAgentRegistrar {
   /** Internal agent registry, keyed by agent ID. */
   private readonly agents: Map<string, AgentDefinition> = new Map();
 
-  /** Skill directory paths associated with registered agents, keyed by agent ID. */
-  private readonly skillPaths: Map<string, string> = new Map();
+  /** Skill directory paths associated with each agent ID (all of them, de-duplicated). */
+  private readonly skillPaths: Map<string, Set<string>> = new Map();
 
   // ── IAgentRegistrar implementation ───────────────────────────────────────
 
@@ -170,25 +170,36 @@ export class PiAgentRegistrar implements IAgentRegistrar {
    * @param path    - The filesystem path to the skill directory.
    */
   registerSkillPath(agentId: string, path: string): void {
-    this.skillPaths.set(agentId, path);
+    let paths = this.skillPaths.get(agentId);
+    if (paths === undefined) {
+      paths = new Set();
+      this.skillPaths.set(agentId, paths);
+    }
+    paths.add(path);
   }
 
   /**
    * Retrieve all registered skill directory paths.
    *
-   * Used by the extension entry point when handling Pi's `resources_discover`
-   * event to tell Pi which skill resources are available.
+   * Multiple skills on one agent contribute multiple directories; identical
+   * directories registered for one or more agents appear once. Used by the
+   * extension entry point when handling Pi's `resources_discover` event to
+   * tell Pi which skill resources are available.
    *
-   * @returns An array of filesystem paths to skill directories.
+   * @returns An array of unique filesystem paths to skill directories.
    */
   getSkillPaths(): string[] {
-    return [...this.skillPaths.values()];
+    const union = new Set<string>();
+    for (const paths of this.skillPaths.values()) {
+      for (const path of paths) union.add(path);
+    }
+    return [...union];
   }
 
   /**
-   * Remove a previously registered skill path for a specific agent.
+   * Remove every previously registered skill path for a specific agent.
    *
-   * @param agentId - The agent ID whose skill path should be removed.
+   * @param agentId - The agent ID whose skill paths should be removed.
    */
   unregisterSkillPath(agentId: string): void {
     this.skillPaths.delete(agentId);

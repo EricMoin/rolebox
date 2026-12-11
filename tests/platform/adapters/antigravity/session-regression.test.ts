@@ -9,7 +9,7 @@
  *   - M-13: structured HTTP errors and logged read degradation.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -19,6 +19,7 @@ import {
 } from "../../../../src/platform/adapters/antigravity/conversation-client.ts";
 import { AntigravitySessionAdapter } from "../../../../src/platform/adapters/antigravity/session.ts";
 import { AntigravitySessionStateStore } from "../../../../src/platform/adapters/antigravity/hooks/state.ts";
+import { handleAntigravityHook } from "../../../../src/platform/adapters/antigravity/hooks/handler.ts";
 import { readAntigravityTranscript } from "../../../../src/platform/adapters/antigravity/transcript.ts";
 
 let stateDir: string;
@@ -135,6 +136,157 @@ describe("Antigravity polling (H-4)", () => {
       ]);
       expect(completed).toBe(true);
       expect(sessions.executionState("worker-idle")).toEqual({ kind: "completed" });
+    } finally {
+      sessions.close();
+    }
+  });
+});
+
+describe("Antigravity worker launch token lifetime (AP-03)", () => {
+  it("accepts a late SessionStart after createWorkerConversation resolves and binds the confirmed worker", async () => {
+    let createdPrompt = "";
+    const fetchImpl: FetchLike = async (url, init) => {
+      const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      if (url.endsWith("/CreateConversation")) {
+        const promptItems = Array.isArray(body.prompt) ? body.prompt : [];
+        createdPrompt = typeof promptItems[0]?.text === "string" ? promptItems[0].text : "";
+        return okResponse({
+          conversation: { id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } },
+        });
+      }
+      if (url.endsWith("/GetConversation")) {
+        return okResponse({ id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } });
+      }
+      return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+    };
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
+    try {
+      const worker = await sessions.createWorkerConversation({
+        directory: "/workspace",
+        agent: "worker",
+        promptText: "do the work",
+        workerGraph: {
+          graphId: "graph-1",
+          nodeId: "node-1",
+          attemptId: "attempt-1",
+          effectId: "effect-1",
+        },
+      });
+      const marker = /rolebox-worker-launch:([a-f0-9-]+)/i.exec(createdPrompt)?.[1];
+      expect(marker).toBeTruthy();
+      // The token must survive after CreateConversation resolves, waiting for
+      // the child SessionStart hook (or TTL expiry) to consume it.
+      expect(stateStore.inspectWorkerLaunch(marker!).kind).toBe("pending");
+      // The confirmed conversation id is recorded for restart reconciliation.
+      expect(stateStore.readConfirmedWorker("graph-1", "attempt-1")).toMatchObject({
+        graphId: "graph-1",
+        nodeId: "node-1",
+        attemptId: "attempt-1",
+        effectId: "effect-1",
+        conversationId: worker.id,
+        workspaceDir: "/workspace",
+      });
+
+      // The child's SessionStart hook arrives after createWorkerConversation resolved.
+      const sessionStart = await handleAntigravityHook(
+        {
+          hookEventName: "SessionStart",
+          conversationId: "worker-late",
+          cwd: "/workspace",
+          lastUserInput: createdPrompt,
+        },
+        { stateStore, loadRoles: async () => [] },
+      );
+      expect(sessionStart).toEqual({});
+      const lateState = stateStore.read("worker-late");
+      expect(lateState).toMatchObject({
+        isWorker: true,
+        activeRoleId: "worker",
+        injectedRoleId: "worker",
+      });
+      expect(lateState?.launchRejectedReason).toBeUndefined();
+      expect(stateStore.inspectWorkerLaunch(marker!).kind).toBe("absent");
+
+      const preInvocation = await handleAntigravityHook(
+        {
+          hookEventName: "PreInvocation",
+          conversationId: "worker-late",
+          cwd: "/workspace",
+        },
+        { stateStore, loadRoles: async () => [] },
+      );
+      expect(preInvocation).toEqual({});
+
+      const preToolUse = await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "worker-late",
+          cwd: "/workspace",
+          toolCall: { name: "graph_submit_outcome", args: {} },
+        },
+        { stateStore, loadRoles: async () => [] },
+      );
+      expect(preToolUse).toEqual({ decision: "allow" });
+    } finally {
+      sessions.close();
+    }
+  });
+
+  it("clears the launch token if the adapter closes while CreateConversation is in flight", async () => {
+    let releaseCreate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/CreateConversation")) {
+        await gate;
+        return okResponse({
+          conversation: { id: "worker-closed", state: { runState: "RUN_STATE_RUNNING" } },
+        });
+      }
+      return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+    };
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
+    try {
+      const pending = sessions.createWorkerConversation({
+        directory: "/workspace",
+        agent: "worker",
+        promptText: "do the work",
+      });
+      await waitFor(
+        () => readdirSync(stateDir).some((name) => name.startsWith("worker-launch-")),
+        "launch token registration",
+      );
+      sessions.close();
+      releaseCreate();
+      await expect(pending).rejects.toThrow(/closed while creating worker conversation/);
+      expect(readdirSync(stateDir).filter((name) => name.startsWith("worker-launch-"))).toEqual([]);
+    } finally {
+      sessions.close();
+    }
+  });
+
+  it("clears the launch token when CreateConversation fails", async () => {
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/CreateConversation")) {
+        return { ok: false, status: 500, statusText: "Internal Server Error", async text() { return "boom"; } };
+      }
+      return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+    };
+    const stateStore = new AntigravitySessionStateStore({ stateDir });
+    const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
+    try {
+      await expect(
+        sessions.createWorkerConversation({
+          directory: "/workspace",
+          agent: "worker",
+          promptText: "do the work",
+        }),
+      ).rejects.toThrow();
+      const launchFiles = readdirSync(stateDir).filter((name) => name.startsWith("worker-launch-"));
+      expect(launchFiles).toEqual([]);
     } finally {
       sessions.close();
     }

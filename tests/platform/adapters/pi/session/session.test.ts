@@ -155,9 +155,9 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
 
   // ── list() ──────────────────────────────────────────────────────────────
 
-  it("list() returns all sessions when no directory filter", () => {
-    const sessions = adapter.list();
-    expect(sessions).resolves.toHaveLength(3);
+  it("list() returns all sessions when no directory filter", async () => {
+    const sessions = await adapter.list();
+    expect(sessions).toHaveLength(3);
   });
 
   it("list() filters sessions by workspace directory", async () => {
@@ -383,11 +383,30 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
 });
 
 describe("PiSessionAdapter — workspaceDirFromPath encoding", () => {
-  it("encodes absolute path to Pi workspace directory name", () => {
-    const adapter = new PiSessionAdapter("/tmp");
-    // Access via list with specific directory — indirectly tests the encoding.
-    // The encoding logic is: strip leading /, replace remaining / with ;, prepend ;
-    expect(true).toBe(true);
+  it("encodes absolute path to Pi workspace directory name", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pi-session-encoding-"));
+    try {
+      const directory = "/Users/Example/My Project";
+      const encoded = encodeWorkspacePath(directory);
+      expect(encoded).toBe(";Users;Example;My Project");
+
+      const wsDir = join(tmp, encoded);
+      mkdirSync(wsDir, { recursive: true });
+      writeJsonlFile(
+        join(wsDir, "encoded-session.jsonl"),
+        [userMessage("encoded-session", "enc-msg-1", "encoded workspace lookup")],
+      );
+
+      const adapter = new PiSessionAdapter(tmp);
+      const session = await adapter.get("encoded-session", directory);
+      expect(session?.id).toBe("encoded-session");
+      const listed = await adapter.list(directory);
+      expect(listed.map((entry) => entry.id)).toEqual(["encoded-session"]);
+      const scopedMessages = await adapter.messages("encoded-session", { directory });
+      expect(scopedMessages).toHaveLength(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

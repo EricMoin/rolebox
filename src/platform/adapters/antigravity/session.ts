@@ -17,6 +17,7 @@ import {
   type ListConversationsRequest,
 } from "./conversation-client.ts";
 import { AntigravitySessionStateStore } from "./hooks/state.ts";
+import type { AntigravityWorkerGraphBinding } from "./hooks/state.ts";
 import { formatWorkerLaunchMarker } from "./hooks/handler.ts";
 import { readAntigravityTranscript } from "./transcript.ts";
 import { mapAntigravityModelTier } from "./installation/agents.ts";
@@ -26,6 +27,7 @@ const DEFAULT_MANAGED_RETENTION_MS = 5 * 60_000;
 const MAX_LOCAL_CHILD_SESSIONS = 512;
 const MAX_CONVERSATION_PAGES = 200;
 const IDLE_POLLS_BEFORE_RUNNING = 5;
+const DEFAULT_WORKER_LAUNCH_TTL_MS = 30 * 60_000;
 
 export interface AntigravitySessionOptions {
   directory: string;
@@ -353,6 +355,12 @@ export class AntigravitySessionAdapter implements ISessionClient {
    * `ConversationService/CreateConversation` call (Antigravity's documented
    * launch API). Begins polling `GetConversation` until the worker reaches
    * `RUN_STATE_IDLE`.
+   *
+   * The one-shot launch token stays registered until the child `SessionStart`
+   * hook consumes it or its TTL expires, so a hook that arrives after
+   * `CreateConversation` resolves still authenticates the worker. When a graph
+   * binding is supplied, the confirmed conversation id is also recorded
+   * immediately so restart reconciliation can bind the attempt.
    */
   async createWorkerConversation(options: {
     directory: string;
@@ -360,13 +368,24 @@ export class AntigravitySessionAdapter implements ISessionClient {
     parentID?: string;
     promptText: string;
     title?: string;
+    workerGraph?: AntigravityWorkerGraphBinding;
+    launchTtlMs?: number;
   }): Promise<SessionInfo> {
     const role = findGraphWorkerRole(this.roles, options.agent);
     const model = role ? mapAntigravityModelTier(role.id, role.config.model, []) : undefined;
 
-    // Register a one-shot launch token before CreateConversation so SessionStart
+    // Register the launch token before CreateConversation so SessionStart
     // recognizes this worker even if it fires before CreateConversation returns.
-    const launchToken = this.stateStore.registerWorkerLaunch(options.agent, options.directory);
+    // It is intentionally NOT cleared on success: hooks are separate processes
+    // and may fire after the HTTP response; the token is consumed by the
+    // SessionStart hook or expires after TTL (create failure/cancel clears it).
+    const launchToken = this.stateStore.registerWorkerLaunch(
+      options.agent,
+      options.directory,
+      options.launchTtlMs ?? DEFAULT_WORKER_LAUNCH_TTL_MS,
+      Date.now(),
+      options.workerGraph,
+    );
     const promptWithMarker = `${formatWorkerLaunchMarker(launchToken)}\n${options.promptText}`;
 
     let conv: AntigravityConversation;
@@ -382,14 +401,27 @@ export class AntigravitySessionAdapter implements ISessionClient {
       throw error;
     }
 
+    if (this.closed) {
+      this.stateStore.clearWorkerLaunch(launchToken);
+      throw new Error("Antigravity session adapter closed while creating worker conversation");
+    }
+
     this.stateStore.update(conv.id, {
       activeRoleId: options.agent,
       // Prompt is embedded in the initial delivery so SessionStart / PreInvocation do not duplicate it.
       injectedRoleId: options.agent,
       isWorker: true,
       workspaceDir: options.directory,
+      ...(options.workerGraph ? { workerGraph: options.workerGraph } : {}),
     });
-    this.stateStore.clearWorkerLaunch(launchToken);
+    if (options.workerGraph) {
+      this.stateStore.recordConfirmedWorker({
+        ...options.workerGraph,
+        conversationId: conv.id,
+        workspaceDir: options.directory,
+        confirmedAt: Date.now(),
+      });
+    }
 
     const worker: ManagedWorker = {
       conversationId: conv.id,

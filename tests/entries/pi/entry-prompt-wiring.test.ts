@@ -1,34 +1,162 @@
 /**
  * Pi entry wiring guards after moving the process prompt builder to the core
- * prompt layer: the adapter keeps its constructor/setter contract, the entry
- * still constructs it the same way and injects the worker tool config, and no
- * adapter-local prompt builder is resurrected.
+ * prompt layer.
+ *
+ * The behavioral probe imports and runs the real entry against a hermetic
+ * fixture and spies on the session adapter prototype to prove the constructor /
+ * setter / recovery wiring is still executed. The only remaining source scan
+ * is the architecture-boundary check that the entry (and adapter) does not own
+ * or import a local process system-prompt builder.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import initExtension from "../../../src/entries/pi.ts";
+import { PiEventBridge } from "../../../src/platform/adapters/pi/hooks/event-bridge.ts";
+import { PiProcessSessionAdapter } from "../../../src/platform/adapters/pi/session/process-session.ts";
+import type { PiWorkerToolConfig } from "../../../src/platform/adapters/pi/tools/worker-tools.ts";
 
-const entry = readFileSync("src/entries/pi.ts", "utf8");
+const repoRoot = join(import.meta.dirname, "../../..");
+
+function writeRole(workspace: string): void {
+  const roleDir = join(workspace, "rolebox", "engineer");
+  mkdirSync(roleDir, { recursive: true });
+  writeFileSync(
+    join(roleDir, "role.yaml"),
+    "name: Engineer\ndescription: Test role\nprompt: You are a test engineer.\n",
+    "utf-8",
+  );
+}
+
+function createMockPi(sessionDir: string) {
+  const handlers = new Map<string, Array<(...args: any[]) => any>>();
+  const registeredTools: string[] = [];
+  const pi: any = {
+    on: (event: string, handler: (...args: any[]) => any) => {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+    },
+    registerTool: (toolDef: { name: string }) => {
+      registeredTools.push(toolDef.name);
+    },
+    registerCommand: () => {},
+    registerShortcut: () => {},
+    appendEntry: () => {},
+    setModel: async () => true,
+    getAllTools: () => [],
+    sendUserMessage: () => {},
+    ctx: { sessionDir },
+  };
+  return { pi, handlers, registeredTools };
+}
 
 describe("Pi entry session-adapter wiring", () => {
-  it("keeps the adapter constructor arguments and graph-worker setters", () => {
-    expect(entry).toContain(
-      'import { PiProcessSessionAdapter } from "../platform/adapters/pi/session/process-session.ts";',
-    );
-    expect(entry).toContain("const sessionAdapter = new PiProcessSessionAdapter(undefined, piSessionDir);");
-    expect(entry).toContain("sessionAdapter.setEventBridge(eventBridge);");
-    expect(entry).toContain("sessionAdapter.recoverOrphanedSessions()");
-    expect(entry).toContain("sessionAdapter.setGraphWorkerToolConfig(");
-    expect(entry).toContain("piWorkerToolConfig(baseline,");
-    expect(entry).toContain("sessionAdapter.setGraphWorkerChannel(");
-  });
+  it("constructs the real adapter with the session directory and wires the graph-worker callbacks", async () => {
+    const originalCwd = process.cwd();
+    const originalPiDir = process.env.PI_CODING_AGENT_DIR;
+    const originalEngineRecovery = process.env.ROLEBOX_ENGINE_RECOVERY;
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "rolebox-pi-wiring-")));
+    const piDir = join(workspace, "pi-agent");
+    const sessionsDir = join(workspace, "sessions");
+    mkdirSync(piDir, { recursive: true });
+    writeRole(workspace);
 
-  it("does not own or import the process system-prompt builder", () => {
+    const setEventBridgeSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "setEventBridge");
+    const recoverSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "recoverOrphanedSessions");
+    const setConfigSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "setGraphWorkerToolConfig");
+    const setChannelSpy = vi.spyOn(PiProcessSessionAdapter.prototype, "setGraphWorkerChannel");
+
+    try {
+      process.env.PI_CODING_AGENT_DIR = piDir;
+      process.env.ROLEBOX_ENGINE_RECOVERY = "off";
+      process.chdir(workspace);
+      const mock = createMockPi(sessionsDir);
+      await initExtension(mock.pi);
+
+      // Entry executes the adapter wiring with the real PiEventBridge and
+      // recovers orphaned sessions before any worker is spawned.
+      expect(setEventBridgeSpy).toHaveBeenCalledTimes(1);
+      expect(setEventBridgeSpy.mock.instances[0]).toBeInstanceOf(PiProcessSessionAdapter);
+      expect(setEventBridgeSpy.mock.calls[0]?.[0]).toBeInstanceOf(PiEventBridge);
+      expect(recoverSpy).toHaveBeenCalledTimes(1);
+      expect(recoverSpy.mock.instances[0]).toBeInstanceOf(PiProcessSessionAdapter);
+
+      // The injected worker-tool-config resolver is the real piWorkerToolConfig
+      // wrapper: it preserves the baseline and rejects unsupported "code"
+      // presentation the same way piWorkerToolConfig does.
+      expect(setConfigSpy).toHaveBeenCalledTimes(1);
+      const resolver = setConfigSpy.mock.calls[0]?.[0] as (
+        request: unknown,
+        baseline: readonly string[],
+      ) => PiWorkerToolConfig;
+      expect(typeof resolver).toBe("function");
+      const resolved = resolver(undefined, ["read", "bash"]);
+      expect(resolved.baseline).toEqual(["read", "bash"]);
+      expect(Array.isArray(resolved.proxies)).toBe(true);
+      expect(() =>
+        resolver(
+          { declaredTools: [], toolPresentation: { mode: "code", preload: [] } },
+          ["read"],
+        ),
+      ).toThrow(/code presentation is unsupported/i);
+
+      // The graph-worker channel issuer is injected too.
+      expect(setChannelSpy).toHaveBeenCalledTimes(1);
+      expect(typeof setChannelSpy.mock.calls[0]?.[0]).toBe("function");
+
+      // Shut the extension down cleanly before restoring the process state.
+      for (const handler of mock.handlers.get("session_shutdown") ?? []) {
+        await handler({}, {});
+      }
+    } finally {
+      setEventBridgeSpy.mockRestore();
+      recoverSpy.mockRestore();
+      setConfigSpy.mockRestore();
+      setChannelSpy.mockRestore();
+      process.chdir(originalCwd);
+      if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = originalPiDir;
+      if (originalEngineRecovery === undefined) delete process.env.ROLEBOX_ENGINE_RECOVERY;
+      else process.env.ROLEBOX_ENGINE_RECOVERY = originalEngineRecovery;
+      rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 30_000);
+
+  it("forwards the sessionDir constructor argument to the filesystem-backed session delegate", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "rolebox-pi-adapter-dir-"));
+    try {
+      const encodedWorkspace = ";Users;Example;project";
+      const wsDir = join(sessionDir, encodedWorkspace);
+      mkdirSync(wsDir, { recursive: true });
+      writeFileSync(
+        join(wsDir, "wiring-session.jsonl"),
+        JSON.stringify({
+          info: { id: "m1", sessionID: "wiring-session", role: "user", time: { created: 10 } },
+          parts: [{ id: "p1", sessionID: "wiring-session", messageID: "m1", type: "text", text: "hi" }],
+        }) + "\n",
+        "utf-8",
+      );
+      const adapter = new PiProcessSessionAdapter(undefined, sessionDir);
+      const sessions = await adapter.list();
+      expect(sessions.map((session) => session.id)).toContain("wiring-session");
+    } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Pi entry architecture boundary", () => {
+  it("does not own or import an adapter-local process system-prompt builder", () => {
+    const entryPath = join(repoRoot, "src/entries/pi.ts");
+    const entry = readFileSync(entryPath, "utf8");
     expect(entry).not.toContain("buildProcessSystemPrompt");
     expect(entry).not.toContain("process-system-prompt");
     const specifiers = [...entry.matchAll(/from\s+"([^"]+)"/g)].map((match) => match[1]!);
     for (const specifier of specifiers) {
       expect(specifier).not.toMatch(/process-system-prompt/);
     }
-    expect(existsSync("src/platform/adapters/pi/session/process-system-prompt.ts")).toBe(false);
+    expect(
+      existsSync(join(repoRoot, "src/platform/adapters/pi/session/process-system-prompt.ts")),
+    ).toBe(false);
   });
 });

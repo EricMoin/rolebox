@@ -242,17 +242,13 @@ describe("runPiSystemTransform — pending correction", () => {
 // ── 4. Static guidance preservation ─────────────────────────────────────────
 
 describe("runPiSystemTransform — static guidance preservation", () => {
-  it("preserves the available-roles/loop-tool baseSection after the base prompt", async () => {
+  it("preserves the public-agents baseSection after the base prompt", async () => {
     const sid = "sess-static";
     const baseSection = [
       "",
-      "## Available roles",
+      "## Available public agents",
       "",
-      "- `agent-a` — does things [model: default]",
-      "",
-      "## Loop tool",
-      "",
-      "loop_start(iterations, mode, prompt)",
+      "- `agent-a` — does things",
       "",
     ].join("\n");
 
@@ -262,11 +258,13 @@ describe("runPiSystemTransform — static guidance preservation", () => {
       makeDeps(tmpDir, {}),
     );
 
-    expect(result).toContain("## Available roles");
-    expect(result).toContain("## Loop tool");
-    expect(result!.indexOf("## Available roles")).toBeGreaterThan(
+    expect(result).toContain("## Available public agents");
+    expect(result!.indexOf("## Available public agents")).toBeGreaterThan(
       result!.indexOf("base prompt"),
     );
+    // Withheld loop tools must not be re-introduced by the transform.
+    expect(result).not.toContain("Loop tool");
+    expect(result).not.toContain("loop_start");
   });
 });
 

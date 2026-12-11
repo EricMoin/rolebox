@@ -633,7 +633,7 @@ describe("PI Extension — Graceful Degradation", () => {
     expect(count).toBeGreaterThan(0);
   });
   it("PiLightweightServiceStack with null pi throws TypeError", async () => {
-    const stack = new PiLightweightServiceStack(null, [emptyRole]);
+    const stack = new PiLightweightServiceStack(null as never, [emptyRole]);
 
     // null pi causes a TypeError when accessing registerTool
     await expect(stack.init()).rejects.toThrow();

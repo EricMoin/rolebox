@@ -30,6 +30,11 @@ import {
 } from "node:fs";
 import { join, extname, basename } from "node:path";
 import { createSubLogger } from "../../../../logger.ts";
+import {
+  assertPathWithinRoot,
+  assertSafeSessionId,
+  isValidSessionId,
+} from "./session-id.ts";
 
 const log = createSubLogger("pi-sidecar");
 
@@ -50,9 +55,15 @@ export function getSidecarDir(): string {
 
 /**
  * Resolve the sidecar file path for a given session ID.
+ *
+ * Rejects ids containing path separators, `..`, or absolute-path syntax with
+ * {@link InvalidSessionIdError}, and asserts the resolved path stays directly
+ * inside the sidecar directory.
  */
 export function getSidecarPath(sessionId: string): string {
-  return join(getSidecarDir(), `${sessionId}.jsonl`);
+  const safeId = assertSafeSessionId(sessionId);
+  const root = getSidecarDir();
+  return assertPathWithinRoot(root, join(root, `${safeId}.jsonl`));
 }
 
 /**
@@ -177,7 +188,8 @@ export function scanOrphanedSessions(): string[] {
     if (!entry.isFile()) continue;
     if (entry.name === NOTIFY_DEDUP_FILE) continue;
     if (extname(entry.name) !== ".jsonl") continue;
-    sessions.push(basename(entry.name, ".jsonl"));
+    const id = basename(entry.name, ".jsonl");
+    if (isValidSessionId(id)) sessions.push(id);
   }
   return sessions;
 }
@@ -281,7 +293,9 @@ export function pruneSidecars(keep: number = MAX_RETAINED_SIDECARS): number {
  * can be inspected after the fact.
  */
 export function getSystemPromptPath(sessionId: string): string {
-  return join(getSidecarDir(), `${sessionId}.systemprompt.txt`);
+  const safeId = assertSafeSessionId(sessionId);
+  const root = getSidecarDir();
+  return assertPathWithinRoot(root, join(root, `${safeId}.systemprompt.txt`));
 }
 
 /**

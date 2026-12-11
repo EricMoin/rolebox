@@ -524,6 +524,25 @@ export class OpencodeGraphHost {
     setBoundedMap(this.statusEvents, sessionID, state, this.maxTrackedSessions);
   }
 
+  /**
+   * Drop tracking entries that are safe to evict before bounded insertion:
+   * settled/ended attempts (inFlight) and fired/settled watches. Active
+   * in-flight attempts and unfired watches stay until the bounded cap forces
+   * the oldest eviction.
+   */
+  private pruneSettledTracking(): void {
+    for (const id of [...this.inFlight.keys()]) {
+      if (this.settled.has(id) || this.ended.has(id)) {
+        this.inFlight.delete(id);
+      }
+    }
+    for (const id of [...this.watches.keys()]) {
+      if (this.ended.has(id) || this.settled.has(id)) {
+        this.watches.delete(id);
+      }
+    }
+  }
+
   /** Release the host and every wait/listener it armed. Idempotent. */
   close(): void {
     if (this.closed) return;
@@ -590,11 +609,12 @@ export class OpencodeGraphHost {
     // BEFORE the prompt: the platform's end may arrive while the prompt is still
     // in flight, and the end path reports a failed execution by graph/node/
     // attempt (OutcomeHost.failObservedExecution).
-    this.inFlight.set(session.id, Object.freeze({
+    this.pruneSettledTracking();
+    setBoundedMap(this.inFlight, session.id, Object.freeze({
       graphId: request.graphId,
       nodeId: request.nodeId,
       attemptId: request.attemptId,
-    }));
+    }), this.maxTrackedSessions);
     // 5. Hand over the prompt. A throw or `false` is NOT a not-created proof:
     // the attempt stays in flight, nothing is fabricated, and no end watch is
     // armed for a prompt that was never accepted.
@@ -843,7 +863,8 @@ export class OpencodeGraphHost {
     }
     const own = new Set<() => void>();
     if (onEnded !== undefined) own.add(onEnded);
-    this.watches.set(sessionId, own);
+    this.pruneSettledTracking();
+    setBoundedMap(this.watches, sessionId, own, this.maxTrackedSessions);
     void (async () => {
       try {
         await wait.call(this.session, { sessionID: sessionId });
@@ -901,10 +922,11 @@ export class OpencodeGraphHost {
     if (binding === undefined) return;
     addBoundedSet(this.settled, sessionID, this.maxTrackedSessions);
     this.inFlight.delete(sessionID);
-    // THE ARMED WATCH IS KEPT: the platform's wait may still be pending, and
-    // "already armed for that session" must stay true so no second wait is ever
-    // armed for it. A later watch question is answered by the recorded end
-    // above, which is what makes the callback fire.
+    // THE ARMED WATCH IS KEPT while the platform's wait may still be pending,
+    // and "already armed for that session" must stay true so no second wait is
+    // ever armed for it. A later watch question is answered by the recorded end
+    // above, which is what makes the callback fire. The bounded cache prunes a
+    // fired/settled watch entry once the cap is reached.
     const observation = this.observe({ executionId: sessionID });
     if (observation.kind === "failed") {
       this.reportFailedAttempt(sessionID, binding, observation.reason);

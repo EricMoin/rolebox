@@ -289,7 +289,7 @@ describe("runPiChatActivation — JSONL fallback", () => {
         type: "message_start",
         sessionID: SID,
         messageID: "m-assist-2",
-        message: { role: "assistant" },
+        message: {},
       },
       { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
     );
@@ -311,11 +311,11 @@ describe("runPiChatActivation — JSONL fallback", () => {
 
     const opts = { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } };
     const first = await runPiChatActivation(
-      { type: "message_start", sessionID: SID, messageID: "m1", message: { role: "assistant" } },
+      { type: "message_start", sessionID: SID, messageID: "m1", message: {} },
       opts,
     );
     const second = await runPiChatActivation(
-      { type: "message_start", sessionID: SID, messageID: "m2", message: { role: "assistant" } },
+      { type: "message_start", sessionID: SID, messageID: "m2", message: {} },
       opts,
     );
 
@@ -333,7 +333,7 @@ describe("runPiChatActivation — JSONL fallback", () => {
     ]);
 
     const result = await runPiChatActivation(
-      { type: "message_start", sessionID: SID, messageID: "m1", message: { role: "assistant" } },
+      { type: "message_start", sessionID: SID, messageID: "m1", message: {} },
       { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
     );
 
@@ -356,7 +356,7 @@ describe("runPiChatActivation — JSONL fallback", () => {
       ]);
 
       const result = await runPiChatActivation(
-        { type: "message_start", sessionID: SID, messageID: "m1", message: { role: "assistant" } },
+        { type: "message_start", sessionID: SID, messageID: "m1", message: {} },
         { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
       );
 
@@ -372,11 +372,56 @@ describe("runPiChatActivation — JSONL fallback", () => {
     );
 
     const result = await runPiChatActivation(
-      { type: "message_start", sessionID: SID, messageID: "m1", message: { role: "assistant" } },
+      { type: "message_start", sessionID: SID, messageID: "m1", message: {} },
       { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
     );
 
     expect(result.processed).toBe(false);
+  });
+
+  it("does not read the JSONL transcript for ordinary assistant message_start events", async () => {
+    const deps = makeDeps(tmpDir);
+    deps.__fixture.messages.mockReturnValueOnce([
+      { info: { role: "user", id: "m-user" }, parts: [{ type: "text", text: "hi" }] },
+    ]);
+
+    const result = await runPiChatActivation(
+      {
+        type: "message_start",
+        sessionID: SID,
+        messageID: "m-assistant-live",
+        message: { role: "assistant" },
+      },
+      { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
+    );
+
+    expect(result.processed).toBe(false);
+    expect(deps.__fixture.messages).not.toHaveBeenCalled();
+    expect(pipelineRuns(deps)).toBe(0);
+  });
+
+  it("replays the fallback for an explicit resume/restore signal", async () => {
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("restore-fn")]]]),
+    });
+    deps.__fixture.messages.mockReturnValueOnce([
+      { info: { role: "user", id: "m-user" }, parts: [{ type: "text", text: "|restore-fn| resume me" }] },
+    ]);
+
+    const result = await runPiChatActivation(
+      {
+        type: "message_start",
+        sessionID: SID,
+        messageID: "m-resumed",
+        reason: "resume",
+        message: { role: "assistant" },
+      },
+      { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
+    );
+
+    expect(result.processed).toBe(true);
+    expect(deps.__fixture.messages).toHaveBeenCalledWith(SID);
+    expect(functionSessionState.getActive(SID).has("restore-fn")).toBe(true);
   });
 
   it("returns processed:false when the session has no replayable user message", async () => {
@@ -386,7 +431,7 @@ describe("runPiChatActivation — JSONL fallback", () => {
     ]);
 
     const result = await runPiChatActivation(
-      { type: "message_start", sessionID: SID, messageID: "m1", message: { role: "assistant" } },
+      { type: "message_start", sessionID: SID, messageID: "m1", message: {} },
       { state: new HookState(), deps, activeAgent: { get: () => "agent-a" } },
     );
 
@@ -525,7 +570,9 @@ describe("wirePiChatActivation — Pi wiring", () => {
       }),
     };
     const deps = makeDeps(tmpDir);
-    deps.__fixture.messages.mockReturnValue([]);
+    deps.__fixture.messages.mockReturnValue([
+      { info: { role: "user", id: "m-old" }, parts: [{ type: "text", text: "old" }] },
+    ]);
 
     wirePiChatActivation({
       pi,
@@ -540,6 +587,7 @@ describe("wirePiChatActivation — Pi wiring", () => {
     );
 
     expect(pipelineRuns(deps)).toBe(0);
+    expect(deps.__fixture.messages).not.toHaveBeenCalled();
     expect(functionSessionState.getActive(SID).size).toBe(0);
   });
 
@@ -559,7 +607,7 @@ describe("wirePiChatActivation — Pi wiring", () => {
 
     await expect(
       handlers["message_start"](
-        { type: "message_start", sessionID: SID, messageID: "m-x", message: { role: "assistant" } },
+        { type: "message_start", sessionID: SID, messageID: "m-x", message: {} },
         {},
       ),
     ).resolves.toBeUndefined();

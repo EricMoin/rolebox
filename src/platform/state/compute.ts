@@ -33,7 +33,9 @@ export function computeDurationMs(startedAt: string | undefined, completedAt?: s
 
 /**
  * Compute a DispatchSummary from an array of TaskSnapshot objects.
- * Counts tasks by their status field.
+ * Counts tasks by their status field. A timed-out task counts as an error
+ * (matching the health verdict, which treats timeout as ERROR); an
+ * awaiting-approval task counts as running because it is still active.
  */
 export function computeDispatchSummary(tasks: TaskSnapshot[]): DispatchSummary {
   let pending = 0;
@@ -48,19 +50,18 @@ export function computeDispatchSummary(tasks: TaskSnapshot[]): DispatchSummary {
         pending++;
         break;
       case "running":
+      case "awaiting_approval":
         running++;
         break;
       case "completed":
         completed++;
         break;
       case "error":
+      case "timeout":
         error++;
         break;
       case "cancelled":
         cancelled++;
-        break;
-      // "timeout" is counted as error for summary purposes
-      default:
         break;
     }
   }

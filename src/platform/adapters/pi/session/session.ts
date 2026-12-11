@@ -23,7 +23,7 @@
 
 import { readdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename, extname, dirname } from "node:path";
+import { join, basename, extname, dirname, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Logger } from "../../../../logger.ts";
 import type { ILogObj } from "../../../../logger.ts";
@@ -42,6 +42,11 @@ import type {
   PiRuntimeOnlyEventType,
 } from "../hooks/event-bridge.ts";
 import { readSession } from "./sidecar-persister.ts";
+import {
+  assertPathWithinRoot,
+  assertSafeSessionId,
+  isValidSessionId,
+} from "./session-id.ts";
 import { piPlatformPaths } from "../../../paths.ts";
 import { applyPiTranscriptEvent } from "./message-reducer.ts";
 
@@ -268,19 +273,43 @@ export class PiSessionAdapter implements ISessionClient {
   /**
    * Find a session file by ID across all workspace subdirectories
    * (or within a specific workspace directory if provided).
+   *
+   * Rejects unsafe session ids and ensures every candidate path stays inside
+   * the session root.
    */
   private _findSessionFile(
     id: string,
     directory?: string,
   ): string | null {
+    if (!isValidSessionId(id)) {
+      this._log.warn("Rejected unsafe session id", { id });
+      return null;
+    }
     const base = this._resolvedDir();
     if (!existsSync(base)) return null;
+
+    const root = resolve(base);
+    const withinRoot = (candidate: string): string | null => {
+      try {
+        const resolved = assertPathWithinRoot(root, candidate);
+        const rel = resolved.slice(root.length + 1);
+        // Session files live at `<root>/<workspace>/<id>.jsonl` or `<root>/<id>.jsonl`.
+        if (rel.includes(sep) && rel.split(sep).length > 2) return null;
+        return resolved;
+      } catch {
+        this._log.warn("Rejected session file path outside session root", {
+          id,
+          candidate,
+        });
+        return null;
+      }
+    };
 
     // If directory is specified, check only that workspace dir.
     if (directory) {
       const wsDir = this._workspacePath(directory);
-      const candidate = join(wsDir, `${id}.jsonl`);
-      if (existsSync(candidate)) return candidate;
+      const candidate = withinRoot(join(wsDir, `${id}.jsonl`));
+      if (candidate && existsSync(candidate)) return candidate;
       return null;
     }
 
@@ -288,8 +317,8 @@ export class PiSessionAdapter implements ISessionClient {
     const entries = readdirSync(base, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const candidate = join(base, entry.name, `${id}.jsonl`);
-      if (existsSync(candidate)) return candidate;
+      const candidate = withinRoot(join(base, entry.name, `${id}.jsonl`));
+      if (candidate && existsSync(candidate)) return candidate;
     }
 
     return null;
@@ -375,6 +404,7 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     options?: { directory?: string; messageID?: string },
   ): Promise<SessionInfo | null> {
+    if (!isValidSessionId(id)) return null;
     this._log.debug("fork() forking session", { id, options });
 
     const sourcePath = this._findSessionFile(id, options?.directory);
@@ -467,6 +497,10 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     directory?: string,
   ): Promise<SessionInfo | null> {
+    if (!isValidSessionId(id)) {
+      this._log.warn("get() rejected unsafe session id", { id });
+      return null;
+    }
     this._log.debug("get() looking up session", { id, directory });
 
     const filePath = this._findSessionFile(id, directory);
@@ -509,6 +543,10 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     options?: { directory?: string; limit?: number },
   ): Promise<Message[]> {
+    if (!isValidSessionId(id)) {
+      this._log.warn("messages() rejected unsafe session id", { id });
+      return [];
+    }
     this._log.debug("messages() reading session", { id, options });
 
     const filePath = this._findSessionFile(id, options?.directory);
@@ -554,6 +592,7 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     directory?: string,
   ): Promise<Todo[]> {
+    if (!isValidSessionId(id)) return [];
     this._log.debug("todo() extracting from session", { id });
 
     const filePath = this._findSessionFile(id, directory);
@@ -593,6 +632,7 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     options?: { directory?: string; messageID?: string },
   ): Promise<FileDiff[]> {
+    if (!isValidSessionId(id)) return [];
     this._log.debug("diff() extracting from session", { id, options });
 
     const filePath = this._findSessionFile(id, options?.directory);
@@ -665,6 +705,7 @@ export class PiSessionAdapter implements ISessionClient {
     id: string,
     directory?: string,
   ): Promise<SessionStatus | null> {
+    if (!isValidSessionId(id)) return null;
     this._log.debug("status() for session", { id });
 
     const filePath = this._findSessionFile(id, directory);
@@ -684,19 +725,30 @@ export class PiSessionAdapter implements ISessionClient {
   /**
    * Resolve the rolebox sidecar path for a session id:
    * `{cwd}/.rolebox/pi-sessions/{id}.jsonl` (the same layout used by
-   * sidecar-persister.ts).
+   * sidecar-persister.ts). Unsafe ids are rejected and the resolved path is
+   * required to stay inside the sidecar directory.
    */
   private _sidecarPath(id: string): string {
-    return join(process.cwd(), ".rolebox", "pi-sessions", `${id}.jsonl`);
+    const safeId = assertSafeSessionId(id);
+    const root = join(process.cwd(), ".rolebox", "pi-sessions");
+    return assertPathWithinRoot(root, join(root, `${safeId}.jsonl`));
   }
 
   /**
    * Read messages from the retained rolebox sidecar for a session.
-   * Returns `null` when no sidecar exists (session genuinely unknown),
-   * otherwise replays the raw pi JSON events into Message objects.
+   * Returns `null` when no sidecar exists (session genuinely unknown) or the
+   * id is unsafe, otherwise replays the raw pi JSON events into Message
+   * objects.
    */
   private async _messagesFromSidecar(id: string): Promise<Message[] | null> {
-    const sidecarPath = this._sidecarPath(id);
+    if (!isValidSessionId(id)) return null;
+    let sidecarPath: string;
+    try {
+      sidecarPath = this._sidecarPath(id);
+    } catch {
+      this._log.warn("Rejected unsafe session sidecar id", { id });
+      return null;
+    }
     if (!existsSync(sidecarPath)) return null;
 
     this._log.debug("Reading messages from retained sidecar", {

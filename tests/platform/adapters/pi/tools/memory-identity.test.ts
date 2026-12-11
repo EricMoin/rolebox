@@ -27,7 +27,7 @@ describe("Pi memory role identity", () => {
     const tools = new Map<string, CompiledTool>();
     let activeRole = "role-a";
     const stack = new PiLightweightServiceStack(
-      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool), on() {} }, [],
+      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) }, [],
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, directory,
       undefined, undefined, () => activeRole,
     );
@@ -69,7 +69,7 @@ describe("Pi memory role identity", () => {
   it("does not fabricate a role when no role is active", async () => {
     const tools = new Map<string, CompiledTool>();
     const stack = new PiLightweightServiceStack(
-      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool), on() {} }, [],
+      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) }, [],
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, directory,
       undefined, undefined, () => null,
     );

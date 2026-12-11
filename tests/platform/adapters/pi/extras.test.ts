@@ -221,7 +221,7 @@ describe("PiLightweightServiceStack extraTools channel", () => {
       [makeRole()],
       undefined, // sessionDir
       undefined, // dispatchTools (disabled — graph-only orchestration)
-      undefined, // loopTools (disabled — graph_add_loop replaces loop_*)
+      undefined, // loopTools (withheld — orchestration is graph-only)
       undefined, // taskTools
       buildExtraTools(), // extraTools
     );
@@ -261,7 +261,6 @@ describe("PiLightweightServiceStack extraTools channel", () => {
     const stack = new PiLightweightServiceStack(
       {
         registerTool: (toolDef: any) => registeredNames.push(toolDef.name),
-        on: () => {},
       },
       [makeRole()],
       undefined,

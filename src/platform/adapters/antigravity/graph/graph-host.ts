@@ -1294,6 +1294,13 @@ export class AntigravityGraphHost {
         parentID,
         promptText: promptParts.join("\n\n"),
         title: `rolebox graph ${request.nodeId} (${role.id})`,
+        workerGraph: {
+          graphId: request.graphId,
+          nodeId: request.nodeId,
+          attemptId: request.attemptId,
+          effectId: effect.effectId,
+        },
+        launchTtlMs: this.launchTtlMs,
       });
 
       if (this.closed) return;

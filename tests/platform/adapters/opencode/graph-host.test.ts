@@ -1498,4 +1498,46 @@ describe("opencode graph host bounded session caches (M-4)", () => {
     expect((host as any).ended.size).toBe(0);
     expect((host as any).settled.size).toBe(0);
   });
+
+  it("bounds watches and evicts fired watches before active ones", () => {
+    const { host } = openHost(makeSession(), { maxTrackedSessions: 2 });
+    expect(host.watchCompletion(awaiting("ses_watch_1"), () => {})).toBe("watching");
+    // Ending this session records its end (no in-flight binding is settled) so
+    // its watch is a fired/settled entry and may be evicted under the cap.
+    host.noteSessionEnded("ses_watch_1");
+    expect(host.watchCompletion(awaiting("ses_watch_2"), () => {})).toBe("watching");
+    expect(host.watchCompletion(awaiting("ses_watch_3"), () => {})).toBe("watching");
+
+    const watches = (host as any).watches as Map<string, Set<() => void>>;
+    expect(watches.size).toBeLessThanOrEqual(2);
+    expect(watches.has("ses_watch_1")).toBe(false);
+    expect(watches.has("ses_watch_2")).toBe(true);
+    expect(watches.has("ses_watch_3")).toBe(true);
+  });
+
+  it("bounds in-flight dispatched sessions to maxTrackedSessions", async () => {
+    let next = 0;
+    const session = makeSession({
+      create: async () => ({ id: `worker_bounded_${++next}` }),
+    });
+    const { host, workspace } = openHost(session, { maxTrackedSessions: 2 });
+    const tools = host.createTools();
+    const parent = makeContext("session-parent", "agent.parent", workspace);
+    for (let index = 1; index <= 3; index += 1) {
+      const declaration: GraphDeclarationV3 = {
+        ...SINGLE,
+        name: `opencode.bounded.${index}`,
+      };
+      const declared = JSON.parse(
+        await callTool(tools, "graph_declare", { declaration }, parent),
+      ) as { persisted: boolean; start: { kind: string } };
+      expect(declared.persisted).toBe(true);
+      expect(declared.start.kind).toBe("started");
+      await waitFor(() => session.prompts.length === index, `delivery prompt ${index}`);
+    }
+    const inFlight = (host as any).inFlight as Map<string, unknown>;
+    expect(inFlight.size).toBe(2);
+    expect(inFlight.has("worker_bounded_2")).toBe(true);
+    expect(inFlight.has("worker_bounded_3")).toBe(true);
+  });
 });

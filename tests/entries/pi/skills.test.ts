@@ -7,8 +7,8 @@
  *     scope — is registered via `registrar.registerSkillPath(agentId,
  *     dirname(skill.filePath))`, keyed by the owning role id;
  *   - subagent skills are registered recursively under their own agent id;
- *   - duplicates collapse (the registrar's skillPaths map is keyed by
- *     agent id, so the same directory never appears twice);
+ *   - distinct skill directories on one role all appear (the registrar keeps
+ *     a set per agent) and duplicate directories collapse;
  *   - the existing `resources_discover` handler (a mock pi.on callback)
  *     returns `{ skillPaths }` containing those directories.
  *
@@ -39,8 +39,9 @@ import initExtension, { getPiNotificationManager } from "../../../src/entries/pi
 //
 // Layout written into the temp workspace:
 //
-//   {workspace}/rolebox/engineer/role.yaml        skills: [code-review] (×2 on purpose)
+//   {workspace}/rolebox/engineer/role.yaml        skills: [code-review, security-check, code-review]
 //   {workspace}/rolebox/engineer/skills/code-review/SKILL.md   ← role-local skill
+//   {workspace}/rolebox/engineer/skills/security-check/SKILL.md ← second role-local skill
 //   {workspace}/rolebox/doctor/role.yaml          opencode_skills: [shared-tools]
 //                                                 subagents: [assistant w/ assistant-kit]
 //   {workspace}/pi-agent/skills/shared-tools/SKILL.md      ← global skill
@@ -48,11 +49,12 @@ import initExtension, { getPiNotificationManager } from "../../../src/entries/pi
 
 const ENGINEER_ROLE_YAML = `\
 name: Engineer
-description: Test role with a role-local skill
+description: Test role with role-local skills
 prompt: |
   You are a test engineer.
 skills:
   - code-review
+  - security-check
   - code-review
 `;
 
@@ -147,10 +149,15 @@ beforeAll(async () => {
   // ── rolebox/engineer — role-local skill ──────────────────────────────
   const engineerDir = join(roleboxDir, "engineer");
   mkdirSync(join(engineerDir, "skills", "code-review"), { recursive: true });
+  mkdirSync(join(engineerDir, "skills", "security-check"), { recursive: true });
   writeFileSync(join(engineerDir, "role.yaml"), ENGINEER_ROLE_YAML, "utf-8");
   writeSkillMarkdown(
     join(engineerDir, "skills", "code-review", "SKILL.md"),
     "Local code review skill",
+  );
+  writeSkillMarkdown(
+    join(engineerDir, "skills", "security-check", "SKILL.md"),
+    "Local security check skill",
   );
 
   // ── rolebox/doctor — global skill + subagent global skill ────────────
@@ -230,6 +237,41 @@ describe("pi-extension skill path registration", () => {
     expect(systemPrompt).toContain("team_create(name, goal)");
     expect(systemPrompt).not.toContain("doctor--assistant");
     expect(systemPrompt).not.toContain("A test subagent");
+
+    // Withheld loop tools were retired in favor of graph orchestration and
+    // must not be advertised by the injected system prompt.
+    expect(systemPrompt).not.toContain("Loop tool");
+    expect(systemPrompt).not.toContain("/stop-loop");
+    for (const withheld of [
+      "loop_start",
+      "loop_status",
+      "loop_output",
+      "loop_history",
+      "loop_cancel",
+    ]) {
+      expect(systemPrompt).not.toContain(withheld);
+    }
+
+    // Every tool name mentioned by the prompt's tool guidance must be a tool
+    // registered with the host. The public-agent collaboration paragraph
+    // documents team_* tools conditionally ("only when they are available in
+    // your current tool set"); it is excluded from the wired-tool scan (Pi
+    // does not install the team tool family). Parameters such as session_id
+    // are not tool names.
+    const toolGuidance = systemPrompt.replace(
+      /Use the following tools only when they are available[\s\S]*?when a suspended team should continue\./,
+      "",
+    );
+    const mentionedTools = new Set<string>();
+    const toolNamePattern =
+      /\b(?:computer|browse|memory|session|hashline|web|asset|reference|skill|function|task|graph|dispatch|loop|lsp|load|context|signal|interactive_terminal)_[a-z0-9_]+\b/g;
+    for (const match of toolGuidance.matchAll(toolNamePattern)) {
+      if (!match[0].endsWith("_id")) mentionedTools.add(match[0]);
+    }
+    expect(mentionedTools.size).toBeGreaterThan(0);
+    for (const name of mentionedTools) {
+      expect(mockPi.registeredTools, `prompt names unregistered tool ${name}`).toContain(name);
+    }
   });
 
   it("registers the resources_discover handler on pi.on", () => {
@@ -240,6 +282,16 @@ describe("pi-extension skill path registration", () => {
     const skillPaths = await discoverSkillPaths();
     expect(skillPaths).toContain(
       join(workspace, "rolebox", "engineer", "skills", "code-review"),
+    );
+  });
+
+  it("resources_discover returns every distinct skill directory of a multi-skill role", async () => {
+    const skillPaths = await discoverSkillPaths();
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "engineer", "skills", "code-review"),
+    );
+    expect(skillPaths).toContain(
+      join(workspace, "rolebox", "engineer", "skills", "security-check"),
     );
   });
 
@@ -266,9 +318,17 @@ describe("pi-extension skill path registration", () => {
       "skills",
       "code-review",
     );
+    const securityCheckDir = join(
+      workspace,
+      "rolebox",
+      "engineer",
+      "skills",
+      "security-check",
+    );
     // engineer lists `code-review` twice in role.yaml; the registrar's
-    // agent-id-keyed map collapses it to a single path.
+    // per-agent directory set collapses it to a single path.
     expect(skillPaths.filter((p) => p === codeReviewDir)).toHaveLength(1);
+    expect(skillPaths.filter((p) => p === securityCheckDir)).toHaveLength(1);
     // No duplicate entries across all agents either.
     expect(new Set(skillPaths).size).toBe(skillPaths.length);
   });

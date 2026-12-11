@@ -358,12 +358,26 @@ describe("Codex worker launch authority and native role mapping", () => {
     const fork = await adapter.inSession("parent", () => adapter.fork("parent", { messageID: "final-answer" }));
     expect(fork?.parentID).toBe("parent");
     expect(connections[0].rpc.calls.find(call => call.method === "thread/fork")?.params).toMatchObject({
-      threadId: "parent", cwd: WORKSPACE, excludeTurns: true, lastTurnId: "finished",
+      threadId: "parent", cwd: WORKSPACE, excludeTurns: false, lastTurnId: "finished",
     });
     await expect(adapter.fork("parent", { messageID: "question" })).rejects.toThrow("completed turn boundaries");
     await expect(adapter.fork("parent", { messageID: "live" })).rejects.toThrow("in-progress");
     await expect(adapter.fork("parent", { messageID: "missing" })).rejects.toThrow("not found");
     expect(connections[0].rpc.calls.filter(call => call.method === "thread/fork")).toHaveLength(1);
+  });
+
+  it("forks a whole thread with excludeTurns:true and no lastTurnId when no fork point is given", async () => {
+    const { adapter, connections } = fixture();
+    adapter.rememberInvocation("parent", metadata());
+    const fork = await adapter.inSession("parent", () => adapter.fork("parent"));
+    expect(fork?.parentID).toBe("parent");
+    const forkCall = connections[0].rpc.calls.find(call => call.method === "thread/fork");
+    expect(forkCall?.params).toMatchObject({
+      threadId: "parent",
+      cwd: WORKSPACE,
+      excludeTurns: true,
+    });
+    expect(forkCall?.params).not.toHaveProperty("lastTurnId");
   });
 });
 
