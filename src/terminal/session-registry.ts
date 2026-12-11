@@ -25,7 +25,7 @@ import { spawn as cpSpawn } from "node:child_process";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { createSubLogger } from "../logger.ts";
-import { TerminalScreen } from "./screen-buffer.ts";
+import { TerminalScreen, clampTerminalSize } from "./screen-buffer.ts";
 import { stripAnsi as canonicalStripAnsi } from "../utils/text-format.ts";
 
 const log = createSubLogger("interactive-terminal");
@@ -52,6 +52,8 @@ const OPEN_FIRST_OUTPUT_MS = 1_500;
 const OPEN_SPAWN_ERROR_MS = 250;
 /** Longest model-supplied `until` pattern accepted. */
 const MAX_UNTIL_PATTERN_LENGTH = 512;
+/** Largest tail of the output buffer tested by an `until` regex. */
+const MAX_UNTIL_MATCH_CHARS = 8_000;
 /** Grace period between SIGTERM and SIGKILL on close (ms). */
 const CLOSE_GRACE_MS = 1_500;
 /** Max concurrent sessions per owner. */
@@ -261,8 +263,9 @@ function waitForSessionUpdate(sess: TerminalSession, milliseconds: number): Prom
  * Reject patterns that can backtrack catastrophically before they are compiled.
  * The terminal accepts a model-written regular expression and tests it against
  * an ever-growing output buffer, so nested repetition, quantified alternation,
- * backreferences and unbounded repetition are refused rather than risking a
- * blocked event loop (ReDoS).
+ * backreferences, multiple quantifiers (e.g. `a*a*a*b` or `.*foo.*bar`) are
+ * refused rather than risking a blocked event loop (ReDoS). A single quantifier
+ * is permitted and matching is additionally bounded to a tail window.
  */
 function assertSafeUntilPattern(pattern: string): void {
   if (pattern.length > MAX_UNTIL_PATTERN_LENGTH) {
@@ -271,6 +274,13 @@ function assertSafeUntilPattern(pattern: string): void {
   type Group = { quantified: boolean; alternated: boolean };
   const stack: Group[] = [];
   let inClass = false;
+  let quantifiers = 0;
+  const registerQuantifier = (): void => {
+    quantifiers++;
+    if (quantifiers > 1) {
+      throw new Error("Invalid `until` regex: multiple repetition quantifiers may backtrack catastrophically");
+    }
+  };
   for (let index = 0; index < pattern.length; index++) {
     const char = pattern[index]!;
     if (char === "\\") {
@@ -318,6 +328,7 @@ function assertSafeUntilPattern(pattern: string): void {
       continue;
     }
     if (char === "*" || char === "+" || char === "?" || char === "{") {
+      registerQuantifier();
       if (stack.length > 0) stack[stack.length - 1]!.quantified = true;
       if (char === "{") {
         const close = pattern.indexOf("}", index + 1);
@@ -328,6 +339,8 @@ function assertSafeUntilPattern(pattern: string): void {
         }
         index = close;
       }
+      // A lazy modifier (`*?`, `+?`, `??`, `{m,n}?`) belongs to this quantifier.
+      if (pattern[index + 1] === "?") index++;
     }
   }
   if (stack.length > 0) throw new Error("Invalid `until` regex: unbalanced grouping");
@@ -673,13 +686,14 @@ export async function openSession(owner: string, opts: OpenOptions, beforeOpen?:
 
 async function startSession(id: string, owner: string, opts: OpenOptions, currentGeneration: number): Promise<TerminalSession> {
   const { command } = resolveSpawn(opts);
+  const size = clampTerminalSize(opts.cols ?? 80, opts.rows ?? 24);
   const sess: TerminalSession = {
     id,
     owner,
     backend: "pipe",
     command,
-    cols: Math.max(2, opts.cols ?? 80),
-    rows: Math.max(1, opts.rows ?? 24),
+    cols: size.cols,
+    rows: size.rows,
     createdAt: Date.now(),
     lastActivityAt: Date.now(),
     lastDataAt: 0,
@@ -742,14 +756,15 @@ function forgetNamedSession(sess: TerminalSession): void {
 }
 
 function namedOpenOptions(opts: OpenOptions, defaultCwd?: string): OpenOptions {
+  const size = clampTerminalSize(opts.cols ?? 80, opts.rows ?? 24);
   return {
     command: opts.command?.trim() || nowShellDefault(),
     args: [...(opts.args ?? [])],
     shell: opts.shell ?? false,
     cwd: resolve(opts.cwd || defaultCwd || process.cwd()),
     env: { ...opts.env },
-    cols: Math.max(2, opts.cols ?? 80),
-    rows: Math.max(1, opts.rows ?? 24),
+    cols: size.cols,
+    rows: size.rows,
     backend: opts.backend ?? ((process.env.ROLEBOX_TERMINAL_BACKEND as TerminalBackendPref) || "auto"),
     idleTimeoutMs: opts.idleTimeoutMs ?? DEFAULT_IDLE_MS,
     requestedId: opts.requestedId,
@@ -825,8 +840,9 @@ export function writeSession(sess: TerminalSession, data: string): void {
 }
 
 export function resizeSession(sess: TerminalSession, cols: number, rows: number): void {
-  sess.cols = Math.max(2, cols);
-  sess.rows = Math.max(1, rows);
+  const size = clampTerminalSize(cols, rows);
+  sess.cols = size.cols;
+  sess.rows = size.rows;
   try {
     sess.handle.resize(sess.cols, sess.rows);
   } catch (err) {
@@ -924,8 +940,13 @@ async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: stri
   }
 
   const matchText = (): string => {
-    if (mode === "screen") return sess.screen!.snapshot();
-    return stripAnsi(input === undefined ? peek(sess, fromStart) : peek(sess, false, beforeWrite));
+    if (mode === "screen") {
+      const snapshot = sess.screen!.snapshot();
+      return snapshot.length > MAX_UNTIL_MATCH_CHARS ? snapshot.slice(-MAX_UNTIL_MATCH_CHARS) : snapshot;
+    }
+    const raw = input === undefined ? peek(sess, fromStart) : peek(sess, false, beforeWrite);
+    const windowed = raw.length > MAX_UNTIL_MATCH_CHARS ? raw.slice(-MAX_UNTIL_MATCH_CHARS) : raw;
+    return stripAnsi(windowed);
   };
 
   const readStart = Date.now();
@@ -935,15 +956,26 @@ async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: stri
   let aborted = false;
 
   if (untilRe || settleMs > 0) {
+    let lastTestedText: string | null = null;
     for (;;) {
       if (opts.abort?.aborted) {
         aborted = true;
         break;
       }
+      if (Date.now() >= deadline) {
+        timedOut = true;
+        break;
+      }
       if (untilRe) {
-        if ((input === undefined || sess.produced > beforeWrite) && untilRe.test(matchText())) {
-          matched = true;
-          break;
+        if (input === undefined || sess.produced > beforeWrite) {
+          const candidate = matchText();
+          if (candidate !== lastTestedText) {
+            lastTestedText = candidate;
+            if (untilRe.test(candidate)) {
+              matched = true;
+              break;
+            }
+          }
         }
       } else {
         // Quiet-period wait: silence measured from the later of the last data
@@ -952,10 +984,6 @@ async function readOutput(sess: TerminalSession, opts: ReadOptions, input?: stri
         if (Date.now() - last >= settleMs) break;
       }
       if (!sess.alive) break;
-      if (Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
       await sleep(POLL_MS);
     }
   } else {

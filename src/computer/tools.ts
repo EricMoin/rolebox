@@ -13,8 +13,6 @@
  * (`foreground`, strict `background`, and explicit-fallback `auto`).
  */
 
-import { dirname, resolve } from "node:path";
-import { chmodSync, existsSync } from "node:fs";
 import { z } from "zod";
 import type { CanonicalToolDef } from "../platform/ports/tool-factory.ts";
 import { currentPlatform, getSystem } from "../platform/system/index.ts";
@@ -27,7 +25,8 @@ import type {
   ComputerPlanOrRefusal,
   SupportedComputerUse,
 } from "../platform/system/types.ts";
-import { captureFilePath, ensureCaptureDirectory } from "./capture.ts";
+import { captureFilePath } from "./capture.ts";
+import { isMissingCaptureFileError, prepareCaptureDestination, resolveCapturePath, restrictCaptureFile } from "./capture-path.ts";
 import { resolveComputerDelivery } from "./delivery.ts";
 import { describeComputerAction, finalizeComputerScreenshot } from "./describe.ts";
 import { isComputerPlan, planRefusalOf } from "./drivers/shared.ts";
@@ -100,7 +99,7 @@ export function createComputerScreenshotTool(options: { remember?: boolean; virt
     resolveSessionTarget: true,
     description:
       "Capture the screen, one window, one region, or an isolated virtual display as a PNG and return it as an image attachment. " +
-      "The file is written under <worktree>/.rolebox/computer/ unless path is given. " +
+      "The file is written under <worktree>/.rolebox/computer/ unless path is given; a custom path must stay inside the worktree and cannot traverse symbolic links. " +
       "window_id, region and display are mutually exclusive; use computer_windows to find a window id. " +
       'Pass delivery="background" with window_id for strict unoccluded background window capture (refuses without window_id), ' +
       'delivery="auto" for background-first with foreground fallback, or session_id for an isolated virtual display. ' +
@@ -126,7 +125,7 @@ export function createComputerScreenshotTool(options: { remember?: boolean; virt
         .string()
         .min(1)
         .optional()
-        .describe("Absolute or worktree-relative PNG path; defaults to <worktree>/.rolebox/computer/<timestamp>-<seq>.png"),
+        .describe("PNG path inside the worktree (worktree-relative or absolute within it, no symlink components); defaults to <worktree>/.rolebox/computer/<timestamp>-<seq>.png"),
       delivery: DELIVERY_ARG,
       session_id: SESSION_ARG,
       dry_run: DRY_RUN_ARG,
@@ -149,7 +148,19 @@ export function createComputerScreenshotTool(options: { remember?: boolean; virt
         );
       }
       const platform = getSystem().id;
-      const targetPath = args.path === undefined ? captureFilePath(context.worktree) : resolve(context.worktree, args.path);
+      let targetPath: string;
+      try {
+        targetPath = resolveCapturePath(
+          context.worktree,
+          args.path === undefined ? captureFilePath(context.worktree) : args.path,
+        );
+      } catch (error) {
+        return {
+          title: "screenshot refused",
+          output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+          metadata: { ...metadataFor("screenshot", "none"), error: true },
+        };
+      }
       return await executeWithDelivery({
         action: "screenshot",
         delivery: args.delivery,
@@ -179,12 +190,29 @@ export function createComputerScreenshotTool(options: { remember?: boolean; virt
               };
             }
           }
-          ensureCaptureDirectory(dirname(targetPath), args.path === undefined);
+          try {
+            prepareCaptureDestination(context.worktree, targetPath, args.path === undefined);
+          } catch (error) {
+            return {
+              title: "Screenshot refused",
+              output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+              metadata: { ...metadataFor("screenshot", plan.driver), error: true },
+            };
+          }
           return undefined;
         },
         async run(plan) {
           const performed = await performPlan("screenshot", plan, context, timeoutMs);
-          if (existsSync(targetPath)) chmodSync(targetPath, 0o600);
+          if (performed.ok) {
+            try {
+              restrictCaptureFile(context.worktree, targetPath);
+            } catch (error) {
+              // A missing output is reported by the screenshot finalizer with its existing message.
+              if (!isMissingCaptureFileError(error)) throw error;
+            }
+          } else {
+            try { restrictCaptureFile(context.worktree, targetPath); } catch { /* Keep the capture failure result. */ }
+          }
           return performed;
         },
         formatSuccess(plan, performed, deliveryMeta) {

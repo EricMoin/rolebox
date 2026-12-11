@@ -18,7 +18,7 @@ import { hasPngSignature, readPngSize } from "../computer/png.ts";
 import type { ToolAttachment, ToolResult } from "../platform/types.ts";
 import { browseErrorResult, browseMetadata, type BrowseResultContext } from "./results.ts";
 import { browseError, isBrowseError, type ScreenshotResult } from "./types.ts";
-import { checkedArtifactPath } from "./artifact-path.ts";
+import { checkedArtifactPath, ensureArtifactDirectory, writeArtifactFile } from "./artifact-path.ts";
 import {
   CAPTURE_ATTACHMENT_LIMIT_BYTES,
   CAPTURE_ATTACHMENT_LIMIT_MIB,
@@ -26,8 +26,6 @@ import {
   buildFileAttachment,
   captureTimestamp as formatCaptureTimestamp,
   createCaptureSequence,
-  ensurePrivateDirectory,
-  writePrivateFile,
 } from "../utils/capture-artifacts.ts";
 
 /** The worktree-relative directory browse captures are written under. */
@@ -79,9 +77,7 @@ export function browseCaptureFilePath(
 
 /** Create (or tighten) the capture directory before writing into it. */
 export function ensureBrowseDirectory(directory: string, worktree: string): void {
-  ensurePrivateDirectory(directory, {
-    validate: () => { checkedArtifactPath(worktree, directory); },
-  });
+  ensureArtifactDirectory(worktree, directory);
 }
 
 /** Build the canonical file attachment for one screenshot. */
@@ -130,10 +126,7 @@ export function browseScreenshotResult(input: {
     path = input.path ?? browseCaptureFilePath(worktree, screenshot.mime);
     checkedArtifactPath(worktree, path);
     ensureBrowseDirectory(browseCaptureDirectory(worktree), worktree);
-    writePrivateFile(path, bytes, {
-      createParent: true,
-      validate: () => { checkedArtifactPath(worktree, path); },
-    });
+    writeArtifactFile(worktree, path, bytes);
   } catch (error) {
     if (error instanceof InsecureCaptureFileError) {
       return browseErrorResult(context, browseError(

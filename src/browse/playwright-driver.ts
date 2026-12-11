@@ -61,6 +61,7 @@ import {
   mapPlaywrightError,
 } from "./playwright-errors.ts";
 import { PlaywrightPageDriver } from "./playwright-page-driver.ts";
+import { validateCdpUrl } from "./cdp.ts";
 import {
   AUTOMATION_CONTROLLED_ARG,
   BROWSE_MAX_WAIT_MS,
@@ -184,13 +185,14 @@ export async function launchPlaywrightDriver(options: BrowseLaunchOptions = {}):
         "Use engine=chromium with cdp_url, or launch a browser instead of attaching.",
       );
     }
+    const validatedCdpUrl = validateCdpUrl(cdpUrl, options.allowRemote === true);
     let browser: PlaywrightBrowserLike;
     try {
-      browser = await browserType.connectOverCDP(cdpUrl, { timeout: launchTimeout });
+      browser = await browserType.connectOverCDP(validatedCdpUrl, { timeout: launchTimeout });
     } catch (error) {
       throw browseError(
         "browser_launch_failed",
-        `could not attach to the Chromium at ${cdpUrl} (${firstSentence(errorMessage(error))})`,
+        `could not attach to the Chromium at ${validatedCdpUrl} (${firstSentence(errorMessage(error))})`,
         "Check that the endpoint is running and reachable, or launch a browser instead of attaching.",
         error,
       );

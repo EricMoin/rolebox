@@ -12,7 +12,7 @@
  * mapping, including a separate ratio for each axis on mixed-scale desktops.
  */
 
-import { readFileSync, statSync } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { ToolResult } from "../platform/types.ts";
 import type { ComputerCaptureGeometry, ComputerCaptureRequest } from "../platform/system/types.ts";
@@ -22,7 +22,6 @@ import {
   buildFileAttachment,
   captureTimestamp as formatCaptureTimestamp,
   createCaptureSequence,
-  ensurePrivateDirectory,
 } from "../utils/capture-artifacts.ts";
 
 /** The worktree-relative directory every capture is written under. */
@@ -57,7 +56,27 @@ export function captureFilePath(
 
 /** Create (or tighten) the capture directory before a helper writes into it. */
 export function ensureCaptureDirectory(directory: string, tightenExisting = true): void {
-  ensurePrivateDirectory(directory, { tightenExisting });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const lst = lstatSync(directory);
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new Error(`Capture directory "${directory}" is not a regular directory`);
+  }
+  if (!tightenExisting) return;
+  if (process.platform === "win32") {
+    try { chmodSync(directory, 0o700); } catch { /* Windows has no POSIX mode bits. */ }
+    return;
+  }
+  const flags = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(directory, flags);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isDirectory() || stat.dev !== lst.dev || stat.ino !== lst.ino) {
+      throw new Error(`Capture directory "${directory}" changed while being validated`);
+    }
+    fchmodSync(fd, 0o700);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -126,10 +145,20 @@ export function captureResult(
 ): ToolResult {
   let bytes: Buffer;
   try {
-    if (statSync(path).size > CAPTURE_ATTACHMENT_LIMIT_BYTES) {
-      return screenshotFailure(driver, platform, "the screenshot exceeds the 32 MiB attachment limit; capture a smaller region.");
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    const fd = openSync(path, flags);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        return screenshotFailure(driver, platform, `the ${driver} command reported success but ${path} is not a regular file.`);
+      }
+      if (stat.size > CAPTURE_ATTACHMENT_LIMIT_BYTES) {
+        return screenshotFailure(driver, platform, "the screenshot exceeds the 32 MiB attachment limit; capture a smaller region.");
+      }
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    bytes = readFileSync(path);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return screenshotFailure(

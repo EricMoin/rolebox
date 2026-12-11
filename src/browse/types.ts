@@ -375,6 +375,8 @@ export interface BrowseLaunchOptions {
   viewport?: BrowseViewport;
   /** Attach to a Chromium already listening on this CDP endpoint instead of launching. */
   cdpUrl?: string;
+  /** Allow cdpUrl to target a non-loopback host. Defaults to false. */
+  allowRemote?: boolean;
   /** Directory downloads are saved into; created on demand. */
   downloadsDirectory?: string;
   /** Default per-action timeout in milliseconds. */

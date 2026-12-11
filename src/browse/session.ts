@@ -102,6 +102,7 @@ export interface BrowseSessionManagerOptions {
   headless?: boolean;
   viewport?: BrowseViewport;
   cdpUrl?: string;
+  allowRemote?: boolean;
   downloadsDirectory?: string;
   timeoutMs?: number;
 }
@@ -115,6 +116,7 @@ export interface BrowseSessionSettings {
   headless?: boolean;
   viewport?: BrowseViewport;
   cdpUrl?: string;
+  allowRemote?: boolean;
   downloadsDirectory?: string;
   timeoutMs?: number;
 }
@@ -154,6 +156,7 @@ export class BrowseSessionManager {
       headless: options.headless ?? true,
       viewport: options.viewport,
       cdpUrl: options.cdpUrl,
+      allowRemote: options.allowRemote,
       downloadsDirectory: options.downloadsDirectory ?? join(this.worktree, BROWSE_DOWNLOAD_SUBDIRECTORY),
       timeoutMs: options.timeoutMs,
     };
@@ -445,6 +448,7 @@ export class BrowseSessionManager {
     if (settings.headless !== undefined) record.settings.headless = settings.headless;
     if (settings.viewport !== undefined) record.settings.viewport = settings.viewport;
     if (settings.cdpUrl !== undefined) record.settings.cdpUrl = settings.cdpUrl;
+    if (settings.allowRemote !== undefined) record.settings.allowRemote = settings.allowRemote;
     if (settings.downloadsDirectory !== undefined) record.settings.downloadsDirectory = settings.downloadsDirectory;
     if (settings.timeoutMs !== undefined) record.settings.timeoutMs = settings.timeoutMs;
   }

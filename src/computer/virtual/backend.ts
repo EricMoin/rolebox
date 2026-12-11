@@ -6,8 +6,6 @@
  * in the tool layer.
  */
 
-import { chmodSync, existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { z } from "zod";
 import { getSystem } from "../../platform/system/index.ts";
 import type {
@@ -19,7 +17,8 @@ import type {
   ComputerRegion,
 } from "../../platform/system/types.ts";
 import type { CanonicalToolContext, ToolResult } from "../../platform/types.ts";
-import { captureFilePath, ensureCaptureDirectory } from "../capture.ts";
+import { captureFilePath } from "../capture.ts";
+import { isMissingCaptureFileError, prepareCaptureDestination, resolveCapturePath, restrictCaptureFile } from "../capture-path.ts";
 import { describeComputerAction, finalizeComputerScreenshot } from "../describe.ts";
 import { linuxComputerUse } from "../drivers/linux/index.ts";
 import { isComputerPlan, planRefusalOf } from "../drivers/shared.ts";
@@ -141,7 +140,19 @@ export class XvfbBackend implements VirtualDisplayBackend {
 
   async capture(sessionId: string, args: VirtualCaptureArgs, context: CanonicalToolContext): Promise<ToolResult> {
     const env = this.xvfb.env(process.env);
-    const targetPath = args.path === undefined ? captureFilePath(context.worktree) : resolve(context.worktree, args.path);
+    let targetPath: string;
+    try {
+      targetPath = resolveCapturePath(
+        context.worktree,
+        args.path === undefined ? captureFilePath(context.worktree) : args.path,
+      );
+    } catch (error) {
+      return {
+        title: "screenshot refused",
+        output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+        metadata: virtualMeta(sessionId, this.driver, "screenshot", { error: true }),
+      };
+    }
     const captureReq: ComputerCaptureRequest = {
       path: targetPath,
       windowId: args.window_id,
@@ -159,15 +170,33 @@ export class XvfbBackend implements VirtualDisplayBackend {
     }
     if (args.dry_run === true) return this.dryRun(sessionId, "screenshot", built);
 
-    ensureCaptureDirectory(dirname(targetPath), args.path === undefined);
+    try {
+      prepareCaptureDestination(context.worktree, targetPath, args.path === undefined);
+    } catch (error) {
+      return {
+        title: "screenshot refused",
+        output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+        metadata: virtualMeta(sessionId, built.driver, "screenshot", { error: true }),
+      };
+    }
     const run = await runComputerPlan(built, { env, timeoutMs: args.timeout_ms, signal: context.abort, installHint: linuxComputerUse.installHint });
-    if (existsSync(targetPath)) chmodSync(targetPath, 0o600);
     if (!run.ok) {
       return {
         title: "screenshot failed",
         output: run.error,
         metadata: virtualMeta(sessionId, built.driver, "screenshot", { error: true }),
       };
+    }
+    try {
+      restrictCaptureFile(context.worktree, targetPath);
+    } catch (error) {
+      if (!isMissingCaptureFileError(error)) {
+        return {
+          title: "screenshot failed",
+          output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+          metadata: virtualMeta(sessionId, built.driver, "screenshot", { error: true }),
+        };
+      }
     }
     const geometry = parseCaptureGeometry(run.stdout);
     const captureTarget = { windowId: args.window_id, region: args.region === undefined ? undefined : geometry.bounds, display: args.display };
@@ -322,7 +351,19 @@ export class VncBackend implements VirtualDisplayBackend {
     if (refusal !== null) {
       return { title: "screenshot refused", output: `Error: ${refusal}`, metadata: virtualMeta(sessionId, this.driver, "screenshot", { error: true }) };
     }
-    const targetPath = args.path === undefined ? captureFilePath(context.worktree) : resolve(context.worktree, args.path);
+    let targetPath: string;
+    try {
+      targetPath = resolveCapturePath(
+        context.worktree,
+        args.path === undefined ? captureFilePath(context.worktree) : args.path,
+      );
+    } catch (error) {
+      return {
+        title: "screenshot refused",
+        output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+        metadata: virtualMeta(sessionId, this.driver, "screenshot", { error: true }),
+      };
+    }
     if (args.dry_run === true) {
       return {
         title: "screenshot (dry run)",
@@ -336,8 +377,27 @@ export class VncBackend implements VirtualDisplayBackend {
         metadata: virtualMeta(sessionId, this.driver, "screenshot", { dry_run: true }),
       };
     }
-    ensureCaptureDirectory(dirname(targetPath), args.path === undefined);
+    try {
+      prepareCaptureDestination(context.worktree, targetPath, args.path === undefined);
+    } catch (error) {
+      return {
+        title: "screenshot refused",
+        output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+        metadata: virtualMeta(sessionId, this.driver, "screenshot", { error: true }),
+      };
+    }
     const geometry = await this.vnc.capturePng(targetPath, args.region, args.timeout_ms, context.abort);
+    try {
+      restrictCaptureFile(context.worktree, targetPath);
+    } catch (error) {
+      if (!isMissingCaptureFileError(error)) {
+        return {
+          title: "screenshot failed",
+          output: `Error: ${error instanceof Error ? error.message : String(error)}`,
+          metadata: virtualMeta(sessionId, this.driver, "screenshot", { error: true }),
+        };
+      }
+    }
     const captureTarget = { region: args.region === undefined ? undefined : geometry.bounds, display: args.display };
     return finalizeComputerScreenshot({
       path: targetPath,

@@ -4,7 +4,12 @@ import {
   decodeKeystrokeEscapes,
 } from "../../src/terminal/interactive-terminal-tool.js";
 import { __resetForTests } from "../../src/terminal/session-registry.js";
-import { TerminalScreen } from "../../src/terminal/screen-buffer.js";
+import {
+  MAX_SCREEN_CELLS,
+  MAX_TERMINAL_COLS,
+  MAX_TERMINAL_ROWS,
+  TerminalScreen,
+} from "../../src/terminal/screen-buffer.js";
 import type { CanonicalToolContext } from "../../src/platform/types.js";
 
 function ctx(sessionID = "test-session"): CanonicalToolContext {
@@ -476,5 +481,36 @@ describe("TerminalScreen (VT100 emulator)", () => {
     expect(s.snapshot()).toBe("r0\n\nr1\nr3");
     s.feed("\u001b[M");
     expect(s.snapshot()).toBe("r0\nr1\n\nr3");
+  });
+});
+
+
+describe("terminal size bounds", () => {
+  afterEach(() => __resetForTests());
+
+  it("clamps screen-buffer allocation and resize to the cell budget", () => {
+    const screen = new TerminalScreen({ cols: 1_200, rows: 600 });
+    expect(screen.cols).toBeLessThanOrEqual(MAX_TERMINAL_COLS);
+    expect(screen.rows).toBeLessThanOrEqual(MAX_TERMINAL_ROWS);
+    expect(screen.cols * screen.rows).toBeLessThanOrEqual(MAX_SCREEN_CELLS);
+    screen.feed("bounded");
+    expect(screen.snapshot()).toContain("bounded");
+
+    screen.resize(1_500, 600);
+    expect(screen.cols).toBeLessThanOrEqual(MAX_TERMINAL_COLS);
+    expect(screen.rows).toBeLessThanOrEqual(MAX_TERMINAL_ROWS);
+    expect(screen.cols * screen.rows).toBeLessThanOrEqual(MAX_SCREEN_CELLS);
+  });
+
+  it("reports the clamped size on resize and caps the tool schema", async () => {
+    const tool = createInteractiveTerminalTool();
+    const c = ctx();
+    const opened = await tool.execute({ action: "open", command: "cat", backend: "pipe" }, c);
+    const { id } = JSON.parse(textOf(opened)) as { id: string };
+    const resized = await tool.execute({ action: "resize", id, cols: 20_000, rows: 20_000 }, c);
+    expect(textOf(resized)).toContain(`resized ${id} to ${MAX_TERMINAL_COLS}x`);
+    const parsed = (tool.args as { cols: { safeParse: (v: unknown) => { success: boolean } } }).cols.safeParse(20_000);
+    expect(parsed.success).toBe(false);
+    await tool.execute({ action: "close", id }, c);
   });
 });

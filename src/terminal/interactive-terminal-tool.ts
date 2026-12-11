@@ -20,6 +20,7 @@ import type { ToolResult } from "../platform/ports/tool-factory.ts";
 import type { CanonicalToolContext } from "../platform/types.ts";
 import { z } from "zod";
 import { createSubLogger } from "../logger.ts";
+import { MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS } from "./screen-buffer.ts";
 import {
   openSession,
   openOrReuseSession,
@@ -362,7 +363,7 @@ function resizeTerminalAction(
   const sess = getOwned(context.sessionID, input.id);
   resizeSession(sess, input.cols, input.rows);
   const note = sess.backend === "pipe" ? " (pipe backend — resize is a no-op)" : "";
-  return `resized ${sess.id} to ${input.cols}x${input.rows}${note}`;
+  return `resized ${sess.id} to ${sess.cols}x${sess.rows}${note}`;
 }
 
 async function closeTerminalAction(
@@ -407,8 +408,12 @@ export function createInteractiveTerminalTool() {
       ),
       cwd: z.string().optional().describe("Working directory (open)."),
       env: z.record(z.string(), z.string()).optional().describe("Extra env vars (open)."),
-      cols: z.number().int().positive().optional().describe("Terminal columns (open/resize)."),
-      rows: z.number().int().positive().optional().describe("Terminal rows (open/resize)."),
+      cols: z.number().int().positive().max(MAX_TERMINAL_COLS).optional().describe(
+        `Terminal columns (open/resize, 2-${MAX_TERMINAL_COLS}; values are clamped with rows to the screen cell budget).`,
+      ),
+      rows: z.number().int().positive().max(MAX_TERMINAL_ROWS).optional().describe(
+        `Terminal rows (open/resize, 1-${MAX_TERMINAL_ROWS}; values are clamped with cols to the screen cell budget).`,
+      ),
       idle_timeout_ms: z.number().int().positive().optional().describe("Auto-kill after idle (open)."),
       // write
       data: z.string().optional().describe(

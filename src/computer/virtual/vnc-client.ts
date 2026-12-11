@@ -7,7 +7,7 @@
  * scroll, drag), Unicode keyboard input, and async private PNG capture.
  */
 
-import { chmod, writeFile } from "node:fs/promises";
+import { constants, open } from "node:fs/promises";
 import { createConnection, isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import type { ComputerCaptureGeometry, ComputerDisplay, ComputerRegion } from "../../platform/system/types.ts";
@@ -579,8 +579,19 @@ export class VncClient {
     }
 
     const png = await encodeRgbaPngAsync(bounds.w, bounds.h, pixels);
-    await writeFile(path, png, { mode: 0o600 });
-    try { await chmod(path, 0o600); } catch { /* Windows ACL */ }
+    const flags = constants.O_WRONLY | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+    const handle = await open(path, flags, 0o600);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1) {
+        throw new Error(`Capture destination "${path}" is not a private regular file`);
+      }
+      if (process.platform !== "win32") await handle.chmod(0o600);
+      await handle.truncate(0);
+      await handle.writeFile(png);
+    } finally {
+      await handle.close();
+    }
     return { bounds, displays: this.displays() };
   }
 

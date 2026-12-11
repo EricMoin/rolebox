@@ -11,9 +11,26 @@ import type { LspServerState } from "./types.ts";
 
 const log = createSubLogger("lsp:doc");
 
+/** Default maximum number of documents kept synchronized with a server. */
+export const MAX_OPEN_DOCUMENTS = 32;
+/** Default maximum retained document content (UTF-8 bytes). */
+export const MAX_OPEN_DOCUMENT_BYTES = 4 * 1024 * 1024;
+
+export interface LspDocumentManagerOptions {
+  maxDocuments?: number;
+  maxTotalBytes?: number;
+}
+
 export class LspDocumentManager {
   readonly openDocuments: Map<string, { version: number; content: string; open: boolean }> = new Map();
   private readonly documentServers = new Map<string, LspServerState | undefined>();
+  private readonly maxDocuments: number;
+  private readonly maxTotalBytes: number;
+
+  constructor(options: LspDocumentManagerOptions = {}) {
+    this.maxDocuments = Math.max(1, Math.floor(options.maxDocuments ?? MAX_OPEN_DOCUMENTS));
+    this.maxTotalBytes = Math.max(1, Math.floor(options.maxTotalBytes ?? MAX_OPEN_DOCUMENT_BYTES));
+  }
 
   // -----------------------------------------------------------------------
   // sync — ensure the server has the latest content for a file
@@ -42,8 +59,9 @@ export class LspDocumentManager {
         },
         languageId,
       );
-      this.openDocuments.set(uri, { version: 1, content, open: true });
+      this.setRecentDocument(uri, { version: 1, content, open: true });
       this.documentServers.set(uri, server);
+      this.enforceBudget(uri, client);
       return;
     }
 
@@ -59,8 +77,12 @@ export class LspDocumentManager {
         },
         languageId,
       );
-      this.openDocuments.set(uri, { version, content, open: true });
+      this.setRecentDocument(uri, { version, content, open: true });
+    } else {
+      // Refresh LRU order even when the content is unchanged.
+      this.setRecentDocument(uri, existing);
     }
+    this.enforceBudget(uri, client);
   }
 
   // -----------------------------------------------------------------------
@@ -100,12 +122,51 @@ export class LspDocumentManager {
   // Private
   // -----------------------------------------------------------------------
 
+  private setRecentDocument(
+    uri: string,
+    document: { version: number; content: string; open: boolean },
+  ): void {
+    // Map iteration order is insertion order; re-inserting keeps the newest at the end.
+    this.openDocuments.delete(uri);
+    this.openDocuments.set(uri, document);
+  }
+
+  private totalOpenBytes(): number {
+    let total = 0;
+    for (const document of this.openDocuments.values()) {
+      total += Buffer.byteLength(document.content, "utf8");
+    }
+    return total;
+  }
+
+  /** Evict least-recently-used documents past the count/byte budget. */
+  private enforceBudget(keepUri: string, client: LspClientManager): void {
+    let total = this.totalOpenBytes();
+    while (
+      this.openDocuments.size > 1 &&
+      (this.openDocuments.size > this.maxDocuments || total > this.maxTotalBytes)
+    ) {
+      let oldestUri: string | undefined;
+      for (const uri of this.openDocuments.keys()) {
+        if (uri !== keepUri) {
+          oldestUri = uri;
+          break;
+        }
+      }
+      if (oldestUri === undefined) break;
+      const removed = this.openDocuments.get(oldestUri);
+      log.debug("evicting least-recently-used document", { uri: oldestUri });
+      this.closeUri(oldestUri, client);
+      total -= Buffer.byteLength(removed?.content ?? "", "utf8");
+    }
+  }
+
   private closeUri(uri: string, client: LspClientManager): void {
     const existing = this.openDocuments.get(uri);
     if (!existing) return;
 
     client.notify("textDocument/didClose", { textDocument: { uri } });
-    client.forgetDocument(uri);
+    client.forgetDocument?.(uri);
     this.openDocuments.delete(uri);
     this.documentServers.delete(uri);
   }

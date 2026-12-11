@@ -5,7 +5,7 @@ import type { LspCapabilities, LspServerState } from "../../src/lsp/types.ts";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async () => ({ ...await vi.importActual<typeof import("node:child_process")>("node:child_process"), spawn }));
-import { LspClientManager } from "../../src/lsp/client-manager.ts";
+import { LspClientManager, buildLspEnvironment } from "../../src/lsp/client-manager.ts";
 
 function child(options: { initialize?: "fail" | "hang"; ignoreTerm?: boolean; hangRequests?: boolean } = {}) {
   const process = Object.assign(new EventEmitter(), {
@@ -39,7 +39,7 @@ function child(options: { initialize?: "fail" | "hang"; ignoreTerm?: boolean; ha
 }
 
 beforeEach(() => { vi.useFakeTimers(); spawn.mockReset(); });
-afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe("LSP process lifecycle failures", () => {
   it("clears a spawn error and ignores the failed child's late output after recovery", async () => {
@@ -261,5 +261,44 @@ describe("diagnostic availability", () => {
     expect(manager.getAllDiagnostics().size).toBe(0);
     expect(state.documentVersions!.has(uri)).toBe(false);
     expect(state.closedDocuments.has(uri)).toBe(true);
+  });
+});
+
+
+describe("LSP subprocess environment", () => {
+  it("forwards only the allowlisted environment and drops secret sentinels", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "sentinel-openai-secret");
+    vi.stubEnv("GITHUB_TOKEN", "sentinel-github-token");
+    vi.stubEnv("LANG", "C");
+    spawn.mockImplementation(() => child());
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    try {
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const options = spawn.mock.calls[0]![2] as { env?: NodeJS.ProcessEnv };
+      const env = options.env!;
+      expect(env.OPENAI_API_KEY).toBeUndefined();
+      expect(env.GITHUB_TOKEN).toBeUndefined();
+      expect(Object.values(env)).not.toContain("sentinel-openai-secret");
+      expect(Object.values(env)).not.toContain("sentinel-github-token");
+      expect(env.PATH).toBe(process.env.PATH);
+      expect(env.LANG).toBe("C");
+      if (process.env.HOME !== undefined) expect(env.HOME).toBe(process.env.HOME);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("keeps documented toolchain variables but never arbitrary secrets", () => {
+    const env = buildLspEnvironment({
+      PATH: "/bin",
+      HOME: "/home/user",
+      LANG: "en_US.UTF-8",
+      JAVA_HOME: "/opt/jdk",
+      OPENAI_API_KEY: "secret",
+      NPM_TOKEN: "secret",
+      AWS_SECRET_ACCESS_KEY: "secret",
+    });
+    expect(env).toEqual({ PATH: "/bin", HOME: "/home/user", LANG: "en_US.UTF-8", JAVA_HOME: "/opt/jdk" });
   });
 });

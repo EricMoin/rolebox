@@ -17,6 +17,7 @@
 import { z } from "zod";
 import type { CanonicalToolDef } from "../platform/ports/tool-factory.ts";
 import { browseErrorResult, browseResult } from "./results.ts";
+import { validateCdpUrl } from "./cdp.ts";
 import type { NavigationResult, TabInfo } from "./types.ts";
 import type { BrowseSessionInfo } from "./session.ts";
 import {
@@ -68,7 +69,8 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
       "The page defaults to the session's active page, initially main. " +
       "A missing page is created, an existing page is reused, and navigation only happens when url is given. " +
       "browser defaults to chromium, headless to true, wait_until to domcontentloaded and viewport to 1440x900; " +
-      "browser, headless, cdp_url and viewport only apply before this session's browser has launched, so close the session first to change them. " +
+      "browser, headless, cdp_url, allow_remote and viewport only apply before this session's browser has launched, so close the session first to change them. " +
+      "cdp_url only accepts ws, wss, http or https endpoints; it must be loopback unless allow_remote is true. " +
       "Call browse_snapshot after open to read the page and get element refs. " +
       "The local browser can reach localhost development servers.",
     args: {
@@ -96,7 +98,12 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
         .min(1)
         .max(500)
         .optional()
-        .describe("Attach to a Chromium already listening on this CDP endpoint instead of launching (chromium only)"),
+        .describe("Attach to a Chromium already listening on this CDP endpoint instead of launching (chromium only; ws/wss/http(s), loopback only unless allow_remote)"),
+      allow_remote: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Allow cdp_url to attach to a non-loopback host (default false — loopback only)"),
       viewport: z
         .object({
           width: z.number().int().min(1).max(10_000).describe("Viewport width in CSS pixels"),
@@ -120,6 +127,7 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
       if (args.cdp_url !== undefined && args.browser !== "chromium") {
         throw invalidArgumentsError("browse_open", "cdp_url is only supported with browser=chromium");
       }
+      const cdpUrl = args.cdp_url === undefined ? undefined : validateCdpUrl(args.cdp_url, args.allow_remote === true);
       const state = { page: pageName ?? null, url: "", title: "" };
       try {
         const current = await abortable(context.abort, manager.info(session, context.abort));
@@ -131,7 +139,8 @@ export function createBrowseOpenTool(runtime: BrowseRuntime): CanonicalToolDef {
           engine: args.browser,
           headless: args.headless,
           viewport: args.viewport ?? BROWSE_DEFAULT_VIEWPORT,
-          ...(args.cdp_url === undefined ? {} : { cdpUrl: args.cdp_url }),
+          ...(cdpUrl === undefined ? {} : { cdpUrl }),
+          allowRemote: args.allow_remote === true,
           ...(args.timeout_ms === undefined ? {} : { timeoutMs: args.timeout_ms }),
         };
         let info: BrowseSessionInfo;

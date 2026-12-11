@@ -209,3 +209,49 @@ describe("autoDetectServers", () => {
     expect(Array.isArray(result)).toBe(true);
   });
 });
+
+
+describe("autoDetectServers project gating", () => {
+  const roots: string[] = [];
+  const temporary = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    roots.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("does not report a language whose executable exists without its project marker", () => {
+    const emptyProject = temporary("rolebox-lsp-empty-");
+    const bin = temporary("rolebox-lsp-bin-");
+    const home = temporary("rolebox-lsp-home-");
+    const suffix = process.platform === "win32" ? ".CMD" : "";
+    writeFileSync(join(bin, "gopls" + suffix), "", { mode: 0o755 });
+    vi.stubEnv("PATH", bin);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("PATHEXT", ".CMD");
+
+    expect(autoDetectServers(emptyProject)).not.toContain("go");
+
+    writeFileSync(join(emptyProject, "go.mod"), "module example.com/empty\n");
+    expect(autoDetectServers(emptyProject)).toContain("go");
+  });
+
+  it("still detects filePatterns-free shell servers with only an executable", () => {
+    const emptyProject = temporary("rolebox-lsp-empty-");
+    const bin = temporary("rolebox-lsp-bin-");
+    const home = temporary("rolebox-lsp-home-");
+    const suffix = process.platform === "win32" ? ".CMD" : "";
+    writeFileSync(join(bin, "bash-language-server" + suffix), "", { mode: 0o755 });
+    vi.stubEnv("PATH", bin);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("PATHEXT", ".CMD");
+
+    expect(autoDetectServers(emptyProject)).toContain("bash");
+  });
+});

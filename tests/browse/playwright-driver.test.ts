@@ -345,6 +345,35 @@ describe("launchPlaywrightDriver", () => {
       expect(connected).toBe(false);
     }
   });
+
+  it("refuses non-loopback and non-ws/http CDP endpoints before connecting", async () => {
+    const harness = fakeBrowser();
+    let connectUrl: string | undefined;
+    attachImpl = (url) => {
+      connectUrl = url;
+      return harness.browser;
+    };
+    for (const [options, expectedCode] of [
+      [{ cdpUrl: "http://example.com:9222" }, "invalid_arguments"],
+      [{ cdpUrl: "file:///tmp/devtools", allowRemote: true }, "invalid_arguments"],
+    ] as const) {
+      try {
+        await launchPlaywrightDriver(options);
+        throw new Error("expected the attach to be refused");
+      } catch (error) {
+        expect((error as BrowseError).code).toBe(expectedCode);
+      }
+    }
+    expect(connectUrl).toBeUndefined();
+
+    const driver = await launchPlaywrightDriver({
+      cdpUrl: "ws://10.0.0.5:9222/devtools/browser/abc",
+      allowRemote: true,
+    });
+    expect(connectUrl).toBe("ws://10.0.0.5:9222/devtools/browser/abc");
+    expect(driver.owned).toBe(false);
+    await driver.close();
+  });
 });
 
 describe("playwrightDriverFactory.status", () => {

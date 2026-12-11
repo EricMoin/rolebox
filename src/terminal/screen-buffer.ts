@@ -31,6 +31,24 @@ export interface ScreenOptions {
   respond?: (data: string) => void;
 }
 
+/** Hard upper bounds for model-requested terminal geometry. */
+export const MAX_TERMINAL_COLS = 1000;
+export const MAX_TERMINAL_ROWS = 500;
+/** Hard cap on rendered screen cells (cols * rows) to bound emulator allocations. */
+export const MAX_SCREEN_CELLS = 100_000;
+
+/** Clamp requested dimensions to sane bounds and the screen-cell budget. */
+export function clampTerminalSize(cols: number, rows: number): { cols: number; rows: number } {
+  const safeCols = Number.isFinite(cols) ? Math.floor(cols) : 80;
+  const safeRows = Number.isFinite(rows) ? Math.floor(rows) : 24;
+  const boundedCols = Math.min(MAX_TERMINAL_COLS, Math.max(2, safeCols));
+  let boundedRows = Math.min(MAX_TERMINAL_ROWS, Math.max(1, safeRows));
+  if (boundedCols * boundedRows > MAX_SCREEN_CELLS) {
+    boundedRows = Math.max(1, Math.floor(MAX_SCREEN_CELLS / boundedCols));
+  }
+  return { cols: boundedCols, rows: boundedRows };
+}
+
 type ParserState = "ground" | "esc" | "csi" | "osc" | "str" | "charset";
 
 /** Approximate wcwidth: 2 for common East-Asian wide ranges, 0 for combining. */
@@ -125,8 +143,9 @@ export class TerminalScreen {
   private strEsc = false; // saw ESC inside an OSC/DCS/… string (awaiting ST's `\`)
 
   constructor(opts: ScreenOptions) {
-    this.cols = Math.max(2, opts.cols);
-    this.rows = Math.max(1, opts.rows);
+    const size = clampTerminalSize(opts.cols, opts.rows);
+    this.cols = size.cols;
+    this.rows = size.rows;
     this.scrollBottom = this.rows - 1;
     this.respond = opts.respond ?? null;
     this.lines = [];
@@ -155,8 +174,9 @@ export class TerminalScreen {
   }
 
   resize(cols: number, rows: number): void {
-    cols = Math.max(2, cols);
-    rows = Math.max(1, rows);
+    const size = clampTerminalSize(cols, rows);
+    cols = size.cols;
+    rows = size.rows;
     for (const target of [this.lines, this.altSaved?.lines]) {
       if (!target) continue;
       for (const line of target) {

@@ -12,9 +12,15 @@ import {
   openOrReuseSession,
   openSession,
   readSession,
+  resizeSession,
   writeSession,
   type OpenOptions,
 } from "../../src/terminal/session-registry.ts";
+import {
+  MAX_SCREEN_CELLS,
+  MAX_TERMINAL_COLS,
+  MAX_TERMINAL_ROWS,
+} from "../../src/terminal/screen-buffer.ts";
 
 const echo: OpenOptions = {
   command: process.execPath,
@@ -249,5 +255,57 @@ describe("named terminal sessions", () => {
     expect(first.id).not.toBe(second.id);
     expect(new Set([first.id, second.id]).size).toBe(2);
     expect(listSessions("owner").map((session) => session.id).sort()).toEqual([first.id, second.id].sort());
+  });
+});
+
+
+describe("until regex safety and terminal geometry limits", () => {
+  afterEach(() => __resetForTests());
+
+  it("rejects top-level repeated quantifiers and nested repetition before matching", async () => {
+    const session = await openSession("owner", {
+      command: process.execPath,
+      args: ["-e", 'process.stdout.write("a".repeat(120) + "done\\n"); process.stdin.pipe(process.stdout)'],
+      backend: "pipe",
+    });
+    const ready = await readSession(session, { until: "done", timeoutMs: 2_000 });
+    expect(ready.matched).toBe(true);
+    for (const until of ["a*a*a*b", "a+a+b", ".*foo.*bar", "a{1,2}b+", "(a+)+b", "(a|b)+c"]) {
+      await expect(readSession(session, { until, timeoutMs: 50 })).rejects.toThrow(/Invalid `until` regex/);
+    }
+  });
+
+  it("keeps a single quantifier usable", async () => {
+    const session = await openSession("owner", echo);
+    await readSession(session, { until: "ready", timeoutMs: 2_000 });
+    writeSession(session, "ready\n");
+    const read = await readSession(session, { until: "(?:ready)+", timeoutMs: 2_000 });
+    expect(read.matched).toBe(true);
+    const lazyOptional = await readSession(session, { until: "ready??", fromStart: true, timeoutMs: 2_000 });
+    expect(lazyOptional.matched).toBe(true);
+  });
+
+  it("matches until patterns only against the bounded tail window", async () => {
+    const session = await openSession("owner", {
+      command: process.execPath,
+      args: ["-e", 'process.stdout.write("NEAR" + "x".repeat(8500) + "TAIL\\n"); process.stdin.pipe(process.stdin)'],
+      backend: "pipe",
+    });
+    const tail = await readSession(session, { until: "TAIL", fromStart: true, timeoutMs: 2_000 });
+    expect(tail.matched).toBe(true);
+    const outside = await readSession(session, { until: "NEAR", fromStart: true, timeoutMs: 10 });
+    expect(outside).toMatchObject({ matched: false, timedOut: true });
+  });
+
+  it("clamps requested terminal sizes to the dimension and cell budgets", async () => {
+    const created = await openSession("owner", { ...echo, cols: 1_200, rows: 600 });
+    expect(created.cols).toBeLessThanOrEqual(MAX_TERMINAL_COLS);
+    expect(created.rows).toBeLessThanOrEqual(MAX_TERMINAL_ROWS);
+    expect(created.cols * created.rows).toBeLessThanOrEqual(MAX_SCREEN_CELLS);
+
+    resizeSession(created, 1_500, 600);
+    expect(created.cols).toBe(MAX_TERMINAL_COLS);
+    expect(created.rows).toBeLessThanOrEqual(MAX_TERMINAL_ROWS);
+    expect(created.cols * created.rows).toBeLessThanOrEqual(MAX_SCREEN_CELLS);
   });
 });

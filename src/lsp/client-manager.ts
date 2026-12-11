@@ -14,6 +14,38 @@ const SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_RESTART_ATTEMPTS = 3;
 const DIAGNOSTIC_RETRY_MS = 30_000;
 
+/**
+ * Environment names passed through to language-server subprocesses.
+ *
+ * Language servers are third-party executables auto-detected from PATH, so the
+ * host environment is not inherited wholesale (API keys, provider tokens and CI
+ * credentials must not leak). Only runtime basics (PATH/HOME/locale/temp and
+ * Windows equivalents) plus documented, non-secret language-toolchain variables
+ * are forwarded.
+ */
+export const LSP_ENV_ALLOWLIST: readonly string[] = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+  "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "TZ",
+  "SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT",
+  "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+  "JAVA_HOME", "JDK_HOME",
+  "GOROOT", "GOPATH", "GOMODCACHE", "GOCACHE", "GOFLAGS", "GOTOOLCHAIN",
+  "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "RUSTFLAGS",
+  "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "PYTHONPATH",
+  "NODE_PATH", "NODE_ENV",
+  "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+];
+
+/** Build the allowlisted environment for a language-server child process. */
+export function buildLspEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of LSP_ENV_ALLOWLIST) {
+    const value = source[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return env;
+}
+
 let clientVersion: string | undefined;
 /** Package version advertised to language servers (read once). */
 function lspClientVersion(): string {
@@ -128,7 +160,7 @@ export class LspClientManager {
     const child = spawn(config.command, config.args ?? [], {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: this.directory,
-      env: { ...process.env },
+      env: buildLspEnvironment(),
     });
 
     const state: LspServerState = {

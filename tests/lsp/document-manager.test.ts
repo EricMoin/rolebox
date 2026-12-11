@@ -230,3 +230,58 @@ describe("close / closeAll", () => {
     expect(client.notify).not.toHaveBeenCalled();
   });
 });
+
+
+describe("bounded document retention", () => {
+  let tmpDir: string;
+  let client: LspClientManager;
+
+  beforeEach(() => {
+    tmpDir = mkdtempSync(join(tmpdir(), "lsp-doc-bounded-"));
+    client = createMockClient();
+  });
+
+  afterEach(() => {
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("evicts the least-recently-used document past the count budget and closes it", async () => {
+    const mgr = new LspDocumentManager({ maxDocuments: 3, maxTotalBytes: 1024 });
+    const uris: string[] = [];
+    for (let index = 0; index < 4; index++) {
+      const filePath = join(tmpDir, `file-${index}.ts`);
+      writeFileSync(filePath, `content-${index}`, "utf-8");
+      await mgr.sync(filePath, client, "typescript");
+      uris.push(mgr.getUri(filePath));
+    }
+    expect(mgr.openDocuments.size).toBe(3);
+    expect(mgr.isOpen(uris[0]!)).toBe(false);
+    expect(mgr.isOpen(uris[3]!)).toBe(true);
+    expect(client.notify).toHaveBeenCalledWith("textDocument/didClose", { textDocument: { uri: uris[0] } });
+    expect(client.forgetDocument).toHaveBeenCalledWith(uris[0]);
+  });
+
+  it("enforces the byte budget and refreshes LRU order on unchanged sync", async () => {
+    const mgr = new LspDocumentManager({ maxDocuments: 10, maxTotalBytes: 20 });
+    const files = ["x", "y", "z", "w"].map((name) => {
+      const filePath = join(tmpDir, `${name}.ts`);
+      writeFileSync(filePath, name.repeat(8), "utf-8");
+      return filePath;
+    });
+    const [x, y, z, w] = files as [string, string, string, string];
+    await mgr.sync(x, client, "typescript");
+    await mgr.sync(y, client, "typescript");
+    await mgr.sync(z, client, "typescript");
+    expect(mgr.isOpen(mgr.getUri(x))).toBe(false);
+    expect(mgr.isOpen(mgr.getUri(y))).toBe(true);
+    expect(mgr.isOpen(mgr.getUri(z))).toBe(true);
+    // Touch y (unchanged content) so z becomes the least-recently-used document.
+    await mgr.sync(y, client, "typescript");
+    await mgr.sync(w, client, "typescript");
+    expect(mgr.isOpen(mgr.getUri(z))).toBe(false);
+    expect(mgr.isOpen(mgr.getUri(y))).toBe(true);
+    expect(mgr.isOpen(mgr.getUri(w))).toBe(true);
+    const total = [...mgr.openDocuments.values()].reduce((sum, doc) => sum + Buffer.byteLength(doc.content, "utf8"), 0);
+    expect(total).toBeLessThanOrEqual(20);
+  });
+});

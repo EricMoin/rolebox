@@ -307,3 +307,34 @@ describe("browse_wait", () => {
     expectFailure(three, "invalid_arguments");
   });
 });
+
+
+describe("browse_open CDP endpoint gate", () => {
+  it("rejects remote and non-ws/http cdp_url endpoints unless opted in", async () => {
+    const harness = makeHarness();
+    const remote = await harness.call("browse_open", { cdp_url: "http://example.com:9222" });
+    expectFailure(remote, "invalid_arguments");
+    expect(remote.output).toContain("not loopback");
+    expect(harness.factory.launchCount).toBe(0);
+
+    const scheme = await harness.call("browse_open", { cdp_url: "file:///tmp/devtools", allow_remote: true });
+    expectFailure(scheme, "invalid_arguments");
+    expect(scheme.output).toContain("file:");
+    expect(harness.factory.launchCount).toBe(0);
+
+    const loopback = await harness.call("browse_open", { cdp_url: "ws://127.0.0.1:9222/devtools/browser/abc" });
+    expect(loopback.metadata?.error).toBeUndefined();
+    expect(harness.factory.launchCount).toBe(1);
+    expect(harness.factory.launchOptions[0].cdpUrl).toBe("ws://127.0.0.1:9222/devtools/browser/abc");
+    expect(harness.factory.launchOptions[0].allowRemote).toBe(false);
+
+    const remoteHarness = makeHarness();
+    const allowed = await remoteHarness.call("browse_open", {
+      cdp_url: "https://10.0.0.5:9222",
+      allow_remote: true,
+    });
+    expect(allowed.metadata?.error).toBeUndefined();
+    expect(remoteHarness.factory.launchOptions[0].cdpUrl).toBe("https://10.0.0.5:9222");
+    expect(remoteHarness.factory.launchOptions[0].allowRemote).toBe(true);
+  });
+});

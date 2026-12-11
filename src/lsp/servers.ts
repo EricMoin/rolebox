@@ -199,6 +199,7 @@ export function autoDetectServers(directory: string): string[] {
         }
         if (projectFound) break;
       }
+      if (!projectFound) continue;
 
       if (!detected.includes(langId)) {
         detected.push(langId);
