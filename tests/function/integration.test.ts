@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { FunctionSessionState } from "../../src/function/session-state.js";
 import { parseFunctionActivation } from "../../src/function/parser.js";
 import { buildFunctionBlock } from "../../src/prompt/builder.js";
@@ -7,6 +7,10 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveFunctions } from "../../src/function/file-resolver.js";
+import { handleSystemTransform } from "../../src/hooks/system-transform.ts";
+import { HookState } from "../../src/hooks/state.ts";
+import { CustomHookRegistry } from "../../src/hooks/custom/registry.ts";
+import type { HookDeps } from "../../src/hooks/deps.ts";
 
 let tmpRoots: string[] = [];
 let state: FunctionSessionState;
@@ -128,11 +132,29 @@ describe("Function Integration — Full Pipeline", () => {
     expect(activeNames.size).toBe(0);
   });
 
-  it("undefined sessionID in system.transform does nothing", () => {
-    const sessionID = undefined as unknown as string;
-    if (!sessionID) {
-      expect(true).toBe(true);
-    }
+  it("undefined sessionID in system.transform does nothing", async () => {
+    const state = new HookState();
+    const output = { system: ["host prompt"] };
+    const customHooks = new CustomHookRegistry();
+    const runHooks = vi.spyOn(customHooks, "runHooks");
+    const messages = vi.fn(async () => []);
+    const deps = {
+      session: { messages },
+      roleFunctionsMap: new Map([["reviewer", roleFunctions]]),
+      roleMap: new Map(),
+      dir: "/tmp/rolebox-test-no-session",
+      dispatchManager: {},
+      loopManager: {},
+      customHooks,
+    } as unknown as HookDeps;
+
+    await handleSystemTransform({ sessionID: undefined, agent: "reviewer" }, output, state, deps);
+
+    expect(output.system).toEqual(["host prompt"]);
+    expect(runHooks).not.toHaveBeenCalled();
+    expect(messages).not.toHaveBeenCalled();
+    expect(state.pendingCorrections.size).toBe(0);
+    expect(state.sessionAgentRegistry.size).toBe(0);
   });
 
   it("integrates: resolve then parse then activate then inject", async () => {

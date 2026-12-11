@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { ResolvedRole } from "../../src/types.ts";
 import { ReferenceScope, FunctionSource } from "../../src/constants.ts";
 import { createAssetValidateTool } from "../../src/asset/asset-validate.ts";
+import { renderIssues, type ValidationIssue } from "../../src/asset/issue-renderer.ts";
 import { makeToolContext } from "./helpers.ts";
 
 function makeMinimalRole(overrides: Record<string, any> = {}): ResolvedRole {
@@ -321,12 +322,30 @@ describe("asset-validate — empty / edge cases", () => {
   });
 
   it("keeps a single production validation implementation and renderer", async () => {
-    const { existsSync, readFileSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const assetDir = join(import.meta.dirname, "..", "..", "src", "asset");
+    const { existsSync } = await import("node:fs");
+    const { join, resolve } = await import("node:path");
+    const assetDir = resolve(import.meta.dirname, "..", "..", "src", "asset");
     expect(existsSync(join(assetDir, "asset-validators.ts"))).toBe(false);
-    const source = readFileSync(join(assetDir, "asset-validate.ts"), "utf-8");
-    expect(source).toContain('from "./issue-renderer.ts"');
-    expect(source).not.toContain("asset-validators");
+    const missingPath = join(assetDir, "does-not-exist.md");
+    const role = makeMinimalRole({
+      functions: [buildFn("bad-fn", {
+        requires: ["missing-dep"],
+        transitions: [{ when: "missing_condition()" }],
+      })],
+      references: [{
+        name: "missing-ref",
+        filePath: missingPath,
+        description: "missing reference",
+        scope: ReferenceScope.Role,
+        relativePath: "references/does-not-exist.md",
+      }],
+    });
+    const result = await createAssetValidateTool([role]).execute({}, makeToolContext()) as string;
+    const expectedIssues: ValidationIssue[] = [
+      { asset: "test-role/bad-fn", type: "function", issue: "requires nonexistent function: missing-dep", severity: "error" },
+      { asset: "test-role/missing-ref", type: "reference", issue: `file not found: ${missingPath}`, severity: "error" },
+      { asset: "test-role/bad-fn", type: "function", issue: "unknown condition: missing_condition", severity: "warning" },
+    ];
+    expect(result).toBe(renderIssues(expectedIssues));
   });
 });

@@ -166,11 +166,7 @@ describe("HealthMonitorService", () => {
     core.registerService(monitor);
     await core.init(makeContext(core));
 
-    // Give the timer a chance to fire at least once
-    await new Promise((r) => setTimeout(r, 250));
-
-    // health() should have been called at least once by checkAll
-    expect(healthCallCount).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => healthCallCount, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     await core.dispose();
   });
@@ -179,15 +175,22 @@ describe("HealthMonitorService", () => {
     const core = new PluginCore();
     const monitor = new HealthMonitorService();
     const noHealthSvc = makeService("no-health-svc");
+    const sentinelHealth = vi.fn(() => ({ status: "healthy" as const }));
+    const sentinelSvc = makeService("sentinel-svc", [], sentinelHealth);
     core.registerService(noHealthSvc);
+    core.registerService(sentinelSvc);
     core.registerService(monitor);
+    const noHealthInit = noHealthSvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+    const getSupervisor = vi.spyOn(core, "getSupervisor");
     await core.init(makeContext(core));
+    const startupInitCalls = noHealthInit.mock.calls.length;
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 150));
+    await expect.poll(() => sentinelHealth.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
-    // If checkAll doesn't throw, this passes
-    expect(true).toBe(true);
+    expect(noHealthInit.mock.calls.length).toBe(startupInitCalls);
+    expect(noHealthSvc.dispose).not.toHaveBeenCalled();
+    expect(getSupervisor).not.toHaveBeenCalled();
+    expect(monitor.health!().status).toBe("healthy");
 
     await core.dispose();
   });
@@ -195,13 +198,21 @@ describe("HealthMonitorService", () => {
   it("skips self during health check to avoid recursive restart", async () => {
     const core = new PluginCore();
     const monitor = new HealthMonitorService();
+    const sentinelHealth = vi.fn(() => ({ status: "healthy" as const }));
+    const sentinelSvc = makeService("sentinel-svc", [], sentinelHealth);
+    // Monitor is registered before the sentinel so the sentinel being checked
+    // proves the monitor's own entry was already visited (and skipped).
     core.registerService(monitor);
+    core.registerService(sentinelSvc);
     await core.init(makeContext(core));
+    expect(monitor.health!().status).toBe("healthy");
+    const selfHealth = vi.spyOn(monitor, "health");
+    const restartService = vi.spyOn(core, "restartService");
 
-    // Monitor's own health() should not trigger a restart of itself
-    await new Promise((r) => setTimeout(r, 150));
+    await expect.poll(() => sentinelHealth.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
-    expect(true).toBe(true);
+    expect(selfHealth).not.toHaveBeenCalled();
+    expect(restartService).not.toHaveBeenCalled();
     await core.dispose();
   });
 
@@ -217,15 +228,14 @@ describe("HealthMonitorService", () => {
     await core.init(makeContext(core));
 
     // Clear init call counts from the init phase
-    (unhealthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+    const init = unhealthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+    init.mockClear();
     (unhealthySvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire and restart the unhealthy service
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => init.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // The service should have been disposed and re-initialized
     expect(unhealthySvc.dispose).toHaveBeenCalled();
-    expect(unhealthySvc.init).toHaveBeenCalled();
 
     await core.dispose();
   });
@@ -233,22 +243,23 @@ describe("HealthMonitorService", () => {
   it("does not restart healthy services", async () => {
     const core = new PluginCore();
     const monitor = new HealthMonitorService();
-    const healthySvc = makeService("healthy-svc", [], () => ({ status: "healthy" as const }));
+    const health = vi.fn(() => ({ status: "healthy" as const }));
+    const healthySvc = makeService("healthy-svc", [], health);
 
     core.registerService(healthySvc);
     core.registerService(monitor);
     await core.init(makeContext(core));
 
     // Clear init call counts
-    (healthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+    const init = healthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+    init.mockClear();
     (healthySvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => health.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // Healthy service should NOT have been restarted
     expect(healthySvc.dispose).not.toHaveBeenCalled();
-    expect(healthySvc.init).not.toHaveBeenCalled();
+    expect(init).not.toHaveBeenCalled();
 
     await core.dispose();
   });
@@ -256,22 +267,23 @@ describe("HealthMonitorService", () => {
   it("does not restart degraded services (only unhealthy)", async () => {
     const core = new PluginCore();
     const monitor = new HealthMonitorService();
-    const degradedSvc = makeService("degraded-svc", [], () => ({ status: "degraded" as const, detail: "running low on memory" }));
+    const health = vi.fn(() => ({ status: "degraded" as const, detail: "running low on memory" }));
+    const degradedSvc = makeService("degraded-svc", [], health);
 
     core.registerService(degradedSvc);
     core.registerService(monitor);
     await core.init(makeContext(core));
 
     // Clear init call counts
-    (degradedSvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+    const init = degradedSvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+    init.mockClear();
     (degradedSvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => health.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // Degraded service should NOT have been restarted
     expect(degradedSvc.dispose).not.toHaveBeenCalled();
-    expect(degradedSvc.init).not.toHaveBeenCalled();
+    expect(init).not.toHaveBeenCalled();
 
     await core.dispose();
   });
@@ -288,15 +300,14 @@ describe("HealthMonitorService", () => {
     await core.init(makeContext(core));
 
     // Clear init call counts
-    (throwingSvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+    const init = throwingSvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>;
+    init.mockClear();
     (throwingSvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire - throwing should not crash the monitor
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => init.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // The service should have been restarted since throwing is treated as unhealthy
     expect(throwingSvc.dispose).toHaveBeenCalled();
-    expect(throwingSvc.init).toHaveBeenCalled();
 
     await core.dispose();
   });
@@ -334,8 +345,7 @@ describe("HealthMonitorService", () => {
     (unhealthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
     (unhealthySvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => mockTryRestart.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // Supervisor was consulted
     expect(mockTryRestart).toHaveBeenCalledWith("unhealthy-svc");
@@ -384,11 +394,9 @@ describe("HealthMonitorService", () => {
     core.registerService(monitor);
     await core.init(makeContext(core));
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => degradedEvents.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     expect(mockTryRestart).toHaveBeenCalledWith("unhealthy-svc");
-    expect(degradedEvents.length).toBeGreaterThanOrEqual(1);
     const ev = degradedEvents[0];
     expect(ev.name).toBe("unhealthy-svc");
     expect(ev.diagnostics).toBe("crashed");
@@ -433,8 +441,7 @@ describe("HealthMonitorService", () => {
     (unhealthySvc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
     (unhealthySvc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-    // Give the timer a chance to fire
-    await new Promise((r) => setTimeout(r, 250));
+    await expect.poll(() => mockTryRestart.mock.calls.length, { timeout: 2_000, interval: 10 }).toBeGreaterThanOrEqual(1);
 
     // The supervisor throw should not crash the monitor -
     // healthy service continues to be checked, and supervisor was consulted

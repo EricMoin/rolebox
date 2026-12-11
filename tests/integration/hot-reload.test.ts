@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 /**
  * Integration tests for HotReloadService — real file-system reload cascade.
  *
@@ -15,11 +14,6 @@ import {
   MINIMAL_PRIMARY_ID,
   type TestContext,
 } from "./helpers.ts";
-
-// ── Constants ───────────────────────────────────────────────────────────────
-
-/** Wait time for service restart to settle after tool-triggered reload. */
-const RELOAD_SETTLE_MS = 500;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -66,11 +60,15 @@ describe("HotReloadService cascade", () => {
 
       const result = await triggerReload(ctx.hooks);
       expect(result).toContain("completed");
-      await sleep(RELOAD_SETTLE_MS);
 
+      // The reload tool resolves after the service cascade commits; poll the
+      // externally rebuilt config as an observable barrier instead of sleeping.
+      await expect.poll(async () => {
+        const cfg = await buildAgentConfig(ctx.hooks);
+        return cfg.agent?.[MINIMAL_PRIMARY_ID]?.mode;
+      }, { timeout: 5_000, interval: 20 }).toBe("primary");
       const afterCfg = await buildAgentConfig(ctx.hooks);
       const agent = expectPrimaryAgent(afterCfg, MINIMAL_PRIMARY_ID);
-      expect(agent.mode).toBe("primary");
       expect(agent.description).toBe("Primary test role for integration tests");
     } finally {
       ctx.cleanup();
@@ -97,12 +95,13 @@ describe("HotReloadService cascade", () => {
       // Trigger reload via tool
       const result = await triggerReload(ctx.hooks);
       expect(result).toContain("completed");
-      await sleep(RELOAD_SETTLE_MS);
 
-      // Verify updated description
-      const updatedCfg = await buildAgentConfig(ctx.hooks);
-      const agent = expectPrimaryAgent(updatedCfg, MINIMAL_PRIMARY_ID);
-      expect(agent.description).toBe("RELOADED-DESC");
+      // Verify updated description through the real config handler; poll the
+      // observable state rather than waiting on a fixed wall-clock delay.
+      await expect.poll(async () => {
+        const cfg = await buildAgentConfig(ctx.hooks);
+        return cfg.agent?.[MINIMAL_PRIMARY_ID]?.description;
+      }, { timeout: 5_000, interval: 20 }).toBe("RELOADED-DESC");
     } finally {
       ctx.cleanup();
     }
