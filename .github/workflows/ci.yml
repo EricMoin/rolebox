@@ -25,6 +25,8 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - run: npm ci
+      - name: Graph dependency guard
+        run: npm run check:graph-deps
       - name: Windows process lifecycle acceptance
         if: matrix.os == 'windows-latest'
         run: npm test -- tests/platform/adapters/pi/session/worker-sandbox.test.ts
@@ -102,4 +104,8 @@ jobs:
           }
           EOF
           sudo apparmor_parser -r "$RUNNER_TEMP/rolebox-playwright.apparmor"
+      - name: Browser layout tests
+        env:
+          ROLEBOX_DSH_WEB_LAYOUT_LIVE: "1"
+        run: npm test -- tests/platform/adapters/dsh/web/ui/
       - run: npm run test:browse:e2e

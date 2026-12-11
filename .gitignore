@@ -13,3 +13,11 @@ dist/
 
 # Local mirror used while editing a sibling role registry
 /vendor/
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*.swo
+*~

@@ -80,8 +80,9 @@
     "test:codex:wake": "node --import tsx scripts/test-codex-wake.ts",
     "test:codex:launcher": "node --import tsx scripts/test-codex-desktop-launcher.ts",
     "check:hosts": "node --import tsx scripts/host-versions.ts check",
+    "check:graph-deps": "node --import tsx scripts/check-graph-dependencies.ts",
     "update:hosts": "node --import tsx scripts/host-versions.ts update",
-    "postinstall": "node -e \"try{require('./dist/cli/postinstall.js')}catch(e){}\"",
+    "postinstall": "node -e \"try{require('./dist/cli/postinstall.js')}catch(e){if(process.env.ROLEBOX_DEBUG||process.env.npm_config_loglevel==='verbose'||process.env.npm_config_loglevel==='silly'){try{process.stderr.write('[rolebox] postinstall skipped: '+String(e&&e.message||e).split('\\n').join(' ').slice(0,500)+'\\n')}catch{}}}\"",
     "test:package": "node --import tsx scripts/test-package.ts"
   },
   "keywords": [
@@ -155,7 +156,7 @@
     "node-pty": "^1.0.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.0.2",
+    "@deepseek-ai/cordis": "^4.1.0",
     "@earendil-works/pi-coding-agent": ">=0.86.0",
     "@mozilla/readability": ">=0.5.0",
     "@opencode-ai/plugin": "^1.3.0",

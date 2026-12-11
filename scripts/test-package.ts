@@ -40,6 +40,7 @@ try {
   await mkdir(packedProject);
   await mkdir(consumer);
   await mkdir(join(environment.XDG_CONFIG_HOME!, "opencode"), { recursive: true });
+  await mkdir(environment.DSH_HOME!, { recursive: true });
   for (const path of ["package.json", "README.md", "LICENSE", "dist", "dsh", "examples", "functions", "skills", "scripts/npm-readme.ts"]) {
     await cp(join(repository, path), join(packedProject, path), { recursive: true });
   }
@@ -58,7 +59,17 @@ try {
   assert(!manifest[0]!.files.some(file => file.path.startsWith("dist/entries/codex-desktop-")));
   assert(manifest[0]!.files.some(file => file.path === "skills/rolebox-config/SKILL.md"));
   assert(manifest[0]!.files.some(file => file.path === "skills/rolebox-config/references/roles.md"));
+  assert(manifest[0]!.files.some(file => file.path === "functions/plan.md"));
+  assert(manifest[0]!.files.some(file => file.path === "functions/execute.md"));
+  assert(manifest[0]!.files.some(file => file.path.startsWith("examples/") && file.path !== "examples/.DS_Store"));
   assert(!manifest[0]!.files.some(file => /(?:bun\.lock|bunfig|patch-opentui)/.test(file.path)));
+  const maps = manifest[0]!.files.filter(file => file.path.endsWith(".map"));
+  assert(maps.length > 0, "source maps should be published");
+  assert(!maps.some(file => file.path.endsWith(".d.ts.map")), "declaration maps must not point at unpublished sources");
+  assert(
+    maps.every(file => file.path.endsWith(".js.map") || file.path.endsWith(".jsx.map")),
+    "only JavaScript source maps may be published",
+  );
   const bin = await readFile(join(packedProject, "dist/cli/main.js"), "utf8");
   assert(bin.startsWith("#!/usr/bin/env node\n"));
   await writeFile(join(consumer, "package.json"), JSON.stringify({ private: true, type: "module" }));
@@ -71,6 +82,28 @@ try {
     await readFile(join(consumer, "node_modules/rolebox/skills/rolebox-config/SKILL.md"), "utf8"),
   );
   assert((await readFile(join(installedSkill, "references/roles.md"), "utf8")).length > 0);
+  const installedDshSkill = join(environment.DSH_HOME!, "skills", "rolebox-config");
+  assert.equal(
+    await readFile(join(installedDshSkill, "SKILL.md"), "utf8"),
+    await readFile(join(consumer, "node_modules/rolebox/skills/rolebox-config/SKILL.md"), "utf8"),
+  );
+  assert((await readFile(join(installedDshSkill, "references/configuration.md"), "utf8")).length > 0);
+  for (const file of maps) {
+    const mapPath = file.path;
+    const map = JSON.parse(await readFile(join(consumer, "node_modules/rolebox", mapPath), "utf8")) as {
+      sources?: unknown;
+      sourcesContent?: unknown;
+    };
+    assert(Array.isArray(map.sources) && map.sources.length > 0, `${mapPath} must list sources`);
+    assert(
+      Array.isArray(map.sourcesContent) && map.sourcesContent.length === map.sources.length,
+      `${mapPath} must embed sourcesContent (inlineSources) so the map is self-contained`,
+    );
+    assert(
+      map.sourcesContent.every(content => typeof content === "string" && content.length > 0),
+      `${mapPath} sourcesContent must contain the original source`,
+    );
+  }
   const codexRole = join(environment.CODEX_HOME!, "rolebox", "reviewer");
   await mkdir(codexRole, { recursive: true });
   await writeFile(join(codexRole, "role.yaml"), "name: Reviewer\ndescription: Reviews changes.\nprompt: Review with evidence.\nmodel: native-review-model\n");

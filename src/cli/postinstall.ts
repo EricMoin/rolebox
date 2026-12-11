@@ -14,6 +14,26 @@ const sky400 = (s: string) => `\x1b[38;2;56;189;248m${s}\x1b[39m`;
 const sky500 = (s: string) => `\x1b[38;2;14;165;233m${s}\x1b[39m`;
 const sky600 = (s: string) => `\x1b[38;2;2;132;199m${s}\x1b[39m`;
 
+// ── Non-fatal diagnostic reporting ───────────────────────────────────────────
+
+function diagnosticsEnabled(): boolean {
+  if (process.env["ROLEBOX_DEBUG"]) return true;
+  const level = process.env["npm_config_loglevel"]?.toLowerCase();
+  return level === "verbose" || level === "silly";
+}
+
+/** Report a swallowed install failure on stderr only under debug/verbose mode. */
+function reportDiagnostic(scope: string, error: unknown): void {
+  if (!diagnosticsEnabled()) return;
+  const reason = error instanceof Error ? error.message : String(error);
+  const line = reason.replace(/\s+/g, " ").trim().slice(0, 500);
+  try {
+    process.stderr.write(`[rolebox] ${scope}: ${line}\n`);
+  } catch {
+    // stderr is unavailable; install must still continue quietly.
+  }
+}
+
 // ── ASCII ROLEBOX wordmark (block letters with gradient) ──
 
 const WORDMARK_LINES = [
@@ -87,8 +107,9 @@ export function showWelcome(): void {
       console.log(line);
     }
     console.log(reset());
-  } catch {
-    // Silently swallowed — must NEVER block install or emit errors
+  } catch (error) {
+    // Must NEVER block install or emit errors by default.
+    reportDiagnostic("welcome skipped", error);
   }
 }
 
@@ -98,8 +119,9 @@ export function syncInstalledHarnessSkills(): void {
     try {
       const paths = platform.paths();
       if (existsSync(paths.configDir)) syncBuiltinSkills(paths.skillsDir);
-    } catch {
+    } catch (error) {
       // A host's unavailable home must not prevent installing for other hosts.
+      reportDiagnostic(`skill sync skipped for ${platform.id}`, error);
     }
   }
 }
