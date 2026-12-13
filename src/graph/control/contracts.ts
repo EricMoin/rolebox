@@ -59,20 +59,8 @@ export interface GraphControlRequestBase {
   readonly at: number;
   readonly approvalPolicy?: ApprovalPolicy;
   /**
-   * What a `retry` needs to mint its successor attempt's CREDENTIAL (P3 item 2).
-   *
-   * WHY THE CONTROL PATH NEEDS A HOST CAPABILITY AT ALL. A retry mints a new
-   * attempt, and an attempt is only usable with the bearer credential its worker
-   * will present. This build persists only the credential's DIGEST, so the VALUE
-   * has to be adopted by the host's protected store INSIDE the same transaction
-   * that records the digest — exactly as the run path's own dispatch does — or the
-   * attempt could never be delivered after a restart. A process without a readable
-   * version-3 store refuses the command by name rather than writing an attempt
-   * nobody can settle.
-   *
-   * THE SOURCE IS INJECTABLE for the same reason the run path's is: a test pins
-   * the credential value deterministically, while production uses the platform
-   * CSPRNG. Omitting it is NOT "no credential" — it is the shipped source.
+   * The retry capability for a node-scoped retry; see
+   * {@link GraphControlRetryCapability} for why it is required.
    *
    * REQUIRED by {@link GraphControlNodeRetryRequest}, whose handler refuses a
    * node-scoped retry that cannot adopt a credential
@@ -80,14 +68,10 @@ export interface GraphControlRequestBase {
    */
   readonly retry?: GraphControlRetryCapability;
   /**
-   * What an `approval-request` must carry: the ONLY session that may decide it
-   * and the deadline it expires at (P3 item 3). Required for that command — a
-   * request with no named approver would let the declaring principal's control
-   * authority imply approval authority, and a request with no deadline would be
-   * a pause nothing can end on its own.
+   * The approval specification for a raise; see {@link ApprovalRequestSpec}.
    *
    * REQUIRED by {@link GraphControlApprovalRequestCommand}, whose handler refuses
-   * a raise that lacks either (`approval-request-malformed`). Every other
+   * a raise that lacks either half (`approval-request-malformed`). Every other
    * command's handler never reads it.
    */
   readonly approval?: ApprovalRequestSpec;
@@ -509,12 +493,14 @@ export interface GraphControlAppliedBase {
   /**
    * Every approval request this call EXPIRED. A command issued under the
    * graph's DECLARING authority (a stop, a retry, an `approval-request`) runs
-   * the graph-wide deadline sweep first and then, when it stops the run, the
-   * pending requests of that run. A DECISION command sweeps nothing: it
-   * materializes at most ITS OWN request's expiry, and reports that through
-   * the `approval-expired` refusal instead. Present for EVERY applied command
-   * and empty when nothing was due, so an expiry is never inferred from a
-   * silence: the answer names the rows whose status changed (P3 item 3).
+   * the graph-wide deadline sweep first and then, when it stops the run or
+   * closes it (a run-wide stop, or the old run a run-scoped `retry`
+   * supersedes), the pending requests of that run. A DECISION command sweeps
+   * nothing: it materializes at most ITS OWN request's expiry, and reports
+   * that through the `approval-expired` refusal instead. Present for EVERY
+   * applied command and empty when nothing was due, so an expiry is never
+   * inferred from a silence: the answer names the rows whose status changed
+   * (P3 item 3).
    */
   readonly expiredApprovals: readonly ApprovalRequestRecord[];
 }

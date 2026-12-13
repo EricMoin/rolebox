@@ -104,18 +104,18 @@ export function reduceInTransaction(
     now,
     mintCredential: context.credentialSource,
     progress,
-    // The invocation identity in effect for THIS submission (D9), written
+    // The invocation identity in effect for THIS submission, written
     // onto every attempt this advance arms. Absent records nothing, which is
     // the honest statement for a host that declared no identity.
     ...(dispatchIdentity === undefined ? {} : { dispatchIdentity }),
-    // THE DURABLE FACTS THE INPUT BINDING IS ASSEMBLED FROM (D6), read
+    // THE DURABLE FACTS THE INPUT BINDING IS ASSEMBLED FROM, read
     // through THIS transaction, with the result this very acceptance commits
     // overlaid because no read can see it yet.
     readAcceptedResult: acceptedResultReaderOf(context.graphId, tx, justAccepted),
   });
   const effects = advance.dispatches.map((intent) => ({
     effectId: dispatchEffectIdOf(intent.attemptId),
-    // THE EFFECT IS THE ARMED ATTEMPT'S OWN (P3 item 2). `intent.attemptId` is
+    // THE EFFECT IS THE ARMED ATTEMPT'S OWN. `intent.attemptId` is
     // the attempt this dispatch is FOR, and it is not the submitting attempt:
     // accepting `work#1` in a `work -> review` chain arms `review#2`, so the
     // row must carry `review#2` — the attempt its effect id already names —
@@ -135,7 +135,7 @@ export function reduceInTransaction(
     result: {
       effects: Object.freeze(effects),
       settle: (writeTx) => {
-        // ── The budget moves WITH the settlement (P3 item 3) ─────────────
+        // ── The budget moves WITH the settlement ─────────────────────────
         //
         // THE SETTLED ATTEMPT'S CLAIM IS WITHDRAWN FIRST, in this same
         // transaction, so a node a loop re-arms is not refused headroom by the
@@ -163,8 +163,8 @@ export function reduceInTransaction(
           claimSuccessorDispatches(context, writeTx, settledRunId, advance.dispatches, now);
         }
         writeTx.writeGraphState(stateRecordOf(advance.state, now));
-        // THE ATTEMPT'S DISPATCH IS COMPLETE ONCE ITS OUTCOME IS ACCEPTED
-        // (D8). The transition rides the SAME transaction as the settlement,
+        // THE ATTEMPT'S DISPATCH IS COMPLETE ONCE ITS OUTCOME IS ACCEPTED.
+        // The transition rides the SAME transaction as the settlement,
         // so an effect can never be left unsettled by an attempt the state
         // already records as settled. A missing or already-terminal row is
         // not an error here: a body that predates the effect (or a row a

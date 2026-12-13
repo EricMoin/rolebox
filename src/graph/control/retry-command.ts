@@ -6,7 +6,7 @@ import {
 import { readCredentialIsolationStore } from "../outcome/credential-isolation.ts";
 import { blockingReexecutionEffectsOf, dispatchEffectIdOf, type OutcomeDispatchTarget } from "../outcome/dispatch-effects.ts";
 import { stateRecordOf, type OutcomeGraphState, type OutcomeNodeState } from "../outcome/graph-state.ts";
-import { principalOf, refuse, type ControlCommandContext } from "./command-context.ts";
+import { missingRetryCapabilityRefusal, principalOf, refuse, type ControlCommandContext } from "./command-context.ts";
 import type { GraphControlResult } from "./contracts.ts";
 import { unconfirmedExecutionsOf } from "./reports.ts";
 
@@ -165,16 +165,7 @@ export function applyRetryCommand(ctx: ControlCommandContext<"retry">): GraphCon
       ? undefined
       : readCredentialIsolationStore(capability.credentialIsolation);
   if (credentialStore === undefined) {
-    return refuse(
-      graphId,
-      "credential-isolation-unavailable",
-      "$.retry",
-      "graph-control refused [credential-isolation-unavailable]: a retry mints a NEW " +
-      "attempt, and this process holds no readable version-3 credential-isolation " +
-      "capability to adopt the attempt's credential into the host's protected store — an " +
-      "attempt whose credential the host never held could never be delivered or " +
-      "settled, so nothing was written",
-    );
+    return missingRetryCapabilityRefusal(graphId);
   }
   const planNode = plan.nodes.find((entry) => entry.id === node.nodeId);
   if (planNode === undefined) {
@@ -595,6 +586,22 @@ function orderReexecution(
       decidedBy,
     }),
   );
+  // Closing the run makes every still-pending approval on it unanswerable: a
+  // superseded run can settle nothing, so its pauses expire with it (TC-P2-5).
+  // Requests that already carry a decision are left exactly as they stand.
+  const closedApprovals =
+    tx.approvals === undefined
+      ? Object.freeze([])
+      : tx.approvals.expireRunApprovals(
+        graphId,
+        run.runId,
+        request.at,
+        "the run was closed by the trusted control command " +
+        JSON.stringify("retry") +
+        " (" +
+        request.reason +
+        "), so the approval pause it carried can never be answered",
+      );
   return Object.freeze({
     kind: "applied" as const,
     graphId,
@@ -605,7 +612,9 @@ function orderReexecution(
     decided: Object.freeze([]),
     runControl: runs.readRunControlOf(graphId, run.runId),
     skipped: Object.freeze([]),
-    expiredApprovals: ctx.expiredApprovals,
+    // The graph-wide deadline sweep ran first; the run's own pending pauses
+    // that were still open follow it in the answer.
+    expiredApprovals: Object.freeze([...ctx.expiredApprovals, ...closedApprovals]),
     reexecution: Object.freeze({
       fromRunId: run.runId,
       order,

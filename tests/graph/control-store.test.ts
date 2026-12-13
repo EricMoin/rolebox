@@ -29,7 +29,7 @@ import { join } from "node:path";
 
 import { GraphStore } from "../../src/graph/store/graph-store.ts";
 import type { GraphAcceptanceBatch } from "../../src/graph/store/records.ts";
-import { GraphStoreFormatError } from "../../src/graph/store/errors.ts";
+import { GraphStoreFormatError, GraphStoreWriteError } from "../../src/graph/store/errors.ts";
 import { GRAPH_STORE_TABLES } from "../../src/graph/store/schema.ts";
 import type {
   ControlDecisionRecord,
@@ -151,7 +151,7 @@ describe("graph store — one control decision per attempt", () => {
       // control fact.
       const conflict = store.runs.writeControlDecision({
         decision: decision({ command: "timeout", reason: "and it timed out" }),
-        runControl: runControl({ command: "timeout" }),
+        runControl: runControl({ command: "timeout", reason: "and it timed out" }),
       });
       expect(conflict.kind).toBe("conflict");
       if (conflict.kind !== "conflict") throw new Error("fixture: expected a conflict");
@@ -447,5 +447,70 @@ describe("graph store — control facts are read back by a reopened store", () =
     }
     expect(refusal).toBeInstanceOf(GraphStoreFormatError);
     expect((refusal as GraphStoreFormatError).problem).toBe("older-format");
+  });
+});
+
+describe("graph store — the control write shape is one trusted fact", () => {
+  it("refuses a run-control fact that disagrees with its decision", () => {
+    const dir = makeDir();
+    const store = GraphStore.openFile(dir);
+    try {
+      store.runs.mintRun({ graphId: GRAPH, runId: RUN, startedAt: 9, planRevision: PLAN });
+      const mismatches = [
+        { label: "reason", control: runControl({ reason: "another reason" }) },
+        { label: "decidedAt", control: runControl({ decidedAt: 1_700_000_000_001 }) },
+        {
+          label: "principal",
+          control: runControl({ decidedBy: { sessionId: "session.other", agentId: "agent.declarer" } }),
+        },
+        { label: "agent", control: runControl({ decidedBy: { sessionId: "session.declarer" } }) },
+      ];
+      for (const { label, control } of mismatches) {
+        let caught: unknown;
+        try {
+          store.runs.writeControlDecision({ decision: decision(), runControl: control });
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, label).toBeInstanceOf(GraphStoreWriteError);
+        if (caught instanceof GraphStoreWriteError) {
+          expect(caught.problem, label).toBe("invalid-record");
+        }
+      }
+      expect(store.runs.controlDecisions(GRAPH)).toEqual([]);
+      expect(store.runs.readRunControl(GRAPH)).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("writes and reads the control fact of the named run, not the current run", () => {
+    const dir = makeDir();
+    const store = GraphStore.openFile(dir);
+    try {
+      const first = "control.store@1";
+      const second = "control.store@2";
+      store.runs.mintRun({ graphId: GRAPH, runId: first, startedAt: 9, planRevision: PLAN });
+      const next = store.runs.mintNextRun(
+        { graphId: GRAPH, runId: second, startedAt: 10, planRevision: PLAN },
+        first,
+      );
+      expect(next?.runId).toBe(second);
+      const written = store.runs.writeControlDecision({
+        decision: decision({ runId: first }),
+        runControl: runControl({ runId: first }),
+      });
+      expect(written.kind).toBe("recorded");
+      if (written.kind !== "recorded") return;
+      expect(written.runControl?.runId).toBe(first);
+      expect(written.runControl?.command).toBe("failure");
+      // The decision belongs to the superseded run; the CURRENT run stays
+      // uncontrolled because the read-back is scoped to the written run.
+      expect(store.runs.readRunControl(GRAPH)).toBeUndefined();
+      expect(store.runs.readRunControlOf(GRAPH, first)?.runId).toBe(first);
+      expect(store.runs.readRunControlOf(GRAPH, second)).toBeUndefined();
+    } finally {
+      store.close();
+    }
   });
 });

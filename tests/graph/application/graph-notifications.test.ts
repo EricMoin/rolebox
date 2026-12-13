@@ -1,6 +1,6 @@
 import { spawnProcess } from "../../../scripts/node-process.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GraphApplication } from "../../../src/graph/application/graph-application.ts";
@@ -12,12 +12,13 @@ import type { OutcomeDispatchRequest, OutcomeDispatchEffectKey } from "../../../
 import type { CanonicalToolContext } from "../../../src/platform/types.ts";
 import { naturalDeclaration, POLICY_BODY, POLICY_ID } from "../helpers/host-graph-fixture.ts";
 import { createDatabaseSync } from "../../../src/memory/db-driver.ts";
+import { removeTempTrees } from "../helpers/temp-dirs.ts";
 
 const roots: string[] = [];
 const closers: { close(): void }[] = [];
 afterEach(() => {
   for (const closer of closers.splice(0).reverse()) closer.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeTempTrees(roots);
 });
 
 function fixture(send?: (notification: GraphNotification) => Promise<boolean>) {
@@ -36,8 +37,9 @@ function fixture(send?: (notification: GraphNotification) => Promise<boolean>) {
   observeExecution: () => failure ? { kind: "failed", reason: "Worker failed" } : { kind: "completed" },
   deliver: (request, effect) => { requests.push({ request, effect }); },
   notifications: { clock: () => now, send: send ?? (async notification => {
-    const graph = queryGraphs(storeRoot).graphs[0]!;
-    expect(graph.runs.find(run => run.runId === notification.runId)).toBeDefined();
+    const graph = queryGraphs(storeRoot).graphs.find(entry => entry.graphId === notification.graphId);
+    expect(graph).toBeDefined();
+    expect(graph!.runs.find(run => run.runId === notification.runId)).toBeDefined();
     received.push(notification); return true;
   }) } });
   closers.push(app);
@@ -389,38 +391,40 @@ describe("a body that says complete while nodes are still pending", () => {
 
 
 describe("notification capture work", () => {
-  it("does not scan graph definitions for same-origin, read-only or outbox-only transactions", async () => {
-    const f = fixture(async () => true);
+  it("creates no notification or outbox row for same-origin, read-only or outbox-only transactions", async () => {
+    const f = fixture();
     await f.declare(); await f.app.notifications!.flush();
     const store = GraphStore.openFile(f.storeRoot); closers.push(store);
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition");
-    const inventory = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    try {
-      expect(store.recordInvocationOrigin("flow", { sessionId: "parent", agent: "orchestrator" }, f.clock())).toBe(false);
-      store.transaction(() => store.readGraphState("flow"));
-      store.transaction(() => store.run(`UPDATE ${GRAPH_STORE_TABLES.pendingEffects} SET status = status WHERE kind = 'graph-notification'`));
-      await f.app.notifications!.flush();
-      expect(definitions).not.toHaveBeenCalled();
-      expect(inventory).not.toHaveBeenCalled();
-    } finally { definitions.mockRestore(); inventory.mockRestore(); }
+    const outbox = () => store.all(
+      `SELECT * FROM ${GRAPH_STORE_TABLES.pendingEffects} WHERE kind = 'graph-notification'`,
+    );
+    expect(store.recordInvocationOrigin("flow", { sessionId: "parent", agent: "orchestrator" }, f.clock())).toBe(false);
+    store.transaction(() => store.readGraphState("flow"));
+    store.transaction(() => store.run(`UPDATE ${GRAPH_STORE_TABLES.pendingEffects} SET status = status WHERE kind = 'graph-notification'`));
+    await f.app.notifications!.flush();
+    expect(f.received).toEqual([]);
+    expect(outbox()).toEqual([]);
   });
 
-  it("captures only the graph changed by a local business transaction", async () => {
-    const f = fixture(async () => true);
+  it("notifies only for the graph changed by a local business transaction", async () => {
+    const f = fixture();
     await f.declare();
     await f.call("graph_declare", { declaration: { version: 3, name: "unrelated", nodes: [
       { id: "work", agent: "worker", prompt: "Work", outcomes: [{ id: "done" }] },
     ], edges: [] } });
     await f.app.notifications!.flush();
-    const store = GraphStore.openFile(f.storeRoot); closers.push(store);
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition");
-    const inventory = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    try {
-      store.recordInvocationOrigin("flow", { sessionId: "another-parent", agent: "orchestrator" }, f.clock());
-      await f.app.notifications!.flush();
-      expect(definitions.mock.calls.map(([graphId]) => graphId)).toEqual(["flow", "flow"]);
-      expect(inventory).not.toHaveBeenCalled();
-    } finally { definitions.mockRestore(); inventory.mockRestore(); }
+    const { request, effect } = f.requests[0]!;
+    f.app.host.confirmExecution(effect, { executionId: "worker" });
+    f.app.host.recordExecutionObservation("flow", request.attemptId);
+    await f.app.notifications!.flush();
+    expect(f.received).toHaveLength(1);
+    expect(f.received[0]).toMatchObject({
+      graphId: "flow",
+      kind: "attention",
+      nodeId: "work",
+      attemptId: request.attemptId,
+    });
+    expect(f.received[0]!.reason).toContain("no outcome was settled");
   });
 
   it("commits notification intent with its source and retries capture after rollback", async () => {
@@ -452,38 +456,38 @@ describe("notification capture work", () => {
   });
 
   it("shares scoped changes between notifiers without capturing their outbox writes", async () => {
-    const f = fixture(async () => true);
+    const f = fixture();
     await f.declare();
     f.app.host.confirmExecution(f.requests[0]!.effect, { executionId: "worker" });
-    const second = new GraphNotifications(f.storeRoot, { send: async () => true }); closers.push(second);
+    const secondReceived: GraphNotification[] = [];
+    const second = new GraphNotifications(f.storeRoot, {
+      send: async notification => { secondReceived.push(notification); return true; },
+    });
+    closers.push(second);
     await f.app.notifications!.flush(); await second.flush();
     const store = GraphStore.openFile(f.storeRoot); closers.push(store);
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition");
-    const inventory = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    try {
-      store.rememberExecutionObservation("worker", { kind: "completed", reason: "Finished", observedAt: f.clock() });
-      expect(definitions.mock.calls.map(([id]) => id)).toEqual(["flow", "flow", "flow", "flow"]);
-      definitions.mockClear();
-      await f.app.notifications!.flush(); await second.flush();
-      // Attention delivery checks this graph once more for obsolescence.
-      expect(definitions.mock.calls.map(([id]) => id)).toEqual(["flow"]);
-      expect(inventory).not.toHaveBeenCalled();
-      expect(store.all(`SELECT * FROM ${GRAPH_STORE_TABLES.pendingEffects} WHERE kind = 'graph-notification'`)).toHaveLength(1);
-    } finally { definitions.mockRestore(); inventory.mockRestore(); }
+    store.rememberExecutionObservation("worker", { kind: "completed", reason: "Finished", observedAt: f.clock() });
+    await f.app.notifications!.flush(); await second.flush();
+    const rows = store.all(
+      `SELECT * FROM ${GRAPH_STORE_TABLES.pendingEffects} WHERE kind = 'graph-notification'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.["status"]).toBe("done");
+    expect(f.received.length + secondReceived.length).toBe(1);
+    const delivered = [...f.received, ...secondReceived][0]!;
+    expect(delivered).toMatchObject({ graphId: "flow", kind: "attention" });
   });
 
-  it("captures raw local changes on flush without a full inventory", async () => {
+  it("captures raw local changes on flush", async () => {
     const f = fixture(); await f.declare();
     f.app.host.confirmExecution(f.requests[0]!.effect, { executionId: "worker" });
     await f.app.notifications!.flush();
     const store = GraphStore.openFile(f.storeRoot); closers.push(store);
-    const inventory = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    try {
-      store.run(`INSERT INTO ${GRAPH_STORE_TABLES.executionObservations} VALUES ('worker', 'completed', 'Finished', ?)`, f.clock());
-      await f.app.notifications!.flush();
-      expect(f.received).toHaveLength(1);
-      expect(inventory).not.toHaveBeenCalled();
-    } finally { inventory.mockRestore(); }
+    store.run(`INSERT INTO ${GRAPH_STORE_TABLES.executionObservations} VALUES ('worker', 'completed', 'Finished', ?)`, f.clock());
+    await f.app.notifications!.flush();
+    expect(f.received).toHaveLength(1);
+    expect(f.received[0]).toMatchObject({ graphId: "flow", kind: "attention", nodeId: "work" });
+    expect(f.received[0]!.reason).toContain("no outcome was settled");
   });
 
   it("catches another connection's commit and rescans when a catch-up raced a commit", async () => {
@@ -495,46 +499,38 @@ describe("notification capture work", () => {
     await f.app.notifications!.flush(); f.app.close();
     const path = GraphStore.openFile(f.storeRoot); closers.push(path);
     const external = createDatabaseSync(path.path); closers.push(external);
-    const inventories = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    const read = GraphStore.prototype.readDefinition;
+    // Land a second connection's observation on the next check phase, while
+    // the catch-up scan's own per-graph yield is still in progress.
     let injected = false;
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition").mockImplementation(function (this: GraphStore, id) {
-      if (id === "flow" && !injected) {
+    const externalCommitted = new Promise<void>((resolve) => {
+      setImmediate(() => {
         injected = true;
-        setImmediate(() => external.run(`INSERT INTO ${GRAPH_STORE_TABLES.executionObservations}
-          VALUES ('worker', 'completed', 'Finished', ?)`, f.clock()));
-      }
-      return read.call(this, id);
+        external.run(`INSERT INTO ${GRAPH_STORE_TABLES.executionObservations}
+          VALUES ('worker', 'completed', 'Finished', ?)`, f.clock());
+        resolve();
+      });
     });
     const received: GraphNotification[] = [];
     const reopened = new GraphNotifications(f.storeRoot, { send: async n => { received.push(n); return true; } }); closers.push(reopened);
-    try {
-      await reopened.flush();
-      expect(injected).toBe(true);
-      expect(received).toEqual([]);
-      await reopened.flush();
-      expect(inventories).toHaveBeenCalledTimes(2);
-      expect(received).toHaveLength(1);
-      expect(received[0]).toMatchObject({ graphId: "flow", kind: "attention" });
-      await reopened.flush();
-      expect(inventories).toHaveBeenCalledTimes(2);
-    } finally { inventories.mockRestore(); definitions.mockRestore(); }
+    await reopened.flush();
+    await externalCommitted;
+    expect(injected).toBe(true);
+    expect(received).toEqual([]);
+    await reopened.flush();
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({ graphId: "flow", kind: "attention" });
+    await reopened.flush();
+    expect(received).toHaveLength(1);
   });
 
-  it("retries a pending completion without a database version change or graph scan", async () => {
+  it("retries a pending completion without a database version change", async () => {
     const attempts: GraphNotification[] = [];
     const f = fixture(async n => { attempts.push(n); return attempts.length > 1; });
     await f.declare(); await f.settle(0); await f.settle(1); await f.app.notifications!.flush();
     expect(attempts).toHaveLength(1);
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition");
-    const inventory = vi.spyOn(GraphStore.prototype, "invocationOriginGraphIds");
-    try {
-      f.advance(); await f.app.notifications!.flush();
-      expect(attempts).toHaveLength(2);
-      expect(attempts[1]!.id).toBe(attempts[0]!.id);
-      expect(definitions).not.toHaveBeenCalled();
-      expect(inventory).not.toHaveBeenCalled();
-    } finally { definitions.mockRestore(); inventory.mockRestore(); }
+    f.advance(); await f.app.notifications!.flush();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]!.id).toBe(attempts[0]!.id);
   });
 
   it("lets I/O callbacks run between historical graphs during startup catch-up", async () => {
@@ -546,24 +542,22 @@ describe("notification capture work", () => {
       ], edges: [] } });
     }
     await f.app.notifications!.flush(); f.app.close();
-    const read = GraphStore.prototype.readDefinition;
-    const visits: string[] = [];
-    let previous = "";
-    let callbacks = 0;
-    const definitions = vi.spyOn(GraphStore.prototype, "readDefinition").mockImplementation(function (this: GraphStore, id) {
-      if (id !== previous) {
-        expect(callbacks).toBe(visits.length);
-        visits.push(id); previous = id;
-        setImmediate(() => { callbacks++; });
-      }
-      return read.call(this, id);
-    });
     const reopened = new GraphNotifications(f.storeRoot, { send: async () => true }); closers.push(reopened);
+    // An independent check-phase callback can only run while a scan yields to
+    // the event loop. Across many historical graphs it must run more than once.
+    let immediates = 0;
+    let handle: ReturnType<typeof setImmediate> | undefined;
+    const tick = () => {
+      immediates += 1;
+      handle = setImmediate(tick);
+    };
+    handle = setImmediate(tick);
     try {
       await reopened.flush();
-      expect(visits).toHaveLength(13);
-      expect(callbacks).toBe(13);
-    } finally { definitions.mockRestore(); }
+    } finally {
+      if (handle !== undefined) clearImmediate(handle);
+    }
+    expect(immediates).toBeGreaterThan(1);
   });
 
   it("drains commits made before flush() even when an earlier drain is already active", async () => {
@@ -594,5 +588,74 @@ describe("notification capture work", () => {
     await initialDrain;
     expect(delivered).toHaveLength(1);
     expect(delivered[0]).toMatchObject({ kind: "attention", graphId: "flow", nodeId: "work" });
+  });
+});
+
+describe("graph-notifications lifecycle", () => {
+  it("releases its store when constructor registration fails (TC-P2-3)", () => {
+    const root = mkdtempSync(join(tmpdir(), "graph-notifications-ctor-"));
+    roots.push(root);
+    const close = vi.spyOn(GraphStore.prototype, "close");
+    const observe = vi
+      .spyOn(GraphStore.prototype, "observeTransactions")
+      .mockImplementation(() => {
+        throw new Error("observer registration failed");
+      });
+    try {
+      expect(
+        () => new GraphNotifications(root, { send: async () => true }),
+      ).toThrow("observer registration failed");
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      observe.mockRestore();
+      close.mockRestore();
+    }
+  });
+
+  it("releases the store on close during an in-flight send and skips write-back (TC-P2-4)", async () => {
+    let resolveSend: ((delivered: boolean) => void) | undefined;
+    let markStarted: (() => void) | undefined;
+    const sendStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+    const sent: GraphNotification[] = [];
+    const f = fixture((notification) => {
+      sent.push(notification);
+      markStarted?.();
+      return new Promise<boolean>((resolve) => { resolveSend = resolve; });
+    });
+    await f.declare();
+    await f.settle(0);
+    await f.settle(1);
+    const notifications = f.app.notifications!;
+    const drain = notifications.flush();
+    await sendStarted;
+    expect(sent).toHaveLength(1);
+
+    const close = vi.spyOn(GraphStore.prototype, "close");
+    try {
+      notifications.close();
+      // close() closes the borrow synchronously instead of deferring it to the
+      // transport's promise (which may hang).
+      expect(close).toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+    }
+
+    resolveSend?.(true);
+    await drain;
+    await Promise.resolve();
+    // The resumed drain saw closed and returned without writing the delivery
+    // result back: the durable row keeps its pre-send claim.
+    const reader = GraphStore.openFile(f.storeRoot);
+    try {
+      const rows = reader.all(
+        `SELECT status, payload FROM ${GRAPH_STORE_TABLES.pendingEffects} WHERE kind = 'graph-notification'`,
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.["status"]).toBe("started");
+      const payload = JSON.parse(String(rows[0]?.["payload"])) as { attempts: number };
+      expect(payload.attempts).toBe(0);
+    } finally {
+      reader.close();
+    }
   });
 });

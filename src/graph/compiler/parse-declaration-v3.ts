@@ -1,12 +1,17 @@
-import { compareText, describeValue, freezeDeep, isRecord } from "../domain/reading.ts";
+import { compareText, describeValue, freezeDeep, isPlainRecord } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { normalizeWorkerToolPresentation, validateWorkerToolPreload, type WorkerToolPresentation } from "../domain/worker-tools.ts";
-import { readRunBudget } from "../domain/budget.ts";
+import { NODE_BUDGET_KEYS, readRunBudget, type NodeBudgetSpec } from "../domain/budget.ts";
 import {
   readV3AcceptanceRequirementField,
   readV3BudgetField,
   readV3JoinField,
+  readV3NonEmptyString,
   readV3OutcomeDataField,
+  readV3PositiveSafeInteger,
+  readV3Record,
+  readV3String,
+  rejectV3UnknownKeys,
   type DeclarationFieldReporter,
 } from "./declaration-fields.ts";
 import {
@@ -25,7 +30,6 @@ import {
 } from "./declaration-v3.ts";
 import type { ContractRef } from "../contracts/contract-definition.ts";
 import type { JoinConfig } from "../domain/join.ts";
-import type { NodeBudgetSpec } from "../domain/budget.ts";
 
 // ── Result shapes ───────────────────────────────────────────────────────────
 
@@ -45,9 +49,9 @@ import type { NodeBudgetSpec } from "../domain/budget.ts";
  *   not declare;
  * - `invalid-value` — the type is right and the value is not one the grammar
  *   admits (an empty identifier, a blank graph name, a non-positive /
- *   fractional limit, a non-finite number, a negative budget bound, a
- *   fractional retry count, a malformed completion policy, a `quorum` on the
- *   wrong strategy).
+ *   fractional limit, a non-finite number, a negative budget bound, a reserved
+ *   or unsupported budget field, a malformed completion policy, a `quorum` on
+ *   the wrong strategy).
  */
 export type DeclarationV3ErrorCode =
   | "not-json"
@@ -101,7 +105,7 @@ export function parseGraphDeclarationV3(
         ]);
       }
     }
-    if (!isRecord(candidate)) {
+    if (!isPlainRecord(candidate)) {
       return failed([
         issue(
           "not-an-object",
@@ -200,13 +204,8 @@ export const PROGRESS_KEYS = [
 export const CONTRACT_REF_KEYS = ["id", "revision", "digest"] as const satisfies readonly (keyof ContractRef)[];
 export const COMPLETION_POLICY_REQUEST_KEYS = ["id", "revision"] as const satisfies readonly (keyof CompletionPolicyRequestV3)[];
 export const JOIN_KEYS = ["strategy", "quorum"] as const satisfies readonly DeclaredKeys<JoinConfig>[];
-export const BUDGET_KEYS = [
-  "max_input_tokens",
-  "max_output_tokens",
-  "max_cost_usd",
-  "timeout_ms",
-  "max_retries",
-] as const satisfies readonly (keyof NodeBudgetSpec)[];
+/** The closed budget key list, derived from the single list in `domain/budget.ts`. */
+export const BUDGET_KEYS = NODE_BUDGET_KEYS;
 
 /**
  * Every key ANY member of a discriminated declaration union declares:
@@ -233,7 +232,6 @@ type _ProgressKeysComplete = MissingKeysAreNever<Exclude<keyof ProgressPolicyV3,
 type _ContractRefKeysComplete = MissingKeysAreNever<Exclude<keyof ContractRef, (typeof CONTRACT_REF_KEYS)[number]>>;
 type _CompletionPolicyRequestKeysComplete = MissingKeysAreNever<Exclude<keyof CompletionPolicyRequestV3, (typeof COMPLETION_POLICY_REQUEST_KEYS)[number]>>;
 type _JoinKeysComplete = MissingKeysAreNever<Exclude<DeclaredKeys<JoinConfig>, (typeof JOIN_KEYS)[number]>>;
-type _BudgetKeysComplete = MissingKeysAreNever<Exclude<keyof NodeBudgetSpec, (typeof BUDGET_KEYS)[number]>>;
 
 /** Mutable issue accumulator for one parse pass. */
 interface IssueLog {
@@ -246,9 +244,9 @@ interface IssueLog {
  * malformed surface at once.
  */
 function readRoot(value: unknown, log: IssueLog): GraphDeclarationV3 | undefined {
-  const record = readRecord(value, "$", log);
+  const record = readV3Record(value, "$", fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, ROOT_KEYS, "$", log);
+  rejectV3UnknownKeys(record, ROOT_KEYS, "$", fieldReporter(log));
   let budget;
   try {
     budget = readRunBudget(record.budget);
@@ -329,12 +327,12 @@ function readCompletionPolicyRequest(
   log: IssueLog,
 ): CompletionPolicyRequestV3 | undefined {
   if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, COMPLETION_POLICY_REQUEST_KEYS, path, log);
+  rejectV3UnknownKeys(record, COMPLETION_POLICY_REQUEST_KEYS, path, fieldReporter(log));
 
-  const id = readNonEmptyString(record.id, `${path}.id`, log);
-  const revision = readNonEmptyString(record.revision, `${path}.revision`, log);
+  const id = readV3NonEmptyString(record.id, `${path}.id`, fieldReporter(log));
+  const revision = readV3NonEmptyString(record.revision, `${path}.revision`, fieldReporter(log));
   if (id === undefined || revision === undefined) return undefined;
   return { id, revision };
 }
@@ -382,13 +380,13 @@ function readNode(
   path: string,
   log: IssueLog,
 ): NodeDeclarationV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, NODE_KEYS, path, log);
+  rejectV3UnknownKeys(record, NODE_KEYS, path, fieldReporter(log));
 
-  const id = readNonEmptyString(record.id, `${path}.id`, log);
-  const agent = readString(record.agent, `${path}.agent`, log);
-  const prompt = readString(record.prompt, `${path}.prompt`, log);
+  const id = readV3NonEmptyString(record.id, `${path}.id`, fieldReporter(log));
+  const agent = readV3String(record.agent, `${path}.agent`, fieldReporter(log));
+  const prompt = readV3String(record.prompt, `${path}.prompt`, fieldReporter(log));
 
   const outcomes = readList(
     record.outcomes,
@@ -417,9 +415,9 @@ function readNode(
   let toolPresentation: WorkerToolPresentation | undefined;
   try {
     toolPresentation = normalizeWorkerToolPresentation(record.toolPresentation);
-    validateWorkerToolPreload(toolPresentation, tools);
+    validateWorkerToolPreload(toolPresentation);
   } catch (error) {
-    log.issues.push(issue("invalid-value", error instanceof Error ? error.message : String(error), `${path}.toolPresentation`));
+    log.issues.push(issue("invalid-value", errorText(error), `${path}.toolPresentation`));
     return undefined;
   }
 
@@ -531,12 +529,12 @@ function readInput(
   path: string,
   log: IssueLog,
 ): InputDeclarationV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, INPUT_KEYS, path, log);
+  rejectV3UnknownKeys(record, INPUT_KEYS, path, fieldReporter(log));
 
-  const from = readNonEmptyString(record.from, `${path}.from`, log);
-  const outcome = readNonEmptyString(record.outcome, `${path}.outcome`, log);
+  const from = readV3NonEmptyString(record.from, `${path}.from`, fieldReporter(log));
+  const outcome = readV3NonEmptyString(record.outcome, `${path}.outcome`, fieldReporter(log));
   if (from === undefined || outcome === undefined) return undefined;
   if (record.when !== undefined && record.when !== "triggered") {
     log.issues.push(
@@ -557,11 +555,11 @@ function readOutcome(
   path: string,
   log: IssueLog,
 ): OutcomeDeclarationV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, OUTCOME_KEYS, path, log);
+  rejectV3UnknownKeys(record, OUTCOME_KEYS, path, fieldReporter(log));
 
-  const id = readNonEmptyString(record.id, `${path}.id`, log);
+  const id = readV3NonEmptyString(record.id, `${path}.id`, fieldReporter(log));
   const data = readOutcomeData(record.data, `${path}.data`, log);
   const acceptance =
     record.acceptance === undefined
@@ -601,8 +599,8 @@ function readOutcomeData(
   path: string,
   log: IssueLog,
 ): OutcomeDataV3 | undefined {
-  if (isRecord(value)) {
-    rejectUnknownKeys(value, OUTCOME_DATA_KEYS, path, log);
+  if (isPlainRecord(value)) {
+    rejectV3UnknownKeys(value, OUTCOME_DATA_KEYS, path, fieldReporter(log));
   }
   return readV3OutcomeDataField(value, path, fieldReporter(log));
 }
@@ -623,8 +621,8 @@ function readAcceptanceRequirement(
   path: string,
   log: IssueLog,
 ): AcceptanceRequirementV3 | undefined {
-  if (isRecord(value)) {
-    rejectUnknownKeys(value, ACCEPTANCE_KEYS, path, log);
+  if (isPlainRecord(value)) {
+    rejectV3UnknownKeys(value, ACCEPTANCE_KEYS, path, fieldReporter(log));
   }
   return readV3AcceptanceRequirementField(value, path, fieldReporter(log));
 }
@@ -644,17 +642,17 @@ function readCompletion(
   log: IssueLog,
 ): CompletionPolicyV3 | undefined {
   if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
 
   const mode = record.mode;
   if (mode === "explicit") {
-    rejectUnknownKeys(record, ["mode"], path, log);
+    rejectV3UnknownKeys(record, ["mode"], path, fieldReporter(log));
     return { mode: "explicit" };
   }
   if (mode === "natural") {
-    rejectUnknownKeys(record, ["mode", "outcome"], path, log);
-    const outcome = readNonEmptyString(record.outcome, `${path}.outcome`, log);
+    rejectV3UnknownKeys(record, ["mode", "outcome"], path, fieldReporter(log));
+    const outcome = readV3NonEmptyString(record.outcome, `${path}.outcome`, fieldReporter(log));
     if (outcome === undefined) return undefined;
     return { mode: "natural", outcome };
   }
@@ -675,13 +673,13 @@ function readContractRef(
   log: IssueLog,
 ): ContractRef | undefined {
   if (value === undefined) return undefined;
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, CONTRACT_REF_KEYS, path, log);
+  rejectV3UnknownKeys(record, CONTRACT_REF_KEYS, path, fieldReporter(log));
 
-  const id = readNonEmptyString(record.id, `${path}.id`, log);
-  const revision = readNonEmptyString(record.revision, `${path}.revision`, log);
-  const digest = readNonEmptyString(record.digest, `${path}.digest`, log);
+  const id = readV3NonEmptyString(record.id, `${path}.id`, fieldReporter(log));
+  const revision = readV3NonEmptyString(record.revision, `${path}.revision`, fieldReporter(log));
+  const digest = readV3NonEmptyString(record.digest, `${path}.digest`, fieldReporter(log));
   if (id === undefined || revision === undefined || digest === undefined) {
     return undefined;
   }
@@ -694,29 +692,21 @@ function readJoin(
   path: string,
   log: IssueLog,
 ): JoinConfig | undefined {
-  if (isRecord(value)) rejectUnknownKeys(value, JOIN_KEYS, path, log);
+  if (isPlainRecord(value)) rejectV3UnknownKeys(value, JOIN_KEYS, path, fieldReporter(log));
   return readV3JoinField(value, path, fieldReporter(log), {
     rejectQuorumOnSingle: true,
   });
 }
 
 /**
- * Read one optional per-node budget from the five numeric runtime fields.
+ * Read one optional per-node budget through the shared v3 budget reader.
  *
- * Each field carries the bound the rest of the stack already enforces, so a
- * budget that reaches a plan is one the runtime can act on:
- *
- * - `timeout_ms` is a NON-NEGATIVE number — 0 is the documented per-node
- *   "disable the staleness watchdog" opt-out, while a negative one would
- *   silently disable the watchdog for a node that is not opting out
- *   (the deleted v2 validator's rule 10);
- * - `max_retries` is a NON-NEGATIVE SAFE INTEGER — a retry count is an integer
- *   threshold at runtime, so a fractional or negative one is meaningless;
- * - the three ceilings are non-negative numbers.
- *
- * The zod tool layer enforces the same bounds up front (`nodeBudgetSchema` in
- * src/graph/tools/index.ts); this front-end is the gate for callers that never
- * pass through zod.
+ * The four enforceable ceilings are non-negative numbers; `timeout_ms: 0` is
+ * the documented per-node "disable the staleness watchdog" opt-out. `max_retries`
+ * is reserved syntax and is refused whenever present — including as an explicit
+ * `undefined` — because automatic retries are not implemented. The field rules
+ * live once in `declaration-fields.ts` (`readV3BudgetField`), the same reader
+ * the compiler and the persisted-plan gate use.
  */
 function readBudget(
   value: unknown,
@@ -734,13 +724,13 @@ function readEdge(
   path: string,
   log: IssueLog,
 ): EdgeDeclarationV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, EDGE_KEYS, path, log);
+  rejectV3UnknownKeys(record, EDGE_KEYS, path, fieldReporter(log));
 
-  const from = readNonEmptyString(record.from, `${path}.from`, log);
-  const to = readNonEmptyString(record.to, `${path}.to`, log);
-  const outcome = readNonEmptyString(record.outcome, `${path}.outcome`, log);
+  const from = readV3NonEmptyString(record.from, `${path}.from`, fieldReporter(log));
+  const to = readV3NonEmptyString(record.to, `${path}.to`, fieldReporter(log));
+  const outcome = readV3NonEmptyString(record.outcome, `${path}.outcome`, fieldReporter(log));
   if (from === undefined || to === undefined || outcome === undefined) {
     return undefined;
   }
@@ -755,31 +745,31 @@ function readLoopGroup(
   path: string,
   log: IssueLog,
 ): LoopGroupDeclarationV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, LOOP_GROUP_KEYS, path, log);
+  rejectV3UnknownKeys(record, LOOP_GROUP_KEYS, path, fieldReporter(log));
 
-  const id = readNonEmptyString(record.id, `${path}.id`, log);
+  const id = readV3NonEmptyString(record.id, `${path}.id`, fieldReporter(log));
   const nodes = readList(
     record.nodes,
     `${path}.nodes`,
     log,
-    (entry, entryPath) => readNonEmptyString(entry, entryPath, log),
+    (entry, entryPath) => readV3NonEmptyString(entry, entryPath, fieldReporter(log)),
   );
-  const maxTraversals = readPositiveSafeInteger(
+  const maxTraversals = readV3PositiveSafeInteger(
     record.max_traversals,
     `${path}.max_traversals`,
-    log,
+    fieldReporter(log),
   );
-  const continuation = readNonEmptyString(
+  const continuation = readV3NonEmptyString(
     record.continuation_outcome,
     `${path}.continuation_outcome`,
-    log,
+    fieldReporter(log),
   );
-  const exit = readNonEmptyString(
+  const exit = readV3NonEmptyString(
     record.exit_outcome,
     `${path}.exit_outcome`,
-    log,
+    fieldReporter(log),
   );
 
   const progress =
@@ -822,17 +812,17 @@ function readProgressPolicy(
   path: string,
   log: IssueLog,
 ): ProgressPolicyV3 | undefined {
-  const record = readRecord(value, path, log);
+  const record = readV3Record(value, path, fieldReporter(log));
   if (record === undefined) return undefined;
-  rejectUnknownKeys(record, PROGRESS_KEYS, path, log);
+  rejectV3UnknownKeys(record, PROGRESS_KEYS, path, fieldReporter(log));
 
-  const evaluator = readNonEmptyString(record.evaluator, `${path}.evaluator`, log);
-  const version = readPositiveSafeInteger(record.version, `${path}.version`, log);
-  const subject = readNonEmptyString(record.subject, `${path}.subject`, log);
-  const maxUnchanged = readPositiveSafeInteger(
+  const evaluator = readV3NonEmptyString(record.evaluator, `${path}.evaluator`, fieldReporter(log));
+  const version = readV3PositiveSafeInteger(record.version, `${path}.version`, fieldReporter(log));
+  const subject = readV3NonEmptyString(record.subject, `${path}.subject`, fieldReporter(log));
+  const maxUnchanged = readV3PositiveSafeInteger(
     record.max_unchanged,
     `${path}.max_unchanged`,
-    log,
+    fieldReporter(log),
   );
   if (
     evaluator === undefined ||
@@ -892,77 +882,6 @@ function readList<T>(
   return ok ? items : undefined;
 }
 
-/** Read a required object container. */
-function readRecord(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): Record<string, unknown> | undefined {
-  if (value === undefined) {
-    log.issues.push(
-      issue(
-        "missing-field",
-        `${path} is required and must be a JSON object`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  if (!isRecord(value)) {
-    log.issues.push(
-      issue(
-        "wrong-type",
-        `${path} must be a JSON object, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** Read a required string of any length (the grammar allows an empty agent). */
-function readString(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): string | undefined {
-  if (value === undefined) {
-    log.issues.push(
-      issue("missing-field", `${path} is required and must be a string`, path),
-    );
-    return undefined;
-  }
-  if (typeof value !== "string") {
-    log.issues.push(
-      issue(
-        "wrong-type",
-        `${path} must be a string, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** Read a required non-empty string. */
-function readNonEmptyString(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): string | undefined {
-  const text = readString(value, path, log);
-  if (text === undefined) return undefined;
-  if (text.length === 0) {
-    log.issues.push(
-      issue("invalid-value", `${path} must be a non-empty string`, path),
-    );
-    return undefined;
-  }
-  return text;
-}
-
 /**
  * Read the required graph name — which IS the graph id.
  *
@@ -977,7 +896,7 @@ function readGraphName(
   path: string,
   log: IssueLog,
 ): string | undefined {
-  const text = readNonEmptyString(value, path, log);
+  const text = readV3NonEmptyString(value, path, fieldReporter(log));
   if (text === undefined) return undefined;
   if (text.trim().length === 0) {
     log.issues.push(
@@ -990,87 +909,6 @@ function readGraphName(
     return undefined;
   }
   return text;
-}
-
-/** Read a required finite number (the canonical digest cannot carry others). */
-function readFiniteNumber(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): number | undefined {
-  if (value === undefined) {
-    log.issues.push(
-      issue("missing-field", `${path} is required and must be a number`, path),
-    );
-    return undefined;
-  }
-  if (typeof value !== "number") {
-    log.issues.push(
-      issue(
-        "wrong-type",
-        `${path} must be a number, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  if (!Number.isFinite(value)) {
-    log.issues.push(
-      issue(
-        "invalid-value",
-        `${path} must be a finite number, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** Read a required positive safe integer (a cap, never a fractional one). */
-function readPositiveSafeInteger(
-  value: unknown,
-  path: string,
-  log: IssueLog,
-): number | undefined {
-  const parsed = readFiniteNumber(value, path, log);
-  if (parsed === undefined) return undefined;
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    log.issues.push(
-      issue(
-        "invalid-value",
-        `${path} must be a positive safe integer, received ${describeValue(value)}`,
-        path,
-      ),
-    );
-    return undefined;
-  }
-  return parsed;
-}
-
-/**
- * Reject every own key the level does not declare. Keys are reported in
- * canonical (sorted) order, so the same content produces the same diagnostics
- * whatever order the authored object happened to list its keys in.
- */
-function rejectUnknownKeys(
-  record: Record<string, unknown>,
-  allowed: readonly string[],
-  path: string,
-  log: IssueLog,
-): void {
-  const unknown = Object.keys(record)
-    .filter((key) => !allowed.includes(key))
-    .sort(compareText);
-  for (const key of unknown) {
-    log.issues.push(
-      issue(
-        "unknown-key",
-        `${path} carries unknown key ${JSON.stringify(key)} — the v3 grammar is closed; allowed keys: ${allowed.join(", ")}`,
-        path === "$" ? `$.${key}` : `${path}.${key}`,
-      ),
-    );
-  }
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────

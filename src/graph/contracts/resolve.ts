@@ -175,10 +175,14 @@ export type ContractResolution =
  *    carrying the ACTUAL digest;
  * 4. otherwise → `resolved`, carrying the exact registered snapshot.
  *
- * PURE by contract: no I/O, no logging, never throws for a registry object
- * that satisfies {@link ContractRegistry} — in particular one built by
- * {@link createContractRegistry}, whose accepted bodies are all
- * canonicalizable.
+ * PURE by contract: no I/O and no logging. For a registry built by
+ * {@link createContractRegistry} this never throws: the factory has already
+ * proved every snapshot's body canonicalizable and every snapshot ref's digest
+ * consistent with its body, and resolution relies on those invariants. A
+ * hand-built {@link ContractRegistry} that skips the factory may throw from
+ * `contractDigest` on a non-canonicalizable body; build registries with
+ * {@link createContractRegistry} rather than relying on this function to
+ * re-validate the registry.
  */
 export function resolveContractRef(
   ref: ContractRef,

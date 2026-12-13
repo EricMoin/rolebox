@@ -190,6 +190,24 @@ export interface StoredDefinitionSnapshot {
   readonly fingerprint?: GraphDefinitionFingerprint;
 }
 
+/** Read and decode one definition row plus its declaring origin from an open store. */
+function readStoredDefinitionFrom(
+  store: GraphStore,
+  graphId: string,
+): DeclaredGraphStoreReading {
+  const row = store.readDefinition(graphId);
+  if (row === undefined) return { kind: "absent" };
+  const decoded = decodeStoredDefinition(row);
+  const originSessionId = store.readInvocationOrigin(graphId)?.sessionId;
+  return decoded.kind === "ok"
+    ? {
+      kind: "ok",
+      declared: decoded.declared,
+      ...(originSessionId === undefined ? {} : { originSessionId }),
+    }
+    : { kind: "refused", issues: decoded.issues };
+}
+
 /**
  * Read one stored definition and its cheap row fingerprint from ONE snapshot,
  * so a caller that caches the decoded plan can later corroborate the exact row
@@ -205,17 +223,7 @@ export function readStoredDefinitionSnapshot(
   try {
     return store.transaction(() => {
       const fingerprint = store.readDefinitionFingerprint(graphId);
-      const row = store.readDefinition(graphId);
-      if (row === undefined) return { reading: { kind: "absent" } };
-      const decoded = decodeStoredDefinition(row);
-      const originSessionId = store.readInvocationOrigin(graphId)?.sessionId;
-      const reading: DeclaredGraphStoreReading = decoded.kind === "ok"
-        ? {
-          kind: "ok",
-          declared: decoded.declared,
-          ...(originSessionId === undefined ? {} : { originSessionId }),
-        }
-        : { kind: "refused", issues: decoded.issues };
+      const reading = readStoredDefinitionFrom(store, graphId);
       return fingerprint === undefined ? { reading } : { reading, fingerprint };
     });
   } finally {
@@ -223,7 +231,15 @@ export function readStoredDefinitionSnapshot(
   }
 }
 
-/** Read one stored definition, or the reason it names no usable definition. */
+/**
+ * Read one stored definition, or the reason it names no usable definition.
+ *
+ * Unlike {@link readStoredDefinitionSnapshot}, this reads the definition row and
+ * its declaring origin in separate autocommit statements. The definition row is
+ * immutable once written; a concurrent re-declaration can update only the
+ * mutable origin attribution, so a reader that needs the pair from one snapshot
+ * uses the snapshot reader.
+ */
 export function readStoredDefinition(
   storeDirectory: string,
   graphId: string,
@@ -232,17 +248,7 @@ export function readStoredDefinition(
   if (loaded.kind !== "valid") return { kind: "blocked", verdict: loaded };
   const store: GraphStore = loaded.value;
   try {
-    const row = store.readDefinition(graphId);
-    if (row === undefined) return { kind: "absent" };
-    const decoded = decodeStoredDefinition(row);
-    const originSessionId = store.readInvocationOrigin(graphId)?.sessionId;
-    return decoded.kind === "ok"
-      ? {
-        kind: "ok",
-        declared: decoded.declared,
-        ...(originSessionId === undefined ? {} : { originSessionId }),
-      }
-      : { kind: "refused", issues: decoded.issues };
+    return readStoredDefinitionFrom(store, graphId);
   } finally {
     store.close();
   }

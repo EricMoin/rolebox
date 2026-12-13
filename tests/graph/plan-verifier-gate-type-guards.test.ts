@@ -283,7 +283,9 @@ describe("the stored-plan reader", () => {
   }
 
   it("has no plan-binding agreement rule left to compare a record with itself", () => {
-    expect("verifyPersistedPlanAgreement" in verifyPlan).toBe(false);
+    expectTypeOf<
+      "verifyPersistedPlanAgreement" extends keyof typeof verifyPlan ? true : false
+    >().toEqualTypeOf<false>();
     expectTypeOf(verifyPersistedPlan).parameters.toEqualTypeOf<
       [unknown, string, ReadonlySet<string>]
     >();

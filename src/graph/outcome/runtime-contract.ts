@@ -3,7 +3,7 @@ import type { OutcomeRuntimeRefusal } from "./refusal.ts";
 export type { OutcomeRuntimeRefusal, OutcomeRuntimeRefusalCode } from "./refusal.ts";
 import type { CompiledPlan } from "../compiler/plan.ts";
 import {
-  buildBudgetReport, type BudgetReport,
+  type BudgetReport,
   type BudgetReportNode,
   type BudgetUsageAmounts
 } from "../domain/budget.ts";
@@ -17,7 +17,6 @@ import {
 } from "../protocol/execution-protocol.ts";
 import {
   type AcceptanceDecision, type AcceptedDecision, type RejectedDecision,
-  type SubmissionRefusalCode,
   type SubmissionResult
 } from "./acceptance.ts";
 import {
@@ -72,7 +71,7 @@ export type AttemptReissueClaim =
 
 
 /**
- * The host's CREATE-RIGHT fence for a lost attempt credential (plan §3.3).
+ * The host's CREATE-RIGHT fence for a lost attempt credential.
  *
  * WHY A RE-ISSUE NEEDS ONE. "The effect row is `pending` and the host answered
  * `absent`" says nothing about whether another process is between its OWN
@@ -80,14 +79,14 @@ export type AttemptReissueClaim =
  * recorded verifier after the first one has re-issued but before it has
  * delivered, so the worker the first process dispatches holds a credential that
  * no longer matches the recorded verifier — credential re-binding, the failure
- * §1 forbids. The create right is the one durable fact that changes at exactly
+ * this protocol forbids. The create right is the one durable fact that changes at exactly
  * that boundary, so the re-issue is performed only while this process holds it
  * and a loser refuses by name instead of overwriting the winner's verifier.
  *
  * A HOST THAT CANNOT SUBSTANTIATE IT DOES NOT GET THE RE-ISSUE. Omitting the
  * capability leaves the re-issue refusing with `credential-reissue-forbidden`:
  * a check that is only declared and has no mechanism does not count, and the
- * path must not silently accept (plan §3.3).
+ * path must not silently accept.
  */
 export interface AttemptCredentialReissueFence {
   /** Take the create right for one effect, or report it held elsewhere. */
@@ -157,7 +156,7 @@ export type OutcomeReexecutionResult =
 /**
  * The ledger verdicts a `not-committed` result can carry.
  *
- * THE PRODUCER ALREADY NARROWED THIS. `OutcomeGraphRuntime.settleSubmission`
+ * THE PRODUCER ALREADY NARROWED THIS. `OutcomeSubmissionChannel.settleSubmission`
  * answers every OTHER non-writing verdict — `controlled`, `superseded`,
  * `attempt-stopped`, `run-superseded`, `approval-blocked` — with a named refusal
  * before it can build a `not-committed` result, so those arms only ever carry a
@@ -233,32 +232,32 @@ export type OutcomeSubmissionResult =
 
 
 /**
- * What {@link OutcomeGraphRuntime.settleNatural} produced.
+ * The shared variant set of both completion settlement channels.
  *
- * The variants mirror {@link OutcomeSubmissionResult} because a natural
- * completion IS a settlement through the same acceptance core and the same
- * atomic transaction — one attempt, the plan's pinned authorization, the
- * outcome's declared acceptance gates, one receipt, one accepted event. Each
- * non-refused variant adds the {@link NaturalCompletionSettlement} record: the
- * attempt, the outcome the PLAN authorized, the exact policy revision behind
- * it, and the namespaced submission key the receipt persists.
+ * Variant for variant this mirrors {@link OutcomeSubmissionResult} because a
+ * completion delivery IS a settlement through the same acceptance core and the
+ * same atomic transaction — one attempt, the plan's authorization or declared
+ * outcomes, the outcome's declared acceptance gates, one receipt, one accepted
+ * event, one state advance and one successor effect. Each non-refused variant
+ * adds the channel's provenance record in `completion`; the two channels differ
+ * only in that record's type.
  */
-export type OutcomeNaturalSettlementResult =
+export type OutcomeCompletionSettlementResult<C> =
   /** The delivery was refused before anything was written. */
   | {
     readonly kind: "refused";
     readonly refusals: readonly OutcomeRuntimeRefusal[];
   }
   /**
-   * The natural completion settled the attempt through the shared transaction.
-   * Like a submission's replay, an identical repeated delivery of an ACCEPTED
-   * decision answers with the persisted receipt; a previously rejected receipt
-   * may be superseded by a later passing evaluation of the same content while
-   * no accepted event exists, while a persisted acceptance is never overturned.
+   * The completion settled the attempt through the shared transaction. Like a
+   * submission's replay, an identical repeated delivery of an ACCEPTED decision
+   * answers with the persisted receipt; a previously rejected receipt may be
+   * superseded by a later passing evaluation of the same content while no
+   * accepted event exists, while a persisted acceptance is never overturned.
    */
   | {
     readonly kind: "accepted";
-    readonly completion: NaturalCompletionSettlement;
+    readonly completion: C;
     readonly decision: AcceptedDecision;
     readonly receipt: ReceiptRecord;
     readonly state: OutcomeGraphState;
@@ -274,7 +273,7 @@ export type OutcomeNaturalSettlementResult =
    */
   | {
     readonly kind: "rejected";
-    readonly completion: NaturalCompletionSettlement;
+    readonly completion: C;
     readonly decision: RejectedDecision;
     readonly receipt: ReceiptRecord;
     readonly replayed: boolean;
@@ -286,73 +285,33 @@ export type OutcomeNaturalSettlementResult =
    */
   | {
     readonly kind: "not-committed";
-    readonly completion: NaturalCompletionSettlement;
+    readonly completion: C;
     readonly decision: AcceptanceDecision;
     readonly verdict: NotCommittedVerdict;
   };
 
 
 /**
+ * What {@link OutcomeGraphRuntime.settleNatural} produced.
+ *
+ * The non-refused variants carry the {@link NaturalCompletionSettlement}
+ * record: the attempt, the outcome the PLAN authorized, the exact policy
+ * revision behind it, and the namespaced submission key the receipt persists.
+ */
+export type OutcomeNaturalSettlementResult =
+  OutcomeCompletionSettlementResult<NaturalCompletionSettlement>;
+
+
+/**
  * What {@link OutcomeGraphRuntime.settleHostDerivedCompletion} produced.
  *
- * Variant for variant the same answer a completion delivery gives, because a
- * host-derived settlement IS a settlement through the same acceptance core and
- * the same atomic transaction — one attempt, the plan's declared outcomes, the
- * outcome's declared acceptance gates, one receipt, one accepted event, one
- * state advance and one successor effect. Each non-refused variant adds the
- * {@link HostDerivedSettlement} record instead of the natural one, because this
- * channel has no pinned authorization to name: the outcome is the one the
- * worker's OWN last turn declared, and the plan decides whether it exists and
- * passes its gates.
+ * The non-refused variants carry the {@link HostDerivedSettlement} record
+ * instead of the natural one, because this channel has no pinned authorization
+ * to name: the outcome is the one the worker's OWN last turn declared, and the
+ * plan decides whether it exists and passes its gates.
  */
 export type OutcomeHostDerivedSettlementResult =
-  /** The delivery was refused before anything was written. */
-  | {
-    readonly kind: "refused";
-    readonly refusals: readonly OutcomeRuntimeRefusal[];
-  }
-  /**
-   * The host-derived completion settled the attempt through the shared
-   * transaction. Like a submission's replay, an identical repeated delivery of
-   * an ACCEPTED decision answers with the persisted receipt; a previously
-   * rejected receipt may be superseded by a later passing evaluation of the
-   * same content while no accepted event exists, while a persisted acceptance
-   * is never overturned.
-   */
-  | {
-    readonly kind: "accepted";
-    readonly completion: HostDerivedSettlement;
-    readonly decision: AcceptedDecision;
-    readonly receipt: ReceiptRecord;
-    readonly state: OutcomeGraphState;
-    readonly dispatched: readonly OutcomeDispatchRequest[];
-    readonly replayed: boolean;
-    readonly stop?: OutcomeStop;
-    readonly progress?: readonly ProgressReport[];
-  }
-  /**
-   * A declared acceptance gate did not pass, so the attempt is NOT settled: the
-   * receipt records the rejection, no accepted event exists, and the attempt
-   * stays open for the ordinary submission path.
-   */
-  | {
-    readonly kind: "rejected";
-    readonly completion: HostDerivedSettlement;
-    readonly decision: RejectedDecision;
-    readonly receipt: ReceiptRecord;
-    readonly replayed: boolean;
-  }
-  /**
-   * The attempt was already settled by a DIFFERENT logical submission (the
-   * worker's own claimed outcome, for example), so this delivery's decision was
-   * not committed and the original settlement stands.
-   */
-  | {
-    readonly kind: "not-committed";
-    readonly completion: HostDerivedSettlement;
-    readonly decision: AcceptanceDecision;
-    readonly verdict: NotCommittedVerdict;
-  };
+  OutcomeCompletionSettlementResult<HostDerivedSettlement>;
 
 
 /**
@@ -370,7 +329,7 @@ export interface OutcomeArmedNode {
 }
 
 
-/** Why a resume resolved an unsettled effect without launching it (D8). */
+/** Why a resume resolved an unsettled effect without launching it. */
 export type OutcomeReconciledReason =
   /** The row already recorded a create that returned; nothing was re-created. */
   | "recorded-started"
@@ -387,7 +346,7 @@ export type OutcomeReconciledReason =
 
 
 /**
- * One unsettled dispatch effect a resume RESOLVED WITHOUT LAUNCHING (D8).
+ * One unsettled dispatch effect a resume RESOLVED WITHOUT LAUNCHING.
  *
  * This is the positive half of the reconciliation report: the runtime asked the
  * host whether an execution exists and got an answer of `created` (or found a
@@ -404,7 +363,7 @@ export interface OutcomeReconciledEffect {
 
 /**
  * One restart DIVERGENCE: the persisted local effect status and a host FACT
- * about the same stable effect id disagree (D9).
+ * about the same stable effect id disagree.
  *
  * The two reachable shapes are opposite directions of the same crash window:
  * `pending` locally while the host reports the execution `created` (the create
@@ -469,7 +428,7 @@ export type OutcomeResumeResult =
     readonly stop?: OutcomeStop;
     /**
      * Present exactly when the run this call found is STOPPED BY A TRUSTED
-     * CONTROL COMMAND (P3 item 1): the failure, timeout or cancellation
+     * CONTROL COMMAND: the failure, timeout or cancellation
      * recorded on the run, with its reason, its decision time and the
      * principal that decided it.
      *
@@ -477,15 +436,15 @@ export type OutcomeResumeResult =
      * launched, nothing is armed, nothing is settled, and a second resume
      * reports the same fact — but the reason is a TRUSTED LIFECYCLE COMMAND,
      * not a declared limit, so it is carried as its own field instead of
-     * being rounded into {@link OutcomeStop} (plan §3.4: control is not an
-     * outcome). The attempts the stop left in flight are named in `refusals`
+     * being rounded into {@link OutcomeStop} (control is not an outcome). The
+     * attempts the stop left in flight are named in `refusals`
      * and their effects stay in `unsettledEffects`: an external execution
      * this process cannot confirm is REPORTED, never hidden.
      */
     readonly control?: RunControlRecord;
     /**
      * Present exactly when this call MINTED A NEW RUN in place of a terminal
-     * one (P3 item 2): the successor's identity, its graph-local sequence, the
+     * one: the successor's identity, its graph-local sequence, the
      * run it succeeds and the plan revision it executes. Every other field of
      * this answer then describes THE SUCCESSOR — its state, its armed attempts
      * and its unsettled effects — and the superseded run is untouched and still
@@ -504,7 +463,7 @@ export type OutcomeResumeResult =
   };
 
 
-// ── The budget contract (P3 item 3) ─────────────────────────────────────────
+// ── The budget contract ─────────────────────────────────────────────────────
 
 /** One attempt's REAL usage, as the trusted host path reports it. */
 export interface OutcomeAttemptUsage {
@@ -529,7 +488,7 @@ export interface OutcomeAttemptUsage {
  *
  * IT IS NOT A SUBMISSION PAYLOAD. Nothing in the acceptance path reads this
  * shape, and no field of a worker's proposal reaches it: a submitted payload
- * must not be able to forge usage or raise a ceiling (P3 hard constraint). The
+ * must not be able to forge usage or raise a ceiling. The
  * report arrives through this runtime's own host-facing method, which the host
  * wiring calls with amounts the PLATFORM measured.
  */
@@ -607,15 +566,16 @@ export type OutcomeBudgetNodeReport = BudgetReportNode;
  * The budget state of one RUN: the declared limits and the recorded usage, as
  * the durable rows answer them.
  *
- * THIS IS THE QUERY/REPORT SURFACE the plan's §4 P3 budget bullet asks for, and
- * it is a READ: nothing here writes, and an overrun shown here is the arithmetic
- * of recorded amounts against declared ceilings. `totals.executions` counts
- * every authorized dispatch; `used.executions`, `reserved.executions` and
+ * THIS IS THE QUERY/REPORT SURFACE for one run's budget state, and it is a
+ * READ: nothing here writes, and an overrun shown here is the arithmetic of
+ * recorded amounts against declared ceilings. `totals.executions` counts every
+ * authorized dispatch; `used.executions`, `reserved.executions` and
  * `unknownUsageAttempts` account for them separately, so "no usage reported
  * yet" can never be misread as "used nothing".
  *
- * An ALIAS of the domain's {@link BudgetReport}, built by the one shared
- * {@link buildBudgetReport} — the same numbers a `budget-stop` answer reports.
+ * An ALIAS of the domain's {@link BudgetReport}, built by the one shared report
+ * builder in `domain/budget.ts` — the same numbers a `budget-stop` answer
+ * reports.
  */
 export type OutcomeBudgetReport = BudgetReport;
 
@@ -656,7 +616,7 @@ export interface OutcomeGraphRuntimeOptions {
   /** The durable ledger the state and the acceptance share. */
   readonly ledger: AcceptanceLedger;
   /**
-   * Where a dispatched node goes — the HOST dispatch adapter (D8), called only
+   * Where a dispatched node goes — the HOST dispatch adapter, called only
    * after the effect and the state it belongs to have committed together.
    *
    * A bare seam is accepted and is the degenerate host: it can create an
@@ -670,7 +630,7 @@ export interface OutcomeGraphRuntimeOptions {
    */
   readonly dispatch?: OutcomeDispatchAdapter;
   /**
-   * The host's CREATE-RIGHT fence (plan §3.3) — the mechanism that makes a
+   * The host's CREATE-RIGHT fence — the mechanism that makes a
    * credential re-issue single-winner.
    *
    * A lost credential is re-issued only while this process holds the create
@@ -701,7 +661,7 @@ export interface OutcomeGraphRuntimeOptions {
    */
   readonly mintCredential?: AttemptCredentialSource;
   /**
-   * The HOST-INSTALLED completion-policy capability (D6).
+   * The HOST-INSTALLED completion-policy capability.
    *
    * A plan whose body pins natural-completion authorizations depends on the
    * policy revisions it authorized; this runtime corroborates each pinned ref
@@ -712,7 +672,7 @@ export interface OutcomeGraphRuntimeOptions {
    */
   readonly completionPolicies?: CompletionPolicyRegistry;
   /**
-   * The HOST's credential-isolation capability (D7) — the production
+   * The HOST's credential-isolation capability — the production
    * enablement condition of this run path.
    *
    * An attempt credential is a bearer nonce: whatever holds the value can be
@@ -732,7 +692,7 @@ export interface OutcomeGraphRuntimeOptions {
    */
   readonly credentialIsolation?: CredentialIsolationCapability;
   /**
-   * The HOST's invocation-identity capability (D9) — the ADDITIONAL constraint
+   * The HOST's invocation-identity capability — the ADDITIONAL constraint
    * a host may declare on top of the bearer credential.
    *
    * With a readable capability, every attempt this runtime dispatches records
@@ -750,10 +710,10 @@ export interface OutcomeGraphRuntimeOptions {
    */
   readonly hostIdentity?: HostIdentityCapability;
   /**
-   * The HOST-COMPLETION AUTHORITY (P2 items 6/7) — the host's own durable
+   * The HOST-COMPLETION AUTHORITY — the host's own durable
    * record of the execution it created for one attempt.
    *
-   * WHY A COMPLETION NEEDS A SECOND AUTHENTICATION CHANNEL. §3.3: a worker's
+   * WHY A COMPLETION NEEDS A SECOND AUTHENTICATION CHANNEL. A worker's
    * submission and a host's completion fact are authenticated SEPARATELY and
    * then enter the SAME acceptance core. The bearer credential above proves
    * that whoever presents it was handed the attempt's capability; it says
@@ -777,7 +737,7 @@ export interface OutcomeGraphRuntimeOptions {
 /**
  * One attempt's CONFIRMED host execution, as the host's own record holds it.
  *
- * AN ALIAS OF THE ONE DECLARATION (F-08): `OutcomeExecutionIdentity` in
+ * AN ALIAS OF THE ONE DECLARATION: `OutcomeExecutionIdentity` in
  * ./dispatch-effects.ts owns the shape, and the host registry's
  * `HostExecutionIdentity` aliases it too, so the three cannot drift. This
  * module still imports no host layer: the execution id is the platform's own

@@ -51,23 +51,44 @@ export class GraphApplication {
       validators: this.capabilities.validators,
       completionPolicies: this.capabilities.completionPolicies,
     });
-    this.tools = createGraphToolSet({
-      directory: options.workspaceDir,
-      stateDir: options.workspaceDir,
-      credentialIsolation: this.host.credentialIsolation,
-      hostIdentity: this.host.workerIdentity,
-      outcomeDispatch: this.host.dispatch,
-      outcomeValidators: this.capabilities.validators,
-      outcomeAcceptanceCapabilities: this.capabilities.capabilities,
-      completionPolicies: this.capabilities.completionPolicies,
-      approvalPolicy: this.capabilities.approvalPolicy,
-      outcomeArtifactRoot: options.artifactRoot ?? options.workspaceDir,
-      onGraphDeclared: (graphId, sessionId, agent) =>
-        this.host.startDeclaredGraph(graphId, { sessionId, agent }),
-      onAttemptSettled: (graphId, nodeId, attemptId) =>
-        this.host.releaseSettledAttempt(graphId, nodeId, attemptId),
-    });
-    this.notifications = options.notifications === undefined ? undefined : new GraphNotifications(options.storeRoot, options.notifications);
+    let notifications: GraphNotifications | undefined;
+    try {
+      this.tools = createGraphToolSet({
+        directory: options.workspaceDir,
+        stateDir: options.workspaceDir,
+        credentialIsolation: this.host.credentialIsolation,
+        hostIdentity: this.host.workerIdentity,
+        outcomeDispatch: this.host.dispatch,
+        outcomeValidators: this.capabilities.validators,
+        outcomeAcceptanceCapabilities: this.capabilities.capabilities,
+        completionPolicies: this.capabilities.completionPolicies,
+        approvalPolicy: this.capabilities.approvalPolicy,
+        outcomeArtifactRoot: options.artifactRoot ?? options.workspaceDir,
+        onGraphDeclared: (graphId, sessionId, agent) =>
+          this.host.startDeclaredGraph(graphId, { sessionId, agent }),
+        onAttemptSettled: (graphId, nodeId, attemptId) =>
+          this.host.releaseSettledAttempt(graphId, nodeId, attemptId),
+      });
+      notifications =
+        options.notifications === undefined
+          ? undefined
+          : new GraphNotifications(options.storeRoot, options.notifications);
+      this.notifications = notifications;
+    } catch (error) {
+      // HALF-BUILT APPLICATIONS MUST NOT LEAK THE OPENED HOST (TC-P2-3): close
+      // whatever was created before rethrowing the original failure.
+      try {
+        notifications?.close();
+      } catch {
+        // Preserve the original construction error; host cleanup still runs.
+      }
+      try {
+        this.host.close();
+      } catch {
+        // Preserve the original construction error.
+      }
+      throw error;
+    }
   }
 
   static open(options: GraphApplicationOptions): GraphApplication {

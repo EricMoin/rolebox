@@ -485,7 +485,7 @@ export interface SubmitOutcomeTarget {
 function resolvePersistedPlan(
   target: SubmitOutcomeTarget,
   storeDirectory: string | undefined,
-): CompiledPlan {
+): { readonly plan: CompiledPlan; readonly storeDirectory: string } {
   const { graphId } = target;
   if (storeDirectory === undefined) {
     throw new OutcomeSubmissionRefusedError(
@@ -525,7 +525,7 @@ function resolvePersistedPlan(
       " ingress accepts, and it is never guessed at or overwritten.",
     );
   }
-  return reading.declared.plan;
+  return { plan: reading.declared.plan, storeDirectory };
 }
 
 // ── The submission ──────────────────────────────────────────────────────────
@@ -628,23 +628,17 @@ export async function submitDeclaredOutcome(
   args: GraphSubmitOutcomeArgs,
   deps: SubmitOutcomeDeps,
 ): Promise<GraphSubmitOutcomeResult> {
-  // ONE store root for the whole call: the same directory the ledger is opened
-  // at is the one the definition is read from, so a plan and the acceptance it
-  // licenses can never come from two different stores.
   const isolation = readCredentialIsolationAdapter(deps.credentialIsolation);
-  const storeDirectory =
-    isolation === undefined
-      ? target.workspaceDir === undefined
-        ? undefined
-        : engineStateDir(target.workspaceDir)
-      : isolation.credentialStoreRoot;
-  const plan = resolvePersistedPlan(target, storeDirectory);
-  // THE HOST CAPABILITY GATE (D7) RUNS BEFORE ANY STORE IS OPENED. Without a
-  // readable host credential-isolation capability this build cannot keep the
-  // attempt credentials it persists out of another same-account process's
-  // reach, so the ingress refuses instead of resolving a submission under a
-  // protection it does not have. The refusal is thrown before
-  // `SqliteAcceptanceLedger.create`, so it creates no directory and no file.
+  // THE HOST CAPABILITY GATES RUN BEFORE ANY STORE IS READ OR OPENED (TC-P2-1).
+  // Without a readable host credential-isolation capability (D7) this build
+  // cannot keep the attempt credentials it persists out of another same-account
+  // process's reach; without a host identity capability it can read (D9) it
+  // must not silently drop a declared constraint; and without a dispatch
+  // adapter (D8) an accepted outcome would record a dispatch nobody performed.
+  // Each refusal is thrown BEFORE resolving the persisted plan or creating a
+  // ledger, so it performs no store read and creates no directory or file, and
+  // a deployment missing a host capability is refused by that capability even
+  // for an unknown graph.
   const unprotected = credentialIsolationRefusal(deps.credentialIsolation);
   if (unprotected !== undefined) {
     throw new OutcomeSubmissionRefusedError(
@@ -656,11 +650,9 @@ export async function submitDeclaredOutcome(
       unprotected.message,
     );
   }
-  // THE HOST IDENTITY GATE RUNS BEFORE ANY STORE IS OPENED, exactly like the
-  // credential gate: a capability this build cannot read is a declared
-  // constraint it must not silently drop, so the ingress refuses instead of
-  // resolving the submission under an identity check nobody can perform. No
-  // capability at all is NOT a refusal — neither binding is then enabled.
+  // THE HOST IDENTITY GATE follows the credential gate and precedes any store
+  // read. No capability at all is NOT a refusal — neither binding is then
+  // enabled.
   //
   // TWO READABLE SHAPES, TWO DIFFERENT SUBJECTS: the worker-identity
   // capability (checked below, before the acceptance core) and the strict
@@ -678,11 +670,6 @@ export async function submitDeclaredOutcome(
       unreadableHostIdentity.message,
     );
   }
-  // THE DISPATCH GATE (D8) RUNS BEFORE ANY STORE IS OPENED, for the same
-  // reason: an accepted outcome can arm a successor, and a run with no adapter
-  // would record that dispatch as performed while no host ever saw it. The
-  // refusal is thrown before `SqliteAcceptanceLedger.create`, so it creates no
-  // directory and no file, exactly like the credential gate.
   if (deps.dispatch === undefined) {
     throw new OutcomeSubmissionRefusedError(
       "dispatch-unavailable",
@@ -696,15 +683,14 @@ export async function submitDeclaredOutcome(
   // The gate above admitted only an ABSENT or READABLE capability, so this
   // normalization only ever lifts a readable STRICT declaration: the
   // worker-identity shape has different keys and is never read as one, which
-  // is what keeps the declaring-invocation check off the worker path. The
-  // ledger is opened at the SAME root the plan was read from (see
-  // `storeDirectory`).
+  // is what keeps the declaring-invocation check off the worker path.
   const hostIdentity = readHostIdentityCapability(deps.hostIdentity);
   // ── THE CALL'S OWN IDENTITY, CAPTURED BEFORE THE FIRST await (P2 item 2) ──
   //
   // Both facts below belong to THIS call and are read here, in its synchronous
-  // prologue, so no concurrent call can move what they answer. Everything
-  // after `SqliteAcceptanceLedger.create` may resume interleaved with another
+  // prologue, before even the synchronous plan read and long before the first
+  // await, so no concurrent call can move what they answer. Everything after
+  // `SqliteAcceptanceLedger.create` may resume interleaved with another
   // submission, which is exactly why the checks that follow are handed the
   // captured values instead of re-reading an ambient holder:
   //
@@ -729,9 +715,20 @@ export async function submitDeclaredOutcome(
         capability: workerIdentity,
         session: invokingCallSession(deps.invokingSessionId, workerIdentity),
       });
-  const ledger = await SqliteAcceptanceLedger.create(
-    workspaceOf(target, storeDirectory),
-  );
+  // ONE store root for the whole call: the same directory the ledger is opened
+  // at is the one the definition is read from, so a plan and the acceptance it
+  // licenses can never come from two different stores. Resolving the plan
+  // reads the store, which is why it runs only after every capability gate
+  // above has passed.
+  const storeDirectory =
+    isolation === undefined
+      ? target.workspaceDir === undefined
+        ? undefined
+        : engineStateDir(target.workspaceDir)
+      : isolation.credentialStoreRoot;
+  const resolved = resolvePersistedPlan(target, storeDirectory);
+  const plan = resolved.plan;
+  const ledger = await SqliteAcceptanceLedger.create(resolved.storeDirectory);
   try {
     const runtime = new OutcomeGraphRuntime({
       plan,
@@ -899,22 +896,6 @@ function refuseBeforeAcceptance(
   };
 }
 
-/** The store directory a submission's ledger is opened at. */
-function workspaceOf(
-  target: SubmitOutcomeTarget,
-  storeDirectory: string | undefined,
-): string {
-  if (storeDirectory === undefined) {
-    // Unreachable: resolvePersistedPlan refuses this before a ledger is opened.
-    throw new OutcomeSubmissionRefusedError(
-      "no-state-directory",
-      target.graphId,
-      `graph_submit_outcome refused: no state directory is configured for graph "${target.graphId}".`,
-    );
-  }
-  return storeDirectory;
-}
-
 /**
  * The validator capability used when the caller installs none: EMPTY.
  *
@@ -943,7 +924,28 @@ function renderResult(
     // only produces once it has collected one (`inputs.ts`). The head is split
     // off so the NON-EMPTY arm of the answer is built from the list itself,
     // with the same members in the same order.
-    const [first, ...rest] = result.refusals.map(toDiagnostic);
+    //
+    // THE INVARIANT IS CHECKED AT RUNTIME (TC-P2-2), not left to the comment:
+    // the runtime contract types `refusals` as a plain array, so an empty one
+    // would make `first` undefined and emit a `[null]` diagnostic through JSON
+    // instead of a refusable reason. The boundary renders a structured internal
+    // diagnostic instead, keeping the unwritten arm genuinely non-empty.
+    const diagnostics = result.refusals.map(toDiagnostic);
+    if (diagnostics.length === 0) {
+      return {
+        ...base,
+        refusals: [
+          {
+            code: "internal-empty-refusal",
+            message:
+              "graph_submit_outcome: the outcome runtime returned a refusal with no " +
+              "reason, violating the non-empty refusal invariant; nothing was written " +
+              "and no diagnostic was fabricated by the runtime result",
+          },
+        ],
+      };
+    }
+    const [first, ...rest] = diagnostics;
     return {
       ...base,
       refusals: [first, ...rest],

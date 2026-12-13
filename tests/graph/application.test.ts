@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GraphApplication } from "../../src/graph/application/graph-application.ts";
+import { OutcomeHost } from "../../src/graph/host/outcome-host.ts";
+import { GraphStore } from "../../src/graph/store/graph-store.ts";
 import type { OutcomeDispatchRequest, OutcomeDispatchEffectKey } from "../../src/graph/outcome/dispatch-effects.ts";
 import type { CanonicalToolContext } from "../../src/platform/types.ts";
 import { createGraphToolSet } from "../../src/graph/tools/graph-tools.ts";
@@ -197,5 +199,38 @@ describe("GraphApplication registered tools", () => {
     expect((await call("graph_status", { scope: "all", format: "json" }, "parent-1")).graphs.map((graph: { graph_id: string }) => graph.graph_id)).toEqual(["one"]);
     expect((await call("graph_status", { scope: "all", format: "json" }, "")).graphs).toHaveLength(2);
     expect((await call("graph_control", { graph_id: "one", command: "cancel", reason: "test" }, "parent-2")).kind).toBe("refused");
+  });
+});
+
+describe("GraphApplication construction rollback", () => {
+  it("closes the opened OutcomeHost when notification construction fails (TC-P2-3)", () => {
+    const root = mkdtempSync(join(tmpdir(), "graph-application-rollback-"));
+    roots.push(root);
+    const closeHost = vi.spyOn(OutcomeHost.prototype, "close");
+    const closeStore = vi.spyOn(GraphStore.prototype, "close");
+    const observe = vi
+      .spyOn(GraphStore.prototype, "observeTransactions")
+      .mockImplementation(() => {
+        throw new Error("notification observer registration failed");
+      });
+    try {
+      expect(() =>
+        GraphApplication.open({
+          workspaceDir: root,
+          storeRoot: join(root, "store"),
+          env: {},
+          declareInvocationIdentity: false,
+          deliver() {},
+          notifications: { send: async () => true },
+        }),
+      ).toThrow("notification observer registration failed");
+      expect(closeHost).toHaveBeenCalledTimes(1);
+      // The partially constructed notifier released its own store borrow too.
+      expect(closeStore).toHaveBeenCalled();
+    } finally {
+      observe.mockRestore();
+      closeHost.mockRestore();
+      closeStore.mockRestore();
+    }
   });
 });

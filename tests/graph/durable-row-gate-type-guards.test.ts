@@ -20,8 +20,8 @@
  *    row with the versioned reader and thrown the decoded value away. The view
  *    now exposes the decoded phase (`recordedPhase`), so the assertion is gone;
  *    the run-state cases pin both the runtime value and the type, and the last
- *    case pins the source property itself (no `readGraphStateOf`, no
- *    `as OutcomeGraphState` in the application layer).
+ *    case pins the application-layer AST property itself (no `readGraphStateOf`
+ *    identifier and no `as OutcomeGraphState` assertion).
  *
  * STRENGTH: store-level, one process; every fixture lives in an isolated temp
  * tree removed with its connections.
@@ -30,7 +30,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,6 +49,7 @@ import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
 import { testHostCredentialIsolation } from "./helpers/credential-isolation.ts";
 import { removeTempTree } from "./helpers/temp-dirs.ts";
+import { identifiers, readSource, typeAssertions } from "../helpers/ast-inspect.ts";
 
 const EFFECTS = GRAPH_STORE_TABLES.pendingEffects;
 const EFFECT_KIND = "graph-notification";
@@ -416,12 +417,20 @@ describe("the run view exposes the decoded state instead of a narrowed body", ()
     expectTypeOf<NoRawBody<GraphRunView>>().toEqualTypeOf<true>();
   });
 
-  it("no longer names the run-state row or its body in the application layer", () => {
-    const source = readFileSync(
-      new URL("../../src/graph/application/graph-notifications.ts", import.meta.url),
-      "utf8",
-    );
-    expect(source).not.toContain("readGraphStateOf");
-    expect(source).not.toContain("as OutcomeGraphState");
+  it("keeps the application layer off the raw run-state row and its body assertion", () => {
+    const applicationDir = join(import.meta.dirname, "..", "..", "src", "graph", "application");
+    const files = readdirSync(applicationDir)
+      .filter(file => file.endsWith(".ts"))
+      .map(file => readSource(join(applicationDir, file)));
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.some(file => file.fileName.endsWith("graph-notification-delivery.ts"))).toBe(true);
+    // Positive control: the decoded phase type is legitimately referenced as a
+    // type by graph-run-notices, so the scan really covers the layer while still
+    // rejecting the body-as-state assertion below.
+    expect(files.some(file => identifiers(file, "OutcomeGraphState").length > 0)).toBe(true);
+    for (const file of files) {
+      expect(identifiers(file, "readGraphStateOf"), file.fileName).toEqual([]);
+      expect(typeAssertions(file, { typeIdentifier: "OutcomeGraphState" }), file.fileName).toEqual([]);
+    }
   });
 });

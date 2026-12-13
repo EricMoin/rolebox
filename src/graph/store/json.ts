@@ -59,6 +59,33 @@ export function encodePayload(payload: unknown, effectId: string): string {
 }
 
 /**
+ * Encode one JSON body and enforce its byte ceiling before the row is written.
+ *
+ * The byte length of the ENCODED text is what the ceiling limits, so the check
+ * measures exactly what would be stored; an oversized body is refused with its
+ * actual size and the ceiling, never truncated, and the caller's transaction
+ * rolls back with it.
+ */
+function encodeBoundedJsonBody(input: {
+  readonly value: unknown;
+  readonly subject: string;
+  readonly problem: GraphStoreWriteProblem;
+  readonly maxBytes: number;
+  readonly oversizedProblem: GraphStoreWriteProblem;
+  readonly limitPhrase: string;
+}): string {
+  const text = encodeJsonBody(input.value, input.subject, input.problem);
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > input.maxBytes) {
+    throw new GraphStoreWriteError(
+      input.oversizedProblem,
+      `acceptance-ledger: ${input.subject} is ${bytes} bytes, beyond the ${input.maxBytes}-byte limit ${input.limitPhrase} — nothing from this transaction was committed`,
+    );
+  }
+  return text;
+}
+
+/**
  * Encode one graph-state body for its TEXT column, enforcing the size bound.
  *
  * The byte length of the ENCODED text is what `GRAPH_STATE_MAX_BYTES` limits,
@@ -67,19 +94,14 @@ export function encodePayload(payload: unknown, effectId: string): string {
  * with it.
  */
 export function encodeStateBody(body: unknown, graphId: string): string {
-  const text = encodeJsonBody(
-    body,
-    `the state body of graph ${graphId}`,
-    "unrepresentable-state",
-  );
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > GRAPH_STATE_MAX_BYTES) {
-    throw new GraphStoreWriteError(
-      "oversized-state",
-      `acceptance-ledger: the state body of graph ${graphId} is ${bytes} bytes, beyond the ${GRAPH_STATE_MAX_BYTES}-byte limit this ledger stores — nothing from this transaction was committed`,
-    );
-  }
-  return text;
+  return encodeBoundedJsonBody({
+    value: body,
+    subject: `the state body of graph ${graphId}`,
+    problem: "unrepresentable-state",
+    maxBytes: GRAPH_STATE_MAX_BYTES,
+    oversizedProblem: "oversized-state",
+    limitPhrase: "this ledger stores",
+  });
 }
 
 /**
@@ -96,17 +118,12 @@ export function encodeAcceptedData(
   payload: AcceptedData,
   attemptId: string,
 ): string {
-  const text = encodeJsonBody(
-    payload,
-    `the accepted data of attempt ${attemptId}`,
-    "unrepresentable-record",
-  );
-  const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes > ACCEPTED_DATA_MAX_BYTES) {
-    throw new GraphStoreWriteError(
-      "oversized-accepted-data",
-      `acceptance-ledger: the accepted data of attempt ${attemptId} is ${bytes} bytes, beyond the ${ACCEPTED_DATA_MAX_BYTES}-byte limit this store holds — nothing from this transaction was committed`,
-    );
-  }
-  return text;
+  return encodeBoundedJsonBody({
+    value: payload,
+    subject: `the accepted data of attempt ${attemptId}`,
+    problem: "unrepresentable-record",
+    maxBytes: ACCEPTED_DATA_MAX_BYTES,
+    oversizedProblem: "oversized-accepted-data",
+    limitPhrase: "this store holds",
+  });
 }

@@ -1,20 +1,21 @@
 import { resolve } from "node:path";
 import { describeValue } from "../domain/reading.ts";
-import { readApprovalGrant } from "../domain/approval.ts";
+import { readApprovalGrant, type ApprovalGrant } from "../domain/approval.ts";
 import { errorText } from "../../utils/error-text.ts";
-import { GraphStoreFormatError, GraphStoreWriteError } from "./errors.ts";
-import { GRAPH_STORE_FORMAT_VERSION, GRAPH_STORE_TABLES } from "./schema.ts";
-import type {
-  ApprovalDecisionWrite,
-  ApprovalRequestRecord,
-  ApprovalRequestStatus,
-  ControlCommandName,
-  ControlDecisionRecord,
-  ControlPrincipalRecord,
-  RunControlRecord,
-  RunControlWrite,
-  RunIdentityRecord,
-  RunReexecutionRecord,
+import { GraphStoreWriteError } from "./errors.ts";
+import { GRAPH_STORE_TABLES } from "./schema.ts";
+import {
+  CONTROL_COMMAND_NAMES,
+  type ApprovalDecisionWrite,
+  type ApprovalRequestRecord,
+  type ApprovalRequestStatus,
+  type ControlCommandName,
+  type ControlDecisionRecord,
+  type ControlPrincipalRecord,
+  type RunControlRecord,
+  type RunControlWrite,
+  type RunIdentityRecord,
+  type RunReexecutionRecord,
 } from "../ledger/types.ts";
 import type {
   ExecutionBindingRecord,
@@ -25,104 +26,37 @@ import type {
   InvocationOriginRecord,
   StoreEffectKey,
 } from "./records.ts";
+import {
+  asStoreRow,
+  malformedRowRefusal,
+  readOptionalStoreEpoch,
+  readOptionalStoreInteger,
+  readOptionalStoreText,
+  readStoreClosedText,
+  readStoreEpoch,
+  readStoreInteger,
+  readStoreJson,
+  readStoreText,
+  requireStoreEpoch,
+  requireStoreIdentifier,
+  unreadableRecord,
+  unreadableRow,
+} from "./row-readers.ts";
 
-// ── Row readers ─────────────────────────────────────────────────────────────
-
-/** Read one row-shaped answer, or refuse what the driver returned instead. */
-export function asStoreRow(value: unknown, path: string, table: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} is not a row — refusing to read it approximately`,
-      value,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  return value as Record<string, unknown>;
-}
-
-/** Read one TEXT column as a non-empty string. */
-export function readStoreText(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): string {
-  const value = row[column];
-  if (typeof value !== "string" || value.length === 0) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} carries ${column} as ${describeValue(value)}, not a non-empty string — refusing to read it approximately`,
-      value,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  return value;
-}
-
-/** Read one INTEGER column as epoch milliseconds. */
-export function readStoreEpoch(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): number {
-  const value = row[column];
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} carries ${column} as ${describeValue(value)}, not epoch milliseconds — refusing to read it approximately`,
-      value,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  return value;
-}
-
-/** Read one INTEGER column that is not a timestamp, or refuse it by name. */
-export function readStoreInteger(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): number {
-  const value = row[column];
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} carries ${column} as ${describeValue(value)}, not a safe integer — refusing to read it approximately`,
-      value,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  return value;
-}
-
-/** Read one JSON body column and parse its TEXT value. */
-export function readStoreJson(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): unknown {
-  const text = readStoreText(row, column, path, table);
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed;
-  } catch (error) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} carries ${column} that is not readable JSON (${errorText(error)}) — refusing to read it approximately`,
-      text,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-}
+// The reader surface keeps its historical import path here while every
+// implementation lives in `row-readers.ts`.
+export {
+  asStoreRow,
+  readOptionalStoreEpoch,
+  readOptionalStoreText,
+  readStoreClosedText,
+  readStoreEpoch,
+  readStoreInteger,
+  readStoreJson,
+  readStoreText,
+  requireStoreEpoch,
+  requireStoreIdentifier,
+} from "./row-readers.ts";
 
 // ── Shape checks ────────────────────────────────────────────────────────────
 
@@ -133,25 +67,14 @@ export function readControlCommand(
   path: string,
   table: string,
 ): ControlCommandName {
-  const value = row[column];
-  if (
-    value === "failure" ||
-    value === "cancel" ||
-    value === "timeout" ||
-    value === "retry" ||
-    value === "budget-stop" ||
-    value === "approval-request" ||
-    value === "approve" ||
-    value === "reject"
-  ) {
-    return value;
-  }
-  throw new GraphStoreFormatError(
-    "malformed-row",
+  return readStoreClosedText(
+    row,
+    column,
+    CONTROL_COMMAND_NAMES,
     path,
-    `graph-store: a ${table} row of ${path} carries a control command of ${describeValue(value)}, which is not one this format records — refusing to read it approximately`,
-    value,
-    GRAPH_STORE_FORMAT_VERSION,
+    table,
+    (value) =>
+      `carries a control command of ${describeValue(value)}, which is not one this format records`,
   );
 }
 
@@ -169,27 +92,30 @@ export function readDecidedBy(
   path: string,
   table: string,
 ): { readonly decidedBy?: ControlPrincipalRecord } {
+  for (const column of [sessionColumn, agentColumn]) {
+    if (!Object.prototype.hasOwnProperty.call(row, column)) {
+      throw unreadableRow(path, table, `is missing the ${column} column`, undefined);
+    }
+  }
   const session = row[sessionColumn];
   const rawAgent = row[agentColumn];
   if (session === null || session === undefined) {
     if (rawAgent !== null && rawAgent !== undefined) {
-      throw new GraphStoreFormatError(
-        "malformed-row",
+      throw unreadableRow(
         path,
-        `graph-store: a ${table} row of ${path} records an agent with no deciding session — refusing to read it approximately`,
+        table,
+        "records an agent with no deciding session",
         rawAgent,
-        GRAPH_STORE_FORMAT_VERSION,
       );
     }
     return {};
   }
   if (typeof session !== "string" || session.length === 0) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRow(
       path,
-      `graph-store: a ${table} row of ${path} carries ${sessionColumn} as ${describeValue(session)}, not a non-empty session — refusing to read it approximately`,
+      table,
+      `carries ${sessionColumn} as ${describeValue(session)}, not a non-empty session`,
       session,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   // THE AGENT IS READ THROUGH THE STORE'S REFUSING READER, here where the row
@@ -235,23 +161,21 @@ export function readControlDecisionRow(
   };
   if (command === "retry") {
     if (successorAttemptId === undefined) {
-      throw new GraphStoreFormatError(
-        "malformed-row",
+      throw unreadableRow(
         path,
-        `graph-store: a ${table} row of ${path} records a retry with no successor attempt — refusing to read it approximately`,
+        table,
+        "records a retry with no successor attempt",
         successor,
-        GRAPH_STORE_FORMAT_VERSION,
       );
     }
     return Object.freeze({ ...fields, command, successorAttemptId });
   }
   if (successor !== null && successor !== undefined) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRow(
       path,
-      `graph-store: a ${table} row of ${path} records command ${command} with a successor attempt — refusing to read it approximately`,
+      table,
+      `records command ${command} with a successor attempt`,
       successor,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   return Object.freeze({ ...fields, command });
@@ -278,18 +202,12 @@ export function readApprovalRow(
   const decidedBy = readDecidedBy(row, "decided_by_session", "decided_by_agent", path, table);
   if (status === "pending") {
     if (decidedAt !== undefined || decisionReason !== undefined || decidedBy.decidedBy !== undefined) {
-      throw new GraphStoreFormatError(
-        "malformed-row",
-        path,
-        `graph-store: a ${table} row of ${path} is pending yet carries a decision — refusing to read it approximately`,
-        status,
-        GRAPH_STORE_FORMAT_VERSION,
-      );
+      throw unreadableRow(path, table, "is pending yet carries a decision", status);
     }
-  } else if (decidedAt === undefined || decisionReason === undefined) {
-    // ONE spelling of this refusal, in the reader that also proves the pair for
-    // the terminal arms built below.
-    readDecidedApproval(row, path, table, status);
+  } else {
+    // ONE spelling of this refusal, in the helper that also proves the pair for
+    // the terminal arms built below; the values were already read above.
+    requireDecidedApprovalFields(decidedAt, decisionReason, path, table, status);
   }
   if ((status === "approved" || status === "rejected") && decidedBy.decidedBy === undefined) {
     refuseMissingApprover(path, table, status);
@@ -306,8 +224,7 @@ export function readApprovalRow(
   if ((authority.mode === "independent-review" &&
     (!requestedBy.decidedBy || requestedBy.decidedBy.sessionId === approverSessionId)) ||
     (decidedBy.decidedBy !== undefined && decidedBy.decidedBy.sessionId !== approverSessionId)) {
-    throw new GraphStoreFormatError("malformed-row", path,
-      "approval request or decision violates its recorded authority", undefined, GRAPH_STORE_FORMAT_VERSION);
+    throw malformedRowRefusal(path, "approval request or decision violates its recorded authority");
   }
   // The record is assembled in the FIELD ORDER this reader has always written
   // (`status` stays between the attempt and the reason), so a row that reaches a
@@ -328,11 +245,10 @@ export function readApprovalRow(
   };
   // READ THE ARM THE STATUS NAMES (the record is a union, see
   // {@link ApprovalRequestRecord}): a pending row carries no decision at all,
-  // and a terminal one is built from the facts the checks above proved — the
-  // decision pair is read back through the refusing reader, and an approved or
-  // rejected row names the approver check 3 demanded.
+  // and a terminal one is built from the decided pair proved above and, for an
+  // approved or rejected row, the deciding approver the reader required.
   if (status === "pending") return Object.freeze({ ...head, status, ...tail });
-  const decided = readDecidedApproval(row, path, table, status);
+  const decided = requireDecidedApprovalFields(decidedAt, decisionReason, path, table, status);
   if (status === "expired") {
     return Object.freeze({
       ...head,
@@ -366,42 +282,61 @@ export function refuseMissingApprover(
   table: string,
   status: ApprovalRequestStatus,
 ): never {
-  throw new GraphStoreFormatError(
-    "malformed-row",
+  throw unreadableRow(
     path,
-    `graph-store: a ${table} row of ${path} is ${status} with no deciding approver — refusing to read it approximately`,
+    table,
+    `is ${status} with no deciding approver`,
     status,
-    GRAPH_STORE_FORMAT_VERSION,
   );
 }
 
 /**
- * The decision time and reason a NON-pending approval row must carry.
+ * Prove the decision time and reason a NON-pending approval row must carry.
  *
- * The DDL's CHECKs relate both to the status, and the reader's own check
- * refuses a row that disagrees; reading them again THROUGH this function is what
- * lets the terminal arms be built from the values the check proved instead of
- * re-checking a nullable column at the construction site.
+ * ONE spelling of this refusal for the row reader above (which already holds
+ * the two values) and for {@link readDecidedApproval} below (which reads them
+ * from the row).
  */
+function requireDecidedApprovalFields(
+  decidedAt: number | undefined,
+  decisionReason: string | undefined,
+  path: string,
+  table: string,
+  status: ApprovalRequestStatus,
+): { readonly decidedAt: number; readonly decisionReason: string } {
+  if (decidedAt === undefined || decisionReason === undefined) {
+    throw unreadableRow(
+      path,
+      table,
+      `is ${status} with no decision time or reason`,
+      status,
+    );
+  }
+  return { decidedAt, decisionReason };
+}
+
+/** Read the decision time and reason a non-pending approval row must carry. */
 export function readDecidedApproval(
   row: Record<string, unknown>,
   path: string,
   table: string,
   status: ApprovalRequestStatus,
 ): { readonly decidedAt: number; readonly decisionReason: string } {
-  const decidedAt = readOptionalStoreEpoch(row, "decided_at", path, table);
-  const decisionReason = readOptionalStoreText(row, "decision_reason", path, table);
-  if (decidedAt === undefined || decisionReason === undefined) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      path,
-      `graph-store: a ${table} row of ${path} is ${status} with no decision time or reason — refusing to read it approximately`,
-      status,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  return { decidedAt, decisionReason };
+  return requireDecidedApprovalFields(
+    readOptionalStoreEpoch(row, "decided_at", path, table),
+    readOptionalStoreText(row, "decision_reason", path, table),
+    path,
+    table,
+    status,
+  );
 }
+
+const APPROVAL_STATUSES: readonly ApprovalRequestStatus[] = Object.freeze([
+  "pending",
+  "approved",
+  "rejected",
+  "expired",
+]);
 
 /** Read one approval status, or refuse a value this format does not write. */
 export function readApprovalStatus(
@@ -409,16 +344,14 @@ export function readApprovalStatus(
   path: string,
   table: string,
 ): ApprovalRequestStatus {
-  const value = row["status"];
-  if (value === "pending" || value === "approved" || value === "rejected" || value === "expired") {
-    return value;
-  }
-  throw new GraphStoreFormatError(
-    "malformed-row",
+  return readStoreClosedText(
+    row,
+    "status",
+    APPROVAL_STATUSES,
     path,
-    `graph-store: a ${table} row of ${path} carries an approval status of ${describeValue(value)}, which is not one this format records — refusing to read it approximately`,
-    value,
-    GRAPH_STORE_FORMAT_VERSION,
+    table,
+    (value) =>
+      `carries an approval status of ${describeValue(value)}, which is not one this format records`,
   );
 }
 
@@ -435,7 +368,19 @@ export const APPROVAL_DEADLINE_REASON =
 
 /** Refuse an approval request that violates the record model before it is stored. */
 export function assertApprovalRequestShape(record: ApprovalRequestRecord): void {
-  readApprovalGrant(record.authority);
+  try {
+    readApprovalGrant(record.authority);
+  } catch (error) {
+    if (error instanceof GraphStoreWriteError) throw error;
+    throw new GraphStoreWriteError(
+      "invalid-record",
+      "graph-store: the approval authority of attempt " +
+      JSON.stringify(record.attemptId) +
+      " is not a valid approval grant (" +
+      errorText(error) +
+      ") — the request was not written",
+    );
+  }
   if (record.authority.mode === "independent-review" &&
     (!record.requestedBy || record.requestedBy.sessionId === record.approverSessionId)) {
     throw new GraphStoreWriteError("invalid-record", "independent review requires a distinct requester and approver");
@@ -494,12 +439,11 @@ export function readReexecutionRow(
   const startedAt = row["successor_started_at"];
   const hasSuccessor = typeof successor === "string" && successor.length > 0;
   if (hasSuccessor !== (typeof startedAt === "number")) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRow(
       path,
-      `graph-store: a ${table} row of ${path} carries a half-written successor (run id ${describeValue(successor)}, started at ${describeValue(startedAt)}) — refusing to read it approximately`,
+      table,
+      `carries a half-written successor (run id ${describeValue(successor)}, started at ${describeValue(startedAt)})`,
       successor,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   // BOTH COLUMNS ARE READ THROUGH THE STORE'S REFUSING READERS: a value that is
@@ -574,6 +518,46 @@ export function assertControlWriteShape(write: RunControlWrite): void {
   requireStoreIdentifier(decision.reason, "control.reason");
   requireStoreEpoch(decision.decidedAt, "control.decidedAt");
   assertPrincipalShape(decision.decidedBy, "control.decidedBy");
+  if (control !== undefined) {
+    // THE DECISION AND THE RUN FACT ARE TWO PROJECTIONS OF ONE TRUSTED FACT.
+    // Same command for a different reason/time/principal would persist two
+    // contradictory audit records in one transaction, so every shared field is
+    // required to agree rather than re-derived silently.
+    if (decision.reason !== control.reason) {
+      throw new GraphStoreWriteError(
+        "invalid-record",
+        "graph-store: the control decision records reason " +
+        JSON.stringify(decision.reason) +
+        " while the run control fact records " +
+        JSON.stringify(control.reason) +
+        " — one write cannot record two reasons, so nothing was written",
+      );
+    }
+    if (decision.decidedAt !== control.decidedAt) {
+      throw new GraphStoreWriteError(
+        "invalid-record",
+        "graph-store: the control decision records decidedAt " +
+        String(decision.decidedAt) +
+        " while the run control fact records " +
+        String(control.decidedAt) +
+        " — one write cannot record two decision times, so nothing was written",
+      );
+    }
+    const decisionSession = decision.decidedBy?.sessionId;
+    const controlSession = control.decidedBy?.sessionId;
+    const decisionAgent = decision.decidedBy?.agentId;
+    const controlAgent = control.decidedBy?.agentId;
+    if (decisionSession !== controlSession || decisionAgent !== controlAgent) {
+      throw new GraphStoreWriteError(
+        "invalid-record",
+        "graph-store: the control decision records principal " +
+        JSON.stringify({ sessionId: decisionSession, agentId: decisionAgent }) +
+        " while the run control fact records " +
+        JSON.stringify({ sessionId: controlSession, agentId: controlAgent }) +
+        " — one write cannot record two principals, so nothing was written",
+      );
+    }
+  }
   // THE SUCCESSOR LINK IS PART OF THE RETRY'S SHAPE (the DDL's CHECK says the
   // same): a retry that named no successor could never answer which attempt it
   // minted, and a successor on another command would name an attempt that
@@ -621,6 +605,17 @@ export function assertPrincipalShape(
   field: string,
 ): void {
   if (principal === undefined) return;
+  const raw: unknown = principal;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new GraphStoreWriteError(
+      "invalid-record",
+      "graph-store: " +
+      field +
+      " is " +
+      describeValue(raw) +
+      ", not a principal record with a sessionId — the record was not written",
+    );
+  }
   requireStoreIdentifier(principal.sessionId, field + ".sessionId");
   if (
     principal.agentId !== undefined &&
@@ -663,26 +658,6 @@ export function assertOriginShape(
     );
   }
   requireStoreEpoch(now, "origin.updatedAt");
-}
-
-/** Refuse a field that is not a non-empty identifier. */
-export function requireStoreIdentifier(value: unknown, field: string): void {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new GraphStoreWriteError(
-      "invalid-record",
-      `graph-store: ${field} is ${describeValue(value)}, not a non-empty identifier — the record was not written`,
-    );
-  }
-}
-
-/** Refuse a timestamp that is not epoch milliseconds. */
-export function requireStoreEpoch(value: unknown, field: string): void {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new GraphStoreWriteError(
-      "invalid-record",
-      `graph-store: ${field} is ${describeValue(value)}, not epoch milliseconds (a safe integer) — the record was not written`,
-    );
-  }
 }
 
 /** The explicit refusal the create-once rule needs. */
@@ -767,12 +742,11 @@ export function refusalOf(
   const kind = readOptionalStoreText(entry, "refused_kind", filePath, table);
   const at = readOptionalStoreEpoch(entry, "refused_at", filePath, table);
   if ((kind === undefined) !== (at === undefined)) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRecord(
       filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} carries half a refusal record (kind ${describeValue(kind)}, at ${describeValue(at)}) — refusing to read it approximately`,
+      `the execution binding for effect ${JSON.stringify(effect.effectId)}`,
+      `carries half a refusal record (kind ${describeValue(kind)}, at ${describeValue(at)})`,
       kind ?? at,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   if (kind === undefined || at === undefined) return Object.freeze({});
@@ -781,27 +755,41 @@ export function refusalOf(
     kind !== "conflicting-execution" &&
     kind !== "unproven-failure"
   ) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRecord(
       filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} records refusal kind ${describeValue(kind)}, which this build does not write — refusing to read it approximately`,
+      `the execution binding for effect ${JSON.stringify(effect.effectId)}`,
+      `records refusal kind ${describeValue(kind)}, which this build does not write`,
       kind,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   const ownerId = readOptionalStoreText(entry, "refused_owner_id", filePath, table);
   if (ownerId === undefined) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw unreadableRecord(
       filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} records a refusal without the owner that asked — refusing to read it approximately`,
+      `the execution binding for effect ${JSON.stringify(effect.effectId)}`,
+      "records a refusal without the owner that asked",
       kind,
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
-  const generation = readOptionalStoreEpoch(entry, "refused_generation", filePath, table);
+  const generation = readOptionalStoreInteger(entry, "refused_generation", filePath, table);
+  if (generation !== undefined && generation < 1) {
+    throw unreadableRecord(
+      filePath,
+      `the execution binding for effect ${JSON.stringify(effect.effectId)}`,
+      `carries refusal generation ${String(generation)}, which is not a claim this store mints`,
+      generation,
+    );
+  }
   const executionId = readOptionalStoreText(entry, "refused_execution_id", filePath, table);
-  const count = readStoreEpoch(entry, "refused_count", filePath, table);
+  const count = readStoreInteger(entry, "refused_count", filePath, table);
+  if (count < 0) {
+    throw unreadableRecord(
+      filePath,
+      `the execution binding for effect ${JSON.stringify(effect.effectId)}`,
+      `carries refusal count ${String(count)}, which is not a count this store records`,
+      count,
+    );
+  }
   return Object.freeze({
     refused: Object.freeze({
       kind,
@@ -814,84 +802,52 @@ export function refusalOf(
   });
 }
 
-/** Read one nullable TEXT column, or `undefined` when SQL NULL. */
-export function readOptionalStoreText(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): string | undefined {
-  const value = row[column];
-  if (value === null || value === undefined) return undefined;
-  return readStoreText(row, column, path, table);
-}
-
-/** Read one nullable INTEGER column, or `undefined` when SQL NULL. */
-export function readOptionalStoreEpoch(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): number | undefined {
-  const value = row[column];
-  if (value === null || value === undefined) return undefined;
-  return readStoreEpoch(row, column, path, table);
-}
-
 /** Decode one execution-binding row into the record the reader answers with. */
 export function decodeExecutionRow(row: unknown, filePath: string): ExecutionBindingRecord {
-  const entry = asStoreRow(row, filePath, GRAPH_STORE_TABLES.executions);
-  const effect = {
-    graphId: readStoreText(entry, "graph_id", filePath, GRAPH_STORE_TABLES.executions),
-    effectId: readStoreText(entry, "effect_id", filePath, GRAPH_STORE_TABLES.executions),
-    attemptId: readStoreText(entry, "attempt_id", filePath, GRAPH_STORE_TABLES.executions),
-  };
   const table = GRAPH_STORE_TABLES.executions;
-  const state = entry["state"];
-  if (state !== "pending" && state !== "creating" && state !== "created") {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} carries state ${describeValue(state)}, which is not pending, creating or created — refusing to read it approximately`,
-      state,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  const generation = readStoreEpoch(entry, "owner_generation", filePath, table);
-  if (generation < 1) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} carries claim generation ${String(generation)}, which is not a claim this store mints — refusing to read it approximately`,
-      generation,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
-  const releasedAt = readOptionalStoreEpoch(entry, "released_at", filePath, table);
-  if (releasedAt !== undefined && state !== "pending") {
-    throw new GraphStoreFormatError(
-      "malformed-row",
-      filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} is ${state} and carries a release instant — a released claim is pending, so refusing to read it approximately`,
-      state,
-      GRAPH_STORE_FORMAT_VERSION,
-    );
-  }
+  const entry = asStoreRow(row, filePath, table);
   // The record is assembled in the FIELD ORDER this reader has always written,
-  // so a row that reaches a JSON renderer keeps its exact key order; the three
-  // pieces are read in the row's own column order as well.
+  // so a row that reaches a JSON renderer keeps its exact key order; the
+  // effect identity is read once and reused by the refusal checks below.
   const identity = {
     graphId: readStoreText(entry, "graph_id", filePath, table),
     effectId: readStoreText(entry, "effect_id", filePath, table),
     attemptId: readStoreText(entry, "attempt_id", filePath, table),
   };
+  const subject = `the execution binding for effect ${JSON.stringify(identity.effectId)}`;
+  const state = entry["state"];
+  if (state !== "pending" && state !== "creating" && state !== "created") {
+    throw unreadableRecord(
+      filePath,
+      subject,
+      `carries state ${describeValue(state)}, which is not pending, creating or created`,
+      state,
+    );
+  }
+  const generation = readStoreInteger(entry, "owner_generation", filePath, table);
+  if (generation < 1) {
+    throw unreadableRecord(
+      filePath,
+      subject,
+      `carries claim generation ${String(generation)}, which is not a claim this store mints`,
+      generation,
+    );
+  }
+  const releasedAt = readOptionalStoreEpoch(entry, "released_at", filePath, table);
+  if (releasedAt !== undefined && state !== "pending") {
+    throw malformedRowRefusal(
+      filePath,
+      `graph-store: ${subject} is ${state} and carries a release instant — a released claim is pending, so refusing to read it approximately`,
+      state,
+    );
+  }
   const claim = {
     ownerId: readStoreText(entry, "owner_id", filePath, table),
     generation,
   };
   const release = {
     ...(releasedAt === undefined ? {} : { releasedAt }),
-    ...refusalOf(entry, effect, filePath, table),
+    ...refusalOf(entry, identity, filePath, table),
   };
   const times = {
     claimedAt: readStoreEpoch(entry, "claimed_at", filePath, table),
@@ -913,12 +869,10 @@ export function decodeExecutionRow(row: unknown, filePath: string): ExecutionBin
     });
   }
   if (readOptionalStoreText(entry, "execution_id", filePath, table) !== undefined) {
-    throw new GraphStoreFormatError(
-      "malformed-row",
+    throw malformedRowRefusal(
       filePath,
-      `graph-store: the execution binding for effect ${JSON.stringify(effect.effectId)} is ${state} and still carries an execution id — only a created binding names an execution, so refusing to read it approximately`,
+      `graph-store: ${subject} is ${state} and still carries an execution id — only a created binding names an execution, so refusing to read it approximately`,
       entry["execution_id"],
-      GRAPH_STORE_FORMAT_VERSION,
     );
   }
   return Object.freeze({ ...identity, state, ...claim, ...release, ...times });
@@ -937,10 +891,19 @@ export function sameOrigin(
   return left.sessionId === right.sessionId && left.agent === right.agent;
 }
 
-export function readStoredApprovalGrant(row: Record<string, unknown>, path: string, table: string) {
+export function readStoredApprovalGrant(
+  row: Record<string, unknown>,
+  path: string,
+  table: string,
+): ApprovalGrant {
+  const parsed = readStoreJson(row, "authority", path, table);
   try {
-    return readApprovalGrant(JSON.parse(readStoreText(row, "authority", path, table)));
-  } catch {
-    throw new GraphStoreFormatError("malformed-row", path, "approval authority is malformed", undefined, GRAPH_STORE_FORMAT_VERSION);
+    return readApprovalGrant(parsed);
+  } catch (error) {
+    throw malformedRowRefusal(
+      path,
+      "graph-store: approval authority is malformed (" + errorText(error) + ")",
+      parsed,
+    );
   }
 }

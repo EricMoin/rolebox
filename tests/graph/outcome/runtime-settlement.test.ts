@@ -305,6 +305,12 @@ describe("resolveSettlementPreconditions", () => {
     });
     const result = resolveSettlementPreconditions(fixture.input);
     expect(result.kind).toBe("ok");
+    if (result.kind !== "ok") throw new Error("expected ok");
+    expect(result.at).toBe(1234);
+    expect(result.hostIdentity).toEqual({ kind: "none" });
+    expect(result.state).toBe(fixture.state);
+    expect(result.identity).toMatchObject({ graphId: GRAPH_ID, attemptId: "node#1" });
+    expect(fixture.mocks.blockingApproval).not.toHaveBeenCalled();
   });
 
   it("returns the preflight refusal without touching the ledger or state", () => {
@@ -448,7 +454,7 @@ describe("resolveSettlementPreconditions", () => {
       });
       const result = resolveSettlementPreconditions(fixture.input);
       expect(result).toEqual({ kind: "refusal", refusal: approvalBlockRefusal(request) });
-      expect(result.kind === "refusal" && result.refusal.path).toBe("$.attempt_id");
+      expect(result.kind === "refusal" && result.refusal.path).toBe("$.attemptId");
       expect(fixture.mocks.blockingApproval).toHaveBeenCalledWith(GRAPH_ID, "node#1");
     },
   );
@@ -589,7 +595,7 @@ describe("classifySubmissionVerdict", () => {
         path: "$.attemptId",
         message:
           'outcome-runtime: attempt "node#1" of node "node" in graph "settlement-test" ' +
-          "was SUPERSEDED by the trusted retry decided at 70 (retry it) while this submission " +
+          'was SUPERSEDED by the trusted retry decided at 70 ("retry it") while this submission ' +
           "was being decided, so nothing was accepted: no receipt, no accepted event, no " +
           "state advance and no successor effect was written for it — the successor attempt " +
           '"node#2" carries the node forward',
@@ -720,7 +726,12 @@ describe("acceptedSubmissionResult", () => {
     } as unknown as OutcomeAdvance;
   }
 
-  it("resolves dispatch requests, re-reads state, launches and assembles key order", () => {
+  /**
+   * Shared fixture for the split accepted-result assembly cases: the real
+   * acceptedSubmissionResult runs once over deterministic doubles, recording
+   * the resolve → readState → launch order.
+   */
+  function acceptedResultFixture() {
     const order: string[] = [];
     const decisionValue = decision("accepted") as AcceptedDecision;
     const receiptValue = receipt("accepted");
@@ -745,10 +756,18 @@ describe("acceptedSubmissionResult", () => {
         launched.push([...requests]);
       },
     });
+    return { order, decisionValue, receiptValue, launched, readStateValue, result };
+  }
+
+  it("resolves planned dispatch requests in order, re-reads state and launches once", () => {
+    const { order, launched } = acceptedResultFixture();
     expect(order).toEqual(["request:a#1", "request:b#2", "readState", "launch"]);
-    expect(Object.keys(result)).toEqual([
-      "kind", "decision", "receipt", "state", "dispatched", "replayed", "stop", "progress",
-    ]);
+    expect(launched[0]).toEqual([requestA, requestB]);
+    expect(launched[0]![0]).toBe(requestA);
+  });
+
+  it("assembles the accepted result from the decision, receipt, re-read state and progress", () => {
+    const { decisionValue, receiptValue, readStateValue, result } = acceptedResultFixture();
     expect(result.kind).toBe("accepted");
     expect(result.decision).toBe(decisionValue);
     expect(result.receipt).toBe(receiptValue);
@@ -756,10 +775,12 @@ describe("acceptedSubmissionResult", () => {
     expect(result.stop).toBe((readStateValue as unknown as { stop: unknown }).stop);
     expect(result.progress).toBe(progress);
     expect(result.replayed).toBe(false);
+  });
+
+  it("returns the resolved dispatch requests frozen", () => {
+    const { result } = acceptedResultFixture();
     expect(result.dispatched).toEqual([requestA, requestB]);
     expect(Object.isFrozen(result.dispatched)).toBe(true);
-    expect(launched[0]).toEqual([requestA, requestB]);
-    expect(launched[0]![0]).toBe(requestA);
   });
 
   it("falls back to the planned state when the re-read throws or returns undefined", () => {
@@ -857,7 +878,7 @@ describe("acceptedSubmissionResult", () => {
     expect("progress" in result).toBe(false);
   });
 
-  it("omits stop when the persisted state has none and propagates request failures", () => {
+  it("omits stop and progress when the persisted state has none", () => {
     const result = acceptedSubmissionResult({
       decision: decision("accepted") as AcceptedDecision,
       receipt: receipt("accepted"),
@@ -868,11 +889,12 @@ describe("acceptedSubmissionResult", () => {
       readState: () => view(),
       launch: () => {},
     });
-    expect(Object.keys(result)).toEqual([
-      "kind", "decision", "receipt", "state", "dispatched", "replayed",
-    ]);
+    expect(result).toMatchObject({ kind: "accepted", replayed: false });
     expect("stop" in result).toBe(false);
+    expect("progress" in result).toBe(false);
+  });
 
+  it("propagates a dispatch request failure before reading state or launching", () => {
     const readState = vi.fn();
     const launch = vi.fn();
     expect(() => acceptedSubmissionResult({

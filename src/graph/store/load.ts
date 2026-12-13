@@ -13,7 +13,7 @@ import { GraphStore, type BorrowedConnection } from "./graph-store.ts";
  *
  * `value` is the open, read-only store when the verdict is `valid`; the other
  * branches carry no handle. `Migration` is `never` because no conversion is
- * registered — see the module header.
+ * registered.
  */
 export type GraphStoreLoadResult = DomainLoadResult<GraphStore, never>;
 

@@ -56,7 +56,7 @@ export interface ObserveSpec {
   inject?: string;
   /** Mark this evidence tag as observed. */
   set_evidence?: string;
-  /** Extract the ```{name} fenced block from the assistant message into artifact {name}. */
+  /** Extract the `<name>...</name>` block (or ```{name} fence) from the assistant message into artifact {name}. */
   capture_artifact?: string;
   /** Store the tool's args payload (JSON-serialized) as an artifact under this name. */
   capture_payload_as?: string;
@@ -78,9 +78,35 @@ export interface ObserveSpec {
   };
 }
 
-export const BUILTIN_OBSERVE_EVENTS = ["tool_after", "message", "activate"] as const;
+/**
+ * Optional frontmatter fields shared by parsed {@link FunctionMetadata} and a
+ * resolved {@link ResolvedFunction}.
+ */
+export interface FunctionSpecFields {
+  /** Parameter declarations: name → default value or description */
+  params?: Record<string, string>;
+  phase?: string;
+  priority?: number;
+  requires?: string[];
+  produces?: string;
+  consumes?: string;
+  gate?: Condition;
+  continue_until?: Condition;
+  requires_evidence?: string[];
+  observe?: ObserveSpec[];
+  transitions?: TransitionSpec[];
+  state_schema_version?: number;
+  continue_max?: number;
+  handlers?: string;
+}
 
-/** When `when` becomes true, activate/deactivate the listed functions. */
+/**
+ * When `when` becomes true, activate/deactivate the listed functions.
+ *
+ * The literal sentinel `"gate"` refers to the owning function's current gate
+ * result (see `evaluateGateAndTransitions` in function/phase-machine.ts)
+ * instead of a named condition.
+ */
 export interface TransitionSpec {
   when: Condition;
   activate?: string[];

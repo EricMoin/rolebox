@@ -155,12 +155,12 @@ describe("auditGraphStore — an entry-level blocker is classified, not degraded
 
     const entry = entryOf(report, AUDIT_DECLARATION.name);
     expect(entry.classification).toBe("blocked");
-    expect(entry.blockerCodes).toContain("state-malformed");
+    expect(entry.blockerCodes).toContain("state-plan-mismatch");
     expect(entry.phase).toBeUndefined();
 
     const blocker = report.blockers.find(
       (candidate) =>
-        candidate.code === "state-malformed" && candidate.graphId === AUDIT_DECLARATION.name,
+        candidate.code === "state-plan-mismatch" && candidate.graphId === AUDIT_DECLARATION.name,
     );
     expect(blocker).toBeDefined();
     // CLASSIFIED: the code carries the axis that owns it ...
@@ -168,7 +168,7 @@ describe("auditGraphStore — an entry-level blocker is classified, not degraded
     // ... and the contained reason, never the raw fall-through rendering.
     expect(blocker?.detail.length).toBeGreaterThan(0);
     expect(blocker?.detail).not.toBe(
-      "graph " + JSON.stringify(AUDIT_DECLARATION.name) + ": state-malformed",
+      "graph " + JSON.stringify(AUDIT_DECLARATION.name) + ": state-plan-mismatch",
     );
   });
 });

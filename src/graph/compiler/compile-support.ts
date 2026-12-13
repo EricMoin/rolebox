@@ -1,5 +1,6 @@
 import { compareText } from "../domain/reading.ts";
 import type { ContractContentSnapshot, ContractIdentityIndex, ContractRef } from "../contracts/contract-definition.ts";
+import { stronglyConnectedComponents } from "../cycle-detection.ts";
 import { entryNodesOf, feederSourcesOf, joinSatisfiedBy } from "../outcome/join-state.ts";
 import type { AcceptanceRequirementV3 } from "./declaration-v3.ts";
 import type {
@@ -11,6 +12,118 @@ import type {
 import type { CompletionPolicyBody, CompletionPolicyIdentityIndex, CompletionPolicySnapshot } from "../policy/completion-policy.ts";
 import type { CompileCode, CompileIssue, CompileResult } from "./compile-types.ts";
 
+/** Prebuilt forward/reverse adjacency for one edge list. */
+export interface EdgeAdjacency {
+  /** Sources of every edge entering a node, in edge declaration order. */
+  readonly incoming: ReadonlyMap<string, readonly string[]>;
+  /** Targets of every edge leaving a node, in edge declaration order. */
+  readonly outgoing: ReadonlyMap<string, readonly string[]>;
+}
+
+/**
+ * Build the forward and reverse adjacency maps ONCE for a graph topology.
+ *
+ * `upstreamOf` used to rebuild the reverse map on every call, and the join
+ * feasibility check scanned the whole edge list per candidate per round. One
+ * adjacency map serves all readers without changing any answer.
+ */
+export function edgeAdjacencyOf(edges: readonly CompiledEdge[]): EdgeAdjacency {
+  const incomingLists = new Map<string, string[]>();
+  const outgoingLists = new Map<string, string[]>();
+  for (const edge of edges) {
+    const incoming = incomingLists.get(edge.to);
+    if (incoming === undefined) incomingLists.set(edge.to, [edge.from]);
+    else incoming.push(edge.from);
+    const outgoing = outgoingLists.get(edge.from);
+    if (outgoing === undefined) outgoingLists.set(edge.from, [edge.to]);
+    else outgoing.push(edge.to);
+  }
+  const incoming = new Map<string, readonly string[]>();
+  for (const [id, list] of incomingLists) incoming.set(id, list);
+  const outgoing = new Map<string, readonly string[]>();
+  for (const [id, list] of outgoingLists) outgoing.set(id, list);
+  return { incoming, outgoing };
+}
+
+/** Every ancestor reachable to `start` over a prebuilt reverse adjacency. */
+export function upstreamIn(
+  adjacency: EdgeAdjacency,
+  start: string,
+): ReadonlySet<string> {
+  const seen = new Set<string>();
+  const stack = [...(adjacency.incoming.get(start) ?? [])];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined || seen.has(current)) continue;
+    seen.add(current);
+    for (const parent of adjacency.incoming.get(current) ?? []) {
+      if (!seen.has(parent)) stack.push(parent);
+    }
+  }
+  return seen;
+}
+
+/** Every node a declared edge path can reach `start` FROM (its ancestors). */
+export function upstreamOf(
+  edges: readonly CompiledEdge[],
+  start: string,
+): ReadonlySet<string> {
+  return upstreamIn(edgeAdjacencyOf(edges), start);
+}
+
+const EMPTY_IDS: readonly string[] = [];
+
+/**
+ * The topology facts the join-feasibility scan reads, computed once per call:
+ * node lookup, prebuilt incoming/outgoing adjacency (deduplicated), entry nodes
+ * and the cached feeder list of every declared node.
+ */
+interface JoinScanIndex {
+  readonly nodesById: ReadonlyMap<string, CompiledNode>;
+  readonly entries: readonly CompiledNode[];
+  readonly incoming: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly outgoing: ReadonlyMap<string, readonly string[]>;
+  readonly feeders: ReadonlyMap<string, readonly string[]>;
+  /** SCC id of every edge endpoint: two nodes share one iff each reaches the other. */
+  readonly componentOf: ReadonlyMap<string, number>;
+}
+
+function joinScanIndexOf(body: JoinTopology): JoinScanIndex {
+  const entries = entryNodesOf(body);
+  const nodesById = new Map<string, CompiledNode>();
+  const feeders = new Map<string, readonly string[]>();
+  for (const node of body.nodes) {
+    if (!nodesById.has(node.id)) nodesById.set(node.id, node);
+    feeders.set(node.id, feederSourcesOf(body, node.id));
+  }
+  const incomingSets = new Map<string, Set<string>>();
+  const outgoingSets = new Map<string, Set<string>>();
+  for (const edge of body.edges) {
+    let incoming = incomingSets.get(edge.to);
+    if (incoming === undefined) {
+      incoming = new Set<string>();
+      incomingSets.set(edge.to, incoming);
+    }
+    incoming.add(edge.from);
+    let outgoing = outgoingSets.get(edge.from);
+    if (outgoing === undefined) {
+      outgoing = new Set<string>();
+      outgoingSets.set(edge.from, outgoing);
+    }
+    outgoing.add(edge.to);
+  }
+  const incoming = new Map<string, ReadonlySet<string>>();
+  for (const [id, sources] of incomingSets) incoming.set(id, sources);
+  const outgoing = new Map<string, readonly string[]>();
+  for (const [id, targets] of outgoingSets) outgoing.set(id, [...targets]);
+  const componentOf = new Map<string, number>();
+  const scc = stronglyConnectedComponents(body.edges);
+  for (const [componentId, members] of scc.components) {
+    for (const member of members) componentOf.set(member, componentId);
+  }
+  return { nodesById, entries, incoming, outgoing, feeders, componentOf };
+}
+
 /**
  * The nodes a plan dispatches before `targetId`: its ENTRY nodes, then the
  * transitive closure of the runtime's own arm rule — a node runs once a
@@ -20,52 +133,79 @@ import type { CompileCode, CompileIssue, CompileResult } from "./compile-types.t
  * `targetId` is excluded from the result, and as a predecessor, because it must
  * run after every feeder it waits for: it can never be the reason one of them
  * ran first. That is the whole question this answers — nothing reachable only
- * THROUGH the node under test is dispatchable before it.
+ * THROUGH the node under test is dispatchable before it. `targetId` is
+ * `undefined` for the base closure with no excluded node.
+ *
+ * Worklist propagation over the prebuilt adjacency computes the same monotone
+ * fixed point as the old full-graph rescan: a candidate is rechecked whenever
+ * one of its sources becomes runnable, never in repeated whole-node rounds.
  */
-export function dispatchableBefore(
-  plan: JoinTopology,
-  entries: readonly CompiledNode[],
-  targetId: string,
+function dispatchableBefore(
+  index: JoinScanIndex,
+  targetId: string | undefined,
 ): Set<string> {
   const runnable = new Set<string>();
   const queue: string[] = [];
-  for (const entry of entries) {
+  let head = 0;
+  const queued = new Set<string>();
+  const enqueueTargets = (sourceId: string): void => {
+    for (const target of index.outgoing.get(sourceId) ?? EMPTY_IDS) {
+      if (target === targetId || runnable.has(target) || queued.has(target)) continue;
+      queued.add(target);
+      queue.push(target);
+    }
+  };
+  for (const entry of index.entries) {
     if (entry.id === targetId || runnable.has(entry.id)) continue;
     runnable.add(entry.id);
-    queue.push(entry.id);
+    enqueueTargets(entry.id);
   }
-  for (let round = 0; round <= plan.nodes.length; round += 1) {
-    let grew = false;
-    for (const candidate of plan.nodes) {
-      if (candidate.id === targetId || runnable.has(candidate.id)) continue;
-      const reachedBy = plan.edges.some(
-        (edge) => edge.to === candidate.id && edge.from !== targetId && runnable.has(edge.from),
-      );
-      if (!reachedBy) continue;
-      if (
-        !joinSatisfiedBy(
-          candidate,
-          runnable,
-          feederSourcesOf(plan, candidate.id),
-        )
-      ) {
-        continue;
+  while (head < queue.length) {
+    const candidateId = queue[head]!;
+    head++;
+    queued.delete(candidateId);
+    if (candidateId === targetId || runnable.has(candidateId)) continue;
+    const candidate = index.nodesById.get(candidateId);
+    if (candidate === undefined) continue;
+    const incoming = index.incoming.get(candidateId);
+    if (incoming === undefined) continue;
+    let reachedBy = false;
+    for (const source of incoming) {
+      if (source !== targetId && runnable.has(source)) {
+        reachedBy = true;
+        break;
       }
-      runnable.add(candidate.id);
-      grew = true;
     }
-    if (!grew) break;
+    if (!reachedBy) continue;
+    if (
+      !joinSatisfiedBy(
+        candidate,
+        runnable,
+        index.feeders.get(candidateId) ?? EMPTY_IDS,
+      )
+    ) {
+      continue;
+    }
+    runnable.add(candidateId);
+    enqueueTargets(candidateId);
   }
   return runnable;
 }
 
 export function unsatisfiableJoinsOf(body: JoinTopology): CompileIssue[] {
-  const entries = entryNodesOf(body);
+  const index = joinScanIndexOf(body);
+  const entries = index.entries;
   const entryIds = new Set(entries.map((node) => node.id));
   const issues: CompileIssue[] = [];
+  // One base closure answers every node whose feeders the node cannot reach:
+  // removing a node from the starting set / predecessor rule only changes the
+  // dispatchability of nodes it can reach, and a feeder is affected only when a
+  // cycle puts the node and that feeder in the same SCC. Nodes absent from the
+  // base closure cannot contribute as predecessors, so they reuse it too.
+  let baseRunnable: Set<string> | undefined;
   for (const node of body.nodes) {
     if (entryIds.has(node.id)) continue;
-    const feeders = feederSourcesOf(body, node.id);
+    const feeders = index.feeders.get(node.id) ?? EMPTY_IDS;
     if (feeders.length === 0) continue;
     // The nodes this declaration can DISPATCH BEFORE the node under test — the
     // closure the runtime's own arm rule computes: the entry nodes run at start,
@@ -79,7 +219,16 @@ export function unsatisfiableJoinsOf(body: JoinTopology): CompileIssue[] {
     // from the graph: it must run after every feeder its join waits for, so it
     // cannot be the reason a feeder runs first, and a feeder that only this node
     // would reach is not dispatchable first either.
-    const runnable = dispatchableBefore(body, entries, node.id);
+    baseRunnable ??= dispatchableBefore(index, undefined);
+    const nodeComponent = index.componentOf.get(node.id);
+    const feederInCycle = feeders.some(
+      (feeder) =>
+        feeder === node.id ||
+        (nodeComponent !== undefined && index.componentOf.get(feeder) === nodeComponent),
+    );
+    const runnable = baseRunnable.has(node.id) && feederInCycle
+      ? dispatchableBefore(index, node.id)
+      : baseRunnable;
     if (joinSatisfiedBy(node, runnable, feeders)) continue;
     for (const feeder of feeders) {
       if (runnable.has(feeder)) continue;
@@ -99,30 +248,6 @@ export function unsatisfiableJoinsOf(body: JoinTopology): CompileIssue[] {
     }
   }
   return issues;
-}
-
-/** Every node a declared edge path can reach `start` FROM (its ancestors). */
-export function upstreamOf(
-  edges: readonly CompiledEdge[],
-  start: string,
-): ReadonlySet<string> {
-  const reverse = new Map<string, string[]>();
-  for (const edge of edges) {
-    const list = reverse.get(edge.to);
-    if (list === undefined) reverse.set(edge.to, [edge.from]);
-    else list.push(edge.from);
-  }
-  const seen = new Set<string>();
-  const stack = [...(reverse.get(start) ?? [])];
-  while (stack.length > 0) {
-    const current = stack.pop();
-    if (current === undefined || seen.has(current)) continue;
-    seen.add(current);
-    for (const parent of reverse.get(current) ?? []) {
-      if (!seen.has(parent)) stack.push(parent);
-    }
-  }
-  return seen;
 }
 
 /**
@@ -260,25 +385,6 @@ export function issue(code: CompileCode, message: string, path: string): Compile
 /** The diagnostic path of a node. */
 export function nodePath(id: string): string {
   return `nodes.${id}`;
-}
-
-/** Whether a value is a non-empty string. */
-export function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-/** Whether a value is a finite number the canonical digest can represent. */
-export function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-/** Whether a value is a positive safe integer (the capability-legality rule). */
-export function isPositiveSafeInteger(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    value > 0
-  );
 }
 
 /** A contract ref as a diagnostic token: `"id"@"revision"`. */

@@ -18,9 +18,16 @@ import type {
   BudgetUsageInput,
   BudgetUsageResult,
 } from "../ledger/types.ts";
-import { GraphStoreWriteError } from "./errors.ts";
-import { malformedRow } from "./format.ts";
-import { asRow, readText, requireIdentifier as requireIdentifierValue } from "./row-readers.ts";
+import { GraphStoreWriteError, readChangedRowCount, wrapStoreWrite } from "./errors.ts";
+import {
+  asRow,
+  malformedRow,
+  readAmount,
+  readCount,
+  readOptionalAmount,
+  readText,
+  requireIdentifier as requireIdentifierValue,
+} from "./row-readers.ts";
 import {
   GRAPH_STORE_TABLES,
   type BudgetReservationColumnName,
@@ -322,65 +329,6 @@ function requireAmount(value: unknown, field: string): number {
   return value;
 }
 
-/** A declared ceiling: absent, or a finite non-negative number. */
-function optionalAmount(value: unknown, field: string): number | undefined {
-  if (value === undefined || value === null) return undefined;
-  return requireAmount(value, field);
-}
-
-// ── Row readers ─────────────────────────────────────────────────────────────
-
-/** One INTEGER column as a non-negative safe integer. */
-function readCount(
-  row: Record<string, unknown>,
-  column: string,
-  filePath: string,
-  table: string,
-): number {
-  const value = row[column];
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw malformedRow(
-      filePath,
-      table,
-      `${column} is ${describeValue(value)}, not a non-negative safe integer`,
-    );
-  }
-  return value;
-}
-
-/** One nullable numeric column: absent stays absent, a value must be finite. */
-function readOptionalAmount(
-  row: Record<string, unknown>,
-  column: string,
-  filePath: string,
-  table: string,
-): number | undefined {
-  const value = row[column];
-  if (value === null || value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    throw malformedRow(
-      filePath,
-      table,
-      `${column} is ${describeValue(value)}, not a finite non-negative number`,
-    );
-  }
-  return value;
-}
-
-/** One required numeric column. */
-function readAmount(
-  row: Record<string, unknown>,
-  column: string,
-  filePath: string,
-  table: string,
-): number {
-  const value = readOptionalAmount(row, column, filePath, table);
-  if (value === undefined) {
-    throw malformedRow(filePath, table, `${column} is null where a value is required`);
-  }
-  return value;
-}
-
 // ── The tables ──────────────────────────────────────────────────────────────
 
 /**
@@ -417,13 +365,10 @@ export class BudgetTables {
 
   /** SQLite's own count of rows THIS connection's last statement changed. */
   private changes(): number {
-    const row = asRow(
+    return readChangedRowCount(
       this.db.query("SELECT changes() AS changed").get(),
-      this.filePath,
-      GRAPH_STORE_TABLES.budgetReservations,
+      "the budget write",
     );
-    const changed = row["changed"];
-    return typeof changed === "number" ? changed : 0;
   }
 
   /**
@@ -511,7 +456,7 @@ export class BudgetTables {
       ? undefined
       : requireCount(input.maxExecutions, "budget.maxExecutions");
     const table = GRAPH_STORE_TABLES.budgetReservations;
-    return this.join(() => {
+    return wrapStoreWrite("reserveDispatch", () => this.join(() => {
       this.lockWrite(graphId);
       this.requireRunId(graphId, runId);
       const statement = reserveDispatchStatement({
@@ -551,7 +496,7 @@ export class BudgetTables {
         kind: "exhausted" as const,
         exhausted: this.exhaustionOf(graphId, runId, nodeId, limits, maxExecutions),
       });
-    });
+    }));
   }
 
   /**
@@ -645,7 +590,7 @@ export class BudgetTables {
    * delayed bill is a usage fact like any other. A row already reconciled is
    * NOT rewritten: the same numbers replay it, different numbers are IGNORED
    * with the standing fact returned, because adding a second report for one
-   * attempt is the double count plan §5 A13 forbids. An attempt this store
+   * attempt would double count that attempt. An attempt this store
    * never reserved is APPENDED as a settled fact: external billing that arrives
    * after the fact is recorded, never dropped.
    *
@@ -676,7 +621,7 @@ export class BudgetTables {
       costUsd: requireAmount(input.usage.costUsd, "budget.usage.costUsd"),
     });
     const table = GRAPH_STORE_TABLES.budgetReservations;
-    return this.join(() => {
+    return wrapStoreWrite("reconcileUsage", () => this.join(() => {
       this.lockWrite(graphId);
       this.requireRunId(graphId, runId);
       // THE ROW THE ATTEMPT ALREADY HOLDS IS THE AUTHORITY ON WHICH RUN THE FACT
@@ -775,7 +720,7 @@ export class BudgetTables {
         );
       }
       return Object.freeze({ kind: "reconciled" as const, reservation: reconciled });
-    });
+    }));
   }
 
   /** The verdict for a usage report against an already-reconciled row. */
@@ -826,7 +771,7 @@ export class BudgetTables {
     const attemptId = requireBudgetIdentifier(input.attemptId, "budget.attemptId");
     const at = requireCount(input.at, "budget.at");
     const table = GRAPH_STORE_TABLES.budgetReservations;
-    return this.join(() => {
+    return wrapStoreWrite("releaseReservation", () => this.join(() => {
       this.lockWrite(graphId);
       this.requireRunId(graphId, runId);
       this.db.run(
@@ -843,16 +788,70 @@ export class BudgetTables {
       const changed = this.changes();
       const existing = this.readReservationIn(graphId, attemptId, runId);
       if (existing === undefined) {
+        if (changed !== 0) {
+          throw new GraphStoreWriteError(
+            "invalid-record",
+            "graph-store: the budget reservation of attempt " +
+            JSON.stringify(attemptId) +
+            " was reported released but cannot be read back — no release is reported",
+          );
+        }
         return Object.freeze({ kind: "absent" as const });
       }
-      if (existing.status === "released" && changed === 1) {
+      if (existing.nodeId !== nodeId) {
+        // The row under (graph, run, attempt) belongs to ANOTHER node. Reporting
+        // it as a replay would claim a release that never touched this node and
+        // leave its reservation standing forever, so the mismatch is refused.
+        throw new GraphStoreWriteError(
+          "invalid-record",
+          "graph-store: the budget reservation of attempt " +
+          JSON.stringify(attemptId) +
+          " belongs to node " +
+          JSON.stringify(existing.nodeId) +
+          " and not to the released node " +
+          JSON.stringify(nodeId) +
+          " — nothing was released",
+        );
+      }
+      if (changed === 1) {
+        if (existing.status !== "released") {
+          throw new GraphStoreWriteError(
+            "invalid-record",
+            "graph-store: the budget reservation of attempt " +
+            JSON.stringify(attemptId) +
+            " changed a row for release but reads back with status " +
+            JSON.stringify(existing.status) +
+            " — no release is reported",
+          );
+        }
         return Object.freeze({ kind: "released" as const, reservation: existing });
+      }
+      if (changed !== 0) {
+        throw new GraphStoreWriteError(
+          "invalid-record",
+          "graph-store: the release of attempt " +
+          JSON.stringify(attemptId) +
+          " changed " +
+          String(changed) +
+          " rows — a release touches at most one reservation, so no release is reported",
+        );
+      }
+      if (existing.status === "reserved") {
+        // The row still carries the exact key the UPDATE named and is still
+        // reserved, yet the conditional UPDATE changed no row: the guarded write
+        // and the store disagree, so a replay would be a fabricated success.
+        throw new GraphStoreWriteError(
+          "invalid-record",
+          "graph-store: the reservation of attempt " +
+          JSON.stringify(attemptId) +
+          " is still reserved after a release that changed no row — the guarded write and the store disagree, so no release is reported",
+        );
       }
       // A reconciled row keeps its real usage — a release is not a way to erase
       // a recorded fact — and an already-released row is the replay of the
       // release that stands.
       return Object.freeze({ kind: "replayed" as const, reservation: existing });
-    });
+    }));
   }
 
   // ── Reads ─────────────────────────────────────────────────────────────────

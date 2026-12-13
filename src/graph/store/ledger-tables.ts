@@ -1,4 +1,4 @@
-import { describeValue, hasExactKeys } from "../domain/reading.ts";
+import { describeValue } from "../domain/reading.ts";
 import type { DatabaseDriver } from "../../memory/db-driver.ts";
 import { errorText } from "../../utils/error-text.ts";
 import {
@@ -15,7 +15,7 @@ import {
   type SubmissionKey,
 } from "../ledger/types.ts";
 import { isArtifactId } from "./artifacts.ts";
-import { GraphStoreWriteError } from "./errors.ts";
+import { GraphStoreWriteError, readChangedRowCount, wrapStoreWrite } from "./errors.ts";
 import {
   encodeAcceptedData,
   encodeJsonBody,
@@ -27,8 +27,17 @@ import type {
   AcceptedData,
   JsonValue,
 } from "../domain/accepted.ts";
-import { malformedRow } from "./format.ts";
-import { asRow, readText, requireIdentifier } from "./row-readers.ts";
+import {
+  asRow,
+  isClosedRecord,
+  malformedRow,
+  readClosedText,
+  readEpoch,
+  readJsonBody,
+  readText,
+  requireEpoch,
+  requireIdentifier,
+} from "./row-readers.ts";
 import { GRAPH_STORE_TABLES, STOPPING_CONTROL_COMMAND_SQL } from "./schema.ts";
 import type { AcceptedResultRecord, GraphAcceptanceBatch } from "./records.ts";
 
@@ -38,74 +47,36 @@ function isNoRow(value: unknown): boolean {
   return value === undefined;
 }
 
-/** Read one INTEGER column as epoch milliseconds. */
-function readEpoch(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): number {
-  const value = row[column];
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw malformedRow(
-      path,
-      table,
-      `${column} is ${describeValue(value)}, not epoch milliseconds (a safe integer)`,
-    );
-  }
-  return value;
-}
+const RECEIPT_DECISIONS = ["accepted", "rejected"] as const;
+const EFFECT_STATUSES = ["pending", "started", "done", "failed"] as const satisfies
+  readonly EffectStatus[];
 
 /** Read the `decision` column as the closed vocabulary. */
 function readDecision(
   row: Record<string, unknown>,
   path: string,
 ): "accepted" | "rejected" {
-  const value = row["decision"];
-  if (value === "accepted" || value === "rejected") return value;
-  throw malformedRow(
+  return readClosedText(
+    row,
+    "decision",
+    RECEIPT_DECISIONS,
     path,
     GRAPH_STORE_TABLES.receipts,
-    `decision is ${describeValue(value)}, not "accepted" or "rejected"`,
+    (value) =>
+      `decision is ${describeValue(value)}, not "accepted" or "rejected"`,
   );
 }
 
 /** Read the `status` column as the closed vocabulary. */
 function readStatus(row: Record<string, unknown>, path: string): EffectStatus {
-  const value = row["status"];
-  if (
-    value === "pending" ||
-    value === "started" ||
-    value === "done" ||
-    value === "failed"
-  ) {
-    return value;
-  }
-  throw malformedRow(
+  return readClosedText(
+    row,
+    "status",
+    EFFECT_STATUSES,
     path,
     GRAPH_STORE_TABLES.pendingEffects,
-    `status is ${describeValue(value)}, not pending, started, done or failed`,
+    (value) => `status is ${describeValue(value)}, not pending, started, done or failed`,
   );
-}
-
-/** Read one JSON body column and parse its TEXT value. */
-function readJsonBody(
-  row: Record<string, unknown>,
-  column: string,
-  path: string,
-  table: string,
-): unknown {
-  const text = readText(row, column, path, table);
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed;
-  } catch (error) {
-    throw malformedRow(
-      path,
-      table,
-      `${column} is not readable JSON (${errorText(error)})`,
-    );
-  }
 }
 
 /** Read the effect payload column. */
@@ -141,10 +112,10 @@ function readAcceptedData(
   }
   const record = body as Record<string, unknown>;
   const kind = record["kind"];
-  if (kind === "absent" && hasExactKeys(record, ["kind"])) {
+  if (kind === "absent" && isClosedRecord(record, ["kind"])) {
     return Object.freeze({ kind: "absent" as const });
   }
-  if (kind === "value" && hasExactKeys(record, ["kind", "value"])) {
+  if (kind === "value" && isClosedRecord(record, ["kind", "value"])) {
     return Object.freeze({
       kind: "value" as const,
       value: record["value"] as JsonValue,
@@ -194,12 +165,7 @@ type RetainedArtifactReading =
  * is a problem".
  */
 function readRetainedArtifactElement(value: unknown): RetainedArtifactReading {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value) ||
-    !hasExactKeys(value as Record<string, unknown>, RETAINED_ARTIFACT_KEYS)
-  ) {
+  if (!isClosedRecord(value, RETAINED_ARTIFACT_KEYS)) {
     return {
       kind: "refused",
       detail:
@@ -207,7 +173,7 @@ function readRetainedArtifactElement(value: unknown): RetainedArtifactReading {
         "record a retained artifact revision is",
     };
   }
-  const record = value as Record<string, unknown>;
+  const record = value;
   const ref = record["ref"];
   const artifactId = record["artifactId"];
   const digest = record["digest"];
@@ -373,21 +339,6 @@ function toAcceptedResult(
 //
 // The JSON representability and size gates this file applies live in
 // `json.ts`; the batch rules below are the port's own record model.
-
-/** Refuse a timestamp that is not epoch milliseconds. */
-function requireEpoch(
-  value: unknown,
-  field: string,
-  problem: "invalid-batch" | "invalid-graph-state" | "invalid-effect" | "invalid-record" = "invalid-batch",
-  consequence = "the batch was not written",
-): void {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new GraphStoreWriteError(
-      problem,
-      `acceptance-ledger: ${field} is ${describeValue(value)}, not epoch milliseconds (a safe integer) — ${consequence}`,
-    );
-  }
-}
 
 /**
  * Refuse a retained-artifact list this store could not read back.
@@ -640,7 +591,7 @@ function supersededVerdict(decision: ControlDecisionRecord): CommitResult {
 
 /**
  * The `attempt-stopped` verdict for one attempt a trusted STOPPING control
- * decision ended (P3 item 1).
+ * decision ended.
  *
  * ONE owner of the wording, exactly like {@link controlledVerdict} and
  * {@link supersededVerdict}, so the acceptance fast path and the guarded write
@@ -666,13 +617,13 @@ function attemptStoppedVerdict(decision: ControlDecisionRecord): CommitResult {
 
 /**
  * The `approval-blocked` verdict for an attempt paused on a request that is not
- * `approved` (P3 item 3).
+ * `approved`.
  *
  * ONE owner of the wording, exactly like {@link controlledVerdict}, so the fast
  * path and the guarded write refuse a batch in the same words. The text names
  * the request's own status and deadline and says what opens the gate, so a
  * worker reading the refusal knows the repair is a DECISION, which a submitted
- * payload can never be (§3.4).
+ * payload can never satisfy.
  */
 function approvalBlockedVerdict(request: ApprovalRequestRecord): CommitResult {
   const gate =
@@ -784,6 +735,196 @@ function closedRunEffectRefusal(
  */
 const UNMINTED_RUN_ID = "run:unminted";
 
+// ── Conditional batch-write SQL ─────────────────────────────────────────────
+
+/** One SQL predicate and the positional bindings it consumes, in order. */
+interface SqlFragment {
+  readonly sql: string;
+  readonly params: readonly (string | number | null)[];
+}
+
+/** One guard of the batch write: a NOT EXISTS predicate plus its bindings. */
+interface BatchWriteGuard {
+  readonly sql: string;
+  readonly params: readonly string[];
+}
+
+/** The graph's CURRENT run id, selected by the latest run sequence. */
+const CURRENT_RUN_ID_SQL =
+  `(SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}` +
+  ` WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1)`;
+
+/**
+ * The FIVE trust guards shared by the replacement UPDATE and the INSERT.
+ *
+ * Each builder owns its predicate AND its bindings together, so adding or
+ * changing a guard updates both conditional writes and cannot shift a
+ * positional parameter into the wrong clause. The list is a conjunction in the
+ * order the guarded write has always declared, and every builder binds the
+ * placeholders of its own predicate.
+ */
+function batchWriteGuards(graphId: string, attemptId: string): readonly BatchWriteGuard[] {
+  return [
+    // THE RUN: a graph whose CURRENT run carries a trusted control fact.
+    {
+      sql:
+        `NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
+           WHERE graph_id = ? AND control_command IS NOT NULL
+             AND run_id = ${CURRENT_RUN_ID_SQL}
+         )`,
+      params: [graphId, graphId],
+    },
+    // THE ATTEMPT: a trusted retry superseded it.
+    {
+      sql:
+        `NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+           WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
+         )`,
+      params: [graphId, attemptId],
+    },
+    // THE CLOSED RUN: an effect row of the attempt belongs to another run.
+    {
+      sql:
+        `NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
+           WHERE graph_id = ? AND attempt_id = ?
+             AND run_id <> ${CURRENT_RUN_ID_SQL}
+         )`,
+      params: [graphId, attemptId, graphId],
+    },
+    // THE APPROVAL GATE: a request that is not approved blocks acceptance.
+    {
+      sql:
+        `NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
+           WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
+         )`,
+      params: [graphId, attemptId],
+    },
+    // THE STOPPING DECISION: a node-scoped stop or run-wide stop ended it.
+    {
+      sql:
+        `NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
+           WHERE graph_id = ? AND attempt_id = ?
+             AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
+         )`,
+      params: [graphId, attemptId],
+    },
+  ];
+}
+
+/** Render the guards as one WHERE predicate plus their ordered bindings. */
+function batchGuardClause(guards: readonly BatchWriteGuard[]): SqlFragment {
+  return {
+    sql: guards.map((guard, index) => index === 0 ? guard.sql : `AND ${guard.sql}`).join("\n"),
+    params: guards.flatMap((guard) => guard.params),
+  };
+}
+
+/** Bind one conditional statement, proving placeholders and values stay paired. */
+function boundStatement(
+  sql: string,
+  params: readonly (string | number | null)[],
+  subject: string,
+): SqlFragment {
+  const placeholders = sql.split("?").length - 1;
+  if (placeholders !== params.length) {
+    throw new GraphStoreWriteError(
+      "invalid-record",
+      `acceptance-ledger: the ${subject} statement has ${placeholders} placeholders but ` +
+      `${params.length} bindings — refusing to run a conditional write whose guards and ` +
+      "bindings are not a matched pair",
+    );
+  }
+  return { sql, params };
+}
+
+/**
+ * The conditional receipt write of one batch.
+ *
+ * `replacingRejected` supersedes a prior rejection in place, additionally
+ * requiring that row to still be the rejected receipt with this digest and no
+ * accepted event for the attempt to exist. Both forms carry the SAME five trust
+ * guards, generated from {@link batchWriteGuards}; the statement is refused
+ * before execution if its placeholder and binding counts disagree.
+ */
+function receiptWriteStatement(
+  receipt: ReceiptRecord,
+  replacingRejected: boolean,
+): SqlFragment {
+  const guards = batchGuardClause(batchWriteGuards(receipt.graphId, receipt.attemptId));
+  if (replacingRejected) {
+    return boundStatement(
+      `UPDATE ${GRAPH_STORE_TABLES.receipts}
+         SET plan_revision = ?, proposal_digest = ?, decision = ?, committed_at = ?
+       WHERE graph_id = ? AND attempt_id = ? AND submission_id = ?
+         AND decision = 'rejected' AND proposal_digest = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM ${GRAPH_STORE_TABLES.acceptedEvents}
+           WHERE graph_id = ? AND attempt_id = ?
+         )
+         AND ${guards.sql}`,
+      [
+        receipt.planRevision,
+        receipt.proposalDigest,
+        receipt.decision,
+        receipt.committedAt,
+        receipt.graphId,
+        receipt.attemptId,
+        receipt.submissionId,
+        receipt.proposalDigest,
+        receipt.graphId,
+        receipt.attemptId,
+        ...guards.params,
+      ],
+      "rejected-receipt replacement",
+    );
+  }
+  return boundStatement(
+    `INSERT INTO ${GRAPH_STORE_TABLES.receipts}
+       (graph_id, attempt_id, submission_id, plan_revision, proposal_digest, decision, committed_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?
+     WHERE ${guards.sql}`,
+    [
+      receipt.graphId,
+      receipt.attemptId,
+      receipt.submissionId,
+      receipt.planRevision,
+      receipt.proposalDigest,
+      receipt.decision,
+      receipt.committedAt,
+      ...guards.params,
+    ],
+    "receipt insert",
+  );
+}
+
+/**
+ * The shared replay/conflict verdict for an existing receipt, or `undefined`
+ * when the accepted batch may supersede a prior rejection.
+ */
+function receiptVerdict(
+  receipt: ReceiptRecord,
+  existing: ReceiptRecord,
+): CommitResult | undefined {
+  if (existing.proposalDigest !== receipt.proposalDigest) {
+    return {
+      kind: "conflict",
+      reason:
+        `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
+        `is already committed with proposal digest ${existing.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
+        "a submission key is bound to the proposal committed under it, and nothing was written",
+    };
+  }
+  if (existing.decision === "accepted" || receipt.decision === "rejected") {
+    return { kind: "replayed", receipt: existing };
+  }
+  return undefined;
+}
+
 // ── The tables ──────────────────────────────────────────────────────────────
 
 /**
@@ -801,19 +942,19 @@ export class LedgerTables {
    * The graph's RUN-LEVEL control fact, read through the store that owns the
    * run tables. Injected rather than re-queried here so the SQL of
    * `graph_runs` keeps ONE owner and this class only asks the question it
-   * needs answered inside the acceptance transaction (P3 item 1).
+   * needs answered inside the acceptance transaction.
    */
   private readonly readRunControl: (graphId: string) => RunControlRecord | undefined;
   /**
    * The graph's CURRENT run id, read through the store that owns the run
-   * tables. Every effect and state row is filed under it (P3 item 2), and the
-   * resolution happens inside the WRITING transaction, so a row can never be
-   * committed without the run it belongs to.
+   * tables. Every effect and state row is filed under it, and the resolution
+   * happens inside the WRITING transaction, so a row can never be committed
+   * without the run it belongs to.
    */
   private readonly readCurrentRunId: (graphId: string) => string | undefined;
   /**
-   * The `retry` decision that SUPERSEDED one attempt, if any (P3 item 2), read
-   * through the store that owns the control table for the same reason: the
+   * The `retry` decision that SUPERSEDED one attempt, if any, read through the
+   * store that owns the control table for the same reason: the
    * acceptance core needs the fact inside the transaction that refuses the
    * batch, and the SQL of `graph_control_decisions` keeps ONE owner.
    */
@@ -822,8 +963,8 @@ export class LedgerTables {
     attemptId: string,
   ) => ControlDecisionRecord | undefined;
   /**
-   * The STOPPING control decision that ended one attempt, if any (P3 item 1),
-   * read through the store that owns the control table. Injected for the same
+   * The STOPPING control decision that ended one attempt, if any, read through
+   * the store that owns the control table. Injected for the same
    * reason the fact above is: the acceptance core needs the row inside the
    * transaction that refuses the batch, and the SQL of
    * `graph_control_decisions` keeps ONE owner. Its command list is GENERATED
@@ -834,9 +975,9 @@ export class LedgerTables {
     attemptId: string,
   ) => ControlDecisionRecord | undefined;
   /**
-   * The approval request that BLOCKS one attempt's acceptance, if any (P3 item
-   * 3), read through the store that owns the approval table. Injected for the
-   * same reason the two facts above are: the acceptance core needs the row
+   * The approval request that BLOCKS one attempt's acceptance, if any, read
+   * through the store that owns the approval table. Injected for the same
+   * reason the two facts above are: the acceptance core needs the row
    * inside the transaction that refuses the batch, and the SQL of
    * `graph_approval_requests` keeps ONE owner. An `approved` request is NOT a
    * block and is answered `undefined`.
@@ -917,6 +1058,19 @@ export class LedgerTables {
     return current;
   }
 
+  /**
+   * Take SQLite's RESERVED write lock before a read on this transaction.
+   *
+   * A zero-row no-op UPDATE is a write statement (so it waits on busy_timeout
+   * instead of failing a shared-to-reserved lock promotion under a racing
+   * writer), matches no row (so it fires no trigger and writes no change when
+   * the method later classifies as a no-op), and gives every write path the
+   * same write-first ordering the rest of the store uses.
+   */
+  private lockWrite(): void {
+    this.db.run(`UPDATE ${GRAPH_STORE_TABLES.meta} SET id = id WHERE 0`);
+  }
+
   // ── Commit ────────────────────────────────────────────────────────────────
 
   /**
@@ -954,20 +1108,52 @@ export class LedgerTables {
   }
 
   /**
+   * The trust-gate verdict for one attempt, or `undefined` when every gate is
+   * open.
+   *
+   * ONE classification path for the acceptance fast path and the re-read that
+   * explains a refused guarded write, in the same fixed order: run control →
+   * superseding retry → stopping decision → closed run → blocking approval.
+   * The run-control check stays FIRST so a run-wide stop answers `controlled`;
+   * {@link stoppingVerdict} re-reads the run fact AFTER the decision so a
+   * run-wide command committed inside that window still answers `controlled`
+   * at both call sites rather than `attempt-stopped`.
+   *
+   * For the fast path these reads avoid opening a write transaction for a batch
+   * already refused; the authoritative decision stays inside the guarded batch
+   * write below.
+   */
+  private batchTrustVerdict(graphId: string, attemptId: string): CommitResult | undefined {
+    const control = this.readRunControl(graphId);
+    if (control !== undefined) return controlledVerdict(control);
+    const superseded = this.readSupersedingRetry(graphId, attemptId);
+    if (superseded !== undefined) return supersededVerdict(superseded);
+    const stopped = this.stoppingVerdict(graphId, attemptId);
+    if (stopped !== undefined) return stopped;
+    const closedRun = this.supersededRunOf(graphId, attemptId);
+    if (closedRun !== undefined) return supersededRunVerdict(graphId, attemptId, closedRun);
+    const blocked = this.readBlockingApproval(graphId, attemptId);
+    if (blocked !== undefined) return approvalBlockedVerdict(blocked);
+    return undefined;
+  }
+
+  /**
    * Commit one acceptance batch atomically.
    *
-   * The protocol rules are evaluated in this order — replay, conflict,
-   * settled, controlled — and only a batch that clears all four reaches the
-   * write. The write itself runs inside ONE transaction and the verdict is
-   * returned only after that transaction committed; a refusal inside it
-   * propagates as a {@link GraphStoreWriteError} with nothing persisted.
+   * The receipt is checked for replay/conflict, then the attempt's prior
+   * settlement, then the trust gates (run control, superseded retry, stopping
+   * decision, closed run, blocking approval). Only a batch that clears every
+   * check reaches the guarded write. The write itself runs inside ONE
+   * transaction and the verdict is returned only after that transaction
+   * committed; a refusal inside it propagates as a
+   * {@link GraphStoreWriteError} with nothing persisted.
    */
   commitAccepted(batch: GraphAcceptanceBatch): CommitResult {
     assertBatchShape(batch);
     const receipt = batch.receipt;
 
     const existing = this.lookupReceipt(receipt);
-    // A REJECTION IS OPEN UNTIL AN ACCEPTED EVENT EXISTS (GE-04). A rejected
+    // A REJECTION IS OPEN UNTIL AN ACCEPTED EVENT EXISTS. A rejected
     // decision wrote a receipt — the durable record of that decision — but it
     // settled nothing, and the repair for a failing artifact, command or schema
     // gate often changes facts OUTSIDE the proposal. Replaying the stale
@@ -977,18 +1163,8 @@ export class LedgerTables {
     // attempt; once accepted, the receipt stays idempotent (replayed), and a
     // fresh rejection after acceptance still replays the accepted receipt.
     if (existing !== undefined) {
-      if (existing.proposalDigest !== receipt.proposalDigest) {
-        return {
-          kind: "conflict",
-          reason:
-            `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
-            `is already committed with proposal digest ${existing.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
-            "a submission key is bound to the proposal committed under it, and nothing was written",
-        };
-      }
-      if (existing.decision === "accepted" || receipt.decision === "rejected") {
-        return { kind: "replayed", receipt: existing };
-      }
+      const verdict = receiptVerdict(receipt, existing);
+      if (verdict !== undefined) return verdict;
     }
     const replacingRejected =
       existing !== undefined &&
@@ -1008,96 +1184,30 @@ export class LedgerTables {
       };
     }
 
-    // CONTROL IS NOT OUTCOME (P3 item 1, plan §3.4). An acceptance for a run a
-    // trusted command STOPPED commits nothing. This read is the FAST PATH: a
-    // run already known to carry a control fact refuses the batch without
-    // opening a write transaction, and a control fact is never cleared, so its
-    // verdict cannot go stale. It is NOT the guarantee — the authoritative
-    // check is the FIRST STATEMENT of the batch write below, inside the same
-    // atomic boundary as the rows it guards (see {@link writeBatch}).
-    const control = this.readRunControl(receipt.graphId);
-    if (control !== undefined) return controlledVerdict(control);
-    // A SUPERSEDED ATTEMPT ACCEPTS NOTHING (P3 item 2). Same shape as the
-    // control fast path: the fact is never cleared, so a decision read here
-    // cannot go stale, and the authoritative check is the second `WHERE NOT
-    // EXISTS` of the batch write below.
-    const superseded = this.readSupersedingRetry(receipt.graphId, receipt.attemptId);
-    if (superseded !== undefined) return supersededVerdict(superseded);
-    // A STOPPED ATTEMPT ACCEPTS NOTHING (P3 item 1). A node-scoped `failure`
-    // or `timeout` ends ONE attempt and a run-wide `cancel`/`budget-stop` ends
-    // the run while recording a decision on each in-flight attempt: in every
-    // case the named attempt accepts nothing afterwards. Same shape as the
-    // checks around it — a stopping decision is never cleared, so a fact read
-    // here cannot go stale, and the authoritative check is the fifth `WHERE NOT
-    // EXISTS` of the batch write below. The run-control check above stays FIRST
-    // on purpose: a run-wide stop answers `controlled`, so `cancel` and
-    // `budget-stop` keep their own named verdict. THE CLASSIFICATION IS
-    // {@link stoppingVerdict}, which reads the run fact again AFTER the
-    // decision: the two reads are not one snapshot, so a run-wide command that
-    // claimed the run between the check above and this line would otherwise be
-    // answered `attempt-stopped` — a verdict whose reason says the run keeps
-    // executing, which stops being true the instant that command commits.
-    const stopped = this.stoppingVerdict(receipt.graphId, receipt.attemptId);
-    if (stopped !== undefined) return stopped;
-    // A CLOSED RUN ACCEPTS NOTHING (P3 item 2, the re-execution). An attempt
-    // that belongs to a run the graph has SUPERSEDED can never settle: its
-    // result would be a new terminal fact about a run whose receipts are already
-    // the record of what that run accepted. Same shape as the two checks above —
-    // a run never becomes current again, so a fact read here cannot go stale, and
-    // the authoritative check is the third `WHERE NOT EXISTS` of the batch write
-    // below.
-    const closedRun = this.supersededRunOf(receipt.graphId, receipt.attemptId);
-    if (closedRun !== undefined) {
-      return supersededRunVerdict(receipt.graphId, receipt.attemptId, closedRun);
-    }
-    // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL ACCEPTS NOTHING (P3 item 3). Same
-    // shape as the five checks above: the row's status never becomes MORE
-    // permissive on its own (only a recorded decision moves it, and a decision is
-    // terminal once taken), so a block read here cannot go stale into an
-    // acceptance, and the authoritative check is the fourth `WHERE NOT EXISTS` of
-    // the batch write below.
-    const blocked = this.readBlockingApproval(receipt.graphId, receipt.attemptId);
-    if (blocked !== undefined) return approvalBlockedVerdict(blocked);
+    // THE TRUST GATES: a run stopped by a trusted command (controlled), an
+    // attempt superseded by a retry, stopped by a node/run command, belonging
+    // to a closed run, or paused on a non-approved request accepts nothing.
+    // This is the FAST PATH — the facts are never cleared, so a refusal read
+    // here cannot go stale, and the authoritative check is the guarded write
+    // inside {@link writeBatch}. The same classification runs again after a
+    // refused guarded write.
+    const trustRefusal = this.batchTrustVerdict(receipt.graphId, receipt.attemptId);
+    if (trustRefusal !== undefined) return trustRefusal;
 
     const write = (): CommitResult => {
       if (!this.writeBatch(batch, replacingRejected)) {
         const racedReceipt = this.lookupReceipt(receipt);
         if (racedReceipt !== undefined) {
-          if (racedReceipt.proposalDigest !== receipt.proposalDigest) {
-            return {
-              kind: "conflict",
-              reason:
-                `submission (graph ${receipt.graphId}, attempt ${receipt.attemptId}, submission ${receipt.submissionId}) ` +
-                `is already committed with proposal digest ${racedReceipt.proposalDigest}, and this batch carries ${receipt.proposalDigest} — ` +
-                "a submission key is bound to the proposal committed under it, and nothing was written",
-            };
-          }
-          if (racedReceipt.decision === "accepted" || receipt.decision === "rejected") {
-            return { kind: "replayed", receipt: racedReceipt };
-          }
+          const racedVerdict = receiptVerdict(receipt, racedReceipt);
+          if (racedVerdict !== undefined) return racedVerdict;
         }
-        // THE GUARD REFUSED THE BATCH: the run carried no control fact, the
-        // attempt carried no superseding retry and no stopping decision when the
-        // fast path read them, and the guarded write found one — a command
-        // committed in that window. The verdict is classified from the COMMITTED
-        // store (the facts this transaction can see), never assumed from the
-        // refusal, and NOTHING of the batch was written.
-        const raced = this.readRunControl(receipt.graphId);
-        if (raced !== undefined) return controlledVerdict(raced);
-        const retried = this.readSupersedingRetry(receipt.graphId, receipt.attemptId);
-        if (retried !== undefined) return supersededVerdict(retried);
-        // The same classification the fast path uses, so the two sites cannot
-        // disagree about the two facts they read: the run fact is read AFTER
-        // the decision, and a run-wide stop that claimed the run in between is
-        // answered `controlled` here too.
-        const racedStop = this.stoppingVerdict(receipt.graphId, receipt.attemptId);
-        if (racedStop !== undefined) return racedStop;
-        const racedRun = this.supersededRunOf(receipt.graphId, receipt.attemptId);
-        if (racedRun !== undefined) {
-          return supersededRunVerdict(receipt.graphId, receipt.attemptId, racedRun);
-        }
-        const racedApproval = this.readBlockingApproval(receipt.graphId, receipt.attemptId);
-        if (racedApproval !== undefined) return approvalBlockedVerdict(racedApproval);
+        // THE GUARD REFUSED THE BATCH: the run carried no trust-refusal fact
+        // when the fast path read them, and the guarded write found one — a
+        // command committed in that window. The verdict is classified from the
+        // COMMITTED store through the SAME helper as the fast path, never
+        // assumed from the refusal, and NOTHING of the batch was written.
+        const racedRefusal = this.batchTrustVerdict(receipt.graphId, receipt.attemptId);
+        if (racedRefusal !== undefined) return racedRefusal;
         throw new GraphStoreWriteError(
           "invalid-record",
           "acceptance-ledger: the batch write for graph " +
@@ -1113,141 +1223,18 @@ export class LedgerTables {
     // A commit issued inside a caller's transaction joins it: opening a second
     // transaction here would either be refused by the driver or, worse, commit
     // the batch before the caller's other writes did.
-    return this.join(write);
+    return wrapStoreWrite("commitAccepted", () => this.join(write));
   }
 
   /**
    * Write the receipt, the accepted event, the accepted result and every
    * pending effect — and answer whether the batch actually landed.
- */
+   */
   private writeBatch(batch: GraphAcceptanceBatch, replacingRejected = false): boolean {
     try {
       const receipt = batch.receipt;
-      if (replacingRejected) {
-        // Supersede a prior rejection in place, guarded by the SAME run,
-        // supersession, closed-run, approval and stopping conditions as the
-        // insert below, plus: the row must still be the rejected receipt with
-        // this exact digest and no accepted event for the attempt may exist.
-        // The guarded UPDATE changes no row when any condition fails, so
-        // nothing of the replacement (or of the batch) is written.
-        this.db.run(
-          `UPDATE ${GRAPH_STORE_TABLES.receipts}
-             SET plan_revision = ?, proposal_digest = ?, decision = ?, committed_at = ?
-           WHERE graph_id = ? AND attempt_id = ? AND submission_id = ?
-             AND decision = 'rejected' AND proposal_digest = ?
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.acceptedEvents}
-               WHERE graph_id = ? AND attempt_id = ?
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
-               WHERE graph_id = ? AND control_command IS NOT NULL
-                 AND run_id = (
-                   SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-                   WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
-                 )
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-               WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
-               WHERE graph_id = ? AND attempt_id = ?
-                 AND run_id <> (
-                   SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-                   WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
-                 )
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
-               WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-               WHERE graph_id = ? AND attempt_id = ?
-                 AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
-             )`,
-          receipt.planRevision,
-          receipt.proposalDigest,
-          receipt.decision,
-          receipt.committedAt,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.submissionId,
-          receipt.proposalDigest,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          receipt.graphId,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          receipt.attemptId,
-        );
-      } else {
-        this.db.run(
-          `INSERT INTO ${GRAPH_STORE_TABLES.receipts}
-             (graph_id, attempt_id, submission_id, plan_revision, proposal_digest, decision, committed_at)
-           SELECT ?, ?, ?, ?, ?, ?, ?
-           WHERE NOT EXISTS (
-             SELECT 1 FROM ${GRAPH_STORE_TABLES.runs}
-             WHERE graph_id = ? AND control_command IS NOT NULL
-               AND run_id = (
-                 SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-                 WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
-               )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-             WHERE graph_id = ? AND attempt_id = ? AND command = 'retry'
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ${GRAPH_STORE_TABLES.pendingEffects}
-             WHERE graph_id = ? AND attempt_id = ?
-               AND run_id <> (
-                 SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-                 WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
-               )
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ${GRAPH_STORE_TABLES.approvalRequests}
-             WHERE graph_id = ? AND attempt_id = ? AND status <> 'approved'
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM ${GRAPH_STORE_TABLES.controlDecisions}
-             WHERE graph_id = ? AND attempt_id = ?
-               AND command IN (${STOPPING_CONTROL_COMMAND_SQL})
-           )`,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.submissionId,
-          receipt.planRevision,
-          receipt.proposalDigest,
-          receipt.decision,
-          receipt.committedAt,
-          receipt.graphId,
-          receipt.graphId,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          receipt.attemptId,
-          receipt.graphId,
-          // The approval guard: the attempt's request, if any.
-          receipt.graphId,
-          receipt.attemptId,
-          // The stopping guard: the attempt's own stopping decision, if any. Its
-          // command list is generated from `STOPPING_CONTROL_COMMANDS`, the one
-          // owner of the classification.
-          receipt.graphId,
-          receipt.attemptId,
-        );
-      }
+      const statement = receiptWriteStatement(receipt, replacingRejected);
+      this.db.run(statement.sql, ...statement.params);
       // A conditional write that matched nothing changed no row. A PRIMARY KEY
       // violation is NOT this case: the guard passing means the row was
       // selected, and a duplicate key throws and rolls the batch back instead.
@@ -1307,18 +1294,10 @@ export class LedgerTables {
    * controlled run where the batch simply did not commit.
    */
   private changes(): number {
-    const row = this.db.query("SELECT changes() AS changed").get();
-    const value =
-      typeof row === "object" && row !== null && !Array.isArray(row)
-        ? (row as Record<string, unknown>)["changed"]
-        : undefined;
-    if (typeof value !== "number") {
-      throw new GraphStoreWriteError(
-        "invalid-record",
-        "acceptance-ledger: the store did not answer how many rows the guarded batch write changed, so whether the batch landed cannot be established and no verdict is reported",
-      );
-    }
-    return value;
+    return readChangedRowCount(
+      this.db.query("SELECT changes() AS changed").get(),
+      "the acceptance-ledger batch write",
+    );
   }
 
   // ── Graph state ───────────────────────────────────────────────────────────
@@ -1353,7 +1332,7 @@ export class LedgerTables {
   }
 
   /**
-   * ONE RUN'S state snapshot, by its own id (P3 item 2).
+   * ONE RUN'S state snapshot, by its own id.
    *
    * This is the read that makes a superseded run's last position stay readable
    * after a re-execution: `readGraphState` answers the CURRENT run, this answers
@@ -1388,29 +1367,35 @@ export class LedgerTables {
    */
   writeGraphState(record: GraphStateRecord): void {
     assertGraphStateShape(record);
-    const runId = this.writeRunIdOf(record.graphId, record.runId);
-    try {
-      this.db.run(
-        `INSERT INTO ${GRAPH_STORE_TABLES.graphState}
-           (graph_id, run_id, plan_revision, body, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(graph_id, run_id) DO UPDATE SET
-           plan_revision = excluded.plan_revision,
-           body = excluded.body,
-           updated_at = excluded.updated_at`,
-        record.graphId,
-        runId,
-        record.planRevision,
-        encodeStateBody(record.body, record.graphId),
-        record.updatedAt,
-      );
-    } catch (error) {
-      if (error instanceof GraphStoreWriteError) throw error;
-      throw new GraphStoreWriteError(
-        "write-rejected",
-        `acceptance-ledger: the store rejected the state snapshot of graph ${record.graphId} (${errorText(error)}) — the transaction rolled back, so nothing from it was committed`,
-      );
-    }
+    wrapStoreWrite("writeGraphState", () => this.join(() => {
+      try {
+        // THE WRITE LOCK COMES FIRST: writeRunIdOf reads graph_runs below, and
+        // a transaction that reads before its first write must promote a shared
+        // lock, which SQLite rejects immediately under a racing writer.
+        this.lockWrite();
+        const runId = this.writeRunIdOf(record.graphId, record.runId);
+        this.db.run(
+          `INSERT INTO ${GRAPH_STORE_TABLES.graphState}
+             (graph_id, run_id, plan_revision, body, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(graph_id, run_id) DO UPDATE SET
+             plan_revision = excluded.plan_revision,
+             body = excluded.body,
+             updated_at = excluded.updated_at`,
+          record.graphId,
+          runId,
+          record.planRevision,
+          encodeStateBody(record.body, record.graphId),
+          record.updatedAt,
+        );
+      } catch (error) {
+        if (error instanceof GraphStoreWriteError) throw error;
+        throw new GraphStoreWriteError(
+          "write-rejected",
+          `acceptance-ledger: the store rejected the state snapshot of graph ${record.graphId} (${errorText(error)}) — the transaction rolled back, so nothing from it was committed`,
+        );
+      }
+    }));
   }
 
   // ── Reads ─────────────────────────────────────────────────────────────────
@@ -1455,7 +1440,7 @@ export class LedgerTables {
    * resume path for a process that died between the commit and the work.
    */
   pendingEffects(graphId: string, runId?: string): readonly PendingEffectRecord[] {
-    // RUN-SCOPED (G3). The explicit run wins; otherwise the graph's CURRENT run
+    // RUN-SCOPED. The explicit run wins; otherwise the graph's CURRENT run
     // — and a graph with no run identity has no addressable effect, because an
     // effect is written under a run (see `writeRunIdOf`).
     const scope = runId ?? this.readCurrentRunId(graphId);
@@ -1532,29 +1517,34 @@ export class LedgerTables {
    */
   writeEffect(record: PendingEffectRecord): void {
     assertEffectShape(record);
-    const runId = this.writeRunIdOf(record.graphId, record.runId);
-    try {
-      this.db.run(
-        `INSERT INTO ${GRAPH_STORE_TABLES.pendingEffects}
-           (graph_id, run_id, effect_id, attempt_id, kind, payload, created_at, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(graph_id, effect_id) DO NOTHING`,
-        record.graphId,
-        runId,
-        record.effectId,
-        record.attemptId,
-        record.kind,
-        encodePayload(record.payload, record.effectId),
-        record.createdAt,
-        record.status,
-      );
-    } catch (error) {
-      if (error instanceof GraphStoreWriteError) throw error;
-      throw new GraphStoreWriteError(
-        "write-rejected",
-        `acceptance-ledger: the store rejected effect ${record.effectId} of graph ${record.graphId} (${errorText(error)}) — the transaction rolled back, so nothing from it was committed`,
-      );
-    }
+    wrapStoreWrite("writeEffect", () => this.join(() => {
+      try {
+        // Write lock before writeRunIdOf's read of graph_runs (see ledger
+        // writeGraphState and transitionEffect for the lock-promotion reason).
+        this.lockWrite();
+        const runId = this.writeRunIdOf(record.graphId, record.runId);
+        this.db.run(
+          `INSERT INTO ${GRAPH_STORE_TABLES.pendingEffects}
+             (graph_id, run_id, effect_id, attempt_id, kind, payload, created_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(graph_id, effect_id) DO NOTHING`,
+          record.graphId,
+          runId,
+          record.effectId,
+          record.attemptId,
+          record.kind,
+          encodePayload(record.payload, record.effectId),
+          record.createdAt,
+          record.status,
+        );
+      } catch (error) {
+        if (error instanceof GraphStoreWriteError) throw error;
+        throw new GraphStoreWriteError(
+          "write-rejected",
+          `acceptance-ledger: the store rejected effect ${record.effectId} of graph ${record.graphId} (${errorText(error)}) — the transaction rolled back, so nothing from it was committed`,
+        );
+      }
+    }));
   }
 
   // ── Accepted results ──────────────────────────────────────────────────────
@@ -1642,80 +1632,49 @@ export class LedgerTables {
   // ── Effect lifecycle ──────────────────────────────────────────────────────
 
   markEffectStarted(graphId: string, effectId: string): EffectTransition {
-    return this.transitionEffect(graphId, effectId, "started");
+    return wrapStoreWrite("markEffectStarted", () =>
+      this.join(() => this.transitionEffect(graphId, effectId, "started")));
   }
 
   markEffectDone(graphId: string, effectId: string): EffectTransition {
-    return this.transitionEffect(graphId, effectId, "done");
+    return wrapStoreWrite("markEffectDone", () =>
+      this.join(() => this.transitionEffect(graphId, effectId, "done")));
   }
 
   markEffectFailed(graphId: string, effectId: string): EffectTransition {
-    return this.transitionEffect(graphId, effectId, "failed");
+    return wrapStoreWrite("markEffectFailed", () =>
+      this.join(() => this.transitionEffect(graphId, effectId, "failed")));
   }
 
   /**
    * Move one effect to `next`.
    *
-   * THE RUN FENCE IS PART OF THE CONDITIONAL UPDATE. The statement repeats the
-   * terminal guard read above AND carries the run condition itself, so the write
-   * that would rewrite the row is the write that decides whether the row's run
-   * is still the graph's current one: a re-execution committing between the read
-   * below and this statement cannot be overtaken, because the decision and the
-   * write are the same statement and there is no interval between them to race
-   * in. The reads above are the FAST PATH — a row that already NAMES a
-   * superseded run is refused without opening a write, and a run never becomes
-   * current again, so that fact cannot go stale. A row filed under the reserved
-   * pre-run id names no run and is deliberately left to the statement, which is
-   * what keeps the fence structural rather than read-then-write.
+   * THE CONDITIONAL UPDATE IS THE FIRST STATEMENT, so the transaction takes
+   * SQLite's write lock before any read classifies the row. A read-then-write
+   * shape fails its shared-to-reserved lock promotion immediately under a
+   * racing writer (`database is locked` without busy_timeout) and leaves a
+   * window between the read and the write. The UPDATE's WHERE clause carries
+   * the whole fence — no terminal status, not already `next`, and the row's run
+   * is the graph's current run (or the graph has no run identities yet) — so a
+   * row that does not move is classified by the reads BELOW, never assumed.
    *
-   * Nothing is reported as `transitioned` until `changes()` says a row moved. A
-   * refusal — or a row that settled between the read and the statement — is
-   * CLASSIFIED from the committed store by re-reading, exactly as the batch
-   * write's caller classifies its own refusal; it is never assumed.
+   * Terminal rows, repeated transitions, missing rows and a superseded run's
+   * effects are all answered from the stored row after the write matched
+   * nothing; nothing is reported as `transitioned` unless `changes()` says one
+   * row moved.
    */
   private transitionEffect(
     graphId: string,
     effectId: string,
     next: EffectStatus,
   ): EffectTransition {
-    const current = this.selectEffect(graphId, effectId);
-    if (current === undefined) {
-      return {
-        kind: "missing",
-        reason: `graph ${graphId} holds no effect ${effectId} — nothing was written`,
-      };
-    }
-    if (current.status === next) {
-      return { kind: "unchanged", effect: current };
-    }
-    if (current.status === "done" || current.status === "failed") {
-      return terminalEffectRefusal(graphId, current, next);
-    }
-    // A SUPERSEDED RUN'S EFFECTS ARE IMMUTABLE, exactly like its state (G3,
-    // P3 item 2). The row records work ONE run authorized; a re-executed graph's
-    // successor run never reads it, and a transition would rewrite a closed
-    // run's record of what it launched — the same write {@link writeRunIdOf}
-    // refuses for a state or an effect INSERT. The refusal NAMES the run, so a
-    // late platform confirmation is told why it did not land instead of being
-    // silently dropped, and the row stays visible with the status it had.
-    const currentRunId = this.readCurrentRunId(graphId);
-    if (
-      currentRunId !== undefined &&
-      current.runId !== undefined &&
-      current.runId !== currentRunId
-    ) {
-      return closedRunEffectRefusal(graphId, current, currentRunId);
-    }
     this.db.run(
       `UPDATE ${GRAPH_STORE_TABLES.pendingEffects}
        SET status = ?
        WHERE graph_id = ? AND effect_id = ?
          AND status NOT IN ('done', 'failed') AND status <> ?
          AND (
-           run_id = (
-             SELECT run_id FROM ${GRAPH_STORE_TABLES.runs}
-             WHERE graph_id = ? ORDER BY run_seq DESC LIMIT 1
-           )
+           run_id = ${CURRENT_RUN_ID_SQL}
            OR NOT EXISTS (SELECT 1 FROM ${GRAPH_STORE_TABLES.runs} WHERE graph_id = ?)
          )`,
       next,
@@ -1726,12 +1685,20 @@ export class LedgerTables {
       graphId,
     );
     if (this.changes() === 1) {
-      return { kind: "transitioned", effect: { ...current, status: next } };
+      const moved = this.selectEffect(graphId, effectId);
+      if (moved !== undefined) {
+        return { kind: "transitioned", effect: moved };
+      }
+      throw new GraphStoreWriteError(
+        "invalid-record",
+        `acceptance-ledger: the conditional transition of effect ${effectId} in graph ${graphId} ` +
+        "reported one changed row but the row cannot be read back — no verdict is reported",
+      );
     }
-    // THE STATEMENT MOVED NO ROW. The row settled in the window, or its run (or
-    // the reserved pre-run generation) is no longer the graph's current one, or
-    // the store contradicts itself — classify from the committed store, and
-    // refuse to invent a verdict when none of the facts explains the refusal.
+    // THE STATEMENT MOVED NO ROW. The row is missing, already `next`, terminal,
+    // filed under a run (or the reserved pre-run generation) that is no longer
+    // current, or the store contradicts itself — classify from the stored store
+    // and refuse to invent a verdict when none of the facts explains it.
     const settled = this.selectEffect(graphId, effectId);
     if (settled === undefined) {
       return {

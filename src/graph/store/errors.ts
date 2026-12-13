@@ -1,3 +1,5 @@
+import { errorText } from "../../utils/error-text.ts";
+
 // ── Format refusals ─────────────────────────────────────────────────────────
 
 /** Why a store file was refused. Stable identifiers; wording is not API. */
@@ -13,12 +15,17 @@ export type GraphStoreFormatProblem =
   | "older-format"
   /** The version row is missing, or its value is not a positive safe integer. */
   | "malformed-format"
-  /** The file is a SQLite store, but not this graph store. */
+  /**
+   * The file is not this build's graph store: a SQLite store with foreign
+   * tables, a file that cannot be read as SQLite, or a zero-byte authoritative
+   * file refused before SQLite could initialize it as a new store.
+   */
   | "foreign-store"
   /**
    * The version table exists, but the schema this version owns is incomplete or
    * reshaped — a table is missing, or a table's columns, affinities, NOT NULL
-   * declarations or PRIMARY KEY are not the ones this format writes.
+   * declarations, PRIMARY KEY, CHECK/UNIQUE constraints or DEFAULT clauses are
+   * not the ones this format writes.
    */
   | "incomplete-store"
   /** A row exists but violates the record model. */
@@ -103,9 +110,9 @@ export type GraphStoreWriteProblem =
   | "oversized-accepted-data"
   /** The store rejected a row (a uniqueness violation, a broken file). */
   | "write-rejected"
-  /** A nested `runInTransaction` — the boundary is one transaction. */
+  /** A nested transaction — the boundary is one transaction. */
   | "nested-transaction"
-  /** A `runInTransaction` callback that returned a promise. */
+  /** A transaction callback that returned a promise. */
   | "async-transaction";
 
 /**
@@ -135,5 +142,62 @@ export class GraphStoreClosedError extends Error {
     );
     this.name = "GraphStoreClosedError";
     this.operation = operation;
+  }
+}
+
+/**
+ * Read SQLite's changed-row count strictly, or refuse an unreadable counter.
+ *
+ * ONE policy for every conditional write in the store and the ledger: 0 means
+ * "the guard refused the write", so silently defaulting an unreadable counter
+ * to 0 would invent a verdict from a broken connection.
+ */
+export function readChangedRowCount(row: unknown, operation: string): number {
+  const changed =
+    typeof row === "object" && row !== null && !Array.isArray(row)
+      ? (row as Record<string, unknown>)["changed"]
+      : undefined;
+  if (typeof changed !== "number" || !Number.isSafeInteger(changed) || changed < 0) {
+    throw new GraphStoreWriteError(
+      "invalid-record",
+      "graph-store: the store did not answer how many rows " +
+      operation +
+      " changed, so whether it landed cannot be established and no verdict is reported",
+    );
+  }
+  return changed;
+}
+
+/**
+ * Run one store write operation and normalize every UNTYPED failure into the
+ * store's write error vocabulary.
+ *
+ * A raw SQLite/driver failure (constraint, I/O, busy lock) or a plain `Error`
+ * escaping a validation leaf must not surface as a different error family just
+ * because of which SQL statement happened to fail. Typed store errors
+ * (`GraphStoreWriteError`, `GraphStoreFormatError`, `GraphStoreClosedError`)
+ * pass through unchanged so their problem identifiers stay intact; everything
+ * else becomes `write-rejected` with the original reason preserved in the
+ * message. The transaction has already rolled back when these throw.
+ */
+export function wrapStoreWrite<R>(operation: string, work: () => R): R {
+  try {
+    return work();
+  } catch (error) {
+    if (
+      error instanceof GraphStoreWriteError ||
+      error instanceof GraphStoreFormatError ||
+      error instanceof GraphStoreClosedError
+    ) {
+      throw error;
+    }
+    throw new GraphStoreWriteError(
+      "write-rejected",
+      "graph-store: " +
+      operation +
+      " failed (" +
+      errorText(error) +
+      ") — the transaction rolled back, so nothing was reported as committed",
+    );
   }
 }

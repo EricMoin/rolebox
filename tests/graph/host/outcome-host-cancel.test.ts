@@ -11,7 +11,9 @@ import {
   deliverPreparedCancels,
   emptyCancelDeliveryReport,
   prepareCancelDeliveries,
+  resolveCancelReclaimAttempts,
   type CancelDeliveryLedger,
+  type CancelTargetLedger,
 } from "../../../src/graph/host/outcome-host-cancel.ts";
 import { cancelEffectIdOf } from "../../../src/graph/outcome/cancel.ts";
 import { dispatchEffectKeyOf } from "../../../src/graph/outcome/dispatch-effects.ts";
@@ -131,7 +133,7 @@ describe("cancelTargetDecisionsOf", () => {
       runId: "run-1",
       decisions: [cancel, timeout, budget, failure, retry, approval, otherRun],
     });
-    const ledger = { runInTransaction: vi.fn(), runs: fixture.runs } as unknown as CancelDeliveryLedger;
+    const ledger = { runInTransaction: vi.fn(), runs: fixture.runs } as unknown as CancelTargetLedger;
     const result = cancelTargetDecisionsOf(ledger, "graph-1");
     expect(fixture.readRun).toHaveBeenCalledWith("graph-1");
     expect(fixture.controlDecisions).toHaveBeenCalledWith("graph-1");
@@ -146,7 +148,7 @@ describe("cancelTargetDecisionsOf", () => {
     const older = decision("cancel", "a1", { runId: "run-0" });
     const fresh = decision("failure", "a2", { runId: "run-1" });
     const fixture = fakeRuns({ decisions: [older, fresh] });
-    const ledger = { runInTransaction: vi.fn(), runs: fixture.runs } as unknown as CancelDeliveryLedger;
+    const ledger = { runInTransaction: vi.fn(), runs: fixture.runs } as unknown as CancelTargetLedger;
     const result = cancelTargetDecisionsOf(ledger, "graph-1");
     expect(result.runId).toBeUndefined();
     expect(result.targets).toEqual([older]);
@@ -205,7 +207,7 @@ describe("prepareCancelDeliveries", () => {
     expect(prepared[1]!.entry).not.toHaveProperty("taskId");
   });
 
-  it("records the frozen intent and request step per target in order", () => {
+  function preparedTargetsFixture() {
     const order: string[] = [];
     const fixture = ledgerSpy(order);
     const decisions = [decision("cancel", "a1"), decision("timeout", "a2")];
@@ -222,6 +224,11 @@ describe("prepareCancelDeliveries", () => {
       targets: decisions,
       executionOf,
     });
+    return { order, fixture, decisions, prepared, port };
+  }
+
+  it("records each target's intent and request step in decision order", () => {
+    const { order, fixture } = preparedTargetsFixture();
     expect(order).toEqual([
       "executionOf:a1", "transaction", "writeEffect", "transaction", "markEffectStarted",
       "executionOf:a2", "transaction", "writeEffect", "transaction", "markEffectStarted",
@@ -229,6 +236,13 @@ describe("prepareCancelDeliveries", () => {
     expect(fixture.calls).toHaveLength(4);
     const writeEffect = fixture.tx.writeEffect as ReturnType<typeof vi.fn>;
     expect(writeEffect).toHaveBeenCalledTimes(2);
+    const markStarted = fixture.tx.markEffectStarted as ReturnType<typeof vi.fn>;
+    expect(markStarted.mock.calls).toEqual([["graph-1", "cancel:a1"], ["graph-1", "cancel:a2"]]);
+  });
+
+  it("writes frozen cancel effect records with optional execution details", () => {
+    const { fixture } = preparedTargetsFixture();
+    const writeEffect = fixture.tx.writeEffect as ReturnType<typeof vi.fn>;
     const firstEffect = writeEffect.mock.calls[0]![0] as PendingEffectRecord;
     expect(firstEffect).toEqual({
       graphId: "graph-1",
@@ -260,8 +274,10 @@ describe("prepareCancelDeliveries", () => {
       reason: "operator requested",
       requestedAt: 77,
     });
-    const markStarted = fixture.tx.markEffectStarted as ReturnType<typeof vi.fn>;
-    expect(markStarted.mock.calls).toEqual([["graph-1", "cancel:a1"], ["graph-1", "cancel:a2"]]);
+  });
+
+  it("returns frozen ready deliveries pairing each decision with its execution and port", () => {
+    const { decisions, prepared, port } = preparedTargetsFixture();
     expect(prepared).toHaveLength(2);
     prepared.forEach((item) => {
       expect(item.kind).toBe("ready");
@@ -274,7 +290,6 @@ describe("prepareCancelDeliveries", () => {
     expect(prepared[0]!.port).toBe(port);
     expect(prepared[0]!.step).toEqual({ kind: "recorded" });
   });
-
 
   it.each([
     ["transitioned", { kind: "transitioned", effect: {} }, { kind: "recorded" }],
@@ -365,19 +380,49 @@ describe("prepareCancelDeliveries", () => {
     expect(fixture.calls).toHaveLength(2);
   });
 
-  it("propagates an execution lookup failure before touching the ledger", () => {
+  it("reports an execution lookup failure as a blocked attempt before touching the ledger", () => {
     const ledger = { runInTransaction: vi.fn() } as unknown as CancelDeliveryLedger;
-    expect(() => prepareCancelDeliveries({
+    const prepared = prepareCancelDeliveries({
       ledger,
       graphId: "graph-1",
       at: 1,
       port: { cancel: vi.fn() } as unknown as OutcomeExecutionCancellation,
       targets: [decision("cancel", "a1")],
       executionOf: () => { throw new Error("lookup failed"); },
-    })).toThrow("lookup failed");
+    });
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0]!.kind).toBe("reported");
+    if (prepared[0]!.kind !== "reported") return;
+    expect(prepared[0]!.entry.state).toBe("blocked");
+    expect(prepared[0]!.entry.reason).toContain("lookup failed");
     expect(ledger.runInTransaction).not.toHaveBeenCalled();
   });
 });
+
+  it("reports one attempt as blocked when its execution read throws and still prepares the next", () => {
+    const decisions = [decision("cancel", "a1"), decision("cancel", "a2")];
+    const executionOf = vi.fn((attemptId: string) => {
+      if (attemptId === "a1") throw new Error("binding read failed");
+      return execution("task-2");
+    });
+    const port = { cancel: vi.fn(async () => ({ kind: "unsupported" as const, reason: "none" })) };
+    const ledger = ledgerSpy().ledger;
+    const prepared = prepareCancelDeliveries({
+      ledger,
+      graphId: "graph-1",
+      at: 99,
+      port,
+      targets: decisions,
+      executionOf,
+    });
+    expect(prepared).toHaveLength(2);
+    expect(prepared[0]!.kind).toBe("reported");
+    if (prepared[0]!.kind !== "reported") return;
+    expect(prepared[0]!.entry.state).toBe("blocked");
+    expect(prepared[0]!.entry.reason).toContain("execution binding");
+    expect(prepared[0]!.entry.reason).toContain("binding read failed");
+    expect(prepared[1]!.kind).toBe("ready");
+  });
 
 describe("deliverPreparedCancels", () => {
   it("returns reported entries by reference and skips the port/origin/ledger", async () => {
@@ -438,9 +483,9 @@ describe("deliverPreparedCancels", () => {
   });
 
   it.each([
-    ["requested", "recorded", "the platform was handed the cancel and has NOT confirmed it: "],
-    ["unsupported", "recorded", "the platform offers no cancellation surface for this execution: "],
-  ] as const)("reports a %s platform answer with probe details", async (kind, stepKind, prefix) => {
+    ["requested", "the platform was handed the cancel and has NOT confirmed it: "],
+    ["unsupported", "the platform offers no cancellation surface for this execution: "],
+  ] as const)("reports a %s platform answer with probe details", async (kind, prefix) => {
     const invocation = { sessionId: "session", agent: "agent" } as unknown as HostDispatchInvocation;
     const item = ready(decision("cancel", "a1"), {
       step: REQUESTED,
@@ -484,7 +529,6 @@ describe("deliverPreparedCancels", () => {
         (kind === "requested" ? "; the execution stays visible and unsettled" : ""),
     });
     expect(ledger.runInTransaction).not.toHaveBeenCalled();
-    expect(stepKind).toBe("recorded");
   });
 
   it("omits optional invocation/execution from the probe and appends the foreign-terminal warning", async () => {
@@ -642,6 +686,21 @@ describe("deliverPreparedCancels", () => {
   });
 });
 
+  it("turns an origin read failure into a blocked entry instead of rejecting the batch", async () => {
+    const item = ready(decision("cancel", "a1"));
+    const ledger: CancelDeliveryLedger = { runInTransaction: vi.fn() };
+    const [entry] = await deliverPreparedCancels({
+      ledger,
+      graphId: "graph-1",
+      prepared: [item],
+      originOf: () => { throw new Error("origin unreadable"); },
+    });
+    expect(entry.state).toBe("blocked");
+    expect(entry.reason).toContain("origin could not be read");
+    expect(entry.reason).toContain("origin unreadable");
+    expect(item.port.cancel).not.toHaveBeenCalled();
+  });
+
 describe("cancel delivery report builders", () => {
   it("builds a frozen blocked report from any thrown value", () => {
     for (const [value, text] of [
@@ -656,36 +715,55 @@ describe("cancel delivery report builders", () => {
         entries: [],
         blocked: text,
       });
-      expect(Object.keys(report)).toEqual(["graphId", "entries", "blocked"]);
       expect(Object.isFrozen(report)).toBe(true);
       expect(Object.isFrozen(report.entries)).toBe(true);
     }
   });
 
-  it("omits runId when unknown and freezes empty entries", () => {
-    const first = emptyCancelDeliveryReport("graph-1", undefined);
-    expect(first).toEqual({ graphId: "graph-1", entries: [] });
-    expect(Object.keys(first)).toEqual(["graphId", "entries"]);
-    expect(Object.isFrozen(first)).toBe(true);
-    expect(Object.isFrozen(first.entries)).toBe(true);
-    const second = emptyCancelDeliveryReport("graph-1", "run-1");
-    expect(second).toEqual({ graphId: "graph-1", runId: "run-1", entries: [] });
-    expect(Object.keys(second)).toEqual(["graphId", "runId", "entries"]);
-    expect(second.entries).not.toBe(first.entries);
+  it("omits runId when unknown and reports no entries", () => {
+    const withoutRun = emptyCancelDeliveryReport("graph-1", undefined);
+    expect(withoutRun).toEqual({ graphId: "graph-1", entries: [] });
+    expect(Object.isFrozen(withoutRun)).toBe(true);
+    expect(Object.isFrozen(withoutRun.entries)).toBe(true);
+    const withRun = emptyCancelDeliveryReport("graph-1", "run-1");
+    expect(withRun).toEqual({ graphId: "graph-1", runId: "run-1", entries: [] });
   });
 
-  it("freezes the supplied entries array in place for a completed report", () => {
+  it("builds an immutable completed report with an optional blocked reason", () => {
     const entries = [{
       graphId: "graph-1", nodeId: "work", attemptId: "a", effectId: "cancel:a",
       state: "confirmed" as const, reason: "ok",
     }];
-    const report = completedCancelDeliveryReport("graph-1", "run-1", entries);
-    expect(report.entries).toBe(entries);
-    expect(Object.isFrozen(entries)).toBe(true);
+    const report = completedCancelDeliveryReport("graph-1", "run-1", [...entries]);
+    expect(report).toEqual({ graphId: "graph-1", runId: "run-1", entries });
     expect(Object.isFrozen(report)).toBe(true);
-    expect(Object.keys(report)).toEqual(["graphId", "runId", "entries"]);
+    expect(Object.isFrozen(report.entries)).toBe(true);
     const withoutRun = completedCancelDeliveryReport("graph-1", undefined, []);
-    expect(Object.keys(withoutRun)).toEqual(["graphId", "entries"]);
+    expect(withoutRun).toEqual({ graphId: "graph-1", entries: [] });
     expect(Object.isFrozen(withoutRun.entries)).toBe(true);
+    const withBlocked = completedCancelDeliveryReport("graph-1", "run-1", [...entries], "cascade failed");
+    expect(withBlocked).toEqual({
+      graphId: "graph-1",
+      runId: "run-1",
+      entries,
+      blocked: "cascade failed",
+    });
+    expect(Object.isFrozen(withBlocked)).toBe(true);
+  });
+});
+
+describe("resolveCancelReclaimAttempts", () => {
+  it("isolates a throwing execution read and preserves the remaining decisions", () => {
+    const decisions = [decision("cancel", "a1"), decision("failure", "a2")];
+    const resolved = resolveCancelReclaimAttempts(decisions, (attemptId) => {
+      if (attemptId === "a1") throw new Error("binding failed");
+      return execution("task-2");
+    });
+    expect(resolved.failures).toHaveLength(1);
+    expect(resolved.failures[0]).toContain('"a1"');
+    expect(resolved.failures[0]).toContain("binding failed");
+    expect(resolved.attempts).toEqual([{ execution: execution("task-2"), reason: "operator requested" }]);
+    expect(Object.isFrozen(resolved.attempts)).toBe(true);
+    expect(Object.isFrozen(resolved.failures)).toBe(true);
   });
 });

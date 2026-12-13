@@ -3,7 +3,6 @@ import { spawnProcess, readableToText } from "../../scripts/node-process.ts";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -12,6 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { waitForFiles } from "../helpers/barrier.ts";
 
 import {
   artifactIdOf,
@@ -129,26 +130,6 @@ function spawnWorker(
   return child;
 }
 
-/** Wait until every named marker file exists, or fail with what is missing. */
-async function waitForMarkers(
-  entries: readonly { readonly path: string; readonly what: string }[],
-): Promise<void> {
-  const deadline = Date.now() + BARRIER_DEADLINE_MS;
-  for (;;) {
-    const missing = entries.filter((entry) => !existsSync(entry.path));
-    if (missing.length === 0) return;
-    if (Date.now() > deadline) {
-      throw new Error(
-        "the deposit barrier did not complete within " + String(BARRIER_DEADLINE_MS) +
-          "ms; still missing: " + missing.map((entry) => entry.what).join(", "),
-      );
-    }
-    // Yield between polls; the marker files are the barrier, this loop only
-    // notices them and never decides an outcome.
-    await new Promise<void>((resolve) => setTimeout(resolve, 2));
-  }
-}
-
 describe("the content store publishes once across REAL processes", () => {
   it("four processes depositing the same bytes leave one intact object and report no failure", async () => {
     const dir = mkdtempSync(join(tmpdir(), "artifact-deposit-xproc-"));
@@ -170,11 +151,16 @@ describe("the content store publishes once across REAL processes", () => {
           "deadline-ms": String(CHILD_DEADLINE_MS),
         }),
       );
-      await waitForMarkers(
+      await waitForFiles(
         ids.map((id) => ({
           path: join(markerDir, "ready-" + id + ".marker"),
           what: "worker " + id + "'s ready marker",
         })),
+        {
+          timeoutMs: BARRIER_DEADLINE_MS,
+          description: "the deposit barrier",
+          children: started,
+        },
       );
       // THE BARRIER: every worker is parked on `go.marker`, so the deposits
       // below are concurrent by construction, not by hope.

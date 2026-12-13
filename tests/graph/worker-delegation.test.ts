@@ -319,6 +319,15 @@ describe("multi-level worker graph delegation", () => {
         f.contextOf(leadDispatch.sessionId),
       );
       const leafDispatch = f.dispatched.find(d => d.request.graphId === "g-lead")!;
+      const attempts = [engDispatch, leadDispatch, leafDispatch].map((dispatch) => ({
+        graphId: dispatch.request.graphId,
+        nodeId: dispatch.request.nodeId,
+        attemptId: dispatch.request.attemptId,
+      }));
+      expect(attempts).toHaveLength(3);
+      for (const attempt of attempts) {
+        expect(f.host.credentials.has(attempt)).toBe(true);
+      }
 
       const cancelled = JSON.parse(String(await f.tools.graph_control.execute(
         { graph_id: "g-root", command: "cancel", reason: "operator aborted" },
@@ -342,14 +351,11 @@ describe("multi-level worker graph delegation", () => {
       const all = queryGraphs(f.storeRoot).graphs;
       expect(all.find(g => g.graphId === "g-eng")?.phase).toBe("stopped");
       expect(all.find(g => g.graphId === "g-lead")?.phase).toBe("stopped");
-      const internals = f.host as unknown as {
-        vault: { size: number };
-        executions: { claimCount: number };
-        runtimes: { pinnedCount: number };
-      };
-      expect(internals.vault.size).toBe(0);
-      expect(internals.executions.claimCount).toBe(0);
-      expect(internals.runtimes.pinnedCount).toBe(0);
+      // Each cancelled attempt's delivered credential is forgotten by the host.
+      for (const attempt of attempts) {
+        expect(f.host.credentials.has(attempt)).toBe(false);
+        expect(f.host.credentials.durableRecord(attempt)).toBeUndefined();
+      }
     } finally {
       f.close();
     }

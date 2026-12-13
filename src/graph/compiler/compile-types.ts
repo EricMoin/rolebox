@@ -32,7 +32,6 @@ export type CompileErrorCode =
   | "missing-edge-outcome"
   | "natural-completion-unknown-outcome"
   | "duplicate-natural-completion"
-  | "duplicate-loop-group-id"
   | "loop-continuation-outside-group"
   | "unresolved-contract"
   | "contract-digest-mismatch"
@@ -56,13 +55,25 @@ export type CompileWarningCode = never;
 /** Every code `compileGraph` can report. */
 export type CompileCode = CompileErrorCode | CompileWarningCode;
 
+/** Mutable issue accumulator carried through one compilation pass. */
+export interface IssueLog {
+  readonly errors: CompileIssue[];
+  readonly warnings: CompileIssue[];
+}
+
 /** One machine-readable compilation issue. */
 export interface CompileIssue {
   /** Stable code; see {@link compileGraph} for the rule each one names. */
   readonly code: CompileCode;
   /** Human-readable explanation. Wording is not part of the contract. */
   readonly message: string;
-  /** Declaration location, e.g. `nodes.review.outcomes[1]`. */
+  /**
+   * Diagnostic location. Declaration paths use the authoring grammar's spelling
+   * (`nodes.<id>.outcomes[i]`, `edges[i]`, `loop_groups.<id>`,
+   * `completion_policy`); synthetic locations use `$` (declaration root),
+   * `$.name` (graph name), `$.budget` (run-level budget) and `$plan`
+   * (post-compile plan topology inspection).
+   */
   readonly path: string;
 }
 

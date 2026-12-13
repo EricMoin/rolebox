@@ -3,9 +3,10 @@
  * refusal recording, control decision and approval decision.
  *
  * Each helper receives its database and callbacks explicitly, so these tests
- * observe the exact SQL parameter order, read/write ordering, frozen verdict
- * shapes and structured error text while the public facade keeps owning
- * transactions.
+ * observe the decisions, read/write ordering, frozen verdict shapes and
+ * structured error text while the public facade keeps owning transactions.
+ * Representative happy paths also run against a real in-memory GraphStore so
+ * the SQL predicates are verified by SQLite rather than only a fake driver.
  */
 import { describe, expect, it } from "vitest";
 import type { DatabaseDriver } from "../../../src/memory/db-driver.ts";
@@ -18,6 +19,7 @@ import {
 import { writeControlDecisionInTransaction } from "../../../src/graph/store/control-writes.ts";
 import { decideApprovalRequestInTransaction } from "../../../src/graph/store/approval-writes.ts";
 import { GraphStoreWriteError } from "../../../src/graph/store/errors.ts";
+import { GraphStore } from "../../../src/graph/store/graph-store.ts";
 import { GRAPH_STORE_TABLES } from "../../../src/graph/store/schema.ts";
 import type {
   ApprovalDecisionWrite,
@@ -108,24 +110,26 @@ function writeError(run: () => unknown, problem: string, messagePart: string): G
 }
 
 describe("claimExecutionInTransaction", () => {
-  it("inserts first, claims a fresh row at generation 1 and returns a frozen verdict", () => {
-    const order: string[] = [];
-    const { db, calls } = fakeDb(order);
-    const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
-    const io = writes(ioState, [binding({ ownerId: "owner-a", generation: 1 })], [0]);
-    const result = claimExecutionInTransaction(db, io, EFFECT, "owner-a", 100, 50);
-    expect(result).toEqual({ kind: "claimed", ownerId: "owner-a", generation: 1 });
-    expect(Object.keys(result)).toEqual(["kind", "ownerId", "generation"]);
-    expect(Object.isFrozen(result)).toBe(true);
-    expect(ioState.changesCalls).toBe(0);
-    expect(ioState.reads).toEqual([EFFECT]);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.sql).toContain(`INSERT OR IGNORE INTO ${GRAPH_STORE_TABLES.executions}`);
-    expect(calls[0]!.sql).toContain("VALUES (?, ?, ?, 'pending', ?, 1, NULL, NULL, ?, ?, NULL)");
-    expect(calls[0]!.params).toEqual([
-      EFFECT.graphId, EFFECT.effectId, EFFECT.attemptId, "owner-a", 100, 100,
-    ]);
-    expect(order).toEqual(["db.run"]);
+  it("claims a fresh row at generation 1 through the real store", () => {
+    const store = GraphStore.openMemory();
+    try {
+      const result = store.claimExecution(EFFECT, "owner-a", 100, 50);
+      expect(result).toEqual({ kind: "claimed", ownerId: "owner-a", generation: 1 });
+      expect(Object.keys(result)).toEqual(["kind", "ownerId", "generation"]);
+      expect(Object.isFrozen(result)).toBe(true);
+      expect(store.readExecution(EFFECT)).toEqual({
+        graphId: EFFECT.graphId,
+        effectId: EFFECT.effectId,
+        attemptId: EFFECT.attemptId,
+        state: "pending",
+        ownerId: "owner-a",
+        generation: 1,
+        claimedAt: 100,
+        updatedAt: 100,
+      });
+    } finally {
+      store.close();
+    }
   });
 
   it("throws write-rejected when the inserted row cannot be read back", () => {
@@ -232,15 +236,47 @@ describe("claimExecutionInTransaction", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("falls back to row.generation + 1 when the winner row vanished after the update", () => {
+  it("refuses a claim whose stolen or vanished row cannot be read back after a lost takeover", () => {
     const { db, calls } = fakeDb();
     const original = binding({ ownerId: "owner-b", generation: 2 });
     const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
     const io = writes(ioState, [original, undefined], [0]);
-    const result = claimExecutionInTransaction(db, io, EFFECT, "owner-a", 100, 1);
-    expect(result).toEqual({ kind: "claimed", ownerId: "owner-a", generation: 3 });
+    const error = writeError(
+      () => claimExecutionInTransaction(db, io, EFFECT, "owner-a", 100, 1),
+      "write-rejected",
+      "disappeared when its conditional takeover applied to no row",
+    );
+    expect(error.message).toContain("refusing to report a claim this store does not hold");
     expect(calls).toHaveLength(2);
     expect(ioState.reads).toEqual([EFFECT, EFFECT]);
+  });
+
+  it("refuses a claimed takeover that reported a row but cannot be read back", () => {
+    const { db, calls } = fakeDb();
+    const original = binding({ ownerId: "owner-b", generation: 2 });
+    const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
+    const io = writes(ioState, [original, undefined], [1]);
+    writeError(
+      () => claimExecutionInTransaction(db, io, EFFECT, "owner-a", 100, 1),
+      "write-rejected",
+      "reported one claimed row but could not be read back",
+    );
+    expect(calls).toHaveLength(2);
+    expect(ioState.reads).toEqual([EFFECT, EFFECT]);
+  });
+
+  it("refuses a claimed takeover whose read-back does not match the conditional write", () => {
+    const { db, calls } = fakeDb();
+    const original = binding({ ownerId: "owner-b", generation: 2 });
+    const mismatched = binding({ ownerId: "owner-a", generation: 9 });
+    const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
+    const io = writes(ioState, [original, mismatched], [1]);
+    writeError(
+      () => claimExecutionInTransaction(db, io, EFFECT, "owner-a", 100, 1),
+      "invalid-record",
+      "refusing to report a claim this store does not hold",
+    );
+    expect(calls).toHaveLength(2);
   });
 
   it("propagates read failures without a takeover write", () => {
@@ -274,29 +310,39 @@ describe("assertConfirmableExecution", () => {
 });
 
 describe("confirmExecutionInTransaction", () => {
-  it("writes the conditional confirmation first and returns a normalized frozen verdict", () => {
-    const order: string[] = [];
-    const { db, calls } = fakeDb(order);
-    const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
-    const io = writes(ioState, [undefined], [1]);
-    const result = confirmExecutionInTransaction(
-      db, io, EFFECT, "owner-a", 4, { executionId: "exec-1", taskId: "task-1" }, 100,
-    );
-    expect(result).toEqual({ kind: "confirmed", execution: { executionId: "exec-1", taskId: "task-1" } });
-    expect(Object.keys(result)).toEqual(["kind", "execution"]);
-    expect(Object.isFrozen(result)).toBe(true);
-    if (result.kind !== "confirmed") throw new Error("expected confirmed");
-    expect(Object.keys(result.execution)).toEqual(["executionId", "taskId"]);
-    expect(Object.isFrozen(result.execution)).toBe(true);
-    expect(ioState.reads).toEqual([]);
-    expect(ioState.changesCalls).toBe(1);
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.sql).toContain("SET state = 'created', execution_id = ?, task_id = ?, updated_at = ?");
-    expect(calls[0]!.sql).toContain("AND owner_generation = ? AND state = 'creating'");
-    expect(calls[0]!.params).toEqual([
-      "exec-1", "task-1", 100, EFFECT.graphId, EFFECT.effectId, "owner-a", 4,
-    ]);
-    expect(order).toEqual(["db.run"]);
+  it("confirms a creating execution through the real store and returns a normalized frozen verdict", () => {
+    const store = GraphStore.openMemory();
+    try {
+      const claim = store.claimExecution(EFFECT, "owner-a", 100, 50);
+      if (claim.kind !== "claimed") throw new Error("expected claimed");
+      expect(store.markExecutionCreating(EFFECT, "owner-a", claim.generation, 101)).toBe(true);
+      const result = store.confirmExecution(
+        EFFECT,
+        "owner-a",
+        claim.generation,
+        { executionId: "exec-1", taskId: "task-1" },
+        102,
+      );
+      expect(result).toEqual({ kind: "confirmed", execution: { executionId: "exec-1", taskId: "task-1" } });
+      expect(Object.keys(result)).toEqual(["kind", "execution"]);
+      expect(Object.isFrozen(result)).toBe(true);
+      if (result.kind !== "confirmed") throw new Error("expected confirmed");
+      expect(Object.keys(result.execution)).toEqual(["executionId", "taskId"]);
+      expect(Object.isFrozen(result.execution)).toBe(true);
+      expect(store.readExecution(EFFECT)).toEqual({
+        graphId: EFFECT.graphId,
+        effectId: EFFECT.effectId,
+        attemptId: EFFECT.attemptId,
+        state: "created",
+        ownerId: "owner-a",
+        generation: 1,
+        execution: { executionId: "exec-1", taskId: "task-1" },
+        claimedAt: 100,
+        updatedAt: 102,
+      });
+    } finally {
+      store.close();
+    }
   });
 
   it("normalizes an absent task id to NULL in SQL and omission in the verdict", () => {
@@ -341,7 +387,7 @@ describe("confirmExecutionInTransaction", () => {
     const { db, calls } = fakeDb();
     const recorded = createdBinding({ execution: { executionId: "recorded-exec" }, generation: 2 });
     const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
-    const io = writes(ioState, [recorded], [0]);
+    const io = writes(ioState, [recorded], [0, 1]);
     const reported: ExecutionIdentity = { executionId: "reported-exec", taskId: "task" };
     const result = confirmExecutionInTransaction(db, io, EFFECT, "owner-a", 2, reported, 55);
     expect(result).toEqual({
@@ -391,7 +437,7 @@ describe("confirmExecutionInTransaction", () => {
   ])("fences $label and records stale-confirmation", ({ row, owner, generation, reason }) => {
     const { db, calls } = fakeDb();
     const ioState = { reads: [] as StoreEffectKey[], changesCalls: 0 };
-    const io = writes(ioState, [row], [0]);
+    const io = writes(ioState, [row], [0, 1]);
     const result = confirmExecutionInTransaction(
       db, io, EFFECT, owner, generation, { executionId: "attempted" }, 77,
     );
@@ -447,17 +493,31 @@ describe("recordExecutionRefusal", () => {
   it("writes the refusal projection with null normalization", () => {
     const { db, calls } = fakeDb();
     expect(recordExecutionRefusal(
-      db, EFFECT, "unproven-failure", "owner-a", 3, "exec-1", 10,
+      db, EFFECT, "unproven-failure", "owner-a", 3, "exec-1", 10, () => 1,
     )).toBeUndefined();
     expect(calls[0]!.sql).toContain("refused_count = refused_count + 1");
     expect(calls[0]!.params).toEqual([
       "unproven-failure", "owner-a", 3, "exec-1", 10, EFFECT.graphId, EFFECT.effectId,
     ]);
 
-    recordExecutionRefusal(db, EFFECT, "stale-confirmation", "owner-b", 0, undefined, 11);
+    recordExecutionRefusal(
+      db, EFFECT, "stale-confirmation", "owner-b", 0, undefined, 11, () => 1,
+    );
     expect(calls[1]!.params).toEqual([
       "stale-confirmation", "owner-b", null, null, 11, EFFECT.graphId, EFFECT.effectId,
     ]);
+  });
+
+  it("refuses a refusal that changed no row instead of silently dropping the audit", () => {
+    const { db, calls } = fakeDb();
+    writeError(
+      () => recordExecutionRefusal(
+        db, EFFECT, "unproven-failure", "owner-a", 3, undefined, 10, () => 0,
+      ),
+      "invalid-record",
+      "was not recorded because the execution binding does not exist",
+    );
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -512,8 +572,8 @@ describe("writeControlDecisionInTransaction", () => {
         options.calls?.push(args);
         return options.competing;
       },
-      readRunControl(...args) {
-        options.order.push("readRunControl");
+      readRunControlOf(...args) {
+        options.order.push("readRunControlOf");
         options.calls?.push(args);
         return options.runControl;
       },
@@ -538,7 +598,7 @@ describe("writeControlDecisionInTransaction", () => {
     expect(result.runControl).toBe(stored);
     expect(Object.keys(result)).toEqual(["kind", "decision", "runControl"]);
     expect(Object.isFrozen(result)).toBe(true);
-    expect(order).toEqual(["db.run", "changes", "db.run", "readRunControl"]);
+    expect(order).toEqual(["db.run", "changes", "db.run", "readRunControlOf"]);
     expect(calls).toHaveLength(2);
     expect(calls[0]!.sql).toContain(`INSERT OR IGNORE INTO ${GRAPH_STORE_TABLES.controlDecisions}`);
     expect(calls[0]!.sql).toContain("WHERE NOT EXISTS");
@@ -565,7 +625,7 @@ describe("writeControlDecisionInTransaction", () => {
     const result = writeControlDecisionInTransaction(tx, { decision: key });
     expect(result).toEqual({ kind: "recorded", decision: key, runControl: existing });
     expect(Object.keys(result)).toEqual(["kind", "decision", "runControl"]);
-    expect(order).toEqual(["db.run", "changes", "readRunControl"]);
+    expect(order).toEqual(["db.run", "changes", "readRunControlOf"]);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.params.slice(6, 10)).toEqual([100, "decider", "decider-agent", null]);
   });
@@ -580,7 +640,7 @@ describe("writeControlDecisionInTransaction", () => {
       "invalid-record",
       'control decision for graph "graph-1" was recorded, but the store holds no run control fact',
     );
-    expect(order).toEqual(["db.run", "changes", "db.run", "readRunControl"]);
+    expect(order).toEqual(["db.run", "changes", "db.run", "readRunControlOf"]);
     expect(calls).toHaveLength(2);
   });
 
@@ -597,11 +657,11 @@ describe("writeControlDecisionInTransaction", () => {
     expect(result).toEqual({ kind: "replayed", decision: raced, runControl: control });
     expect(Object.keys(result)).toEqual(["kind", "decision", "runControl"]);
     expect(Object.isFrozen(result)).toBe(true);
-    expect(order).toEqual(["db.run", "changes", "readControlCommandDecision", "readRunControl"]);
+    expect(order).toEqual(["db.run", "changes", "readControlCommandDecision", "readRunControlOf"]);
     expect(calls).toHaveLength(1);
     expect(txCalls).toEqual([
       ["graph-1", "run-1", "work", "work#1", "cancel"],
-      ["graph-1"],
+      ["graph-1", "run-1"],
     ]);
   });
 
@@ -622,7 +682,7 @@ describe("writeControlDecisionInTransaction", () => {
     expect(Object.keys(result)).toEqual(["kind", "existing", "runControl"]);
     expect(Object.isFrozen(result)).toBe(true);
     expect(order).toEqual([
-      "db.run", "changes", "readControlCommandDecision", "readStoppingControlDecision", "readRunControl",
+      "db.run", "changes", "readControlCommandDecision", "readStoppingControlDecision", "readRunControlOf",
     ]);
     expect(calls).toHaveLength(1);
     expect(txCalls[1]).toEqual(["graph-1", "run-1", "work", "work#1", "cancel"]);
@@ -638,7 +698,7 @@ describe("writeControlDecisionInTransaction", () => {
     expect(Object.keys(result)).toEqual(["kind", "attemptId", "runControl"]);
     expect(Object.isFrozen(result)).toBe(true);
     expect(order).toEqual([
-      "db.run", "changes", "readControlCommandDecision", "readStoppingControlDecision", "readRunControl",
+      "db.run", "changes", "readControlCommandDecision", "readStoppingControlDecision", "readRunControlOf",
     ]);
     expect(calls).toHaveLength(1);
   });
@@ -650,7 +710,7 @@ describe("writeControlDecisionInTransaction", () => {
       changes: () => 0,
       readControlCommandDecision: () => { throw new Error("read exploded"); },
       readStoppingControlDecision: () => undefined,
-      readRunControl: () => undefined,
+      readRunControlOf: () => undefined,
     };
     expect(() => writeControlDecisionInTransaction(tx, { decision: decision() }))
       .toThrow("read exploded");

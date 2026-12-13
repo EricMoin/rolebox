@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { createApprovalPolicy, APPROVAL_POLICY_ENV } from "../../src/graph/policy/approval-policy.ts";
+import {
+  createApprovalPolicy,
+  readApprovalGrant,
+  APPROVAL_POLICY_ENV,
+} from "../../src/graph/policy/approval-policy.ts";
 import { assembleHostCapabilities } from "../../src/graph/policy/acceptance-primitives.ts";
 import { compileGraph } from "../../src/graph/compiler/compile.ts";
 
@@ -33,6 +37,49 @@ it("pins policy contents and detaches configuration from the caller", () => {
   const changed = createApprovalPolicy(mutable).authorize("graph", "work", "requester", "reviewer");
   expect(changed?.digest).not.toBe(grant?.digest);
   expect(() => createApprovalPolicy({ ...config, rules: [...config.rules, ...config.rules] })).toThrow("ambiguous");
+});
+
+it("reports approval policy and grant diagnostics by target and field", () => {
+  expect(() => createApprovalPolicy("nope")).toThrow(/approval policy must be an object/);
+  expect(() => createApprovalPolicy({ revision: "1", rules: [] })).toThrow(
+    /approval policy is missing required field "id"/,
+  );
+  expect(() => createApprovalPolicy({ ...config, id: " " })).toThrow(
+    /approval policy\.id must be a non-blank string/,
+  );
+  expect(() => createApprovalPolicy({ ...config, extra: true })).toThrow(
+    /approval policy has unknown field "extra"/,
+  );
+  expect(() =>
+    createApprovalPolicy({
+      ...config,
+      rules: [{ graphId: "graph", nodeId: "work" }],
+    }),
+  ).toThrow(/approval policy\.rules\[0\] is missing required field "approverSessions"/);
+  expect(() =>
+    createApprovalPolicy({
+      ...config,
+      rules: [{ graphId: " ", nodeId: "work", approverSessions: ["reviewer"] }],
+    }),
+  ).toThrow(/approval policy\.rules\[0\]\.graphId must be a non-blank string/);
+
+  const grant = {
+    policyId: "trusted.approval",
+    revision: "1",
+    digest: "digest",
+    mode: "independent-review",
+  };
+  expect(readApprovalGrant(grant)).toEqual(grant);
+  expect(() => readApprovalGrant([])).toThrow(/approval grant must be an object/);
+  expect(() => readApprovalGrant({ ...grant, policyId: "" })).toThrow(
+    /approval grant\.policyId must be a non-blank string/,
+  );
+  expect(() => readApprovalGrant({ ...grant, extra: true })).toThrow(
+    /approval grant has unknown field "extra"/,
+  );
+  expect(() => readApprovalGrant({ ...grant, mode: "bogus" })).toThrow(
+    /approval grant\.mode has unknown approval mode/,
+  );
 });
 
 it("the shipped assembly blocks approval contracts at compilation until the policy is installed", () => {

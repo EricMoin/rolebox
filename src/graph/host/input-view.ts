@@ -3,9 +3,12 @@ import { discardTemporary, isAlreadyPublished } from "../../utils/atomic-publish
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
   linkSync,
   mkdirSync,
   readFileSync,
+  rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -62,7 +65,7 @@ export interface DeliveredInput {
   readonly from: string;
   readonly outcome: string;
   readonly attemptId: string;
-  /** The accepted data, with D1's presence distinction intact. */
+  /** The accepted data, with its presence/absence distinction intact. */
   readonly payload: AcceptedData;
   readonly artifacts: readonly DeliveredInputFile[];
 }
@@ -219,7 +222,8 @@ export function materializeInputView(
   const manifestPath = join(directory, INPUT_VIEW_MANIFEST_FILE);
   if (options.inputs.length === 0) {
     // "This attempt consumes nothing" is a view with no files and no directory:
-    // nothing was retained, so there is nothing to publish.
+    // nothing was retained, so nothing is published and the conventional paths
+    // below do not exist on disk.
     return {
       kind: "ready",
       view: Object.freeze({
@@ -295,8 +299,10 @@ export function materializeInputView(
   }
   // PHASE 2 — PUBLISH. The directory is created only now, so a refusal above
   // leaves no trace of a delivery that never happened.
+  const missingDirectories = missingAncestors(directory);
   const created = ensureConsumerDirectory(directory);
   if (!created.ok) {
+    cleanupFailedPublication([], missingDirectories);
     return {
       kind: "refused",
       refusals: Object.freeze(
@@ -305,16 +311,19 @@ export function materializeInputView(
     };
   }
   const publishRefusals: InputDeliveryRefusal[] = [];
+  const publishedPaths: string[] = [];
   const entries: DeliveredInput[] = [];
   for (const entry of staged) {
     const artifacts: DeliveredInputFile[] = [];
     for (const file of entry.files) {
+      const target = join(directory, file.file);
       const published = publishDeliveredFile(
         directory,
         file.file,
         file.bytes,
         file.artifact.digest,
       );
+      if (published.created === true) publishedPaths.push(target);
       if (!published.ok) {
         publishRefusals.push(
           refusalOf(entry.input, file.artifact, "input-view-not-published",
@@ -331,7 +340,7 @@ export function materializeInputView(
           digest: file.artifact.digest,
           size: file.artifact.size,
           file: file.file,
-          path: join(directory, file.file),
+          path: target,
         }),
       );
     }
@@ -346,6 +355,7 @@ export function materializeInputView(
     );
   }
   if (publishRefusals.length > 0) {
+    cleanupFailedPublication(publishedPaths, missingDirectories);
     return { kind: "refused", refusals: Object.freeze(publishRefusals) };
   }
   const manifest = publishManifest(
@@ -353,6 +363,7 @@ export function materializeInputView(
     manifestText(options, Object.freeze(entries)),
   );
   if (!manifest.ok) {
+    cleanupFailedPublication(publishedPaths, missingDirectories);
     return {
       kind: "refused",
       refusals: Object.freeze(
@@ -385,10 +396,58 @@ interface StagedFile {
   readonly file: string;
 }
 
-/** What publishing one file established. */
+/** What publishing one file established, and whether THIS call created the name. */
+type FilePublicationResult =
+  | { readonly ok: true; readonly created: boolean }
+  | { readonly ok: false; readonly reason: string; readonly created?: boolean };
+
+/** What publishing a non-file resource (the manifest, a directory) established. */
 type PublicationResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
+
+/**
+ * The paths of `directory` and its ancestors that do not exist yet, deepest
+ * first, so a failed publication can remove only the directories it created.
+ */
+function missingAncestors(directory: string): readonly string[] {
+  const missing: string[] = [];
+  let current = directory;
+  for (;;) {
+    if (existsSync(current)) break;
+    missing.push(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return missing;
+}
+
+/**
+ * Best-effort cleanup after a refused publication: remove the copies THIS call
+ * newly linked (never a pre-existing reused file), then remove any directories
+ * this call created, deepest first, only while empty.
+ */
+function cleanupFailedPublication(
+  publishedPaths: readonly string[],
+  missingDirectories: readonly string[],
+): void {
+  for (const path of [...publishedPaths].reverse()) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // Another owner already removed it, or the path is no longer that copy.
+    }
+  }
+  for (const directory of missingDirectories) {
+    try {
+      rmdirSync(directory);
+    } catch {
+      // Not empty (a reused file or another process's delivery lives here) or
+      // already gone: leave it exactly as it is.
+    }
+  }
+}
 
 /**
  * Create one consumer's directory, owner-only.
@@ -429,7 +488,7 @@ function publishDeliveredFile(
   file: string,
   bytes: Buffer,
   digest: string,
-): PublicationResult {
+): FilePublicationResult {
   const target = join(directory, file);
   const temporary = join(directory, TEMPORARY_PREFIX + randomBytes(12).toString("hex"));
   try {
@@ -453,9 +512,11 @@ function publishDeliveredFile(
   } finally {
     discardTemporary(temporary);
   }
+  const created = linkFailure === undefined;
   if (linkFailure !== undefined && !isAlreadyPublished(linkFailure)) {
     return {
       ok: false,
+      created: false,
       reason:
         "the delivered copy " +
         JSON.stringify(file) +
@@ -470,6 +531,7 @@ function publishDeliveredFile(
   } catch (error) {
     return {
       ok: false,
+      created,
       reason:
         "the delivered copy " +
         JSON.stringify(file) +
@@ -481,6 +543,7 @@ function publishDeliveredFile(
   if (digestOf(onDisk) !== digest) {
     return {
       ok: false,
+      created,
       reason:
         "the file " +
         JSON.stringify(file) +
@@ -490,7 +553,7 @@ function publishDeliveredFile(
         "rather than handed a revision the acceptance did not retain",
     };
   }
-  return { ok: true };
+  return { ok: true, created };
 }
 
 /**
@@ -554,13 +617,12 @@ function publishManifest(path: string, text: string): PublicationResult {
  * One delivered revision as the manifest records it: the DELIVERED view's own
  * fields, minus the absolute `path`.
  *
- * DERIVED, NOT RESTATED (F-08). The manifest records the copy's NAME inside the
+ * DERIVED, NOT RESTATED. The manifest records the copy's NAME inside the
  * consumer's directory (`file`) and deliberately not `path`, so the manifest
  * stays true if the tree is moved; because this type is the delivered view's
  * own field set, a field added to {@link DeliveredInputFile} is part of the
  * manifest type, and the rest spread that drops `path` carries it into the
- * manifest with no edit here — the omission a hand-written restatement could
- * never be caught making.
+ * manifest with no edit here.
  */
 export type InputViewManifestFile = Omit<DeliveredInputFile, "path">;
 
@@ -581,7 +643,7 @@ export interface InputViewManifest {
 /**
  * One delivered revision WITHOUT its absolute `path`: the manifest records the
  * copy's NAME inside the consumer's directory, so it stays true if the tree is
- * moved (F-08).
+ * moved.
  *
  * The rest spread is what keeps the two models one: a field added to
  * {@link DeliveredInputFile} — required or optional — is part of the result
@@ -602,8 +664,8 @@ function withoutPath(file: DeliveredInputFile): InputViewManifestFile {
  * manifest stays true if the tree is moved.
  *
  * The entries are the DELIVERED view with `path` dropped, never a field-by-field
- * restatement (F-08): a restatement silently omitted whatever the delivered
- * view gained, and no excess/missing-key check could fire.
+ * restatement: a restatement can silently omit whatever the delivered view
+ * gained, and no excess/missing-key check would fire.
  */
 function manifestText(
   options: MaterializeInputViewOptions,

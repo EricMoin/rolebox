@@ -11,13 +11,19 @@ import type { SubmissionRefusal } from "./acceptance.ts";
 import { OutcomeStateError, type OutcomeGraphState, describeOutcomeStop } from "./graph-state.ts";
 import type { DownstreamInputRefusal } from "./inputs.ts";
 import type { OutcomeRuntimeRefusal } from "./refusal.ts";
+import { isEpochMilliseconds } from "./epoch.ts";
+
+/** Quote free-form control text so newlines/quotes cannot break one-line wording. */
+export function quoteText(text: string): string {
+  return JSON.stringify(text);
+}
 
 export function readRuntimeClock(
   clock: () => number,
   override: number | undefined,
 ): number | OutcomeRuntimeRefusal {
   const at = override ?? clock();
-  if (!Number.isSafeInteger(at)) {
+  if (!isEpochMilliseconds(at)) {
     return {
       code: "invalid-timestamp",
       path: "$.now",
@@ -84,7 +90,7 @@ export function stateRefusal(
 }
 
 /**
- * The TRUSTED CONTROL FACT of this graph's run, or `undefined` (P3 item 1).
+ * The TRUSTED CONTROL FACT of this graph's run, or `undefined`.
  *
  * READ THROUGH THE PORT THIS RUNTIME ALREADY HOLDS. The control record lives
  * in the SAME store as the run state — one file, one schema, one transaction
@@ -176,7 +182,7 @@ export function attemptStopRefusal(
       " carries the STOPPING trusted control command " +
       JSON.stringify(decision.command) +
       " (reason: " +
-      decision.reason +
+      quoteText(decision.reason) +
       ", decided at " +
       String(decision.decidedAt) +
       (decision.decidedBy === undefined
@@ -212,7 +218,7 @@ export function controlStopRefusal(
       " was STOPPED by the trusted control command " +
       JSON.stringify(control.command) +
       " (reason: " +
-      control.reason +
+      quoteText(control.reason) +
       ", decided at " +
       String(control.decidedAt) +
       (control.decidedBy === undefined
@@ -264,6 +270,37 @@ export function refusalForStoppingDecision(
 }
 
 /**
+ * The shared projection of in-flight nodes into refusals for a stopped run:
+ * both stop kinds name the same node/attempt facts and differ only in the
+ * clause describing which trusted fact stopped the run.
+ */
+function inFlightRefusals(
+  state: OutcomeGraphState,
+  code: "graph-stopped" | "control-stopped",
+  stoppedClause: (graphLabel: string) => string,
+): readonly OutcomeRuntimeRefusal[] {
+  const refusals: OutcomeRuntimeRefusal[] = [];
+  const graphLabel = JSON.stringify(state.graphId);
+  state.nodes.forEach((node, index) => {
+    if (node.status !== "dispatched") return;
+    refusals.push(
+      Object.freeze({
+        code,
+        path: "$.nodes[" + index + "].status",
+        message:
+          "outcome-runtime: node " +
+          JSON.stringify(node.nodeId) +
+          " is still recorded in flight" +
+          (node.attemptId === undefined ? "" : " on attempt " + JSON.stringify(node.attemptId)) +
+          ", but graph " +
+          stoppedClause(graphLabel),
+      }),
+    );
+  });
+  return Object.freeze(refusals);
+}
+
+/**
  * What a STOPPED run reports for the nodes still recorded in flight.
  *
  * Every one of them is a refusal, never an "armed" entry: `armed` promises that
@@ -278,28 +315,13 @@ export function stoppedInFlightRefusals(
 ): readonly OutcomeRuntimeRefusal[] {
   const stop = state.stop;
   if (stop === undefined) return Object.freeze([]);
-  const refusals: OutcomeRuntimeRefusal[] = [];
-  state.nodes.forEach((node, index) => {
-    if (node.status !== "dispatched") return;
-    refusals.push(
-      Object.freeze({
-        code: "graph-stopped" as const,
-        path: "$.nodes[" + index + "].status",
-        message:
-          "outcome-runtime: node " +
-          JSON.stringify(node.nodeId) +
-          " is still recorded in flight" +
-          (node.attemptId === undefined ? "" : " on attempt " + JSON.stringify(node.attemptId)) +
-          ", but graph " +
-          JSON.stringify(state.graphId) +
-          " STOPPED (" +
-          stop.reason + ": " + describeOutcomeStop(stop) +
-          ") — a stopped run dispatches nothing and no submission can settle this attempt, " +
-          "so it is reported as refused rather than armed",
-      }),
-    );
-  });
-  return Object.freeze(refusals);
+  return inFlightRefusals(state, "graph-stopped", (graphLabel) =>
+    graphLabel +
+    " STOPPED (" +
+    quoteText(stop.reason) + ": " + describeOutcomeStop(stop) +
+    ") — a stopped run dispatches nothing and no submission can settle this attempt, " +
+    "so it is reported as refused rather than armed",
+  );
 }
 
 /**
@@ -316,62 +338,45 @@ export function controlledInFlightRefusals(
   state: OutcomeGraphState,
   control: RunControlRecord,
 ): readonly OutcomeRuntimeRefusal[] {
-  const refusals: OutcomeRuntimeRefusal[] = [];
-  state.nodes.forEach((node, index) => {
-    if (node.status !== "dispatched") return;
-    refusals.push(
-      Object.freeze({
-        code: "control-stopped" as const,
-        path: "$.nodes[" + index + "].status",
-        message:
-          "outcome-runtime: node " +
-          JSON.stringify(node.nodeId) +
-          " is still recorded in flight" +
-          (node.attemptId === undefined ? "" : " on attempt " + JSON.stringify(node.attemptId)) +
-          ", but graph " +
-          JSON.stringify(state.graphId) +
-          " was STOPPED by the trusted control command " +
-          JSON.stringify(control.command) +
-          " (" +
-          control.reason +
-          ") — a controlled run dispatches nothing and no submission can settle this " +
-          "attempt, so it is reported as refused rather than armed, and its execution (if " +
-          "the host created one) is neither confirmed nor hidden by this report",
-      }),
-    );
-  });
-  return Object.freeze(refusals);
+  return inFlightRefusals(state, "control-stopped", (graphLabel) =>
+    graphLabel +
+    " was STOPPED by the trusted control command " +
+    JSON.stringify(control.command) +
+    " (" +
+    quoteText(control.reason) +
+    ") — a controlled run dispatches nothing and no submission can settle this " +
+    "attempt, so it is reported as refused rather than armed, and its execution (if " +
+    "the host created one) is neither confirmed nor hidden by this report",
+  );
 }
 
+const APPROVAL_REFUSAL_FOR_STATUS = Object.freeze({
+  pending: Object.freeze({ code: "approval-pending" as const, state: "is still PENDING" }),
+  rejected: Object.freeze({ code: "approval-rejected" as const, state: "was REJECTED" }),
+  expired: Object.freeze({ code: "approval-expired" as const, state: "EXPIRED" }),
+});
+
 /**
- * The named refusal for one attempt paused on a trusted approval request (P3 item 3).
+ * The named refusal for one attempt paused on a trusted approval request.
  *
  * ONE owner of the mapping from the request's own status onto the runtime's closed
  * refusal vocabulary, so the fast path and the ledger verdict answer in the same
  * words: `pending` → `approval-pending`, `rejected` → `approval-rejected`, and
- * anything else that is not `approved` → `approval-expired` (the status vocabulary
- * has exactly four members and `approved` never reaches here).
+ * anything else (including `approved`, which never reaches here) →
+ * `approval-expired`.
  *
  * The message names the ONLY session that can decide the request and says in so many
  * words that no submitted payload can: the gate reads the durable row, not the
- * submission, which is the whole point of separating control from outcome (§3.4).
+ * submission, which is the whole point of separating control from outcome.
  */
 export function approvalBlockRefusal(request: ApprovalRequestRecord): OutcomeRuntimeRefusal {
-  const code =
-    request.status === "pending"
-      ? ("approval-pending" as const)
-      : request.status === "rejected"
-        ? ("approval-rejected" as const)
-        : ("approval-expired" as const);
-  const state =
-    code === "approval-pending"
-      ? "is still PENDING"
-      : code === "approval-rejected"
-        ? "was REJECTED"
-        : "EXPIRED";
+  const { code, state } =
+    request.status === "approved"
+      ? APPROVAL_REFUSAL_FOR_STATUS.expired
+      : APPROVAL_REFUSAL_FOR_STATUS[request.status];
   return {
     code,
-    path: "$.attempt_id",
+    path: "$.attemptId",
     message:
       "outcome-runtime: attempt " +
       JSON.stringify(request.attemptId) +
@@ -397,7 +402,7 @@ export function approvalBlockRefusal(request: ApprovalRequestRecord): OutcomeRun
 }
 
 /**
- * Map one UNRESOLVED declared input onto the runtime's refusal vocabulary (D6).
+ * Map one UNRESOLVED declared input onto the runtime's refusal vocabulary.
  *
  * The input's own code is NAMED inside the message rather than replacing the
  * runtime code: `dispatch-input-unbound` says what was not done (a dispatch

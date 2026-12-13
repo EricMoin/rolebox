@@ -1,4 +1,4 @@
-import { hasExactKeys, isRecord } from "../domain/reading.ts";
+import { describeValue, hasExactKeys, isRecord } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import type { CompiledInputRef } from "../compiler/plan.ts";
 import type { OutcomeArrival } from "./arrival.ts";
@@ -47,7 +47,7 @@ export type AcceptedResultReading =
 
 /**
  * The accepted result the acceptance transaction is committing RIGHT NOW, which
- * no read can see yet (D6).
+ * no read can see yet.
  *
  * The successor's input assembly runs inside the same transaction as the
  * acceptance, BEFORE the batch that writes this result — so the one producer it
@@ -90,7 +90,7 @@ export const DOWNSTREAM_INPUT_REFUSAL_CODES = Object.freeze([
   "input-outcome-mismatch",
   /** The acceptance retained no artifact for the reference. */
   "input-artifact-missing",
-  /** A result is recorded (or a read is missing) and cannot be read (D6). */
+  /** A result is recorded (or a read is missing) and cannot be read. */
   "input-result-unreadable",
 ] as const);
 
@@ -316,7 +316,6 @@ export function readResolvedArtifact(
 
 // ── The persisted shape of a bound input view ───────────────────────────────
 
-/** Whether a record carries exactly the named keys — no more, no fewer. */
 type AssertNever<T extends never> = T;
 
 /** The fields one {@link ResolvedInput} defines, exactly. */
@@ -372,7 +371,7 @@ export type InputRefusalsReading =
 
 /**
  * Read a persisted BOUND INPUT VIEW — the list of accepted revisions an attempt
- * was armed with (D6) — from the JSON that carries it.
+ * was armed with — from the JSON that carries it.
  *
  * TOTAL by contract: every shape it cannot read is a `malformed` verdict with a
  * message, never a throw and never a partial list, so the caller that owns the
@@ -400,7 +399,7 @@ export function readResolvedInputs(
   where: string,
 ): ResolvedInputsReading {
   if (!Array.isArray(raw)) {
-    return { kind: "malformed", message: where + " is " + describe(raw) + ", not a list" };
+    return { kind: "malformed", message: where + " is " + describeValue(raw) + ", not a list" };
   }
   const entries: ResolvedInput[] = [];
   for (let index = 0; index < raw.length; index += 1) {
@@ -425,7 +424,7 @@ function readOneResolvedInput(
     return {
       kind: "malformed",
       message:
-        at + " is " + describe(raw) + ", not the { " + RESOLVED_INPUT_KEYS.join(", ") +
+        at + " is " + describeValue(raw) + ", not the { " + RESOLVED_INPUT_KEYS.join(", ") +
         " } record a bound input is",
     };
   }
@@ -450,7 +449,7 @@ function readOneResolvedInput(
     return {
       kind: "malformed",
       message:
-        at + ".artifacts is " + describe(rawArtifacts) +
+        at + ".artifacts is " + describeValue(rawArtifacts) +
         ", not the list of retained revisions a bound input carries",
     };
   }
@@ -501,7 +500,7 @@ function readAcceptedData(
     return {
       kind: "malformed",
       message:
-        at + " is " + describe(raw) +
+        at + " is " + describeValue(raw) +
         ", not the accepted-data envelope this format writes ({\"kind\":\"absent\"} or " +
         "{\"kind\":\"value\",\"value\":…})",
     };
@@ -521,7 +520,7 @@ function readAcceptedData(
     message:
       at + " carries keys [" +
       Object.keys(raw).map((key) => JSON.stringify(key)).join(", ") +
-      "] with kind " + describe(kind) +
+      "] with kind " + describeValue(kind) +
       ", not the accepted-data envelope this format writes ({\"kind\":\"absent\"} or " +
       "{\"kind\":\"value\",\"value\":…})",
   };
@@ -536,7 +535,7 @@ function readAcceptedArtifact(
     return {
       kind: "malformed",
       message:
-        at + " is " + describe(raw) + ", not the { " + ACCEPTED_ARTIFACT_KEYS.join(", ") +
+        at + " is " + describeValue(raw) + ", not the { " + ACCEPTED_ARTIFACT_KEYS.join(", ") +
         " } record an accepted artifact revision is",
     };
   }
@@ -561,7 +560,7 @@ function readAcceptedArtifact(
 }
 
 /**
- * Read a persisted REFUSAL list — why a node's dispatch was not armed (D6).
+ * Read a persisted REFUSAL list — why a node's dispatch was not armed.
  *
  * The code is checked against the closed vocabulary this build produces, so a
  * record carrying a code this build does not define is refused rather than
@@ -572,7 +571,7 @@ export function readInputRefusals(
   where: string,
 ): InputRefusalsReading {
   if (!Array.isArray(raw)) {
-    return { kind: "malformed", message: where + " is " + describe(raw) + ", not a list" };
+    return { kind: "malformed", message: where + " is " + describeValue(raw) + ", not a list" };
   }
   const refusals: DownstreamInputRefusal[] = [];
   for (let index = 0; index < raw.length; index += 1) {
@@ -582,7 +581,7 @@ export function readInputRefusals(
       return {
         kind: "malformed",
         message:
-          at + " is " + describe(entry) + ", not the { " +
+          at + " is " + describeValue(entry) + ", not the { " +
           DOWNSTREAM_INPUT_REFUSAL_KEYS.join(", ") + " } record a named input refusal is",
       };
     }
@@ -608,7 +607,7 @@ export function readInputRefusals(
       return {
         kind: "malformed",
         message:
-          at + ".code is " + describe(rawCode) + ", not " +
+          at + ".code is " + describeValue(rawCode) + ", not " +
           DOWNSTREAM_INPUT_REFUSAL_CODES.join(", ") + " — the refusal vocabulary is closed",
       };
     }
@@ -618,7 +617,7 @@ export function readInputRefusals(
 }
 
 /**
- * The DURABLE accepted-result read one transaction's input assembly uses (D6).
+ * The DURABLE accepted-result read one transaction's input assembly uses.
  *
  * WHY IT IS BUILT PER TRANSACTION. The facts a consumer's binding is made of
  * are read through the SAME boundary that is deciding it — the state and the
@@ -655,11 +654,27 @@ export function acceptedResultReaderOf(
           " accepted cannot be read back",
       });
     }
-    outcomes ??= new Map(
-      tx
-        .acceptedEvents(graphId)
-        .map((event) => [event.attemptId, event.outcomeId] as const),
-    );
+    if (outcomes === undefined) {
+      try {
+        outcomes = new Map(
+          tx
+            .acceptedEvents(graphId)
+            .map((event) => [event.attemptId, event.outcomeId] as const),
+        );
+      } catch (error) {
+        return Object.freeze({
+          kind: "unreadable" as const,
+          reason:
+            "the accepted events of graph " +
+            JSON.stringify(graphId) +
+            " could not be read (" +
+            errorText(error) +
+            "), so whether attempt " +
+            JSON.stringify(attemptId) +
+            " accepted anything cannot be established",
+        });
+      }
+    }
     const outcomeId = outcomes.get(attemptId);
     if (outcomeId === undefined) {
       return Object.freeze({ kind: "none" as const });
@@ -690,15 +705,4 @@ export function acceptedResultReaderOf(
       }),
     });
   };
-}
-
-/** Describe a rejected value for a diagnostic without ever throwing. */
-function describe(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
 }

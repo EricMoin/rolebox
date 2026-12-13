@@ -2,14 +2,15 @@ import type { ApprovalPolicy } from "../policy/approval-policy.ts";
 import type { ControlCommandName } from "../ledger/types.ts";
 import {
   applyGraphControl,
+  preflightGraphControl,
   type GraphControlResult,
 } from "../control/application.ts";
 import {
   type GraphControlRefused,
   approvalRequestSpecAbsentRefusal,
+  approvalRequestSpecMalformedRefusal,
   missingRetryCapabilityRefusal,
   nodeScopedCommandMissingNodeRefusal,
-  refuse,
   runWideCommandNamedNodeRefusal,
 } from "../control/command-context.ts";
 import { approvalSpecProblem } from "../control/approval.ts";
@@ -109,12 +110,7 @@ function halfApprovalSpecRefusal(
       "graph-control: an approval specification missing one half was not refused",
     );
   }
-  return refuse(
-    graphId,
-    "approval-request-malformed",
-    "$.approval",
-    "graph-control refused [approval-request-malformed]: " + problem + " — nothing was written",
-  );
+  return approvalRequestSpecMalformedRefusal(graphId, problem);
 }
 
 /**
@@ -196,23 +192,33 @@ export function runGraphControlEntry(
     // the approver and deadline it pauses on. This entry therefore applies those
     // rules HERE — answering each refused call-shape with the handler's own
     // refusal value — instead of building a request the handler would refuse.
-    // Everything that depends on the store (the principal check, the graph, its
-    // declaration, the authorization and the run) still runs inside
-    // `applyGraphControl`, in the order it always did.
+    // Because those refusals cannot go through `applyGraphControl` (the union
+    // cannot carry the malformed shape), each one runs the read-only store
+    // preflight FIRST (P3-6): the principal, graph existence, declaration,
+    // authorization and run checks still precede any call-shape or host
+    // capability refusal, so an unauthorized caller or unknown graph is never
+    // answered with a capability/shape result. Valid requests still go through
+    // the sole transaction boundary unchanged.
+    const refuseAfterPreflight = (
+      refusal: GraphControlRefused,
+    ): GraphControlResult =>
+      preflightGraphControl(store, graphId, args.command, base.principal) ?? refusal;
     switch (args.command) {
       case "cancel":
         if (args.node_id !== undefined || args.attempt_id !== undefined) {
-          return runWideCommandNamedNodeRefusal(graphId, "cancel");
+          return refuseAfterPreflight(runWideCommandNamedNodeRefusal(graphId, "cancel"));
         }
         return applyGraphControl(store, { ...base, command: "cancel" });
       case "budget-stop":
         if (args.node_id !== undefined || args.attempt_id !== undefined) {
-          return runWideCommandNamedNodeRefusal(graphId, "budget-stop");
+          return refuseAfterPreflight(runWideCommandNamedNodeRefusal(graphId, "budget-stop"));
         }
         return applyGraphControl(store, { ...base, command: "budget-stop" });
       case "failure": {
         const nodeId = args.node_id;
-        if (nodeId === undefined) return nodeScopedCommandMissingNodeRefusal(graphId, "failure");
+        if (nodeId === undefined) {
+          return refuseAfterPreflight(nodeScopedCommandMissingNodeRefusal(graphId, "failure"));
+        }
         return applyGraphControl(store, {
           ...base,
           command: "failure",
@@ -222,7 +228,9 @@ export function runGraphControlEntry(
       }
       case "timeout": {
         const nodeId = args.node_id;
-        if (nodeId === undefined) return nodeScopedCommandMissingNodeRefusal(graphId, "timeout");
+        if (nodeId === undefined) {
+          return refuseAfterPreflight(nodeScopedCommandMissingNodeRefusal(graphId, "timeout"));
+        }
         return applyGraphControl(store, {
           ...base,
           command: "timeout",
@@ -232,7 +240,9 @@ export function runGraphControlEntry(
       }
       case "approve": {
         const nodeId = args.node_id;
-        if (nodeId === undefined) return nodeScopedCommandMissingNodeRefusal(graphId, "approve");
+        if (nodeId === undefined) {
+          return refuseAfterPreflight(nodeScopedCommandMissingNodeRefusal(graphId, "approve"));
+        }
         return applyGraphControl(store, {
           ...base,
           command: "approve",
@@ -242,7 +252,9 @@ export function runGraphControlEntry(
       }
       case "reject": {
         const nodeId = args.node_id;
-        if (nodeId === undefined) return nodeScopedCommandMissingNodeRefusal(graphId, "reject");
+        if (nodeId === undefined) {
+          return refuseAfterPreflight(nodeScopedCommandMissingNodeRefusal(graphId, "reject"));
+        }
         return applyGraphControl(store, {
           ...base,
           command: "reject",
@@ -264,7 +276,9 @@ export function runGraphControlEntry(
           });
         }
         const capability = deps.credentialIsolation;
-        if (capability === undefined) return missingRetryCapabilityRefusal(graphId);
+        if (capability === undefined) {
+          return refuseAfterPreflight(missingRetryCapabilityRefusal(graphId));
+        }
         return applyGraphControl(store, {
           ...base,
           command: "retry",
@@ -281,7 +295,9 @@ export function runGraphControlEntry(
       case "approval-request": {
         const nodeId = args.node_id;
         if (nodeId === undefined) {
-          return nodeScopedCommandMissingNodeRefusal(graphId, "approval-request");
+          return refuseAfterPreflight(
+            nodeScopedCommandMissingNodeRefusal(graphId, "approval-request"),
+          );
         }
         const approverSessionId = args.approver_session_id;
         const expiresAt = args.expires_at;
@@ -292,20 +308,22 @@ export function runGraphControlEntry(
         // `approvalSpecProblem` names the missing half — the same refusal, from
         // the same rule, with the present half handed over as it arrived.
         if (approverSessionId === undefined && expiresAt === undefined) {
-          return approvalRequestSpecAbsentRefusal(graphId);
+          return refuseAfterPreflight(approvalRequestSpecAbsentRefusal(graphId));
         }
         // THE RAISE ARM IS BUILT ONLY WHEN BOTH HALVES ARE THERE. A present half
         // is never padded with an empty approver or a zero deadline: the absent
         // one is what the refusal must name, and a fabricated value would hide
         // it.
         if (approverSessionId === undefined || expiresAt === undefined) {
-          return halfApprovalSpecRefusal(
-            graphId,
-            {
-              ...(approverSessionId === undefined ? {} : { approverSessionId }),
-              ...(expiresAt === undefined ? {} : { expiresAt }),
-            },
-            base.at,
+          return refuseAfterPreflight(
+            halfApprovalSpecRefusal(
+              graphId,
+              {
+                ...(approverSessionId === undefined ? {} : { approverSessionId }),
+                ...(expiresAt === undefined ? {} : { expiresAt }),
+              },
+              base.at,
+            ),
           );
         }
         return applyGraphControl(store, {

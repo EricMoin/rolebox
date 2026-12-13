@@ -1,4 +1,4 @@
-import type { SupportedValidatorV3 } from "./compile.ts";
+import type { SupportedValidatorV3 } from "./compile-types.ts";
 import {
   validatorKeyText,
   type ValidatorKey,
@@ -125,9 +125,7 @@ export function resolveDeclaredValidatorCapabilities(
             " is not installed in this host: the installed versions of " +
             JSON.stringify(entry.validator) +
             " are " +
-            (matches.length === 0
-              ? "none"
-              : matches.map((key) => validatorKeyText(key)).join(", ")) +
+            matches.map((key) => validatorKeyText(key)).join(", ") +
             ", and capability matching is identity, never ordering",
         }),
       );

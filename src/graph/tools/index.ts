@@ -58,15 +58,15 @@ export function createOutcomeGraphTools(
 /**
  * graph_control — THE ONE EXPLICIT CONTROL ENTRY (P3 item 1).
  *
- * A trusted lifecycle command (failure / cancel / timeout, plus the two
- * vocabulary members whose own work packages have not landed) applied to one
- * declared graph's run. The command is an explicit enum argument, never
- * inferred from a payload or a worker field (§3.4), and the PRINCIPAL is the
- * session the platform attributed to this call — the same call context the
- * submission ingress uses — never an argument. Permission, idempotency and
- * every refusal belong to the control application service
- * (`src/graph/control/application.ts`); this wrapper only adapts types and
- * error text.
+ * A trusted lifecycle command (failure / timeout / cancel / budget-stop,
+ * node- or run-scoped retry, and the approval commands approval-request /
+ * approve / reject) applied to one declared graph's run. The command is an
+ * explicit enum argument, never inferred from a payload or a worker field
+ * (§3.4), and the PRINCIPAL is the session the platform attributed to this
+ * call — the same call context the submission ingress uses — never an
+ * argument. Permission, idempotency and every refusal belong to the control
+ * application service (`src/graph/control/application.ts`); this wrapper only
+ * adapts types and error text.
  */
 function createGraphControlTool(
   toolset: GraphToolSet,
@@ -123,8 +123,10 @@ function createGraphControlTool(
         .min(1)
         .optional()
         .describe(
-          "The node the command names: REQUIRED for 'failure'/'timeout' (they name one " +
-          "attempt) and refused for 'cancel' (which applies to the whole run).",
+          "The node the command names: REQUIRED for node-scoped commands " +
+          "('failure', 'timeout', node-scoped 'retry', 'approval-request', 'approve', " +
+          "'reject') and refused for run-wide commands ('cancel', 'budget-stop'); " +
+          "optional on a run-scoped 'retry'.",
         ),
       attempt_id: z
         .string()

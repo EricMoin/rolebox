@@ -2,11 +2,11 @@
  * `graph_*` tool registration — the outcome run path's tool face.
  *
  * The legacy construction/execution entries are gone with the legacy runtime,
- * so the shipped face is exactly four keys: `graph_declare`,
- * `graph_submit_outcome`, `graph_audit` and `graph_status`. This file pins
- * that key set, the zod arg schemas around the surviving methods, the
- * declare end-to-end execution, and the absence of the deleted keys from the
- * canonical tool assembly.
+ * so the shipped face is exactly five keys: `graph_declare`,
+ * `graph_submit_outcome`, `graph_audit`, `graph_status` and `graph_control`.
+ * This file pins that key set, the zod arg schemas around the surviving
+ * methods, the declare end-to-end execution, and the absence of the deleted
+ * keys from the canonical tool assembly.
  */
 
 import { describe, it, expect } from "vitest";
@@ -92,28 +92,55 @@ describe("createOutcomeGraphTools", () => {
     expect(Object.keys(tools).sort()).toEqual([...OUTCOME_GRAPH_KEYS].sort());
   });
 
-  it("wraps each tool with a zod args schema and an execute fn", () => {
+  it("exposes a description, zod arg schemas and an execute function for every tool", () => {
     const tools = createOutcomeGraphTools(createGraphToolSet({ directory: "/tmp" }));
-    for (const def of Object.values(tools)) {
-      expect(typeof def.description).toBe("string");
-      expect(def.args).toBeDefined();
-      expect(typeof def.execute).toBe("function");
+    for (const [name, def] of Object.entries(tools)) {
+      expect(def.description.length, name).toBeGreaterThan(0);
+      expect(typeof def.execute, name).toBe("function");
+      for (const [argName, schema] of Object.entries(def.args)) {
+        expect(schema, `${name}.${argName}`).toBeInstanceOf(z.ZodType);
+      }
     }
   });
 
-  it("graph_status exposes a summary/tree/json format enum", () => {
+  it("graph_status exposes the exact query schema with a summary/tree/json format enum", () => {
     const { graph_status } = createOutcomeGraphTools(createGraphToolSet({ directory: "/tmp" }));
+    expect(Object.keys(graph_status.args).sort()).toEqual([
+      "agent",
+      "depth",
+      "export_path",
+      "format",
+      "from_date",
+      "graph_id",
+      "group_by",
+      "include_artifacts",
+      "include_budget",
+      "include_evidence",
+      "include_history",
+      "include_loops",
+      "include_output",
+      "include_progress",
+      "include_prompt",
+      "limit",
+      "loop_id",
+      "max_chars",
+      "node_id",
+      "offset",
+      "query",
+      "run_id",
+      "scope",
+      "status",
+      "tail",
+      "to_date",
+    ]);
     const format = graph_status.args.format as z.ZodType<unknown>;
-    expect(format).toBeInstanceOf(z.ZodOptional);
-    const inner = (format as unknown as { _def: { innerType: z.ZodEnum<Record<string, string>> } })._def.innerType;
-    expect(inner.options).toEqual(["summary", "tree", "json"]);
-    expect(inner.parse("tree")).toBe("tree");
-    expect(() => inner.parse("invalid")).toThrow();
-  });
-
-  it("graph_status no longer exposes the legacy pending-approvals view", () => {
-    const { graph_status } = createOutcomeGraphTools(createGraphToolSet({ directory: "/tmp" }));
-    expect(graph_status.args.pending_approvals).toBeUndefined();
+    expect(format.safeParse(undefined).success).toBe(true);
+    for (const value of ["summary", "tree", "json"]) {
+      const parsed = format.safeParse(value);
+      expect(parsed.success, value).toBe(true);
+      if (parsed.success) expect(parsed.data).toBe(value);
+    }
+    expect(format.safeParse("invalid").success).toBe(false);
   });
 
   it("graph_control exposes the explicit command vocabulary and no principal argument", () => {
@@ -189,7 +216,7 @@ describe("createOutcomeGraphTools", () => {
     expect(Object.keys(graph_audit.args)).toEqual([]);
   });
 
-  it("executes graph_declare end-to-end: parses, compiles, persists and reports the run path", async () => {
+  it("executes graph_declare end-to-end: parses, compiles and registers in memory without a state directory", async () => {
     const { graph_declare } = createOutcomeGraphTools(createGraphToolSet({ directory: "/tmp" }));
     const out = await graph_declare.execute(
       {
@@ -219,7 +246,7 @@ describe("createOutcomeGraphTools", () => {
 // ── Canonical assembly ──────────────────────────────────────────────────────
 
 describe("buildCanonicalTools + the outcome graph tool face", () => {
-  it("registers the four outcome keys and no legacy graph key", () => {
+  it("registers the five outcome keys and no legacy graph key", () => {
     const tools = buildCanonicalTools({
       ...makeBaseOpts(),
       outcomeGraphTools: makeOutcomeTools(),

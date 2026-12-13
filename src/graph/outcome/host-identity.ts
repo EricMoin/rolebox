@@ -143,8 +143,8 @@ export interface HostIdentityCapability {
  *
  * STRICT and total: a plain record whose own keys are exactly
  * `{ version, id, current }`, `version` exactly 1, a non-empty `id` and a
- * `current` that is a function. The returned capability is frozen; the
- * function itself is the host's.
+ * `current` that is a function. The returned capability is frozen and calls the
+ * host's own record as the method receiver.
  */
 export function readHostIdentityCapability(
   raw: unknown,
@@ -154,38 +154,19 @@ export function readHostIdentityCapability(
   if (raw.version !== HOST_IDENTITY_VERSION) return undefined;
   const id = nonEmptyString(raw.id);
   if (id === undefined) return undefined;
-  if (typeof raw.current !== "function") return undefined;
-  const current = raw.current as () => HostInvocationIdentity | undefined;
+  const rawCurrent = raw.current;
+  if (typeof rawCurrent !== "function") return undefined;
+  // Preserve the host object as the method receiver. Copying the bare function
+  // onto this frozen wrapper would call it with the wrapper as `this`, which
+  // silently breaks a plain-record capability that keeps its state on a symbol
+  // or private field.
+  const current = (): HostInvocationIdentity | undefined =>
+    (rawCurrent as () => HostInvocationIdentity | undefined).call(raw);
   return Object.freeze({
     version: HOST_IDENTITY_VERSION,
     id,
     current,
   });
-}
-
-/**
- * A version-1 host identity capability AS THIS PREDICATE SEES IT.
- *
- * A type predicate can prove no more than the check behind it, and the check is
- * "a plain record with exactly { version, id, current }, version 1, a non-empty
- * id, and a `current` that is a FUNCTION". `HostIdentityCapability.current`
- * claims to answer a `HostInvocationIdentity`, which this predicate never
- * checked — narrowing to that interface would hand out an unvalidated return
- * type. The predicate therefore narrows to THIS shape, whose callable returns
- * `unknown`, and {@link readCurrentHostIdentity} stays the only reader that
- * checks what `current()` answers and hands out the validated interface.
- */
-export interface UnvalidatedHostIdentityCapability {
-  readonly version: typeof HOST_IDENTITY_VERSION;
-  readonly id: string;
-  readonly current: () => unknown;
-}
-
-/** Whether a value is a readable version-1 host identity capability. */
-export function isHostIdentityCapability(
-  value: unknown,
-): value is UnvalidatedHostIdentityCapability {
-  return readHostIdentityCapability(value) !== undefined;
 }
 
 /** A diagnostic token naming one capability: `"id"`. Carries no identity. */
@@ -212,6 +193,11 @@ export function hostIdentityRefusal(
 ): HostIdentityRefusal | undefined {
   if (capability === undefined) return undefined;
   if (readHostIdentityCapability(capability) !== undefined) return undefined;
+  return unreadableHostIdentityRefusal();
+}
+
+/** The refusal for an injected value that is not a readable capability. */
+function unreadableHostIdentityRefusal(): HostIdentityRefusal {
   return Object.freeze({
     code: HOST_IDENTITY_UNAVAILABLE_CODE,
     path: "$.hostIdentity" as const,
@@ -259,17 +245,9 @@ export function readCurrentHostIdentity(capability: unknown): HostIdentityReadin
   if (capability === undefined) return Object.freeze({ kind: "absent" as const });
   const read = readHostIdentityCapability(capability);
   if (read === undefined) {
-    const refusal = hostIdentityRefusal(capability);
     return Object.freeze({
       kind: "refused" as const,
-      refusal:
-        refusal ??
-        Object.freeze({
-          code: HOST_IDENTITY_UNAVAILABLE_CODE,
-          path: "$.hostIdentity" as const,
-          message:
-            "outcome-runtime: the injected host identity capability could not be read",
-        }),
+      refusal: unreadableHostIdentityRefusal(),
     });
   }
   let answered: unknown;
@@ -495,8 +473,9 @@ export function readHostWorkerBinding(raw: unknown): HostWorkerBinding | undefin
   ) {
     return undefined;
   }
-  const taskId = raw.taskId === undefined ? undefined : nonEmptyString(raw.taskId);
-  if (raw.taskId !== undefined && taskId === undefined) return undefined;
+  const rawTaskId = raw.taskId;
+  const taskId = rawTaskId === undefined ? undefined : nonEmptyString(rawTaskId);
+  if (rawTaskId !== undefined && taskId === undefined) return undefined;
   return Object.freeze({
     graphId,
     nodeId,
@@ -543,7 +522,7 @@ export function describeHostWorkerBinding(binding: HostWorkerBinding): string {
  * prologue — before the first `await` — and never after one. The holder this
  * answer comes from is moved per tool call, so a read that happened after an
  * await would report whichever concurrent call wrote the holder last, which is
- * exactly the ambient-identity defect §3.2 forbids. The ingress compares that
+ * exactly the ambient-identity defect this protocol forbids. The ingress compares that
  * captured answer with the session the call context itself carries (the tool
  * facade threads it from the platform's own invocation context, never from a
  * tool argument); the two are the same host fact for one call, and a
@@ -585,40 +564,26 @@ export function readHostWorkerIdentityCapability(
   if (raw.version !== HOST_WORKER_IDENTITY_VERSION) return undefined;
   const id = nonEmptyString(raw.id);
   if (id === undefined) return undefined;
-  if (typeof raw.current !== "function") return undefined;
-  if (typeof raw.currentSession !== "function") return undefined;
-  if (typeof raw.bindingFor !== "function") return undefined;
+  const rawCurrent = raw.current;
+  const rawCurrentSession = raw.currentSession;
+  const rawBindingFor = raw.bindingFor;
+  if (typeof rawCurrent !== "function") return undefined;
+  if (typeof rawCurrentSession !== "function") return undefined;
+  if (typeof rawBindingFor !== "function") return undefined;
+  // Call through the ORIGINAL record so each method keeps its receiver.
   return Object.freeze({
     version: HOST_WORKER_IDENTITY_VERSION,
     id,
-    current: raw.current as () => HostInvocationIdentity | undefined,
-    currentSession: raw.currentSession as () => string | undefined,
-    bindingFor: raw.bindingFor as (
-      attempt: HostWorkerAttemptRef,
-    ) => HostWorkerBinding | undefined,
+    current: (): HostInvocationIdentity | undefined =>
+      (rawCurrent as () => HostInvocationIdentity | undefined).call(raw),
+    currentSession: (): string | undefined =>
+      (rawCurrentSession as () => string | undefined).call(raw),
+    bindingFor: (attempt: HostWorkerAttemptRef): HostWorkerBinding | undefined =>
+      (rawBindingFor as (attempt: HostWorkerAttemptRef) => HostWorkerBinding | undefined).call(
+        raw,
+        attempt,
+      ),
   });
-}
-
-/**
- * A worker-identity capability AS THIS PREDICATE SEES IT.
- *
- * The same bind as {@link UnvalidatedHostIdentityCapability}: the check proves
- * that the three members are FUNCTIONS, not what they answer, so the predicate
- * narrows to a shape whose callables return `unknown` — a caller that needs a
- * validated session or binding reads it through `readCurrentWorkerSession` /
- * `readHostWorkerBindingFor`, never off this narrowed value.
- */
-export interface UnvalidatedHostWorkerIdentityCapability
-  extends UnvalidatedHostIdentityCapability {
-  readonly currentSession: () => unknown;
-  readonly bindingFor: (attempt: HostWorkerAttemptRef) => unknown;
-}
-
-/** Whether a value is a readable worker-identity capability. */
-export function isHostWorkerIdentityCapability(
-  value: unknown,
-): value is UnvalidatedHostWorkerIdentityCapability {
-  return readHostWorkerIdentityCapability(value) !== undefined;
 }
 
 /**
@@ -857,7 +822,7 @@ export function readHostWorkerBindingFor(
  *    host failure, and a host failure is never a pass;
  * 2. `unbound` — the attempt has NO confirmed execution/child session. Nothing
  *    may settle an attempt whose worker the host cannot name: the compatibility
- *    rule of the D9 binding (an attempt that recorded nothing is unconstrained)
+ *    rule of the identity binding (an attempt that recorded nothing is unconstrained)
  *    does NOT apply here, because this binding is established by the host's own
  *    create, and "not confirmed" is a fact about the dispatch, not a licence to
  *    accept any session;

@@ -53,6 +53,7 @@ import {
   type CompletionPolicyBody,
   type CompletionPolicyRef,
   type CompletionPolicyRegistry,
+  type CompletionPolicySnapshot,
 } from "../../src/graph/policy/completion-policy.ts";
 import {
   REPOSITORY_COMPLETION_POLICIES,
@@ -242,6 +243,47 @@ describe("completion-policy declarations", () => {
         ],
       }),
     ).toBeUndefined();
+  });
+
+  it("hashes the normalized body it stores, so a live accessor cannot desynchronize the digest", () => {
+    let defaultReads = 0;
+    const rawBody = {
+      version: 1 as const,
+      rules: [],
+      get default() {
+        defaultReads += 1;
+        return defaultReads === 1 ? "deny" : "ungranted";
+      },
+    };
+    const normalized: CompletionPolicyBody = { version: 1, default: "deny", rules: [] };
+    const ref = refOf(normalized);
+    const registry = createCompletionPolicyRegistry({
+      policies: [{ ref, body: rawBody }],
+    });
+    expect(registry.policies[0]?.body).toEqual(normalized);
+    expect(registry.policies[0]?.ref).toEqual(ref);
+  });
+
+  it("reports a throwing body or malformed snapshot instead of escaping with a TypeError", () => {
+    const hostileRules = {
+      version: 1,
+      default: "deny",
+      get rules() {
+        throw new Error("hostile rules");
+      },
+    };
+    expect(readCompletionPolicyBody(hostileRules)).toBeUndefined();
+    const hostileKeys = new Proxy({}, {
+      ownKeys(): string[] {
+        throw new Error("hostile keys");
+      },
+    });
+    expect(readCompletionPolicyBody(hostileKeys)).toBeUndefined();
+    expect(() =>
+      createCompletionPolicyRegistry({
+        policies: [null as unknown as CompletionPolicySnapshot],
+      }),
+    ).toThrow(/malformed policy snapshot/);
   });
 
   it("decides an exact mapping and falls back to the declared default", () => {
@@ -830,6 +872,28 @@ describe("an executable plan pins the policy, its digest and the authorization",
       { kind: "digest-mismatch" },
     );
     expect(first.plan.completionPolicySnapshots[altRef.digest]).toBeUndefined();
+  });
+
+  it("reads draft unresolved versions and reasons strictly, like executable pins", () => {
+    const entry = {
+      nodeId: "ship",
+      outcomeId: "shipped",
+      validator: "schema",
+      version: 1,
+      reason: "missing concrete capability",
+    };
+    const draft = { kind: "draft", unresolved: [entry], unauthorizedCompletions: [] };
+    expect(readPlanExecutability(draft)).toEqual({ kind: "draft" });
+    for (const version of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+      expect(
+        readPlanExecutability({ ...draft, unresolved: [{ ...entry, version }] }),
+      ).toEqual({ kind: "malformed" });
+    }
+    for (const reason of ["", 7, null]) {
+      expect(
+        readPlanExecutability({ ...draft, unresolved: [{ ...entry, reason }] }),
+      ).toEqual({ kind: "malformed" });
+    }
   });
 
   it("refuses a draft reason outside the closed vocabulary", () => {

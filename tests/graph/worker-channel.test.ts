@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,6 +11,7 @@ import { storeIdentityPath } from "../../src/graph/store/identity.ts";
 import { graphStoreFilePath } from "../../src/graph/store/schema.ts";
 import type { CanonicalToolDef } from "../../src/platform/types.ts";
 import { attemptStoreEntryRemoval, attemptStoreRootMoveAside } from "./helpers/vanish-store.ts";
+import { removeTempTrees } from "./helpers/temp-dirs.ts";
 
 /** SQLite's own file magic, the first 16 bytes of every database file. */
 const SQLITE_MAGIC = "SQLite format 3\u0000";
@@ -19,7 +20,7 @@ const roots: string[] = [];
 const channels: Awaited<ReturnType<typeof openGraphWorkerChannel>>[] = [];
 afterEach(() => {
   for (const channel of channels.splice(0)) channel.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeTempTrees(roots);
 });
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "graph-channel-")); roots.push(root);
@@ -37,16 +38,18 @@ function fixture() {
   return { root, routeDir, open };
 }
 
-it("binds added host tools to the authenticated caller and aborts them when HTTP disconnects", async () => {
+it("binds added host tools to the authenticated caller and aborts them when the caller's signal aborts", async () => {
   const { root } = fixture();
   let started!: () => void;
   let aborted!: () => void;
+  let resolvedSession: string | undefined;
   const entered = new Promise<void>(resolve => { started = resolve; });
   const cancelled = new Promise<void>(resolve => { aborted = resolve; });
   const channel = await openGraphWorkerChannel({}, root, join(root, "store"), {
     routeDir: join(root, "routes"),
     resolveTool(name, context) {
       if (name !== "custom_wait" || context.sessionID !== "worker") return undefined;
+      resolvedSession = context.sessionID;
       return { description: "Wait", args: {}, execute: async (_args, ctx) => {
         started();
         await new Promise<void>(resolve => ctx.abort.addEventListener("abort", () => { aborted(); resolve(); }, { once: true }));
@@ -59,6 +62,7 @@ it("binds added host tools to the authenticated caller and aborts them when HTTP
   const signal = new AbortController();
   const call = invokeGraphWorkerChannel(grant, "custom_wait", {}, signal.signal).catch(() => undefined);
   await entered;
+  expect(resolvedSession).toBe("worker");
   signal.abort();
   await call;
   await Promise.race([cancelled, new Promise((_, reject) => setTimeout(() => reject(new Error("Host tool was not cancelled")), 2_000))]);
@@ -233,6 +237,24 @@ it("removes route files on revoke and close and refuses unsafe session ids", asy
   expect(readdirSync(routeDir).filter(name => name.endsWith(".channel.json"))).toEqual([]);
 });
 
+it("leaves no persisted channel grant when route publication fails", async () => {
+  const { root } = fixture();
+  const blockedRouteDir = join(root, "blocked-route-dir");
+  writeFileSync(blockedRouteDir, "not a directory");
+  const channel = await openGraphWorkerChannel({}, root, join(root, "store"), {
+    routeDir: blockedRouteDir,
+  });
+  channels.push(channel);
+  expect(() => channel.issue("session-blocked")).toThrow();
+  channel.close();
+  const store = GraphStore.openFile(join(root, "store"));
+  try {
+    expect(store.workerChannels()).toEqual([]);
+  } finally {
+    store.close();
+  }
+});
+
 it("aborts a session's in-flight invocation when the grant is revoked", async () => {
   const { root, routeDir } = fixture();
   let started!: () => void;
@@ -319,6 +341,10 @@ it("aborts in-flight invocations without a call id when the grant is revoked", a
   }).catch(() => undefined);
   await entered;
   channel.revoke("session-no-call-id");
-  await Promise.race([cancelled, new Promise((_, reject) => setTimeout(() => reject(new Error("not aborted")), 2_000))]);
+  const outcome = await Promise.race([
+    cancelled.then(() => "aborted" as const),
+    new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 2_000)),
+  ]);
+  expect(outcome).toBe("aborted");
   await pending;
 });

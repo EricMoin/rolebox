@@ -45,8 +45,12 @@ export function inheritedWorkerTaskTools(names: readonly string[], policy?: Read
   return names.filter(name => {
     if (!isWorkerTaskTool(name)) return false;
     const canonical = name.startsWith("rb_") ? name.slice(3) : name;
-    const exact = policy?.[canonical];
-    if (exact !== undefined) return exact;
+    // OWN boolean entries only: a prototype member such as `constructor` is
+    // not a policy decision, and a malformed non-boolean value is ignored.
+    const exact = policy !== undefined && Object.hasOwn(policy, canonical)
+      ? policy[canonical]
+      : undefined;
+    if (typeof exact === "boolean") return exact;
     const pattern = Object.keys(policy ?? {}).filter(key => key.endsWith("*") && canonical.startsWith(key.slice(0, -1)))
       .sort((a, b) => b.length - a.length)[0];
     return pattern === undefined || policy?.[pattern] !== false;
@@ -87,7 +91,13 @@ export function workerPresentationTools(presentation: WorkerToolPresentation | u
   return [];
 }
 
-export function validateWorkerToolPreload(presentation: WorkerToolPresentation | undefined, _tools: readonly string[] | undefined): void {
+/**
+ * Check the preloaded tool names in one presentation.
+ *
+ * The node's host-tool grant is not consulted here: presentation changes
+ * visibility only, and the host decides the task-tool grant independently.
+ */
+export function validateWorkerToolPreload(presentation: WorkerToolPresentation | undefined): void {
   for (const name of presentation?.preload ?? []) {
     if (!isWorkerTaskTool(name)) throw new TypeError(`Preloaded tool ${JSON.stringify(name)} is not a task tool`);
   }

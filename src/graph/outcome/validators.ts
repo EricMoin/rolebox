@@ -1,7 +1,15 @@
 import { describeValue } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { resolve, sep } from "node:path";
 
 import type { NormalizedOutcomeProposal } from "./proposal.ts";
@@ -30,11 +38,6 @@ export function validatorKeyText(key: ValidatorKey): string {
   return `${key.id}@${key.version}`;
 }
 
-/** Whether two validator keys are the same exact identity. */
-export function validatorKeysEqual(a: ValidatorKey, b: ValidatorKey): boolean {
-  return a.id === b.id && a.version === b.version;
-}
-
 // ── Results ─────────────────────────────────────────────────────────────────
 
 /**
@@ -56,7 +59,7 @@ export type ValidationOutcome =
      * acceptance transaction, and it deliberately carries the identity the
      * bytes HASH to rather than a path: the acceptance retains those bytes
      * under that identity, so what a downstream consumer receives is what the
-     * gate judged — not whatever the path holds by then (P4 item 5 / A17).
+     * gate judged — not whatever the path holds by then.
      */
     readonly evidence?: readonly ArtifactEvidence[];
   }
@@ -118,7 +121,7 @@ export interface ValidatorRequest {
  * The data contract one compiled outcome declares: a schema identity and, when
  * the schema is versioned, the exact version.
  *
- * ONE DECLARATION (F-08): the compiler's `CompiledOutcomeData` owns the shape,
+ * ONE DECLARATION: the compiler's `CompiledOutcomeData` owns the shape,
  * and this module selects the two fields the validator contract is made of.
  * Restating them by hand let a field the plan's contract gained never reach a
  * validator with nothing to report the omission; the acceptance core now hands
@@ -212,7 +215,7 @@ export function createValidatorRegistry(
   });
 }
 
-// ── The concrete acceptance capability set (A22) ────────────────────────────
+// ── The concrete acceptance capability set ──────────────────────────────────
 
 /** One installed schema implementation's exact identity, as a data contract names it. */
 export interface SchemaCapabilityIdentity {
@@ -284,11 +287,22 @@ export const ARTIFACT_REFERENCE_VALIDATOR_VERSION = 1;
 /**
  * What one evidence reference resolved to: the artifact as it was READ.
  *
- * AN ALIAS OF THE DOMAIN'S ONE DECLARATION (F-08): `AcceptedArtifact` in
+ * AN ALIAS OF THE DOMAIN'S ONE DECLARATION: `AcceptedArtifact` in
  * ../domain/accepted.ts owns the four fields, so the evidence a gate reports and
  * the revision an acceptance retains cannot drift apart.
  */
 export type ArtifactEvidence = AcceptedArtifact;
+
+/**
+ * The largest artifact file one evidence reference may read, in bytes.
+ *
+ * A bound is part of the gate: reading an unbounded file into memory turns a
+ * single submitted reference into a memory-exhaustion vector. The limit is
+ * enforced from the opened file descriptor's own metadata and again while
+ * reading, so a file that grows after its metadata was read is refused rather
+ * than read without limit.
+ */
+export const ARTIFACT_READ_MAX_BYTES = 16 * 1024 * 1024;
 
 /** The outcome of reading one evidence reference. */
 export type ArtifactRead =
@@ -370,9 +384,9 @@ export function createArtifactReferenceValidator(
       if (storeRoot !== undefined) {
         // RETAIN THE EXACT BYTES THIS GATE READ, BEFORE any acceptance
         // transaction opens: a file write inside the transaction would break the
-        // one atomic boundary §3.1 requires, and the object must exist before
-        // the reference to it is committed. `read.bytes` IS the byte range the
-        // digest was taken over — never a second read of the path.
+        // one atomic boundary the protocol requires, and the object must exist
+        // before the reference to it is committed. `read.bytes` IS the byte
+        // range the digest was taken over — never a second read of the path.
         //
         // A retention that could not be PUBLISHED is a FAILED gate, not a
         // partial one: an acceptance that named this revision could never read
@@ -418,9 +432,13 @@ export function createArtifactReferenceValidator(
  *    path, a `..` escape or a different drive is refused before any read;
  * 3. the path resolves to a real location that is still inside the root, so a
  *    symlink pointing out of the root does not smuggle a read;
- * 4. it is a regular file, and it is read ONCE — the digest and the size are
- *    both taken from the bytes that were read, so no unrelated later read can
- *    describe an artifact this check did not see.
+ * 4. the resolved file is opened once (no-follow, non-blocking), inspected and
+ *    READ THROUGH THE SAME DESCRIPTOR: `fstatSync` checks the opened object is
+ *    a regular file within {@link ARTIFACT_READ_MAX_BYTES}, a fresh resolution
+ *    and stat confirm the path still names that same inode inside the root,
+ *    and the bounded read is taken from the descriptor itself. The digest and
+ *    size are computed from those exact bytes, so swapping the path between
+ *    check and read cannot redirect the read or make it unbounded.
  */
 export function readArtifact(root: string, ref: string): ArtifactRead {
   if (ref.length === 0 || ref.includes("\u0000")) {
@@ -473,26 +491,109 @@ export function readArtifact(root: string, ref: string): ArtifactRead {
       reason: `evidence reference ${JSON.stringify(ref)} cannot be examined (${errorText(error)})`,
     };
   }
-  let bytes: Buffer;
+  let fd: number;
   try {
-    bytes = readFileSync(realPath);
+    fd = openSync(
+      realPath,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
   } catch (error) {
     return {
       kind: "problem",
-      reason: `evidence reference ${JSON.stringify(ref)} cannot be read (${errorText(error)})`,
+      reason: `evidence reference ${JSON.stringify(ref)} cannot be opened (${errorText(error)})`,
     };
   }
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  return {
-    kind: "read",
-    evidence: {
-      ref,
-      artifactId: artifactIdOf(digest),
-      digest,
-      size: bytes.length,
-    },
-    bytes,
-  };
+  try {
+    let info: ReturnType<typeof fstatSync>;
+    try {
+      info = fstatSync(fd);
+    } catch (error) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} cannot be examined (${errorText(error)})`,
+      };
+    }
+    if (!info.isFile()) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} is not a regular file`,
+      };
+    }
+    if (info.size > ARTIFACT_READ_MAX_BYTES) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} is ${info.size} bytes, beyond the ${ARTIFACT_READ_MAX_BYTES}-byte artifact read limit`,
+      };
+    }
+    // Confirm the descriptor we opened is still the file the checked path
+    // names inside the root: a path swapped between the earlier realpath and
+    // open either resolves outside the root or names another inode.
+    let currentReal: string;
+    let current: ReturnType<typeof statSync>;
+    try {
+      currentReal = realpathSync(realPath);
+      current = statSync(currentReal);
+    } catch (error) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} cannot be examined (${errorText(error)})`,
+      };
+    }
+    if (!isInside(realRoot, currentReal)) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} resolves through a link to ${JSON.stringify(currentReal)}, outside the artifact root ${JSON.stringify(realRoot)}`,
+      };
+    }
+    if (
+      !current.isFile() ||
+      current.dev !== info.dev ||
+      current.ino !== info.ino
+    ) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} changed while it was being checked — the opened file is no longer the file at its checked path`,
+      };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    try {
+      for (;;) {
+        const read = readSync(fd, buffer, 0, buffer.length, null);
+        if (read === 0) break;
+        total += read;
+        if (total > ARTIFACT_READ_MAX_BYTES) {
+          return {
+            kind: "problem",
+            reason: `evidence reference ${JSON.stringify(ref)} exceeds the ${ARTIFACT_READ_MAX_BYTES}-byte artifact read limit`,
+          };
+        }
+        chunks.push(Buffer.from(buffer.subarray(0, read)));
+      }
+    } catch (error) {
+      return {
+        kind: "problem",
+        reason: `evidence reference ${JSON.stringify(ref)} cannot be read (${errorText(error)})`,
+      };
+    }
+    const bytes = Buffer.concat(chunks, total);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    return {
+      kind: "read",
+      evidence: {
+        ref,
+        artifactId: artifactIdOf(digest),
+        digest,
+        size: bytes.length,
+      },
+      bytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────

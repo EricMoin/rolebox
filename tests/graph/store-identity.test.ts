@@ -91,6 +91,51 @@ it("refuses interrupted initialization instead of silently completing a new stor
   expect(readFileSync(file).byteLength).toBe(0);
 });
 
+it("distinguishes marker creation failures from an existing claim and preserves identity-read reasons", () => {
+  const missingParent = join(root(), "missing-parent", "graph-store.db");
+  let createError: unknown;
+  try {
+    initializeStoreIdentity(missingParent);
+  } catch (error) {
+    createError = error;
+  }
+  expect(createError).toBeInstanceOf(GraphStoreFormatError);
+  if (createError instanceof GraphStoreFormatError) {
+    expect(createError.problem).toBe("store-identity");
+    expect(createError.message).toContain("identity marker could not be created");
+    expect(createError.message).not.toContain("already claimed");
+  }
+
+  const directory = root();
+  const file = join(directory, "graph-store.db");
+  initializeStoreIdentity(file);
+  expect(() => initializeStoreIdentity(file)).toThrow("already claimed");
+  const marker = storeIdentityPath(file);
+  writeFileSync(marker, "{");
+  let jsonError: unknown;
+  try {
+    readStoreIdentity(file);
+  } catch (error) {
+    jsonError = error;
+  }
+  expect(jsonError).toBeInstanceOf(GraphStoreFormatError);
+  if (jsonError instanceof GraphStoreFormatError) {
+    expect(jsonError.message).toContain("missing or malformed");
+    expect(jsonError.message).toContain("not valid JSON");
+  }
+  rmSync(marker);
+  let missingError: unknown;
+  try {
+    readStoreIdentity(file);
+  } catch (error) {
+    missingError = error;
+  }
+  expect(missingError).toBeInstanceOf(GraphStoreFormatError);
+  if (missingError instanceof GraphStoreFormatError) {
+    expect(missingError.message).toContain("could not be read");
+  }
+});
+
 it("accepts a matching restored backup and refuses a database from another identity", () => {
   const directory = root();
   const other = root();

@@ -10,8 +10,14 @@ import { parseGraphDeclarationV3 } from "../../src/graph/compiler/parse-declarat
 import {
   readV3AcceptanceRequirementField,
   readV3BudgetField,
+  readV3FiniteNumber,
   readV3JoinField,
+  readV3NonEmptyString,
   readV3OutcomeDataField,
+  readV3PositiveSafeInteger,
+  readV3Record,
+  readV3String,
+  rejectV3UnknownKeys,
   type DeclarationFieldIssue,
 } from "../../src/graph/compiler/declaration-fields.ts";
 
@@ -139,29 +145,33 @@ describe("shared v3 field readers", () => {
 
 describe("front-end / compiler field agreement", () => {
   it("agrees on valid and malformed outcome data", () => {
-    for (const data of [
-      { schema: "plan.v1" },
-      { schema: "plan.v1", version: 2 },
-      { schema: "" },
-      { schema: "plan.v1", version: "2" },
-      "plan.v1",
-    ]) {
+    const cases: ReadonlyArray<{ readonly data: unknown; readonly expected: boolean }> = [
+      { data: { schema: "plan.v1" }, expected: true },
+      { data: { schema: "plan.v1", version: 2 }, expected: true },
+      { data: { schema: "" }, expected: false },
+      { data: { schema: "plan.v1", version: "2" }, expected: false },
+      { data: "plan.v1", expected: false },
+    ];
+    for (const { data, expected } of cases) {
       const declaration = nodeOutcomeField({ data });
-      expect(compileAccepted(declaration)).toBe(parseAccepted(declaration));
+      expect(compileAccepted(declaration)).toBe(expected);
+      expect(parseAccepted(declaration)).toBe(expected);
     }
   });
 
   it("agrees on valid and malformed acceptance requirements", () => {
-    for (const acceptance of [
-      [{ validator: "schema.check" }],
-      [{ validator: "schema.check", version: 7 }],
-      [{ validator: "schema.check", version: 0 }],
-      [{ validator: "" }],
-      [{ validator: "schema.check", version: 1.5 }],
-      { validator: "schema.check" },
-    ]) {
+    const cases: ReadonlyArray<{ readonly acceptance: unknown; readonly expected: boolean }> = [
+      { acceptance: [{ validator: "schema.check" }], expected: true },
+      { acceptance: [{ validator: "schema.check", version: 7 }], expected: true },
+      { acceptance: [{ validator: "schema.check", version: 0 }], expected: false },
+      { acceptance: [{ validator: "" }], expected: false },
+      { acceptance: [{ validator: "schema.check", version: 1.5 }], expected: false },
+      { acceptance: { validator: "schema.check" }, expected: false },
+    ];
+    for (const { acceptance, expected } of cases) {
       const declaration = nodeOutcomeField({ acceptance });
-      expect(compileAccepted(declaration)).toBe(parseAccepted(declaration));
+      expect(compileAccepted(declaration)).toBe(expected);
+      expect(parseAccepted(declaration)).toBe(expected);
     }
   });
 
@@ -186,17 +196,19 @@ describe("front-end / compiler field agreement", () => {
   });
 
   it("agrees on budget validation", () => {
-    for (const budget of [
-      { timeout_ms: 0 },
-      { max_input_tokens: 0, max_cost_usd: 0 },
-      { max_retries: 0 },
-      { timeout_ms: -5 },
-      { max_cost_usd: "1" },
-      { cost_ceiling: 1 },
-      "budget",
-    ]) {
+    const cases: ReadonlyArray<{ readonly budget: unknown; readonly expected: boolean }> = [
+      { budget: { timeout_ms: 0 }, expected: true },
+      { budget: { max_input_tokens: 0, max_cost_usd: 0 }, expected: true },
+      { budget: { max_retries: 0 }, expected: false },
+      { budget: { timeout_ms: -5 }, expected: false },
+      { budget: { max_cost_usd: "1" }, expected: false },
+      { budget: { cost_ceiling: 1 }, expected: false },
+      { budget: "budget", expected: false },
+    ];
+    for (const { budget, expected } of cases) {
       const declaration = withNodeField({ budget });
-      expect(compileAccepted(declaration)).toBe(parseAccepted(declaration));
+      expect(compileAccepted(declaration)).toBe(expected);
+      expect(parseAccepted(declaration)).toBe(expected);
     }
   });
 
@@ -216,5 +228,108 @@ describe("front-end / compiler field agreement", () => {
     const budgetDeclaration = withNodeField({ budget: { extra: 1 } });
     expect(parseAccepted(budgetDeclaration)).toBe(false);
     expect(compileAccepted(budgetDeclaration)).toBe(false);
+  });
+});
+
+describe("converged declaration field primitives", () => {
+  it("reports shared record/string/number/unknown-key failures with stable issues", () => {
+    const issues: DeclarationFieldIssue[] = [];
+    const report = (issue: DeclarationFieldIssue): void => {
+      issues.push(issue);
+    };
+    expect(readV3Record(undefined, "$.x", report)).toBeUndefined();
+    expect(readV3String(1, "$.y", report)).toBeUndefined();
+    expect(readV3NonEmptyString("", "$.z", report)).toBeUndefined();
+    expect(readV3NonEmptyString("a\u0000b", "$.nul", report)).toBeUndefined();
+    expect(readV3FiniteNumber(Number.NaN, "$.num", report)).toBeUndefined();
+    expect(readV3PositiveSafeInteger(1.5, "$.count", report)).toBeUndefined();
+    expect(rejectV3UnknownKeys({ b: 1, a: 2 }, ["ok"], "$", report)).toBe(false);
+    expect(issues).toEqual([
+      {
+        code: "missing-field",
+        message: "$.x is required and must be a JSON object",
+        path: "$.x",
+      },
+      {
+        code: "wrong-type",
+        message: "$.y must be a string, received 1",
+        path: "$.y",
+      },
+      {
+        code: "invalid-value",
+        message: "$.z must be a non-empty string",
+        path: "$.z",
+      },
+      {
+        code: "invalid-value",
+        message: "$.nul must not contain a NUL (\\u0000) character — identifiers are compared as exact identities",
+        path: "$.nul",
+      },
+      {
+        code: "invalid-value",
+        message: "$.num must be a finite number, received NaN",
+        path: "$.num",
+      },
+      {
+        code: "invalid-value",
+        message: "$.count must be a positive safe integer, received 1.5",
+        path: "$.count",
+      },
+      {
+        code: "unknown-key",
+        message: '$ carries unknown key "a" — the v3 grammar is closed; allowed keys: ok',
+        path: "$.a",
+      },
+      {
+        code: "unknown-key",
+        message: '$ carries unknown key "b" — the v3 grammar is closed; allowed keys: ok',
+        path: "$.b",
+      },
+    ]);
+  });
+
+  it("preserves parser issue codes, paths and ordering after primitive convergence", () => {
+    const parsed = parseGraphDeclarationV3({
+      version: 3,
+      name: "fields.order",
+      nodes: [{
+        id: "",
+        agent: "agent.a",
+        prompt: "p",
+        outcomes: [{
+          id: "done",
+          data: { schema: "" },
+          acceptance: [{ validator: "", version: 0 }],
+        }],
+        join: { strategy: "all", quorum: 1 },
+        budget: { timeout_ms: -1, max_retries: 0 },
+        extra: true,
+      }],
+      edges: [{ from: "x", to: "y", outcome: "" }],
+      stray: 1,
+    });
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) throw new Error("the malformed declaration was accepted");
+    expect(parsed.errors.map(({ code, path }) => [code, path])).toEqual([
+      ["unknown-key", "$.stray"],
+      ["unknown-key", "$.nodes[0].extra"],
+      ["invalid-value", "$.nodes[0].id"],
+      ["invalid-value", "$.nodes[0].outcomes[0].data.schema"],
+      ["invalid-value", "$.nodes[0].outcomes[0].acceptance[0].validator"],
+      ["invalid-value", "$.nodes[0].outcomes[0].acceptance[0].version"],
+      ["invalid-value", "$.nodes[0].join.quorum"],
+      ["invalid-value", "$.nodes[0].budget.timeout_ms"],
+      ["invalid-value", "$.nodes[0].budget.max_retries"],
+      ["invalid-value", "$.edges[0].outcome"],
+    ]);
+    expect(parsed.errors[2]?.message).toBe(
+      "$.nodes[0].id must be a non-empty string",
+    );
+    expect(parsed.errors[7]?.message).toBe(
+      "$.nodes[0].budget.timeout_ms must be a non-negative number, received -1",
+    );
+    expect(parsed.errors[8]?.message).toBe(
+      "max_retries is not supported: automatic retries are not implemented",
+    );
   });
 });

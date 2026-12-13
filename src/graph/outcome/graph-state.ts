@@ -27,6 +27,7 @@ import {
 
 import { type OutcomeNodeState, type OutcomeGraphPhase, type OutcomeProgressStalledStop, type OutcomeUnreachablePendingNodeStop, type OutcomeStop, type OutcomeGraphState, CURRENT_OUTCOME_STATE_BODY } from "./state-model.ts";
 import { describeOutcomeStop } from "./state-codec.ts";
+import { isEpochMilliseconds } from "./epoch.ts";
 import { materializeArrivals, resolveArmSet, sameMembers, unsatisfiablePendingNodes } from "./join-state.ts";
 export * from "./state-model.ts";
 export * from "./state-codec.ts";
@@ -53,7 +54,9 @@ export type OutcomeAdvanceRefusalCode =
 
   | "state-ledger-disagreement"
 
-  | "unsupported-state-version";
+  | "unsupported-state-version"
+
+  | "invalid-timestamp";
 
 export class OutcomeAdvanceRefusedError extends Error {
   readonly code: OutcomeAdvanceRefusalCode;
@@ -206,13 +209,13 @@ function measureProgress(
   readonly reports: readonly ProgressReport[];
   readonly stop?: OutcomeProgressStalledStop;
 } {
-  const entries: Record<string, OutcomeLoopProgress> = { ...recorded };
+  const entries = new Map<string, OutcomeLoopProgress>(Object.entries(recorded));
   const reports: ProgressReport[] = [];
   let stop: OutcomeProgressStalledStop | undefined;
   for (const group of groups) {
     const policy = group.progress;
     if (policy === undefined) continue;
-    const entry = recorded[group.id];
+    const entry = Object.hasOwn(recorded, group.id) ? recorded[group.id] : undefined;
     const projection = projections?.find((candidate) => candidate.loopGroupId === group.id);
     if (entry === undefined) {
       throw new OutcomeAdvanceRefusedError(
@@ -244,7 +247,7 @@ function measureProgress(
       );
     }
     const comparison = compareProgress({ policy, entry, projection });
-    entries[group.id] = comparison.entry;
+    entries.set(group.id, comparison.entry);
     reports.push(comparison.report);
     if (!comparison.report.stalled || stop !== undefined) continue;
     const baseline = comparison.entry.baseline;
@@ -272,7 +275,7 @@ function measureProgress(
     });
   }
   return {
-    entries: Object.freeze(entries),
+    entries: Object.freeze(Object.fromEntries(entries)),
     reports: Object.freeze(reports),
     ...(stop === undefined ? {} : { stop }),
   };
@@ -313,6 +316,14 @@ function settledEverywhere(nodes: readonly OutcomeNodeState[]): boolean {
 
 export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance {
   const { plan, state, decision, now } = input;
+  if (!isEpochMilliseconds(now)) {
+    throw new OutcomeAdvanceRefusedError(
+      "invalid-timestamp",
+      "outcome-advance: now is " + String(now) +
+      ", not epoch milliseconds this state reader accepts (a non-negative safe integer) — " +
+      "a writer must never persist a timestamp the strict reader would refuse",
+    );
+  }
   if (!ADVANCEABLE_STATE_BODY_VERSIONS.includes(state.bodyVersion)) {
     throw new OutcomeAdvanceRefusedError(
       "unsupported-state-version",
@@ -326,15 +337,6 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
       "writes on every attempt, and a newer one is not read by this build — the state is " +
       "refused rather than advanced and rewritten in body version " +
       CURRENT_OUTCOME_STATE_BODY,
-    );
-  }
-  if (state.loopProgress === undefined) {
-    throw new OutcomeAdvanceRefusedError(
-      "unsupported-state-version",
-      "outcome-advance: the state declares body version " + state.bodyVersion +
-      " but carries no loopProgress record — a body of this version records one progress " +
-      "entry per declared policy, so the state is refused rather than advanced into a shape " +
-      "this build could not read back",
     );
   }
   const recordedProgress: Readonly<Record<string, OutcomeLoopProgress>> =
@@ -375,7 +377,7 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
     throw new OutcomeAdvanceRefusedError(
       "node-not-dispatched",
       "outcome-advance: node " + JSON.stringify(decision.nodeId) +
-      " is already settled by outcome " + JSON.stringify(current.outcomeId ?? "") +
+      " is already settled by outcome " + JSON.stringify(current.outcomeId) +
       " — a settled node is never advanced twice",
     );
   }
@@ -383,13 +385,12 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
     throw new OutcomeAdvanceRefusedError(
       "attempt-mismatch",
       "outcome-advance: node " + JSON.stringify(decision.nodeId) + " is on attempt " +
-      JSON.stringify(current.attemptId ?? "") + ", but the accepted decision belongs to attempt " +
+      JSON.stringify(current.attemptId) + ", but the accepted decision belongs to attempt " +
       JSON.stringify(decision.identity.attemptId) +
       " — a stale acceptance is refused rather than applied to a newer attempt",
     );
   }
 
-  const node = plan.nodes[position];
   const nodes: OutcomeNodeState[] = state.nodes.map((entry) => ({ ...entry }));
   nodes[position] = Object.freeze({
     nodeId: current.nodeId,
@@ -435,18 +436,18 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
     }
     const groups = loopGroupsTraversedBy(plan, state.nodes, decision.nodeId, decision.outcomeId);
     if (groups.length > 0) {
-      const next: Record<string, number> = { ...loopTraversals };
+      const next = new Map<string, number>(Object.entries(loopTraversals));
       let bound: CompiledPlan["loopGroups"][number] | undefined;
       for (const group of groups) {
-        const traversals = (next[group.id] ?? 0) + 1;
+        const traversals = (next.get(group.id) ?? 0) + 1;
         if (traversals > group.maxTraversals) {
           bound = group;
           break;
         }
-        next[group.id] = traversals;
+        next.set(group.id, traversals);
       }
       if (bound === undefined) {
-        loopTraversals = Object.freeze(next);
+        loopTraversals = Object.freeze(Object.fromEntries(next));
       } else {
         stop = Object.freeze({
           reason: "loop-exhausted" as const,
@@ -454,7 +455,9 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
           nodeId: decision.nodeId,
           outcomeId: decision.outcomeId,
           attemptId: decision.identity.attemptId,
-          traversals: loopTraversals[bound.id] ?? 0,
+          traversals: Object.hasOwn(loopTraversals, bound.id)
+            ? (loopTraversals[bound.id] ?? 0)
+            : 0,
           maxTraversals: bound.maxTraversals,
           stoppedAt: now,
         });
@@ -500,13 +503,17 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
         );
       }
     }
-    const settledAttemptOf = (nodeId: string): string | undefined => {
-      const entry = nodes.find((candidate) => candidate.nodeId === nodeId);
-      return entry !== undefined && entry.status === "settled"
-        ? entry.attemptId
-        : undefined;
-    };
-    const readAccepted: (attemptId: string) => AcceptedResultReading =
+    // node -> settled attempt index, built ONCE for this arming pass: `nodes`
+    // does not mutate until the fixed point below resolves every decision.
+    const settledAttempts = new Map<string, string>();
+    for (const entry of nodes) {
+      if (entry.status === "settled" && entry.attemptId !== undefined) {
+        settledAttempts.set(entry.nodeId, entry.attemptId);
+      }
+    }
+    const settledAttemptOf = (nodeId: string): string | undefined =>
+      settledAttempts.get(nodeId);
+    const rawReadAccepted: (attemptId: string) => AcceptedResultReading =
       input.readAcceptedResult ??
       ((): AcceptedResultReading => ({
         kind: "unreadable",
@@ -514,43 +521,81 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
           "this advance was given no durable accepted-result read, so a declared input " +
           "cannot be resolved from what the producers accepted",
       }));
+    // The fixed point asks the same attempt's accepted result repeatedly; one
+    // read per attempt for this advance avoids re-entering the ledger port.
+    const acceptedReadings = new Map<string, AcceptedResultReading>();
+    const readAccepted = (attemptId: string): AcceptedResultReading => {
+      const cached = acceptedReadings.get(attemptId);
+      if (cached !== undefined) return cached;
+      const reading = rawReadAccepted(attemptId);
+      acceptedReadings.set(attemptId, reading);
+      return reading;
+    };
+    // The canonical arrivals depend only on `nodes`; suppression per in-flight
+    // set filters those settled senders, so the graph is materialized ONCE
+    // instead of once per candidate and fixed-point round.
+    const baseArrivals = materializeArrivals(plan, nodes);
     const armable = candidates.filter((candidate) => {
       const entry = nodes[candidate.index];
       return entry !== undefined && entry.status !== "dispatched";
     });
+    const armableNodes = armable.map((candidate) => candidate.node);
     let decisions: {
       candidate: (typeof candidates)[number];
       assembled: DownstreamInput;
     }[] = [];
     const blocked = new Set<string>();
+    const assembleMemo = new Map<string, readonly {
+      candidate: (typeof candidates)[number];
+      assembled: DownstreamInput;
+    }[]>();
+    const armedMemo = new Map<string, ReadonlySet<string>>();
+    const setKeyOf = (set: ReadonlySet<string>): string =>
+      JSON.stringify([...set].sort());
     for (; ;) {
-      const armSet = resolveArmSet(
-        plan,
-        nodes,
-        armable.map((candidate) => candidate.node),
-        blocked,
-      );
+      const armSet = resolveArmSet(plan, nodes, armableNodes, blocked);
       const routedCandidates = candidates.filter((candidate) =>
         armSet.has(candidate.node.id),
       );
+      const routedKey = JSON.stringify(
+        routedCandidates.map((candidate) => candidate.node.id),
+      );
       const assembleAgainst = (inFlight: ReadonlySet<string>) => {
-        const arrivals = materializeArrivals(plan, nodes, inFlight);
-        return routedCandidates.map((candidate) => ({
-          candidate,
-          assembled: assembleDownstreamInput(
-            candidate.node.inputs ?? [],
-            (nodeId) => (inFlight.has(nodeId) ? undefined : settledAttemptOf(nodeId)),
-            readAccepted,
-            arrivals.get(candidate.node.id),
-          ),
-        }));
+        const cacheKey = routedKey + "\u0000" + setKeyOf(inFlight);
+        const cached = assembleMemo.get(cacheKey);
+        if (cached !== undefined) return cached;
+        const assembled = Object.freeze(
+          routedCandidates.map((candidate) => {
+            const arrivals = (baseArrivals.get(candidate.node.id) ?? []).filter(
+              (arrival) => !inFlight.has(arrival.from),
+            );
+            return {
+              candidate,
+              assembled: assembleDownstreamInput(
+                candidate.node.inputs ?? [],
+                (nodeId) =>
+                  inFlight.has(nodeId) ? undefined : settledAttemptOf(nodeId),
+                readAccepted,
+                arrivals,
+              ),
+            };
+          }),
+        );
+        assembleMemo.set(cacheKey, assembled);
+        return assembled;
       };
-      const armedAgainst = (inFlight: ReadonlySet<string>): ReadonlySet<string> =>
-        new Set(
+      const armedAgainst = (inFlight: ReadonlySet<string>): ReadonlySet<string> => {
+        const cacheKey = routedKey + "\u0000" + setKeyOf(inFlight);
+        const cached = armedMemo.get(cacheKey);
+        if (cached !== undefined) return cached;
+        const armed = new Set(
           assembleAgainst(inFlight)
             .filter((entry) => entry.assembled.kind === "resolved")
             .map((entry) => entry.candidate.node.id),
         );
+        armedMemo.set(cacheKey, armed);
+        return armed;
+      };
       let basis: ReadonlySet<string> = new Set(
         routedCandidates.map((candidate) => candidate.node.id),
       );

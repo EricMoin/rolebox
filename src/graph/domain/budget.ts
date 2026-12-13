@@ -1,3 +1,5 @@
+import { errorText } from "../../utils/error-text.ts";
+
 // ── Budget specs (declaration content) ──────────────────────────────────────
 
 /**
@@ -47,7 +49,12 @@ export function readRunBudget(value: unknown): RunBudgetSpec | undefined {
   return Object.freeze({ max_executions: count });
 }
 
-/** Retired declaration vocabulary. V3 run limits are RunBudgetSpec. */
+/**
+ * Retired declaration vocabulary. V3 run limits are RunBudgetSpec.
+ *
+ * @deprecated Kept only for type-level compatibility with legacy importers; no
+ * runtime path reads or writes this shape.
+ */
 export interface GraphBudgetSpec {
   /** Max total input tokens across all nodes */
   max_total_input_tokens?: number;
@@ -59,7 +66,10 @@ export interface GraphBudgetSpec {
 
 // ── Budget state (runtime consumption) ──────────────────────────────────────
 
-/** Recorded usage totals for display. Limits and reservations are enforced per attempt in the store. */
+/**
+ * Recorded usage totals for display. Limits and reservations are enforced per
+ * attempt in the store.
+ */
 export interface BudgetState {
   /** Total dispatch sessions spawned across all nodes */
   sessionsSpawned: number;
@@ -75,6 +85,8 @@ export interface BudgetState {
  * The name this consumption state carried inside the retired v2 engine-state
  * container, kept as an alias so existing importers of that name keep resolving
  * — one definition, two names, never two shapes.
+ *
+ * @deprecated Legacy alias; prefer {@link BudgetState}.
  */
 export type GraphBudgetState = BudgetState;
 
@@ -256,6 +268,27 @@ export type BudgetLimitReading =
   | { readonly kind: "refused"; readonly refusal: BudgetLimitRefusal };
 
 /**
+ * Every budget key the v3 grammar declares, in the runtime vocabulary's
+ * declaration order.
+ *
+ * SINGLE SOURCE for the grammar-level key lists in `declaration-fields.ts`
+ * (`V3_BUDGET_FIELDS`) and `parse-declaration-v3.ts` (`BUDGET_KEYS`); those
+ * modules derive from this list instead of restating it. The completeness
+ * assertion below refuses a `NodeBudgetSpec` key this list omits.
+ */
+export const NODE_BUDGET_KEYS = [
+  "max_input_tokens",
+  "max_output_tokens",
+  "max_cost_usd",
+  "timeout_ms",
+  "max_retries",
+] as const satisfies readonly (keyof NodeBudgetSpec)[];
+
+type _NodeBudgetKeysComplete = MissingKeysAreNever<
+  Exclude<keyof NodeBudgetSpec, (typeof NODE_BUDGET_KEYS)[number]>
+>;
+
+/**
  * The budget keys the v3 grammar declares, and which of them this build reads,
  * as ONE list of key → limit-dimension pairs.
  *
@@ -331,16 +364,34 @@ const LIMIT_FIELDS: ReadonlyMap<BudgetLimitKind, BudgetLimitField> = new Map<
  * a record that merely looks like a limit bag — and the reading it returns is
  * the only branded `NodeBudgetLimits` there is.
  *
- * TOTAL and non-throwing: the caller gets either the four authorized ceilings or
- * a named refusal, so a plan whose budget this build cannot read exactly is
- * blocked BEFORE anything is dispatched rather than run with a subset of its
- * declared limits. Values must be finite and non-negative — the parser already
- * enforces that for a declared graph, and this check exists so a spec assembled
- * by ANY other path (a host-built plan, a fixture) cannot smuggle in `NaN`,
- * `Infinity` or a negative ceiling that would make the store's comparison
+ * TOTAL over ordinary records: the caller gets either the four authorized
+ * ceilings or a named refusal, so a plan whose budget this build cannot read
+ * exactly is blocked BEFORE anything is dispatched rather than run with a subset
+ * of its declared limits. Values must be finite and non-negative — the parser
+ * already enforces that for a declared graph, and this check exists so a spec
+ * assembled by ANY other path (a host-built plan, a fixture) cannot smuggle in
+ * `NaN`, `Infinity` or a negative ceiling that would make the store's comparison
  * vacuous.
+ *
+ * TOTAL even for a hostile accessor/Proxy: an input whose key enumeration or
+ * property read throws is refused as `budget-limit-invalid` rather than
+ * escaping as a raw exception from runtime initialization.
  */
 export function nodeBudgetLimitsOf(spec: unknown): BudgetLimitReading {
+  try {
+    return readNodeBudgetLimits(spec);
+  } catch (error) {
+    return refusedLimit(
+      "budget-limit-invalid",
+      "$",
+      "the per-node budget spec could not be read safely (" +
+      errorText(error) +
+      "), so no declared ceiling could be read — nothing was dispatched under it",
+    );
+  }
+}
+
+function readNodeBudgetLimits(spec: unknown): BudgetLimitReading {
   const limits: OpenNodeBudgetLimits = {};
   if (spec === undefined) {
     return Object.freeze({ kind: "ok", limits: mintNodeBudgetLimits(limits) });
@@ -404,12 +455,10 @@ function refusedLimit(
 
 /** Whether the spec declares at least one enforceable ceiling. */
 export function hasBudgetLimits(limits: NodeBudgetLimits): boolean {
-  return (
-    limits.durationMs !== undefined ||
-    limits.inputTokens !== undefined ||
-    limits.outputTokens !== undefined ||
-    limits.costUsd !== undefined
-  );
+  for (const [, field] of BUDGET_LIMIT_FIELDS) {
+    if (limits[field] !== undefined) return true;
+  }
+  return false;
 }
 
 /**
@@ -500,10 +549,12 @@ export interface BudgetReport {
  * PURE and TOTAL: every plan node is reported (a node nothing dispatched shows
  * its ceilings and zeros, so "declared but unused" and "undeclared" never look
  * alike), the totals are the arithmetic of the rows, and every overrun is
- * recomputed here — `used - limit`, never clamped and never absorbed. The SAME
- * builder serves the runtime's own report and the control answer a
- * `budget-stop` carries, so the two can never disagree about what was
- * overspent.
+ * recomputed here — `used - limit`, never clamped and never absorbed. Duplicate
+ * usage rows for one node are SUMmed rather than overwritten, and totals cover
+ * every usage row — including a node id the plan does not declare — so no
+ * recorded usage is silently dropped from the arithmetic. The SAME builder
+ * serves the runtime's own report and the control answer a `budget-stop`
+ * carries, so the two can never disagree about what was overspent.
  */
 export function buildBudgetReport(input: {
   readonly graphId: string;
@@ -526,31 +577,58 @@ export function buildBudgetReport(input: {
   const reservedTotals = { ...totals };
   let unknownUsageAttempts = 0;
   const overruns: BudgetOverrun[] = [];
-  const byNode = new Map(input.usage.map((entry) => [entry.nodeId, entry]));
+  const factsByNode = new Map<string, {
+    executions: number;
+    used: BudgetUsageAmounts;
+    reserved: BudgetUsageAmounts;
+    unknownUsageAttempts: number;
+  }>();
+  for (const entry of input.usage) {
+    const existing = factsByNode.get(entry.nodeId);
+    if (existing === undefined) {
+      factsByNode.set(entry.nodeId, {
+        executions: entry.executions,
+        used: Object.freeze({ ...entry.used }),
+        reserved: Object.freeze({ ...entry.reserved }),
+        unknownUsageAttempts: entry.unknownUsageAttempts,
+      });
+      continue;
+    }
+    factsByNode.set(entry.nodeId, {
+      executions: existing.executions + entry.executions,
+      used: addBudgetUsage(existing.used, entry.used),
+      reserved: addBudgetUsage(existing.reserved, entry.reserved),
+      unknownUsageAttempts: existing.unknownUsageAttempts + entry.unknownUsageAttempts,
+    });
+  }
+  // Totals are the arithmetic of EVERY recorded row (aggregated per node for
+  // repeated ids), not only of the rows whose node id the plan happens to list.
+  for (const own of factsByNode.values()) {
+    totals.executions += own.executions;
+    totals.durationMs += own.used.durationMs;
+    totals.inputTokens += own.used.inputTokens;
+    totals.outputTokens += own.used.outputTokens;
+    totals.costUsd += own.used.costUsd;
+    reservedTotals.executions += own.reserved.executions;
+    reservedTotals.durationMs += own.reserved.durationMs;
+    reservedTotals.inputTokens += own.reserved.inputTokens;
+    reservedTotals.outputTokens += own.reserved.outputTokens;
+    reservedTotals.costUsd += own.reserved.costUsd;
+    unknownUsageAttempts += own.unknownUsageAttempts;
+  }
   const nodes: BudgetReportNode[] = [];
   for (const node of input.nodes) {
-    const own = byNode.get(node.nodeId);
+    const own = factsByNode.get(node.nodeId);
     const used = own?.used ?? ZERO_BUDGET_USAGE;
     const reserved = own?.reserved ?? ZERO_BUDGET_USAGE;
     const nodeOverruns = budgetOverrunsOf(node.nodeId, node.limits, used);
     for (const overrun of nodeOverruns) overruns.push(overrun);
-    // EVERY authorized dispatch, whatever its status: the three other counts
-    // (reconciled, outstanding, unknown) partition this number.
-    totals.executions += own?.executions ?? 0;
-    totals.durationMs += used.durationMs;
-    totals.inputTokens += used.inputTokens;
-    totals.outputTokens += used.outputTokens;
-    totals.costUsd += used.costUsd;
-    reservedTotals.executions += reserved.executions;
-    reservedTotals.durationMs += reserved.durationMs;
-    reservedTotals.inputTokens += reserved.inputTokens;
-    reservedTotals.outputTokens += reserved.outputTokens;
-    reservedTotals.costUsd += reserved.costUsd;
-    unknownUsageAttempts += own?.unknownUsageAttempts ?? 0;
     nodes.push(
       Object.freeze({
         nodeId: node.nodeId,
         limits: node.limits,
+        // EVERY authorized dispatch, whatever its status: the three other
+        // counts (reconciled, outstanding, unknown) partition this number.
         executions: own?.executions ?? 0,
         used,
         reserved,

@@ -1,5 +1,5 @@
-import { compareText, describeValue, isRecord } from "../domain/reading.ts";
-import type { NodeBudgetSpec } from "../domain/budget.ts";
+import { compareText, containsNul, describeValue, isPlainRecord } from "../domain/reading.ts";
+import { NODE_BUDGET_KEYS, type NodeBudgetSpec } from "../domain/budget.ts";
 import type { JoinConfig } from "../domain/join.ts";
 import type { AcceptanceRequirementV3, OutcomeDataV3 } from "./declaration-v3.ts";
 
@@ -44,11 +44,11 @@ function report(
   return undefined;
 }
 
-function readRecord(value: unknown, path: string, reporter: DeclarationFieldReporter): Record<string, unknown> | undefined {
+export function readV3Record(value: unknown, path: string, reporter: DeclarationFieldReporter): Record<string, unknown> | undefined {
   if (value === undefined) {
     return report(reporter, "missing-field", `${path} is required and must be a JSON object`, path);
   }
-  if (!isRecord(value)) {
+  if (!isPlainRecord(value)) {
     return report(
       reporter,
       "wrong-type",
@@ -59,7 +59,7 @@ function readRecord(value: unknown, path: string, reporter: DeclarationFieldRepo
   return value;
 }
 
-function readString(value: unknown, path: string, reporter: DeclarationFieldReporter): string | undefined {
+export function readV3String(value: unknown, path: string, reporter: DeclarationFieldReporter): string | undefined {
   if (value === undefined) {
     return report(reporter, "missing-field", `${path} is required and must be a string`, path);
   }
@@ -74,16 +74,24 @@ function readString(value: unknown, path: string, reporter: DeclarationFieldRepo
   return value;
 }
 
-function readNonEmptyString(value: unknown, path: string, reporter: DeclarationFieldReporter): string | undefined {
-  const text = readString(value, path, reporter);
+export function readV3NonEmptyString(value: unknown, path: string, reporter: DeclarationFieldReporter): string | undefined {
+  const text = readV3String(value, path, reporter);
   if (text === undefined) return undefined;
   if (text.length === 0) {
     return report(reporter, "invalid-value", `${path} must be a non-empty string`, path);
   }
+  if (containsNul(text)) {
+    return report(
+      reporter,
+      "invalid-value",
+      `${path} must not contain a NUL (\\u0000) character — identifiers are compared as exact identities`,
+      path,
+    );
+  }
   return text;
 }
 
-function readFiniteNumber(value: unknown, path: string, reporter: DeclarationFieldReporter): number | undefined {
+export function readV3FiniteNumber(value: unknown, path: string, reporter: DeclarationFieldReporter): number | undefined {
   if (value === undefined) {
     return report(reporter, "missing-field", `${path} is required and must be a number`, path);
   }
@@ -106,8 +114,8 @@ function readFiniteNumber(value: unknown, path: string, reporter: DeclarationFie
   return value;
 }
 
-function readPositiveSafeInteger(value: unknown, path: string, reporter: DeclarationFieldReporter): number | undefined {
-  const parsed = readFiniteNumber(value, path, reporter);
+export function readV3PositiveSafeInteger(value: unknown, path: string, reporter: DeclarationFieldReporter): number | undefined {
+  const parsed = readV3FiniteNumber(value, path, reporter);
   if (parsed === undefined) return undefined;
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     return report(
@@ -121,7 +129,7 @@ function readPositiveSafeInteger(value: unknown, path: string, reporter: Declara
 }
 
 function readNonNegativeNumber(value: unknown, path: string, reporter: DeclarationFieldReporter): number | undefined {
-  const parsed = readFiniteNumber(value, path, reporter);
+  const parsed = readV3FiniteNumber(value, path, reporter);
   if (parsed === undefined) return undefined;
   if (parsed < 0) {
     return report(
@@ -134,7 +142,7 @@ function readNonNegativeNumber(value: unknown, path: string, reporter: Declarati
   return parsed;
 }
 
-function rejectUnknownKeys(
+export function rejectV3UnknownKeys(
   record: Record<string, unknown>,
   allowed: readonly string[],
   path: string,
@@ -158,13 +166,13 @@ export function readV3OutcomeDataField(
   reporter: DeclarationFieldReporter,
 ): OutcomeDataV3 | undefined {
   if (value === undefined) return undefined;
-  const record = readRecord(value, path, reporter);
+  const record = readV3Record(value, path, reporter);
   if (record === undefined) return undefined;
-  const schema = readNonEmptyString(record.schema, `${path}.schema`, reporter);
+  const schema = readV3NonEmptyString(record.schema, `${path}.schema`, reporter);
   const version =
     record.version === undefined
       ? undefined
-      : readFiniteNumber(record.version, `${path}.version`, reporter);
+      : readV3FiniteNumber(record.version, `${path}.version`, reporter);
   if (schema === undefined || (record.version !== undefined && version === undefined)) {
     return undefined;
   }
@@ -180,13 +188,13 @@ export function readV3AcceptanceRequirementField(
   path: string,
   reporter: DeclarationFieldReporter,
 ): AcceptanceRequirementV3 | undefined {
-  const record = readRecord(value, path, reporter);
+  const record = readV3Record(value, path, reporter);
   if (record === undefined) return undefined;
-  const validator = readNonEmptyString(record.validator, `${path}.validator`, reporter);
+  const validator = readV3NonEmptyString(record.validator, `${path}.validator`, reporter);
   const version =
     record.version === undefined
       ? undefined
-      : readPositiveSafeInteger(record.version, `${path}.version`, reporter);
+      : readV3PositiveSafeInteger(record.version, `${path}.version`, reporter);
   if (validator === undefined || (record.version !== undefined && version === undefined)) {
     return undefined;
   }
@@ -217,7 +225,7 @@ export function readV3JoinField(
   options: V3JoinReadOptions,
 ): JoinConfig | undefined {
   if (value === undefined) return undefined;
-  const record = readRecord(value, path, reporter);
+  const record = readV3Record(value, path, reporter);
   if (record === undefined) return undefined;
   const strategy = record.strategy;
   if (strategy === "all" || strategy === "any") {
@@ -241,7 +249,7 @@ export function readV3JoinField(
         `${path}.quorum`,
       );
     }
-    const quorum = readPositiveSafeInteger(record.quorum, `${path}.quorum`, reporter);
+    const quorum = readV3PositiveSafeInteger(record.quorum, `${path}.quorum`, reporter);
     if (quorum === undefined) return undefined;
     return { strategy: "quorum", quorum };
   }
@@ -253,20 +261,13 @@ export function readV3JoinField(
   );
 }
 
-/** Budget fields in the runtime vocabulary's declaration order. */
-export const V3_BUDGET_FIELDS = [
-  "max_input_tokens",
-  "max_output_tokens",
-  "max_cost_usd",
-  "timeout_ms",
-  "max_retries",
-] as const satisfies readonly (keyof NodeBudgetSpec)[];
-
-/** COMPLETENESS: every runtime budget field is covered by the reader. */
-type AssertNever<T extends never> = T;
-type _EveryBudgetFieldIsCovered = AssertNever<
-  Exclude<keyof NodeBudgetSpec, (typeof V3_BUDGET_FIELDS)[number]>
->;
+/**
+ * Budget fields in the runtime vocabulary's declaration order.
+ *
+ * Derived from the single list owned by `domain/budget.ts` so the grammar key
+ * list cannot drift from the runtime model.
+ */
+export const V3_BUDGET_FIELDS = NODE_BUDGET_KEYS;
 
 /**
  * Read one node's optional per-node budget.
@@ -281,7 +282,7 @@ export function readV3BudgetField(
   reporter: DeclarationFieldReporter,
 ): NodeBudgetSpec | undefined {
   if (value === undefined) return undefined;
-  if (!isRecord(value)) {
+  if (!isPlainRecord(value)) {
     report(
       reporter,
       "wrong-type",
@@ -291,7 +292,7 @@ export function readV3BudgetField(
     return undefined;
   }
   const allowed: readonly string[] = V3_BUDGET_FIELDS;
-  let ok = rejectUnknownKeys(value, allowed, path, reporter);
+  let ok = rejectV3UnknownKeys(value, allowed, path, reporter);
   const budget: NodeBudgetSpec = {};
   for (const field of V3_BUDGET_FIELDS) {
     if (field === "max_retries" && Object.hasOwn(value, field)) {

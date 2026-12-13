@@ -676,7 +676,8 @@ describe("the boundary refuses only a bound worker", () => {
       const audit = JSON.parse(String(await fixture.tools.graph_audit.execute({}, declarer))) as {
         verdict?: string;
       };
-      expect(audit.verdict).toBeDefined();
+      // The started graph has both attempts in flight.
+      expect(audit.verdict).toBe("in-flight");
 
       // ... and can still declare a NEW graph: the boundary is about the
       // worker principal, not about the tool.

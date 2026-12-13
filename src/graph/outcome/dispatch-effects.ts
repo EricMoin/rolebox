@@ -29,7 +29,7 @@ export interface OutcomeDispatchTarget {
   readonly prompt: string;
   /**
    * The accepted upstream revisions this attempt was ARMED with, resolved from
-   * what the acceptances RECORDED (§3.5, P4 item 5 / A17; D6).
+   * what the acceptances RECORDED.
    *
    * PRESENT on every dispatch this build creates, INCLUDING the empty list that
    * says "this node declares no inputs". The binding is therefore DELIVERED from
@@ -114,7 +114,7 @@ export interface OutcomeDispatchEffectKey {
  * lets a recovery say "already started", "definitely not started" or
  * "unresolved" instead of guessing between the last two.
  *
- * A `created` ANSWER NAMES THE EXECUTION WHENEVER THE ANSWERER CAN (F2). The
+ * A `created` ANSWER NAMES THE EXECUTION WHENEVER THE ANSWERER CAN. The
  * name is what lets a process that never saw the create confirmation find the
  * SAME execution the platform created instead of creating a second one; every
  * producer in this build that can name it does (the host adapter enriches its
@@ -165,7 +165,7 @@ export interface OutcomeExecutionProbe {
 }
 
 /**
- * The PLATFORM'S own answer about one dispatch effect (P2 item 5).
+ * The PLATFORM'S own answer about one dispatch effect.
  *
  * TWO PHASES, because the run path is synchronous and a platform's correlation
  * call may not be (see the module header):
@@ -283,7 +283,7 @@ export function dispatchIdempotencyKeyOf(effect: OutcomeDispatchEffectKey): stri
 }
 
 /**
- * The unsettled effects that make RE-EXECUTING a run unsafe (P3 item 2).
+ * The unsettled effects that make RE-EXECUTING a run unsafe.
  */
 export function blockingReexecutionEffectsOf(
   effects: readonly PendingEffectRecord[],

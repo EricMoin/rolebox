@@ -59,18 +59,21 @@ export interface HostCredentialVaultOptions {
   readonly mint?: AttemptCredentialSource;
   /**
    * Whether the durable store holds the credential VALUE. Defaults to
-   * `"none"` — see the module header for what each choice enforces and what it
-   * merely asserts. `"platform-isolated"` with `durability: "memory"` is
-   * refused: it would declare a durable store that does not exist.
+   * `"none"` — see {@link DurableCredentialStore} and
+   * {@link HostCredentialVault.capability} for what each choice enforces and
+   * what it merely asserts. `"platform-isolated"` with `durability: "memory"`
+   * is refused: it would declare a durable store that does not exist.
    */
   readonly durableCredentialStore?: DurableCredentialStore;
   /**
    * An ALREADY OPEN workspace store to share.
    *
    * Omitted (the default), the vault opens its own connection to `root` — or a
-   * private in-memory store for `durability: "memory"`. A host that assembles
-   * several capabilities passes ONE store so all of them address one database
-   * and one transaction boundary even in memory mode.
+   * private in-memory store for `durability: "memory"` — and owns it: closing
+   * the vault closes that connection. A host that assembles several
+   * capabilities passes ONE store so all of them address one database and one
+   * transaction boundary even in memory mode; the shared store is BORROWED, so
+   * closing the vault never closes it — the creator that opened it closes it.
    */
   readonly store?: GraphStore;
 }
@@ -97,6 +100,8 @@ export class HostCredentialVault {
   private readonly mintSource: AttemptCredentialSource;
   private readonly entries = new Map<string, string>();
   private readonly graphStore: GraphStore;
+  /** Whether this vault opened (and therefore closes) its store connection. */
+  private readonly ownsStore: boolean;
 
   private constructor(options: HostCredentialVaultOptions) {
     this.root = options.root;
@@ -116,12 +121,22 @@ export class HostCredentialVault {
     this.mintSource =
       options.mint ??
       ((binding: AttemptCredentialBinding): string => this.randomCredential(binding));
+    this.ownsStore = options.store === undefined;
     this.graphStore =
       options.store ??
       (this.durability === "memory"
         ? GraphStore.openMemory()
         : GraphStore.openFile(this.root));
-    if (this.retainValues) this.loadRetained();
+    if (this.retainValues) {
+      try {
+        this.loadRetained();
+      } catch (error) {
+        // Construction failed after the store was opened: release an owned
+        // connection before propagating; a borrowed store stays with its owner.
+        if (this.ownsStore) this.graphStore.close();
+        throw error;
+      }
+    }
   }
 
   /**
@@ -283,10 +298,14 @@ export class HostCredentialVault {
     });
   }
 
-  /** Drop this process's credential values and close the store connection. Idempotent. */
+  /**
+   * Drop this process's credential values and close the store connection when
+   * this vault owns it. Idempotent. A borrowed store (passed as `store`) stays
+   * open for its owner and the other capabilities sharing it.
+   */
   close(): void {
     this.entries.clear();
-    this.graphStore.close();
+    if (this.ownsStore) this.graphStore.close();
   }
 
   // ── Internals ─────────────────────────────────────────────────────────────
@@ -327,7 +346,7 @@ export class HostCredentialVault {
 /**
  * The vault's map key: the runtime's own attempt identity, encoded INJECTIVELY.
  *
- * THE ONE SPELLING (F-08) of this three-part identity. The three ids are a JSON
+ * The single encoding of this three-part identity. The three ids are a JSON
  * array rather than a NUL-joined string, so no id can forge another identity's
  * key by carrying the separator; the key is a private in-memory Map key and is
  * never persisted. Exported so a second map that ever keys the same credential

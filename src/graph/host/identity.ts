@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { nonEmptyString } from "../domain/reading.ts";
 import type {
   HostIdentityCapability,
@@ -60,13 +61,16 @@ export function hostIdentityCapability(
 /**
  * A holder a host moves as it enters and leaves invocations.
  *
- * The capability answers whatever the holder currently carries, so a host
- * whose operations are sequential sets it once per tool call:
+ * The capability answers the identity in effect for the current operation.
+ * Concurrent operations must each enter their own scope with {@link run} (an
+ * async-local frame), so one operation's completion cannot overwrite or clear
+ * another's attribution across an `await`; `set`/`clear` remain for an ambient
+ * value (a host operation that runs outside any scoped call):
  *
  *   const invocations = createHostInvocationHolder();
- *   invocations.set(hostInvocationIdentity(sessionId, agentId));
- *   // ... dispatch / submit for that invocation ...
- *   invocations.clear();
+ *   await invocations.run(hostInvocationIdentity(sessionId, agentId), () =>
+ *     dispatchOrSubmit(),
+ *   );
  */
 export interface HostInvocationHolder extends HostInvocationSource {
   /** The value to inject as the runtime's `hostIdentity`. */
@@ -75,26 +79,40 @@ export interface HostInvocationHolder extends HostInvocationSource {
   set(identity: HostInvocationIdentity | undefined): void;
   /** Report that this invocation has no identity (an unhosted call). */
   clear(): void;
+  /**
+   * Run one operation under its own invocation identity. The identity is
+   * scoped to this async context, so concurrent operations never overwrite or
+   * clear each other's attribution across an `await`.
+   */
+  run<T>(identity: HostInvocationIdentity | undefined, fn: () => T): T;
 }
 
 export function createHostInvocationHolder(
   initial?: HostInvocationIdentity,
 ): HostInvocationHolder {
-  let current = initial === undefined ? undefined : readHostInvocationIdentity(initial);
-  const capability = hostIdentityCapability("host:invocation-holder", {
-    current: () => current,
-  });
+  const scoped = new AsyncLocalStorage<{ identity: HostInvocationIdentity | undefined }>();
+  let ambient = initial === undefined ? undefined : readHostInvocationIdentity(initial);
+  const current = (): HostInvocationIdentity | undefined => {
+    const frame = scoped.getStore();
+    return frame === undefined ? ambient : frame.identity;
+  };
+  const set = (identity: HostInvocationIdentity | undefined): void => {
+    const normalized = identity === undefined ? undefined : readHostInvocationIdentity(identity);
+    const frame = scoped.getStore();
+    if (frame === undefined) ambient = normalized;
+    else frame.identity = normalized;
+  };
+  const clear = (): void => set(undefined);
+  const capability = hostIdentityCapability("host:invocation-holder", { current });
   return Object.freeze({
     capability,
-    set(identity: HostInvocationIdentity | undefined): void {
-      current = identity === undefined ? undefined : readHostInvocationIdentity(identity);
+    set,
+    clear,
+    run<T>(identity: HostInvocationIdentity | undefined, fn: () => T): T {
+      const normalized = identity === undefined ? undefined : readHostInvocationIdentity(identity);
+      return scoped.run({ identity: normalized }, fn);
     },
-    clear(): void {
-      current = undefined;
-    },
-    current(): HostInvocationIdentity | undefined {
-      return current;
-    },
+    current,
   });
 }
 
@@ -106,15 +124,16 @@ export function createHostInvocationHolder(
  *
  * WHY SEPARATE. The invocation identity is a PAIR (session and agent) because a
  * host that declares it is declaring that one logical invocation is what
- * dispatches and settles an attempt — the D9 constraint. The worker binding
- * names a SESSION only: the platform's own scoping unit for a dispatched
- * worker, and the one fact both shipped hosts can substantiate. Folding the two
- * together would either force an agent comparison neither host can make, or
- * silently widen the D9 identity to a session-only value.
+ * dispatches and settles an attempt. The worker binding names a SESSION only:
+ * the platform's own scoping unit for a dispatched worker, and the one fact both
+ * shipped hosts can substantiate. Folding the two together would either force an
+ * agent comparison neither host can make, or silently widen the invocation
+ * identity to a session-only value.
  *
  * The raw session is deliberately allowed to be the ONLY thing a host knows
  * here: a session with no agent attribution is still a comparable worker scope,
- * while an identity with no agent is, by the D9 contract, no identity at all.
+ * while an identity with no agent is, by the invocation contract, no identity at
+ * all.
  */
 export interface HostWorkerSessionSource {
   /** The session in effect, or `undefined` when this operation has none. */
@@ -127,39 +146,54 @@ export interface HostWorkerSessionSource {
  * (`context.sessionID`) by {@link bindOutcomeToolInvocation}, never from a
  * value any caller of a tool may supply.
  *
- * READ SYNCHRONOUSLY, IN THE CALL'S OWN PROLOGUE. The submission ingress asks
- * the capability for this answer before its first await and requires it to
- * agree with the session the call context carries (see `host-identity.ts`), so
- * the holder is only ever consulted for the call it was moved for — never
- * across an await, where a concurrent call could have overwritten it.
+ * SCOPED TO THE CALL. The submission ingress captures the answer in the call's
+ * own synchronous prologue and requires it to agree with the session the call
+ * context carries (see `host-identity.ts`); {@link run} keeps the value in an
+ * async-local frame so concurrent calls cannot overwrite or clear each other's
+ * session across an `await`.
  */
 export interface HostWorkerSessionHolder extends HostWorkerSessionSource {
   /** Put one session in effect (an empty value clears it). */
   set(sessionId: string | undefined): void;
   /** Report that this operation carries no session. */
   clear(): void;
+  /**
+   * Run one operation under its own worker session. The session is scoped to
+   * this async context, so one call's `finally` cannot clear a concurrent
+   * call's attribution.
+   */
+  run<T>(sessionId: string | undefined, fn: () => T): T;
 }
 
 export function createHostWorkerSessionHolder(
   initial?: string,
 ): HostWorkerSessionHolder {
-  let current = nonEmptyString(initial);
+  const scoped = new AsyncLocalStorage<{ sessionId: string | undefined }>();
+  let ambient = nonEmptyString(initial);
+  const currentSession = (): string | undefined => {
+    const frame = scoped.getStore();
+    return frame === undefined ? ambient : frame.sessionId;
+  };
+  const set = (sessionId: string | undefined): void => {
+    const normalized = nonEmptyString(sessionId);
+    const frame = scoped.getStore();
+    if (frame === undefined) ambient = normalized;
+    else frame.sessionId = normalized;
+  };
+  const clear = (): void => set(undefined);
   return Object.freeze({
-    set(sessionId: string | undefined): void {
-      current = nonEmptyString(sessionId);
+    set,
+    clear,
+    run<T>(sessionId: string | undefined, fn: () => T): T {
+      return scoped.run({ sessionId: nonEmptyString(sessionId) }, fn);
     },
-    clear(): void {
-      current = undefined;
-    },
-    currentSession(): string | undefined {
-      return current;
-    },
+    currentSession,
   });
 }
 
 /** The host's own answers the worker-identity capability is built from. */
 export interface HostWorkerIdentitySource {
-  /** The invocation identity in effect (the D9 shape), for diagnostics/D9 uses. */
+  /** The invocation identity in effect (session and agent), for diagnostics and scope checks. */
   current(): HostInvocationIdentity | undefined;
   /** The session this operation arrives from, or `undefined` when it has none. */
   currentSession(): string | undefined;

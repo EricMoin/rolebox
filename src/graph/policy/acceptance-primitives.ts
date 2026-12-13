@@ -1,7 +1,8 @@
-import { describeValue, nonEmptyString } from "../domain/reading.ts";
+import { describeValue, identifierString, nonEmptyString, tupleKey } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { APPROVAL_POLICY_ENV, createApprovalPolicy, type ApprovalPolicy } from "./approval-policy.ts";
 import { spawnSync } from "node:child_process";
+import { isAbsolute } from "node:path";
 
 import type { ApprovalRequestStatus } from "../ledger/types.ts";
 import { putArtifact } from "../store/artifacts.ts";
@@ -640,6 +641,15 @@ function assertCommandBinding(binding: TrustedCommandBinding): void {
       " has no working directory — the command's directory is part of the binding",
     );
   }
+  if (!isAbsolute(binding.cwd)) {
+    throw new Error(
+      "command-exit-validator: " +
+      describeMapping(binding) +
+      " needs an absolute working directory, received " +
+      JSON.stringify(binding.cwd) +
+      " — a relative path would resolve against whatever directory the host happened to start in",
+    );
+  }
   if (!Number.isSafeInteger(binding.timeoutMs) || binding.timeoutMs <= 0) {
     throw new Error(
       "command-exit-validator: " +
@@ -911,17 +921,23 @@ function readCommandBinding(
     return problem("a trusted command binding is not a record");
   }
   const record = raw as Record<string, unknown>;
-  const graphId = nonEmptyString(record.graph);
-  const nodeId = nonEmptyString(record.node);
-  const outcome = nonEmptyString(record.outcome);
+  const graphId = identifierString(record.graph);
+  const nodeId = identifierString(record.node);
+  const outcome = identifierString(record.outcome);
   const cwd = nonEmptyString(record.cwd);
   if (graphId === undefined || nodeId === undefined || outcome === undefined) {
     return problem(
-      "a trusted command binding needs non-empty graph, node and outcome identities",
+      "a trusted command binding needs non-empty graph, node and outcome identities without NUL characters",
     );
   }
   if (cwd === undefined) {
     return problem("a trusted command binding needs a working directory (cwd)");
+  }
+  if (!isAbsolute(cwd)) {
+    return problem(
+      "a trusted command binding needs an absolute working directory (cwd), received " +
+      JSON.stringify(cwd),
+    );
   }
   // Each field is read into a local and narrowed with `typeof` / `Array.isArray`
   // before use: `Number.isSafeInteger` is not a type guard, so a cast would be
@@ -1087,6 +1103,19 @@ export function createPrincipalApprovalValidator(
           reason:
             "the approval request for this attempt is still pending: the decision has not been taken, so the gate cannot be completed",
         };
+      default: {
+        // The port is untrusted runtime data despite its declared union: a
+        // corrupted row or third-party reader must still yield a legal
+        // ValidationOutcome rather than `undefined`.
+        const unknownStatus: unknown = (evidence as { readonly status?: unknown }).status;
+        return {
+          kind: "indeterminate",
+          reason:
+            "the approval record carries status " +
+            describeValue(unknownStatus) +
+            ", which this build does not define — an unknown approval state is never an approval",
+        };
+      }
     }
   };
 }
@@ -1181,6 +1210,62 @@ export interface ShippedAcceptanceValidatorOptions {
   readonly artifactStoreRoot?: string;
 }
 
+/** One shipped primitive: its identity, description and implementation factory. */
+interface ShippedValidatorSpec {
+  readonly id: string;
+  readonly version: number;
+  readonly description: string;
+  readonly create: (options: ShippedAcceptanceValidatorOptions) => ValidatorImplementation;
+}
+
+/**
+ * The ONE list of shipped primitives, in registry order. Both
+ * {@link createShippedAcceptanceValidators} and {@link SHIPPED_VALIDATOR_IDS}
+ * derive from it, so the installed registry and the exported identity list
+ * cannot drift apart.
+ */
+const SHIPPED_VALIDATOR_SPECS: readonly ShippedValidatorSpec[] = Object.freeze([
+  {
+    id: SCHEMA_VALIDATOR_ID,
+    version: SCHEMA_VALIDATOR_VERSION,
+    description:
+      "resolves the compiled plan's declared data contract and checks the submission payload against the installed schema implementation",
+    create: (options) => createSchemaValidator(options.schemas ?? REPOSITORY_SCHEMAS),
+  },
+  {
+    id: ARTIFACT_VALIDATOR_ID,
+    version: ARTIFACT_VALIDATOR_VERSION,
+    description:
+      "reads every declared evidence reference inside the artifact root and digests the bytes actually read",
+    create: (options) => createArtifactReferenceValidator({
+      ...(options.artifactStoreRoot === undefined
+        ? {}
+        : { artifactStoreRoot: options.artifactStoreRoot }),
+    }),
+  },
+  {
+    id: COMMAND_EXIT_VALIDATOR_ID,
+    version: COMMAND_EXIT_VALIDATOR_VERSION,
+    description:
+      "runs the trusted command the host authorized for this exact mapping, in the policy's working directory, against a re-read artifact revision",
+    create: (options) => createCommandExitValidator({
+      commands: options.commands ?? [],
+      ...(options.artifactStoreRoot === undefined
+        ? {}
+        : { artifactStoreRoot: options.artifactStoreRoot }),
+    }),
+  },
+  {
+    id: PRINCIPAL_APPROVAL_VALIDATOR_ID,
+    version: PRINCIPAL_APPROVAL_VALIDATOR_VERSION,
+    description:
+      "requires the durable approval row of this attempt to have been approved by the authorized approver",
+    create: (options) => createPrincipalApprovalValidator({
+      approvals: options.approvals,
+    }),
+  },
+]);
+
 /**
  * Build the registry the shipped hosts install: the closed set, one
  * implementation per primitive.
@@ -1203,48 +1288,14 @@ export interface ShippedAcceptanceValidatorOptions {
 export function createShippedAcceptanceValidators(
   options: ShippedAcceptanceValidatorOptions,
 ): ValidatorRegistry {
-  const schemas = options.schemas ?? REPOSITORY_SCHEMAS;
-  return createValidatorRegistry([
-    {
-      id: SCHEMA_VALIDATOR_ID,
-      version: SCHEMA_VALIDATOR_VERSION,
-      implementation: createSchemaValidator(schemas),
-      description:
-        "resolves the compiled plan's declared data contract and checks the submission payload against the installed schema implementation",
-    },
-    {
-      id: ARTIFACT_VALIDATOR_ID,
-      version: ARTIFACT_VALIDATOR_VERSION,
-      implementation: createArtifactReferenceValidator({
-        ...(options.artifactStoreRoot === undefined
-          ? {}
-          : { artifactStoreRoot: options.artifactStoreRoot }),
-      }),
-      description:
-        "reads every declared evidence reference inside the artifact root and digests the bytes actually read",
-    },
-    {
-      id: COMMAND_EXIT_VALIDATOR_ID,
-      version: COMMAND_EXIT_VALIDATOR_VERSION,
-      implementation: createCommandExitValidator({
-        commands: options.commands ?? [],
-        ...(options.artifactStoreRoot === undefined
-          ? {}
-          : { artifactStoreRoot: options.artifactStoreRoot }),
-      }),
-      description:
-        "runs the trusted command the host authorized for this exact mapping, in the policy's working directory, against a re-read artifact revision",
-    },
-    {
-      id: PRINCIPAL_APPROVAL_VALIDATOR_ID,
-      version: PRINCIPAL_APPROVAL_VALIDATOR_VERSION,
-      implementation: createPrincipalApprovalValidator({
-        approvals: options.approvals,
-      }),
-      description:
-        "requires the durable approval row of this attempt to have been approved by the authorized approver",
-    },
-  ]);
+  return createValidatorRegistry(
+    SHIPPED_VALIDATOR_SPECS.map((spec) => ({
+      id: spec.id,
+      version: spec.version,
+      implementation: spec.create(options),
+      description: spec.description,
+    })),
+  );
 }
 
 // ── The shipped host's capability assembly ──────────────────────────────────
@@ -1342,31 +1393,32 @@ export function assembleHostCapabilities(
     // rows that name which revision was accepted.
     artifactStoreRoot: options.storeRoot,
   });
+  const capabilities: AcceptanceCapabilitySet = Object.freeze({
+    validators: validators.keys,
+    approvalMappings: approvalPolicy?.mappings ?? Object.freeze([]),
+    schemas: Object.freeze(
+      schemas.map((registration) =>
+        Object.freeze({
+          schema: registration.schema,
+          version: registration.version,
+        }),
+      ),
+    ),
+    commandMappings: Object.freeze(
+      commands.map((binding) =>
+        Object.freeze({
+          graphId: binding.graphId,
+          nodeId: binding.nodeId,
+          outcome: binding.outcome,
+        }),
+      ),
+    ),
+  });
   return Object.freeze({
     validators,
     approvalPolicy,
     approvalPolicyIssues: Object.freeze(approvalPolicyIssues),
-    capabilities: Object.freeze({
-      validators: validators.keys,
-      approvalMappings: approvalPolicy?.mappings ?? Object.freeze([]),
-      schemas: Object.freeze(
-        schemas.map((registration) =>
-          Object.freeze({
-            schema: registration.schema,
-            version: registration.version,
-          }),
-        ),
-      ),
-      commandMappings: Object.freeze(
-        commands.map((binding) =>
-          Object.freeze({
-            graphId: binding.graphId,
-            nodeId: binding.nodeId,
-            outcome: binding.outcome,
-          }),
-        ),
-      ),
-    }) as AcceptanceCapabilitySet,
+    capabilities,
     completionPolicies: loaded.registry,
     authorizedCompletionPolicies: loaded.authorized,
     completionPolicyIssues: Object.freeze(
@@ -1384,30 +1436,28 @@ export function assembleHostCapabilities(
 /**
  * The validator ids the shipped assembly installs, in registry order.
  *
- * Extension code and tests read the set from HERE rather than restating it, so
- * "what ships" has one owner.
+ * Derived from {@link SHIPPED_VALIDATOR_SPECS}, the same list the registry is
+ * built from, so extension code and tests reading this set cannot disagree
+ * with what actually ships.
  */
-export const SHIPPED_VALIDATOR_IDS: readonly string[] = Object.freeze([
-  SCHEMA_VALIDATOR_ID,
-  ARTIFACT_VALIDATOR_ID,
-  COMMAND_EXIT_VALIDATOR_ID,
-  PRINCIPAL_APPROVAL_VALIDATOR_ID,
-]);
+export const SHIPPED_VALIDATOR_IDS: readonly string[] = Object.freeze(
+  SHIPPED_VALIDATOR_SPECS.map((spec) => spec.id),
+);
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-/** A schema's registry key; NUL cannot occur in an identity. */
+/** A schema's collision-free registry key. */
 function schemaKey(schema: string, version: number): string {
-  return schema + "\u0000" + String(version);
+  return tupleKey([schema, String(version)]);
 }
 
-/** A command binding's mapping key; NUL cannot occur in an id. */
+/** A command binding's collision-free mapping key. */
 function commandMappingKey(mapping: {
   readonly graphId: string;
   readonly nodeId: string;
   readonly outcome: string;
 }): string {
-  return mapping.graphId + "\u0000" + mapping.nodeId + "\u0000" + mapping.outcome;
+  return tupleKey([mapping.graphId, mapping.nodeId, mapping.outcome]);
 }
 
 /** Describe one mapping as a diagnostic token. */

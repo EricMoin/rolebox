@@ -1,5 +1,5 @@
-import { compareText, freezeDeep } from "../domain/reading.ts";
-import type { RunBudgetSpec } from "../domain/budget.ts";
+import { compareText, describeValue, freezeDeep, isIdentifierString, isPlainRecord, isPositiveSafeInteger, tupleKey } from "../domain/reading.ts";
+import type { NodeBudgetSpec, RunBudgetSpec } from "../domain/budget.ts";
 import { normalizeWorkerToolPresentation, validateWorkerToolPreload, type WorkerToolPresentation } from "../domain/worker-tools.ts";
 import {
   contractDigest,
@@ -8,7 +8,6 @@ import {
   type ContractRef,
 } from "../contracts/contract-definition.ts";
 import type { JoinConfig } from "../domain/join.ts";
-import type { NodeBudgetSpec } from "../domain/budget.ts";
 import {
   isCompletionPolicyRef,
   readCompletionAuthorizationIssueCode,
@@ -549,7 +548,7 @@ export function declaredNodeToolPresentation(plan: unknown, nodeId: string): Wor
     if (node.id !== nodeId) continue;
     try {
       const presentation = normalizeWorkerToolPresentation(node.toolPresentation);
-      validateWorkerToolPreload(presentation, declaredNodeTools(plan, nodeId));
+      validateWorkerToolPreload(presentation);
       return presentation;
     }
     catch { return undefined; }
@@ -566,6 +565,7 @@ export function declaredNodeToolPresentation(plan: unknown, nodeId: string): Wor
 export type CompiledTopologyIssueCode =
   | "malformed-topology"
   | "duplicate-node-id"
+  | "duplicate-loop-group-id"
   | "missing-outcomes"
   | "unknown-edge-endpoint"
   | "unknown-outcome-reference"
@@ -594,9 +594,9 @@ export interface CompiledTopologyIssue {
 /** What {@link inspectCompiledTopology} found in one plan. */
 export interface CompiledTopologyInspection {
   /**
-   * Violations in stable order — nodes, then edges, then loop groups, then
-   * uncontained cycles, then terminals, then acceptance pinning, then
-   * completion authorization.
+   * Violations in stable order — nodes, then edges, then loop groups (including
+   * duplicate loop group ids, in id order), then uncontained cycles, then
+   * terminals, then acceptance pinning, then completion authorization.
    */
   readonly issues: readonly CompiledTopologyIssue[];
   /**
@@ -617,6 +617,9 @@ export interface CompiledTopologyInspection {
  * caller that passes only a topology: an executable plan with a natural
  * mapping then reports `missing-completion-authorization` rather than passing
  * on an unchecked claim, and a body with no natural mapping is unaffected.
+ * When the object IS passed, each of its three fields must be present with the
+ * expected type; a missing or mistyped field is `malformed-topology`, never
+ * silently read as an empty index.
  */
 export interface CompiledCompletionTopology {
   /** The plan body's `completionAuthorizations`, as persisted. */
@@ -668,7 +671,7 @@ export function inspectCompiledTopology(
   };
 
   nodes.forEach((raw, index) => {
-    if (!isPlanRecord(raw) || !isText(raw.id)) {
+    if (!isPlainRecord(raw) || !isIdentifierString(raw.id)) {
       malformed(
         `nodes[${index}] is not a compiled node with a non-empty string id`,
       );
@@ -697,7 +700,7 @@ export function inspectCompiledTopology(
       });
     } else {
       rawOutcomes.forEach((outcome, outcomeIndex) => {
-        if (!isPlanRecord(outcome) || !isText(outcome.id)) {
+        if (!isPlainRecord(outcome) || !isIdentifierString(outcome.id)) {
           malformed(
             `outcome ${outcomeIndex} of node ${JSON.stringify(nodeId)} has no non-empty string id`,
           );
@@ -718,10 +721,10 @@ export function inspectCompiledTopology(
   const readableEdges: { from: string; to: string; outcome: string }[] = [];
   edges.forEach((raw, index) => {
     if (
-      !isPlanRecord(raw) ||
-      !isText(raw.from) ||
-      !isText(raw.to) ||
-      !isText(raw.outcome)
+      !isPlainRecord(raw) ||
+      !isIdentifierString(raw.from) ||
+      !isIdentifierString(raw.to) ||
+      !isIdentifierString(raw.outcome)
     ) {
       malformed(
         `edges[${index}] is not a compiled edge { from, to, outcome } of non-empty strings`,
@@ -763,14 +766,29 @@ export function inspectCompiledTopology(
    * refused at run time.
    */
   const loopGroupMemberSets: Set<string>[] = [];
+  const loopGroupIdCounts = new Map<string, number>();
+  for (const raw of loopGroups) {
+    if (isPlainRecord(raw) && isIdentifierString(raw.id)) {
+      loopGroupIdCounts.set(raw.id, (loopGroupIdCounts.get(raw.id) ?? 0) + 1);
+    }
+  }
+  for (const groupId of [...loopGroupIdCounts.keys()].sort(compareText)) {
+    const count = loopGroupIdCounts.get(groupId) ?? 0;
+    if (count > 1) {
+      issues.push({
+        code: "duplicate-loop-group-id",
+        message: `loop group id ${JSON.stringify(groupId)} is declared ${count} times — one loop group id has exactly one group`,
+      });
+    }
+  }
 
   loopGroups.forEach((raw, index) => {
     if (
-      !isPlanRecord(raw) ||
-      !isText(raw.id) ||
+      !isPlainRecord(raw) ||
+      !isIdentifierString(raw.id) ||
       !Array.isArray(raw.nodes) ||
-      !isText(raw.continuationOutcome) ||
-      !isText(raw.exitOutcome)
+      !isIdentifierString(raw.continuationOutcome) ||
+      !isIdentifierString(raw.exitOutcome)
     ) {
       malformed(
         `loopGroups[${index}] is not a compiled loop group { id, nodes, maxTraversals, continuationOutcome, exitOutcome }`,
@@ -781,7 +799,7 @@ export function inspectCompiledTopology(
     if (!isPositiveSafeInteger(raw.maxTraversals)) {
       issues.push({
         code: "loop-group-missing-limits",
-        message: `loop group ${JSON.stringify(groupId)} needs maxTraversals as a positive safe integer, received ${describeTopologyValue(raw.maxTraversals)}`,
+        message: `loop group ${JSON.stringify(groupId)} needs maxTraversals as a positive safe integer, received ${describeValue(raw.maxTraversals)}`,
       });
     }
     if (raw.progress !== undefined && readCompiledProgressPolicy(raw.progress) === undefined) {
@@ -794,7 +812,7 @@ export function inspectCompiledTopology(
     const memberSet = new Set<string>();
     let memberIssue = false;
     raw.nodes.forEach((member, memberIndex) => {
-      if (!isText(member)) {
+      if (!isIdentifierString(member)) {
         malformed(
           `loopGroups[${index}].nodes[${memberIndex}] is not a non-empty node id`,
         );
@@ -849,6 +867,13 @@ export function inspectCompiledTopology(
       }
     }
 
+    // A group's READABLE member set still contains cycles that rightfully
+    // belong to it, even when the group itself is structurally malformed (a
+    // missing cap or an unknown member): the containment check below must not
+    // add a second, misleading `cycle-not-in-loop-group` beside the defect that
+    // already named the broken group.
+    loopGroupMemberSets.push(memberSet);
+
     // A loop group's declared hard cap counts its traversal outcomes. Every
     // cycle among its members must therefore traverse at least one
     // continuation-outcome edge — the subgraph induced by the members with
@@ -857,7 +882,6 @@ export function inspectCompiledTopology(
     // spending a traversal. Skipped for a structurally malformed group so a
     // broken member or cap is reported once, without cascading cycle noise.
     if (!memberIssue && isPositiveSafeInteger(raw.maxTraversals)) {
-      loopGroupMemberSets.push(memberSet);
       const residual = readableEdges.filter(
         (edge) =>
           memberSet.has(edge.from) &&
@@ -870,7 +894,7 @@ export function inspectCompiledTopology(
         if (!isCyclicComponent(component, residualScc.selfLoop)) continue;
         residualCycles.push([...component].sort(compareText));
       }
-      residualCycles.sort((a, b) => compareText(a.join("\u0000"), b.join("\u0000")));
+      residualCycles.sort((a, b) => compareText(tupleKey(a), tupleKey(b)));
       for (const component of residualCycles) {
         issues.push({
           code: "loop-cycle-without-continuation",
@@ -885,10 +909,10 @@ export function inspectCompiledTopology(
   // The runtime's re-entry rule requires a SINGLE shared group for the edge's
   // two endpoints; accepting a cycle split across overlapping groups would
   // compile a plan whose re-entry is refused mid-run. The SCC computation is
-  // the SAME ONE the v2 validator uses (`../cycle-detection.ts`, imported), so
-  // the tree holds one cycle semantics. Only edges between declared nodes are
-  // considered: an edge with an undeclared endpoint is already reported above
-  // and cannot be part of a contained cycle.
+  // the SAME ONE the runtime's graph-state check uses (`../cycle-detection.ts`),
+  // so the compiler, load gate and runtime share one cycle semantics. Only
+  // edges between declared nodes are considered: an edge with an undeclared
+  // endpoint is already reported above and cannot be part of a contained cycle.
   const cycleEdges = readableEdges.filter(
     (edge) => declaredNodeIds.has(edge.from) && declaredNodeIds.has(edge.to),
   );
@@ -903,7 +927,7 @@ export function inspectCompiledTopology(
   }
   // Canonical order: sort the components by their sorted member lists, so a
   // reordered edge declaration cannot reorder these diagnostics.
-  uncontained.sort((a, b) => compareText(a.join("\u0000"), b.join("\u0000")));
+  uncontained.sort((a, b) => compareText(tupleKey(a), tupleKey(b)));
   for (const component of uncontained) {
     issues.push({
       code: "cycle-not-in-loop-group",
@@ -955,8 +979,8 @@ export function inspectCompiledTopology(
       }
       entry.acceptance.forEach((requirement, requirementIndex) => {
         if (
-          isPlanRecord(requirement) &&
-          isText(requirement.validator) &&
+          isPlainRecord(requirement) &&
+          isIdentifierString(requirement.validator) &&
           readValidatorVersion(requirement.version) !== undefined
         ) {
           return;
@@ -977,34 +1001,38 @@ export function inspectCompiledTopology(
   // mapping could not be authorized.
   const naturalOutcomes = new Map<string, string>();
   for (const raw of nodes) {
-    if (!isPlanRecord(raw) || !isText(raw.id)) continue;
+    if (!isPlainRecord(raw) || !isIdentifierString(raw.id)) continue;
     const completion = raw.completion;
-    if (!isPlanRecord(completion) || completion.mode !== "natural") continue;
-    if (!isText(completion.outcome)) continue;
+    if (!isPlainRecord(completion) || completion.mode !== "natural") continue;
+    if (!isIdentifierString(completion.outcome)) continue;
     naturalOutcomes.set(raw.id, completion.outcome);
   }
-  const rawAuthorizations = completion?.authorizations ?? [];
+  // Omitting `completion` entirely is the documented "no completion index in
+  // this body" default; passing the object with a missing or mistyped index
+  // field is a malformed topology, never silently read as an empty index.
+  const rawAuthorizations = completion === undefined ? [] : completion.authorizations;
+  const rawSnapshots = completion === undefined ? {} : completion.snapshots;
+  const rawIdentities = completion === undefined ? {} : completion.identities;
   if (!Array.isArray(rawAuthorizations)) {
     malformed(
       "completionAuthorizations is not an array of { nodeId, outcome, policy } records",
     );
-  } else {
-    const rawSnapshots = completion?.snapshots ?? {};
-    const rawIdentities = completion?.identities ?? {};
-    if (!isPlanRecord(rawSnapshots)) {
-      malformed("completionPolicySnapshots is not a digest-keyed record");
-    }
-    if (!isPlanRecord(rawIdentities)) {
-      malformed(
-        "completionPolicyIdentities is not a policy id → revision → digest record",
-      );
-    }
+  }
+  if (!isPlainRecord(rawSnapshots)) {
+    malformed("completionPolicySnapshots is not a digest-keyed record");
+  }
+  if (!isPlainRecord(rawIdentities)) {
+    malformed(
+      "completionPolicyIdentities is not a policy id → revision → digest record",
+    );
+  }
+  if (Array.isArray(rawAuthorizations)) {
     const authorizedPairs = new Set<string>();
     for (const raw of rawAuthorizations) {
       if (
-        !isPlanRecord(raw) ||
-        !isText(raw.nodeId) ||
-        !isText(raw.outcome)
+        !isPlainRecord(raw) ||
+        !isIdentifierString(raw.nodeId) ||
+        !isIdentifierString(raw.outcome)
       ) {
         malformed(
           "a completion authorization is not { nodeId, outcome, policy } of non-empty strings",
@@ -1035,7 +1063,7 @@ export function inspectCompiledTopology(
         });
       }
       const snapshot =
-        isPlanRecord(rawSnapshots)
+        isPlainRecord(rawSnapshots)
           ? ownValue(rawSnapshots, policy.digest)
           : undefined;
       const body = readCompletionPolicyBody(snapshot);
@@ -1058,10 +1086,10 @@ export function inspectCompiledTopology(
           });
         }
       }
-      const revisions = isPlanRecord(rawIdentities)
+      const revisions = isPlainRecord(rawIdentities)
         ? ownValue(rawIdentities, policy.id)
         : undefined;
-      const identityDigest = isPlanRecord(revisions)
+      const identityDigest = isPlainRecord(revisions)
         ? ownValue(revisions, policy.revision)
         : undefined;
       if (identityDigest !== policy.digest) {
@@ -1102,11 +1130,11 @@ export function inspectCompiledTopology(
 export function readCompiledProgressPolicy(
   raw: unknown,
 ): CompiledProgressPolicy | undefined {
-  if (!isPlanRecord(raw)) return undefined;
+  if (!isPlainRecord(raw)) return undefined;
   const { evaluator, version, subject, maxUnchanged } = raw;
-  if (!isText(evaluator)) return undefined;
+  if (!isIdentifierString(evaluator)) return undefined;
   if (!isPositiveSafeInteger(version)) return undefined;
-  if (!isText(subject)) return undefined;
+  if (!isIdentifierString(subject)) return undefined;
   if (!isPositiveSafeInteger(maxUnchanged)) return undefined;
   return Object.freeze({ evaluator, version, subject, maxUnchanged });
 }
@@ -1126,20 +1154,20 @@ export function terminalOutcomesOf(
 ): CompiledTerminalOutcome[] {
   const bound = new Set<string>();
   for (const raw of edges) {
-    if (!isPlanRecord(raw)) continue;
+    if (!isPlainRecord(raw)) continue;
     const { from, outcome } = raw;
-    if (!isText(from) || !isText(outcome)) continue;
+    if (!isIdentifierString(from) || !isIdentifierString(outcome)) continue;
     bound.add(terminalPairKey(from, outcome));
   }
   const terminals: CompiledTerminalOutcome[] = [];
   const seen = new Set<string>();
   for (const raw of nodes) {
-    if (!isPlanRecord(raw) || !isText(raw.id)) continue;
+    if (!isPlainRecord(raw) || !isIdentifierString(raw.id)) continue;
     const outcomeIds = new Set<string>();
     const rawOutcomes = raw.outcomes;
     if (!Array.isArray(rawOutcomes)) continue;
     for (const outcome of rawOutcomes) {
-      if (isPlanRecord(outcome) && isText(outcome.id)) outcomeIds.add(outcome.id);
+      if (isPlainRecord(outcome) && isIdentifierString(outcome.id)) outcomeIds.add(outcome.id);
     }
     for (const outcomeId of [...outcomeIds].sort(compareText)) {
       const key = terminalPairKey(raw.id, outcomeId);
@@ -1152,9 +1180,9 @@ export function terminalOutcomesOf(
   return terminals;
 }
 
-/** The flat key of one (node, outcome) pair; NUL cannot occur in either id. */
+/** The collision-free composite key of one (node, outcome) pair. */
 function terminalPairKey(nodeId: string, outcome: string): string {
-  return `${nodeId}\u0000${outcome}`;
+  return tupleKey([nodeId, outcome]);
 }
 
 /** Canonical terminal order: node id, then outcome id. */
@@ -1173,9 +1201,9 @@ function readTerminalOutcomeList(
   const list: CompiledTerminalOutcome[] = [];
   for (const element of raw) {
     if (
-      !isPlanRecord(element) ||
-      !isText(element.nodeId) ||
-      !isText(element.outcome)
+      !isPlainRecord(element) ||
+      !isIdentifierString(element.nodeId) ||
+      !isIdentifierString(element.outcome)
     ) {
       return null;
     }
@@ -1242,7 +1270,7 @@ export type PlanExecutabilityReading =
 export function readPlanExecutability(
   raw: unknown,
 ): PlanExecutabilityReading {
-  if (!isPlanRecord(raw)) return { kind: "malformed" };
+  if (!isPlainRecord(raw)) return { kind: "malformed" };
   const kind = raw.kind;
   if (kind === "executable") return { kind: "executable" };
   if (kind !== "draft") return { kind: "malformed" };
@@ -1259,20 +1287,24 @@ export function readPlanExecutability(
   }
   for (const entry of unresolved) {
     if (
-      !isPlanRecord(entry) ||
-      !isText(entry.nodeId) ||
-      !isText(entry.outcomeId) ||
-      !isText(entry.validator)
+      !isPlainRecord(entry) ||
+      !isIdentifierString(entry.nodeId) ||
+      !isIdentifierString(entry.outcomeId) ||
+      !isIdentifierString(entry.validator)
     ) {
       return { kind: "malformed" };
     }
     const version = entry.version;
-    if (version !== undefined && !isFiniteNumber(version)) {
+    if (version !== undefined && readValidatorVersion(version) === undefined) {
+      return { kind: "malformed" };
+    }
+    const reason = entry.reason;
+    if (reason !== undefined && (typeof reason !== "string" || reason.length === 0)) {
       return { kind: "malformed" };
     }
   }
   for (const entry of unauthorizedCompletions) {
-    if (!isPlanRecord(entry) || !isText(entry.nodeId) || !isText(entry.outcome)) {
+    if (!isPlainRecord(entry) || !isIdentifierString(entry.nodeId) || !isIdentifierString(entry.outcome)) {
       return { kind: "malformed" };
     }
     // The reason vocabulary is CLOSED, exactly as the stop and progress
@@ -1284,9 +1316,9 @@ export function readPlanExecutability(
     const request = entry.request;
     if (request !== undefined) {
       if (
-        !isPlanRecord(request) ||
-        !isText(request.id) ||
-        !isText(request.revision)
+        !isPlainRecord(request) ||
+        !isIdentifierString(request.id) ||
+        !isIdentifierString(request.revision)
       ) {
         return { kind: "malformed" };
       }
@@ -1324,53 +1356,13 @@ function ownValue(record: Record<string, unknown>, key: string): unknown {
  * fraction, a negative number and an unsafe integer name nothing.
  */
 export function readValidatorVersion(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-    ? value
-    : undefined;
-}
-
-/** Whether a value is a finite number (the canonical digest can represent it). */
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-/** Whether a value is a non-null object (a persisted record member). */
-function isPlanRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Whether a value is a non-empty string (the only id shape a plan has). */
-function isText(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
-}
-
-/** Whether a value is a positive safe integer (a traversal cap). */
-function isPositiveSafeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-}
-
-/** Describe a rejected traversal cap for a diagnostic without throwing. */
-function describeTopologyValue(value: unknown): string {
-  if (typeof value === "string") return JSON.stringify(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (Array.isArray(value)) return "an array";
-  if (typeof value === "object") return "an object";
-  return typeof value;
+  return isPositiveSafeInteger(value) ? value : undefined;
 }
 
 /**
- * Freeze a plan value in place, all the way down.
- *
- * Every container in a plan is one of: the plan object, an array, a node,
- * outcome, completion policy, data contract, acceptance requirement, edge, loop
- * group, ref, snapshot or snapshot body — all plain objects and arrays, and all
- * acyclic (the compiler resolved every contract through `contractDigest`,
- * which rejects a cycle before a snapshot can enter the plan). Freezing does
- * not stop at an already-frozen object: a caller-supplied snapshot that was
- * frozen only at its top level would otherwise leave its body editable, and the
- * body is exactly what the digest claims.
+ * The durable binding record's revision and contract-index projection: one
+ * `planRevision` plus the contract content/identity indexes and the
+ * node-to-contract projection a load verifies beside the plan body.
  */
 export interface PlanBinding {
   readonly planRevision: string;

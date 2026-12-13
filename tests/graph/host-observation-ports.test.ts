@@ -127,6 +127,10 @@ interface PlatformDouble {
   order: string[];
   /** The watch callback the host registered, when one was registered. */
   ended: (() => void) | undefined;
+  /** How many times the platform's observation read was asked. */
+  observedReads: number;
+  /** Called after an observation read, for deterministic waiting in tests. */
+  onObserve?: () => void;
 }
 
 function makePlatform(state: Partial<PlatformDouble> = {}): PlatformDouble {
@@ -137,6 +141,7 @@ function makePlatform(state: Partial<PlatformDouble> = {}): PlatformDouble {
     asked: [],
     order: [],
     ended: undefined,
+    observedReads: 0,
     ...state,
   };
 }
@@ -170,7 +175,11 @@ function portsFor(state: PlatformDouble): {
         state.order.push("prime");
       },
     },
-    observeExecution: () => state.observation,
+    observeExecution: () => {
+      state.observedReads += 1;
+      state.onObserve?.();
+      return state.observation;
+    },
     watchCompletion: (_entry, onEnded) => {
       state.ended = onEnded;
       return state.present ? "watching" : "unsupported";
@@ -332,9 +341,31 @@ async function dispatchUnconfirmed(options: {
   host.close();
 }
 
-/** Let the host's promise tail (a fired watch) run to completion. */
-function settle(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 5));
+/**
+ * Deterministic completion signals for the host's asynchronous watch tail.
+ * `onSettled` is the public watch-callback option the host invokes once an
+ * announced settlement (or failed-execution decision) has finished, so the
+ * tests await that observable fact instead of sleeping.
+ */
+function settlementSignals(): {
+  readonly settled: string[];
+  onSettled(graphId: string, attemptId: string): void;
+  waitFor(count: number): Promise<void>;
+} {
+  const settled: string[] = [];
+  const waiters: Array<() => void> = [];
+  return {
+    settled,
+    onSettled(graphId, attemptId) {
+      settled.push(graphId + ":" + attemptId);
+      for (const wake of waiters.splice(0)) wake();
+    },
+    async waitFor(count) {
+      while (settled.length < count) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+    },
+  };
 }
 
 // ── F2 / W4 ─────────────────────────────────────────────────────────────────
@@ -448,11 +479,9 @@ describe("F2 — a create whose confirmation never arrived", () => {
     const sweep = await hostTwo.recoverDeclaredGraphs();
     expect(deliveriesTwo).toEqual([]);
     expect(sweep.completed).toEqual([]);
-    // The lost credential is reported (it is never re-issued for an effect the
-    // platform may already hold) — the observable block.
-    expect(sweep.effectRefusals.map((refusal) => refusal.code)).toContain(
-      "credential-reissue-forbidden",
-    );
+    // The started effect is reconciled as recorded-started without needing (or
+    // re-issuing) the lost credential.
+    expect(sweep.effectRefusals).toEqual([]);
     // AND THE CREATE PATH ITSELF REFUSES: a second execution for the stable
     // effect id is exactly what the create-once rule forbids.
     expect(() =>
@@ -563,7 +592,10 @@ describe("F4 — the awaiting inventory is consumed", () => {
 
     // THE INVENTORY IS CONSUMED: the platform's own channel is established for
     // the named execution.
-    const watching = await host.retainAwaitingCompletions(sweep.awaitingCompletion);
+    const signals = settlementSignals();
+    const watching = await host.retainAwaitingCompletions(sweep.awaitingCompletion, {
+      onSettled: signals.onSettled,
+    });
     expect(watching.watched).toEqual([
       GRAPH_ID + ":" + ATTEMPT_ID + ":" + PLATFORM_EXECUTION_ID,
     ]);
@@ -576,12 +608,12 @@ describe("F4 — the awaiting inventory is consumed", () => {
     // the SAME acceptance core — and the attempt settles exactly once.
     state.observation = Object.freeze({ kind: "completed" as const });
     state.ended?.();
-    await settle();
+    await signals.waitFor(1);
     expect(await acceptedEvents(storeRoot)).toBe(1);
 
     // A SECOND announcement replays; nothing advances twice.
     state.ended?.();
-    await settle();
+    await signals.waitFor(2);
     expect(await acceptedEvents(storeRoot)).toBe(1);
     expect(deliveries).toEqual([]);
   });
@@ -649,7 +681,10 @@ describe("F4 — the awaiting inventory is consumed", () => {
       "host-observation-announced-failed-",
     );
     const sweep = await host.recoverDeclaredGraphs();
-    const watching = await host.retainAwaitingCompletions(sweep.awaitingCompletion);
+    const signals = settlementSignals();
+    const watching = await host.retainAwaitingCompletions(sweep.awaitingCompletion, {
+      onSettled: signals.onSettled,
+    });
     // THE WATCH IS ESTABLISHED — this is the path the re-query case above does
     // not reach, and the one an announcement can arrive on.
     expect(watching.watched).toEqual([
@@ -667,7 +702,7 @@ describe("F4 — the awaiting inventory is consumed", () => {
       reason: "the worker run ended with status timeout",
     });
     state.ended?.();
-    await settle();
+    await signals.waitFor(1);
     expect(await acceptedEvents(storeRoot)).toBe(0);
 
     // AND IT IS REPORTED, never silently dropped: the next recovery window
@@ -695,8 +730,13 @@ describe("F4 — the awaiting inventory is consumed", () => {
 
     // The announcement races ahead of the platform's own record: the read still
     // says running, and "the platform said it is over" is not a completion.
+    const readsBefore = state.observedReads;
+    let observedResolve: (() => void) | undefined;
+    const observed = new Promise<void>((resolve) => { observedResolve = resolve; });
+    state.onObserve = () => { observedResolve?.(); };
     state.ended?.();
-    await settle();
+    await observed;
+    expect(state.observedReads).toBe(readsBefore + 1);
     expect(await acceptedEvents(storeRoot)).toBe(0);
 
     // The next window still names it as AWAITED — nothing was rounded into an

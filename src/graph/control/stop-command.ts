@@ -13,7 +13,7 @@
  */
 import type { ControlCommandName, RunControlRecord } from "../ledger/types.ts";
 import { dispatchEffectIdOf } from "../outcome/dispatch-effects.ts";
-import { principalOf, refuse, resolveNodeTarget, type ControlCommandContext } from "./command-context.ts";
+import { principalOf, refuse, resolveNodeTarget, runWideCommandNamedNodeRefusal, type ControlCommandContext } from "./command-context.ts";
 import type { GraphControlAttemptDecision, GraphControlResult, GraphControlSkippedAttempt } from "./contracts.ts";
 import { budgetReportField, unconfirmedExecutionsOf } from "./reports.ts";
 
@@ -31,15 +31,7 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
 
   if (claimsRun) {
     if (request.nodeId !== undefined || request.attemptId !== undefined) {
-      return refuse(
-        graphId,
-        "unknown-node",
-        "$.node_id",
-        "graph-control refused [unknown-node]: command " +
-        JSON.stringify(request.command) +
-        " applies to the whole run and names no node; pass neither node_id nor " +
-        "attempt_id, or use a node-scoped command",
-      );
+      return runWideCommandNamedNodeRefusal(graphId, request.command);
     }
     for (const node of state.nodes) {
       if (node.status !== "dispatched" || node.attemptId === undefined) continue;
@@ -218,9 +210,11 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
     tx.budget?.releaseReservation({ graphId, runId: run.runId, nodeId: request.nodeId, attemptId: request.attemptId, at: request.at });
   }
 
-  // Approval cannot resume a stopped run; expire its pending requests with the stop.
+  // Approval cannot resume a RUN-WIDE stop; expire its pending requests with the
+  // stop. A node-scoped `failure`/`timeout` ends ONE attempt while the run keeps
+  // executing, so its siblings' pending approvals must remain answerable.
   const stoppedApprovals =
-    tx.approvals === undefined
+    !claimsRun || tx.approvals === undefined
       ? Object.freeze([])
       : tx.approvals.expireRunApprovals(
         graphId,
@@ -244,7 +238,7 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
       graphId,
       runId: run.runId,
       command: "budget-stop" as const,
-      scope: RUN_WIDE_COMMANDS.has(request.command) ? ("run" as const) : ("attempt" as const),
+      scope: claimsRun ? ("run" as const) : ("attempt" as const),
       minted: Object.freeze([]),
       decided: Object.freeze(decided),
       runControl,
@@ -260,7 +254,7 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
     graphId,
     runId: run.runId,
     command: request.command,
-    scope: RUN_WIDE_COMMANDS.has(request.command) ? ("run" as const) : ("attempt" as const),
+    scope: claimsRun ? ("run" as const) : ("attempt" as const),
     minted: Object.freeze([]),
     decided: Object.freeze(decided),
     runControl,

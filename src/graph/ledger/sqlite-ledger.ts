@@ -75,11 +75,10 @@ export type { GraphStoreWriteProblem as LedgerWriteProblem } from "../store/erro
  * that must not change the store needs.
  *
  * It is a distinct type rather than a flag on {@link AcceptanceLedger} so a
- * read-only consumer (the drain audit) cannot reach a write at all: the handle
- * a read-only open answers is typed as this, and the connection underneath
- * refuses a write at the SQLite layer as well. Both halves of that are the
- * point — the type says what the caller may do, the connection says what the
- * process may do.
+ * read-only consumer cannot reach a write at all: the handle a read-only open
+ * answers is typed as this, and the connection underneath refuses a write at
+ * the SQLite layer as well. Both halves of that are the point — the type says
+ * what the caller may do, the connection says what the process may do.
  *
  * {@link SqliteAcceptanceLedger} satisfies it structurally, so one
  * implementation serves both surfaces and the read rules cannot drift.
@@ -102,10 +101,10 @@ export interface AcceptanceLedgerReader {
  * What {@link SqliteAcceptanceLedger.openReadOnly} produced.
  *
  * TOTAL: every way an existing ledger can fail to be readable is a value, never
- * a throw, because the audit this serves must report an unreadable store as a
- * BLOCKER instead of crashing on it. An ABSENT store (no file at all) is
- * deliberately its own kind: it is not an unreadable record, and a read-only
- * open must never create the file that would turn it into one.
+ * a throw, so a read-only caller can report an unreadable store as a verdict
+ * instead of crashing on it. An ABSENT store (no file at all) is deliberately
+ * its own kind: it is not an unreadable record, and a read-only open must
+ * never create the file that would turn it into one.
  */
 export type LedgerReadOpenResult =
   | {
@@ -246,20 +245,21 @@ export class SqliteAcceptanceLedger implements AcceptanceLedger {
   /**
    * Open an EXISTING store READ-ONLY, or report why it cannot be read.
    *
-   * The audit's entry point, and deliberately NOT a variant of {@link create}:
-   * nothing here may change the store. The directory is not created, the file
-   * is not created, the schema is never initialized, and the connection is
-   * opened read-only, so a write attempted later fails at the SQLite layer
-   * instead of landing. A store that does not exist answers `absent` — the
-   * honest reading of "nothing has been committed here", and never a licence to
-   * initialize one.
+   * The read-only ledger entry point (currently exercised by tests rather than
+   * production callers; the drain audit reads through `store/load.ts`), and
+   * deliberately NOT a variant of {@link create}: nothing here may change the
+   * store. The directory is not created, the file is not created, the schema is
+   * never initialized, and the connection is opened read-only, so a write
+   * attempted later fails at the SQLite layer instead of landing. A store that
+   * does not exist answers `absent` — the honest reading of "nothing has been
+   * committed here", and never a licence to initialize one.
    *
    * An existing file passes the SAME format gate the read/write opener applies
    * (version identity first, then every table's columns, affinities,
    * nullability and PRIMARY KEY), and a refusal is returned as data, with the
    * file left exactly as it was found. TOTAL: a throwing open or an unexpected
-   * failure is `unreadable` rather than an exception, because the audit must
-   * report such a store as a blocker instead of crashing on it.
+   * failure is `unreadable` rather than an exception, so a caller can report
+   * such a store as a blocker instead of crashing on it.
    *
    * A WAL-MODE STORE IS REFUSED BEFORE ANY CONNECTION EXISTS. A read-only
    * SQLite open of a WAL database still attaches to — and rewrites — its

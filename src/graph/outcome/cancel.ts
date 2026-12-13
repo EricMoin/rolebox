@@ -109,7 +109,11 @@ export interface OutcomeExecutionCancellation {
 
 /** What the durable cancel effect already said when a delivery reached it. */
 export type OutcomeCancelRequestStep =
-  /** The intent row was newly recorded (and, when handed over, moved to `started`). */
+  /**
+   * The delivery may ask the platform: the intent row was newly moved to
+   * `started`, or it was already missing after the caller's intent write and
+   * the step stays total for the later confirmation step to report.
+   */
   | { readonly kind: "recorded" }
   /** The row was already `started`: requested before, still unconfirmed. */
   | { readonly kind: "already-requested" }
@@ -180,10 +184,10 @@ export function recordCancelIntent(
  * `pending` moves to `started`; one that is already `started` is `unchanged` and reported
  * `already-requested`; a terminal row is `refused` and is read WITHOUT being rewritten.
  *
- * A `missing` verdict (nothing recorded the intent) is reported as `recorded` — the caller records
- * the intent in the same delivery, and reporting "already recorded" for a row that does not exist
- * would be the kind of claim this contract forbids. The caller's own write is what makes that true;
- * the state rules here never invent a row.
+ * A `missing` verdict (the intent row is already absent when this step runs) is reported as
+ * `recorded` to keep the delivery total: the caller wrote the intent earlier in the same
+ * delivery, and a later confirmation step reports the missing row as a contradiction. This step
+ * never invents a row and does not claim the row was actually advanced here.
  */
 export function markCancelRequested(
   tx: AcceptanceLedgerTx,
@@ -205,9 +209,9 @@ export function markCancelRequested(
         });
     case "missing":
       // The caller records the intent before it asks, so a caller that reached this step without one
-      // has a store that lost the row between two statements of the same delivery. Treating it as
-      // `recorded` keeps the delivery total and the platform ask honest: the platform is asked, and
-      // only a confirmed answer can ever write done.
+      // has a store that lost the row between two statements of the same delivery. Keeping the step
+      // total as `recorded` lets the platform ask proceed; nothing was advanced here, and only a
+      // later confirmed answer can ever write done (with a missing row reported at confirmation).
       return Object.freeze({ kind: "recorded" as const });
   }
 }

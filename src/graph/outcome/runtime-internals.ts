@@ -8,7 +8,7 @@ import type { DownstreamInputRefusal } from "./inputs.ts";
 import type { OutcomeRuntimeRefusal } from "./runtime-contract.ts";
 
 /**
- * The run was refused because a dispatch could not be CLAIMED (P3 item 3).
+ * The run was refused because a dispatch could not be CLAIMED.
  *
  * WHY A THROW AND NOT A VERDICT. It is raised from INSIDE the transaction that
  * arms an attempt — `start`'s first snapshot, `reexecute`'s successor run and
@@ -31,7 +31,7 @@ export class DispatchBudgetExhaustedError extends Error {
 
 /**
  * A dispatch this transaction would have armed has an UNRESOLVABLE input, so the
- * transaction writes nothing at all (D6).
+ * transaction writes nothing at all.
  *
  * WHY A THROW AND NOT A BLOCKED NODE. This is the FIRST-dispatch path: a run
  * whose entry node cannot be given what it declared has nothing to start from,
@@ -66,7 +66,7 @@ export interface JoinedReduction {
 
 /**
  * The run was STOPPED BY A TRUSTED CONTROL COMMAND while this submission was
- * between its two control checks (P3 item 1).
+ * between its two control checks.
  *
  * WHY A THROW AND NOT A VERDICT. It is raised from INSIDE the acceptance
  * transaction, so it rolls the whole transaction back — the acceptance, the
@@ -94,6 +94,15 @@ export class ControlStoppedError extends Error {
   }
 }
 
+/**
+ * A start/re-execution was refused by the transaction's synchronous guard
+ * before any run was minted.
+ *
+ * WHY A THROW AND NOT A VERDICT. Like {@link DispatchBudgetExhaustedError}, it
+ * is raised from inside `runInTransaction` so a refused start rolls the whole
+ * transaction back, and the caller answers with the same named refusal the
+ * guard returned.
+ */
 export class StartGuardRefusedError extends Error {
   readonly refusal: OutcomeRuntimeRefusal;
 

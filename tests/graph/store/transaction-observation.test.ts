@@ -76,3 +76,28 @@ it("reinstalls tracking after registration itself rolls back", () => {
   store.recordInvocationOrigin("later", { sessionId: "parent" }, 1);
   expect(captures).toEqual([["later"]]);
 });
+
+it("isolates an afterCommit failure so the committed result stands and later observers run", () => {
+  const store = fixture();
+  const called: string[] = [];
+  store.observeTransactions({
+    beforeCommit() {},
+    afterCommit() {
+      called.push("first");
+      throw new Error("observer afterCommit exploded");
+    },
+  });
+  store.observeTransactions({
+    beforeCommit() {},
+    afterCommit() {
+      called.push("second");
+    },
+  });
+  const result = store.transaction(() => {
+    store.recordInvocationOrigin("committed", { sessionId: "parent" }, 1);
+    return "committed-result";
+  });
+  expect(result).toBe("committed-result");
+  expect(store.readInvocationOrigin("committed")?.sessionId).toBe("parent");
+  expect(called).toEqual(["first", "second"]);
+});

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 
-import { LEDGER_FORMAT_VERSION, STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
+import { CONTROL_COMMAND_NAMES, LEDGER_FORMAT_VERSION, STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import { workspaceHash } from "../../utils/state-paths.ts";
 
 // ── File and format identity ────────────────────────────────────────────────
@@ -20,10 +20,9 @@ export const GRAPH_STORE_FORMAT_VERSION = LEDGER_FORMAT_VERSION;
  * They are not read, not converted and not deleted: a non-empty one makes the
  * workspace's host records `unsupported` rather than `absent`, because
  * answering `absent` for execution bindings that exist only there is what lets
- * a recovery create a second execution for one effect (`A04`/`A05`). The
- * one-time inventory and archive of such records is a later work package's job
- * (`§P6.4`); until then the honest answer is an explicit block that names the
- * file.
+ * a recovery create a second execution for one effect. Until those records are
+ * inventoried and archived, the honest answer is an explicit block that names
+ * the file.
  */
 export const RETIRED_AUTHORITY_FILES = Object.freeze([
   "rolebox-host-store.sqlite",
@@ -34,8 +33,8 @@ export const RETIRED_AUTHORITY_FILES = Object.freeze([
  * PER GRAPH under. The v2 engine-state container (`engine-<slug>.json`) held the
  * plan binding, the compiled plan, the execution-protocol identity and the
  * declared per-node fields of one graph, and `persistence/outcome-projection.ts`
- * used to overlay run progress on it. P1 item 5 stops writing it, so a root that
- * still holds one is exactly the "an existing record is never `absent`" case
+ * used to overlay run progress on it. This build no longer writes it, so a root
+ * that still holds one is exactly the "an existing record is never `absent`" case
  * {@link RETIRED_AUTHORITY_FILES} covers: a container this build has no decoder
  * for, whose graphs an operator must inventory and archive before that root
  * becomes a store (the gate that combines the two lists lives in `format.ts`).
@@ -99,13 +98,13 @@ export const GRAPH_STORE_TABLES = Object.freeze({
   executionObservations: "host_execution_observations",
   /** The runs of one graph, oldest first; the greatest run_seq is current. */
   runs: "graph_runs",
-  /** The trusted control decisions and the run's control fact (P3 item 1). */
+  /** The trusted control decisions and the run's control fact. */
   controlDecisions: "graph_control_decisions",
-  /** The trusted orders to re-execute a terminal run (P3 item 2). */
+  /** The trusted orders to re-execute a terminal run. */
   runReexecutions: "graph_run_reexecutions",
-  /** The durable approval requests and their trusted decisions (P3 item 3). */
+  /** The durable approval requests and their trusted decisions. */
   approvalRequests: "graph_approval_requests",
-  /** The dispatch budget reservations and their recorded usage (P3 item 3). */
+  /** The dispatch budget reservations and their recorded usage. */
   budgetReservations: "graph_dispatch_reservations",
 });
 
@@ -131,6 +130,20 @@ export const GRAPH_STORE_LEDGER_TABLES = Object.freeze({
  * cannot carry anything a submission supplied.
  */
 export const STOPPING_CONTROL_COMMAND_SQL: string = STOPPING_CONTROL_COMMANDS
+  .map((command) => `'${command}'`)
+  .join(", ");
+
+/**
+ * The complete control-command vocabulary as the SQL `IN` list the DDL's CHECK
+ * clauses spell.
+ *
+ * Derived from {@link CONTROL_COMMAND_NAMES} for the same reason as
+ * {@link STOPPING_CONTROL_COMMAND_SQL}: the TypeScript vocabulary is the one
+ * source for every command this format records, so adding or removing a command
+ * there reaches both CHECK clauses in the same edit instead of leaving a second
+ * hand-maintained list behind.
+ */
+const CONTROL_COMMAND_NAME_SQL: string = CONTROL_COMMAND_NAMES
   .map((command) => `'${command}'`)
   .join(", ");
 
@@ -348,7 +361,7 @@ const GRAPH_STORE_TABLE_SPECS = {
       { name: "run_seq", affinity: "integer", primaryKey: 0, notNull: true, checks: ["run_seq >= 1"] },
       { name: "plan_revision", affinity: "text", primaryKey: 0, notNull: true },
       { name: "started_at", affinity: "integer", primaryKey: 0, notNull: true },
-      { name: "control_command", affinity: "text", primaryKey: 0, notNull: false, checks: ["control_command IS NULL OR control_command IN ('failure', 'cancel', 'timeout', 'retry', 'budget-stop', 'approval-request', 'approve', 'reject')"] },
+      { name: "control_command", affinity: "text", primaryKey: 0, notNull: false, checks: [`control_command IS NULL OR control_command IN (${CONTROL_COMMAND_NAME_SQL})`] },
       { name: "control_reason", affinity: "text", primaryKey: 0, notNull: false },
       { name: "control_decided_at", affinity: "integer", primaryKey: 0, notNull: false },
       { name: "control_decided_by_session", affinity: "text", primaryKey: 0, notNull: false },
@@ -363,7 +376,7 @@ const GRAPH_STORE_TABLE_SPECS = {
       { name: "run_id", affinity: "text", primaryKey: 2, notNull: true },
       { name: "node_id", affinity: "text", primaryKey: 3, notNull: true },
       { name: "attempt_id", affinity: "text", primaryKey: 4, notNull: true },
-      { name: "command", affinity: "text", primaryKey: 5, notNull: true, checks: ["command IN ('failure', 'cancel', 'timeout', 'retry', 'budget-stop', 'approval-request', 'approve', 'reject')"] },
+      { name: "command", affinity: "text", primaryKey: 5, notNull: true, checks: [`command IN (${CONTROL_COMMAND_NAME_SQL})`] },
       { name: "reason", affinity: "text", primaryKey: 0, notNull: true },
       { name: "decided_at", affinity: "integer", primaryKey: 0, notNull: true },
       { name: "decided_by_session", affinity: "text", primaryKey: 0, notNull: false },
@@ -565,9 +578,11 @@ function catalogOf<Role extends keyof typeof GRAPH_STORE_TABLES>(
  *
  * `IF NOT EXISTS` is deliberate: two processes may open a brand-new root at
  * the same moment (a host capability and the acceptance ledger are opened
- * independently), and the loser of that race must no-op and then VERIFY the file
- * rather than fail on an already-created table. Creation never happens for a
- * file that already holds user tables — `format.ts` decides that — so this
+ * independently). The store open lock in `identity.ts` serializes the whole
+ * first open so the second opener VERIFIES the store instead of racing it, and
+ * this clause keeps direct/concurrent initialization of the DDL itself a no-op
+ * for an already-created table rather than a failure. Creation never happens for
+ * a file that already holds user tables — `format.ts` decides that — so this
  * clause can never widen an existing store.
  */
 export const SCHEMA_STATEMENTS: readonly string[] = [
@@ -583,7 +598,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   createTableStatementOf("executionObservations"),
   createTableStatementOf("workerChannels"),
   createTableStatementOf("origins"),
-  // THE RUN IDENTITIES (P3 items 1-2). One row per `(graph, run)`, written
+  // THE RUN IDENTITIES. One row per `(graph, run)`, written
   // INSIDE the transaction that commits the run's first state snapshot, so a run
   // identity without the state it names is unrepresentable. `run_seq` orders a
   // graph's runs and is UNIQUE within the graph: the greatest sequence is the
@@ -600,7 +615,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // half-written control fact (a command with no reason, no time or no
   // principal) unrepresentable.
   createTableStatementOf("runs"),
-  // THE TRUSTED CONTROL DECISIONS (P3 items 1-2). The primary key is
+  // THE TRUSTED CONTROL DECISIONS. The primary key is
   // `(graph, run, node, attempt, command)`, so an attempt can never carry two
   // facts of the SAME command while a `retry` — a SUCCESSOR command, not a
   // competing terminal fact — is recordable beside the `failure`/`timeout`/
@@ -610,7 +625,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // `decided_by_session` is the principal the permission rule compared; the
   // agent is recorded when the host attributed one.
   createTableStatementOf("controlDecisions"),
-  // THE RE-EXECUTION DECISIONS (P3 item 2). One row per terminal run a trusted
+  // THE RE-EXECUTION DECISIONS. One row per terminal run a trusted
   // principal ordered re-executed: it names the run, the reason, the time and
   // the principal, and — once the successor committed — WHICH run succeeded it.
   // It is a DECISION, never a run: it carries no state, no attempt and no plan,
@@ -619,7 +634,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // is written exactly once, inside the transaction that mints the successor, so
   // an executed order can never be replayed into a second run.
   createTableStatementOf("runReexecutions"),
-  // THE DURABLE APPROVAL REQUESTS (P3 item 3). One row per ATTEMPT: the row is
+  // THE DURABLE APPROVAL REQUESTS. One row per ATTEMPT: the row is
   // the pause, its status is the answer, and the acceptance gate reads exactly
   // this row. `status` is `pending` until a trusted decision records one of the
   // three terminal answers, and every terminal status is written by a
@@ -631,7 +646,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // resolves the request; `expires_at` is the explicit deadline expiry is
   // measured against, never a clock read by the store.
   createTableStatementOf("approvalRequests"),
-  // THE DISPATCH BUDGET RESERVATIONS (P3 item 3, the budget). ONE row per ARMED
+  // THE DISPATCH BUDGET RESERVATIONS. ONE row per ARMED
   // DISPATCH, keyed by the attempt it authorizes, so the reservation is the
   // attempt's own fact and a repeated reservation replays. The row carries three
   // kinds of numbers that must not be confused: `checked_*` is the CEILING the

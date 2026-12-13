@@ -41,7 +41,6 @@ import { engineStatePath } from "../persistence/paths.ts";
 import {
   describeStoreVerdict,
   readStoredDefinition,
-  type StoredDeclaredGraph,
 } from "../persistence/declared-record.ts";
 import { GraphStore } from "../store/graph-store.ts";
 import { GraphStoreFormatError } from "../store/errors.ts";
@@ -460,18 +459,12 @@ export interface DeclaredOutcomeGraph {
   readonly record: PersistedCompiledPlan;
   /** The plan binding the run path pins (a plan projection). */
   readonly binding: PlanBinding;
-  /**
-   * The QUERY-BOUNDARY view of this declaration, for the caller that holds the
-   * graph in memory for the length of one session (the `graph_status` session
-   * scope). Derived, never persisted — see `persistence/declared-record.ts`.
-   */
-  readonly recordedAt: number;
 }
 
 /**
  * Parse, compile and bind a v3 declaration to an engine state.
  *
- * PURE except for reading the caller's inputs: no file is written here.
+ * PURE: reads only its inputs — no file is written and no clock is read here.
  * Refusals are {@link GraphDeclareRefusedError}s carrying structured
  * diagnostics — never a raw throw from the parser, the compiler or the digest.
  */
@@ -553,16 +546,6 @@ export function buildDeclaredOutcomeGraph(
     );
   }
 
-  const stored: StoredDeclaredGraph = Object.freeze({
-    graphId: declaration.name,
-    declaration,
-    declarationDigest,
-    plan,
-    record,
-    binding,
-    recordedAt: Date.now(),
-  });
-
   return Object.freeze({
     graphId: declaration.name,
     declaration,
@@ -570,7 +553,6 @@ export function buildDeclaredOutcomeGraph(
     plan,
     record,
     binding,
-    recordedAt: stored.recordedAt,
   });
 }
 

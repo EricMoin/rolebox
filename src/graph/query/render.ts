@@ -48,12 +48,40 @@ export function filterNodes(nodes: readonly GraphNodeView[], args: GraphStatusAr
   );
 }
 
+/**
+ * Validate the target and limit boundary of a status query up front.
+ *
+ * A present target id is never treated as absent: an empty string names no
+ * node/loop/run/graph and is refused by name rather than silently widening to
+ * the whole inventory. `limit` is a non-negative integer, where `0` explicitly
+ * selects no nodes; negative, fractional, NaN or infinite limits are refused
+ * instead of being silently rounded away.
+ */
+function validateStatusArgs(args: GraphStatusArgs): void {
+  const targets = ["graph_id", "run_id", "node_id", "loop_id"] as const;
+  for (const key of targets) {
+    const value = args[key];
+    if (value !== undefined && value.length === 0) {
+      throw new Error(`Invalid ${key}: must be a non-empty string when provided`);
+    }
+  }
+  if (
+    args.limit !== undefined &&
+    (typeof args.limit !== "number" ||
+      !Number.isSafeInteger(args.limit) ||
+      args.limit < 0)
+  ) {
+    throw new Error("Invalid limit: must be a non-negative integer");
+  }
+}
+
 function presentNode(node: GraphNodeView, includePrompt: boolean | undefined): Omit<GraphNodeView, "prompt"> & { prompt?: string } {
   const { prompt, ...summary } = node;
   return includePrompt ? { ...summary, prompt } : summary;
 }
 
 export function graphSnapshot(graph: GraphView, args: GraphStatusArgs) {
+  validateStatusArgs(args);
   const run = args.run_id === undefined ? graph.current : graph.runs.find((item) => item.runId === args.run_id);
   if (args.run_id !== undefined && run === undefined) throw new Error(`Unknown run ${args.run_id}`);
   const loop = args.loop_id === undefined ? undefined : graph.declaration.loop_groups?.find((item) => item.id === args.loop_id);
@@ -63,7 +91,7 @@ export function graphSnapshot(graph: GraphView, args: GraphStatusArgs) {
   if (args.node_id !== undefined && !(run?.nodes ?? graph.nodes).some((node) => node.nodeId === args.node_id)) {
     throw new Error(`Unknown node ${args.node_id}`);
   }
-  const limit = args.limit !== undefined && args.limit > 0 ? args.limit : nodes.length;
+  const limit = args.limit ?? nodes.length;
   nodes = nodes.slice(0, limit);
   const selected = new Set(nodes.map((node) => node.nodeId));
   const attempts = run?.attempts.filter((attempt) => selected.has(attempt.nodeId)).map((attempt) => ({
@@ -124,26 +152,46 @@ function tree(graph: GraphView, args: GraphStatusArgs, view: ReturnType<typeof g
   return lines.join("\n");
 }
 
+/**
+ * Whether a graph is visible in the selected scope.
+ *
+ * The omitted scope and `"session"` both restrict the inventory to the
+ * caller's session graphs (`sessionIds`). An explicit `"persisted"` or
+ * `"all"` scope asks for the wider inventory and leaves filtering to the
+ * other arguments.
+ */
+function isVisibleInScope(
+  graph: GraphView,
+  args: GraphStatusArgs,
+  sessionIds: ReadonlySet<string>,
+): boolean {
+  return (args.scope !== undefined && args.scope !== "session") || sessionIds.has(graph.graphId);
+}
+
 export function renderGraphQuery(
   query: GraphQueryResult,
   args: GraphStatusArgs,
   sessionIds: ReadonlySet<string>,
   workspaceRoot?: string,
 ): string {
+  validateStatusArgs(args);
+  const hasNodeTarget = args.node_id !== undefined;
+  const hasLoopTarget = args.loop_id !== undefined;
+  const hasTarget = args.graph_id !== undefined || hasNodeTarget || hasLoopTarget;
   if (query.blocked !== undefined) throw new Error(`Graph store unreadable: ${query.blocked}`);
   if (args.graph_id !== undefined) {
     const refused = query.refused.find((item) => item.graphId === args.graph_id);
     if (refused !== undefined) throw new Error(`Graph ${refused.graphId} is unreadable: ${refused.reason}`);
   }
-  let graphs = query.graphs.filter((graph) => args.scope !== undefined && args.scope !== "session" || sessionIds.has(graph.graphId));
+  let graphs = query.graphs.filter((graph) => isVisibleInScope(graph, args, sessionIds));
   if (args.graph_id !== undefined) graphs = graphs.filter((graph) => graph.graphId === args.graph_id);
-  else if (args.node_id || args.loop_id) {
-    graphs = graphs.filter((graph) => args.node_id
+  else if (hasNodeTarget || hasLoopTarget) {
+    graphs = graphs.filter((graph) => hasNodeTarget
       ? graph.nodes.some((node) => node.nodeId === args.node_id)
       : graph.declaration.loop_groups?.some((loop) => loop.id === args.loop_id));
     if (graphs.length > 1) throw new Error("Ambiguous target; provide graph_id");
   }
-  if ((args.graph_id || args.node_id || args.loop_id) && graphs.length === 0) {
+  if (hasTarget && graphs.length === 0) {
     if (query.refused.length > 0) throw new Error(`Target unresolved: unreadable graphs ${query.refused.map((item) => item.graphId).join(", ")}`);
     throw new Error("Unknown graph in the selected scope");
   }
@@ -162,7 +210,7 @@ export function renderGraphQuery(
     }
     text = JSON.stringify({ groups: [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, count]) => ({ key, count })) }, null, 2);
   } else if (args.format === "json") {
-    text = JSON.stringify(args.graph_id || args.node_id || args.loop_id ? entries[0]?.view : { graphs: entries.map(({ view }) => view), refused: query.refused }, null, 2);
+    text = JSON.stringify(hasTarget ? entries[0]?.view : { graphs: entries.map(({ view }) => view), refused: query.refused }, null, 2);
   } else {
     text = entries.map(({ graph, view }) => {
       const rows = args.format === "tree" ? tree(graph, args, view) : view.nodes.map((node) => `  ${node.node_id} [${node.status}] ${node.agent}`).join("\n");

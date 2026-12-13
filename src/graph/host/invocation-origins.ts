@@ -21,9 +21,11 @@ export interface HostInvocationOriginsOptions {
    * An ALREADY OPEN workspace store to share.
    *
    * Omitted (the default), this record opens its own connection to `root` — or
-   * a private in-memory store for `durability: "memory"`. A host that
-   * assembles several capabilities passes ONE store so all of them address one
-   * database and one transaction boundary even in memory mode.
+   * a private in-memory store for `durability: "memory"` — and owns it: closing
+   * the record closes that connection. A host that assembles several
+   * capabilities passes ONE store so all of them address one database and one
+   * transaction boundary even in memory mode; the shared store is BORROWED, so
+   * closing the record never closes it — the creator that opened it closes it.
    */
   readonly store?: GraphStore;
 }
@@ -39,9 +41,12 @@ export interface HostInvocationOriginsOptions {
  */
 export class HostInvocationOrigins {
   private readonly graphStore: GraphStore;
+  /** Whether this record opened (and therefore closes) its store connection. */
+  private readonly ownsStore: boolean;
 
-  private constructor(graphStore: GraphStore) {
+  private constructor(graphStore: GraphStore, ownsStore: boolean) {
     this.graphStore = graphStore;
+    this.ownsStore = ownsStore;
   }
 
   /** Open one record over `root`, reading the durable store when present. */
@@ -52,7 +57,7 @@ export class HostInvocationOrigins {
       (durability === "memory"
         ? GraphStore.openMemory()
         : GraphStore.openFile(options.root));
-    return new HostInvocationOrigins(graphStore);
+    return new HostInvocationOrigins(graphStore, options.store === undefined);
   }
 
   /**
@@ -83,9 +88,13 @@ export class HostInvocationOrigins {
     return this.graphIds().length;
   }
 
-  /** Close the store connection. Idempotent. */
+  /**
+   * Close the store connection when this record owns it. Idempotent. A
+   * borrowed store (passed as `store`) stays open for its owner and the other
+   * capabilities sharing it.
+   */
   close(): void {
-    this.graphStore.close();
+    if (this.ownsStore) this.graphStore.close();
   }
 }
 

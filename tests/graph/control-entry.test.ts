@@ -45,6 +45,7 @@ import {
   type GraphToolSet,
 } from "../../src/graph/tools/graph-tools.ts";
 import { createOutcomeGraphTools } from "../../src/graph/tools/index.ts";
+import { runGraphControlEntry } from "../../src/graph/tools/control-entry.ts";
 import type {
   CanonicalToolContext,
   CanonicalToolDef,
@@ -1661,18 +1662,13 @@ describe("graph_control — a failure/timeout survives the recording PROCESS", (
         expect(report.resumed).toEqual([graphId + ":executing"]);
         // NOTHING IS DISPATCHED by the relaunch, and the effect the stopped
         // attempt left `started` is neither re-created nor hidden: a create
-        // RETURNED for it, so the credential lost with the process is never
-        // re-issued and the effect is refused BY NAME instead of being started a
-        // second time.
+        // RETURNED for it, so recovery reconciles it as recorded-started without
+        // re-issuing the credential lost with the process.
         expect(dispatches).toEqual([]);
-        expect(report.effectRefusals.map((refusal) => refusal.code)).toEqual([
-          "credential-reissue-forbidden",
-        ]);
-        expect(report.effectRefusals[0]?.message).toContain("dispatch:work#1");
-        expect(report.effectRefusals[0]?.message).toContain("work#1");
+        expect(report.effectRefusals).toEqual([]);
         // The sweep's controlled-run branch — the one that lists unconfirmed
         // executions — is keyed on the RUN's control fact, which this run does
-        // not carry; the refusal above is how the work is reported instead.
+        // not carry.
         expect(report.unconfirmedExecutions).toEqual([]);
 
         // NO SETTLEMENT IS POSSIBLE AFTER THE RESTART. The credential the attempt
@@ -1896,3 +1892,133 @@ async function control(
   }
   return JSON.parse(raw) as ControlAnswer;
 }
+
+// ── Authorization precedes call-shape and capability refusals (P3-6) ────────
+
+describe("graph_control — authorization and graph checks precede capability/shape refusals", () => {
+  it("does not answer a node-scoped retry with the missing-capability refusal before auth", async () => {
+    const fixture = await openControlFixture(CHAIN);
+    try {
+      const deps = { storeDirectory: fixture.storeRoot };
+      const args = {
+        graph_id: fixture.graphId,
+        command: "retry" as const,
+        node_id: "work",
+        reason: "probe",
+      };
+
+      const unattributed = runGraphControlEntry(deps, args, undefined, undefined);
+      expect(unattributed.kind).toBe("refused");
+      if (unattributed.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(unattributed.refusals[0]?.code).toBe("control-principal-absent");
+
+      const stranger = runGraphControlEntry(deps, args, "session.intruder", "agent.intruder");
+      expect(stranger.kind).toBe("refused");
+      if (stranger.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(stranger.refusals[0]?.code).toBe("control-not-authorized");
+
+      const unknown = runGraphControlEntry(
+        deps,
+        { ...args, graph_id: "control.never-declared" },
+        declarerOf(fixture),
+        "agent.declarer",
+      );
+      expect(unknown.kind).toBe("refused");
+      if (unknown.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(unknown.refusals[0]?.code).toBe("graph-unknown");
+
+      const declarer = runGraphControlEntry(deps, args, declarerOf(fixture), "agent.declarer");
+      expect(declarer.kind).toBe("refused");
+      if (declarer.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(declarer.refusals[0]?.code).toBe("credential-isolation-unavailable");
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("does not answer malformed approval requests or call-shape refusals before auth/graph checks", async () => {
+    const fixture = await openControlFixture(CHAIN);
+    try {
+      const deps = { storeDirectory: fixture.storeRoot };
+      const raiseArgs = {
+        graph_id: fixture.graphId,
+        command: "approval-request" as const,
+        node_id: "work",
+        reason: "probe",
+      };
+
+      const unattributed = runGraphControlEntry(deps, raiseArgs, undefined, undefined);
+      expect(unattributed.kind).toBe("refused");
+      if (unattributed.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(unattributed.refusals[0]?.code).toBe("control-principal-absent");
+
+      for (const extra of [
+        {},
+        { approver_session_id: "session.approver" },
+        { expires_at: 2_000 },
+      ] as const) {
+        const stranger = runGraphControlEntry(
+          deps,
+          { ...raiseArgs, ...extra },
+          "session.intruder",
+          "agent.intruder",
+        );
+        expect(stranger.kind).toBe("refused");
+        if (stranger.kind !== "refused") throw new Error("fixture: expected a refusal");
+        expect(stranger.refusals[0]?.code).toBe("control-not-authorized");
+
+        const unknown = runGraphControlEntry(
+          deps,
+          { ...raiseArgs, ...extra, graph_id: "control.never-declared" },
+          declarerOf(fixture),
+          "agent.declarer",
+        );
+        expect(unknown.kind).toBe("refused");
+        if (unknown.kind !== "refused") throw new Error("fixture: expected a refusal");
+        expect(unknown.refusals[0]?.code).toBe("graph-unknown");
+      }
+
+      const malformed = runGraphControlEntry(
+        deps,
+        raiseArgs,
+        declarerOf(fixture),
+        "agent.declarer",
+      );
+      expect(malformed.kind).toBe("refused");
+      if (malformed.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(malformed.refusals[0]?.code).toBe("approval-request-malformed");
+
+      const shapeStranger = runGraphControlEntry(
+        deps,
+        { graph_id: fixture.graphId, command: "cancel", node_id: "work", reason: "probe" },
+        "session.intruder",
+        "agent.intruder",
+      );
+      expect(shapeStranger.kind).toBe("refused");
+      if (shapeStranger.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(shapeStranger.refusals[0]?.code).toBe("control-not-authorized");
+
+      const shapeUnknown = runGraphControlEntry(
+        deps,
+        { graph_id: "control.never-declared", command: "cancel", node_id: "work", reason: "probe" },
+        declarerOf(fixture),
+        "agent.declarer",
+      );
+      expect(shapeUnknown.kind).toBe("refused");
+      if (shapeUnknown.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(shapeUnknown.refusals[0]?.code).toBe("graph-unknown");
+
+      const shapeDeclarer = runGraphControlEntry(
+        deps,
+        { graph_id: fixture.graphId, command: "cancel", node_id: "work", reason: "probe" },
+        declarerOf(fixture),
+        "agent.declarer",
+      );
+      expect(shapeDeclarer.kind).toBe("refused");
+      if (shapeDeclarer.kind !== "refused") throw new Error("fixture: expected a refusal");
+      expect(shapeDeclarer.refusals[0]?.code).toBe("unknown-node");
+    } finally {
+      fixture.host.close();
+    }
+  });
+});

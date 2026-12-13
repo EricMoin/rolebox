@@ -98,12 +98,19 @@ export function resolveJoinStrategy(join?: JoinConfig): ResolvedJoinStrategy {
   // reaches this default.
   //
   // Defensive clamp: a non-positive quorum would make `evaluateJoin` treat the
-  // join as satisfied with ZERO upstream answers (a DAG-order violation).
-  // Clamp to 1 so a broken input degrades to "any"-like semantics instead of
-  // an early dispatch.
+  // join as satisfied with ZERO upstream answers (a DAG-order violation), while
+  // a fraction or Infinity violates the positive-integer type and can deadlock
+  // the join forever. Degrade every non-positive-safe-integer input to 1 so a
+  // broken value becomes "any"-like semantics instead of an early dispatch or
+  // a permanent wait.
   const declaredQuorum: number | undefined = join.quorum;
-  const quorum = declaredQuorum ?? 1;
-  return { quorum: quorum >= 1 ? quorum : 1 };
+  const quorum =
+    declaredQuorum !== undefined &&
+    Number.isSafeInteger(declaredQuorum) &&
+    declaredQuorum >= 1
+      ? declaredQuorum
+      : 1;
+  return { quorum };
 }
 
 /**

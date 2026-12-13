@@ -37,7 +37,7 @@
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -53,6 +53,7 @@ import {
   type GraphToolName,
 } from "../../src/graph/host/tool-binding.ts";
 import type { CanonicalToolDef } from "../../src/platform/types.ts";
+import { removeTempTrees } from "./helpers/temp-dirs.ts";
 
 /** The channel's own refusal, byte-for-byte (`worker-channel.ts`, the 403). */
 const CHANNEL_REFUSAL = { error: "This worker channel does not expose that tool" };
@@ -66,7 +67,7 @@ const roots: string[] = [];
 const channels: Awaited<ReturnType<typeof openGraphWorkerChannel>>[] = [];
 afterEach(() => {
   for (const channel of channels.splice(0)) channel.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeTempTrees(roots);
 });
 
 /**

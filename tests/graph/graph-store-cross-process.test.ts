@@ -77,11 +77,12 @@ import { spawnProcess, readableToText } from "../../scripts/node-process.ts";
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { waitForFiles } from "../helpers/barrier.ts";
 import { GraphStore, GRAPH_STORE_TABLES } from "../../src/graph/store/index.ts";
 import { hostExecutionNotCreated } from "../../src/graph/host/execution-index.ts";
 import type {
@@ -325,27 +326,6 @@ async function runWorker<T>(id: string, args: readonly string[]): Promise<T> {
   return report as unknown as T;
 }
 
-/** Wait until every named marker file exists, or fail with what is missing. */
-async function waitForMarkers(
-  entries: readonly { readonly path: string; readonly what: string }[],
-): Promise<void> {
-  const deadline = Date.now() + BARRIER_DEADLINE_MS;
-  for (;;) {
-    const missing = entries.filter((entry) => !existsSync(entry.path));
-    if (missing.length === 0) return;
-    if (Date.now() > deadline) {
-      throw new Error(
-        `the cross-process barrier did not complete within ${BARRIER_DEADLINE_MS}ms; still missing: ${missing
-          .map((entry) => entry.what)
-          .join(", ")}`,
-      );
-    }
-    // Yield between polls; the marker files are the barrier, this loop only
-    // notices them and never decides an outcome.
-    await new Promise<void>((resolve) => setTimeout(resolve, 2));
-  }
-}
-
 interface RaceOptions {
   readonly ids: readonly string[];
   readonly rounds: number;
@@ -389,11 +369,16 @@ async function raceClaims(
   );
 
   for (let round = 0; round < options.rounds; round++) {
-    await waitForMarkers(
+    await waitForFiles(
       options.ids.map((id) => ({
         path: join(fx.markerDir, `ready-${id}-${round}.marker`),
         what: `worker ${id}'s ready marker for round ${round}`,
       })),
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the cross-process claim-race barrier",
+        children: workers,
+      },
     );
     writeFileSync(join(fx.markerDir, `go-${round}.marker`), "1");
   }
@@ -510,18 +495,6 @@ describe("GraphStore — cross-process create right and conditional updates", ()
       );
     }
 
-    console.log(
-      `[xproc create-right race] ${ids.length} real processes (pids ${pids.join(", ")}) x ${rounds} effect keys: ` +
-        results
-          .map(
-            (entry) =>
-              `pid ${entry.report.pid} won ${entry.claims
-                .filter((claim) => claim.kind === "claimed")
-                .map((claim) => claim.effectId)
-                .join(",") || "-"}`,
-          )
-          .join("; "),
-    );
   });
 
   it("takes over a STALE claim in exactly one process and tells the others it is held", async () => {
@@ -825,12 +798,19 @@ describe("GraphStore — cross-process create right and conditional updates", ()
         "hold-ms": String(HOLD_MS),
       }),
     );
-    await waitForMarkers([
+    await waitForFiles(
+      [
+        {
+          path: join(fx.markerDir, "lock-held.marker"),
+          what: "the lock holder's write-lock marker",
+        },
+      ],
       {
-        path: join(fx.markerDir, "lock-held.marker"),
-        what: "the lock holder's write-lock marker",
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the cross-process lock-holder barrier",
+        children: [holder],
       },
-    ]);
+    );
 
     // THE PIN. A transaction that reads first and writes afterwards must PROMOTE
     // its shared lock, and SQLite refuses that immediately while the holder owns
@@ -1039,7 +1019,14 @@ async function raceControlRound(
   round: number,
   racers: readonly ControlRaceWorker[],
 ): Promise<ControlRaceReport[]> {
-  await waitForMarkers(racers.map((racer) => racer.ready));
+  await waitForFiles(
+    racers.map((racer) => racer.ready),
+    {
+      timeoutMs: BARRIER_DEADLINE_MS,
+      description: "the cross-process control-race barrier",
+      children: racers.map((racer) => racer.child),
+    },
+  );
   writeFileSync(join(fx.markerDir, `go-${round}.marker`), "1");
   const reports = await Promise.all(
     racers.map(async (racer) => (await racer.child.done) as unknown as ControlRaceReport),

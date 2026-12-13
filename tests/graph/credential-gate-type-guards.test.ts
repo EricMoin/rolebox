@@ -253,8 +253,8 @@ describe("a well-formed synchronous store keeps working unchanged", () => {
     if (read?.version !== 3) {
       throw new Error("fixture: the version-3 capability was not read");
     }
-    expect(read.store.remember).toBe(store.remember);
-    expect(read.store.resolve).toBe(store.resolve);
+    expect(typeof read.store.remember).toBe("function");
+    expect(typeof read.store.resolve).toBe("function");
     expect(credentialIsolationRefusal(raw)).toBeUndefined();
 
     // THE ROUND TRIP, directly: the write answers `undefined` and the value is

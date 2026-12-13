@@ -248,13 +248,15 @@ export type CredentialIsolationCapability =
 /**
  * Read one adapter value, or `undefined` when it is not one.
  *
- * STRICT and total: the value must be a plain record whose own keys are
- * exactly this shape, `version` must be exactly 1, `id` and
- * `credentialStoreRoot` must be non-empty strings, and `guarantees` must be
- * a plain record with exactly the two keys, each literally `true`. Anything
- * else — a boolean, a version-2 adapter, a missing guarantee, an extra field —
- * names no capability and is refused by the callers rather than read
- * approximately.
+ * STRICT and total: the value must be a plain record carrying exactly the keys
+ * of one of the three known shapes (version 1, version 2 or version 3), with a
+ * non-empty `id` and `credentialStoreRoot`, literal-true guarantees, and — for
+ * versions 2 and 3 — a readable store (and version 3's durable-store token).
+ * Anything else — a boolean, an unknown version, a missing or malformed field,
+ * an extra field — names no capability and is refused by the callers rather
+ * than read approximately. The run path accepts only version 3 as its
+ * enablement condition; versions 1 and 2 remain readable for diagnosis and are
+ * refused by name there.
  *
  * The returned adapter is deeply frozen and structurally identical to the
  * accepted input.
@@ -395,7 +397,9 @@ function readSharedDeclaration(raw: Record<string, unknown>):
  *
  * The host's own store object may expose more than the capability needs; the
  * adapter is the CLOSED value this build reads, so a host wraps its store in
- * these two functions rather than handing over whatever else it has.
+ * these two functions rather than handing over whatever else it has. The
+ * returned frozen wrapper calls the host's original record as the method
+ * receiver, so a plain-record store that keeps state on `this` still works.
  *
  * THE ANSWER CHECK. `typeof … === "function"` alone accepts an `async`
  * function, and an `async` `remember` answers a PROMISE. The interface's
@@ -411,12 +415,19 @@ function readSharedDeclaration(raw: Record<string, unknown>):
 function readStore(raw: unknown): CredentialIsolationStore | undefined {
   if (!isRecord(raw)) return undefined;
   if (!hasExactKeys(raw, ["remember", "resolve"])) return undefined;
-  if (typeof raw.remember !== "function" || typeof raw.resolve !== "function") {
+  const rawRemember = raw.remember;
+  const rawResolve = raw.resolve;
+  if (typeof rawRemember !== "function" || typeof rawResolve !== "function") {
     return undefined;
   }
-  if (isAsyncCallable(raw.remember)) return undefined;
-  const remember = raw.remember as CredentialIsolationStore["remember"];
-  const resolve = raw.resolve as CredentialIsolationStore["resolve"];
+  if (isAsyncCallable(rawRemember)) return undefined;
+  // Call through the ORIGINAL store record so a plain-record store that keeps its
+  // state on `this` (a Symbol-keyed Map, for example) still works when called
+  // through this frozen wrapper.
+  const remember: CredentialIsolationStore["remember"] = (identity, credential) =>
+    (rawRemember as CredentialIsolationStore["remember"]).call(raw, identity, credential);
+  const resolve: CredentialIsolationStore["resolve"] = (identity) =>
+    (rawResolve as CredentialIsolationStore["resolve"]).call(raw, identity);
   return Object.freeze({ remember, resolve });
 }
 
@@ -441,33 +452,6 @@ export function isCredentialIsolationAdapter(
   value: unknown,
 ): value is CredentialIsolationCapability {
   return readCredentialIsolationAdapter(value) !== undefined;
-}
-
-/**
- * A diagnostic token naming one adapter: `"id" (protected store <root>)`.
- *
- * Only ever built from a READ adapter, so the root named is the host's own
- * declaration. It carries no credential.
- */
-export function describeCredentialIsolation(
-  adapter: CredentialIsolationCapability,
-): string {
-  const durable =
-    adapter.version === CREDENTIAL_ISOLATION_VERSION_V3
-      ? ", durable credential store " +
-      JSON.stringify(adapter.durableCredentialStore)
-      : ", legacy declaration (version " +
-      adapter.version +
-      ", not an enablement condition)";
-  return (
-    JSON.stringify(adapter.id) +
-    " (version " +
-    adapter.version +
-    ", store root " +
-    JSON.stringify(adapter.credentialStoreRoot) +
-    durable +
-    ")"
-  );
 }
 
 // ── The refusal ─────────────────────────────────────────────────────────────

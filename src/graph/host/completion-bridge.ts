@@ -1,4 +1,5 @@
 import type {
+  HostCompletionFact,
   OutcomeNaturalSettlementResult,
   OutcomeRuntimeRefusal,
 } from "../outcome/runtime.ts";
@@ -7,13 +8,24 @@ import type {
   AcceptedDecision,
   RejectedDecision,
 } from "../outcome/acceptance.ts";
-import type { NaturalCompletionSettlement } from "../outcome/natural-completion.ts";
+import type {
+  NaturalCompletionDelivery,
+  NaturalCompletionSettlement,
+} from "../outcome/natural-completion.ts";
 import type { OutcomeGraphState, OutcomeStop } from "../outcome/graph-state.ts";
 import type { ProgressReport } from "../outcome/progress.ts";
 import type { ReceiptRecord } from "../ledger/types.ts";
 import type { HostAttemptBinding, HostCompletionBindingSink } from "./dispatch-host.ts";
 import { HostCredentialVault } from "./credential-vault.ts";
 import { attemptCacheKeyOf, type HostExecutionIdentity } from "./execution-index.ts";
+import { createLogger } from "../../log/index.ts";
+
+const log = createLogger("graph:host");
+
+/** One caught value's privacy-safe summary (name only, never its message). */
+function errorSummaryOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
 
 // ── The runtime seam ────────────────────────────────────────────────────────
 
@@ -23,30 +35,32 @@ import { attemptCacheKeyOf, type HostExecutionIdentity } from "./execution-index
  * test can drive the bridge without constructing a ledger-backed runtime.
  */
 export interface HostCompletionRuntime {
-  settleNatural(delivery: unknown, now?: number): OutcomeNaturalSettlementResult;
+  settleNatural(delivery: NaturalCompletionDelivery, now?: number): OutcomeNaturalSettlementResult;
   /**
-   * The HOST-COMPLETION channel (P2 items 6/7): settle an attempt from the
-   * host's own durable execution record, WITHOUT the worker's bearer value.
+   * The host-completion channel: settle an attempt from the host's own durable
+   * execution record, WITHOUT the worker's bearer value.
    *
    * OPTIONAL, because the seam is structural: a test double may implement only
-   * the bearer channel, and a runtime built before this channel existed has no
-   * such method. When it is absent the bridge uses the bearer channel and
-   * reports UNBOUND/UNUTHENTICATED honestly rather than assuming a settlement
-   * it cannot perform.
+   * the bearer channel, and a runtime built without this channel has no such
+   * method. When it is absent the bridge uses the bearer channel and reports
+   * UNBOUND/UNUTHENTICATED honestly rather than assuming a settlement it
+   * cannot perform.
    */
-  settleHostCompletion?(delivery: unknown, now?: number): OutcomeNaturalSettlementResult;
+  settleHostCompletion?(delivery: HostCompletionFact, now?: number): OutcomeNaturalSettlementResult;
 }
 
 /**
- * WHERE A COMPLETION'S ATTEMPT BINDING COMES FROM AFTER A RESTART (P2 item 6).
+ * WHERE A COMPLETION'S ATTEMPT BINDING COMES FROM AFTER A RESTART.
  *
  * The bridge's in-process map only holds what THIS process delivered. The
  * durable record of a delivery is the host's execution row — the ONE store's
  * `host_dispatch_executions` table, keyed by the stable effect id derived from
  * the attempt — and this seam is how the bridge reaches it without importing
  * the store. A source answers the binding the host recorded for one attempt, or
- * `undefined` when the host holds no such delivery; it never parses an attempt
- * id and never substitutes the node's current attempt.
+ * `undefined` when the host holds no such delivery; a THROW means the lookup
+ * failed rather than "absent", and {@link HostDispatchCompletionBridge.complete}
+ * reports that distinction instead of claiming no record exists. It never
+ * parses an attempt id and never substitutes the node's current attempt.
  */
 export interface HostCompletionBindingSource {
   resolve(attempt: HostCompletionAttempt): HostAttemptBinding | undefined;
@@ -60,7 +74,7 @@ export interface HostCompletionBindingSource {
 export type HostCompletionExecutionRecord = HostExecutionIdentity;
 
 /**
- * THE HOST'S OWN FACT ABOUT THE EXECUTION IT CREATED (P2 item 7).
+ * THE HOST'S OWN FACT ABOUT THE EXECUTION IT CREATED.
  *
  * A completion observed after a restart cannot be authenticated by a worker
  * bearer the host no longer holds, so it is authenticated by this: the durable
@@ -100,9 +114,8 @@ export interface HostCompletionBridgeOptions {
   readonly clock?: () => number;
   /**
    * The host's DURABLE bindings, consulted when this process holds none for an
-   * attempt. Omitted means the bridge only knows what it delivered itself —
-   * which is exactly the pre-P2 behaviour, and a completion for anything else
-   * is reported UNBOUND.
+   * attempt. Omitted means the bridge only knows what it delivered itself, and
+   * a completion for anything else is reported UNBOUND.
    */
   readonly bindings?: HostCompletionBindingSource;
   /**
@@ -202,9 +215,10 @@ export type HostCompletionReport =
   }
   | {
     /**
-     * No delivery bound this attempt in this host, so there is no node to
-     * settle and no reason to trust a parsed attempt id. Reported with the
-     * reason; nothing was written.
+     * No delivery binding could be resolved for this attempt in this host — it
+     * is absent, or the host's durable binding lookup failed (the reason names
+     * which) — so there is no node to settle and no reason to trust a parsed
+     * attempt id. Reported with the reason; nothing was written.
      */
     readonly kind: "unbound";
     readonly attemptId: string;
@@ -293,7 +307,8 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
 
   /**
    * The binding one attempt was dispatched under, from this process's cache or
-   * from the host's durable record, or `undefined` when neither holds one.
+   * from the host's durable record, or `undefined` when neither holds one (or
+   * the durable read failed; {@link complete} reports that distinction).
    *
    * Exposed so the HOST (not this bridge) can re-enter the invocation
    * attribution the attempt was armed under before it settles: the holder is
@@ -302,20 +317,41 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
    * with no invocation in effect.
    */
   bindingFor(attempt: HostCompletionAttempt): HostAttemptBinding | undefined {
+    const reading = this.bindingReading(attempt);
+    return reading.kind === "found" ? reading.binding : undefined;
+  }
+
+  /**
+   * Resolve one attempt's binding while keeping "absent" and "lookup failed"
+   * apart. A durable source that throws has NOT answered "no such delivery", so
+   * its failure is logged and reported distinctly instead of claiming the host
+   * holds no record.
+   */
+  private bindingReading(attempt: HostCompletionAttempt):
+    | { readonly kind: "found"; readonly binding: HostAttemptBinding }
+    | { readonly kind: "absent" }
+    | { readonly kind: "failed" } {
     const local = this.cachedBindingFor(attempt);
-    if (local !== undefined) return local;
-    // THE DURABLE HALF (P2 item 6). A completion that arrives after the process
+    if (local !== undefined) return { kind: "found", binding: local };
+    // THE DURABLE HALF. A completion that arrives after the process
     // which dispatched the attempt exited has no entry in the map above, so the
     // binding is rebuilt from the host's OWN record of the delivery — read from
     // durable facts by the injected source, never parsed out of the attempt id
-    // and never substituted from the node's current attempt. A source that
-    // throws has not answered: the attempt stays unbound and is reported.
+    // and never substituted from the node's current attempt.
     const durable = this.durableBindings;
-    if (durable === undefined) return undefined;
+    if (durable === undefined) return { kind: "absent" };
     try {
-      return durable.resolve(attempt);
-    } catch {
-      return undefined;
+      const binding = durable.resolve(attempt);
+      return binding === undefined
+        ? { kind: "absent" }
+        : { kind: "found", binding };
+    } catch (error) {
+      log.warn("host completion: reading the durable delivery binding failed", {
+        graphId: attempt.graphId,
+        attemptId: attempt.attemptId,
+        failure: errorSummaryOf(error),
+      });
+      return { kind: "failed" };
     }
   }
 
@@ -336,8 +372,22 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
    * settlement itself is the runtime's own synchronous acceptance transaction.
    */
   async complete(attempt: HostCompletionAttempt): Promise<HostCompletionReport> {
-    const binding = this.bindingFor(attempt);
-    if (binding === undefined) {
+    const bindingReading = this.bindingReading(attempt);
+    if (bindingReading.kind === "failed") {
+      return Object.freeze({
+        kind: "unbound" as const,
+        attemptId: attempt.attemptId,
+        reason:
+          "the host's durable record could not be read while resolving a delivery binding for " +
+          "graph " +
+          JSON.stringify(attempt.graphId) +
+          " attempt " +
+          JSON.stringify(attempt.attemptId) +
+          ", so whether a binding exists is UNKNOWN rather than absent — nothing was written, " +
+          "no node's current attempt is substituted, and the host's store must be checked",
+      });
+    }
+    if (bindingReading.kind === "absent") {
       return Object.freeze({
         kind: "unbound" as const,
         attemptId: attempt.attemptId,
@@ -351,54 +401,55 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
           "node's current attempt is substituted",
       });
     }
+    const binding = bindingReading.binding;
     const runtime = await (typeof this.runtime === "function"
       ? this.runtime()
       : this.runtime);
     try {
-    // THE HOST'S OWN FACT IS TRIED FIRST (P2 items 6/7, §3.3): a completion the
-    // host can authenticate from its durable execution record is settled
-    // WITHOUT the worker's bearer value, which is the only way a completion
-    // observed after a restart — when the shipped vault keeps no credential
-    // value at all — can settle the attempt the host really created.
-    const authentication = this.hostAuthenticationOf(binding, runtime);
-    if (authentication.kind === "host-execution") {
-      const settlement = authentication.settle(
+      // THE HOST'S OWN FACT IS TRIED FIRST: a completion the host can
+      // authenticate from its durable execution record is settled WITHOUT the
+      // worker's bearer value, which is the only way a completion observed
+      // after a restart — when the shipped vault keeps no credential value at
+      // all — can settle the attempt the host really created.
+      const authentication = this.hostAuthenticationOf(binding, runtime);
+      if (authentication.kind === "host-execution") {
+        const settlement = authentication.settle(
+          Object.freeze({
+            nodeId: binding.nodeId,
+            attemptId: binding.attemptId,
+            executionId: authentication.execution.executionId,
+          }),
+          this.clock(),
+        );
+        return this.settledReport(binding, settlement);
+      }
+      const credential = this.credentials.resolve({
+        graphId: binding.graphId,
+        nodeId: binding.nodeId,
+        attemptId: binding.attemptId,
+      });
+      if (credential === undefined) {
+        return Object.freeze({
+          kind: "unauthenticated" as const,
+          attemptId: binding.attemptId,
+          nodeId: binding.nodeId,
+          reason:
+            "the host credential vault holds no credential for this attempt (a memory-only " +
+            "vault loses them across a restart, and a pruned one forgets them) and " +
+            authentication.reason +
+            " — so the completion is NOT settled with a fabricated credential and NOT settled " +
+            "against an execution the host did not confirm",
+        });
+      }
+      const settlement = runtime.settleNatural(
         Object.freeze({
           nodeId: binding.nodeId,
           attemptId: binding.attemptId,
-          executionId: authentication.execution.executionId,
+          credential,
         }),
         this.clock(),
       );
       return this.settledReport(binding, settlement);
-    }
-    const credential = this.credentials.resolve({
-      graphId: binding.graphId,
-      nodeId: binding.nodeId,
-      attemptId: binding.attemptId,
-    });
-    if (credential === undefined) {
-      return Object.freeze({
-        kind: "unauthenticated" as const,
-        attemptId: binding.attemptId,
-        nodeId: binding.nodeId,
-        reason:
-          "the host credential vault holds no credential for this attempt (a memory-only " +
-          "vault loses them across a restart, and a pruned one forgets them) and " +
-          authentication.reason +
-          " — so the completion is NOT settled with a fabricated credential and NOT settled " +
-          "against an execution the host did not confirm",
-      });
-    }
-    const settlement = runtime.settleNatural(
-      Object.freeze({
-        nodeId: binding.nodeId,
-        attemptId: binding.attemptId,
-        credential,
-      }),
-      this.clock(),
-    );
-    return this.settledReport(binding, settlement);
     } finally {
       this.releaseRuntime?.(runtime);
     }
@@ -446,7 +497,7 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
        * reference would silently lose it.
        */
       readonly settle: (
-        fact: unknown,
+        fact: HostCompletionFact,
         now: number,
       ) => OutcomeNaturalSettlementResult;
     }
@@ -497,7 +548,7 @@ export class HostDispatchCompletionBridge implements HostCompletionBindingSink {
     return Object.freeze({
       kind: "host-execution" as const,
       execution,
-      settle: (fact: unknown, now: number) =>
+      settle: (fact: HostCompletionFact, now: number) =>
         settleHostCompletion.call(runtime, fact, now),
     });
   }

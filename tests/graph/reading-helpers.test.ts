@@ -4,7 +4,10 @@ import {
   describeValue,
   freezeDeep,
   hasExactKeys,
+  isFiniteNumber,
+  isIdentifierString,
   isPlainRecord,
+  isPositiveSafeInteger,
   isRecord,
   nonEmptyString,
 } from "../../src/graph/domain/reading.ts";
@@ -31,6 +34,33 @@ describe("shared graph readers", () => {
     expect(isPlainRecord(Object.create(null))).toBe(true);
     expect(hasExactKeys({ a: 1 }, ["a"])).toBe(true);
     expect(hasExactKeys({ a: 1, b: 2 }, ["a"])).toBe(false);
+  });
+
+  it("exposes the shared number and identifier predicates", () => {
+    expect(isFiniteNumber(0)).toBe(true);
+    expect(isFiniteNumber(Number.NaN)).toBe(false);
+    expect(isFiniteNumber(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isPositiveSafeInteger(1)).toBe(true);
+    expect(isPositiveSafeInteger(0)).toBe(false);
+    expect(isPositiveSafeInteger(1.5)).toBe(false);
+    expect(isIdentifierString("id")).toBe(true);
+    expect(isIdentifierString("")).toBe(false);
+    expect(isIdentifierString("a\u0000b")).toBe(false);
+  });
+
+  it("keeps plain-record and exact-key predicates total on hostile proxies", () => {
+    const hostilePrototype = new Proxy({}, {
+      getPrototypeOf(): object {
+        throw new Error("hostile prototype");
+      },
+    });
+    expect(isPlainRecord(hostilePrototype)).toBe(false);
+    const hostileKeys = new Proxy({}, {
+      ownKeys(): string[] {
+        throw new Error("hostile keys");
+      },
+    });
+    expect(hasExactKeys(hostileKeys as Record<string, unknown>, [])).toBe(false);
   });
 
   it("normalizes small readers and freezes shared/cyclic values", () => {

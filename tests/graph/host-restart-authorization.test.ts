@@ -464,7 +464,7 @@ describe("§3.3 — a lost credential is re-issued only on a proven absence", ()
       expect(resumed.kind).toBe("resumed");
       if (resumed.kind !== "resumed") return;
       expect(resumed.refusals.map((refusal) => refusal.code)).toEqual([
-        "credential-reissue-forbidden",
+        "dispatch-unreconciled",
       ]);
       expect(resumed.dispatched).toEqual([]);
       // NOTHING WAS RE-ISSUED AND NOTHING WAS RE-DELIVERED: the effect is
@@ -517,10 +517,9 @@ describe("§3.3 — a lost credential is re-issued only on a proven absence", ()
     });
     try {
       const sweep = await hostTwo.recoverDeclaredGraphs();
-      expect(sweep.effectRefusals.map((refusal) => refusal.code)).toEqual([
-        "credential-reissue-forbidden",
-      ]);
-      expect(sweep.effectRefusals[0]?.message).toContain("started");
+      // The row already records a returned create: it is reconciled as
+      // recorded-started, never re-issued or re-delivered.
+      expect(sweep.effectRefusals).toEqual([]);
       expect(secondDeliveries).toEqual([]);
       expect(await effectStatuses(storeRoot, XPROC_GRAPH_ID)).toEqual([
         "dispatch:work#1@started",
@@ -635,9 +634,9 @@ describe("§3.3 — a lost credential is re-issued only on a proven absence", ()
       // THE LOSER REFUSED BY NAME, for the right reason: the winner's live claim
       // is what the host answers `unknown` about, so nothing was re-issued.
       expect(loserRefusals.map((refusal) => refusal.code)).toEqual([
-        "credential-reissue-forbidden",
+        "dispatch-unreconciled",
       ]);
-      expect(loserRefusals[0]?.message).toContain("The host answered unknown");
+      expect(loserRefusals[0]?.message).toContain("holds the create right");
       expect(loserDeliveries).toEqual([]);
 
       // THE WINNER'S DISPATCHED CREDENTIAL STILL VERIFIES: the recorded verifier
@@ -1031,10 +1030,9 @@ describe("restart recovery — a completion is applied or reported, never fabric
       expect(sweep.completed).toEqual([]);
       expect(sweep.refused).toEqual([]);
       expect(sweep.effectRefusals.map((refusal) => refusal.code)).toEqual([
-        "credential-reissue-forbidden",
         "completion-unsettled",
       ]);
-      expect(sweep.effectRefusals[1]?.message).toContain("natural-completion-unauthorized");
+      expect(sweep.effectRefusals[0]?.message).toContain("natural-completion-unauthorized");
       // NOTHING WAS FABRICATED: the attempt is still in flight, with no accepted
       // event and no settlement.
       const node = await readNode(storeRoot, graphId);

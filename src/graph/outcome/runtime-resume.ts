@@ -40,43 +40,73 @@ export function missingStateAfterStartRefusal(graphId: string): OutcomeRuntimeRe
   };
 }
 
-export function startedResumeReport(input: {
-  state: OutcomeGraphState;
-  dispatched: readonly OutcomeDispatchRequest[];
-  effects: readonly PendingEffectRecord[];
-  armed: readonly OutcomeArmedNode[];
-  refusals: readonly OutcomeRuntimeRefusal[];
-}): OutcomeResumeResult {
+/**
+ * Every report array is a FROZEN COPY: report values are immutable to their
+ * consumer and a builder never freezes or mutates a caller-owned array.
+ */
+function frozenCopy<T>(items: readonly T[]): readonly T[] {
+  const copy: T[] = [...items];
+  // Preserve any non-index own properties of the source array (e.g. an
+  // inventory value that also carries a discriminant field) without freezing
+  // the caller-owned array itself.
+  for (const key of Object.keys(items)) {
+    if (/^(?:0|[1-9]\d*)$/.test(key)) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(items, key);
+    if (descriptor !== undefined) Object.defineProperty(copy, key, descriptor);
+  }
+  return Object.freeze(copy);
+}
+
+function frozenEmpty<T>(): readonly T[] {
+  return Object.freeze([]);
+}
+
+export interface StartedResumeReportInput {
+  readonly state: OutcomeGraphState;
+  readonly dispatched: readonly OutcomeDispatchRequest[];
+  readonly effects: readonly PendingEffectRecord[];
+  readonly armed: readonly OutcomeArmedNode[];
+  readonly refusals: readonly OutcomeRuntimeRefusal[];
+}
+
+export function startedResumeReport(
+  input: StartedResumeReportInput,
+): OutcomeResumeResult {
   return {
     kind: "started",
     state: input.state,
-    dispatched: input.dispatched,
+    dispatched: frozenCopy(input.dispatched),
     // A first execution resolved no crash window: every launch it made is
     // reported in `dispatched`, and the effects it just wrote are the same
     // launches.
-    reconciled: Object.freeze([]),
+    reconciled: frozenEmpty(),
     // Nothing to diverge from either: a first execution has no earlier
     // local record and no host fact about one.
-    divergences: Object.freeze([]),
-    armed: input.armed,
-    unsettledEffects: input.effects,
-    refusals: input.refusals,
+    divergences: frozenEmpty(),
+    armed: frozenCopy(input.armed),
+    unsettledEffects: frozenCopy(input.effects),
+    refusals: frozenCopy(input.refusals),
   };
 }
 
+export interface ControlledResumeReportInput {
+  readonly state: OutcomeGraphState;
+  readonly control: RunControlRecord;
+  readonly effects: readonly PendingEffectRecord[];
+}
+
 export function controlledResumeReport(
-  state: OutcomeGraphState,
-  control: RunControlRecord,
-  effects: readonly PendingEffectRecord[],
+  input: ControlledResumeReportInput,
 ): OutcomeResumeResult {
+  const { state, control } = input;
   return {
     kind: "resumed",
     state,
-    dispatched: Object.freeze([]),
-    reconciled: Object.freeze([]),
-    divergences: Object.freeze([]),
-    armed: Object.freeze([]),
-    unsettledEffects: effects,
+    dispatched: frozenEmpty(),
+    reconciled: frozenEmpty(),
+    divergences: frozenEmpty(),
+    armed: frozenEmpty(),
+    unsettledEffects: frozenCopy(input.effects),
     refusals: Object.freeze([
       ...controlledInFlightRefusals(state, control),
       ...(state.stop === undefined ? [] : stoppedInFlightRefusals(state)),
@@ -86,43 +116,52 @@ export function controlledResumeReport(
   };
 }
 
+export interface StoppedResumeReportInput {
+  readonly state: OutcomeGraphState;
+  readonly effects: readonly PendingEffectRecord[];
+}
+
 export function stoppedResumeReport(
-  state: OutcomeGraphState,
-  effects: readonly PendingEffectRecord[],
+  input: StoppedResumeReportInput,
 ): OutcomeResumeResult {
+  const { state } = input;
   return {
     kind: "resumed",
     state,
-    dispatched: Object.freeze([]),
+    dispatched: frozenEmpty(),
     // A stopped run reconciles nothing: resolving an effect could only
     // report a launch or a question, and no launch is permitted here — so
     // it asks the host nothing and reports no divergence either.
-    reconciled: Object.freeze([]),
-    divergences: Object.freeze([]),
-    armed: Object.freeze([]),
-    unsettledEffects: effects,
-    refusals: stoppedInFlightRefusals(state),
+    reconciled: frozenEmpty(),
+    divergences: frozenEmpty(),
+    armed: frozenEmpty(),
+    unsettledEffects: frozenCopy(input.effects),
+    refusals: frozenCopy(stoppedInFlightRefusals(state)),
     stop: state.stop,
   };
 }
 
-export function reconciledResumeReport(input: {
-  state: OutcomeGraphState;
-  launched: readonly OutcomeDispatchRequest[];
-  reconciled: readonly OutcomeReconciledEffect[];
-  divergences: readonly OutcomeEffectDivergence[];
-  effects: readonly PendingEffectRecord[];
-  armed: readonly OutcomeArmedNode[];
-  refusals: readonly OutcomeRuntimeRefusal[];
-}): OutcomeResumeResult {
+export interface ReconciledResumeReportInput {
+  readonly state: OutcomeGraphState;
+  readonly launched: readonly OutcomeDispatchRequest[];
+  readonly reconciled: readonly OutcomeReconciledEffect[];
+  readonly divergences: readonly OutcomeEffectDivergence[];
+  readonly effects: readonly PendingEffectRecord[];
+  readonly armed: readonly OutcomeArmedNode[];
+  readonly refusals: readonly OutcomeRuntimeRefusal[];
+}
+
+export function reconciledResumeReport(
+  input: ReconciledResumeReportInput,
+): OutcomeResumeResult {
   return {
     kind: "resumed",
     state: input.state,
-    dispatched: Object.freeze(input.launched),
-    reconciled: input.reconciled,
-    divergences: input.divergences,
-    armed: input.armed,
-    unsettledEffects: input.effects,
-    refusals: Object.freeze([...input.refusals]),
+    dispatched: frozenCopy(input.launched),
+    reconciled: frozenCopy(input.reconciled),
+    divergences: frozenCopy(input.divergences),
+    armed: frozenCopy(input.armed),
+    unsettledEffects: frozenCopy(input.effects),
+    refusals: frozenCopy(input.refusals),
   };
 }

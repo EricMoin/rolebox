@@ -36,7 +36,7 @@ import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3
 import { ZERO_BUDGET_USAGE, type BudgetReport } from "../../src/graph/domain/budget.ts";
 import type { ControlDecisionRecord, RunControlRecord } from "../../src/graph/ledger/types.ts";
 import type { GraphNodeView, GraphQueryResult, GraphView } from "../../src/graph/query/graph-query.ts";
-import { renderGraphQuery, type GraphStatusArgs } from "../../src/graph/query/render.ts";
+import { graphSnapshot, renderGraphQuery, type GraphStatusArgs } from "../../src/graph/query/render.ts";
 
 const GRAPH_ID = "render.chain";
 const PLAN_REVISION = "plan-revision.render.chain";
@@ -304,5 +304,44 @@ describe("renderGraphQuery — the compact render of a stopped attempt", () => {
     // in `STOPPING_CONTROL_COMMANDS` is what keeps a pause out. RED WHEN THE
     // ATTEMPT-IDENTITY CONJUNCT IS DROPPED: matching on the node alone renders
     // the superseded `work#1` stop on top of the live `work#2` attempt.
+  });
+});
+
+describe("renderGraphQuery — explicit target and limit boundaries", () => {
+  const boundaryView = () => graphView({
+    nodes: [nodeView("work", "dispatched", "work#1"), nodeView("review", "pending")],
+  });
+
+  it("defines limit 0 as selecting no nodes and keeps positive limits", () => {
+    const empty = JSON.parse(render(boundaryView(), { format: "json", limit: 0 })) as {
+      nodes: unknown[];
+    };
+    expect(empty.nodes).toEqual([]);
+    const one = JSON.parse(render(boundaryView(), { format: "json", limit: 1 })) as {
+      nodes: Array<{ node_id: string }>;
+    };
+    expect(one.nodes.map((node) => node.node_id)).toEqual(["work"]);
+  });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "refuses invalid limit %s instead of silently ignoring it",
+    (limit) => {
+      expect(() => render(boundaryView(), { format: "json", limit })).toThrow(/Invalid limit/);
+    },
+  );
+
+  it.each([
+    ["graph_id", { graph_id: "" }],
+    ["run_id", { run_id: "" }],
+    ["node_id", { node_id: "" }],
+    ["loop_id", { loop_id: "" }],
+  ] as const)("refuses an empty %s instead of treating it as absent", (name, args) => {
+    expect(() => render(boundaryView(), args)).toThrow(new RegExp(`Invalid ${name}`));
+  });
+
+  it("validates direct graphSnapshot calls with the same boundary rules", () => {
+    expect(() => graphSnapshot(boundaryView(), { limit: -1 })).toThrow(/Invalid limit/);
+    expect(() => graphSnapshot(boundaryView(), { node_id: "" })).toThrow(/Invalid node_id/);
+    expect(graphSnapshot(boundaryView(), { limit: 0 }).nodes).toEqual([]);
   });
 });

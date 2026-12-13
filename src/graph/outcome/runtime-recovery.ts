@@ -1,6 +1,5 @@
 /**
- * THE DISPATCH AND CREDENTIAL-RECOVERY COLLABORATOR of the outcome run path
- * (D8, plan §3.3).
+ * THE DISPATCH AND CREDENTIAL-RECOVERY COLLABORATOR of the outcome run path.
  *
  * WHY IT EXISTS. Three jobs share ONE subject — an attempt whose execution may
  * or may not exist yet: launching the dispatches a transaction just committed,
@@ -59,16 +58,14 @@ import type {
 } from "./runtime-contract.ts";
 import {
   ledgerReadRefusal,
-  refusalForStoppingDecision,
-  runControl,
   stateRefusal,
-  stoppingDecisionOf,
 } from "./runtime-refusals.ts";
 import {
-  dispatchedNodeOf,
-  readDispatchRequest,
-  stateNodeOf,
-} from "./runtime-readings.ts";
+  reconcileDispatchEffects,
+  type ReconcileReissueInput,
+  type ReconcileResult,
+  type StoredCredentialReading,
+} from "./runtime-recovery-reconcile.ts";
 
 /** What the collaborator is given: the run path's identities and its three seams. */
 export interface OutcomeDispatchRecoveryContext {
@@ -77,12 +74,12 @@ export interface OutcomeDispatchRecoveryContext {
   readonly plan: CompiledPlan;
   readonly ledger: AcceptanceLedger;
   /**
-   * The host's dispatch adapter (D8). Absent means this runtime holds no seam an
+   * The host's dispatch adapter. Absent means this runtime holds no seam an
    * execution could travel through, which {@link dispatchCapabilityRefusal}
    * refuses by name before anything is read or written.
    */
   readonly dispatch: NormalizedOutcomeDispatch | undefined;
-  /** The host's create-right fence (plan §3.3); absent means no re-issue. */
+  /** The host's create-right fence; absent means no re-issue. */
   readonly reissueFence: AttemptCredentialReissueFence | undefined;
   /** The host store the credential of a recovered attempt is resolved from. */
   readonly credentialStore: CredentialIsolationStore | undefined;
@@ -125,7 +122,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /**
-   * Check that this runtime holds a dispatch adapter at all (D8).
+   * Check that this runtime holds a dispatch adapter at all.
    *
    * A no-op dispatcher is not a neutral stand-in: the effect ledger would
    * record an execution that nobody started and the worker would never receive
@@ -137,7 +134,11 @@ export class OutcomeDispatchRecovery {
    * case never reaches this guard.
    */
   dispatchCapabilityRefusal(): OutcomeRuntimeRefusal | undefined {
-    if (this.dispatch !== undefined) return undefined;
+    return this.dispatch === undefined ? this.dispatchUnavailableRefusal() : undefined;
+  }
+
+  /** The refusal for a runtime constructed without a dispatch adapter. */
+  private dispatchUnavailableRefusal(): OutcomeRuntimeRefusal {
     return {
       code: "dispatch-unavailable",
       message:
@@ -150,7 +151,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /**
-   * Execute the dispatch effects a transaction THIS CALL committed (D8).
+   * Execute the dispatch effects a transaction THIS CALL committed.
    *
    * THE ORDER IS UNCHANGED: the host is called in order and the first throw
    * stops the loop, so requests after it stay unlaunched exactly as before —
@@ -196,12 +197,12 @@ export class OutcomeDispatchRecovery {
    * The request travels with the stable effect key, so a host that dedupes on
    * it satisfies the contract's idempotency rule without re-deriving the id.
    */
-  createExecution(request: OutcomeDispatchRequest): void {
+  private createExecution(request: OutcomeDispatchRequest): void {
     const host = this.dispatch;
     if (host === undefined) {
       // Unreachable behind {@link dispatchCapabilityRefusal}; kept total so a
       // caller that bypasses the typed option gets the refusal, not a crash.
-      throw new Error(this.dispatchCapabilityRefusal()?.message ?? "");
+      throw new Error(this.dispatchUnavailableRefusal().message);
     }
     host.create(request, dispatchEffectKeyOf(this.graphId, request.attemptId));
   }
@@ -215,7 +216,7 @@ export class OutcomeDispatchRecovery {
    * terminal row would have to be rewound — both are state/ledger disagreements
    * about an execution the host may already have, so neither is swallowed.
    */
-  markDispatchStarted(
+  private markDispatchStarted(
     attemptId: string,
   ): OutcomeRuntimeRefusal | undefined {
     const effectId = dispatchEffectIdOf(attemptId);
@@ -248,7 +249,7 @@ export class OutcomeDispatchRecovery {
    * credential-free. When nothing was replaced the original message is used
    * verbatim — sanitizing is visible, never silent.
    */
-  credentialSafeDispatchError(
+  private credentialSafeDispatchError(
     error: unknown,
     requests: readonly OutcomeDispatchRequest[],
   ): Error {
@@ -269,12 +270,15 @@ export class OutcomeDispatchRecovery {
   }
 
   /** Every given credential value in `text`, replaced by one fixed marker. */
-  withoutCredentials(
+  private withoutCredentials(
     text: string,
     credentials: readonly string[],
   ): string {
     let out = text;
-    for (const credential of credentials) {
+    // Longest first: replacing a credential that is a PREFIX/SUBSTRING of another
+    // first would split the longer value and leave its tail unredacted.
+    const ordered = [...credentials].sort((left, right) => right.length - left.length);
+    for (const credential of ordered) {
       if (credential.length === 0 || !out.includes(credential)) continue;
       out = out.split(credential).join("[redacted attempt credential]");
     }
@@ -282,7 +286,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /**
-   * Resolve the unsettled dispatch effects the STATE corroborates (D8 resume).
+   * Resolve the unsettled dispatch effects the STATE corroborates (resume).
    *
    * EVERY EFFECT GOES THROUGH THE SAME DECISION — ask the host, then act on its
    * answer — so a restart cannot resolve one crash window two different ways:
@@ -310,353 +314,36 @@ export class OutcomeDispatchRecovery {
    * The STATE is the authority on the arm set — an effect the state does not
    * corroborate (wrong node, wrong attempt, node not dispatched) is never
    * launched and is reported as a refusal; it stays unsettled.
+   *
+   * Delegates to the named per-effect strategies in
+   * `runtime-recovery-reconcile.ts`, which preserve the one decision per effect
+   * and its exact state-transition / credential / refusal ordering.
    */
-  reconcile(
-    state: OutcomeGraphState,
-    /**
-     * The instant this recovery runs at. It timestamps the one write recovery
-     * performs — a §3.3 credential re-issue — so the state that records the new
-     * verifier carries the same explicit time the caller supplied everywhere
-     * else, never a clock read inside a transaction.
-     */
-    at: number,
-  ):
-    | {
-      readonly launched: readonly OutcomeDispatchRequest[];
-      readonly reconciled: readonly OutcomeReconciledEffect[];
-      readonly divergences: readonly OutcomeEffectDivergence[];
-      readonly refusals: readonly OutcomeRuntimeRefusal[];
-      /**
-       * Whether this pass REWROTE the persisted state by re-issuing a lost
-       * attempt credential (§3.3). The caller re-reads the state it reports
-       * when it did, so the reported state is the one that is stored.
-       */
-      readonly reissued: boolean;
-    }
-    | { readonly refusal: OutcomeRuntimeRefusal } {
-    let effects: readonly PendingEffectRecord[];
-    try {
-      effects = this.ledger.pendingEffects(this.graphId);
-    } catch (error) {
-      return { refusal: ledgerReadRefusal(this.graphId, error) };
-    }
-    const host = this.dispatch;
-    if (host === undefined) {
-      // Unreachable behind {@link dispatchCapabilityRefusal}; kept total so an
-      // untyped caller gets the refusal rather than a crash.
-      const unavailable = this.dispatchCapabilityRefusal();
-      return {
-        refusal:
-          unavailable ?? {
-            code: "dispatch-unavailable",
-            message:
-              "outcome-runtime: no dispatch adapter is installed for graph " +
-              JSON.stringify(this.graphId),
-          },
-      };
-    }
-    const launched: OutcomeDispatchRequest[] = [];
-    const reconciled: OutcomeReconciledEffect[] = [];
-    const divergences: OutcomeEffectDivergence[] = [];
-    const refusals: OutcomeRuntimeRefusal[] = [];
-    let reissued = false;
-    for (const effect of effects) {
-      if (effect.kind !== "dispatch") continue;
-      const reading = readDispatchRequest(effect.payload, {
-        graphId: this.graphId,
-        planRevision: this.planRevision,
-      });
-      if (reading.kind === "malformed") {
-        refusals.push({
-          code: "malformed-effect",
-          path: "$.payload",
-          message: reading.message,
-        });
-        continue;
-      }
-      const target = reading.target;
-      const armed = dispatchedNodeOf(state, target.nodeId);
-      if (armed === undefined || armed.attemptId !== target.attemptId) {
-        // A SETTLED ATTEMPT IS A COMPLETE DISPATCH. The state records the node
-        // settled on exactly this attempt, so its execution demonstrably ran
-        // (a settlement is only possible with the credential the create handed
-        // out) and the row is closed instead of reported as a disagreement.
-        const recorded = stateNodeOf(state, target.nodeId);
-        if (
-          recorded !== undefined &&
-          recorded.status === "settled" &&
-          recorded.attemptId === target.attemptId
-        ) {
-          this.ledger.markEffectDone(this.graphId, effect.effectId);
-          reconciled.push(
-            this.reconciledEffectOf(effect.effectId, target.attemptId, "attempt-settled"),
-          );
-          continue;
-        }
-        refusals.push({
-          code: "state-ledger-disagreement",
-          path: "$.attemptId",
-          message:
-            "outcome-runtime: dispatch effect " +
-            JSON.stringify(effect.effectId) +
-            " names node " +
-            JSON.stringify(target.nodeId) +
-            " on attempt " +
-            JSON.stringify(target.attemptId) +
-            ", but the persisted state does not record that attempt as in flight — " +
-            "the effect was not launched and stays unsettled",
-        });
-        continue;
-      }
-      const node = this.compiledNodeOf(target.nodeId);
-      if (target.agent !== node?.agent) {
-        refusals.push({
-          code: "malformed-effect",
-          path: "$.payload.agent",
-          message: "The dispatch effect's worker role does not match the compiled node.",
-        });
-        continue;
-      }
-      // THE INPUT VIEW IS DELIVERED FROM THE PERSISTED STATE, NEVER RE-DERIVED
-      // (D6). The binding was decided in the transaction that armed this attempt
-      // and the state carries it verbatim, so a restarted process hands the
-      // worker exactly what the arming process resolved — a loop round, a retry
-      // or a re-execution that moved a producing node to a newer attempt cannot
-      // rebind a consumer that is already in flight.
-      //
-      // AN ATTEMPT WITH NO BOUND VIEW FOR A NODE THAT DECLARES INPUTS IS NEVER
-      // LAUNCHED (D6): it was armed by a body version that did not bind one, and
-      // starting it would give the worker a hole where its input should be. The
-      // refusal is reported here, before the credential is re-issued, so nothing
-      // is prepared for an execution that must not exist.
-      const declaredInputs = node.inputs ?? [];
-      if (armed.inputs === undefined && declaredInputs.length > 0) {
-        refusals.push({
-          code: "dispatch-input-unbound",
-          path: "$.attemptId",
-          message:
-            "outcome-runtime: dispatch effect " +
-            JSON.stringify(effect.effectId) +
-            " targets node " +
-            JSON.stringify(target.nodeId) +
-            " on attempt " +
-            JSON.stringify(target.attemptId) +
-            ", which DECLARES " +
-            String(declaredInputs.length) +
-            " input(s), but the persisted state entry for that attempt records no bound " +
-            "input view — it was armed before this build bound inputs to the attempt, so " +
-            "it is NOT launched with a hole where its input should be: the effect stays " +
-            "unsettled and this node must be armed again under this build (a trusted " +
-            "retry or a re-execution mints an attempt that carries the binding)",
-        });
-        continue;
-      }
-      // THE STATE ENTRY IS THE AUTHORITY for the delivered view: it is the record
-      // the reader verifies and the one this decision has just been made
-      // against. An entry armed by this build always carries a list — empty when
-      // the node declares none.
-      const boundInputs: readonly ResolvedInput[] = armed.inputs ?? Object.freeze([]);
-      // THE BINDING IS READ FROM THE PERSISTED STATE, AND THE CREDENTIAL FROM
-      // THE HOST'S STORE. The payload is credential-free on purpose and the
-      // state records only the DIGEST, so the credential a recovered worker
-      // receives is resolved from the capability that adopted it at mint time.
-      // An attempt whose entry carries no digest (a body version that persisted
-      // the credential itself, or none at all) and one whose credential the host
-      // store can no longer produce are BOTH refused rather than launched
-      // without a credential or granted a fresh one for a new execution.
-      if (armed.attemptCredentialDigest === undefined) {
-        refusals.push({
-          code: "credential-missing",
-          path: "$.attemptCredentialDigest",
-          message:
-            "outcome-runtime: dispatch effect " +
-            JSON.stringify(effect.effectId) +
-            " targets node " +
-            JSON.stringify(target.nodeId) +
-            " on attempt " +
-            JSON.stringify(target.attemptId) +
-            ", but the persisted state entry for that attempt carries no attempt-credential " +
-            "digest — a body version before this one persisted the credential itself and is " +
-            "never re-delivered by this build, so the effect stays unsettled",
-        });
-        continue;
-      }
-      const key = dispatchEffectKeyOf(this.graphId, target.attemptId);
-      // THE HOST'S OWN ANSWER IS READ BEFORE THE CREDENTIAL IS, because §3.3
-      // makes it the CONDITION of re-issuing one: only a host that proves no
-      // execution exists may have a lost credential replaced.
-      const lookup = this.lookupExecution(key);
-      const resolvedCredential = this.resolveStoredCredential(
-        target.nodeId,
-        target.attemptId,
-      );
-      let credential: string;
-      if (resolvedCredential.kind === "resolved") {
-        credential = resolvedCredential.credential;
-      } else {
-        const reissuedCredential = this.reissueLostCredential({
-          effect,
-          target,
-          lookup,
-          at,
-          reason: resolvedCredential.reason,
-          // The verifier recovery OBSERVED for this attempt. The re-issue
-          // replaces exactly this generation and refuses if the recorded one
-          // has already moved, so it can never overwrite a newer verifier.
-          observedDigest: armed.attemptCredentialDigest,
-        });
-        if ("refusal" in reissuedCredential) {
-          refusals.push(reissuedCredential.refusal);
-          continue;
-        }
-        credential = reissuedCredential.credential;
-        reissued = true;
-      }
-
-      if (effect.status === "started") {
-        // THE ROW SAYS A CREATE RETURNED. Nothing is re-created either way; a
-        // host that contradicts the record turns into a report, not a launch.
-        if (lookup.kind === "absent") {
-          refusals.push({
-            code: "dispatch-unreconciled",
-            path: "$.effectId",
-            message:
-              "outcome-runtime: dispatch effect " +
-              JSON.stringify(effect.effectId) +
-              " is recorded as started, but the host reports no execution for it — the " +
-              "stored fact and the host fact disagree, so the effect is left exactly as it " +
-              "is and reported for reconciliation rather than started a second time",
-          });
-          // THE DIVERGENCE IS ITS OWN REPORT (D9). The refusal above says what was
-          // NOT done; this record names the disagreement itself (local record
-          // ahead of the host), so a caller reading only divergences still sees
-          // the contradiction instead of inferring it from a refusal code.
-          divergences.push(
-            this.divergenceOf(effect.effectId, target.attemptId, "started", "absent"),
-          );
-          continue;
-        }
-        reconciled.push(this.reconciledEffectOf(effect.effectId, target.attemptId, "recorded-started"));
-        continue;
-      }
-
-      if (lookup.kind === "unknown") {
-        refusals.push({
-          code: "dispatch-unreconciled",
-          path: "$.effectId",
-          message:
-            "outcome-runtime: dispatch effect " +
-            JSON.stringify(effect.effectId) +
-            " (attempt " +
-            JSON.stringify(target.attemptId) +
-            ") was committed but its execution cannot be established: " +
-            // The reason is host text and this refusal is a REPORT, so it is
-            // sanitized against the attempt's own credential like every other
-            // dispatch-failure report.
-            this.withoutCredentials(lookup.reason, [credential]) +
-            " — it was NOT launched and is reported as unsettled work for the host to " +
-            "reconcile; a blind retry could run the attempt twice, and reporting success " +
-            "would hide an attempt that never started",
-        });
-        continue;
-      }
-
-      if (lookup.kind === "created") {
-        const marked = this.markDispatchStarted(target.attemptId);
-        if (marked !== undefined) {
-          refusals.push(marked);
-          continue;
-        }
-        reconciled.push(this.reconciledEffectOf(effect.effectId, target.attemptId, "host-reported-created"));
-        // AND THE DISAGREEMENT THAT WAS RECONCILED IS REPORTED AS ONE (D9): the
-        // local row said `pending` while the host already had the execution, so
-        // the row is marked and NEVER re-created. Reporting it here — rather than
-        // only as a positive reconciliation — is what makes "the host was ahead"
-        // observable instead of inferred.
-        divergences.push(
-          this.divergenceOf(effect.effectId, target.attemptId, "pending", "created"),
-        );
-        continue;
-      }
-
-      // A STOPPED ATTEMPT IS NEVER (RE-)LAUNCHED (P3 item 1). An attempt-scoped
-      // stop leaves the RUN executing on purpose, so this recovery is reached
-      // for a stopped attempt's unsettled effect — and a substrate whose query
-      // proves ABSENCE would otherwise CREATE the execution again: an execution
-      // for an attempt every acceptance refuses, which no decision could ever
-      // settle and which the platform would run for nothing. The same
-      // classification that guards acceptance
-      // (`STOPPING_CONTROL_COMMANDS`) guards the launch, the effect stays
-      // unsettled and VISIBLE, and the attempt is carried forward only by a
-      // node-scoped `retry` (which mints a successor attempt with its own
-      // effect). The refusal is classified against the run fact as it stands
-      // NOW, exactly like the acceptance path (`refusalForStoppingDecision`):
-      // the resume that reached this sweep read the run fact earlier, so a
-      // run-wide command that claimed the run since then must not be reported
-      // as an attempt-scoped stop of a live run.
-      const stopping = stoppingDecisionOf(this.ledger, this.graphId, target.attemptId);
-      if (stopping !== undefined) {
-        refusals.push(
-          refusalForStoppingDecision(
-            this.graphId,
-            stopping,
-            runControl(this.ledger, this.graphId),
-          ),
-        );
-        continue;
-      }
-
-      // ABSENT: the host confirms no execution exists, so this is the
-      // commit-then-crash window and the create is the FIRST attempt, not a
-      // retry. The row is marked started only after the create returned.
-      try {
-        this.createExecution(
-          this.dispatchRequestOf(
-            target.nodeId,
-            target.attemptId,
-            target.agent,
-            target.prompt,
-            boundInputs,
-            credential,
-          ),
-        );
-      } catch (error) {
-        refusals.push({
-          code: "dispatch-failed",
-          path: "$.effectId",
-          message:
-            "outcome-runtime: the host threw while creating effect " +
-            JSON.stringify(effect.effectId) +
-            " (" +
-            this.withoutCredentials(errorText(error), [credential]) +
-            ") — the effect stays unsettled and is NOT reported as started; the next " +
-            "recovery asks the host again before anything is created",
-        });
-        continue;
-      }
-      const marked = this.markDispatchStarted(target.attemptId);
-      if (marked !== undefined) {
-        refusals.push(marked);
-        continue;
-      }
-      launched.push(
-        this.dispatchRequestOf(
-          target.nodeId,
-          target.attemptId,
-          target.agent,
-          target.prompt,
-          boundInputs,
-          credential,
-        ),
-      );
-    }
-    return {
-      launched: Object.freeze(launched),
-      reconciled: Object.freeze(reconciled),
-      divergences: Object.freeze(divergences),
-      refusals: Object.freeze(refusals),
-      reissued,
-    };
+  reconcile(state: OutcomeGraphState, at: number): ReconcileResult {
+    return reconcileDispatchEffects({
+      graphId: this.graphId,
+      planRevision: this.planRevision,
+      ledger: this.ledger,
+      dispatch: this.dispatch,
+      collaborators: {
+        dispatchUnavailableRefusal: () => this.dispatchUnavailableRefusal(),
+        createExecution: (request) => this.createExecution(request),
+        markDispatchStarted: (attemptId) => this.markDispatchStarted(attemptId),
+        withoutCredentials: (text, credentials) =>
+          this.withoutCredentials(text, credentials),
+        lookupExecution: (key) => this.lookupExecution(key),
+        resolveStoredCredential: (nodeId, attemptId) =>
+          this.resolveStoredCredential(nodeId, attemptId),
+        reissueLostCredential: (input) => this.reissueLostCredential(input),
+        reconciledEffectOf: (effectId, attemptId, reason) =>
+          this.reconciledEffectOf(effectId, attemptId, reason),
+        divergenceOf: (effectId, attemptId, local, host) =>
+          this.divergenceOf(effectId, attemptId, local, host),
+        compiledNodeOf: (nodeId) => this.compiledNodeOf(nodeId),
+        dispatchRequestOf: (nodeId, attemptId, agent, prompt, inputs, credential) =>
+          this.dispatchRequestOf(nodeId, attemptId, agent, prompt, inputs, credential),
+      },
+    }, state, at);
   }
 
   /**
@@ -665,7 +352,7 @@ export class OutcomeDispatchRecovery {
    * host was ahead and the row was marked without a create, and
    * `reported-unreconciled` when the record was ahead and nothing was changed.
    */
-  divergenceOf(
+  private divergenceOf(
     effectId: string,
     attemptId: string,
     local: "pending" | "started",
@@ -701,12 +388,10 @@ export class OutcomeDispatchRecovery {
    * nor an answered value is ever copied into a report (both are exactly where a
    * credential could surface).
    */
-  resolveStoredCredential(
+  private resolveStoredCredential(
     nodeId: string,
     attemptId: string,
-  ):
-    | { readonly kind: "resolved"; readonly credential: string }
-    | { readonly kind: "unavailable"; readonly reason: string } {
+  ): StoredCredentialReading {
     const store = this.credentialStore;
     if (store === undefined) {
       return Object.freeze({
@@ -742,7 +427,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /**
-   * ONE SPELLING OF THE CREDENTIAL-REISSUE REFUSAL (plan §3.3): every branch of
+   * ONE SPELLING OF THE CREDENTIAL-REISSUE REFUSAL: every branch of
    * the policy below refuses for a different reason, but each one names the SAME
    * three things — the effect, its node and its attempt — and the branch's own
    * sentence is all that differs.
@@ -768,20 +453,11 @@ export class OutcomeDispatchRecovery {
   }
 
   /**
-   * THE RESTART AUTHORIZATION POLICY (plan §3.3, P2 item 8).
+   * THE RESTART AUTHORIZATION POLICY.
  */
-  reissueLostCredential(input: {
-    readonly effect: PendingEffectRecord;
-    readonly target: OutcomeDispatchTarget;
-    readonly lookup: OutcomeExecutionLookup;
-    readonly at: number;
-    readonly reason: string;
-    /**
-     * The verifier recovery observed for this attempt. The replacement is
-     * conditional on the recorded one still being this value.
-     */
-    readonly observedDigest: string;
-  }): { readonly credential: string } | { readonly refusal: OutcomeRuntimeRefusal } {
+  private reissueLostCredential(
+    input: ReconcileReissueInput,
+  ): { readonly credential: string } | { readonly refusal: OutcomeRuntimeRefusal } {
     const effect = input.effect;
     const target = input.target;
     if (effect.status !== "pending") {
@@ -802,12 +478,11 @@ export class OutcomeDispatchRecovery {
           "), and re-issuing one is permitted ONLY after the host proves no execution " +
           "exists. The host answered " +
           input.lookup.kind +
-          (input.lookup.kind === "unknown" ? " (" + input.lookup.reason + ")" : "") +
           " — so the attempt is NOT re-issued and NOT re-delivered: a blind retry could run " +
           "it twice, and the block is reported rather than resolved by guessing"),
       };
     }
-    // THE RE-ISSUE TAKES THE CREATE RIGHT BEFORE IT MINTS ANYTHING (plan §3.3).
+    // THE RE-ISSUE TAKES THE CREATE RIGHT BEFORE IT MINTS ANYTHING.
     // The claim is the SAME conditional right the host's create takes, so while
     // this process holds it, a second recoverer is told `held` (or, through the
     // registry lookup, `unknown`) and cannot replace the verifier this process
@@ -840,20 +515,38 @@ export class OutcomeDispatchRecovery {
       }
       claim = reading;
     } catch (error) {
+      const summary = error instanceof Error ? error.name : typeof error;
       return {
         refusal: this.reissueForbidden(effect, target, "$.effectId", ", its credential is gone (" +
           input.reason +
           "), and the host's create-right fence could not be read (" +
-          errorText(error) +
-          ") — nothing was re-issued and the effect stays unsettled"),
+          summary +
+          ") — nothing was re-issued and the effect stays unsettled (the fence's own " +
+          "failure text is not quoted: a thrown host error is not a report channel)"),
       };
     }
-    const replaced = this.replaceAttemptCredential(
-      target.nodeId,
-      target.attemptId,
-      input.at,
-      input.observedDigest,
-    );
+    let replaced: { readonly credential: string } | { readonly refusal: OutcomeRuntimeRefusal };
+    try {
+      replaced = this.replaceAttemptCredential(
+        target.nodeId,
+        target.attemptId,
+        input.at,
+        input.observedDigest,
+      );
+    } catch (error) {
+      // The claim was taken and the re-issue threw (nothing was handed to the
+      // platform), so give it back before letting the failure surface.
+      try {
+        fence.abandon(
+          key,
+          claim.ownerId,
+          "the credential re-issue failed before any create was attempted",
+        );
+      } catch {
+        // The original failure is the answer; the claim lapses with its lease.
+      }
+      throw error;
+    }
     if ("refusal" in replaced) {
       // The claim was taken and NOTHING was handed to the platform, so giving
       // it back is a proof-backed release: no execution was created.
@@ -897,7 +590,7 @@ export class OutcomeDispatchRecovery {
    * single-winner operation: the loser reports instead of overwriting the
    * winner's verifier.
    */
-  replaceAttemptCredential(
+  private replaceAttemptCredential(
     nodeId: string,
     attemptId: string,
     at: number,
@@ -955,7 +648,7 @@ export class OutcomeDispatchRecovery {
               "credential this build re-issues — nothing was written",
             );
           }
-          // THE CONDITIONAL WRITE (R1). The verifier is replaced only while it
+          // THE CONDITIONAL WRITE. The verifier is replaced only while it
           // is still the generation recovery OBSERVED; a value that moved in
           // between is reported, never overwritten.
           if (current.attemptCredentialDigest !== observedDigest) {
@@ -1010,23 +703,12 @@ export class OutcomeDispatchRecovery {
       if (error instanceof OutcomeStateError) {
         return { refusal: stateRefusal(this.graphId, error) };
       }
-      return {
-        refusal: {
-          code: "credential-missing",
-          path: "$.attemptCredentialDigest",
-          message:
-            "outcome-runtime: the credential re-issue for node " +
-            JSON.stringify(nodeId) +
-            " attempt " +
-            JSON.stringify(attemptId) +
-            " could not be committed (" +
-            // The failing call may be the HOST STORE (the mint adopts the value
-            // there), so its own text is not quoted: this is one of the two
-            // components that legitimately handle a credential.
-            "the transaction rolled back) — nothing was re-issued and the effect stays " +
-            "unsettled",
-        },
-      };
+      // A storage failure, a throwing credential store or a programming bug is
+      // NOT a credential-missing business refusal: the transaction has rolled
+      // back, and the caller must see that the re-issue could not be performed
+      // instead of a benign-looking refusal. The original error and its
+      // cause are preserved for the in-process caller.
+      throw error;
     }
   }
 
@@ -1037,7 +719,7 @@ export class OutcomeDispatchRecovery {
    * A host whose lookup throws has not said "absent"; reporting that as a
    * launch would turn an unanswered question into a second execution.
    */
-  lookupExecution(
+  private lookupExecution(
     effect: OutcomeDispatchEffectKey,
   ): OutcomeExecutionLookup {
     const host = this.dispatch;
@@ -1058,7 +740,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /** One reconciliation record, frozen like every other reported value. */
-  reconciledEffectOf(
+  private reconciledEffectOf(
     effectId: string,
     attemptId: string,
     reason: OutcomeReconciledReason,
@@ -1133,7 +815,7 @@ export class OutcomeDispatchRecovery {
       attemptId,
       agent,
       prompt,
-      // ALWAYS PRESENT on a dispatch this build creates (D6): the empty list is
+      // ALWAYS PRESENT on a dispatch this build creates: the empty list is
       // the resolved view of "this node declares no inputs", so an absent field
       // says only that the row was written before the binding existed.
       inputs,
@@ -1166,7 +848,7 @@ export class OutcomeDispatchRecovery {
   }
 
   /** The compiled node with this id, or `undefined` when the plan has none. */
-  compiledNodeOf(nodeId: string): CompiledNode | undefined {
+  private compiledNodeOf(nodeId: string): CompiledNode | undefined {
     return this.plan.nodes.find((node) => node.id === nodeId);
   }
 }

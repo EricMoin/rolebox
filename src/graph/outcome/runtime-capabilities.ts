@@ -1,11 +1,19 @@
 import type { CompiledPlan } from "../compiler/plan.ts";
-import { verifyCompletionPolicy, type CompletionPolicyRegistry } from "../policy/completion-policy.ts";
+import { verifyCompletionPolicy, type CompletionPolicyRegistry, type CompletionPolicyResolution } from "../policy/completion-policy.ts";
 import {
   DEFAULT_EXECUTION_PROTOCOL_REGISTRY, OUTCOME_PROTOCOL,
   classifyExecutionProtocol, isOutcomeProtocolHandler, type ExecutionProtocolRegistry,
 } from "../protocol/execution-protocol.ts";
 import type { OutcomeRuntimeRefusal } from "./runtime-contract.ts";
 import { describeValue } from "../domain/reading.ts";
+
+type AssertNever<T extends never> = T;
+type _EveryCompletionPolicyResolutionIsHandled = AssertNever<
+  Exclude<
+    CompletionPolicyResolution["kind"],
+    "resolved" | "unknown-policy" | "unknown-revision" | "digest-mismatch"
+  >
+>;
 
 export function completionCapabilityRefusal(
   plan: CompiledPlan,
@@ -113,19 +121,6 @@ export function protocolCapabilityRefusal(
         OUTCOME_PROTOCOL +
         " is not an outcome-protocol handler — its capability surface is not the accepted " +
         "outcome submission, so this runtime refuses to run the graph",
-    };
-  }
-  if (
-    verdict.handler.completion !== "accepted-outcome-submission" ||
-    verdict.handler.legacyCompletion !== "unreachable"
-  ) {
-    return {
-      code: "protocol-unavailable",
-      message:
-        "outcome-runtime: the handler registered for protocol " +
-        OUTCOME_PROTOCOL +
-        " does not declare the accepted-outcome submission as its ONLY completion source " +
-        "with legacy completion unreachable — refusing to run",
     };
   }
   return undefined;

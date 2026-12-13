@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GraphApplication } from "../../src/graph/application/graph-application.ts";
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 const roots: string[] = [];
 const apps: GraphApplication[] = [];

@@ -135,6 +135,9 @@ describe("F-02 — a closed vocabulary names exactly the keys of the type it mir
     for (const [, dimension] of BUDGET_KEY_DIMENSIONS) {
       expect(BUDGET_LIMIT_KINDS).toContain(dimension);
     }
+    expect([...BUDGET_KEY_DIMENSIONS.map(([key]) => key), "max_retries"]).toEqual(
+      BUDGET_KEYS,
+    );
   });
 
   it("pins the completion draft-reason vocabulary to its union", () => {

@@ -186,7 +186,13 @@ describe("initialLoopProgressOf", () => {
 });
 
 describe("mintRunInTransaction successful mint", () => {
-  it("mints the run, every entry node, dispatch request, effect and state in one order", () => {
+  /**
+   * Shared fixture for the split success-mint cases: a three-entry plan whose
+   * entry attempts are `a#1` and `c#2`, with one progress-policy loop group and
+   * one unpolicied group. Every case owns a fresh fixture and runs the real
+   * mint once over deterministic ledger/budget/recovery doubles.
+   */
+  function successfulMintFixture() {
     const order: string[] = [];
     const plan = fakePlan({
       nodes: [{ id: "a" }, { id: "b" }, { id: "c" }],
@@ -214,6 +220,11 @@ describe("mintRunInTransaction successful mint", () => {
       dispatchIdentity,
       fromAttemptSeq: 0,
     });
+    return { order, fixture, dispatchIdentity, tx, runs, writeGraphState, writeEffect, result };
+  }
+
+  it("mints the run and each entry's dispatch in one order before writing state and effects", () => {
+    const { order, fixture, runs, tx } = successfulMintFixture();
 
     expect(order).toEqual([
       "mintRun",
@@ -237,7 +248,6 @@ describe("mintRunInTransaction successful mint", () => {
       startedAt: 1_000,
       planRevision: "rev-1",
     });
-    expect(Object.keys(runRecord)).toEqual(["graphId", "runId", "startedAt", "planRevision"]);
 
     const budget = fixture.budget as unknown as { reserveDispatchIn: ReturnType<typeof vi.fn> };
     expect(budget.reserveDispatchIn.mock.calls).toEqual([
@@ -265,12 +275,12 @@ describe("mintRunInTransaction successful mint", () => {
       planRevision: "rev-1",
     }));
     expect(Object.isFrozen(firstBinding)).toBe(true);
+  });
 
+  it("assembles the eager executing state with dispatched and pending node entries", () => {
+    const { dispatchIdentity, result } = successfulMintFixture();
     const state = result.state;
-    expect(Object.keys(state)).toEqual([
-      "bodyVersion", "graphId", "planRevision", "phase", "nodes",
-      "loopTraversals", "attemptSeq", "loopProgress",
-    ]);
+
     expect(state.bodyVersion).toBe(CURRENT_OUTCOME_STATE_BODY);
     expect(state.graphId).toBe("graph-1");
     expect(state.planRevision).toBe("rev-1");
@@ -296,10 +306,6 @@ describe("mintRunInTransaction successful mint", () => {
       arrivals: [],
       inputs: [],
     });
-    expect(Object.keys(nodeA)).toEqual([
-      "nodeId", "status", "attemptId", "attemptSeq", "attemptCredentialDigest",
-      "dispatchIdentity", "dispatchedAt", "arrivals", "inputs",
-    ]);
     if (nodeA.status !== "dispatched") throw new Error("expected dispatched");
     expect(nodeA.dispatchIdentity).toBe(dispatchIdentity);
     expect(Object.isFrozen(nodeA.arrivals)).toBe(true);
@@ -307,19 +313,20 @@ describe("mintRunInTransaction successful mint", () => {
 
     const nodeB = entryNodeState(state, "b");
     expect(nodeB).toEqual({ nodeId: "b", status: "pending", arrivals: [] });
-    expect(Object.keys(nodeB)).toEqual(["nodeId", "status", "arrivals"]);
     expect(Object.isFrozen(nodeB)).toBe(true);
 
     const nodeC = entryNodeState(state, "c");
     expect(nodeC).toMatchObject({ nodeId: "c", status: "dispatched", attemptId: "c#2", attemptSeq: 2 });
+  });
 
+  it("returns the dispatched requests frozen and writes the frozen state record", () => {
+    const { result, writeGraphState } = successfulMintFixture();
     const dispatched = result.dispatched;
     expect(dispatched.map((request) => (request as { requestFor?: string }).requestFor))
       .toEqual(["a#1", "c#2"]);
     expect((dispatched[0] as { credential?: string }).credential).toBe("credential-a#1");
     expect(Object.isFrozen(dispatched)).toBe(true);
     expect(Object.isFrozen(result)).toBe(true);
-    expect(Object.keys(result)).toEqual(["state", "dispatched"]);
 
     expect(writeGraphState).toHaveBeenCalledTimes(1);
     const record = (writeGraphState as ReturnType<typeof vi.fn>).mock.calls[0]![0] as GraphStateRecord;
@@ -328,8 +335,10 @@ describe("mintRunInTransaction successful mint", () => {
     expect(record.planRevision).toBe("rev-1");
     expect(record.updatedAt).toBe(1_000);
     expect(Object.isFrozen(record)).toBe(true);
-    expect(Object.keys(record)).toEqual(["graphId", "planRevision", "body", "updatedAt"]);
+  });
 
+  it("writes one frozen pending dispatch effect per dispatched entry", () => {
+    const { writeEffect } = successfulMintFixture();
     expect(writeEffect).toHaveBeenCalledTimes(2);
     const effects = (writeEffect as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[0]);
     expect(effects).toEqual([
@@ -353,6 +362,28 @@ describe("mintRunInTransaction successful mint", () => {
       },
     ]);
     expect(effects.every((effect) => Object.isFrozen(effect))).toBe(true);
+  });
+
+  it("pins the success-mint contract key order for records, state and effects", () => {
+    const { runs, result, writeGraphState, writeEffect } = successfulMintFixture();
+    const runRecord = (runs!.mintRun as ReturnType<typeof vi.fn>).mock.calls[0]![0] as RunIdentityRecord;
+    expect(Object.keys(runRecord)).toEqual(["graphId", "runId", "startedAt", "planRevision"]);
+
+    const state = result.state;
+    expect(Object.keys(state)).toEqual([
+      "bodyVersion", "graphId", "planRevision", "phase", "nodes",
+      "loopTraversals", "attemptSeq", "loopProgress",
+    ]);
+    expect(Object.keys(entryNodeState(state, "a"))).toEqual([
+      "nodeId", "status", "attemptId", "attemptSeq", "attemptCredentialDigest",
+      "dispatchIdentity", "dispatchedAt", "arrivals", "inputs",
+    ]);
+    expect(Object.keys(entryNodeState(state, "b"))).toEqual(["nodeId", "status", "arrivals"]);
+    expect(Object.keys(result)).toEqual(["state", "dispatched"]);
+
+    const record = (writeGraphState as ReturnType<typeof vi.fn>).mock.calls[0]![0] as GraphStateRecord;
+    expect(Object.keys(record)).toEqual(["graphId", "planRevision", "body", "updatedAt"]);
+    const effects = (writeEffect as ReturnType<typeof vi.fn>).mock.calls.map((call) => call[0]);
     expect(Object.keys(effects[0]!)).toEqual([
       "graphId", "effectId", "attemptId", "kind", "payload", "createdAt", "status",
     ]);
@@ -391,6 +422,50 @@ describe("mintRunInTransaction successful mint", () => {
     });
     expect(result.state.nodes[0]!.status).toBe("dispatched");
     expect(order).not.toContain("mintRun");
+  });
+
+  it("adopts the run identity the ledger's mintRun answered for every budget claim", () => {
+    const order: string[] = [];
+    const plan = fakePlan({ nodes: [{ id: "a" }] });
+    const fixture = makeContext({ plan, order });
+    const existingRun = {
+      graphId: "graph-1",
+      runId: "run-existing",
+      runSeq: 1,
+      startedAt: 900,
+      planRevision: "rev-1",
+    };
+    const { tx, writeGraphState } = makeTx(order, { mintRunResult: existingRun });
+    mintRunInTransaction(fixture.context, tx, 1_000, {
+      runId: "run-candidate",
+      dispatchIdentity: undefined,
+      fromAttemptSeq: 0,
+    });
+    expect(writeGraphState).toHaveBeenCalledTimes(1);
+    const budget = fixture.budget as unknown as { reserveDispatchIn: ReturnType<typeof vi.fn> };
+    expect(budget.reserveDispatchIn.mock.calls[0]![1]).toBe("run-existing");
+  });
+
+  it("refuses a mintRun answer that names another graph", () => {
+    const order: string[] = [];
+    const plan = fakePlan({ nodes: [{ id: "a" }] });
+    const fixture = makeContext({ plan, order });
+    const { tx, writeGraphState, writeEffect } = makeTx(order, {
+      mintRunResult: {
+        graphId: "other-graph",
+        runId: "run-other",
+        runSeq: 1,
+        startedAt: 900,
+        planRevision: "rev-1",
+      },
+    });
+    expect(() => mintRunInTransaction(fixture.context, tx, 1_000, {
+      runId: "run-candidate",
+      dispatchIdentity: undefined,
+      fromAttemptSeq: 0,
+    })).toThrow(/mintRun answered/);
+    expect(writeGraphState).not.toHaveBeenCalled();
+    expect(writeEffect).not.toHaveBeenCalled();
   });
 });
 

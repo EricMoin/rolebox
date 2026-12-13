@@ -1,5 +1,5 @@
-import type { GraphToolName, OutcomeWorkerPrincipal, OutcomeWorkerToolGrant, OutcomeWorkerToolBoundary, OutcomeToolAttribution } from "./tool-binding.ts";
-import type { OutcomeCancelDeliveryEntry, OutcomeCancelDeliveryReport } from "./cancel-types.ts";
+import type { GraphToolName } from "./tool-binding.ts";
+import type { OutcomeCancelDeliveryEntry } from "./cancel-types.ts";
 import type { WorkerToolPresentation } from "../domain/worker-tools.ts";
 import type { HostDispatchDelivery, HostDispatchInvocation } from "./dispatch-host.ts";
 import type { HostExecutionIdentity } from "./execution-index.ts";
@@ -8,7 +8,7 @@ import type { HostDerivedSettlement } from "../outcome/host-derived.ts";
 import type { CredentialStoreIdentity, DurableCredentialStore } from "../outcome/credential-isolation.ts";
 import type { OutcomeRuntimeRefusal } from "../outcome/runtime.ts";
 import type { OutcomeEffectDivergence } from "../outcome/runtime.ts";
-import type { OutcomeExecutionQuery, OutcomeDispatchTarget } from "../outcome/dispatch-effects.ts";
+import type { OutcomeExecutionQuery } from "../outcome/dispatch-effects.ts";
 import type { OutcomeExecutionCancellation, OutcomeCancelRequestStep } from "../outcome/cancel.ts";
 import type { ControlDecisionRecord } from "../ledger/types.ts";
 import type { ValidatorRegistry } from "../outcome/validators.ts";
@@ -16,7 +16,7 @@ import type { CompletionPolicyRegistry } from "../policy/completion-policy.ts";
 
 // ── Options and result shapes ───────────────────────────────────────────────
 
-/** How long the host's vault and execution index outlive the process. */
+/** How long the host's vault, execution index and invocation origins outlive the process. */
 export type OutcomeHostDurability = "file" | "memory";
 
 /**
@@ -61,14 +61,17 @@ export interface HostCredentialReading {
 /** Inputs to {@link OutcomeHost.open}. */
 export interface OutcomeHostOptions {
   /**
-   * The workspace whose `.rolebox/state` store holds the declared graphs'
-   * persisted plans. Also the default artifact root.
+   * The workspace root. Used only as the default {@link artifactRoot} when
+   * that option is omitted; it is NOT where the graph store lives (see
+   * {@link storeRoot}).
    */
   readonly workspaceDir: string;
   /**
-   * The HOST-owned root the vault, the execution index and the acceptance
-   * ledger live under. Deliberately NOT the workspace by default — see
-   * `credential-vault.ts` for the boundary this root can and cannot give.
+   * The HOST-owned root holding the single graph store: declared definitions
+   * and plans, acceptance/ledger state, and the credential-vault, execution
+   * index and invocation-origin records. Deliberately NOT the workspace by
+   * default — see `credential-vault.ts` for the boundary this root can and
+   * cannot give.
    */
   readonly storeRoot: string;
   /** How the platform starts one attempt. See `dispatch-host.ts`. */
@@ -92,8 +95,8 @@ export interface OutcomeHostOptions {
   /** Root every evidence reference resolves inside. Defaults to `workspaceDir`. */
   readonly artifactRoot?: string;
   /**
-   * Where a dispatch publishes the input files its worker reads (D7). Defaults
-   * to `<storeRoot>/input-deliveries`.
+   * Where a dispatch publishes the input files its worker reads. Defaults to
+   * `<storeRoot>/input-deliveries`.
    *
    * THE RETAINED OBJECTS ARE READ FROM THE HOST'S OWN STORE ROOT, not from
    * {@link OutcomeHostOptions.artifactRoot}: that option is the root evidence
@@ -110,7 +113,12 @@ export interface OutcomeHostOptions {
   readonly inputDeliveryRoot?: string;
   /** The clock reported to settlements; defaults to `Date.now`. */
   readonly clock?: () => number;
-  /** Vault/index durability. Defaults to `"file"` (restart-recoverable). */
+  /**
+   * Durability of the host's capability records (credential vault, execution
+   * index and invocation origins). Defaults to `"file"` (restart-recoverable);
+   * `"memory"` keeps those records in one private in-memory store. The graph
+   * store under {@link storeRoot} is unaffected.
+   */
   readonly durability?: OutcomeHostDurability;
   /**
    * What the durable credential store holds — see
@@ -124,8 +132,8 @@ export interface OutcomeHostOptions {
    */
   readonly durableCredentialStore?: DurableCredentialStore;
   /**
-   * Whether this host DECLARES the invocation-identity capability (D9) to the
-   * run path. Defaults to `true`.
+   * Whether this host DECLARES the invocation-identity capability to the run
+   * path. Defaults to `true`.
    *
    * DECLARE IT ONLY WHEN THE HOST CAN SUBSTANTIATE IT. The capability's
    * contract is that a submission settling an attempt is attributed to the
@@ -156,13 +164,13 @@ export interface OutcomeHostOptions {
    *
    * OMITTED for a host that cannot substantiate the child session: the worker
    * binding is then not enabled for it, exactly as omitting the capability
-   * leaves the D9 binding unenabled.
+   * leaves the worker binding unenabled.
    */
   readonly workerSessionOf?: (execution: HostExecutionIdentity) => string | undefined;
   /**
-   * THE PLATFORM'S OWN ANSWER ABOUT A CONFIRMED EXECUTION (P2 item 6).
+   * THE PLATFORM'S OWN ANSWER ABOUT A CONFIRMED EXECUTION.
    *
-   * §3.3: a restart rebuilds the completion binding from the persisted
+   * A restart rebuilds the completion binding from the persisted
    * execution/child-session binding and RE-SUBSCRIBES OR READS THE TERMINAL
    * STATE. Re-subscribing is the platform's callback (already wired); this port
    * is the read: asked about an execution the host confirmed, the platform
@@ -176,13 +184,13 @@ export interface OutcomeHostOptions {
    * attempt idempotently through the same acceptance core an announced
    * completion uses.
    *
-   * A FAILED END IS NOT A COMPLETION (plan §3.4). An execution the platform
-   * reports over WITHOUT reaching its authorized outcome (`failed`) is NEVER
-   * settled on this channel: the durable failure write is P3's command, and
-   * inventing a successful outcome for a run that crashed is exactly the
-   * fabrication the plan forbids. The attempt is reported unsettled instead.
+   * A FAILED END IS NOT A COMPLETION. An execution the platform reports over
+   * WITHOUT reaching its authorized outcome (`failed`) is NEVER settled on this
+   * channel: inventing a successful outcome for a run that crashed would be
+   * exactly the fabrication the plan forbids. The attempt is reported unsettled
+   * instead.
    *
-   * INSTALLED BY BOTH SHIPPED ENTRIES (F3). dsh cannot read a run's outcome
+   * INSTALLED BY BOTH SHIPPED ENTRIES. dsh cannot read a run's outcome
    * after the process that held it exited (its child listing encodes no durable
    * outcome), so the dsh port answers `unknown` with that reason; Pi reads the
    * dispatch manager's own task record. A host that installs no port at all
@@ -191,7 +199,7 @@ export interface OutcomeHostOptions {
    */
   readonly observeExecution?: HostExecutionObservationPort;
   /**
-   * THE PLATFORM'S READING OF A FINISHED EXECUTION'S OWN LAST TURN (DEFECT 2).
+   * THE PLATFORM'S READING OF A FINISHED EXECUTION'S OWN LAST TURN.
    *
    * The sweep and the watch path both end at "this execution is over". A
    * completion settles the attempt through the plan's pinned authorization; an
@@ -215,11 +223,11 @@ export interface OutcomeHostOptions {
    */
   readonly derivedOutcomeOf?: HostDerivedOutcomePort;
   /**
-   * THE PLATFORM'S OWN ANSWER ABOUT ONE DISPATCH EFFECT (P2 item 5).
+   * THE PLATFORM'S OWN ANSWER ABOUT ONE DISPATCH EFFECT.
    *
    * The question the runtime's crash-window reconciliation asks: whether an
    * execution exists for a stable effect id whose create outcome was never
-   * confirmed — and, when one does, WHICH execution (F2). The port is reached
+   * confirmed — and, when one does, WHICH execution. The port is reached
    * through {@link OutcomeHost.dispatch}, joined with the host's own registry,
    * and its `prime` phase is awaited by this host's asynchronous entry points
    * before the synchronous run path asks.
@@ -230,7 +238,7 @@ export interface OutcomeHostOptions {
    */
   readonly query?: OutcomeExecutionQuery;
   /**
-   * WHERE THE HOST RE-SUBSCRIBES TO AN EXECUTION IT IS STILL WAITING ON (F4).
+   * WHERE THE HOST RE-SUBSCRIBES TO AN EXECUTION IT IS STILL WAITING ON.
    *
    * The boot sweep names every confirmed execution whose completion has not
    * arrived in `awaitingCompletion`; this port is how the host turns that
@@ -249,7 +257,7 @@ export interface OutcomeHostOptions {
    */
   readonly watchCompletion?: HostCompletionWatchPort;
   /**
-   * THE PLATFORM'S CANCEL SURFACE (P3 cancel).
+   * THE PLATFORM'S CANCEL SURFACE.
    *
    * A trusted cancel command is persisted by the control application service as a
    * `ControlDecision` per in-flight attempt — the durable INTENT — and this port is how the host
@@ -260,7 +268,7 @@ export interface OutcomeHostOptions {
    * A HOST WITH NO PORT STILL RECORDS THE INTENT and reports every attempt `unsupported`: nothing
    * is handed to a platform it does not have, and no cancel is ever reported as confirmed. An
    * unconfirmed cancel stays a `started` effect row — visible, unsettled, re-delivered by the next
-   * window — exactly as the plan requires ("未确认的外部任务必须仍可见").
+   * window — an unconfirmed external task must stay visible.
    */
   readonly cancelExecution?: OutcomeExecutionCancellation;
 }
@@ -276,9 +284,8 @@ export interface OutcomeHostOptions {
  *   COMPLETION fact, settled through the acceptance core;
  * - `failed` — it ended WITHOUT reaching that outcome (failed, cancelled,
  *   timed out, aborted), with the platform's own reason. It is reported as an
- *   unsettled attempt and is NEVER settled as a completion: P3 owns the durable
- *   failure write, and fabricating a successful outcome would be exactly the
- *   §3.4 violation the plan forbids;
+ *   unsettled attempt and is NEVER settled as a completion: fabricating a
+ *   successful outcome would claim an end the execution never reached;
  * - `running` — still in flight;
  * - `unknown` — the platform cannot tell. Keeps the attempt in flight and is
  *   REPORTED, exactly as an unanswerable execution query keeps a dispatch effect
@@ -300,7 +307,7 @@ export type HostExecutionObservationPort = (
 ) => HostExecutionObservation;
 
 /**
- * WHAT THE PLATFORM READ FROM ONE FINISHED EXECUTION'S OWN LAST TURN (DEFECT 2).
+ * WHAT THE PLATFORM READ FROM ONE FINISHED EXECUTION'S OWN LAST TURN.
  *
  * The SECOND question the "the execution ended" entry asks. An execution can
  * end WITHOUT settling its attempt — a worker that answered in prose, a run
@@ -358,7 +365,7 @@ export type HostDerivedOutcomePort = (
 
 /**
  * The platform's own notification channel for one execution the host is still
- * waiting on (F4).
+ * waiting on.
  *
  * `watch` asks the platform to announce the end of ONE execution the sweep
  * named in `awaitingCompletion`; `onEnded` is invoked at most once, when the
@@ -379,14 +386,14 @@ export type HostDerivedOutcomePort = (
  */
 export type HostCompletionWatchVerdict = "watching" | "unsupported";
 
-/** How the host re-subscribes to one awaited execution (F4). */
+/** How the host re-subscribes to one awaited execution. */
 export type HostCompletionWatchPort = (
   entry: OutcomeHostAwaitingCompletion,
   onEnded: () => void,
 ) => HostCompletionWatchVerdict;
 
 /**
- * One confirmed execution the host could NOT re-establish a watch on (F4).
+ * One confirmed execution the host could NOT re-establish a watch on.
  *
  * Reported, never silent: the execution is still in flight (or its fate is
  * unknown), no platform announcement is established for it in this process, and
@@ -402,7 +409,7 @@ export interface OutcomeHostUnwatchedExecution {
 
 /**
  * What re-establishing observation over the sweep's `awaitingCompletion`
- * inventory did (F4).
+ * inventory did.
  *
  * `watched` is the platform's announcement ESTABLISHED for a named execution
  * (the settlement it triggers is idempotent and goes through the one completion
@@ -430,7 +437,7 @@ export interface OutcomeHostWatchOptions {
 }
 
 /**
- * WHAT THE ONE "THE EXECUTION ENDED" ENTRY ESTABLISHED (DEFECT 2).
+ * WHAT THE ONE "THE EXECUTION ENDED" ENTRY ESTABLISHED.
  *
  * `already-settled` — an ACCEPTED event already exists for the attempt, so this
  * call is a no-op that names the settlement the ledger persisted. It writes
@@ -495,8 +502,7 @@ export interface OutcomeHostInvocation {
  * attempt the platform could not be asked about, or one the platform reports
  * TERMINAL that the host could not settle — so the vocabulary carries one code
  * of the sweep's own: `completion-unsettled` says "this attempt is still
- * unsettled and here is why", which is exactly the observable block P2 item 6
- * requires where a silent strand would otherwise be.
+ * unsettled and here is why", making an otherwise silent strand observable.
  */
 export interface OutcomeHostEffectRefusal {
   readonly code: OutcomeRuntimeRefusal["code"] | "completion-unsettled";
@@ -506,7 +512,7 @@ export interface OutcomeHostEffectRefusal {
 }
 
 /**
- * ONE CONFIRMED HOST EXECUTION THE SWEEP IS STILL WAITING ON (P2 item 6).
+ * ONE CONFIRMED HOST EXECUTION THE SWEEP IS STILL WAITING ON.
  *
  * The execution id is the PLATFORM's own, read from the host's durable record —
  * never a caller-supplied value and never parsed out of an attempt id — so a
@@ -519,7 +525,7 @@ export interface OutcomeHostAwaitingCompletion {
   /**
    * The platform's own id for the execution: the host's confirmed record when
    * it has one, and otherwise the execution the PLATFORM's query named for the
-   * same stable effect id (F2 — the create whose confirmation never arrived).
+   * same stable effect id (the create whose confirmation never arrived).
    */
   readonly executionId: string;
   /** The platform's task id, when it names the execution and the task apart. */
@@ -535,7 +541,7 @@ export interface OutcomeHostAwaitingCompletion {
 }
 
 /**
- * ONE EXECUTION OF A CONTROLLED RUN THE HOST HAS NOT CONFIRMED (P3 item 1).
+ * ONE EXECUTION OF A CONTROLLED RUN THE HOST HAS NOT CONFIRMED.
  *
  * `creating` is the case that matters: the create request was handed to the
  * platform and the result is unknown, so an external task may exist although no
@@ -559,7 +565,7 @@ export interface OutcomeCancelDeliveryOptions {
 }
 
 /**
- * One approval request the host's boot sweep EXPIRED (P3 item 3).
+ * One approval request the host's boot sweep EXPIRED.
  *
  * CREDENTIAL-FREE and payload-free, like every other host report: it names the
  * graph, the node, the attempt and the deadline that passed, and nothing else —
@@ -608,14 +614,14 @@ export interface OutcomeHostRecoveryReport {
   })[];
   /**
    * `graph:attempt:verdict` for each in-flight attempt this sweep settled from
-   * a TERMINAL host execution (P2 item 6). `accepted` means the completion was
+   * a TERMINAL host execution. `accepted` means the completion was
    * applied (or replayed) through the same acceptance core an announced
    * completion uses; `rejected` and `not-committed` mean the settlement ran
    * and the ledger decided — never that a completion was fabricated.
    */
   readonly completed: readonly string[];
   /**
-   * EVERY HOST EXECUTION THIS SWEEP IS STILL WAITING ON (P2 item 6).
+   * EVERY HOST EXECUTION THIS SWEEP IS STILL WAITING ON.
    *
    * A graph is resumed as soon as its own state is continued, but an attempt
    * whose platform execution has NOT finished cannot be settled from a terminal
@@ -623,10 +629,10 @@ export interface OutcomeHostRecoveryReport {
    * durable binding the resume re-established. That only works while the host
    * keeps listening — and after a restart the process that held the platform's
    * subscription is gone. This is the inventory such a host re-subscribes to,
-   * or keeps re-querying, named by the platform's own execution id: item 6's
-   * "rebuild the binding AND the listening" does not stop at the binding.
+   * or keeps re-querying, named by the platform's own execution id: rebuilding
+   * the binding must also restore the listening.
    *
-   * THE EXECUTION MAY BE ONE THE LOCAL ROW NEVER CONFIRMED (F2). An attempt
+   * THE EXECUTION MAY BE ONE THE LOCAL ROW NEVER CONFIRMED. An attempt
    * whose create confirmation was lost is named here by the execution the
    * PLATFORM's query answered for the same stable effect id — the same
    * execution, found rather than created a second time. The durable row stays
@@ -643,8 +649,8 @@ export interface OutcomeHostRecoveryReport {
    */
   readonly awaitingCompletion: readonly OutcomeHostAwaitingCompletion[];
   /**
-   * `graph:command` for each graph a TRUSTED CONTROL COMMAND stopped (P3 item
-   * 1), read from the run's durable control fact through the resume that visited
+   * `graph:command` for each graph a TRUSTED CONTROL COMMAND stopped, read
+   * from the run's durable control fact through the resume that visited
    * it. A controlled graph is still reported in `resumed` — it has a persisted
    * position — and this list is what says WHY it will not move: a restart never
    * clears a control stop, and a sweep that reported only "resumed" would let a
@@ -660,7 +666,7 @@ export interface OutcomeHostRecoveryReport {
   /** `graph:reason` for each declaration-driven stop, independent of control commands. */
   readonly stopped: readonly string[];
   /**
-   * EVERY EXECUTION OF A CONTROLLED GRAPH THE HOST HAS NOT CONFIRMED (P3 item 1):
+   * EVERY EXECUTION OF A CONTROLLED GRAPH THE HOST HAS NOT CONFIRMED:
    * the `pending` and `creating` rows behind the effects a control stop left
    * unsettled. A `creating` row may name a task the platform really started, so
    * hiding it would be exactly the false convergence the plan forbids.
@@ -669,7 +675,7 @@ export interface OutcomeHostRecoveryReport {
   /**
    * `graph:node:attempt:command` for every attempt this sweep ENDED through a
    * NODE-SCOPED stop — a `failure` (and, by the same predicate, a `timeout`) —
-   * that claimed NO run control fact (DEFECT 2).
+   * that claimed NO run control fact.
    *
    * WHY IT IS SEPARATE FROM `controlled`. A `failure` ends the attempt it names
    * and nothing else: the run keeps executing, its siblings stay in flight,
@@ -683,8 +689,8 @@ export interface OutcomeHostRecoveryReport {
    */
   readonly failedAttempts: readonly string[];
   /**
-   * WHAT THE SWEEP'S CANCEL DELIVERIES ESTABLISHED (P3 cancel), one entry per
-   * attempt a run's trusted cancel intents name.
+   * WHAT THE SWEEP'S CANCEL DELIVERIES ESTABLISHED, one entry per attempt a
+   * run's trusted cancel intents name.
    *
    * The REPLAY half of the cancel capability: a process that died between the
    * durable decision and the platform call leaves a `pending` cancel effect
@@ -701,17 +707,17 @@ export interface OutcomeHostRecoveryReport {
    */
   readonly cancelBlocked: readonly string[];
   /**
-   * `graph:node:attempt` for every approval request this sweep EXPIRED (P3 item
-   * 3). THE BOOT IS ONE OF THE DRIVERS OF EXPIRY: a deadline is a durable fact,
-   * and a workspace that restarts after a pause's deadline passed must record
+   * `graph:node:attempt` for every approval request this sweep EXPIRED. THE
+   * BOOT IS ONE OF THE DRIVERS OF EXPIRY: a deadline is a durable fact, and a
+   * workspace that restarts after a pause's deadline passed must record
    * that outcome instead of leaving the row `pending` until someone happens to
    * issue a control command. Each entry names the row whose status changed, so
    * the transition is reported rather than applied silently.
    */
   readonly expiredApprovals: readonly string[];
   /**
-   * `graph:fromRunId->runId` for each graph this sweep RE-EXECUTED as a NEW RUN
-   * (P3 item 2): a run-scoped `retry` recorded the trusted order, and this sweep
+   * `graph:fromRunId->runId` for each graph this sweep RE-EXECUTED as a NEW RUN:
+   * a run-scoped `retry` recorded the trusted order, and this sweep
    * is one of the windows that honours it. The graph is NOT in `started`
    * (nothing was started for the first time) and not in `resumed` (the run that
    * was continued is a different one): a sweep that folded a re-execution into
@@ -722,8 +728,8 @@ export interface OutcomeHostRecoveryReport {
   /**
    * Set when the workspace's store could not be read AT ALL, so the sweep had no
    * inventory to visit. A store the format gate refuses must not read as "no
-   * graphs exist" — that is the same disagreement between the boot sweep, the
-   * audit and the status surface that G14 names, one level up. A store that
+   * graphs exist" — that is the same disagreement the boot sweep, the audit and
+   * the status surface must all avoid. A store that
    * simply does not exist yet is an empty sweep and sets nothing.
    */
   readonly storeBlocked?: string;

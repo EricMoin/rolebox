@@ -1,5 +1,5 @@
 /**
- * The workspace's ONE authoritative store — P1 items 3 and 6.
+ * The workspace's ONE authoritative store.
  *
  * What these cases pin:
  *
@@ -339,6 +339,8 @@ describe("GraphStore — ONE workspace database", () => {
         expect(nested).toBeInstanceOf(GraphStoreWriteError);
         if (nested instanceof GraphStoreWriteError) {
           expect(nested.problem).toBe("nested-transaction");
+          expect(nested.message).toContain("transaction is not re-entrant");
+          expect(nested.message).not.toContain("runInTransaction");
         }
 
         const async = (() => {
@@ -351,6 +353,8 @@ describe("GraphStore — ONE workspace database", () => {
         expect(async).toBeInstanceOf(GraphStoreWriteError);
         if (async instanceof GraphStoreWriteError) {
           expect(async.problem).toBe("async-transaction");
+          expect(async.message).toContain("transaction callback returned a promise");
+          expect(async.message).not.toContain("runInTransaction");
         }
       } finally {
         store.close();
@@ -485,6 +489,29 @@ describe("GraphStore — the invariants P0 pinned", () => {
         ).toBe(1);
         expect(store.readCredentialRetention(identity)).toBe("retained");
         expect(store.retainedCredentials().length).toBe(1);
+
+        // A malformed retention value is refused, never read as "no record".
+        store.run("PRAGMA ignore_check_constraints = ON");
+        store.run(
+          `UPDATE ${GRAPH_STORE_TABLES.credentials} SET retention = 'corrupted' WHERE graph_id = ?`,
+          GRAPH,
+        );
+        let retentionError: unknown;
+        try {
+          store.readCredentialRetention(identity);
+        } catch (error) {
+          retentionError = error;
+        }
+        expect(retentionError).toBeInstanceOf(GraphStoreFormatError);
+        if (retentionError instanceof GraphStoreFormatError) {
+          expect(retentionError.problem).toBe("malformed-row");
+          expect(retentionError.message).toContain("retention");
+        }
+        store.run("PRAGMA ignore_check_constraints = OFF");
+        store.run(
+          `UPDATE ${GRAPH_STORE_TABLES.credentials} SET retention = 'retained' WHERE graph_id = ?`,
+          GRAPH,
+        );
 
         // A retained record cannot exist without a value; a not-retained one
         // cannot carry one.
@@ -628,7 +655,7 @@ describe("GraphStore — the invariants P0 pinned", () => {
 
 // ── The format gate ─────────────────────────────────────────────────────────
 
-describe("GraphStore — the format gate (P1 item 6)", () => {
+describe("GraphStore — the format gate", () => {
   it("answers absent for a root that holds no store and no retired authority", async () => {
     await withTempDir(async (dir) => {
       const verdict = loadGraphStoreSync(dir);

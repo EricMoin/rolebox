@@ -1,5 +1,6 @@
-import { isRecord, nonEmptyString } from "../domain/reading.ts";
+import { describeValue, isRecord, nonEmptyString } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
+import { readClosedEnvelope } from "./closed-envelope.ts";
 import type { OutcomeDispatchTarget } from "./dispatch-effects.ts";
 import type {
   DispatchedNodeState,
@@ -11,7 +12,6 @@ import { hostDerivedSubmissionId } from "./host-derived.ts";
 import { readResolvedInputs, type ResolvedInput } from "./inputs.ts";
 import { naturalCompletionSubmissionId } from "./natural-completion.ts";
 import { proposalDigest, readOutcomeProposal } from "./proposal.ts";
-import { describeValue } from "../domain/reading.ts";
 import type {
   HostCompletionFact,
   OutcomeArmedNode,
@@ -34,6 +34,23 @@ import type {
 export type SettlementSource = "submission" | "natural-completion" | "host-derived";
 
 /**
+ * Placeholder identities for a submission that cannot be resolved yet.
+ *
+ * The shape gate belongs to the acceptance core, so a malformed proposal still
+ * reaches it under a stable placeholder; naming the values in one place keeps
+ * the identity resolver and the submission key from drifting apart.
+ */
+export const UNCLAIMED_ATTEMPT_ID = "unclaimed-attempt";
+export const UNCLAIMED_SUBMISSION_ID = "unclaimed-submission";
+export const UNREPRESENTABLE_SUBMISSION_ID = "unrepresentable-submission";
+
+type AssertNever<T extends never> = T;
+
+function assertNever(value: never): never {
+  throw new Error("outcome-runtime: unhandled settlement source " + String(value));
+}
+
+/**
  * ONE READ THAT EITHER ANSWERS A VALUE OR REFUSES BY NAME.
  *
  * THE DISCRIMINANT IS DECLARED, not inferred from the shape of the value. A
@@ -50,33 +67,24 @@ export type OutcomeReading<T> =
   | { readonly kind: "refused"; readonly refusal: OutcomeRuntimeRefusal };
 
 /**
- * Every in-flight attempt a submission can settle, plus the per-attempt refusal
- * list this report's callers read.
+ * Every in-flight attempt a submission can settle, credential-free.
  *
  * A DISPATCHED entry always carries an attempt-credential digest: the state
  * readers require one of every non-pending node (`state-codec.ts`) and
  * `DispatchedNodeState` mirrors that requirement, so an entry this build can
- * produce or read is always one a submission can settle. The list stays in the
- * report shape its callers read; nothing is refused here today.
+ * produce or read is always one a submission can settle.
  *
- * The credential ITSELF is never part of either report — the armed entry names
+ * The credential ITSELF is never part of the report — the armed entry names
  * the node and attempt only, so a recovery report never becomes a second
  * distribution channel for the capability.
  */
-export function armedReading(state: OutcomeGraphState): {
-  readonly armed: readonly OutcomeArmedNode[];
-  readonly refusals: readonly OutcomeRuntimeRefusal[];
-} {
+export function armedReading(state: OutcomeGraphState): readonly OutcomeArmedNode[] {
   const armed: OutcomeArmedNode[] = [];
-  const refusals: OutcomeRuntimeRefusal[] = [];
   state.nodes.forEach((node) => {
     if (node.status !== "dispatched") return;
     armed.push(Object.freeze({ nodeId: node.nodeId, attemptId: node.attemptId }));
   });
-  return {
-    armed: Object.freeze(armed),
-    refusals: Object.freeze(refusals),
-  };
+  return Object.freeze(armed);
 }
 
 /**
@@ -110,9 +118,29 @@ export function reexecutionRunIdentityOf(
 }
 
 /** The two facts a re-execution needs from a snapshot it may not be able to verify. */
-interface RawRunPosition {
+export interface RunPositionReading {
   readonly phase: OutcomeGraphPhase;
   readonly attemptSeq: number;
+}
+
+/**
+ * The phase vocabulary this raw reader accepts, as closed literals tied to
+ * {@link OutcomeGraphPhase}: a phase added to the domain type fails to compile
+ * here until it is deliberately added to this reader too.
+ */
+const RUN_POSITION_PHASE_LITERALS = [
+  "ready",
+  "executing",
+  "complete",
+  "stopped",
+] as const satisfies readonly OutcomeGraphPhase[];
+
+type _EveryOutcomeGraphPhaseIsReadable = AssertNever<
+  Exclude<OutcomeGraphPhase, (typeof RUN_POSITION_PHASE_LITERALS)[number]>
+>;
+
+function isOutcomeGraphPhase(value: unknown): value is OutcomeGraphPhase {
+  return RUN_POSITION_PHASE_LITERALS.some((phase) => phase === value);
 }
 
 /**
@@ -130,14 +158,12 @@ interface RawRunPosition {
  * the re-execution instead of guessing a counter (a guessed one could mint an
  * attempt id an earlier run already used).
  */
-export function rawRunPositionOf(body: unknown): RawRunPosition | undefined {
+export function rawRunPositionOf(body: unknown): RunPositionReading | undefined {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
   const record = body as Record<string, unknown>;
   const phase = record["phase"];
   const attemptSeq = record["attemptSeq"];
-  if (phase !== "ready" && phase !== "executing" && phase !== "complete" && phase !== "stopped") {
-    return undefined;
-  }
+  if (!isOutcomeGraphPhase(phase)) return undefined;
   if (
     typeof attemptSeq !== "number" ||
     !Number.isSafeInteger(attemptSeq) ||
@@ -207,84 +233,56 @@ type HostCompletionFactReading =
  * issue rather than escaping.
  */
 export function readHostCompletionFact(value: unknown): HostCompletionFactReading {
-  const issues: OutcomeRuntimeRefusal[] = [];
-  const malformed = (path: string, message: string): void => {
-    issues.push({ code: "malformed-host-completion", path, message });
-  };
-  try {
-    if (!isRecord(value)) {
-      return {
-        kind: "malformed",
-        issues: [
-          {
-            code: "malformed-host-completion",
-            path: "$",
-            message:
-              "a host-completion delivery is a record of { nodeId, attemptId, executionId }, " +
-              "received " +
-              describeValue(value),
-          },
-        ],
-      };
-    }
-    for (const key of Object.keys(value)) {
-      if (key !== "nodeId" && key !== "attemptId" && key !== "executionId") {
-        malformed(
-          "$." + key,
-          "unknown key " +
-          JSON.stringify(key) +
-          " — a host-completion delivery carries only the node, the attempt and the host " +
-          "execution that finished, and an unrecognized field is refused rather than " +
-          "dropped: a completion fact is not a submission and has no channel for an outcome, " +
-          "a payload or evidence",
+  const reading = readClosedEnvelope<"malformed-host-completion", HostCompletionFact>(
+    value,
+    {
+      code: "malformed-host-completion",
+      keys: ["nodeId", "attemptId", "executionId"],
+      rootMessage: (raw) =>
+        "a host-completion delivery is a record of { nodeId, attemptId, executionId }, " +
+        "received " +
+        describeValue(raw),
+      unknownKeyMessage: (key) =>
+        "unknown key " +
+        JSON.stringify(key) +
+        " — a host-completion delivery carries only the node, the attempt and the host " +
+        "execution that finished, and an unrecognized field is refused rather than " +
+        "dropped: a completion fact is not a submission and has no channel for an outcome, " +
+        "a payload or evidence",
+      catchSubject: "host-completion delivery",
+      read: (envelope) => {
+        // Read each field EXACTLY ONCE into a local, so an accessor-backed record
+        // cannot answer one value to the check and another to the construction (or
+        // throw a second time in the diagnostic and lose the field's own message).
+        const nodeId = envelope.requiredText(
+          "nodeId",
+          (raw) =>
+            "nodeId is " + describeValue(raw) + ", not a non-empty node id",
         );
-      }
-    }
-    // Read each field EXACTLY ONCE into a local, so an accessor-backed record
-    // cannot answer one value to the check and another to the construction.
-    const nodeId = nonEmptyString(value.nodeId);
-    if (nodeId === undefined) {
-      malformed(
-        "$.nodeId",
-        "nodeId is " + describeValue(value.nodeId) + ", not a non-empty node id",
-      );
-    }
-    const attemptId = nonEmptyString(value.attemptId);
-    if (attemptId === undefined) {
-      malformed(
-        "$.attemptId",
-        "attemptId is " + describeValue(value.attemptId) + ", not a non-empty attempt id",
-      );
-    }
-    const executionId = nonEmptyString(value.executionId);
-    if (executionId === undefined) {
-      malformed(
-        "$.executionId",
-        "executionId is " +
-        describeValue(value.executionId) +
-        ", not the non-empty host execution id the platform named",
-      );
-    }
-    if (nodeId === undefined || attemptId === undefined || executionId === undefined) {
-      return { kind: "malformed", issues };
-    }
-    return {
-      kind: "ok",
-      fact: Object.freeze({ nodeId, attemptId, executionId }),
-    };
-  } catch (error) {
-    return {
-      kind: "malformed",
-      issues: [
-        {
-          code: "malformed-host-completion",
-          path: "$",
-          message:
-            "the host-completion delivery could not be read (" + errorText(error) + ")",
-        },
-      ],
-    };
+        const attemptId = envelope.requiredText(
+          "attemptId",
+          (raw) =>
+            "attemptId is " + describeValue(raw) + ", not a non-empty attempt id",
+        );
+        const executionId = envelope.requiredText(
+          "executionId",
+          (raw) =>
+            "executionId is " +
+            describeValue(raw) +
+            ", not the non-empty host execution id the platform named",
+        );
+        if (envelope.hasIssues) return { ok: false };
+        return {
+          ok: true,
+          value: Object.freeze({ nodeId, attemptId, executionId }),
+        };
+      },
+    },
+  );
+  if (reading.kind === "malformed") {
+    return { kind: "malformed", issues: reading.issues };
   }
+  return { kind: "ok", fact: reading.value };
 }
 
 /** What reading a persisted dispatch-effect payload produced. */
@@ -312,95 +310,117 @@ interface DispatchRequestScope {
  * even though this runtime wrote it: the graph and plan revision it names must
  * be this runtime's own, every field must be a non-empty string, and anything
  * else is a malformed effect that is REPORTED rather than launched at a
- * guessed target. A payload that carries a `credential` key is malformed too:
- * the credential is never persisted on an effect, so one there means the row
- * was written by something that is not this runtime.
+ * guessed target. The payload is EXTENSIBLE: unknown extra keys are ignored so
+ * a later build may add fields without making an older reader refuse its own
+ * records. A payload that CARRIES a `credential` key is malformed too — its
+ * presence is refused whether the value is undefined, inherited or an
+ * accessor (presence checking never invokes the getter): the credential is
+ * never persisted on an effect, so one there means the row was written by
+ * something that is not this runtime.
  */
 export function readDispatchRequest(
   payload: unknown,
   scope: DispatchRequestScope,
 ): DispatchPayloadReading {
   const { graphId, planRevision } = scope;
-  if (!isRecord(payload)) {
-    return {
-      kind: "malformed",
-      message:
-        "a dispatch effect payload is " +
-        describeValue(payload) +
-        ", not a dispatch request record",
-    };
-  }
-  const namedGraph = nonEmptyString(payload.graphId);
-  if (namedGraph !== graphId) {
-    return {
-      kind: "malformed",
-      message:
-        "dispatch request names graph " +
-        describeValue(payload.graphId) +
-        ", not " +
-        JSON.stringify(graphId),
-    };
-  }
-  const namedRevision = nonEmptyString(payload.planRevision);
-  if (namedRevision !== planRevision) {
-    return {
-      kind: "malformed",
-      message:
-        "dispatch request names plan revision " +
-        describeValue(payload.planRevision) +
-        ", not " +
-        JSON.stringify(planRevision),
-    };
-  }
-  if (payload.credential !== undefined) {
-    return {
-      kind: "malformed",
-      message:
-        "a dispatch effect payload carries a credential — this runtime never persists one on an " +
-        "effect, so the row was not written by this runtime and is not launched",
-    };
-  }
-  const nodeId = nonEmptyString(payload.nodeId);
-  const attemptId = nonEmptyString(payload.attemptId);
-  const agent = nonEmptyString(payload.agent);
-  const prompt = nonEmptyString(payload.prompt);
-  if (
-    nodeId === undefined ||
-    attemptId === undefined ||
-    agent === undefined ||
-    prompt === undefined
-  ) {
-    return {
-      kind: "malformed",
-      message:
-        "a dispatch request carries a node, attempt, agent and prompt that are not all " +
-        "non-empty strings",
-    };
-  }
-  // THE BOUND INPUT VIEW IS DECODED WITH THE STATE READER'S OWN RULES (D6), so a
-  // body the state accepts is exactly a payload this accepts. ABSENT is read as
-  // absent — a row written before this build bound inputs — and a row that
-  // carries a malformed one is REPORTED rather than launched at a guessed view.
-  let inputs: readonly ResolvedInput[] | undefined;
-  if (payload.inputs !== undefined) {
-    const reading = readResolvedInputs(payload.inputs, "$.inputs");
-    if (reading.kind === "malformed") {
-      return { kind: "malformed", message: reading.message };
+  try {
+    if (!isRecord(payload)) {
+      return {
+        kind: "malformed",
+        message:
+          "a dispatch effect payload is " +
+          describeValue(payload) +
+          ", not a dispatch request record",
+      };
     }
-    inputs = reading.entries;
+    // Read each field ONCE into locals: the payload is untrusted, so a getter
+    // or Proxy must not be able to answer one value to the check and another to
+    // the diagnostic.
+    const rawGraph = payload.graphId;
+    const namedGraph = nonEmptyString(rawGraph);
+    if (namedGraph !== graphId) {
+      return {
+        kind: "malformed",
+        message:
+          "dispatch request names graph " +
+          describeValue(rawGraph) +
+          ", not " +
+          JSON.stringify(graphId),
+      };
+    }
+    const rawRevision = payload.planRevision;
+    const namedRevision = nonEmptyString(rawRevision);
+    if (namedRevision !== planRevision) {
+      return {
+        kind: "malformed",
+        message:
+          "dispatch request names plan revision " +
+          describeValue(rawRevision) +
+          ", not " +
+          JSON.stringify(planRevision),
+      };
+    }
+    // The forbidden key is checked by PRESENCE, not by its value: an own or
+    // inherited `credential` (even one answering `undefined` through a getter)
+    // still means the row carries a credential key this runtime never writes.
+    // Other unknown keys stay permitted (extensible payload).
+    if ("credential" in payload) {
+      return {
+        kind: "malformed",
+        message:
+          "a dispatch effect payload carries a credential — this runtime never persists one on an " +
+          "effect, so the row was not written by this runtime and is not launched",
+      };
+    }
+    const nodeId = nonEmptyString(payload.nodeId);
+    const attemptId = nonEmptyString(payload.attemptId);
+    const agent = nonEmptyString(payload.agent);
+    const prompt = nonEmptyString(payload.prompt);
+    if (
+      nodeId === undefined ||
+      attemptId === undefined ||
+      agent === undefined ||
+      prompt === undefined
+    ) {
+      return {
+        kind: "malformed",
+        message:
+          "a dispatch request carries a node, attempt, agent and prompt that are not all " +
+          "non-empty strings",
+      };
+    }
+    // THE BOUND INPUT VIEW IS DECODED WITH THE STATE READER'S OWN RULES, so a
+    // body the state accepts is exactly a payload this accepts. ABSENT is read as
+    // absent — a row written before this build bound inputs — and a row that
+    // carries a malformed one is REPORTED rather than launched at a guessed view.
+    let inputs: readonly ResolvedInput[] | undefined;
+    const rawInputs = payload.inputs;
+    if (rawInputs !== undefined) {
+      const reading = readResolvedInputs(rawInputs, "$.inputs");
+      if (reading.kind === "malformed") {
+        return { kind: "malformed", message: reading.message };
+      }
+      inputs = reading.entries;
+    }
+    return {
+      kind: "ok",
+      target: Object.freeze({
+        graphId,
+        planRevision,
+        nodeId,
+        attemptId,
+        agent,
+        prompt,
+        ...(inputs === undefined ? {} : { inputs }),
+      }),
+    };
+  } catch (error) {
+    return {
+      kind: "malformed",
+      message:
+        "the dispatch effect payload could not be read (" + errorText(error) + ")",
+    };
   }
-  return {
-    kind: "ok",
-    target: Object.freeze({
-      graphId,
-      planRevision,
-      nodeId,
-      attemptId,
-      agent,
-      prompt,
-      ...(inputs === undefined ? {} : { inputs }),
-    }),
-  };
 }
 
 /**
@@ -424,13 +444,21 @@ export function readDispatchRequest(
  */
 export function submissionIdOf(proposal: unknown, source: SettlementSource): string {
   const reading = readOutcomeProposal(proposal);
-  if (reading.kind !== "ok") return "unclaimed-submission";
+  if (reading.kind !== "ok") return UNCLAIMED_SUBMISSION_ID;
+  let digest: string;
   try {
-    const digest = proposalDigest(reading.proposal);
-    if (source === "natural-completion") return naturalCompletionSubmissionId(digest);
-    if (source === "host-derived") return hostDerivedSubmissionId(digest);
-    return "submission:" + digest;
+    digest = proposalDigest(reading.proposal);
   } catch {
-    return "unrepresentable-submission";
+    return UNREPRESENTABLE_SUBMISSION_ID;
+  }
+  switch (source) {
+    case "submission":
+      return "submission:" + digest;
+    case "natural-completion":
+      return naturalCompletionSubmissionId(digest);
+    case "host-derived":
+      return hostDerivedSubmissionId(digest);
+    default:
+      return assertNever(source);
   }
 }

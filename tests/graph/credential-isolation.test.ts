@@ -368,8 +368,11 @@ describe("credential isolation is the outcome run path's enablement condition", 
     expect(read.id).toBe("host:credential-vault");
     expect(read.credentialStoreRoot).toBe("/host/credential-store");
     expect(read.durableCredentialStore).toBe("none");
-    expect(read.store.remember).toBe(store.remember);
-    expect(read.store.resolve).toBe(store.resolve);
+    // The reader wraps the store so the host record remains the method
+    // receiver; the host's function identities are not required.
+    const identity = { graphId: "g", nodeId: "n", attemptId: "a" };
+    expect(read.store.remember(identity, "credential")).toBeUndefined();
+    expect(read.store.resolve(identity)).toBeUndefined();
     expect(Object.isFrozen(read)).toBe(true);
     expect(Object.isFrozen(read.guarantees)).toBe(true);
     expect(Object.isFrozen(read.store)).toBe(true);

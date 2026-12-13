@@ -116,6 +116,19 @@ export function approvalRequestSpecAbsentRefusal(graphId: string): GraphControlR
   );
 }
 
+/** The refusal one malformed approval specification is answered with. */
+export function approvalRequestSpecMalformedRefusal(
+  graphId: string,
+  problem: string,
+): GraphControlRefused {
+  return refuse(
+    graphId,
+    "approval-request-malformed",
+    "$.approval",
+    "graph-control refused [approval-request-malformed]: " + problem + " — nothing was written",
+  );
+}
+
 /**
  * The refusal a RUN-WIDE command that names a node or an attempt is answered
  * with.

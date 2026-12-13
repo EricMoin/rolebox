@@ -3,7 +3,7 @@ import { buildCanonicalTools } from "../../src/platform/tool-assembly.ts";
 import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
 import type { CanonicalToolDef } from "../../src/platform/types.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../src/types.ts";
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 function roles(): ResolvedRole[] {
   const base = (id: string, subagents: ResolvedSubAgent[] = []): ResolvedRole => ({

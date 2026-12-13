@@ -228,13 +228,6 @@ describe("D8 — a first dispatch that threw before delivery", () => {
       expect(effectRows(ledger, graphId)).toEqual(["dispatch:work#1@pending"]);
       // Because the create THREW, the row was never marked started: a status is
       // a record of a create that returned, never a substitute for one.
-      console.log(
-        "[probe:d8-gap1] after failed start effects=" +
-          JSON.stringify(effectRows(ledger, graphId)) +
-          " seamCalls=" +
-          breaking.creates.length,
-      );
-
       // RESTART. The query cannot be answered (a bare seam), so the effect is
       // REPORTED for reconciliation — not launched, and not silently dropped.
       const restartedSeam = bareSeam();
@@ -253,16 +246,6 @@ describe("D8 — a first dispatch that threw before delivery", () => {
         "dispatch-unreconciled",
       ]);
       expect(restartedSeam.creates).toEqual([]);
-      console.log(
-        "[probe:d8-gap1] after resume dispatched=" +
-          resumed.dispatched.length +
-          " refusals=" +
-          JSON.stringify(resumed.refusals.map((refusal) => refusal.code)) +
-          " effects=" +
-          JSON.stringify(effectRows(ledger, graphId)) +
-          " seamCalls=" +
-          restartedSeam.creates.length,
-      );
       // The row is unmoved: nothing rewound it and nothing invented a create.
       expect(effectRows(ledger, graphId)).toEqual(["dispatch:work#1@pending"]);
     } finally {
@@ -410,14 +393,6 @@ describe("D8 — a successor dispatch that succeeded", () => {
         "ship#2",
       ]);
       expect(effectRows(ledger, graphId)).toEqual(["dispatch:ship#2@started"]);
-      console.log(
-        "[probe:d8-gap2] before restart creates=" +
-          before.creates.length +
-          " ship#2Creates=" +
-          before.creates.filter((request) => request.attemptId === "ship#2").length +
-          " effects=" +
-          JSON.stringify(effectRows(ledger, graphId)),
-      );
 
       // RESTART. The effect is started, so the query is never even needed to
       // know a create returned: nothing may be created again.
@@ -433,16 +408,6 @@ describe("D8 — a successor dispatch that succeeded", () => {
       ]);
       expect(resumed.refusals).toEqual([]);
       expect(resumed.armed).toEqual([{ nodeId: "ship", attemptId: "ship#2" }]);
-      console.log(
-        "[probe:d8-gap2] after restart creates=" +
-          after.creates.length +
-          " totalShip#2Creates=" +
-          before.creates.filter((request) => request.attemptId === "ship#2").length +
-          " effects=" +
-          JSON.stringify(effectRows(ledger, graphId)) +
-          " reconciled=" +
-          JSON.stringify(resumed.reconciled.map((effect) => effect.reason)),
-      );
       // THE ASSERTION THE DEFECT FAILED: one create for ship#2, not two.
       expect(
         before.creates.filter((request) => request.attemptId === "ship#2").length +

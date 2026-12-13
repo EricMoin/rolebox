@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,13 +9,14 @@ import { GraphWait } from "../../../src/graph/application/graph-wait.ts";
 import { queryGraphs } from "../../../src/graph/query/graph-query.ts";
 import type { OutcomeDispatchRequest, OutcomeDispatchEffectKey } from "../../../src/graph/outcome/dispatch-effects.ts";
 import type { CanonicalToolContext } from "../../../src/platform/types.ts";
+import { removeTempTrees } from "../helpers/temp-dirs.ts";
 
 const roots: string[] = [];
 const closers: { close(): void }[] = [];
 afterEach(() => {
   for (const closer of closers.splice(0).reverse()) closer.close();
   vi.useRealTimers();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  removeTempTrees(roots);
 });
 
 async function fixture() {
@@ -222,22 +223,18 @@ describe("graph wait", () => {
   });
 });
 
-it("does not rebuild the graph view on an unchanged fallback tick", async () => {
+it("stays pending across unchanged fallback ticks and completes once the graph settles", async () => {
   const f = await fixture();
-  const read = vi.spyOn(GraphStore.prototype, "readDefinition");
-  try {
-    vi.useFakeTimers();
-    const waiting = f.wait();
-    const afterInitial = read.mock.calls.length;
-    expect(afterInitial).toBeGreaterThan(0);
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect(read.mock.calls.length).toBe(afterInitial);
-    vi.useRealTimers();
-    await f.settle(0);
-    await f.settle(1);
-    expect((await waiting).status).toBe("complete");
-  } finally {
-    read.mockRestore();
-    vi.useRealTimers();
-  }
+  vi.useFakeTimers();
+  let resolved: Awaited<ReturnType<typeof f.wait>> | undefined;
+  const waiting = f.wait().then(result => { resolved = result; return result; });
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(resolved).toBeUndefined();
+  vi.useRealTimers();
+  await f.settle(0);
+  expect(resolved).toBeUndefined();
+  await f.settle(1);
+  const result = await waiting;
+  expect(result.status).toBe("complete");
+  expect(result.graph.nodes.every(node => node.status === "settled")).toBe(true);
 });

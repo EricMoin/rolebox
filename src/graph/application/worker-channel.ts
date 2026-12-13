@@ -281,6 +281,21 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
     routes.delete(path);
     rmSync(path, { force: true });
   };
+  const restoreRoute = (sessionId: string, previous: string | undefined): void => {
+    const path = routeFor(sessionId);
+    if (previous === undefined) {
+      removeRoute(path);
+      return;
+    }
+    const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+    try {
+      writeFileSync(temporary, previous, { mode: 0o600, flag: "wx" });
+      renameSync(temporary, path);
+      routes.add(path);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  };
   const abortSessionInvocations = (sessionId: string) => {
     const digests = new Set(
       store.workerChannels()
@@ -304,11 +319,26 @@ export async function openGraphWorkerChannel<T extends Record<string, CanonicalT
   let closed = false;
   return {
     issue(sessionID: string, agent = ""): WorkerChannelGrant {
-      const token = randomBytes(32).toString("base64url");
       if (closed) throw new Error("Worker channel is closed");
       const routeFile = routeFor(sessionID);
-      store.rememberWorkerChannel({ tokenDigest: tokenDigest(token), sessionId: sessionID, agent });
-      return { endpoint, token, routeFile: publishRoute(sessionID) };
+      const token = randomBytes(32).toString("base64url");
+      const digest = tokenDigest(token);
+      // PUBLISH THE ROUTE FIRST: if it cannot be written, no credential record
+      // may be left behind for a token the caller never received. If the store
+      // write then fails, the route we just published is rolled back.
+      const previousRoute = existsSync(routeFile) ? readFileSync(routeFile, "utf8") : undefined;
+      publishRoute(sessionID);
+      try {
+        store.rememberWorkerChannel({ tokenDigest: digest, sessionId: sessionID, agent });
+      } catch (error) {
+        try {
+          restoreRoute(sessionID, previousRoute);
+        } catch {
+          // Rollback is best-effort; the original store failure is reported.
+        }
+        throw error;
+      }
+      return { endpoint, token, routeFile };
     },
     revoke(sessionID: string) {
       const routeFile = isWorkerChannelSessionId(sessionID) ? routeFor(sessionID) : undefined;

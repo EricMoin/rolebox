@@ -11,7 +11,7 @@ import {
 export { GRAPH_TOOL_NAMES, isGraphToolName, WORKER_DELEGATION_GRAPH_TOOLS } from "../domain/worker-tools.ts";
 export type { GraphToolName } from "../domain/worker-tools.ts";
 
-import type { CanonicalToolDef, CanonicalToolContext } from "../../platform/types.ts";
+import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../platform/types.ts";
 import { readAppliedControl } from "../control/contracts.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { logEvent, withLogScope } from "../../log/index.ts";
@@ -27,7 +27,7 @@ import type { OutcomeCancelDeliveryReport } from "./cancel-types.ts";
 
 /**
  * The refusal a BOUND DISPATCHED WORKER gets for every graph tool that is not
- * its delivery channel (plan §3.3 / A21).
+ * its delivery channel.
  *
  * A worker's job — and the whole purpose of the attempt handoff — is to settle
  * its OWN attempt's outcome. Declaring or mutating a graph definition, reading
@@ -70,10 +70,10 @@ export interface OutcomeWorkerToolGrant {
  * The worker-principal half of a bound tool face: which names a dispatched
  * worker may call, and what the host bound one arriving session as.
  *
- * This is the boundary §3.3 requires and the one rolebox can enforce without
- * an OS/account/container boundary: it is a per-call authorization against the
- * host's own durable execution binding, not a path check, a permission bit or
- * a boolean capability.
+ * This is the boundary rolebox can enforce without an OS/account/container
+ * boundary: it is a per-call authorization against the host's own durable
+ * execution binding, not a path check, a permission bit or a boolean
+ * capability.
  */
 export interface OutcomeWorkerToolBoundary {
   /** Graph entry points granted independently of inherited task tools. */
@@ -97,8 +97,8 @@ export interface OutcomeWorkerToolBoundary {
  * Two spellings are legal, and both are matched against the HOST tool name the
  * call arrives with: an EXACT name (`computer_screenshot`) admits exactly that
  * name, and a TRAILING-STAR PREFIX (`computer_*`) admits every name that starts
- * with the stem. A bare `*` is the exact name `*` — the prefix has to name
- * something — so no single entry can grant the whole host tool surface.
+ * with the stem. A bare `*` has no stem to prefix and matches no tool name at
+ * all, so no single entry can grant the whole host tool surface.
  */
 export function declaredToolAllows(entry: string, toolName: string): boolean {
   if (!entry.endsWith("*")) return entry === toolName;
@@ -241,23 +241,24 @@ function renderWorkerToolRefusal(
 
 /** How the host resolves the acting agent for one tool invocation. */
 export interface OutcomeToolAttribution {
-  /** The host's invocation holder (D9). */
+  /** The host's invocation holder. */
   readonly holder: HostInvocationHolder;
   /**
    * The holder for the session THIS call arrives from — the worker side of the
-   * identity model. Moved with the invocation holder from the same platform
-   * context, and read by the host worker identity capability SYNCHRONOUSLY: the
-   * submission ingress captures the answer in the call's own prologue (before
-   * its first await) and corroborates it with the session the tool face threads
-   * from the same context. Omitting it leaves the declared worker binding
-   * unable to name the session a submission arrives from, and such a
-   * submission is refused rather than settled on its credential alone.
+   * identity model. Entered in the same per-call async-local scope as the
+   * invocation holder from the platform context, and read by the host worker
+   * identity capability: the submission ingress captures the answer in the
+   * call's own prologue (before its first await) and corroborates it with the
+   * session the tool face threads from the same context. Omitting it leaves the
+   * declared worker binding unable to name the session a submission arrives
+   * from, and such a submission is refused rather than settled on its
+   * credential alone.
    */
   readonly workerSession?: HostWorkerSessionHolder;
   /** Platform acting-agent resolver (`context.agent` wins when populated). */
   readonly getEffectiveAgent?: (sessionID?: string) => string;
   /**
-   * THE WORKER-PRINCIPAL BOUNDARY (plan §3.3 / A21).
+   * THE WORKER-PRINCIPAL BOUNDARY.
    *
    * When installed, a call that arrives from a session this host bound as the
    * worker of a dispatched attempt is refused unless its tool name is in
@@ -268,14 +269,13 @@ export interface OutcomeToolAttribution {
 }
 
 /**
- * Bind the outcome tool face to the host's invocation holder: every call puts
- * the host's attribution of THIS invocation in effect for the duration of the
- * call and clears it after. The same platform context also moves the worker
- * session holder, which the submission ingress CAPTURES in the call's own
- * synchronous prologue: the check that settles a submission therefore reads a
- * per-call capture, never a holder a concurrent call could have overwritten
- * (the dispatch that arms an attempt still reads the invocation holder inside
- * its own synchronous window).
+ * Bind the outcome tool face to the host's invocation holder: every call runs
+ * in its own async-local scope carrying the host's attribution of THIS
+ * invocation and the worker session from the same platform context, so
+ * concurrent calls never overwrite or clear each other's attribution across an
+ * `await`. The submission ingress also CAPTURES the worker session in the
+ * call's own synchronous prologue and requires it to agree with the session the
+ * tool face threads from the same context.
  */
 export function bindOutcomeToolInvocation<Tools extends Record<string, CanonicalToolDef>>(
   tools: Tools,
@@ -285,17 +285,13 @@ export function bindOutcomeToolInvocation<Tools extends Record<string, Canonical
   for (const [name, def] of Object.entries(tools)) {
     bound[name] = withInvocation(name, def, attribution);
   }
-  // THE RECORD'S OWN TYPE SURVIVES THE BIND, THE PER-ENTRY ARGUMENT TYPE DOES
-  // NOT. `Tools` is a concrete record and it is handed back as one — no caller
-  // loses `args`/`execute` to a `Record<string, CanonicalToolDef>`. But this
-  // loop reads the record STRUCTURALLY (`Object.entries` answers the erased
-  // `CanonicalToolDef` for every entry), so `withInvocation` is instantiated
-  // with `Args` at its default `z.ZodRawShape`, NOT with each entry's own
-  // declared shape. Its parsing is still the entry's own schema at runtime, so
-  // the declared shape is enforced; what is absent is only the STATIC tie
-  // between `parsed.data` and the body's declared arguments. Threading that type
-  // through would need a cast this module does not take, so nothing here may
-  // claim the tie.
+  // The record's own type survives the bind, but the per-entry argument type
+  // does not: `Object.entries` erases each entry to `CanonicalToolDef`, so
+  // `withInvocation` instantiates `Args` with its default `z.ZodRawShape`, not
+  // each entry's declared shape. Parsing still enforces the entry's own schema
+  // at runtime; what is absent is the static tie between `parsed.data` and the
+  // body's declared arguments. Threading that type through would need a cast
+  // this module does not take, so nothing here may claim the tie.
   return Object.assign({ ...tools }, bound);
 }
 
@@ -335,7 +331,7 @@ export function reportControlContinuation(graphId: string, result: OutcomeResume
 }
 
 /**
- * HAND A GRAPH'S CANCEL INTENTS TO THE PLATFORM AFTER A `graph_control` CALL (P3 cancel).
+ * Hand a graph's cancel intents to the platform after a `graph_control` call.
  */
 export function withCancelDelivery<Tools extends Record<string, CanonicalToolDef>>(
   tools: Tools,
@@ -361,23 +357,36 @@ export function withCancelDelivery<Tools extends Record<string, CanonicalToolDef
         // host ask a platform to stop a graph it does not own.
         const applied = readAppliedControl(requestedGraphIdOf(args), result);
         if (applied !== undefined) {
-          try {
-            await host.releaseControlTerminatedAttempts(applied.graphId);
-            reportCancelDelivery(await host.deliverCancelIntents(applied.graphId));
-            // ONLY A RETRY LEAVES WORK TO HAND OVER: the effects it just wrote (a
-            // superseded attempt's successor) or the order to mint a new run.
-            // `continueAfterControl` is total — it reports a graph it cannot
-            // continue to the host's log and never throws — so an applied
-            // command is never turned into a failed tool result here.
-            if (applied.command === "retry") {
-              await host.continueAfterControl(applied.graphId);
+          // EACH FOLLOW-UP IS ISOLATED. The control command is already durable;
+          // one follow-up failing must not skip the independent steps after it
+          // (cancel delivery still runs when release throws, and a retry still
+          // continues when either earlier step throws). Every failure is logged
+          // with its stage and never turns the applied command into a failed
+          // tool result.
+          const runStep = async (stage: string, action: () => Promise<void>): Promise<void> => {
+            try {
+              await action();
+            } catch (error) {
+              withLogScope({ graphId: applied.graphId }, () =>
+                logEvent("tool.control-follow-up-threw", {
+                  failure: stage + ": " + errorText(error),
+                }),
+              );
             }
-          } catch (error) {
-            withLogScope({ graphId: applied.graphId }, () =>
-              logEvent("tool.control-follow-up-threw", {
-                failure: errorText(error),
-              }),
-            );
+          };
+          await runStep("release", () =>
+            host.releaseControlTerminatedAttempts(applied.graphId),
+          );
+          await runStep("cancel-delivery", async () => {
+            reportCancelDelivery(await host.deliverCancelIntents(applied.graphId));
+          });
+          // ONLY A RETRY LEAVES WORK TO HAND OVER: the effects it just wrote (a
+          // superseded attempt's successor) or the order to mint a new run.
+          // `continueAfterControl` is total — it reports a graph it cannot
+          // continue to the host's log and never throws — so an applied
+          // command is never turned into a failed tool result here.
+          if (applied.command === "retry") {
+            await runStep("continue", () => host.continueAfterControl(applied.graphId));
           }
         }
         return result;
@@ -513,16 +522,19 @@ function withInvocation<Args extends z.ZodRawShape>(
         context?.agent && context.agent.length > 0
           ? context.agent
           : (attribution.getEffectiveAgent?.(context?.sessionID) ?? "");
-      attribution.holder.set(hostInvocationIdentity(context?.sessionID, agent));
+      const identity = hostInvocationIdentity(context?.sessionID, agent);
       // THE WORKER SIDE, FROM THE SAME PLATFORM CONTEXT. The session is taken
-      // RAW — the D9 pair needs an agent too, while the worker binding is the
-      // session the platform itself attributes the call to. An empty/absent
-      // session clears the holder, and a submission under no session is refused
-      // by name rather than settled on its credential alone. The ingress
-      // captures this answer in the call's own synchronous prologue; the holder
-      // is never read across an await on the submission path.
-      attribution.workerSession?.set(context?.sessionID);
-      try {
+      // RAW — the invocation identity also needs an agent, while the worker
+      // binding is the session the platform itself attributes the call to. An
+      // empty/absent session runs the call under no session, and a submission
+      // under no session is refused by name rather than settled on its
+      // credential alone.
+      //
+      // SCOPED, NOT SHARED. Both holders run this call in its own async-local
+      // context, so concurrent calls cannot overwrite or clear each other's
+      // identity/session across an `await`, and `finally` is unnecessary: the
+      // scope ends with the returned promise.
+      const call = async (): Promise<string | ToolResult> => {
         // THE WORKER BOUNDARY RUNS BEFORE THE TOOL BODY. A bound worker's call
         // to anything but its delivery channel is answered here, so no parse,
         // no compile, no store read and no write happens for it — and the
@@ -554,10 +566,12 @@ function withInvocation<Args extends z.ZodRawShape>(
         );
         if (controlScopeRefusal !== undefined) return controlScopeRefusal;
         return await inner(parsed.data, context);
-      } finally {
-        attribution.holder.clear();
-        attribution.workerSession?.clear();
-      }
+      };
+      return attribution.holder.run(identity, () =>
+        attribution.workerSession === undefined
+          ? call()
+          : attribution.workerSession.run(context?.sessionID, call),
+      );
     },
   };
 }

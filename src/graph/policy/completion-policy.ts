@@ -1,4 +1,4 @@
-import { compareText, hasExactKeys, isPlainRecord as isRecord, nonEmptyString } from "../domain/reading.ts";
+import { compareText, hasExactKeys, identifierString, isPlainRecord, tupleKey } from "../domain/reading.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { contractDigest } from "../contracts/contract-definition.ts";
 
@@ -120,12 +120,25 @@ export type CompletionPolicyIdentityIndex = Readonly<
  *
  * Returned deeply frozen, and structurally identical to the value read (the
  * reader admits no key it does not copy), so `contractDigest` of the result
- * equals the digest of the accepted input.
+ * equals the digest of the accepted input. An unreadable value — including a
+ * hostile accessor/Proxy whose property read throws — answers `undefined`
+ * rather than escaping the reader.
  */
 export function readCompletionPolicyBody(
   raw: unknown,
 ): CompletionPolicyBody | undefined {
-  if (!isRecord(raw)) return undefined;
+  try {
+    return readCompletionPolicyBodyStrict(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Inner strict reader for {@link readCompletionPolicyBody}. */
+function readCompletionPolicyBodyStrict(
+  raw: unknown,
+): CompletionPolicyBody | undefined {
+  if (!isPlainRecord(raw)) return undefined;
   if (!hasExactKeys(raw, ["version", "default", "rules"])) return undefined;
   if (raw.version !== COMPLETION_POLICY_VERSION) return undefined;
   const fallback = raw.default;
@@ -135,13 +148,13 @@ export function readCompletionPolicyBody(
   const rules: CompletionPolicyRule[] = [];
   const seen = new Set<string>();
   for (const entry of rawRules) {
-    if (!isRecord(entry)) return undefined;
+    if (!isPlainRecord(entry)) return undefined;
     if (!hasExactKeys(entry, ["graphId", "nodeId", "outcome", "decision"])) {
       return undefined;
     }
-    const graphId = nonEmptyString(entry.graphId);
-    const nodeId = nonEmptyString(entry.nodeId);
-    const outcome = nonEmptyString(entry.outcome);
+    const graphId = identifierString(entry.graphId);
+    const nodeId = identifierString(entry.nodeId);
+    const outcome = identifierString(entry.outcome);
     const decision = entry.decision;
     if (graphId === undefined || nodeId === undefined || outcome === undefined) {
       return undefined;
@@ -163,10 +176,10 @@ export function readCompletionPolicyBody(
 export function isCompletionPolicyRequest(
   value: unknown,
 ): value is CompletionPolicyRequest {
-  if (!isRecord(value)) return false;
+  if (!isPlainRecord(value)) return false;
   return (
-    nonEmptyString(value.id) !== undefined &&
-    nonEmptyString(value.revision) !== undefined
+    identifierString(value.id) !== undefined &&
+    identifierString(value.revision) !== undefined
   );
 }
 
@@ -174,11 +187,11 @@ export function isCompletionPolicyRequest(
 export function isCompletionPolicyRef(
   value: unknown,
 ): value is CompletionPolicyRef {
-  if (!isRecord(value)) return false;
+  if (!isPlainRecord(value)) return false;
   return (
-    nonEmptyString(value.id) !== undefined &&
-    nonEmptyString(value.revision) !== undefined &&
-    nonEmptyString(value.digest) !== undefined
+    identifierString(value.id) !== undefined &&
+    identifierString(value.revision) !== undefined &&
+    identifierString(value.digest) !== undefined
   );
 }
 
@@ -240,12 +253,28 @@ export function createCompletionPolicyRegistry(
   const revisionsById = new Map<string, Set<string>>();
   const snapshots: CompletionPolicySnapshot[] = [];
   for (const snapshot of input.policies) {
-    const ref = snapshot.ref;
-    if (!isCompletionPolicyRef(ref)) {
+    if (!isPlainRecord(snapshot)) {
+      throw new Error(
+        "completion-policy: malformed policy snapshot — expected a { ref, body } record",
+      );
+    }
+    const snapshotRecord = snapshot as Record<string, unknown>;
+    let rawRef: unknown;
+    let rawBody: unknown;
+    try {
+      rawRef = snapshotRecord.ref;
+      rawBody = snapshotRecord.body;
+    } catch (error) {
+      throw new Error(
+        "completion-policy: policy snapshot could not be read: " + errorText(error),
+      );
+    }
+    if (!isCompletionPolicyRef(rawRef)) {
       throw new Error(
         "completion-policy: malformed policy ref — id, revision and digest must all be non-empty strings",
       );
     }
+    const ref = rawRef;
     const revisions = revisionsById.get(ref.id) ?? new Set<string>();
     if (revisions.has(ref.revision)) {
       throw new Error(
@@ -257,7 +286,7 @@ export function createCompletionPolicyRegistry(
     revisions.add(ref.revision);
     revisionsById.set(ref.id, revisions);
 
-    const body = readCompletionPolicyBody(snapshot.body);
+    const body = readCompletionPolicyBody(rawBody);
     if (body === undefined) {
       throw new Error(
         "completion-policy: declaration " +
@@ -267,9 +296,12 @@ export function createCompletionPolicyRegistry(
         ' completion policy ({ version, default: "deny" | "ungranted", rules })',
       );
     }
+    // Hash the NORMALIZED body this registry stores: the reader copies exactly
+    // the admitted fields, so a live accessor cannot answer differently between
+    // the digest check and the stored snapshot.
     let actual: string;
     try {
-      actual = contractDigest(snapshot.body);
+      actual = contractDigest(body);
     } catch (error) {
       throw new Error(
         "completion-policy: declaration " +
@@ -596,7 +628,7 @@ export function loadCompletionPolicies(
     // The catalog is untrusted input, so a value whose reads raise is a
     // malformed entry rather than an escaping exception.
     try {
-      if (!isRecord(entry)) {
+      if (!isPlainRecord(entry)) {
         issues.push({
           kind: "malformed-catalog-entry",
           index,
@@ -604,13 +636,14 @@ export function loadCompletionPolicies(
         });
         return;
       }
-      const id = nonEmptyString(entry.id);
-      const revision = nonEmptyString(entry.revision);
+      const id = identifierString(entry.id);
+      const revision = identifierString(entry.revision);
       if (id === undefined || revision === undefined) {
         issues.push({
           kind: "malformed-catalog-entry",
           index,
-          message: "does not declare non-empty string id and revision fields",
+          message:
+            "does not declare non-empty string id and revision fields without NUL characters",
         });
         return;
       }
@@ -645,7 +678,12 @@ export function loadCompletionPolicies(
   // 2. Group the host's authorizations by identity. The same identity with two
   //    different digests is a contradictory instruction: nothing is installed
   //    for it, because picking either digest would be arbitrary.
-  const digestsByIdentity = new Map<string, Set<string>>();
+  interface AuthorizationGroup {
+    readonly id: string;
+    readonly revision: string;
+    readonly digests: Set<string>;
+  }
+  const authorizationsByIdentity = new Map<string, AuthorizationGroup>();
   input.authorized.forEach((ref, index) => {
     try {
       if (!isCompletionPolicyRef(ref)) {
@@ -653,14 +691,21 @@ export function loadCompletionPolicies(
           kind: "malformed-authorization",
           index,
           message:
-            "is not { id, revision, digest } of non-empty strings, so it names no policy",
+            "is not { id, revision, digest } of non-empty strings without NUL characters, so it names no policy",
         });
         return;
       }
       const identity = identityKey(ref.id, ref.revision);
-      const digests = digestsByIdentity.get(identity) ?? new Set<string>();
-      digests.add(ref.digest);
-      digestsByIdentity.set(identity, digests);
+      const group = authorizationsByIdentity.get(identity);
+      if (group === undefined) {
+        authorizationsByIdentity.set(identity, {
+          id: ref.id,
+          revision: ref.revision,
+          digests: new Set<string>([ref.digest]),
+        });
+        return;
+      }
+      group.digests.add(ref.digest);
     } catch (error) {
       issues.push({
         kind: "malformed-authorization",
@@ -670,15 +715,14 @@ export function loadCompletionPolicies(
     }
   });
 
-  const authorizedIdentities = [...digestsByIdentity.keys()].sort(compareText);
+  const authorizedIdentities = [...authorizationsByIdentity.entries()].sort(
+    ([, left], [, right]) =>
+      compareText(left.id, right.id) || compareText(left.revision, right.revision),
+  );
   const snapshots: CompletionPolicySnapshot[] = [];
-  for (const identity of authorizedIdentities) {
-    const digests = [...(digestsByIdentity.get(identity) ?? new Set<string>())].sort(
-      compareText,
-    );
-    const parts = splitIdentity(identity);
-    if (parts === undefined) continue;
-    const { id, revision } = parts;
+  for (const [identity, authorization] of authorizedIdentities) {
+    const { id, revision } = authorization;
+    const digests = [...authorization.digests].sort(compareText);
     if (digests.length > 1) {
       issues.push({
         kind: "conflicting-authorization",
@@ -707,7 +751,7 @@ export function loadCompletionPolicies(
   // 3. Report the catalog entries the host did not authorize. They are simply
   //    not part of this capability; the report is evidence, not a failure.
   for (const entry of catalogOrder) {
-    if (digestsByIdentity.has(identityKey(entry.id, entry.revision))) continue;
+    if (authorizationsByIdentity.has(identityKey(entry.id, entry.revision))) continue;
     issues.push({
       kind: "not-authorized",
       id: entry.id,
@@ -728,18 +772,7 @@ function readCatalogPolicy(
 ):
   | { readonly snapshot: CompletionPolicySnapshot }
   | { readonly issue: CompletionPolicyLoadIssue } {
-  let body: CompletionPolicyBody | undefined;
-  try {
-    body = readCompletionPolicyBody(entry.body);
-  } catch (error) {
-    return {
-      issue: {
-        kind: "malformed-policy",
-        ref,
-        message: "could not be read: " + errorText(error),
-      },
-    };
-  }
+  const body = readCompletionPolicyBody(entry.body);
   if (body === undefined) {
     return {
       issue: {
@@ -753,8 +786,20 @@ function readCatalogPolicy(
     };
   }
   // The reader admits no key it does not copy, so the digest of the READ body
-  // is the digest of the accepted declaration.
-  const actual = contractDigest(body);
+  // is the digest of the accepted declaration. Hashing can still refuse an
+  // oversized/bizarre body; TOTAL means that becomes an issue, never a throw.
+  let actual: string;
+  try {
+    actual = contractDigest(body);
+  } catch (error) {
+    return {
+      issue: {
+        kind: "malformed-policy",
+        ref,
+        message: "cannot be content-addressed: " + errorText(error),
+      },
+    };
+  }
   if (actual !== ref.digest) {
     return { issue: { kind: "digest-mismatch", ref, actual } };
   }
@@ -765,28 +810,14 @@ function readCatalogPolicy(
 
 // ── Identity helpers ────────────────────────────────────────────────────────
 
-/** The flat key of one policy identity; NUL cannot occur in an id. */
+/** The collision-free composite key of one policy identity. */
 function identityKey(id: string, revision: string): string {
-  return id + "\u0000" + revision;
+  return tupleKey([id, revision]);
 }
 
-/** Split one identity key back into its two parts. */
-function splitIdentity(
-  identity: string,
-): { readonly id: string; readonly revision: string } | undefined {
-  const separator = identity.indexOf("\u0000");
-  if (separator < 0) return undefined;
-  return {
-    id: identity.slice(0, separator),
-    revision: identity.slice(separator + 1),
-  };
-}
-
-/** The flat key of one mapping; NUL cannot occur in an id. */
+/** The collision-free composite key of one mapping. */
 function mappingKey(mapping: CompletionPolicyMapping): string {
-  return (
-    mapping.graphId + "\u0000" + mapping.nodeId + "\u0000" + mapping.outcome
-  );
+  return tupleKey([mapping.graphId, mapping.nodeId, mapping.outcome]);
 }
 
 // ── Primitives ──────────────────────────────────────────────────────────────

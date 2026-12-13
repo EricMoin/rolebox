@@ -28,6 +28,7 @@ import type { ExecutionIdentity } from "./validators.ts";
 import {
   approvalBlockRefusal,
   controlStopRefusal,
+  quoteText,
   refusalForStoppingDecision,
   refused,
   stateRefusal,
@@ -56,6 +57,16 @@ export type PreflightReading =
 export type StateRecordReading =
   | { readonly record: GraphStateRecord | undefined }
   | { readonly refusal: OutcomeRuntimeRefusal };
+
+export type SettlementPreconditionsReading =
+  | {
+    kind: "ok";
+    at: number;
+    hostIdentity: HostIdentityReading;
+    state: OutcomeGraphState;
+    identity: ExecutionIdentity;
+  }
+  | { kind: "refusal"; refusal: OutcomeRuntimeRefusal };
 
 export function justAcceptedResultOf(
   validation: SubmissionValidation,
@@ -86,11 +97,11 @@ export function resolveSettlementPreconditions(input: {
   runPreflight: (now: number | undefined, invocation?: HostIdentityReading) => PreflightReading;
   readStateRecord: () => StateRecordReading;
   readPlanState: (record: GraphStateRecord) => OutcomeReading<OutcomeGraphState>;
-}): { kind: "ok"; at: number; hostIdentity: HostIdentityReading; state: OutcomeGraphState; identity: ExecutionIdentity } | { kind: "refusal"; refusal: OutcomeRuntimeRefusal } {
+}): SettlementPreconditionsReading {
   const preflight = input.runPreflight(input.now, input.invocation);
   if ("refusal" in preflight) return { kind: "refusal", refusal: preflight.refusal };
   const { at, hostIdentity } = preflight;
-  // A RUN-WIDE TRUSTED CONTROL COMMAND ENDS THE RUN (P3 item 1): only a
+  // A RUN-WIDE TRUSTED CONTROL COMMAND ENDS THE RUN: only a
   // `cancel` or a `budget-stop` records the run's control fact, and no
   // submission — the worker's or the host's — advances a run it stopped. A
   // NODE-SCOPED `failure`/`timeout` does NOT stop the run: it ends one
@@ -123,21 +134,25 @@ export function resolveSettlementPreconditions(input: {
   }
   const state = stateReading.value;
 
-  const identity = resolveSettlementIdentity(
-    {
+  const identity = resolveSettlementIdentity({
+    context: {
       graphId: input.graphId,
       plan: input.plan,
       planRevision: input.planRevision,
     },
-    input.proposal,
+    proposal: input.proposal,
     state,
     hostIdentity,
-    input.source,
-    input.expectedAttemptId,
-    input.hostCompletion,
-  );
+    source: input.source,
+    ...(input.expectedAttemptId === undefined
+      ? {}
+      : { expectedAttemptId: input.expectedAttemptId }),
+    ...(input.hostCompletion === undefined
+      ? {}
+      : { hostCompletion: input.hostCompletion }),
+  });
   if (identity.kind === "refused") return { kind: "refusal", refusal: identity.refusal };
-  // A STOPPED ATTEMPT ACCEPTS NOTHING (P3 item 1). A trusted `failure`,
+  // A STOPPED ATTEMPT ACCEPTS NOTHING. A trusted `failure`,
   // `timeout`, `cancel` or `budget-stop` that names THIS attempt ended it, so
   // nothing this submission carries can settle it — the attempt's result would
   // be a second, contradictory terminal fact about an execution a trusted
@@ -152,7 +167,7 @@ export function resolveSettlementPreconditions(input: {
       runControl(input.ledger, input.graphId),
     ) };
   }
-  // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL CANNOT SETTLE (P3 item 3). The
+  // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL CANNOT SETTLE. The
   // durable request row is the ONLY source of this fact — no field of the
   // submission is read, so an `approved` flag inside the payload reaches
   // nothing. The check runs AFTER the attempt is resolved (the request is
@@ -205,7 +220,7 @@ export function classifySubmissionVerdict(input: {
   if (verdict.kind === "controlled") {
     return { kind: "result", result: refused([controlStopRefusal(graphId, verdict.control)]) };
   }
-  // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL ACCEPTS NOTHING (P3 item 3). The
+  // AN ATTEMPT PAUSED ON A TRUSTED APPROVAL ACCEPTS NOTHING. The
   // ledger's own guard refused the batch because the attempt carries an
   // approval request whose status is not `approved` — or because a raising
   // command committed while this submission was being validated — so nothing
@@ -213,7 +228,7 @@ export function classifySubmissionVerdict(input: {
   // of the rule the fast path applies before validation: whichever of the
   // raising command and the acceptance COMMITS first is the fact that stands,
   // and no field of the submission is consulted either way.
-  // A STOPPED ATTEMPT ACCEPTS NOTHING (P3 item 1). The ledger's own guard
+  // A STOPPED ATTEMPT ACCEPTS NOTHING. The ledger's own guard
   // refused the batch because a stopping decision for this attempt committed
   // while the submission was being decided — after the fast path above read
   // the attempt's decisions — so nothing was written and the attempt is
@@ -236,8 +251,8 @@ export function classifySubmissionVerdict(input: {
   if (verdict.kind === "approval-blocked") {
     return { kind: "result", result: refused([approvalBlockRefusal(verdict.request)]) };
   }
-  // A SUPERSEDED ATTEMPT ACCEPTS NOTHING (P3 item 2, the retry). The ledger's
-  // own guard refused the batch because a trusted retry replaced this attempt
+  // A SUPERSEDED ATTEMPT ACCEPTS NOTHING (the retry). The ledger's own guard
+  // refused the batch because a trusted retry replaced this attempt
   // while the submission was being decided, so the attempt's result would
   // belong to an execution the node no longer holds. It is answered by name,
   // exactly like a control stop, and NEVER as a settlement: the successor
@@ -258,7 +273,7 @@ export function classifySubmissionVerdict(input: {
           " was SUPERSEDED by the trusted retry decided at " +
           String(verdict.decision.decidedAt) +
           " (" +
-          verdict.decision.reason +
+          quoteText(verdict.decision.reason) +
           ") while this submission was being decided, so nothing was accepted: no " +
           "receipt, no accepted event, no state advance and no successor effect was " +
           "written for it — the successor attempt " +
@@ -267,8 +282,8 @@ export function classifySubmissionVerdict(input: {
       },
     ]) };
   }
-  // A CLOSED RUN ACCEPTS NOTHING (P3 item 2, the re-execution). The ledger's
-  // own guard refused the batch because the attempt belongs to a run a
+  // A CLOSED RUN ACCEPTS NOTHING (the re-execution). The ledger's own guard
+  // refused the batch because the attempt belongs to a run a
   // run-scoped retry already superseded: accepting it would write a new
   // terminal fact about a run whose receipts are the record of what it
   // accepted. Answered by name, exactly like a control stop, and NEVER as a

@@ -106,12 +106,64 @@ export interface ExecutionProtocolRegistryInput {
   readonly handlers: readonly ExecutionProtocolHandler[];
 }
 
+/** The fields the capability surface reads; each must be pinned before freeze. */
+const HANDLER_CAPABILITY_FIELDS = [
+  "completion",
+  "submissionIngress",
+  "legacyCompletion",
+] as const;
+
+/**
+ * Validate one raw handler and read its version without trusting the value's
+ * shape.
+ *
+ * Freezing only locks own data properties: an accessor keeps answering (and an
+ * inherited field is not even an own property of the frozen object), so either
+ * could move the capability surface after registration. A non-object handler is
+ * a descriptive programmer error, never a TypeError from a property read.
+ */
+function readHandlerVersion(handler: unknown, index: number): number {
+  if (typeof handler !== "object" || handler === null || Array.isArray(handler)) {
+    const received =
+      handler === null ? "null" : Array.isArray(handler) ? "an array" : typeof handler;
+    throw new Error(
+      `execution-protocol: handler at index ${index} is ${received}, not an object — a protocol handler must be an object with an own data version`,
+    );
+  }
+  const versionDescriptor = Object.getOwnPropertyDescriptor(handler, "version");
+  if (versionDescriptor === undefined || !("value" in versionDescriptor)) {
+    throw new Error(
+      "execution-protocol: handler version is not an own data property — Object.freeze cannot pin an accessor or an inherited value, so the registered protocol could move after construction",
+    );
+  }
+  for (const field of HANDLER_CAPABILITY_FIELDS) {
+    const descriptor = Object.getOwnPropertyDescriptor(handler, field);
+    if (descriptor === undefined) {
+      if (field in handler) {
+        throw new Error(
+          `execution-protocol: handler field ${field} is inherited rather than an own data property — Object.freeze cannot pin a value supplied by the prototype`,
+        );
+      }
+      continue;
+    }
+    if (!("value" in descriptor)) {
+      throw new Error(
+        `execution-protocol: handler field ${field} is an accessor rather than an own data property — Object.freeze cannot pin a getter's answer`,
+      );
+    }
+  }
+  return versionDescriptor.value as number;
+}
+
 /**
  * Build a deeply frozen execution-protocol registry from explicit handler
  * capabilities.
  *
  * Legality is checked HERE rather than left to the loader, because each
  * violation is a programmer error with exactly one sensible owner:
+ * - a handler that is not an object, or whose version/capability fields are not
+ *   own data properties — an accessor or inherited field survives freezing, so
+ *   the registered capability could move afterwards;
  * - a version that is not a positive safe integer — missing, `null`, a
  *   string, a non-integer, zero, negative, `NaN` / `Infinity`, or an integer
  *   outside the safe range — is not a protocol identifier at all, so it can
@@ -130,9 +182,15 @@ export interface ExecutionProtocolRegistryInput {
 export function createExecutionProtocolRegistry(
   input: ExecutionProtocolRegistryInput,
 ): ExecutionProtocolRegistry {
+  if (typeof input !== "object" || input === null || !Array.isArray(input.handlers)) {
+    throw new Error(
+      "execution-protocol: registry input must carry a handlers array",
+    );
+  }
   const versions = new Set<number>();
-  for (const handler of input.handlers) {
-    const version = handler.version;
+  const handlers: ExecutionProtocolHandler[] = [];
+  for (const [index, rawHandler] of input.handlers.entries()) {
+    const version = readHandlerVersion(rawHandler, index);
     if (
       typeof version !== "number" ||
       !Number.isSafeInteger(version) ||
@@ -148,14 +206,15 @@ export function createExecutionProtocolRegistry(
       );
     }
     versions.add(version);
+    handlers.push(rawHandler as ExecutionProtocolHandler);
   }
 
   // Freeze the handler objects the caller handed us (identity is preserved: a
   // verdict carries the SAME handler object it matched) and copy the array
   // before freezing, so the registry owns its own membership.
-  for (const handler of input.handlers) Object.freeze(handler);
+  for (const handler of handlers) Object.freeze(handler);
   return Object.freeze({
-    handlers: Object.freeze([...input.handlers]),
+    handlers: Object.freeze([...handlers]),
   });
 }
 

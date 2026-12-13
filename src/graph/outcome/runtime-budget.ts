@@ -3,14 +3,21 @@ import {
   NO_BUDGET_LIMITS, buildBudgetReport, hasBudgetLimits, nodeBudgetLimitsOf, readRunBudget,
   type BudgetUsageAmounts, type NodeBudgetLimits,
 } from "../domain/budget.ts";
-import type { AcceptanceLedger, AcceptanceLedgerTx, BudgetUsageResult } from "../ledger/types.ts";
+import type {
+  AcceptanceLedger,
+  AcceptanceLedgerTx,
+  BudgetLedger,
+  BudgetUsageResult,
+  RunControlLedger,
+} from "../ledger/types.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { dispatchEffectIdOf } from "./dispatch-effects.ts";
 import { ledgerReadRefusal, readRuntimeClock, refused } from "./runtime-refusals.ts";
 import { describeValue, isRecord } from "../domain/reading.ts";
 import type {
   OutcomeAttemptUsage,
-  OutcomeBudgetReading, OutcomeBudgetUsageEntry, OutcomeBudgetUsageOutcome,
+  OutcomeBudgetReading, OutcomeBudgetUsageEntry,
+  OutcomeBudgetUsageOutcome, OutcomeBudgetUsageReport,
   OutcomeRuntimeRefusal,
 } from "./runtime-contract.ts";
 
@@ -25,13 +32,45 @@ type OutcomeBudgetUsageReading =
   | { readonly kind: "ok"; readonly attempts: readonly OutcomeAttemptUsage[]; readonly now: number | undefined }
   | { readonly kind: "malformed"; readonly refusal: OutcomeRuntimeRefusal };
 
+/**
+ * The closed key sets of the usage-report ingress, as literals so a field
+ * added to the contract without updating the reader is a compile error rather
+ * than a silently accepted (or silently ignored) key.
+ */
+const USAGE_REPORT_KEY_LITERALS = [
+  "attempts",
+  "now",
+] as const satisfies readonly (keyof OutcomeBudgetUsageReport)[];
+
+const ATTEMPT_USAGE_KEY_LITERALS = [
+  "nodeId",
+  "attemptId",
+  "executions",
+  "durationMs",
+  "inputTokens",
+  "outputTokens",
+  "costUsd",
+] as const satisfies readonly (keyof OutcomeAttemptUsage)[];
+
+type AssertNever<T extends never> = T;
+type _EveryUsageReportFieldIsRead = AssertNever<
+  Exclude<keyof OutcomeBudgetUsageReport, (typeof USAGE_REPORT_KEY_LITERALS)[number]>
+>;
+type _EveryAttemptUsageFieldIsRead = AssertNever<
+  Exclude<keyof OutcomeAttemptUsage, (typeof ATTEMPT_USAGE_KEY_LITERALS)[number]>
+>;
+
+const USAGE_REPORT_KEYS: readonly string[] = USAGE_REPORT_KEY_LITERALS;
+const ATTEMPT_USAGE_KEYS: readonly string[] = ATTEMPT_USAGE_KEY_LITERALS;
+
 /** Budget claims join the caller's transaction; usage reconciliation owns its transaction. */
 export class OutcomeRuntimeBudget {
   private readonly graphId: string;
   private readonly planRevision: string;
   private readonly budgetLimits: ReadonlyMap<string, NodeBudgetLimits>;
   private readonly budgetLimitRefusal: OutcomeRuntimeRefusal | undefined;
-  private readonly declaresBudgetLimits: boolean;
+  private readonly declaresRunBudgetLimit: boolean;
+  private readonly declaresNodeBudgetLimit: boolean;
 
   constructor(
     private readonly plan: CompiledPlan,
@@ -42,11 +81,16 @@ export class OutcomeRuntimeBudget {
     this.planRevision = plan.planRevision;
     const limits = new Map<string, NodeBudgetLimits>();
     let limitRefusal: OutcomeRuntimeRefusal | undefined;
-    let declares = false;
+    let declaresRun = false;
+    let declaresNode = false;
     try {
-      declares = readRunBudget(this.plan.budget)?.max_executions !== undefined;
+      declaresRun = readRunBudget(this.plan.budget)?.max_executions !== undefined;
     } catch (error) {
-      limitRefusal = { code: "budget-limit-unauthorized", path: "$.budget", message: String(error) };
+      limitRefusal = Object.freeze({
+        code: "budget-limit-unauthorized" as const,
+        path: "$.budget",
+        message: errorText(error),
+      });
     }
     for (const node of this.plan.nodes) {
       const reading = nodeBudgetLimitsOf(node.budget);
@@ -69,27 +113,39 @@ export class OutcomeRuntimeBudget {
         continue;
       }
       limits.set(node.id, reading.limits);
-      if (hasBudgetLimits(reading.limits)) declares = true;
+      if (hasBudgetLimits(reading.limits)) declaresNode = true;
     }
     this.budgetLimits = limits;
     this.budgetLimitRefusal = limitRefusal;
-    this.declaresBudgetLimits = declares;
+    this.declaresRunBudgetLimit = declaresRun;
+    this.declaresNodeBudgetLimit = declaresNode;
   }
 
   capabilityRefusal(): OutcomeRuntimeRefusal | undefined {
     if (this.budgetLimitRefusal !== undefined) return this.budgetLimitRefusal;
-    if (!this.declaresBudgetLimits) return undefined;
+    if (!this.declaresRunBudgetLimit && !this.declaresNodeBudgetLimit) return undefined;
     if (this.ledger.budget !== undefined) return undefined;
-    return {
-      code: "budget-unavailable",
-      path: "$.nodes",
+    const scope =
+      this.declaresRunBudgetLimit && this.declaresNodeBudgetLimit
+        ? {
+          path: "$.budget",
+          declared: "per-node resource budgets and a run-level execution budget",
+        }
+        : this.declaresRunBudgetLimit
+          ? { path: "$.budget", declared: "a run-level execution budget" }
+          : { path: "$.nodes", declared: "a per-node resource budget" };
+    return Object.freeze({
+      code: "budget-unavailable" as const,
+      path: scope.path,
       message:
         "outcome-runtime: plan revision " +
         this.planRevision +
-        " declares a per-node resource budget, and the substrate this runtime holds exposes " +
+        " declares " +
+        scope.declared +
+        ", and the substrate this runtime holds exposes " +
         "no budget surface — the ceilings could not be recorded as claims, so nothing was " +
         "started, resumed, advanced or settled under them",
-    };
+    });
   }
 
   private limitsOfNode(nodeId: string): NodeBudgetLimits {
@@ -216,15 +272,15 @@ export class OutcomeRuntimeBudget {
         },
       ]);
     }
-    const entries: OutcomeBudgetUsageEntry[] = [];
     try {
-      this.ledger.runInTransaction((tx) => {
+      const recorded = this.ledger.runInTransaction((tx) => {
         const surface = tx.budget;
         if (surface === undefined) {
           throw new Error(
             "outcome-runtime: the transaction exposes no budget surface although the ledger does",
           );
         }
+        const entries: OutcomeBudgetUsageEntry[] = [];
         for (const attempt of reportReading.attempts) {
           const result = surface.reconcileUsage({
             graphId: this.graphId,
@@ -243,6 +299,31 @@ export class OutcomeRuntimeBudget {
           });
           entries.push(usageEntryOf(result));
         }
+        // The ANSWER describes the run the first settled fact belongs to — the
+        // attempt's own claim decided that — falling back to the addressed run when
+        // this report carried no attempts at all.
+        const settledRunId = entries[0]?.runId ?? runId;
+        // THE REPORT BELONGS TO THE SAME FAILURE DOMAIN. Reading it inside the
+        // transaction means a report read that fails rolls every reconciliation
+        // back with it: the call answers `refused` only when nothing was
+        // recorded, never after the entries already committed.
+        const reading = this.reportAgainst(surface, tx.runs, settledRunId);
+        if (reading.kind === "refused") {
+          throw new Error(reading.refusal.message);
+        }
+        return {
+          entries: Object.freeze(entries),
+          settledRunId,
+          report: reading.report,
+        };
+      });
+      return Object.freeze({
+        kind: "recorded" as const,
+        graphId: this.graphId,
+        runId: recorded.settledRunId,
+        at,
+        entries: recorded.entries,
+        report: recorded.report,
       });
     } catch (error) {
       return refused([
@@ -257,20 +338,6 @@ export class OutcomeRuntimeBudget {
         },
       ]);
     }
-    // The ANSWER describes the run the first settled fact belongs to — the
-    // attempt's own claim decided that — falling back to the addressed run when
-    // this report carried no attempts at all.
-    const settledRunId = entries[0]?.runId ?? runId;
-    const reading = this.budgetReport(settledRunId);
-    if (reading.kind === "refused") return refused([reading.refusal]);
-    return Object.freeze({
-      kind: "recorded" as const,
-      graphId: this.graphId,
-      runId: settledRunId,
-      at,
-      entries: Object.freeze(entries),
-      report: reading.report,
-    });
   }
 
   /**
@@ -284,9 +351,10 @@ export class OutcomeRuntimeBudget {
    * check has passed, and nothing downstream reads a field this reader did not
    * read first.
    *
-   * The checks, their order and their wording are unchanged: the object itself,
-   * the attempts list, then each attempt's identity, execution count and four
-   * amounts.
+   * The checks are closed and ordered: the object itself and its closed key
+   * set, the attempts list, then each attempt's closed key set, identity,
+   * execution count and four amounts — an unknown key is refused by name so a
+   * misspelled amount cannot be silently counted as zero.
    */
   private readUsageReport(report: unknown): OutcomeBudgetUsageReading {
     const fail = (path: string, detail: string): OutcomeRuntimeRefusal => ({
@@ -301,6 +369,19 @@ export class OutcomeRuntimeBudget {
     });
     if (!isRecord(report)) {
       return { kind: "malformed", refusal: fail("$", "the report is not an object") };
+    }
+    for (const key of Object.keys(report)) {
+      if (!USAGE_REPORT_KEYS.includes(key)) {
+        return {
+          kind: "malformed",
+          refusal: fail(
+            "$." + key,
+            "unknown key " +
+            JSON.stringify(key) +
+            " — a usage report carries only attempts and now, and an unrecognized field is refused rather than ignored",
+          ),
+        };
+      }
     }
     const rawAttempts = report["attempts"];
     if (!Array.isArray(rawAttempts)) {
@@ -317,6 +398,21 @@ export class OutcomeRuntimeBudget {
       const path = "$.attempts[" + index + "]";
       if (!isRecord(attempt)) {
         return { kind: "malformed", refusal: fail(path, "the entry is not an object") };
+      }
+      for (const key of Object.keys(attempt)) {
+        if (!ATTEMPT_USAGE_KEYS.includes(key)) {
+          return {
+            kind: "malformed",
+            refusal: fail(
+              path + "." + key,
+              "unknown key " +
+              JSON.stringify(key) +
+              " — an attempt usage entry carries only nodeId, attemptId, executions, " +
+              "durationMs, inputTokens, outputTokens and costUsd, and an unrecognized field " +
+              "is refused rather than counted as zero",
+            ),
+          };
+        }
       }
       const nodeId = attempt["nodeId"];
       if (typeof nodeId !== "string" || nodeId.length === 0) {
@@ -395,7 +491,14 @@ export class OutcomeRuntimeBudget {
   }
 
   budgetReport(runId?: string): OutcomeBudgetReading {
-    const budget = this.ledger.budget;
+    return this.reportAgainst(this.ledger.budget, this.ledger.runs, runId);
+  }
+
+  private reportAgainst(
+    budget: BudgetLedger | undefined,
+    runs: RunControlLedger | undefined,
+    runId?: string,
+  ): OutcomeBudgetReading {
     if (budget === undefined) {
       return {
         kind: "refused",
@@ -424,7 +527,7 @@ export class OutcomeRuntimeBudget {
     let resolvedRunId: string | undefined = runId;
     if (resolvedRunId === undefined) {
       try {
-        resolvedRunId = this.ledger.runs?.readRun(this.graphId)?.runId;
+        resolvedRunId = runs?.readRun(this.graphId)?.runId;
       } catch (error) {
         return { kind: "refused", refusal: ledgerReadRefusal(this.graphId, error) };
       }

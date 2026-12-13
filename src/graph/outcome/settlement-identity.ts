@@ -1,16 +1,14 @@
 import type { CompiledPlan } from "../compiler/plan.ts";
-import { attemptCredentialDigest } from "./attempt-credential.ts";
-import type {
-  DispatchedNodeState,
-  OutcomeGraphState,
-  SettledNodeState,
-} from "./graph-state.ts";
+import { attemptEntryHoldingCredential } from "./attempt-credential.ts";
+import type { OutcomeGraphState } from "./graph-state.ts";
 import { hostIdentityCheckRefusal, type HostIdentityReading } from "./host-identity.ts";
 import { readOutcomeProposal } from "./proposal.ts";
 import type { HostCompletionExecution } from "./runtime-contract.ts";
 import {
   stateNodeOf,
   submissionIdOf,
+  UNCLAIMED_ATTEMPT_ID,
+  UNCLAIMED_SUBMISSION_ID,
   type OutcomeReading,
   type SettlementSource,
 } from "./runtime-readings.ts";
@@ -30,9 +28,9 @@ import type { ExecutionIdentity } from "./validators.ts";
  * placeholder identity so the acceptance core — the owner of the proposal
  * shape gate — refuses it with its own diagnostics.
  *
- * AND THEN THE HOST IDENTITY IS CHECKED (D9), against the attempt's OWN
- * recorded dispatch identity: a submission from another host invocation is
- * refused by name before any gate runs and before anything is written.
+ * AND THEN THE HOST IDENTITY IS CHECKED, against the attempt's OWN recorded
+ * dispatch identity: a submission from another host invocation is refused by
+ * name before any gate runs and before anything is written.
  *
  * THE SOURCE LABELS THE SUBMISSION KEY, AND ONLY THE KEY. `source` decides
  * whether the content address is `submission:<digest>` or the
@@ -42,27 +40,33 @@ import type { ExecutionIdentity } from "./validators.ts";
  * credential resolves to, so a credential can never be re-aimed at another
  * attempt by relabelling the delivery.
  */
-export function resolveSettlementIdentity(
-  context: {
+export interface SettlementIdentityInput {
+  readonly context: {
     readonly graphId: string;
     readonly plan: CompiledPlan;
     readonly planRevision: string;
-  },
-  proposal: unknown,
-  state: OutcomeGraphState,
-  hostIdentity: HostIdentityReading,
-  source: SettlementSource,
-  expectedAttemptId?: string,
-  hostCompletion?: HostCompletionExecution,
+  };
+  readonly proposal: unknown;
+  readonly state: OutcomeGraphState;
+  readonly hostIdentity: HostIdentityReading;
+  readonly source: SettlementSource;
+  readonly expectedAttemptId?: string;
+  readonly hostCompletion?: HostCompletionExecution;
+}
+
+export function resolveSettlementIdentity(
+  input: SettlementIdentityInput,
 ): OutcomeReading<ExecutionIdentity> {
+  const { context, proposal, state, hostIdentity, source, expectedAttemptId, hostCompletion } =
+    input;
   const reading = readOutcomeProposal(proposal);
   if (reading.kind === "malformed") {
     return {
       kind: "ok",
       value: {
         graphId: context.graphId,
-        attemptId: "unclaimed-attempt",
-        submissionId: "unclaimed-submission",
+        attemptId: UNCLAIMED_ATTEMPT_ID,
+        submissionId: UNCLAIMED_SUBMISSION_ID,
       },
     };
   }
@@ -84,21 +88,26 @@ export function resolveSettlementIdentity(
       },
     };
   }
-  // ── THE HOST-COMPLETION CHANNEL (P2 items 6/7) ─────────────────────────
+  // ── THE HOST-COMPLETION CHANNEL ────────────────────────────────────────
   //
   // A host-authenticated completion resolves its attempt from the HOST'S OWN
   // durable execution record — already corroborated by the caller — and from
   // the attempt the PERSISTED STATE records for the named node. It never
   // reads, requires or fabricates a bearer credential: a restart that lost
   // the value must still be able to settle the execution the host created
-  // (plan §3.3, "a trusted host completion must not depend on re-obtaining
-  // the worker's bearer").
+  // ("a trusted host completion must not depend on re-obtaining the worker's
+  // bearer").
   if (hostCompletion !== undefined) {
     if (reading.proposal.credential !== undefined) {
       return {
         kind: "refused",
         refusal: {
-          code: "malformed-natural-delivery",
+          // The malformed code names the channel the delivery arrived through:
+          // a host-derived completion is not a natural delivery.
+          code:
+            source === "host-derived"
+              ? "malformed-host-derived-completion"
+              : "malformed-natural-delivery",
           path: "$.credential",
           message:
             "outcome-runtime: a host-completion delivery for node " +
@@ -123,11 +132,7 @@ export function resolveSettlementIdentity(
       };
     }
     const recorded = stateNodeOf(state, reading.proposal.nodeId);
-    const recordedAttemptId =
-      recorded === undefined || recorded.status === "pending"
-        ? undefined
-        : recorded.attemptId;
-    if (recorded === undefined || recordedAttemptId !== expectedAttemptId) {
+    if (recorded === undefined) {
       return {
         kind: "refused",
         refusal: {
@@ -138,11 +143,8 @@ export function resolveSettlementIdentity(
             JSON.stringify(expectedAttemptId) +
             " of node " +
             JSON.stringify(reading.proposal.nodeId) +
-            " finished, but the persisted state records " +
-            (recordedAttemptId === undefined
-              ? "no attempt for that node"
-              : "attempt " + JSON.stringify(recordedAttemptId)) +
-            " — a completion fact is never re-bound to the node's current attempt",
+            " finished, but the persisted state records no attempt for that node — a " +
+            "completion fact is never re-bound to the node's current attempt",
         },
       };
     }
@@ -155,16 +157,33 @@ export function resolveSettlementIdentity(
           message:
             "outcome-runtime: node " +
             JSON.stringify(reading.proposal.nodeId) +
-            " records attempt " +
+            " is still pending, so no execution of it was ever dispatched for a host " +
+            "completion to describe attempt " +
             JSON.stringify(expectedAttemptId) +
-            " while still pending, so no execution of it was ever dispatched for a host " +
-            "completion to describe — nothing was settled",
+            " — nothing was settled",
         },
       };
     }
-    // The host identity constraint applies to this channel too (D9): the
-    // reference is the identity the DISPATCH recorded on the attempt, never
-    // the invocation that happens to be observing the completion.
+    if (recorded.attemptId !== expectedAttemptId) {
+      return {
+        kind: "refused",
+        refusal: {
+          code: "attempt-mismatch",
+          path: "$.attemptId",
+          message:
+            "outcome-runtime: the host reports attempt " +
+            JSON.stringify(expectedAttemptId) +
+            " of node " +
+            JSON.stringify(reading.proposal.nodeId) +
+            " finished, but the persisted state records attempt " +
+            JSON.stringify(recorded.attemptId) +
+            " — a completion fact is never re-bound to the node's current attempt",
+        },
+      };
+    }
+    // The host identity constraint applies to this channel too: the reference
+    // is the identity the DISPATCH recorded on the attempt, never the
+    // invocation that happens to be observing the completion.
     const hostIdentityCheck = hostIdentityCheckRefusal(
       recorded.dispatchIdentity,
       hostIdentity,
@@ -196,20 +215,12 @@ export function resolveSettlementIdentity(
       },
     };
   }
-  // Resolve the attempt the credential was ISSUED for. The scan is over the
-  // persisted binding — the DIGEST written on one attempt's entry — so the
-  // comparison is "does this presented credential hash to a recorded
-  // verifier", never "does it equal a stored copy of itself". It is never an
-  // index into the node the proposal happens to name.
-  const presented = attemptCredentialDigest(credential);
-  let holder: DispatchedNodeState | SettledNodeState | undefined;
-  for (const node of state.nodes) {
-    if (node.status === "pending") continue;
-    if (node.attemptCredentialDigest === presented) {
-      holder = node;
-      break;
-    }
-  }
+  // Resolve the attempt the credential was ISSUED for with the SAME scan the
+  // submission ingress uses: the comparison is "does this presented credential
+  // hash to a recorded verifier on one attempt's entry", never "does it equal
+  // a stored copy of itself", and it is never an index into the node the
+  // proposal happens to name.
+  const holder = attemptEntryHoldingCredential(state.nodes, credential);
   if (holder === undefined) {
     return {
       kind: "refused",
@@ -271,7 +282,7 @@ export function resolveSettlementIdentity(
       },
     };
   }
-  // THE HOST IDENTITY IS THE ADDITIONAL CONSTRAINT (D9), checked AFTER the
+  // THE HOST IDENTITY IS THE ADDITIONAL CONSTRAINT, checked AFTER the
   // credential resolved the attempt and BEFORE any decision is taken. The
   // reference is the identity the DISPATCH recorded on this attempt's entry —
   // never the current invocation and never the node's current attempt — so an

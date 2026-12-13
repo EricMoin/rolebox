@@ -17,9 +17,11 @@ import { describe, it, expect } from "vitest";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -35,6 +37,7 @@ import {
   type ArtifactDeposit,
 } from "../../src/graph/store/artifacts.ts";
 import { readArtifact } from "../../src/graph/outcome/validators.ts";
+import { GraphStoreWriteError } from "../../src/graph/store/errors.ts";
 
 function withRoot<T>(fn: (root: string) => T): T {
   const root = mkdtempSync(join(tmpdir(), "artifact-retention-"));
@@ -180,6 +183,87 @@ describe("THE PROPERTY: a retained revision survives the path changing", () => {
       expect(Buffer.compare(consumed.bytes, A)).toBe(0);
       expect(digestOf(consumed.bytes)).toBe(judged.evidence.digest);
       expect(digestOf(consumed.bytes)).not.toBe(digestOf(B));
+    });
+  });
+});
+
+describe("artifact store boundary hardening", () => {
+  it("refuses to build a path from an invalid or traversing artifact id", () => {
+    withRoot((root) => {
+      for (const invalid of [
+        "sha256:../outside",
+        "sha256:../../etc/passwd",
+        "sha256:abc",
+        "../outside",
+        "",
+      ]) {
+        let caught: unknown;
+        try {
+          artifactObjectPath(root, invalid);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, invalid).toBeInstanceOf(GraphStoreWriteError);
+        if (caught instanceof GraphStoreWriteError) {
+          expect(caught.problem).toBe("invalid-record");
+          expect(caught.message).toContain("not a sha256 content identity");
+        }
+      }
+      // The control: a real id still names the object under the artifacts dir.
+      const valid = artifactIdOf(digestOf(A));
+      expect(artifactObjectPath(root, valid)).toBe(
+        join(root, ARTIFACT_STORE_DIR, digestOf(A)),
+      );
+    });
+  });
+
+  it("discards its temporary file when publication cannot finish", () => {
+    withRoot((root) => {
+      const id = artifactIdOf(digestOf(A));
+      const directory = join(root, ARTIFACT_STORE_DIR);
+      // Occupy the content path with a directory: link fails (EEXIST), the
+      // existing entry does not verify, and the temporary must be discarded.
+      mkdirSync(join(directory, digestOf(A)), { recursive: true });
+      const result = putArtifact(root, A);
+      expect(result.kind).toBe("problem");
+      const leftovers = readdirSync(directory).filter((name) => name.startsWith(".deposit-"));
+      expect(leftovers).toEqual([]);
+      expect(readdirSync(join(directory, digestOf(A)))).toEqual([]);
+      expect(id).toBe(artifactIdOf(digestOf(A)));
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a symlinked object instead of following it", () => {
+    withRoot((root) => {
+      const directory = join(root, ARTIFACT_STORE_DIR);
+      mkdirSync(directory, { recursive: true });
+      const outside = join(root, "outside-bytes.bin");
+      writeFileSync(outside, A);
+      const id = artifactIdOf(digestOf(A));
+      symlinkSync(outside, join(directory, digestOf(A)));
+
+      const read = readArtifactById(root, id);
+      expect(read.kind).toBe("problem");
+      if (read.kind !== "problem") return;
+      expect(read.reason).toContain("not a regular file");
+
+      // A deposit does not follow or replace the symlink either.
+      const deposit = putArtifact(root, A);
+      expect(deposit.kind).toBe("problem");
+      expect(Buffer.compare(readFileSync(outside), A)).toBe(0);
+    });
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a symlinked artifact store directory", () => {
+    withRoot((root) => {
+      const outside = join(root, "outside-dir");
+      mkdirSync(outside);
+      symlinkSync(outside, join(root, ARTIFACT_STORE_DIR));
+      const result = putArtifact(root, A);
+      expect(result.kind).toBe("problem");
+      if (result.kind !== "problem") return;
+      expect(result.reason).toContain("not a real directory");
+      expect(readdirSync(outside)).toEqual([]);
     });
   });
 });

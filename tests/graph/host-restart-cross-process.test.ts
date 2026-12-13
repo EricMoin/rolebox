@@ -1,11 +1,12 @@
 import { spawnProcess, readableToText } from "../../scripts/node-process.ts";
 
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { waitForFiles } from "../helpers/barrier.ts";
 import {
   XPROC_GRAPH_ID,
   persistXprocGraph,
@@ -199,23 +200,6 @@ async function runWorker(
   return report;
 }
 
-/** Wait for the dispatch marker file, or fail with what is missing. */
-async function waitForMarker(path: string, what: string): Promise<void> {
-  const deadline = Date.now() + BARRIER_DEADLINE_MS;
-  for (;;) {
-    if (existsSync(path)) return;
-    if (Date.now() > deadline) {
-      throw new Error(
-        "the restart barrier did not complete within " +
-          String(BARRIER_DEADLINE_MS) +
-          "ms; missing: " +
-          what,
-      );
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, 2));
-  }
-}
-
 /** `--key value` pairs every mode needs. */
 function workerArgs(
   fixture: { readonly storeRoot: string; readonly workspaceDir: string },
@@ -261,9 +245,17 @@ describe("host restart — a real process boundary recovers the completion bindi
 
     // ── THE BARRIER: the recovery process starts only after the dispatch
     // process wrote its marker, so no sleep decides the outcome.
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // ── PROCESS TWO: a FRESH process recovers, asked to READ the terminal
@@ -279,13 +271,12 @@ describe("host restart — a real process boundary recovers the completion bindi
     expect(recovered.completed).toEqual([XPROC_GRAPH_ID + ":work#1:accepted"]);
     expect(recovered.delivered).toEqual([]);
     expect(recovered.refused).toEqual([]);
-    // The attempt's credential VALUE did not survive the restart, so the run
-    // path reports that it will not re-issue one for an effect the platform may
-    // already have — and the completion settles the attempt anyway, through the
-    // host's own execution record. Both facts are reported; neither is guessed.
-    expect(recovered.effectRefusals).toEqual([
-      XPROC_GRAPH_ID + ":credential-reissue-forbidden",
-    ]);
+    // The attempt's credential VALUE did not survive the restart, but the
+    // effect row already records a returned create, so recovery reconciles it
+    // as recorded-started without re-issuing or re-delivering anything — and
+    // the completion settles the attempt through the host's own execution
+    // record.
+    expect(recovered.effectRefusals).toEqual([]);
     expect(recovered.record?.status).toBe("settled");
     expect(recovered.record?.attemptId).toBe("work#1");
     expect(recovered.record?.outcomeId).toBe("done");
@@ -335,9 +326,17 @@ describe("host restart — a real process boundary recovers the completion bindi
     ]);
     expect(dispatched.pid).not.toBe(process.pid);
     expect(dispatched.executionRow?.state).toBe("created");
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // ── PROCESS TWO: the platform says the execution has NOT finished. The
@@ -359,12 +358,10 @@ describe("host restart — a real process boundary recovers the completion bindi
         status: "running",
       },
     ]);
-    // A RUNNING execution is not a refusal — it is work still in flight — so
-    // the only per-effect refusal is the lost credential, which is never
-    // re-issued for an effect the platform may already hold.
-    expect(running.effectRefusals).toEqual([
-      XPROC_GRAPH_ID + ":credential-reissue-forbidden",
-    ]);
+    // A RUNNING execution is not a refusal — it is work still in flight — and
+    // the started effect is reconciled as recorded-started without touching
+    // its lost credential or re-delivering it.
+    expect(running.effectRefusals).toEqual([]);
     // The attempt is EXACTLY where the dispatching process left it.
     expect(running.record?.status).toBe("dispatched");
     expect(running.record?.events).toBe(0);
@@ -398,9 +395,17 @@ describe("host restart — a real process boundary recovers the completion bindi
       }),
     ]);
     expect(dispatched.record?.status).toBe("dispatched");
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // A host with NO execution-observation port (the shipped adapters' position
@@ -412,12 +417,11 @@ describe("host restart — a real process boundary recovers the completion bindi
     expect(unobserved.completed).toEqual([]);
     expect(unobserved.delivered).toEqual([]);
     expect(unobserved.refused).toEqual([]);
-    // TWO refusals, both honest: the lost credential is never re-issued for an
-    // effect the platform may already have, and the completion cannot be
-    // observed. The attempt is unsettled and REPORTED, which is the difference
-    // between a block and a silent strand.
+    // ONE refusal, and it is honest: the completion cannot be observed. The
+    // started effect is reconciled as recorded-started without touching its
+    // lost credential. The attempt is unsettled and REPORTED, which is the
+    // difference between a block and a silent strand.
     expect(unobserved.effectRefusals).toEqual([
-      XPROC_GRAPH_ID + ":credential-reissue-forbidden",
       XPROC_GRAPH_ID + ":completion-unsettled",
     ]);
     // AND IT IS NAMED FOR THE HOST TO KEEP LISTENING TO (P2 item 6): the
@@ -468,9 +472,17 @@ describe("host restart — a real process boundary recovers the completion bindi
     expect(dispatched.delivered).toEqual(["work#1"]);
     expect(dispatched.executionRow?.state).toBe("creating");
     expect(dispatched.executionRow?.executionId).toBeNull();
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // ── PROCESS TWO: a FRESH process whose platform port can name the
@@ -547,9 +559,17 @@ describe("host restart — a real process boundary recovers the completion bindi
     ]);
     expect(dispatched.pid).not.toBe(process.pid);
     expect(dispatched.delivered).toEqual(["work#1"]);
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // ── PROCESS TWO: a FRESH process whose platform read reports the execution
@@ -614,9 +634,17 @@ describe("host restart — a real process boundary recovers the completion bindi
       }),
     ]);
     expect(dispatched.executionRow?.state).toBe("creating");
-    await waitForMarker(
-      join(fixture.markerDir, "dispatched-work#1.marker"),
-      "the dispatching process's marker",
+    await waitForFiles(
+      [
+        {
+          path: join(fixture.markerDir, "dispatched-work#1.marker"),
+          what: "the dispatching process's marker",
+        },
+      ],
+      {
+        timeoutMs: BARRIER_DEADLINE_MS,
+        description: "the restart barrier",
+      },
     );
 
     // The platform's port is installed and answers UNKNOWN: the effect may
@@ -633,13 +661,11 @@ describe("host restart — a real process boundary recovers the completion bindi
     expect(blocked.primed).toBe(true);
     expect(blocked.record?.events).toBe(0);
     expect(blocked.record?.status).toBe("dispatched");
-    // The row is EXACTLY where the dead process left it, and the lost
-    // credential is reported rather than re-issued.
+    // The row is EXACTLY where the dead process left it; the started effect is
+    // reconciled as recorded-started and the lost credential is not needed.
     expect(blocked.executionRow?.state).toBe("creating");
     expect(blocked.executionRow?.executionId).toBeNull();
-    expect(blocked.effectRefusals).toEqual([
-      XPROC_GRAPH_ID + ":credential-reissue-forbidden",
-    ]);
+    expect(blocked.effectRefusals).toEqual([]);
     expect(blocked.awaitingCompletion).toEqual([]);
   });
 });

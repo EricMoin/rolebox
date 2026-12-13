@@ -10,15 +10,15 @@
  * that names nothing is refused, and memory durability writes nothing durable.
  *
  * THE RECORD IS A ROW OF THE WORKSPACE'S ONE GRAPH STORE NOW. It used to be a
- * whole-file JSON authority beside the acceptance ledger; P1 item 3 replaced
- * that file with the store's `graph_invocation_origins` table, so these cases
- * assert the same capabilities against the substrate that holds them today —
+ * whole-file JSON authority beside the acceptance ledger; the unified store's
+ * `graph_invocation_origins` table replaced that file, so these cases assert the
+ * same capabilities against the substrate that holds them today —
  * including that a store this build cannot read is REFUSED rather than treated
  * as "no origins".
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
 import { HostInvocationOrigins } from "../../src/graph/host/invocation-origins.ts";
 import { GraphStoreFormatError } from "../../src/graph/store/errors.ts";
@@ -88,9 +88,9 @@ describe("HostInvocationOrigins", () => {
     const root = makeTmpDir("invocation-origins-corrupt-");
     mkdirSync(root, { recursive: true });
     writeFileSync(graphStoreFilePath(root), "{ not json", "utf8");
-    // O2 (§8.2): pin the refusal's own CLASS and problem. A bare toThrow()
-    // cannot tell a store refusal from an unrelated crash, and this file is not
-    // SQLite, so the gate must refuse it as foreign — never as "no origins".
+    // Pin the refusal's own CLASS and problem. A bare toThrow() cannot tell a
+    // store refusal from an unrelated crash, and this file is not SQLite, so
+    // the gate must refuse it as foreign — never as "no origins".
     const refusal = (() => {
       try {
         HostInvocationOrigins.open({ root, durability: "file" });
@@ -104,8 +104,19 @@ describe("HostInvocationOrigins", () => {
     // A ZERO-BYTE authoritative file is a damaged store, never a fresh one.
     const emptyRoot = makeTmpDir("invocation-origins-empty-");
     mkdirSync(emptyRoot, { recursive: true });
-    writeFileSync(graphStoreFilePath(emptyRoot), "", "utf8");
-    expect(() => HostInvocationOrigins.open({ root: emptyRoot, durability: "file" })).toThrow();
+    const emptyPath = graphStoreFilePath(emptyRoot);
+    writeFileSync(emptyPath, "", "utf8");
+    const emptyRefusal = (() => {
+      try {
+        HostInvocationOrigins.open({ root: emptyRoot, durability: "file" });
+      } catch (error) {
+        return error instanceof GraphStoreFormatError ? error : undefined;
+      }
+      return undefined;
+    })();
+    expect(emptyRefusal?.problem).toBe("foreign-store");
+    expect(existsSync(emptyPath)).toBe(true);
+    expect(readFileSync(emptyPath).byteLength).toBe(0);
   });
 
   it("stores its record in the same file as the acceptance ledger", async () => {

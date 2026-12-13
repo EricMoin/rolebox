@@ -32,6 +32,7 @@ import {
 } from "../../src/graph/domain/budget.ts";
 import type { BudgetLedger } from "../../src/graph/ledger/types.ts";
 import { GraphStore } from "../../src/graph/store/graph-store.ts";
+import { GraphStoreWriteError } from "../../src/graph/store/errors.ts";
 import { GRAPH_STORE_TABLES } from "../../src/graph/store/schema.ts";
 
 const GRAPH = "budget.store";
@@ -521,6 +522,29 @@ describe("the dispatch budget — which limits a plan authorizes", () => {
     );
   });
 
+  it("refuses a hostile getter or Proxy as budget-limit-invalid instead of throwing", () => {
+    const hostile = {};
+    Object.defineProperty(hostile, "max_input_tokens", {
+      enumerable: true,
+      get() {
+        throw new Error("boom");
+      },
+    });
+    const proxy = new Proxy({}, {
+      ownKeys() {
+        throw new Error("no keys for you");
+      },
+    });
+    for (const spec of [hostile, proxy]) {
+      const reading = nodeBudgetLimitsOf(spec);
+      expect(reading.kind).toBe("refused");
+      if (reading.kind !== "refused") continue;
+      expect(reading.refusal.code).toBe("budget-limit-invalid");
+      expect(reading.refusal.key).toBe("$");
+      expect(reading.refusal.message).toContain("could not be read safely");
+    }
+  });
+
   it("refuses a limit key the v3 grammar never authorizes instead of defaulting it", () => {
     // The grammar refuses this key at the declaration boundary (checked below).
     // This is the SECOND boundary: a spec reaching the runtime or the control
@@ -610,5 +634,104 @@ describe("run execution limits", () => {
       expect(reopened.budget.reserveDispatch({ ...first, nodeId: "review", attemptId: "review#1", effectId: "dispatch:review#1" }).kind).toBe("exhausted");
       expect(reopened.budget.reservationsOf(GRAPH)).toHaveLength(1);
     } finally { reopened.close(); }
+  });
+});
+
+describe("releaseReservation — a missed release is never reported as a replay", () => {
+  it("refuses a release whose node does not own the reservation", () => {
+    const { store } = openStoreWithRun();
+    try {
+      withBudget(store, (budget) =>
+        budget.reserveDispatch(reserveInput("work#1", { inputTokens: 1000 })),
+      );
+      let caught: unknown;
+      try {
+        store.budget.releaseReservation({
+          graphId: GRAPH,
+          runId: RUN,
+          nodeId: "other-node",
+          attemptId: "work#1",
+          at: NOW + 5,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(GraphStoreWriteError);
+      if (caught instanceof GraphStoreWriteError) {
+        expect(caught.problem).toBe("invalid-record");
+        expect(caught.message).toContain("other-node");
+      }
+      expect(store.budget.readReservation(GRAPH, "work#1", RUN)?.status).toBe("reserved");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("refuses a release that changed no row while the reservation is still reserved", () => {
+    const { store } = openStoreWithRun();
+    try {
+      withBudget(store, (budget) =>
+        budget.reserveDispatch(reserveInput("work#1", { inputTokens: 1000 })),
+      );
+      store.run(
+        "CREATE TEMP TRIGGER ignore_release BEFORE UPDATE ON " +
+          GRAPH_STORE_TABLES.budgetReservations +
+          " WHEN NEW.status = 'released' BEGIN SELECT RAISE(IGNORE); END",
+      );
+      let caught: unknown;
+      try {
+        store.budget.releaseReservation({
+          graphId: GRAPH,
+          runId: RUN,
+          nodeId: "work",
+          attemptId: "work#1",
+          at: NOW + 5,
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(GraphStoreWriteError);
+      if (caught instanceof GraphStoreWriteError) {
+        expect(caught.problem).toBe("invalid-record");
+        expect(caught.message).toContain("still reserved");
+      }
+      expect(store.budget.readReservation(GRAPH, "work#1", RUN)?.status).toBe("reserved");
+    } finally {
+      store.close();
+    }
+  });
+});
+
+describe("the budget report — every row counts and duplicate node ids sum", () => {
+  it("sums duplicate usage rows for one node and includes undeclared node ids in totals", () => {
+    const usage = (nodeId: string, executions: number, inputTokens: number) => ({
+      nodeId,
+      executions,
+      used: { executions: 0, durationMs: 0, inputTokens, outputTokens: 0, costUsd: 0 },
+      reserved: { executions: 0, durationMs: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      unknownUsageAttempts: 0,
+    });
+    const report = buildBudgetReport({
+      graphId: GRAPH,
+      planRevision: "plan-1",
+      nodes: [
+        { nodeId: "work", limits: limitsOf({ inputTokens: 10 }) },
+        { nodeId: "idle", limits: limitsOf({ outputTokens: 5 }) },
+      ],
+      usage: [
+        usage("work", 1, 6),
+        usage("work", 2, 7),
+        usage("ghost", 4, 11),
+      ],
+    });
+    const work = report.nodes.find((node) => node.nodeId === "work");
+    expect(work?.executions).toBe(3);
+    expect(work?.used.inputTokens).toBe(13);
+    expect(work?.overruns).toEqual([
+      { nodeId: "work", kind: "input_tokens", limit: 10, used: 13, overBy: 3 },
+    ]);
+    expect(report.totals.executions).toBe(7);
+    expect(report.totals.inputTokens).toBe(24);
+    expect(report.nodes.map((node) => node.nodeId)).toEqual(["work", "idle"]);
   });
 });

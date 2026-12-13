@@ -22,7 +22,8 @@
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
+import { callsMatching, hasCall, readSource } from "../helpers/ast-inspect.ts";
 import { removeTempTrees } from "./helpers/temp-dirs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -570,18 +571,25 @@ describe("the shipped entries assemble the capability set (static wiring check)"
   it("calls the one assembly, hands the registry to host and toolset, and constructs no empty registry", () => {
     const repoRoot = join(import.meta.dirname, "..", "..");
     for (const { source, assembly } of entries) {
-      const sourceText = readFileSync(join(repoRoot, source), "utf8");
-      const assemblyText = readFileSync(join(repoRoot, assembly), "utf8");
+      const sourceInspection = readSource(join(repoRoot, source));
+      const assemblyInspection = assembly === source
+        ? sourceInspection
+        : readSource(join(repoRoot, assembly));
       if (assembly !== source) {
-        expect(sourceText).toContain("openDshGraphRuntime(");
+        expect(hasCall(sourceInspection, { callee: "openDshGraphRuntime" })).toBe(true);
       }
-      expect(assemblyText).toContain("GraphApplication.open({");
-      expect(assemblyText).toContain("graphApplication.createTools(");
+      expect(hasCall(assemblyInspection, {
+        callee: "GraphApplication.open",
+        args: [{ kind: "object" }],
+      })).toBe(true);
+      expect(hasCall(assemblyInspection, { callee: "graphApplication.createTools" })).toBe(true);
       // The frozen gap this package closes: no shipped source path may install
       // an EMPTY validator registry again.
-      for (const text of [sourceText, assemblyText]) {
-        expect(text).not.toContain("createValidatorRegistry([])");
-        expect(text).not.toContain("createValidatorRegistry([");
+      for (const inspection of [sourceInspection, assemblyInspection]) {
+        expect(callsMatching(inspection, {
+          callee: "createValidatorRegistry",
+          args: [{ kind: "array" }],
+        }), inspection.fileName).toEqual([]);
       }
     }
   });

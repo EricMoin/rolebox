@@ -307,13 +307,33 @@ describe("acceptance — the accepted path", () => {
   it("records the artifact a committed acceptance referenced", async () => {
     await withLedger(async (ledger, dir) => {
       const root = artifactRoot(dir);
-      const read = readArtifact(root, "evidence/report.txt");
-      expect(read.kind).toBe("read");
-      if (read.kind !== "read") return;
-      expect(read.evidence.size).toBe(Buffer.byteLength("artifact-bytes"));
-
-      const result = submitOutcome({ ...requestFor(root), ledger });
+      const validators = createValidatorRegistry([
+        {
+          id: ARTIFACT_REFERENCE_VALIDATOR_ID,
+          version: ARTIFACT_REFERENCE_VALIDATOR_VERSION,
+          implementation: createArtifactReferenceValidator({ artifactStoreRoot: dir }),
+        },
+      ]);
+      const result = submitOutcome({
+        ...requestFor(root, { validators }),
+        ledger,
+      });
       expect(result.kind).toBe("submitted");
+      if (result.kind !== "submitted") return;
+      expect(result.decision.kind).toBe("accepted");
+
+      const retained = ledger.retainedArtifacts(GRAPH, ATTEMPT);
+      expect(retained).toHaveLength(1);
+      expect(retained?.[0]).toMatchObject({
+        ref: "evidence/report.txt",
+        size: Buffer.byteLength("artifact-bytes"),
+      });
+      expect(retained?.[0]?.digest).toMatch(/^[0-9a-f]{64}$/);
+
+      const consumed = ledger.readAcceptedArtifact(GRAPH, ATTEMPT, "evidence/report.txt");
+      expect(consumed.kind).toBe("read");
+      if (consumed.kind !== "read") return;
+      expect(Buffer.compare(consumed.bytes, Buffer.from("artifact-bytes"))).toBe(0);
     });
   });
 });
@@ -784,8 +804,11 @@ describe("proposal canonical form", () => {
     const data = normalized.data as { nested: { list: number[] } };
     expect(Object.isFrozen(data.nested)).toBe(true);
     expect(Object.isFrozen(data.nested.list)).toBe(true);
-    // Idempotent: normalizing the canonical form changes nothing.
-    expect(proposalDigest(normalized)).toBe(proposalDigest(normalized));
+    // Idempotent: normalizing the canonical form again returns the same
+    // canonical form and digest.
+    const again = normalizeProposal(normalized);
+    expect(again).toEqual(normalized);
+    expect(proposalDigest(again)).toBe(proposalDigest(normalized));
   });
 
   it("refuses an unrepresentable payload before hashing", () => {

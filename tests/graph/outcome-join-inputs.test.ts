@@ -675,17 +675,6 @@ describe("the arm set agrees with the dispatches it produces (G1)", () => {
         "c#6",
         "p#7",
       ]);
-      console.log(
-        "[probe:blocked-candidate] dispatched=" +
-          JSON.stringify(attemptIds(reentered.dispatched)) +
-          " c=" +
-          JSON.stringify({
-            status: c.status,
-            attemptId: c.attemptId,
-            inputs: boundRefs(c),
-            arrivals: c.arrivals?.map((arrival) => arrival.from + "@" + arrival.attemptId),
-          }),
-      );
     });
   });
 });
@@ -733,19 +722,6 @@ describe("a loop consumer is bound to the attempt that opened THIS round (R4)", 
       expect(deliveredTo(harness, "work#5")?.inputs?.[0]?.payload).toEqual({
         kind: "value", value: { revision: "r2" },
       });
-      console.log(
-        "[probe:loop-binding] bound=" +
-          JSON.stringify(
-            harness.requests.map(
-              (request) =>
-                request.attemptId +
-                "<-" +
-                (request.inputs ?? [])
-                  .map((input) => input.from + "@" + input.attemptId)
-                  .join(","),
-            ),
-          ),
-      );
     });
   });
 });
@@ -810,21 +786,6 @@ describe("a join binds the attempts of ITS round (R4)", () => {
         "a#6",
         "b#7",
       ]);
-      console.log(
-        "[probe:loop-join-inputs] bindings=" +
-          JSON.stringify(
-            harness.requests
-              .filter((request) => (request.inputs ?? []).length > 0)
-              .map(
-                (request) =>
-                  request.attemptId +
-                  "<-" +
-                  (request.inputs ?? [])
-                    .map((input) => input.from + "@" + input.attemptId)
-                    .join(","),
-              ),
-          ),
-      );
     });
   });
 });
@@ -1019,7 +980,6 @@ describe("the assembly reads the WHOLE advance's re-entries (D1)", () => {
   async function driveLateReentry(producerIdSortsFirst: boolean): Promise<void> {
     const consumer = producerIdSortsFirst ? "z" : "c";
     const producer = producerIdSortsFirst ? "b" : "f";
-    const order = producerIdSortsFirst ? "producer-id-first" : "consumer-id-first";
     await withHarness(lateReentryDeclaration(producerIdSortsFirst), (harness) => {
       harness.runtime.start(NOW);
 
@@ -1088,26 +1048,6 @@ describe("the assembly reads the WHOLE advance's re-entries (D1)", () => {
       expect(deliveredTo(harness, consumer + "#5")?.inputs).toEqual(armed.inputs);
       // Its named refusal is gone: the round it waited for has produced.
       expect(refusalCodes(settled.state, consumer)).toEqual([]);
-      console.log(
-        "[probe:late-reentry] order=" +
-          order +
-          " driven=" +
-          JSON.stringify(attemptIds(driven.dispatched)) +
-          " waiting=" +
-          JSON.stringify({
-            status: waiting.status,
-            attemptId: waiting.attemptId,
-            refusals: refusalCodes(driven.state, consumer),
-            arrivals: (waiting.arrivals ?? []).map(
-              (arrival) => arrival.from + "@" + arrival.attemptId,
-            ),
-          }) +
-          " armed=" +
-          JSON.stringify({
-            attemptId: armed.attemptId,
-            inputs: boundRefs(armed),
-          }),
-      );
     });
   }
 

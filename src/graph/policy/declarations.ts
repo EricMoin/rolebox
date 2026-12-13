@@ -1,7 +1,9 @@
 import { errorText } from "../../utils/error-text.ts";
+import { containsNul, tupleKey } from "../domain/reading.ts";
 import {
   completionPolicyRefOf,
   createCompletionPolicyRegistry,
+  describeCompletionPolicy,
   loadCompletionPolicies,
   type CompletionPolicyBody,
   type CompletionPolicyCatalogEntry,
@@ -60,7 +62,10 @@ export const COMPLETION_POLICY_AUTHORIZATION_ENV =
 
 /** What {@link loadGraphCompletionPolicies} produced. */
 export interface GraphCompletionPolicyLoadResult extends CompletionPolicyLoadResult {
-  /** The content-pinned refs the configuration authorized and the catalog held. */
+  /**
+   * The content-pinned refs the configuration authorized AND the loader
+   * actually installed — never a ref whose declaration was refused.
+   */
   readonly authorized: readonly CompletionPolicyRef[];
 }
 
@@ -75,8 +80,11 @@ export interface GraphCompletionPolicyLoadResult extends CompletionPolicyLoadRes
  * installs a body that does not hash to the ref it names.
  *
  * TOTAL: every rejection is an issue, and neither a malformed document nor an
- * unreadable body throws. The default environment installs NOTHING, which is
- * the honest shipped default: a repository declaration is not an authorization.
+ * unreadable body throws. A container of the wrong type (`declare` or
+ * `authorize` not an array) fails closed: it is reported and contributes no
+ * declarations or authorizations from that field. The default environment
+ * installs NOTHING, which is the honest shipped default: a repository
+ * declaration is not an authorization.
  */
 export function loadGraphCompletionPolicies(
   env: Readonly<Record<string, string | undefined>> = {},
@@ -126,17 +134,23 @@ export function loadGraphCompletionPolicies(
   }
   const document = parsed as Record<string, unknown>;
   const declaredRaw = document.declare;
-  const declared: readonly unknown[] =
-    declaredRaw === undefined ? [] : Array.isArray(declaredRaw) ? declaredRaw : [declaredRaw];
-  if (declaredRaw !== undefined && !Array.isArray(declaredRaw)) {
-    issues.push(
-      Object.freeze({
-        kind: "malformed-catalog-entry",
-        index: 0,
-        message:
-          "the configured declare field is not an array of declarations, so no host declaration was installed",
-      }),
-    );
+  let declared: readonly unknown[] = [];
+  if (declaredRaw !== undefined) {
+    if (Array.isArray(declaredRaw)) {
+      declared = declaredRaw;
+    } else {
+      // FAIL CLOSED: a wrongly-shaped `declare` installs nothing. It is never
+      // coerced into a one-element list while the issue claims nothing was
+      // installed.
+      issues.push(
+        Object.freeze({
+          kind: "malformed-catalog-entry",
+          index: 0,
+          message:
+            "the configured declare field is not an array of declarations, so no host declaration was installed",
+        }),
+      );
+    }
   }
   const combined: CompletionPolicyCatalogEntry[] = [
     ...catalog,
@@ -147,17 +161,21 @@ export function loadGraphCompletionPolicies(
     ),
   ];
   const authorizeRaw = document.authorize;
-  const tokens: readonly unknown[] =
-    authorizeRaw === undefined ? [] : Array.isArray(authorizeRaw) ? authorizeRaw : [authorizeRaw];
-  if (authorizeRaw !== undefined && !Array.isArray(authorizeRaw)) {
-    issues.push(
-      Object.freeze({
-        kind: "malformed-authorization",
-        index: 0,
-        message:
-          "the configured authorize field is not an array of id@revision tokens, so nothing was authorized",
-      }),
-    );
+  let tokens: readonly unknown[] = [];
+  if (authorizeRaw !== undefined) {
+    if (Array.isArray(authorizeRaw)) {
+      tokens = authorizeRaw;
+    } else {
+      // FAIL CLOSED: a wrongly-shaped `authorize` authorizes nothing.
+      issues.push(
+        Object.freeze({
+          kind: "malformed-authorization",
+          index: 0,
+          message:
+            "the configured authorize field is not an array of id@revision tokens, so nothing was authorized",
+        }),
+      );
+    }
   }
   const authorized: CompletionPolicyRef[] = [];
   const seen = new Set<string>();
@@ -183,7 +201,20 @@ export function loadGraphCompletionPolicies(
           message:
             "authorization " +
             JSON.stringify(token) +
-            " is not id@revision (the id must not contain @)",
+            " is not id@revision with non-empty id and revision (the last @ separates the revision)",
+        }),
+      );
+      return;
+    }
+    if (containsNul(id) || containsNul(revision)) {
+      issues.push(
+        Object.freeze({
+          kind: "malformed-authorization",
+          index,
+          message:
+            "authorization " +
+            JSON.stringify(token) +
+            " contains a NUL (\\u0000) character in its id or revision — policy identities are compared as exact strings",
         }),
       );
       return;
@@ -222,16 +253,28 @@ export function loadGraphCompletionPolicies(
       );
       return;
     }
-    const key = id + "\u0000" + revision;
+    const key = tupleKey([id, revision]);
     if (seen.has(key)) return;
     seen.add(key);
     authorized.push(ref);
   });
   const loaded = loadCompletionPolicies({ catalog: combined, authorized });
+  // REPORT ONLY WHAT WAS INSTALLED: an authorized token whose declaration was
+  // refused by the loader (malformed body, digest mismatch, ...) contributes
+  // no capability, so it must not appear in the host's installed-capability
+  // view or its logs. Preserve the configuration's authorization order.
+  const installedRefKeys = new Set(
+    loaded.registry.policies.map((snapshot) =>
+      tupleKey([snapshot.ref.id, snapshot.ref.revision, snapshot.ref.digest]),
+    ),
+  );
+  const installedAuthorized = authorized.filter((ref) =>
+    installedRefKeys.has(tupleKey([ref.id, ref.revision, ref.digest])),
+  );
   return {
     registry: loaded.registry,
     issues: Object.freeze([...issues, ...loaded.issues]),
-    authorized: Object.freeze(authorized),
+    authorized: Object.freeze(installedAuthorized),
   };
 }
 
@@ -252,43 +295,33 @@ export function describeCompletionPolicyIssue(
     case "conflicting-authorization":
       return (
         "authorization conflict for " +
-        JSON.stringify(issue.id) +
-        "@" +
-        JSON.stringify(issue.revision) +
+        describeCompletionPolicy({ id: issue.id, revision: issue.revision }) +
         ": digests " +
         issue.digests.join(", ")
       );
     case "not-authorized":
       return (
         "declaration " +
-        JSON.stringify(issue.id) +
-        "@" +
-        JSON.stringify(issue.revision) +
+        describeCompletionPolicy({ id: issue.id, revision: issue.revision }) +
         " is present in the catalog and NOT authorized, so it is not installed"
       );
     case "catalog-missing":
       return (
         "authorization names " +
-        JSON.stringify(issue.ref.id) +
-        "@" +
-        JSON.stringify(issue.ref.revision) +
+        describeCompletionPolicy(issue.ref) +
         " and the catalog does not offer it"
       );
     case "malformed-policy":
       return (
         "declaration " +
-        JSON.stringify(issue.ref.id) +
-        "@" +
-        JSON.stringify(issue.ref.revision) +
+        describeCompletionPolicy(issue.ref) +
         " is not a readable completion policy: " +
         issue.message
       );
     case "digest-mismatch":
       return (
         "declaration " +
-        JSON.stringify(issue.ref.id) +
-        "@" +
-        JSON.stringify(issue.ref.revision) +
+        describeCompletionPolicy(issue.ref) +
         " does not hash to the authorized digest " +
         issue.ref.digest +
         " (it hashes to " +

@@ -351,13 +351,15 @@ describe("conflicting evidence across gates refuses the submission", () => {
         ),
         ledger: fixture.ledger,
       });
-      const codes = expectRefusedWithNothingWritten(
+      expectRefusedWithNothingWritten(
         result,
         fixture,
         "conflicting-artifact-evidence",
       );
-      expect(codes).toContain("conflicting-artifact-evidence");
       if (result.kind !== "refused") return;
+      // Neither revision won: the accepted result row does not exist, so no
+      // consumer can be handed a revision list assembled from two readings.
+      expect(fixture.ledger.readAcceptedArtifact(GRAPH, ATTEMPT, REF).kind).toBe("problem");
       const message = result.refusals.map((refusal) => refusal.message).join(" | ");
       expect(message).toContain(JSON.stringify(REF));
       expect(message).toContain(artifactIdOf(digestOf(A)));
@@ -390,20 +392,4 @@ describe("conflicting evidence across gates refuses the submission", () => {
     });
   });
 
-  it("a file that changes between the gates is refused, not accepted with a stitched revision", async () => {
-    await withFixture(async (fixture) => {
-      const result = submitOutcome({
-        ...requestFor(
-          fixture,
-          BOTH_GATES_PLAN,
-          registryOf({ fixture, artifactGate: artifactGateAround(fixture, undefined, B) }),
-        ),
-        ledger: fixture.ledger,
-      });
-      // Neither revision won: the accepted result row does not exist, so no
-      // consumer can be handed a revision list assembled from two readings.
-      expectRefusedWithNothingWritten(result, fixture, "conflicting-artifact-evidence");
-      expect(fixture.ledger.readAcceptedArtifact(GRAPH, ATTEMPT, REF).kind).toBe("problem");
-    });
-  });
 });

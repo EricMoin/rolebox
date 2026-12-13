@@ -178,4 +178,9 @@ describe("inherited worker task tools", () => {
     expect(inheritedWorkerTaskTools(["docs_read", "docs_write", "browse_open", "rb_browse_open", "dispatch", "graph_control", "team_create"],
       { "docs_*": false, docs_read: true, "browse_*": false })).toEqual(["docs_read"]);
   });
+
+  it("reads only own policy entries, not prototype members", () => {
+    const polluted = Object.create({ docs_read: false }) as Record<string, boolean>;
+    expect(inheritedWorkerTaskTools(["docs_read"], polluted)).toEqual(["docs_read"]);
+  });
 });

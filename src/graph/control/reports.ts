@@ -47,6 +47,8 @@ export function budgetReportField(
   const nodes: { readonly nodeId: string; readonly limits: NodeBudgetLimits }[] = [];
   for (const node of plan.nodes) {
     const reading = nodeBudgetLimitsOf(node.budget);
+    // A single malformed node limit fails closed: the whole report is hidden
+    // rather than showing ceilings the writer could not validate.
     if (reading.kind === "refused") return {};
     nodes.push({ nodeId: node.id, limits: reading.limits });
   }

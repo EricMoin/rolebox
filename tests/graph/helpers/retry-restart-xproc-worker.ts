@@ -1,7 +1,8 @@
 import { spawnProcess } from "../../../scripts/node-process.ts";
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { waitForFiles } from "../../helpers/barrier.ts";
 
 import type { GraphDeclarationV3 } from "../../../src/graph/compiler/declaration-v3.ts";
 import { OutcomeHost } from "../../../src/graph/host/outcome-host.ts";
@@ -363,7 +364,10 @@ async function mintRace(
       throw new Error("retry-restart-xproc-worker: the run carries no re-execution order");
     }
     writeFileSync(join(markerDir, "ready-" + id + ".marker"), "");
-    await waitForMarker(join(markerDir, "go.marker"));
+    await waitForFiles([{ path: join(markerDir, "go.marker"), label: "go.marker" }], {
+      timeoutMs: 15_000,
+      description: "retry-restart-xproc-worker",
+    });
     const successorRunId =
       RETRY_RESTART_GRAPH + "@" + String(now) + "+" + String(current.runSeq + 1);
     let won = false;
@@ -401,18 +405,6 @@ async function mintRace(
     });
   } finally {
     ledger.close();
-  }
-}
-
-/** Wait for one barrier marker file, or fail with the path that never arrived. */
-async function waitForMarker(path: string): Promise<void> {
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    if (existsSync(path)) return;
-    if (Date.now() > deadline) {
-      throw new Error("retry-restart-xproc-worker: the barrier marker never arrived: " + path);
-    }
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
   }
 }
 

@@ -6,6 +6,7 @@ import { storeIdentityPath, verifyStoreIdentity } from "./identity.ts";
 import type { DatabaseDriver } from "../../memory/db-driver.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { GraphStoreFormatError } from "./errors.ts";
+import { malformedRow } from "./row-readers.ts";
 import {
   GRAPH_STORE_COLUMNS,
   GRAPH_STORE_FORMAT_VERSION,
@@ -44,6 +45,39 @@ export type StoreDirectoryReading =
     readonly files: readonly string[];
   };
 
+/** Whether one directory entry exists and holds bytes (checked defensively). */
+function isNonEmptyEntry(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).size > 0;
+  } catch {
+    // A file that cannot be stat'ed is not evidence of records; the gate
+    // reports the store it was actually asked to open.
+    return false;
+  }
+}
+
+/**
+ * The non-empty retired per-graph containers (`engine-*.json`) under one
+ * directory, sorted by name.
+ *
+ * The retired v2 layout wrote one such file per graph; this build has no decoder
+ * for them. A missing/unreadable directory or a path that cannot be stat'ed is
+ * not evidence of records, so it is omitted rather than reported.
+ */
+export function retiredEngineStateFiles(directory: string): readonly string[] {
+  let names: string[];
+  try {
+    names = readdirSync(directory, { encoding: "utf-8" });
+  } catch {
+    return [];
+  }
+  return names.sort().filter((name) =>
+    name.startsWith(RETIRED_AUTHORITY_PREFIX) &&
+    name.endsWith(RETIRED_AUTHORITY_SUFFIX) &&
+    isNonEmptyEntry(join(directory, name))
+  );
+}
+
 /** Classify the workspace's store directory without creating or changing it. */
 export function readStoreDirectory(root: string): StoreDirectoryReading {
   const filePath = graphStoreFilePath(root);
@@ -59,31 +93,12 @@ export function readStoreDirectory(root: string): StoreDirectoryReading {
   }
   if (existsSync(storeIdentityPath(filePath))) return { kind: "missing-bound-store", filePath };
   const retired: string[] = [];
-  const note = (name: string): void => {
-    const path = join(root, name);
-    try {
-      if (existsSync(path) && statSync(path).size > 0) retired.push(name);
-    } catch {
-      // A file that cannot be stat'ed is not evidence of records; the gate
-      // reports the store it was actually asked to open.
-    }
-  };
-  for (const name of RETIRED_AUTHORITY_FILES) note(name);
-  // The RETIRED PER-GRAPH CONTAINER (P1 item 5): `engine-<slug>.json` files
-  // this build no longer writes and has no decoder for. A directory listing is
-  // only consulted when the authoritative file is absent, and a listing that
-  // fails is not evidence of records — the same containment the loop above has.
-  let listed: string[] = [];
-  try {
-    listed = readdirSync(root, { encoding: "utf-8" });
-  } catch {
-    listed = [];
+  for (const name of RETIRED_AUTHORITY_FILES) {
+    if (isNonEmptyEntry(join(root, name))) retired.push(name);
   }
-  for (const name of listed.sort()) {
-    if (name.startsWith(RETIRED_AUTHORITY_PREFIX) && name.endsWith(RETIRED_AUTHORITY_SUFFIX)) {
-      note(name);
-    }
-  }
+  // The retired per-graph containers are consulted only when the authoritative
+  // file is absent.
+  retired.push(...retiredEngineStateFiles(root));
   if (retired.length === 0) return { kind: "absent", filePath };
   return { kind: "retired", filePath, files: Object.freeze(retired.sort()) };
 }
@@ -219,10 +234,31 @@ export function verifyStore(db: DatabaseDriver, filePath: string): void {
   verifyStoreIdentity(db, filePath);
 }
 
-/** Every table this format owns, in gate order. */
-const TABLE_ORDER = Object.keys(GRAPH_STORE_COLUMNS) as Array<
-  keyof typeof GRAPH_STORE_TABLES
->;
+/**
+ * Every table role this format owns, in gate order.
+ *
+ * Spelled as a typed list rather than an `Object.keys` cast so the gate's order
+ * is explicit and every entry is checked against the table vocabulary.
+ */
+const TABLE_ORDER = Object.freeze([
+  "meta",
+  "receipts",
+  "acceptedEvents",
+  "pendingEffects",
+  "graphState",
+  "acceptedResults",
+  "definitions",
+  "executions",
+  "credentials",
+  "executionObservations",
+  "workerChannels",
+  "origins",
+  "runs",
+  "controlDecisions",
+  "runReexecutions",
+  "approvalRequests",
+  "budgetReservations",
+] as const satisfies readonly (keyof typeof GRAPH_STORE_TABLES)[]);
 
 /** The user tables a SQLite file holds, sorted; a foreign file fails here. */
 export function inspectTables(db: DatabaseDriver, filePath: string): string[] {
@@ -363,16 +399,86 @@ function inspectColumns(
   return columns;
 }
 
+/** Normalize whitespace and the optional `IF NOT EXISTS` marker for DDL comparison. */
+function normalizeTableDeclaration(sql: string): string {
+  return sql
+    .replace(/^CREATE TABLE IF NOT EXISTS /, "CREATE TABLE ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/;\s*$/, "");
+}
+
+/** The CREATE TABLE declaration this format generates for one table role. */
+function expectedTableDeclaration(table: keyof typeof GRAPH_STORE_TABLES): string {
+  const name = GRAPH_STORE_TABLES[table];
+  const marker = "CREATE TABLE IF NOT EXISTS " + name + " (";
+  const statement = SCHEMA_STATEMENTS.find((entry) => entry.startsWith(marker));
+  if (statement === undefined) {
+    // An internal catalog invariant, not a property of the store being read.
+    throw new Error("graph-store: the schema catalog has no declaration for " + name);
+  }
+  return normalizeTableDeclaration(statement);
+}
+
+/** Read one table's stored declaration from `sqlite_master`, or refuse unreadable text. */
+function readTableDeclaration(
+  db: DatabaseDriver,
+  table: keyof typeof GRAPH_STORE_TABLES,
+  filePath: string,
+): string {
+  const name = GRAPH_STORE_TABLES[table];
+  let raw: unknown;
+  try {
+    raw = db
+      .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(name);
+  } catch (error) {
+    throw new GraphStoreFormatError(
+      "incomplete-store",
+      filePath,
+      "graph-store: " +
+      filePath +
+      " carries " +
+      name +
+      ", but its declaration could not be read (" +
+      errorText(error) +
+      ") — refusing to open a store whose constraints this build cannot know",
+      undefined,
+      GRAPH_STORE_FORMAT_VERSION,
+    );
+  }
+  const row =
+    typeof raw === "object" && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : undefined;
+  const sql = row?.["sql"];
+  if (typeof sql !== "string" || sql.length === 0) {
+    throw new GraphStoreFormatError(
+      "incomplete-store",
+      filePath,
+      "graph-store: " +
+      filePath +
+      " carries " +
+      name +
+      ", but its stored declaration is missing — refusing to open a store whose constraints this build cannot know",
+      sql,
+      GRAPH_STORE_FORMAT_VERSION,
+    );
+  }
+  return normalizeTableDeclaration(sql);
+}
+
 /**
  * Refuse a store whose table is not the shape this format version writes.
  *
  * Table NAMES are not identity: a store can carry a `ledger_receipts` with a
- * renamed or dropped column, a retyped timestamp or a key that enforces
- * nothing, and the first statement against it would then fail with a raw driver
- * error — the very outcome the format gate exists to prevent. Every column's
- * name, affinity, NOT NULL declaration and PRIMARY KEY position is compared
- * against {@link GRAPH_STORE_COLUMNS}, and the whole file is refused BEFORE any
- * row is read.
+ * renamed or dropped column, a retyped timestamp, a dropped CHECK/UNIQUE or a
+ * key that enforces nothing, and the first statement against it would then fail
+ * with a raw driver error — the very outcome the format gate exists to prevent.
+ * Every column's name, affinity, NOT NULL declaration and PRIMARY KEY position is
+ * compared against {@link GRAPH_STORE_COLUMNS}, and the table's stored CREATE
+ * TABLE declaration is compared against the catalog-generated DDL; the whole
+ * file is refused BEFORE any row is read.
  */
 export function requireTableShape(
   db: DatabaseDriver,
@@ -411,6 +517,20 @@ export function requireTableShape(
         `column ${column.name} is not part of format ${GRAPH_STORE_FORMAT_VERSION}`,
       );
     }
+  }
+  const expectedDeclaration = expectedTableDeclaration(table);
+  const observedDeclaration = readTableDeclaration(db, table, filePath);
+  if (observedDeclaration !== expectedDeclaration) {
+    // COLUMNS ARE ONLY HALF THE SHAPE. A table can keep every column name,
+    // affinity, NOT NULL and key position while dropping a CHECK or a UNIQUE
+    // clause — the constraints the rule model relies on as "unrepresentable"
+    // facts. The stored CREATE TABLE text is compared against the declaration
+    // generated from the schema catalog (modulo whitespace and `IF NOT
+    // EXISTS`), so a missing/changed CHECK, UNIQUE, DEFAULT or key spelling is
+    // refused before any row is touched.
+    problems.push(
+      "the table declaration does not carry the CHECK/UNIQUE/key/default clauses this format writes",
+    );
   }
   if (problems.length === 0) return;
   throw new GraphStoreFormatError(
@@ -521,20 +641,7 @@ export function requireFormatVersion(db: DatabaseDriver, filePath: string): void
   }
 }
 
-/** Refuse one row that violates the record model (a hand-edited or foreign file). */
-export function malformedRow(
-  path: string,
-  table: string,
-  detail: string,
-): GraphStoreFormatError {
-  return new GraphStoreFormatError(
-    "malformed-row",
-    path,
-    `graph-store: a ${table} row of ${path} violates the record model: ${detail}`,
-    undefined,
-    GRAPH_STORE_FORMAT_VERSION,
-  );
-}
+export { malformedRow } from "./row-readers.ts";
 
 // ── Journal-mode inspection ─────────────────────────────────────────────────
 

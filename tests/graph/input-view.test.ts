@@ -444,6 +444,54 @@ describe("materializeInputView — a repeated delivery reuses what it published"
   });
 });
 
+// ── Failed-publication cleanup ──────────────────────────────────────────────
+
+describe("materializeInputView — a refusal cleans up what this delivery created", () => {
+  it("keeps a reused delivered file when the manifest refuses the view", async () => {
+    await withRoots((roots) => {
+      const retained = retain(roots.contentStoreRoot, A, REF);
+      const inputs = [inputOf([retained])];
+      const first = materialize(roots, inputs);
+      const file = first.entries[0]?.artifacts[0];
+      expect(file).toBeDefined();
+      if (file === undefined) return;
+      // The file was published by the FIRST delivery; this second delivery
+      // reuses it, then the manifest refuses. Cleanup must not delete it.
+      writeFileSync(first.manifestPath, "{}\n");
+      const refusals = refusalsOf(roots, inputs);
+      expect(refusals.map((refusal) => refusal.code)).toEqual([
+        "input-view-not-published",
+      ]);
+      expect(existsSync(file.path)).toBe(true);
+      expect(readFileSync(file.path).equals(A)).toBe(true);
+      expect(readFileSync(first.manifestPath, "utf8")).toBe("{}\n");
+    });
+  });
+
+  it("removes the files this delivery newly linked when a later file is refused", async () => {
+    await withRoots((roots) => {
+      const first = retain(roots.contentStoreRoot, A, REF);
+      const second = retain(roots.contentStoreRoot, B, OTHER_REF);
+      const directory = inputConsumerDirectory(roots.deliveryRoot, GRAPH, "review#2");
+      mkdirSync(directory, { recursive: true });
+      // Occupy the second artifact's target path with a directory so the first
+      // file is published and the second publication fails afterwards.
+      const secondTarget = join(directory, second.digest + ".txt");
+      mkdirSync(secondTarget);
+      const refusals = refusalsOf(roots, [
+        inputOf([first]),
+        inputOf([second], { kind: "absent" }, "other", "other#1"),
+      ]);
+      expect(refusals.map((refusal) => refusal.code)).toEqual([
+        "input-view-not-published",
+      ]);
+      expect(existsSync(join(directory, first.digest + ".txt"))).toBe(false);
+      expect(existsSync(secondTarget)).toBe(true);
+      expect(readdirSync(directory)).toEqual([second.digest + ".txt"]);
+    });
+  });
+});
+
 // ── The manifest ────────────────────────────────────────────────────────────
 
 /**

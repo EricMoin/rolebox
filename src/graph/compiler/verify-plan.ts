@@ -1,4 +1,6 @@
 import { readRunBudget } from "../domain/budget.ts";
+import { containsNul, isPlainRecord } from "../domain/reading.ts";
+import { readV3BudgetField } from "./declaration-fields.ts";
 import { normalizeWorkerToolPresentation, validateWorkerToolPreload } from "../domain/worker-tools.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { contractDigest, contractRefsEqual, isContractRef, type ContractRef } from "../contracts/contract-definition.ts";
@@ -57,8 +59,6 @@ type PersistedPlanBodyInput = Omit<
   "budget"
 > & { readonly budget?: unknown };
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 export type PlanBindingVerdict =
   | { readonly kind: "absent" }
   | { readonly kind: "verified" }
@@ -90,21 +90,21 @@ function verifyContractRecord(
   label: string,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   const contractSnapshots = value.contractSnapshots;
-  if (!isPlainObject(contractSnapshots)) {
+  if (!isPlainRecord(contractSnapshots)) {
     return {
       ok: false,
       reason: `${label} contractSnapshots is not a record keyed by contract digest`,
     };
   }
   const contractIdentities = value.contractIdentities;
-  if (!isPlainObject(contractIdentities)) {
+  if (!isPlainRecord(contractIdentities)) {
     return {
       ok: false,
       reason: `${label} contractIdentities is not a record keyed by contract id`,
     };
   }
   const nodeBindings = value.nodeBindings;
-  if (!isPlainObject(nodeBindings)) {
+  if (!isPlainRecord(nodeBindings)) {
     return {
       ok: false,
       reason: `${label} nodeBindings is not a record keyed by node id`,
@@ -116,7 +116,7 @@ function verifyContractRecord(
   for (const digest of Object.keys(contractSnapshots).sort()) {
     try {
       const entry = contractSnapshots[digest];
-      if (!isPlainObject(entry)) {
+      if (!isPlainRecord(entry)) {
         return {
           ok: false,
           reason: `${label} contract snapshot ${JSON.stringify(digest)} is not a { body } record`,
@@ -145,7 +145,7 @@ function verifyContractRecord(
   for (const id of Object.keys(contractIdentities).sort()) {
     try {
       const revisions = contractIdentities[id];
-      if (!isPlainObject(revisions)) {
+      if (!isPlainRecord(revisions)) {
         return {
           ok: false,
           reason: `${label} contract identity ${JSON.stringify(id)} is not a record keyed by revision`,
@@ -185,7 +185,7 @@ function verifyContractRecord(
       }
       const revisions = contractIdentities[boundRef.id];
       const indexed =
-        isPlainObject(revisions) && typeof revisions[boundRef.revision] === "string"
+        isPlainRecord(revisions) && typeof revisions[boundRef.revision] === "string"
           ? revisions[boundRef.revision]
           : undefined;
       if (indexed === undefined) {
@@ -221,9 +221,9 @@ export function verifyPersistedPlanBinding(
 ): PlanBindingVerdict {
   if (value === undefined) return { kind: "absent" };
   try {
-    if (!isPlainObject(value)) {
+    if (!isPlainRecord(value)) {
       return contractCorrupt(
-        "plan binding is not a record of { planRevision, contractSnapshots, nodeBindings }",
+        "plan binding is not a record of { planRevision, contractSnapshots, contractIdentities, nodeBindings }",
       );
     }
     const planRevision = value.planRevision;
@@ -250,7 +250,7 @@ export function verifyPersistedCompiledPlan(
 ): PlanBindingVerdict {
   if (value === undefined) return { kind: "absent" };
   try {
-    if (!isPlainObject(value)) {
+    if (!isPlainRecord(value)) {
       return contractCorrupt(
         "compiled plan record is not a record of { graphId, declarationVersion, planRevision, nodes, edges, loopGroups, contractSnapshots, nodeBindings }",
       );
@@ -303,11 +303,11 @@ export function verifyPersistedCompiledPlan(
         // defensively so this diagnostic can never throw on its own input.
         const draft = value.executability;
         const unresolvedCount =
-          isPlainObject(draft) && Array.isArray(draft.unresolved)
+          isPlainRecord(draft) && Array.isArray(draft.unresolved)
             ? draft.unresolved.length
             : 0;
         const completionCount =
-          isPlainObject(draft) && Array.isArray(draft.unauthorizedCompletions)
+          isPlainRecord(draft) && Array.isArray(draft.unauthorizedCompletions)
             ? draft.unauthorizedCompletions.length
             : 0;
         return contractCorrupt(
@@ -334,9 +334,9 @@ export function verifyPersistedCompiledPlan(
         identities: value.completionPolicyIdentities,
       },
     );
-    // The FIRST issue, read once: the length check above and the read below are
-    // one guard, so the element is total without relying on the effective
-    // tsconfig omitting `noUncheckedIndexedAccess`.
+    // Read the first issue ONCE; indexing may answer undefined both when the
+    // list is empty and under `noUncheckedIndexedAccess`, so the explicit
+    // undefined check below is the narrowing guard.
     const firstIssue = topology.issues[0];
     if (firstIssue !== undefined) {
       return contractCorrupt(
@@ -359,10 +359,10 @@ export function verifyPersistedCompiledPlan(
     // every key must be a topology node id — otherwise a rebinding could hide
     // behind an otherwise valid snapshot.
     const rawNodeBindings = value.nodeBindings;
-    if (isPlainObject(rawNodeBindings)) {
+    if (isPlainRecord(rawNodeBindings)) {
       const indexKeys = Object.keys(rawNodeBindings);
       for (const raw of nodes) {
-        if (!isPlainObject(raw) || typeof raw.id !== "string") continue;
+        if (!isPlainRecord(raw) || typeof raw.id !== "string") continue;
         const nodeRef = raw.contractRef;
         if (nodeRef === undefined) {
           if (indexKeys.includes(raw.id)) {
@@ -470,6 +470,7 @@ export function verifyPersistedPlan(
  * Read the node fields a CONSUMER reads — `agent` and `prompt` (copied into an
  * `OutcomeDispatchIntent` whose fields are `string`), the declared host-tool
  * grant `tools`, the consumed results `inputs`, the fan-in `join`, the node's
+ * `budget` (read by runtime-budget and the control/query reports), the node's
  * `outcomes` (each one's `data` contract and `acceptance` gates) and its
  * `completion` policy — and name the first one a persisted plan cannot
  * substantiate.
@@ -492,7 +493,7 @@ export function verifyPersistedPlan(
  * record its own producer wrote.
  */
 function readConsumerNodeIssue(plan: unknown): string | undefined {
-  const rawNodes = isPlainObject(plan) ? plan.nodes : undefined;
+  const rawNodes = isPlainRecord(plan) ? plan.nodes : undefined;
   if (!Array.isArray(rawNodes)) {
     return "compiled plan nodes is not an array of compiled nodes";
   }
@@ -500,7 +501,7 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
   // `unknown` keeps every later read checked instead of implicitly `any`.
   const nodes: readonly unknown[] = rawNodes;
   for (const raw of nodes) {
-    if (!isPlainObject(raw)) {
+    if (!isPlainRecord(raw)) {
       return "compiled plan carries a node that is not a record";
     }
     const id = raw.id;
@@ -529,7 +530,7 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
     }
     try {
       const presentation = normalizeWorkerToolPresentation(raw.toolPresentation);
-      validateWorkerToolPreload(presentation, tools as readonly string[] | undefined);
+      validateWorkerToolPreload(presentation);
     } catch (error) {
       return `compiled plan node ${JSON.stringify(id)} has invalid toolPresentation: ${errorText(error)}`;
     }
@@ -540,7 +541,7 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
       }
       const inputRefs: readonly unknown[] = inputs;
       for (const input of inputRefs) {
-        if (!isPlainObject(input)) {
+        if (!isPlainRecord(input)) {
           return `compiled plan node ${JSON.stringify(id)} input is not a record of { from, outcome }`;
         }
         const from = input.from;
@@ -551,6 +552,9 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
         ) {
           return `compiled plan node ${JSON.stringify(id)} input is not { from, outcome } with non-empty strings`;
         }
+        if (containsNul(from) || containsNul(outcome)) {
+          return `compiled plan node ${JSON.stringify(id)} input identities must not contain NUL characters`;
+        }
         if (input.when !== undefined && input.when !== "triggered") {
           return `compiled plan node ${JSON.stringify(id)} input when is ${describeBindingValue(input.when)}, not "triggered"`;
         }
@@ -558,7 +562,7 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
     }
     const join = raw.join;
     if (join !== undefined) {
-      if (!isPlainObject(join)) {
+      if (!isPlainRecord(join)) {
         return `compiled plan node ${JSON.stringify(id)} join is not a JoinConfig`;
       }
       const strategy = join.strategy;
@@ -571,13 +575,25 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
         return `compiled plan node ${JSON.stringify(id)} join strategy is ${describeBindingValue(strategy)}, not "all", "any" or "quorum"`;
       }
     }
+    const budget = raw.budget;
+    if (budget !== undefined) {
+      if (!isPlainRecord(budget)) {
+        return `compiled plan node ${JSON.stringify(id)} budget is ${describeBindingValue(budget)}, not a node budget record`;
+      }
+      const budgetProblems: string[] = [];
+      readV3BudgetField(budget, `compiled plan node ${JSON.stringify(id)} budget`, (fieldIssue) => {
+        budgetProblems.push(fieldIssue.message);
+      });
+      const budgetProblem = budgetProblems[0];
+      if (budgetProblem !== undefined) return budgetProblem;
+    }
     const outcomes = raw.outcomes;
     if (!Array.isArray(outcomes) || outcomes.length === 0) {
       return `compiled plan node ${JSON.stringify(id)} outcomes is not a non-empty array of compiled outcomes`;
     }
     const outcomeList: readonly unknown[] = outcomes;
     for (const rawOutcome of outcomeList) {
-      if (!isPlainObject(rawOutcome)) {
+      if (!isPlainRecord(rawOutcome)) {
         return `compiled plan node ${JSON.stringify(id)} carries an outcome that is not a record`;
       }
       const outcomeId = rawOutcome.id;
@@ -586,12 +602,15 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
       }
       const data = rawOutcome.data;
       if (data !== undefined) {
-        if (!isPlainObject(data)) {
+        if (!isPlainRecord(data)) {
           return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} data is ${describeBindingValue(data)}, not a { schema, version? } contract`;
         }
         const schema = data.schema;
         if (typeof schema !== "string" || schema.length === 0) {
           return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} data schema is ${describeBindingValue(schema)}, not a non-empty string`;
+        }
+        if (containsNul(schema)) {
+          return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} data schema must not contain NUL characters`;
         }
         const version = data.version;
         if (version !== undefined && (typeof version !== "number" || !Number.isFinite(version))) {
@@ -604,12 +623,15 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
       }
       const requirements: readonly unknown[] = acceptance;
       for (const requirement of requirements) {
-        if (!isPlainObject(requirement)) {
+        if (!isPlainRecord(requirement)) {
           return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} carries an acceptance requirement that is not a record`;
         }
         const validator = requirement.validator;
         if (typeof validator !== "string" || validator.length === 0) {
           return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} acceptance validator is ${describeBindingValue(validator)}, not a non-empty string`;
+        }
+        if (containsNul(validator)) {
+          return `compiled plan node ${JSON.stringify(id)} outcome ${JSON.stringify(outcomeId)} acceptance validator must not contain NUL characters`;
         }
         const version = requirement.version;
         if (version !== undefined && (typeof version !== "number" || !Number.isFinite(version))) {
@@ -619,7 +641,7 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
     }
     const completion = raw.completion;
     if (completion !== undefined) {
-      if (!isPlainObject(completion)) {
+      if (!isPlainRecord(completion)) {
         return `compiled plan node ${JSON.stringify(id)} completion is ${describeBindingValue(completion)}, not a completion policy`;
       }
       const mode = completion.mode;
@@ -627,6 +649,9 @@ function readConsumerNodeIssue(plan: unknown): string | undefined {
         const outcome = completion.outcome;
         if (typeof outcome !== "string" || outcome.length === 0) {
           return `compiled plan node ${JSON.stringify(id)} natural completion outcome is ${describeBindingValue(outcome)}, not a non-empty outcome id`;
+        }
+        if (containsNul(outcome)) {
+          return `compiled plan node ${JSON.stringify(id)} natural completion outcome must not contain NUL characters`;
         }
       } else if (mode !== "explicit") {
         return `compiled plan node ${JSON.stringify(id)} completion mode is ${describeBindingValue(mode)}, not "explicit" or "natural"`;
@@ -669,7 +694,7 @@ function isRunnablePersistedPlan(
   value: unknown,
   nodeIds: ReadonlySet<string>,
 ): value is PersistedCompiledPlan {
-  if (!isPlainObject(value)) return false;
+  if (!isPlainRecord(value)) return false;
   const graphId = value.graphId;
   if (typeof graphId !== "string" || graphId.length === 0) return false;
   return verifyPersistedPlan(value, graphId, nodeIds).kind === "verified";

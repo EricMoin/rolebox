@@ -7,6 +7,7 @@ import type {
 } from "../ledger/types.ts";
 import type { OutcomeGraphState } from "./graph-state.ts";
 import {
+  OutcomeStateError,
   readOutcomeGraphState,
 } from "./graph-state.ts";
 import {
@@ -17,8 +18,8 @@ import {
   ReexecutionRacedError,
   rawRunPositionOf,
   reexecutionRunIdentityOf,
+  type RunPositionReading,
 } from "./runtime-readings.ts";
-import type { OutcomeGraphPhase } from "./graph-state.ts";
 import { ledgerReadRefusal, refused } from "./runtime-refusals.ts";
 import type { OutcomeReexecutionResult } from "./runtime-contract.ts";
 import type { StateRecordReading } from "./runtime-settlement.ts";
@@ -30,10 +31,7 @@ import {
 import type { HostInvocationIdentity } from "./host-identity.ts";
 import type { OutcomeRuntimeRefusal } from "./refusal.ts";
 
-export interface RunPositionReading {
-  readonly phase: OutcomeGraphPhase;
-  readonly attemptSeq: number;
-}
+export type { RunPositionReading } from "./runtime-readings.ts";
 
 export interface ReexecutionPreparationInput {
   graphId: string;
@@ -172,7 +170,11 @@ export function prepareReexecution(input: ReexecutionPreparationInput): Reexecut
   let state: OutcomeGraphState | undefined;
   try {
     state = readOutcomeGraphState(record, input.plan);
-  } catch {
+  } catch (error) {
+    // ONLY a structured state-reading refusal (a legacy/manual snapshot whose
+    // revision disagrees with this plan) takes the defensive branch. Any other
+    // error is a real failure and must not be hidden as a conservative read.
+    if (!(error instanceof OutcomeStateError)) throw error;
     state = undefined;
   }
   const control = runs.readRunControlOf(graphId, run.runId);
@@ -283,7 +285,17 @@ export function mintSuccessorRunInTransaction(
     const blocked = input.beforeStart(tx);
     if (blocked !== undefined) throw new StartGuardRefusedError(blocked);
   }
-  const successor = tx.runs?.mintNextRun(
+  const runs = tx.runs;
+  if (runs === undefined) {
+    // A missing run port inside the transaction is a substrate/contract
+    // failure, not a race: report it as such instead of misclassifying it as
+    // "current-run-moved".
+    throw new Error(
+      "outcome-runtime: the re-execution transaction holds no run surface, so the " +
+        "successor run cannot be minted — nothing was re-executed",
+    );
+  }
+  const successor = runs.mintNextRun(
     {
       graphId: context.graphId,
       runId: input.successorRunId,
@@ -293,7 +305,7 @@ export function mintSuccessorRunInTransaction(
     input.run.runId,
   );
   if (successor === undefined) throw new ReexecutionRacedError("current-run-moved");
-  const marked = tx.runs?.markReexecutionExecuted(
+  const marked = runs.markReexecutionExecuted(
     context.graphId,
     input.run.runId,
     input.successorRunId,

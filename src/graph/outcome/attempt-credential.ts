@@ -209,10 +209,7 @@ export function isAttemptCredentialDigest(value: unknown): value is string {
  * The state model is imported as a TYPE only, so the emitted module keeps its
  * current dependency direction.
  */
-export type AttemptCredentialEntry = Pick<
-  DispatchedNodeState | SettledNodeState,
-  "nodeId" | "attemptId" | "attemptCredentialDigest"
->;
+export type AttemptCredentialEntry = DispatchedNodeState | SettledNodeState;
 
 /**
  * The entry whose recorded DIGEST matches the presented credential, or

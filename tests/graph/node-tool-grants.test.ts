@@ -173,8 +173,9 @@ describe("parent-catalog allow-list matching", () => {
     expect(declaredToolAllows("computer_*", "computer_click")).toBe(true);
     expect(declaredToolAllows("computer_*", "browser_open")).toBe(false);
     // A bare star has no stem to name, so it admits nothing rather than
-    // granting the whole host tool surface.
+    // granting the whole host tool surface — not even a tool literally named `*`.
     expect(declaredToolAllows("*", "computer_click")).toBe(false);
+    expect(declaredToolAllows("*", "*")).toBe(false);
   });
 
   it("supports unrestricted and empty parent catalogs", () => {

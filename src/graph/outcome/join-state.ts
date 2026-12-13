@@ -5,7 +5,7 @@ import type {
   CompiledPlan,
   JoinTopology,
 } from "../compiler/plan.ts";
-import { readQuorum, resolveJoinStrategy } from "../join-strategy.ts";
+import { readQuorum, resolveJoinStrategy } from "../domain/join.ts";
 import type {
   OutcomeArrival,
   OutcomeNodeState,
@@ -14,15 +14,36 @@ import type {
 import { malformedState } from "./state-errors.ts";
 
 /**
- * The LOOP CONTINUATION EDGES of one plan, keyed by the same
- * The LOOP CONTINUATION EDGES of one plan, keyed by the same `from\u0000to\u0000outcome`
- * spelling the arrival readers index edges by.
- * An edge is a continuation edge when one declared group whose continuation
- * outcome it carries contains BOTH of its endpoints. It is the group's own
- * back-edge: the route a member takes to ask for another round, not an
- * upstream result a consumer waits for.
+ * The per-plan topology index computed once and cached per topology object.
+ *
+ * `feederSourcesOf`, `entryNodesOf`, `materializeArrivals` and the arm
+ * resolution all run inside acceptance write transactions; rebuilding the
+ * same loop-edge set / feeder lists / outgoing-edge map on every call makes
+ * the hot path multiply node, edge and loop-group counts. A WeakMap keyed by
+ * the (immutable) plan topology keeps the index bounded to the plans live in
+ * the process while preserving every reader's exact ordering.
  */
-function loopContinuationEdgesOf(plan: JoinTopology): ReadonlySet<string> {
+interface PlanTopologyIndex {
+  readonly loopEdges: ReadonlySet<string>;
+  readonly feeders: ReadonlyMap<string, readonly string[]>;
+  readonly outgoing: ReadonlyMap<string, readonly CompiledEdge[]>;
+  readonly entries: readonly CompiledNode[];
+  readonly nodeIds: ReadonlySet<string>;
+}
+
+const TOPOLOGY_INDEX = new WeakMap<JoinTopology, PlanTopologyIndex>();
+const EMPTY_FEEDERS: readonly string[] = Object.freeze([]);
+const EMPTY_EDGES: readonly CompiledEdge[] = Object.freeze([]);
+
+function edgeKey(from: string, to: string, outcome: string): string {
+  return from + "\u0000" + to + "\u0000" + outcome;
+}
+
+function topologyIndexOf(plan: JoinTopology): PlanTopologyIndex {
+  const cached = TOPOLOGY_INDEX.get(plan);
+  if (cached !== undefined) return cached;
+  // One plan may carry several loop groups that contain the same edge; the
+  // edge is a continuation edge once and the key set deduplicates it.
   const loopEdges = new Set<string>();
   for (const group of plan.loopGroups) {
     const members = new Set(group.nodes);
@@ -32,11 +53,46 @@ function loopContinuationEdgesOf(plan: JoinTopology): ReadonlySet<string> {
         members.has(edge.from) &&
         members.has(edge.to)
       ) {
-        loopEdges.add(edge.from + "\u0000" + edge.to + "\u0000" + edge.outcome);
+        loopEdges.add(edgeKey(edge.from, edge.to, edge.outcome));
       }
     }
   }
-  return loopEdges;
+  const feederLists = new Map<string, string[]>();
+  const seenFeeders = new Map<string, Set<string>>();
+  const outgoingLists = new Map<string, CompiledEdge[]>();
+  const targeted = new Set<string>();
+  for (const edge of plan.edges) {
+    const outgoing = outgoingLists.get(edge.from);
+    if (outgoing === undefined) outgoingLists.set(edge.from, [edge]);
+    else outgoing.push(edge);
+    if (loopEdges.has(edgeKey(edge.from, edge.to, edge.outcome))) continue;
+    targeted.add(edge.to);
+    let seen = seenFeeders.get(edge.to);
+    if (seen === undefined) {
+      seen = new Set<string>();
+      seenFeeders.set(edge.to, seen);
+    }
+    if (seen.has(edge.from)) continue;
+    seen.add(edge.from);
+    const list = feederLists.get(edge.to);
+    if (list === undefined) feederLists.set(edge.to, [edge.from]);
+    else list.push(edge.from);
+  }
+  const feeders = new Map<string, readonly string[]>();
+  for (const [target, list] of feederLists) feeders.set(target, Object.freeze(list));
+  const outgoing = new Map<string, readonly CompiledEdge[]>();
+  for (const [source, list] of outgoingLists) outgoing.set(source, Object.freeze(list));
+  const entries = Object.freeze(plan.nodes.filter((node) => !targeted.has(node.id)));
+  const nodeIds = new Set(plan.nodes.map((node) => node.id));
+  const index: PlanTopologyIndex = Object.freeze({
+    loopEdges,
+    feeders,
+    outgoing,
+    entries,
+    nodeIds,
+  });
+  TOPOLOGY_INDEX.set(plan, index);
+  return index;
 }
 
 /**
@@ -45,13 +101,7 @@ function loopContinuationEdgesOf(plan: JoinTopology): ReadonlySet<string> {
  * fourth plan field must widen the parameter instead of reading `undefined`.
  */
 export function entryNodesOf(plan: JoinTopology): readonly CompiledNode[] {
-  const loopEdges = loopContinuationEdgesOf(plan);
-  const targeted = new Set<string>();
-  for (const edge of plan.edges) {
-    if (loopEdges.has(edge.from + "\u0000" + edge.to + "\u0000" + edge.outcome)) continue;
-    targeted.add(edge.to);
-  }
-  return Object.freeze(plan.nodes.filter((node) => !targeted.has(node.id)));
+  return topologyIndexOf(plan).entries;
 }
 
 /**
@@ -73,16 +123,7 @@ export function entryNodesOf(plan: JoinTopology): readonly CompiledNode[] {
  * this function returns.
  */
 export function feederSourcesOf(plan: JoinTopology, targetId: string): readonly string[] {
-  const loopEdges = loopContinuationEdgesOf(plan);
-  const sources: string[] = [];
-  const seen = new Set<string>();
-  for (const edge of plan.edges) {
-    if (edge.to !== targetId || seen.has(edge.from)) continue;
-    if (loopEdges.has(edge.from + "\u0000" + edge.to + "\u0000" + edge.outcome)) continue;
-    seen.add(edge.from);
-    sources.push(edge.from);
-  }
-  return sources;
+  return topologyIndexOf(plan).feeders.get(targetId) ?? EMPTY_FEEDERS;
 }
 
 export function materializeArrivals(
@@ -90,16 +131,12 @@ export function materializeArrivals(
   nodes: readonly OutcomeNodeState[],
   suppressed?: ReadonlySet<string>,
 ): ReadonlyMap<string, readonly OutcomeArrival[]> {
+  const index = topologyIndexOf(plan);
   const entries = new Map<string, OutcomeNodeState>();
   for (const entry of nodes) entries.set(entry.nodeId, entry);
-  const outgoing = new Map<string, CompiledEdge[]>();
-  for (const edge of plan.edges) {
-    const list = outgoing.get(edge.from);
-    if (list === undefined) outgoing.set(edge.from, [edge]);
-    else list.push(edge);
-  }
   const arrivals = new Map<string, OutcomeArrival[]>();
   for (const node of plan.nodes) arrivals.set(node.id, []);
+  const seenSources = new Map<string, Set<string>>();
   for (const source of plan.nodes) {
     if (suppressed?.has(source.id)) continue;
     const entry = entries.get(source.id);
@@ -112,11 +149,19 @@ export function materializeArrivals(
       outcome: outcomeId,
       attemptId,
     });
-    for (const edge of outgoing.get(source.id) ?? []) {
+    for (const edge of index.outgoing.get(source.id) ?? EMPTY_EDGES) {
       if (edge.outcome !== outcomeId) continue;
       const list = arrivals.get(edge.to);
       if (list === undefined) continue;
-      if (list.length > 0 && list[list.length - 1]?.from === source.id) continue;
+      let seen = seenSources.get(edge.to);
+      if (seen === undefined) {
+        seen = new Set<string>();
+        seenSources.set(edge.to, seen);
+      }
+      // A feeder holds at most one arrival per target, however many matching
+      // edges route its outcome to the target.
+      if (seen.has(source.id)) continue;
+      seen.add(source.id);
       list.push(arrival);
     }
   }
@@ -173,28 +218,62 @@ export function resolveArmSet(
   armable: readonly CompiledNode[],
   notInFlight?: ReadonlySet<string>,
 ): ReadonlySet<string> {
+  const index = topologyIndexOf(plan);
   const entries = new Map<string, OutcomeNodeState>();
   for (const entry of nodes) entries.set(entry.nodeId, entry);
+  // Only the armable targets are ever queried, so arrivals are accumulated as
+  // per-target sender sets rather than re-materializing the whole graph each
+  // round. The suppressed set shrinks as nodes are eliminated; a settled node
+  // that leaves it contributes its old arrival on the NEXT round, preserving
+  // the round-by-round fixed point the full materialization expressed.
+  const arrived: Map<string, Set<string>> = new Map();
+  for (const node of armable) {
+    if (!arrived.has(node.id)) arrived.set(node.id, new Set<string>());
+  }
+  const suppressed = new Set<string>();
+  for (const node of armable) {
+    if (notInFlight?.has(node.id) === true) continue;
+    suppressed.add(node.id);
+  }
+  const addSettledSource = (sourceId: string): void => {
+    if (!index.nodeIds.has(sourceId)) return;
+    const entry = entries.get(sourceId);
+    if (entry === undefined || entry.status !== "settled") return;
+    const outcomeId = entry.outcomeId;
+    if (outcomeId === undefined || entry.attemptId === undefined) return;
+    for (const edge of index.outgoing.get(sourceId) ?? EMPTY_EDGES) {
+      if (edge.outcome !== outcomeId) continue;
+      const targetArrivals = arrived.get(edge.to);
+      if (targetArrivals === undefined) continue;
+      targetArrivals.add(sourceId);
+    }
+  };
+  for (const node of plan.nodes) {
+    if (suppressed.has(node.id)) continue;
+    addSettledSource(node.id);
+  }
+  const emptyArrivals: ReadonlySet<string> = new Set();
   const notArmed = new Set<string>();
   for (let round = 0; round <= armable.length; round += 1) {
-    const suppressed = new Set<string>();
-    for (const node of armable) {
-      if (notArmed.has(node.id)) continue;
-      if (notInFlight?.has(node.id) === true) continue;
-      suppressed.add(node.id);
-    }
-    const arrivals = materializeArrivals(plan, nodes, suppressed);
     let grew = false;
+    const newlyNotArmed: string[] = [];
     for (const node of armable) {
       if (notArmed.has(node.id)) continue;
       const entry = entries.get(node.id);
-      const arrived = arrivals.get(node.id) ?? [];
-      if (entry === undefined || !joinSatisfiedFor(plan, node, arrived)) {
+      const feeders = index.feeders.get(node.id) ?? EMPTY_FEEDERS;
+      if (
+        entry === undefined ||
+        !joinSatisfiedBy(node, arrived.get(node.id) ?? emptyArrivals, feeders)
+      ) {
         notArmed.add(node.id);
+        newlyNotArmed.push(node.id);
         grew = true;
       }
     }
     if (!grew) break;
+    for (const nodeId of newlyNotArmed) {
+      addSettledSource(nodeId);
+    }
   }
   const armed = new Set<string>();
   for (const node of armable) {
@@ -205,20 +284,26 @@ export function resolveArmSet(
 
 /**
  * The node-progress projection {@link unsatisfiablePendingNodes} reads: each
- * entry's identity and status — and NOTHING else.
+ * entry's identity and status, plus its recorded arrivals when the caller has
+ * them.
  *
  * Declared over this projection rather than the full {@link OutcomeNodeState}
  * union so a reader that reaches for a field outside it must widen the parameter
  * instead of reading `undefined` — the same discipline {@link entryNodesOf}
- * applies to the plan topology. The settle-side fields (`attemptId`,
- * `outcomeId`, `arrivals`) are deliberately NOT part of it: neither reader of
- * this projection consumes them, every call site passes the richer state, and a
- * field only the caller carries is a field a reader can start depending on
- * without anyone noticing.
+ * applies to the plan topology. Only `arrivals` joins identity and status
+ * here, because a feeder that ALREADY ARRIVED cannot be classified as lost like
+ * one that settled without routing to this node.
  */
 export interface OutcomeNodeProgress {
   readonly nodeId: string;
   readonly status: OutcomeNodeStatus;
+  /**
+   * The node's recorded arrivals, when the caller has them (the full state
+   * entry does). A feeder that ALREADY ARRIVED is not a feeder whose arrival
+   * can never come: omitting arrivals is allowed for a status-only check, and
+   * treats every settled feeder without a recorded arrival as lost.
+   */
+  readonly arrivals?: readonly OutcomeArrival[];
 }
 
 /**
@@ -260,41 +345,62 @@ function stillReachableNodes(
 }
 
 /**
- * The PENDING nodes of this state that can never be dispatched, and the feeder
- * of each that can never arrive.
+ * The PENDING nodes of this state whose join can NEVER be satisfied anymore,
+ * and the feeder of each whose arrival can never come.
  *
- * A pending node is STRANDED when every feeder its join waits for is settled
- * and none of them is still reachable: a settled node routes the one outcome it
- * settled on, so the arrival the join waits for is already over. `blocked`
- * names, per stranded node, the feeder(s) whose arrival can never come — the
- * feeder set the runtime's own reader decides, so a loop continuation edge is
- * not counted as one.
+ * A pending node is STRANDED when its join cannot be satisfied even by the
+ * most optimistic future — every feeder that has not already arrived either
+ * settled without routing to it or is itself unreachable, so waiting longer
+ * cannot arm the node. The feasibility question is asked through the DECLARED
+ * join strategy ({@link joinSatisfiedBy}), not "any feeder is missing":
+ * feeders that already arrived count as arrived, and feeders still in play
+ * (dispatched or reachable pending) count as potentially arriving, so a join
+ * `any` or `quorum:N` that remaining feeders can still satisfy is not stranded.
+ * `blocked` names only the feeders whose arrival can never come (already
+ * arrived feeders are excluded), and a loop continuation edge is not counted
+ * as a feeder because {@link feederSourcesOf} excludes it.
  *
- * The result is EMPTY for a run that can still move: while an attempt is in
- * flight, or while any unsettled node can still route to a pending node, that
- * node is not stranded and nothing is reported. This is the declaration-side
- * question the runtime cannot answer for itself — whether the work a run still
- * holds is work it can still reach.
+ * This is the declaration-side question the runtime cannot answer for itself —
+ * whether the work a run still holds is work it can still reach. A status-only
+ * projection without `arrivals` treats a settled feeder as not arrived.
  */
 export function unsatisfiablePendingNodes(
   plan: CompiledPlan,
   nodes: readonly OutcomeNodeProgress[],
 ): Readonly<Record<string, readonly string[]>> {
   const statusOf = new Map<string, OutcomeNodeState["status"]>();
-  for (const entry of nodes) statusOf.set(entry.nodeId, entry.status);
+  const arrivalsOf = new Map<string, readonly OutcomeArrival[]>();
+  for (const entry of nodes) {
+    statusOf.set(entry.nodeId, entry.status);
+    if (entry.arrivals !== undefined) arrivalsOf.set(entry.nodeId, entry.arrivals);
+  }
   const reachable = stillReachableNodes(plan, nodes);
-  const blocked: Record<string, readonly string[]> = {};
+  const blocked: [string, readonly string[]][] = [];
   for (const node of plan.nodes) {
     if (statusOf.get(node.id) !== "pending") continue;
+    const feeders = feederSourcesOf(plan, node.id);
+    if (feeders.length === 0) continue;
+    const arrived = new Set<string>();
+    for (const arrival of arrivalsOf.get(node.id) ?? []) {
+      arrived.add(arrival.from);
+    }
+    const possible = new Set<string>();
     const lost: string[] = [];
-    for (const feeder of feederSourcesOf(plan, node.id)) {
-      if (reachable.has(feeder)) continue;
+    for (const feeder of feeders) {
+      if (arrived.has(feeder)) {
+        possible.add(feeder);
+        continue;
+      }
+      if (reachable.has(feeder)) {
+        possible.add(feeder);
+        continue;
+      }
       lost.push(feeder);
     }
-    if (lost.length === 0) continue;
-    blocked[node.id] = Object.freeze(lost);
+    if (joinSatisfiedBy(node, possible, feeders)) continue;
+    blocked.push([node.id, Object.freeze(lost)]);
   }
-  return Object.freeze(blocked);
+  return Object.freeze(Object.fromEntries(blocked));
 }
 
 export function sameMembers(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -341,7 +447,7 @@ export function verifyArrivals(
   const canonical = materializeArrivals(plan, nodes);
   nodes.forEach((entry, index) => {
     const expected = canonical.get(entry.nodeId) ?? [];
-    const recorded = entry.arrivals ?? [];
+    const recorded = entry.arrivals;
     if (!sameArrivals(recorded, expected)) {
       throw malformedState(
         "nodes[" + index + "].arrivals is " + describeArrivals(recorded) +

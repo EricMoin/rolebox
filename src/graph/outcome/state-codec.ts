@@ -23,7 +23,8 @@ import {
 
 import { type OutcomeNodeStatus, type OutcomeNodeState, type OutcomeArrival, type OutcomeGraphPhase, type OutcomeStopReason, type OutcomeLoopExhaustedStop, type OutcomeProgressStalledStop, type OutcomeUnreachablePendingNodeStop, type OutcomeStop, type OutcomeGraphState, CURRENT_OUTCOME_STATE_BODY, OUTCOME_STATE_BODY_V9, OUTCOME_STATE_BODY_V10, OUTCOME_STOP_REASONS } from "./state-model.ts";
 import { malformedState, OutcomeStateError } from "./state-errors.ts";
-import { feederSourcesOf, unsatisfiablePendingNodes, verifyArrivals } from "./join-state.ts";
+import { isEpochMilliseconds } from "./epoch.ts";
+import { unsatisfiablePendingNodes, verifyArrivals } from "./join-state.ts";
 export type OutcomeStateBodyReading =
   | { readonly kind: "ok"; readonly state: OutcomeGraphState }
   | { readonly kind: "invalid"; readonly error: OutcomeStateError };
@@ -32,9 +33,9 @@ export type OutcomeStateBodyReading =
  * One body version's reader.
  *
  * `format` is the version the reader READS, as the layout's own literal type
- * when the reader was built from a layout (F-08): the registry factory below
- * then derives `current` from the readers it is handed, so a version that has
- * no reader cannot be declared.
+ * when the reader was built from a layout: the registry factory below then
+ * derives `current` from the readers it is handed, so a version that has no
+ * reader cannot be declared.
  */
 export interface OutcomeStateBodyReader<V extends number = number> {
 
@@ -53,7 +54,7 @@ export interface OutcomeStateBodyRegistry {
 /**
  * Build the registry from the readers this build installs.
  *
- * `current` is TYPED AS THE READERS' OWN VERSION UNION (F-08), so
+ * `current` is TYPED AS THE READERS' OWN VERSION UNION, so
  * `{ current: 10, formats: [nineOnlyReader] }` does not compile: the runtime
  * throw below stays as the second gate, and the input twin that merely copied
  * the registry's own shape is gone.
@@ -126,7 +127,7 @@ function readOptionalEpoch(
 ): number | undefined {
   const value = raw[field];
   if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+  if (!isEpochMilliseconds(value)) {
     throw malformedState(
       where + "." + field + " is " + describeValue(value) + ", not epoch milliseconds",
     );
@@ -459,7 +460,7 @@ function readLoopTraversals(
     throw malformedState("loopTraversals is " + describeValue(raw) + ", not a record of counters");
   }
   const declared = new Set(plan.loopGroups.map((group) => group.id));
-  const counters: Record<string, number> = {};
+  const counters = new Map<string, number>();
   for (const key of Object.keys(raw)) {
     if (!declared.has(key)) {
       throw malformedState(
@@ -474,9 +475,9 @@ function readLoopTraversals(
         ", not a non-negative safe integer",
       );
     }
-    counters[key] = value;
+    counters.set(key, value);
   }
-  return Object.freeze(counters);
+  return Object.freeze(Object.fromEntries(counters));
 }
 
 const OUTCOME_LOOP_PROGRESS_KEYS: readonly string[] = Object.freeze([
@@ -503,7 +504,7 @@ function readLoopProgress(
   for (const group of plan.loopGroups) {
     if (group.progress !== undefined) policies.set(group.id, group.progress);
   }
-  const entries: Record<string, OutcomeLoopProgress> = {};
+  const entries = new Map<string, OutcomeLoopProgress>();
   for (const key of Object.keys(raw)) {
     const policy = policies.get(key);
     if (policy === undefined) {
@@ -517,18 +518,18 @@ function readLoopProgress(
           : ", which plan revision " + plan.planRevision + " does not declare"),
       );
     }
-    entries[key] = readLoopProgressEntry(raw[key], key, policy);
+    entries.set(key, readLoopProgressEntry(raw[key], key, policy));
   }
   for (const group of plan.loopGroups) {
     if (group.progress === undefined) continue;
-    if (Object.prototype.hasOwnProperty.call(entries, group.id)) continue;
+    if (entries.has(group.id)) continue;
     throw malformedState(
       "loopProgress carries no entry for loop group " + JSON.stringify(group.id) +
       ", whose plan declares a progress policy — the writer records one progress entry per " +
       "declared policy, so a missing one cannot be told from a lost baseline",
     );
   }
-  return Object.freeze(entries);
+  return Object.freeze(Object.fromEntries(entries));
 }
 
 function readLoopProgressEntry(
@@ -824,7 +825,7 @@ function readUnreachablePendingNodeStop(
       ", not the record of stranded node ids the stop reports",
     );
   }
-  const blocked: Record<string, readonly string[]> = {};
+  const blocked: [string, readonly string[]][] = [];
   for (const [nodeId, value] of Object.entries(blockedNodes)) {
     if (!Array.isArray(value)) {
       throw malformedState(
@@ -836,7 +837,7 @@ function readUnreachablePendingNodeStop(
     for (const [index, feeder] of value.entries()) {
       feeders.push(readNonEmptyId(feeder, at + ".blockedNodes[" + JSON.stringify(nodeId) + "]", String(index)));
     }
-    blocked[nodeId] = Object.freeze(feeders.sort());
+    blocked.push([nodeId, Object.freeze(feeders.sort())]);
   }
   const stoppedAt = readOptionalEpoch(raw, "stoppedAt", at);
   if (stoppedAt === undefined) {
@@ -844,7 +845,7 @@ function readUnreachablePendingNodeStop(
   }
   return Object.freeze({
     reason: "unreachable-pending-node" as const,
-    blockedNodes: Object.freeze(blocked),
+    blockedNodes: Object.freeze(Object.fromEntries(blocked)),
     stoppedAt,
   });
 }
@@ -940,7 +941,9 @@ function verifyLoopExhaustedStop(
       ") — a stop no accepted outcome corroborates is refused rather than trusted",
     );
   }
-  const recorded = loopTraversals[stop.loopGroupId] ?? 0;
+  const recorded = Object.hasOwn(loopTraversals, stop.loopGroupId)
+    ? (loopTraversals[stop.loopGroupId] ?? 0)
+    : 0;
   if (recorded !== stop.traversals) {
     throw malformedState(
       "the stop records " + stop.traversals + " traversal(s) of loop group " +
@@ -1026,7 +1029,9 @@ function verifyProgressStalledStop(
       ") — a stop no accepted outcome corroborates is refused rather than trusted",
     );
   }
-  const progress = loopProgress[stop.loopGroupId];
+  const progress = Object.hasOwn(loopProgress, stop.loopGroupId)
+    ? loopProgress[stop.loopGroupId]
+    : undefined;
   if (progress === undefined) {
     throw malformedState(
       "the stop names loop group " + JSON.stringify(stop.loopGroupId) +
@@ -1110,13 +1115,15 @@ function verifyUnreachablePendingNodeStop(
     );
   }
   for (const nodeId of recorded) {
-    const feeders = Object.freeze([...feederSourcesOf(plan, nodeId)].sort());
-    const named = stop.blockedNodes[nodeId] ?? [];
-    if (named.join("\u0000") !== feeders.join("\u0000")) {
+    const expectedFeeders = Object.freeze([...(expected[nodeId] ?? [])].sort());
+    const named = Object.hasOwn(stop.blockedNodes, nodeId)
+      ? (stop.blockedNodes[nodeId] ?? [])
+      : [];
+    if (named.join("\u0000") !== expectedFeeders.join("\u0000")) {
       throw malformedState(
         "the stop reports feeder(s) [" + named.join(", ") + "] that can never arrive at node " +
-        JSON.stringify(nodeId) + ", but the join of that node waits for [" +
-        feeders.join(", ") + "]",
+        JSON.stringify(nodeId) + ", but the plan and the node's recorded arrivals leave [" +
+        expectedFeeders.join(", ") + "]",
       );
     }
   }
@@ -1131,7 +1138,9 @@ function verifyProgress(
   for (const group of plan.loopGroups) {
     const policy = group.progress;
     if (policy === undefined) continue;
-    const entry = loopProgress[group.id];
+    const entry = Object.hasOwn(loopProgress, group.id)
+      ? loopProgress[group.id]
+      : undefined;
     if (entry === undefined) {
       throw malformedState(
         "loopProgress carries no entry for loop group " + JSON.stringify(group.id) +
@@ -1178,7 +1187,8 @@ export function describeOutcomeStop(stop: OutcomeStop): string {
       const detail = stranded
         .map((nodeId) =>
           nodeId + " (feeder(s) that can never arrive: " +
-          (stop.blockedNodes[nodeId] ?? []).join(", ") + ")",
+          (Object.hasOwn(stop.blockedNodes, nodeId) ? (stop.blockedNodes[nodeId] ?? []) : []).join(", ") +
+          ")",
         )
         .join("; ");
       return (

@@ -1,12 +1,10 @@
 import { errorText } from "../../utils/error-text.ts";
 import { cancelEffectIdOf } from "../outcome/cancel.ts";
-import type { OutcomeCancelRequestStep } from "../outcome/cancel.ts";
 import type { OutcomeCancelDeliveryEntry } from "./cancel-types.ts";
 import type { HostCompletionReport } from "./completion-bridge.ts";
 import type { HostExecutionIdentity } from "./execution-index.ts";
 import type { ControlDecisionRecord } from "../ledger/types.ts";
 import type { OutcomeRuntimeRefusal } from "../outcome/runtime.ts";
-import type { OutcomeDispatchTarget } from "../outcome/dispatch-effects.ts";
 import type {
   HostDerivedOutcome,
   HostDerivedOutcomePort,
@@ -16,7 +14,7 @@ import type {
 } from "./outcome-host-types.ts";
 
 /**
- * One cancel delivery entry, shaped so no field is ever invented (P3 cancel).
+ * One cancel delivery entry, shaped so no field is ever invented.
  *
  * The execution id is the platform's own, present exactly when the host could name one; the reason
  * never quotes a credential (no cancel probe carries one).
@@ -41,23 +39,7 @@ export function cancelDeliveryEntry(
 }
 
 /**
- * The node one unsettled DISPATCH effect names, taken from the READ dispatch
- * TARGET the caller decoded with the runtime's own reader (P3 item 1, F-05).
- *
- * The parameter is the target, not the effect: a payload is read ONCE, by
- * `readDispatchRequest`, and everything downstream answers from that reading —
- * so no second, laxer parse of the same row can disagree with it. The sweep
- * only needs the node a controlled run's unconfirmed execution belongs to, and
- * a payload the reader refused contributes no node id — the attempt and the
- * effect still name the external work, so nothing is hidden by the absence. The
- * node is never inferred from an attempt id.
- */
-export function effectNodeIdOf(target: OutcomeDispatchTarget): string {
-  return target.nodeId;
-}
-
-/**
- * Why one awaited execution could not be watched (F4), in the platform's own
+ * Why one awaited execution could not be watched, in the platform's own
  * words when it has any: a running execution has nothing more to say, a failed
  * one says how it ended, and an unanswerable one carries its reason.
  */

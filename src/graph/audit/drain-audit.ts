@@ -1,13 +1,12 @@
-import { readGraphView, type GraphView } from "../query/graph-query.ts";
-
-
-import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+
+import { readGraphView, type GraphView } from "../query/graph-query.ts";
 
 import { errorText } from "../../utils/error-text.ts";
 import {
   describeOutcomeStop, type OutcomeGraphPhase, type OutcomeStop, type OutcomeStopReason
 } from "../outcome/graph-state.ts";
+import { OutcomeStateError } from "../outcome/state-errors.ts";
 import { ledgerFilePath } from "../ledger/sqlite-ledger.ts";
 import type {
   ControlCommandName,
@@ -21,12 +20,9 @@ import {
   describeStoreVerdict,
   type StoredDeclaredGraph,
 } from "../persistence/declared-record.ts";
-import {
-  RETIRED_AUTHORITY_PREFIX,
-  RETIRED_AUTHORITY_SUFFIX,
-} from "../store/schema.ts";
-import { loadGraphStoreSync, type GraphStoreLoadResult } from "../store/load.ts";
+import { retiredEngineStateFiles } from "../store/format.ts";
 import type { GraphStore } from "../store/graph-store.ts";
+import { loadGraphStoreSync, type GraphStoreLoadResult } from "../store/load.ts";
 
 // ── Blocker vocabulary ──────────────────────────────────────────────────────
 
@@ -189,7 +185,7 @@ export interface DrainAuditStop {
 }
 
 /**
- * The TRUSTED CONTROL FACT that stopped one run (P3 item 1, plan §5 A09).
+ * The TRUSTED CONTROL FACT that stopped one run.
  *
  * A controlled run stays `in-flight` for the verdict below — the stop leaves
  * unsettled effects, and possibly an external task nobody confirmed, behind —
@@ -225,8 +221,8 @@ export interface DrainAuditEntry {
   readonly stop?: DrainAuditStop;
   /**
    * Outcome only: the durable control fact when a trusted command STOPPED the
-   * run (P3 item 1). Read from the same store as the rest of the entry, and
-   * present only when the run carries one — a control row this build cannot
+   * run. Read from the same store as the rest of the entry, and present only
+   * when the run carries one — a control row this build cannot
    * read is a `state-unreadable` blocker, never an entry that silently looks
    * uncontrolled.
    */
@@ -280,7 +276,7 @@ export interface DrainAuditTotals {
   /** Unsettled effects across every outcome entry, terminal included. */
   readonly unsettledEffects: number;
   /** Blocker count per code, over the whole report. */
-  readonly blockersByCode: Readonly<Record<string, number>>;
+  readonly blockersByCode: Readonly<Partial<Record<DrainAuditBlockerCode, number>>>;
 }
 
 /**
@@ -308,10 +304,10 @@ export interface DrainAuditReport {
   readonly blockers: readonly DrainAuditBlocker[];
   readonly totals: DrainAuditTotals;
   /**
-   * THE ONE AUTHORITY for the drain decision (F-08). `drained` used to be a
-   * second encoding of this fact on the same object, so the two could disagree;
-   * the public `graph_audit` JSON still carries `drained`, projected from this
-   * field at the tool edge where a reader expects it.
+   * THE ONE AUTHORITY for the drain decision. `drained` used to be a second
+   * encoding of this fact on the same object, so the two could disagree; the
+   * public `graph_audit` JSON still carries `drained`, projected from this field
+   * at the tool edge where a reader expects it.
    */
   readonly verdict: DrainAuditVerdict;
 }
@@ -336,14 +332,17 @@ export interface DrainAuditOptions {
    * Where the RETIRED per-graph v2 containers would be, when that is a different
    * directory from the store. Defaults to the workspace state directory. This
    * build does not read them, but it must report them: an operator cannot call a
-   * workspace drained while records it cannot decode are still on disk
-   * (plan §P6.4).
+   * workspace drained while records it cannot decode are still on disk.
    */
   readonly retiredRecordDirectory?: string;
   /**
    * Read "now" for the staleness inference; defaults to `Date.now`.
    * Injected by a caller (or a test) that must classify against a fixed instant
    * instead of the wall clock — the audit is read-only either way.
+   *
+   * Must return a safe-integer epoch in milliseconds. A non-finite or
+   * non-integer answer is refused with a RangeError rather than silently
+   * classifying live work as a stale lock.
    */
   readonly now?: () => number;
   /**
@@ -351,6 +350,9 @@ export interface DrainAuditOptions {
    * {@link STALE_LOCK_IDLE_THRESHOLD_MS}. The value actually used is reported on
    * every classified entry, so an override is visible in the report and a
    * reviewer can recompute the classification.
+   *
+   * Must be a finite non-negative number; an invalid override is refused with a
+   * RangeError rather than misclassifying in-flight records.
    */
   readonly staleAfterMs?: number;
 }
@@ -491,9 +493,14 @@ function stalenessFacts(
   now: number,
   staleAfterMs: number,
 ): DrainAuditStalenessFacts {
-  const idleMs = Math.max(0, now - lastUpdatedAt);
+  const idleMs = Number.isFinite(now) && Number.isFinite(lastUpdatedAt)
+    ? Math.max(0, now - lastUpdatedAt)
+    : 0;
   const staleness: DrainAuditStaleness =
-    queue.hasQueuedWork || idleMs < staleAfterMs
+    !Number.isFinite(idleMs) ||
+    !Number.isFinite(staleAfterMs) ||
+    queue.hasQueuedWork ||
+    idleMs < staleAfterMs
       ? "actively-executing"
       : "stale-lock";
   return Object.freeze({
@@ -506,28 +513,6 @@ function stalenessFacts(
 }
 
 /**
- * Read one graph's unsettled effects, CONTAINED.
- *
- * A store read can THROW: the store's own row gate refuses a hand-edited or
- * foreign row instead of returning it. The audit must report that as a blocker
- * for the entry and never let it escape — totality is what makes the report
- * evidence rather than a crash waiting for a bad row.
- */
-function readUnsettledEffects(
-  store: GraphStore,
-  graphId: string,
-):
-  | { readonly ok: true; readonly effects: readonly DrainAuditEffect[] }
-  | { readonly ok: false; readonly reason: string } {
-  try {
-    const rows = store.pendingEffects(graphId);
-    return { ok: true, effects: Object.freeze(rows.map(toAuditEffect)) };
-  } catch (error) {
-    return { ok: false, reason: errorText(error) };
-  }
-}
-
-/**
  * Classify one DECODED definition against the store's run state.
  *
  * The definition's own gates have already run (`decodeStoredDefinition`),
@@ -535,13 +520,37 @@ function readUnsettledEffects(
  * reader, against the SAVED plan. A state this build cannot read is a BLOCKER,
  * never a clean start and never a guess.
  */
+function outcomeStateBlockerOf(
+  error: unknown,
+): { readonly code: DrainAuditEntryBlockerCode; readonly detail: string } {
+  if (error instanceof OutcomeStateError) {
+    switch (error.problem) {
+      case "state-plan-mismatch":
+        return { code: "state-plan-mismatch", detail: errorText(error) };
+      case "unsupported-state-version":
+        return { code: "state-version-unsupported", detail: errorText(error) };
+      case "malformed-state":
+        return { code: "state-malformed", detail: errorText(error) };
+      default:
+        break;
+    }
+  }
+  // Any other contained failure is NOT evidence that the body shape is wrong;
+  // report it as unreadable rather than folding every error into state-malformed.
+  return { code: "state-unreadable", detail: errorText(error) };
+}
+
 function classifyOutcome(declared: StoredDeclaredGraph, store: GraphStore): EntryBody {
   let graph: GraphView;
   try { graph = store.transaction(() => readGraphView(store, declared.graphId)); }
   catch (error) {
+    const stateBlocker = outcomeStateBlockerOf(error);
     return {
-      protocol: "outcome", classification: "blocked", planRevision: declared.plan.planRevision,
-      blockerCodes: ["state-malformed"], blockerDetails: { "state-malformed": errorText(error) }
+      protocol: "outcome",
+      classification: "blocked",
+      planRevision: declared.plan.planRevision,
+      blockerCodes: [stateBlocker.code],
+      blockerDetails: { [stateBlocker.code]: stateBlocker.detail },
     };
   }
   const run = graph.current;
@@ -591,18 +600,18 @@ function entryForDefinition(
   }
 
   const body = classifyOutcome(decoded.declared, store);
-  // The queue is an INPUT to the staleness inference, not part of the report:
-  // the entry's own work fields (`armed` / `unsettledEffects`)
-  // surface it. Dropped here rather than duplicated as a second shape that
-  // could drift.
-  const { lastUpdatedAt, queue, ...reportable } = body;
+  // The queue is an INPUT to the staleness inference and `blockerDetails` is
+  // the per-blocker evidence channel used to build the BLOCKER objects below;
+  // neither is part of the public entry model. Both are dropped here so a
+  // blocked entry cannot leak internal fields into `graph_audit` JSON.
+  const { lastUpdatedAt, queue, blockerDetails, ...reportable } = body;
   const staleness =
     body.classification === "in-flight" &&
       lastUpdatedAt !== undefined &&
       queue !== undefined
       ? stalenessFacts(lastUpdatedAt, queue, now, staleAfterMs)
       : undefined;
-  const entry = Object.freeze({
+  const entry: DrainAuditEntry = Object.freeze({
     graphId,
     ...reportable,
     ...(staleness === undefined ? {} : { staleness }),
@@ -613,7 +622,7 @@ function entryForDefinition(
     blockers: body.blockerCodes.map((code) =>
       blocker(
         code,
-        body.blockerDetails?.[code] ?? describeEntryBlocker(code, graphId),
+        blockerDetails?.[code] ?? describeEntryBlocker(code, graphId),
         { graphId },
         blockerDimensionFor(code),
       ),
@@ -710,35 +719,6 @@ function describeEntryBlocker(
 
 // ── Retired records ─────────────────────────────────────────────────────────
 
-/**
- * The retired per-graph v2 containers still on disk under `directory`.
- *
- * A NON-EMPTY `engine-<slug>.json` is a record of a layout this build no
- * longer writes and has no decoder for. The audit does not read it — it reports
- * it, by name, as the reason the workspace is not drained: "no readable graph is
- * in flight" is not the same fact as "nothing is left to account for"
- * (plan §3.6, §P6.4). A missing directory is an empty list, never an error.
- */
-function retiredRecordFiles(directory: string): string[] {
-  let names: string[];
-  try {
-    names = readdirSync(directory, { encoding: "utf-8" });
-  } catch {
-    return [];
-  }
-  const found: string[] = [];
-  for (const name of names.sort()) {
-    if (!name.startsWith(RETIRED_AUTHORITY_PREFIX)) continue;
-    if (!name.endsWith(RETIRED_AUTHORITY_SUFFIX)) continue;
-    try {
-      if (statSync(join(directory, name)).size > 0) found.push(name);
-    } catch {
-      // A path that cannot be stat'ed is not evidence of a record.
-    }
-  }
-  return found;
-}
-
 // ── The audit ───────────────────────────────────────────────────────────────
 
 /**
@@ -749,6 +729,26 @@ function retiredRecordFiles(directory: string): string[] {
  * entry. Nothing is thrown for a state of the store; a thrown exception here
  * would be a bug in the audit, not a fact about a graph.
  */
+function auditNowOf(now: (() => number) | undefined): number {
+  const instant = (now ?? Date.now)();
+  if (typeof instant !== "number" || !Number.isSafeInteger(instant)) {
+    throw new RangeError(
+      "auditGraphStore: now() must return a safe-integer epoch in milliseconds",
+    );
+  }
+  return instant;
+}
+
+function auditStaleAfterMsOf(value: number | undefined): number {
+  const threshold = value ?? STALE_LOCK_IDLE_THRESHOLD_MS;
+  if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 0) {
+    throw new RangeError(
+      "auditGraphStore: staleAfterMs must be a finite non-negative number",
+    );
+  }
+  return threshold;
+}
+
 export async function auditGraphStore(
   options: DrainAuditOptions,
 ): Promise<DrainAuditReport> {
@@ -759,9 +759,11 @@ export async function auditGraphStore(
   const filePath = ledgerFilePath(storeDirectory);
   // "Now" is read ONCE: every entry in one report is classified against the
   // same instant, so two entries with the same age cannot land on opposite sides
-  // of the threshold because the audit took a while.
-  const now = (options.now ?? Date.now)();
-  const staleAfterMs = options.staleAfterMs ?? STALE_LOCK_IDLE_THRESHOLD_MS;
+  // of the threshold because the audit took a while. Both overrides are
+  // validated BEFORE any classification: a NaN/negative threshold must never
+  // turn an in-flight record into a stale-lock verdict.
+  const now = auditNowOf(options.now);
+  const staleAfterMs = auditStaleAfterMsOf(options.staleAfterMs);
 
   const blockers: DrainAuditBlocker[] = [];
   const entries: DrainAuditEntry[] = [];
@@ -769,7 +771,7 @@ export async function auditGraphStore(
   // 1. The retired per-graph containers, BEFORE the store is opened: they are
   //    the records this build refuses to interpret, and a workspace that still
   //    holds one is never drained whatever the store says.
-  for (const name of sessionId ? [] : retiredRecordFiles(retiredDirectory)) {
+  for (const name of sessionId ? [] : retiredEngineStateFiles(retiredDirectory)) {
     blockers.push(
       blocker(
         "retired-state-record",
@@ -840,10 +842,14 @@ export async function auditGraphStore(
   //    own row gate is total over raw SQL, and each failure is contained, so one
   //    hostile row cannot hide the rest of the store.
   let graphIds: readonly string[] = [];
+  // Per-graph origin failures under a session filter are contained to THAT
+  // graph: one malformed origin row must not wipe the matching inventory.
+  const originFailures = new Map<string, string>();
   if (store !== undefined) {
+    const openStore = store;
+    let inventory: readonly string[] = [];
     try {
-      graphIds = store.definitionGraphIds().filter(graphId =>
-        !sessionId || store!.readInvocationOrigin(graphId)?.sessionId === sessionId);
+      inventory = openStore.definitionGraphIds();
     } catch (error) {
       blockers.push(
         blocker(
@@ -854,11 +860,46 @@ export async function auditGraphStore(
           "storage",
         ),
       );
-      graphIds = [];
+    }
+    if (sessionId === undefined) {
+      graphIds = inventory;
+    } else {
+      const matching: string[] = [];
+      for (const graphId of inventory) {
+        try {
+          if (openStore.readInvocationOrigin(graphId)?.sessionId === sessionId) {
+            matching.push(graphId);
+          }
+        } catch (error) {
+          // The graph cannot be attributed to the session because its origin
+          // row is unreadable; report it as its own blocked entry + blocker and
+          // keep auditing every other graph.
+          originFailures.set(graphId, errorText(error));
+          matching.push(graphId);
+        }
+      }
+      graphIds = matching;
     }
   }
   try {
     for (const graphId of graphIds) {
+      const originFailure = originFailures.get(graphId);
+      if (originFailure !== undefined) {
+        entries.push(blockedEntry(graphId, ["ledger-unreadable"]));
+        blockers.push(
+          blocker(
+            "ledger-unreadable",
+            "graph " +
+            JSON.stringify(graphId) +
+            " could not be attributed to the session because its invocation origin row is unreadable (" +
+            originFailure +
+            ")",
+            { graphId },
+            "ledger",
+          ),
+        );
+        continue;
+      }
       let decoded: ReturnType<typeof decodeStoredDefinition>;
       try {
         const row = store?.readDefinition(graphId);
@@ -903,7 +944,7 @@ export async function auditGraphStore(
   let staleLocks = 0;
   let activelyExecuting = 0;
   let unsettledEffects = 0;
-  const blockersByCode: Record<string, number> = {};
+  const blockersByCode: Partial<Record<DrainAuditBlockerCode, number>> = {};
   for (const entry of entries) {
     if (entry.classification === "terminal") terminal += 1;
     else if (entry.classification === "in-flight") {

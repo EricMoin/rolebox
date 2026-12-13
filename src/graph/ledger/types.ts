@@ -9,7 +9,13 @@ export type { AcceptedResultRecord } from "../domain/accepted.ts";
 
 // ── Format identity ─────────────────────────────────────────────────────────
 
-/** Format 8 adds storage identity and the approval authority pinned to each request. */
+/**
+ * The current storage format version (9).
+ *
+ * Format 8 added storage identity and the approval authority pinned to each
+ * request; format 9 is the outcome-protocol native store (one authoritative
+ * database with its identity marker and the unified ledger/store tables).
+ */
 export const LEDGER_FORMAT_VERSION = 9;
 
 // ── Records ─────────────────────────────────────────────────────────────────
@@ -545,13 +551,7 @@ export type RunControlWriteResult =
 export type ApprovalRequestStatus = "pending" | "approved" | "rejected" | "expired";
 
 /**
- * One durable principal-approval request and its trusted decision (P3 item 3).
- *
- * Owns: the paused node, run and ATTEMPT, the time the pause was raised, the
- * ONLY session whose decision resolves it, the deadline it expires at, and the
- * terminal decision with its approver, time and reason. Keyed by the attempt,
- * so ONE attempt carries at most one approval fact — a second request for the
- * same attempt replays the first, and a decided request is never re-decided.
+ * The fields every approval-request status carries (P3 item 3).
  *
  * WHY THE APPROVER IS NAMED HERE. The subject that may RAISE a request (the
  * graph's declaring principal) is not thereby the subject that may DECIDE it:
@@ -608,20 +608,8 @@ export interface ApprovalRequestBase {
  *   write the status, the instant and the reason, and deliberately not
  *   `decided_by_session`.
  *
- * WHY THE APPROVER IS NAMED HERE. The subject that may RAISE a request (the
- * graph's declaring principal) is not thereby the subject that may DECIDE it:
- * the requester names the approver session explicitly, and a decision that
- * arrives from any other session is refused by name. A worker's own `approved`
- * field, a claim in `data`, and any other submitted content are not read at
- * all — the gate reads THIS row, and the row carries no field a submission can
- * reach (plan §3.4).
- *
- * WHY A DEADLINE IS PART OF THE RECORD. A pause with no deadline is a strand:
- * the plan requires expiry to be a real, deterministically recorded outcome, and
- * the only way it can be deterministic is for the record itself to say WHEN the
- * request stops being answerable. Expiry is measured against `expiresAt` and an
- * explicit `at` input, never a clock read inside the protocol, so the same
- * store replays the same transitions.
+ * The record-level rationale — why the approver is named and why a deadline is
+ * part of the record — is documented on {@link ApprovalRequestBase}.
  *
  * Keyed by the attempt, so ONE attempt carries at most one approval fact — a
  * second request for the same attempt replays the first, and a decided request
@@ -757,9 +745,11 @@ export interface ApprovalLedger {
   /**
    * Expire every still-`pending` request of ONE RUN, whatever its deadline.
    *
-   * Called INSIDE the transaction that records a run-stopping command: a stopped
-   * run's pause is moot, and leaving it `pending` would let a later approval
-   * read as a live decision about a run that can no longer settle anything.
+   * Called INSIDE the transaction that records a run-stopping or run-closing
+   * command (a run-wide stop, or a run-scoped `retry` superseding the old run):
+   * a closed run's pause is moot, and leaving it `pending` would let a later
+   * approval read as a live decision about a run that can no longer settle
+   * anything.
    */
   expireRunApprovals(
     graphId: string,

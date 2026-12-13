@@ -1,13 +1,13 @@
 /**
  * The version axis a non-executable load result is attributed to.
  *
- * The same four names the loader already uses
- * (`EngineLoadDimension`, `src/graph/persistence/paths.ts`):
- * `storage` for the on-disk layout, `execution` for the execution-protocol
- * identity, `contract` for a persisted plan binding or compiled-plan record
- * that fails verification, and `capability` for a missing host/acceptance
- * capability. Separate axes on purpose: an unregistered protocol is not a
- * storage mismatch, and an unreadable format is not a protocol mismatch.
+ * Four separate axes on purpose: an unregistered protocol is not a storage
+ * mismatch, and an unreadable format is not a protocol mismatch.
+ * - `storage` — the on-disk layout;
+ * - `execution` — the execution-protocol identity;
+ * - `contract` — a persisted plan binding or compiled-plan record that fails
+ *   verification;
+ * - `capability` — a missing host/acceptance capability.
  */
 export type DomainLoadDimension =
   | "storage"

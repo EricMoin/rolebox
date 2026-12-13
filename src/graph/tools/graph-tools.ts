@@ -31,7 +31,6 @@ import { auditGraphStore, type DrainAuditReport } from "../audit/drain-audit.ts"
 import type { ContractRegistry } from "../contracts/resolve.ts";
 import type { CompletionPolicyRegistry } from "../policy/completion-policy.ts";
 import { engineStateDir } from "../persistence/paths.ts";
-import { createSubLogger } from "../../logger.ts";
 import { errorText } from "../../utils/error-text.ts";
 import type { GraphControlResult } from "../control/application.ts";
 import { runGraphControlEntry, type GraphControlEntryArgs } from "./control-entry.ts";
@@ -39,7 +38,6 @@ import { queryGraphs } from "../query/graph-query.ts";
 import { renderGraphQuery, type GraphStatusArgs } from "../query/render.ts";
 export type GraphStatusFormat = "summary" | "tree" | "json";
 export type { GraphStatusArgs } from "../query/render.ts";
-export const log = createSubLogger("graph:tools");
 const EMPTY_OUTCOME_VALIDATORS = createValidatorRegistry([]);
 interface DeclaredGraphEntry { readonly graph: DeclaredOutcomeGraph; readonly persisted: boolean }
 export interface GraphToolSetDeps {

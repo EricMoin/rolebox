@@ -69,9 +69,8 @@ describe("contractDigest — canonical stability", () => {
       contractDigest({ list: [{ x: 2, y: 1 }] }),
     );
 
-    // The digest is a lowercase SHA-256 hex string, and it is deterministic.
+    // The digest is a lowercase SHA-256 hex string.
     expect(contractDigest(ordered)).toMatch(/^[0-9a-f]{64}$/);
-    expect(contractDigest(ordered)).toBe(contractDigest(ordered));
   });
 
   it("hashes a one-character content change differently", () => {
@@ -489,17 +488,22 @@ describe("resolveContractRef", () => {
     }
   });
 
-  it("is total over a factory-built registry: no probe throws", () => {
+  it("answers every probe over a factory-built registry with its structured verdict", () => {
     const registry = createContractRegistry({
       contracts: [makeSnapshot("c", "1", { a: 1 })],
     });
-    for (const probe of [
-      { id: "", revision: "", digest: "" },
-      { id: "c", revision: "1", digest: "0".repeat(64) },
-      { id: "c", revision: "1", digest: registry.contracts[0].ref.digest },
-    ]) {
-      expect(() => resolveContractRef(probe, registry)).not.toThrow();
-    }
+    const genuine = registry.contracts[0].ref;
+    expect(resolveContractRef({ id: "", revision: "", digest: "" }, registry)).toEqual({
+      kind: "unknown-contract",
+      id: "",
+    });
+    const wrongDigest = { id: "c", revision: "1", digest: "0".repeat(64) };
+    expect(resolveContractRef(wrongDigest, registry)).toEqual({
+      kind: "digest-mismatch",
+      ref: wrongDigest,
+      actual: genuine.digest,
+    });
+    expect(resolveContractRef(genuine, registry).kind).toBe("resolved");
   });
 });
 

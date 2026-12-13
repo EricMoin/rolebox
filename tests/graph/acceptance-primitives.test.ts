@@ -69,6 +69,7 @@ import {
   createSchemaValidator,
   createShippedAcceptanceValidators,
   readTrustedCommandPolicy,
+  type ApprovalEvidence,
   type ApprovalEvidenceReader,
   type CommandExitEvidence,
   type SchemaRegistration,
@@ -260,6 +261,7 @@ describe("the shipped acceptance primitives are a closed, code-backed set", () =
       PRINCIPAL_APPROVAL_VALIDATOR_ID + "@" + String(PRINCIPAL_APPROVAL_VALIDATOR_VERSION),
     ]);
     expect(SHIPPED_VALIDATOR_IDS).toHaveLength(4);
+    expect(SHIPPED_VALIDATOR_IDS).toEqual(registry.keys.map((key) => key.id));
     // Every key has a real implementation behind it — not a declaration.
     for (const key of registry.keys) {
       expect(typeof registry.lookup(key)).toBe("function");
@@ -685,6 +687,31 @@ describe("command-exit — the host's command, the host's directory, one artifac
     expect(missingRevision.issues[0]?.index).toBe(0);
   });
 
+  it("refuses a relative working directory at both configuration and construction", () => {
+    const relative = readTrustedCommandPolicy(
+      JSON.stringify([
+        {
+          graph: GRAPH,
+          node: NODE,
+          outcome: "done",
+          argv: [process.execPath, "-e", "process.exit(0);"],
+          cwd: "relative/dir",
+          timeout_ms: 5000,
+          expect_exit_code: 0,
+          artifact_refs: ["report.txt"],
+        },
+      ]),
+    );
+    expect(relative.bindings).toEqual([]);
+    expect(relative.issues).toHaveLength(1);
+    expect(relative.issues[0]?.message).toContain("absolute working directory");
+    expect(() =>
+      createCommandExitValidator({
+        commands: [bindingOf({ cwd: "relative/dir" })],
+      }),
+    ).toThrow(/absolute working directory/);
+  });
+
   it("installs NO command for a mapping authorized more than once, and reports every position", () => {
     // One mapping has exactly one trusted command. This reader is the ONLY way
     // the shipped assembly turns configuration into bindings, so an operator
@@ -852,6 +879,26 @@ describe("principal-approval — the durable row decides, never the submission",
         validate(PLAN, throwing, { nodeId: NODE, outcomeId: "done" }, tmpdir()),
       ).kind,
     ).toBe("indeterminate");
+  });
+
+  it("answers indeterminate for an approval status outside the closed union instead of returning undefined", () => {
+    const unknownStatus = withStatus({
+      read: () => ({
+        kind: "found",
+        evidence: {
+          graphId: GRAPH,
+          attemptId: IDENTITY.attemptId,
+          nodeId: NODE,
+          status: "bogus",
+          approverSessionId: "session.approver",
+        } as unknown as ApprovalEvidence,
+      }),
+    });
+    const outcome = onlyRequirement(
+      validate(PLAN, unknownStatus, { nodeId: NODE, outcomeId: "done" }, tmpdir()),
+    );
+    expect(outcome.kind).toBe("indeterminate");
+    expect(outcome.reason).toContain("bogus");
   });
 
   it("reads the durable store: an absent request is a fail, an unreadable store is not 'no request'", async () => {

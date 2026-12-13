@@ -39,7 +39,8 @@ import { spawnProcess } from "../../scripts/node-process.ts";
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { waitForMarkers } from "../helpers/barrier.ts";
 import { removeTempTrees } from "./helpers/temp-dirs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -426,16 +427,32 @@ describe("the dispatch budget across real processes", () => {
 
       // BOTH racers must be ready before the parent releases the barrier, so the
       // two claims really overlap instead of running one after the other.
-      const readyDeadline = Date.now() + BARRIER_DEADLINE_MS;
-      while (
-        !existsSync(join(markerDir, "ready-a.marker")) ||
-        !existsSync(join(markerDir, "ready-b.marker"))
-      ) {
-        if (Date.now() > readyDeadline) {
-          for (const racer of racers) racer.proc.kill();
-          throw new Error("budget-restart: the two racers never signalled ready");
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      try {
+        await waitForMarkers(
+          markerDir,
+          [
+            { name: "ready-a.marker", what: "racer a's ready marker" },
+            { name: "ready-b.marker", what: "racer b's ready marker" },
+          ],
+          {
+            timeoutMs: BARRIER_DEADLINE_MS,
+            description: "budget-restart race barrier",
+            children: racers.map((racer) => ({
+              label: racer.id,
+              pid: racer.proc.pid,
+              get exitCode() {
+                return racer.proc.exitCode;
+              },
+              get signalCode() {
+                return racer.proc.signalCode;
+              },
+            })),
+          },
+        );
+      } catch (error) {
+        for (const racer of racers) racer.proc.kill();
+        clearTimeout(timer);
+        throw error;
       }
       writeFileSync(join(markerDir, "go.marker"), "go");
 

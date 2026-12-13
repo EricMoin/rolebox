@@ -665,17 +665,16 @@ describe("mintSuccessorRunInTransaction", () => {
 
   it("reports a moved current run and an already-consumed order", () => {
     const noRuns = mintFixture({ runs: false });
-    expect(() => mintSuccessorRunInTransaction(noRuns.context, noRuns.tx, mintInput()))
-      .toThrow(ReexecutionRacedError);
+    let missingPort: unknown;
     try {
       mintSuccessorRunInTransaction(noRuns.context, noRuns.tx, mintInput());
     } catch (error) {
-      const raced = error as ReexecutionRacedError;
-      expect(raced).toBeInstanceOf(ReexecutionRacedError);
-      expect(raced.name).toBe("ReexecutionRacedError");
-      expect(raced.step).toBe("current-run-moved");
-      expect(raced.message).toBe("current-run-moved");
+      missingPort = error;
     }
+    // A missing run port is a contract failure, not a lost race (P3-23).
+    expect(missingPort).toBeInstanceOf(Error);
+    expect(missingPort).not.toBeInstanceOf(ReexecutionRacedError);
+    expect((missingPort as Error).message).toContain("no run surface");
 
     const moved = mintFixture({ successor: undefined });
     let thrown: unknown;

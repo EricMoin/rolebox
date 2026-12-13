@@ -34,11 +34,11 @@
  * NOTHING HERE CHOOSES AN OUTCOME. The fact carries the declared outcome id
  * verbatim; there is no default, no repair and no synthesis, and the runtime
  * refuses the channel outright for a node whose plan pinned a natural completion
- * (see `derived-completion-natural-node` in `runtime-contract.ts`).
+ * (see `derived-completion-natural-node` in `refusal.ts`).
  */
-import { errorText } from "../../utils/error-text.ts";
 import type { OutcomeProposal } from "./proposal.ts";
-import { describeValue } from "../domain/reading.ts";
+import { describeValue, isRecord } from "../domain/reading.ts";
+import { readClosedEnvelope } from "./closed-envelope.ts";
 
 // ── The delivery envelope ───────────────────────────────────────────────────
 
@@ -164,190 +164,132 @@ export type HostDerivedCompletionReading =
 export function readHostDerivedCompletionFact(
   value: unknown,
 ): HostDerivedCompletionReading {
-  const issues: HostDerivedCompletionIssue[] = [];
-  const malformed = (path: string, message: string): void => {
-    issues.push({ code: "malformed-host-derived-completion", path, message });
-  };
-  try {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      return {
-        kind: "malformed",
-        issues: [
-          {
-            code: "malformed-host-derived-completion",
-            path: "$",
-            message:
-              "a host-derived completion is a record of { nodeId, attemptId, executionId, " +
-              "outcomeId, data?, evidenceRefs?, derivation? }, received " +
-              describeValue(value),
-          },
-        ],
-      };
-    }
-    const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-      if (!FACT_KEYS.includes(key)) {
-        malformed(
-          "$." + key,
-          "unknown key " +
-            JSON.stringify(key) +
-            " — a host-derived completion carries only nodeId, attemptId, executionId, " +
-            "outcomeId, data, evidenceRefs and derivation, and an unrecognized field is " +
-            "refused rather than dropped: this channel is authenticated by the host's durable " +
-            "execution record and never reads a bearer value, so a `credential` (or any other " +
-            "smuggled field) is refused by name",
-        );
-      }
-    }
-    // Read each field EXACTLY ONCE into a local, so an accessor-backed record
-    // cannot answer one value to the check and another to the construction.
-    const rawNodeId = record.nodeId;
-    const nodeId = typeof rawNodeId === "string" ? rawNodeId : "";
-    if (nodeId.length === 0) {
-      malformed(
-        "$.nodeId",
-        "nodeId is " + describeValue(rawNodeId) + ", not a non-empty node id",
+  const reading = readClosedEnvelope<
+    "malformed-host-derived-completion",
+    HostDerivedCompletionFact
+  >(value, {
+    code: "malformed-host-derived-completion",
+    keys: FACT_KEYS,
+    rootMessage: (raw) =>
+      "a host-derived completion is a record of { nodeId, attemptId, executionId, " +
+      "outcomeId, data?, evidenceRefs?, derivation? }, received " +
+      describeValue(raw),
+    unknownKeyMessage: (key) =>
+      "unknown key " +
+      JSON.stringify(key) +
+      " — a host-derived completion carries only nodeId, attemptId, executionId, " +
+      "outcomeId, data, evidenceRefs and derivation, and an unrecognized field is " +
+      "refused rather than dropped: this channel is authenticated by the host's durable " +
+      "execution record and never reads a bearer value, so a `credential` (or any other " +
+      "smuggled field) is refused by name",
+    catchSubject: "host-derived completion",
+    read: (envelope) => {
+      // Read each field EXACTLY ONCE into a local, so an accessor-backed record
+      // cannot answer one value to the check and another to the construction.
+      const nodeId = envelope.requiredText(
+        "nodeId",
+        (raw) => "nodeId is " + describeValue(raw) + ", not a non-empty node id",
       );
-    }
-    const rawAttemptId = record.attemptId;
-    const attemptId = typeof rawAttemptId === "string" ? rawAttemptId : "";
-    if (attemptId.length === 0) {
-      malformed(
-        "$.attemptId",
-        "attemptId is " +
-          describeValue(rawAttemptId) +
-          ", not a non-empty attempt id",
+      const attemptId = envelope.requiredText(
+        "attemptId",
+        (raw) =>
+          "attemptId is " + describeValue(raw) + ", not a non-empty attempt id",
       );
-    }
-    const rawExecutionId = record.executionId;
-    const executionId = typeof rawExecutionId === "string" ? rawExecutionId : "";
-    if (executionId.length === 0) {
-      malformed(
-        "$.executionId",
-        "executionId is " +
-          describeValue(rawExecutionId) +
+      const executionId = envelope.requiredText(
+        "executionId",
+        (raw) =>
+          "executionId is " +
+          describeValue(raw) +
           ", not the non-empty host execution id the platform named",
       );
-    }
-    const rawOutcomeId = record.outcomeId;
-    const outcomeId = typeof rawOutcomeId === "string" ? rawOutcomeId : "";
-    if (outcomeId.length === 0) {
-      malformed(
-        "$.outcomeId",
-        "outcomeId is " +
-          describeValue(rawOutcomeId) +
+      const outcomeId = envelope.requiredText(
+        "outcomeId",
+        (raw) =>
+          "outcomeId is " +
+          describeValue(raw) +
           ", not the outcome id the worker's own last turn declared",
       );
-    }
-    const rawRefs = record.evidenceRefs;
-    const evidenceRefs: string[] = [];
-    if (rawRefs !== undefined) {
-      if (!Array.isArray(rawRefs)) {
-        malformed(
-          "$.evidenceRefs",
+      const refs = envelope.stringList("evidenceRefs", {
+        notArray: (raw) =>
           "evidenceRefs is " +
-            describeValue(rawRefs) +
-            ", not an array of references",
-        );
-      } else {
-        rawRefs.forEach((ref, index) => {
-          if (typeof ref === "string" && ref.length > 0) {
-            evidenceRefs.push(ref);
-          } else {
-            malformed(
-              "$.evidenceRefs[" + index + "]",
-              "evidenceRefs[" +
-                index +
-                "] is " +
-                describeValue(ref) +
-                ", not a non-empty reference",
-            );
-          }
-        });
-      }
-    }
-    const rawDerivation = record.derivation;
-    let derivation: HostDerivedDerivation | undefined;
-    if (rawDerivation !== undefined) {
-      if (
-        typeof rawDerivation !== "object" ||
-        rawDerivation === null ||
-        Array.isArray(rawDerivation)
-      ) {
-        malformed(
-          "$.derivation",
-          "derivation is " +
-            describeValue(rawDerivation) +
-            ", not the { eventIndex, turnIndex } record the host read the declaration from",
-        );
-      } else {
-        const source = rawDerivation as Record<string, unknown>;
-        for (const key of Object.keys(source)) {
-          if (!DERIVATION_KEYS.includes(key)) {
-            malformed(
-              "$.derivation." + key,
+          describeValue(raw) +
+          ", not an array of references",
+        element: (index, raw) =>
+          "evidenceRefs[" +
+          index +
+          "] is " +
+          describeValue(raw) +
+          ", not a non-empty reference",
+      });
+      const rawDerivation = envelope.readField("derivation");
+      let derivation: HostDerivedDerivation | undefined;
+      if (rawDerivation !== undefined) {
+        if (!isRecord(rawDerivation)) {
+          envelope.issue(
+            "$.derivation",
+            "derivation is " +
+              describeValue(rawDerivation) +
+              ", not the { eventIndex, turnIndex } record the host read the declaration from",
+          );
+        } else {
+          envelope.rejectUnknownKeys(
+            rawDerivation,
+            DERIVATION_KEYS,
+            "$.derivation",
+            (key) =>
               "unknown key " +
-                JSON.stringify(key) +
-                " — a derivation carries only eventIndex and turnIndex, the two positions of " +
-                "the worker's own turn that declared the outcome",
+              JSON.stringify(key) +
+              " — a derivation carries only eventIndex and turnIndex, the two positions of " +
+              "the worker's own turn that declared the outcome",
+          );
+          const eventIndex = rawDerivation.eventIndex;
+          const turnIndex = rawDerivation.turnIndex;
+          const readable = (entry: unknown): entry is number =>
+            typeof entry === "number" && Number.isSafeInteger(entry) && entry >= 0;
+          if (!readable(eventIndex)) {
+            envelope.issue(
+              "$.derivation.eventIndex",
+              "eventIndex is " +
+                describeValue(eventIndex) +
+                ", not a non-negative safe integer",
             );
           }
-        }
-        const eventIndex = source.eventIndex;
-        const turnIndex = source.turnIndex;
-        const readable = (entry: unknown): entry is number =>
-          typeof entry === "number" && Number.isSafeInteger(entry) && entry >= 0;
-        if (!readable(eventIndex)) {
-          malformed(
-            "$.derivation.eventIndex",
-            "eventIndex is " +
-              describeValue(eventIndex) +
-              ", not a non-negative safe integer",
-          );
-        }
-        if (!readable(turnIndex)) {
-          malformed(
-            "$.derivation.turnIndex",
-            "turnIndex is " +
-              describeValue(turnIndex) +
-              ", not a non-negative safe integer",
-          );
-        }
-        if (readable(eventIndex) && readable(turnIndex)) {
-          derivation = Object.freeze({ eventIndex, turnIndex });
+          if (!readable(turnIndex)) {
+            envelope.issue(
+              "$.derivation.turnIndex",
+              "turnIndex is " +
+                describeValue(turnIndex) +
+                ", not a non-negative safe integer",
+            );
+          }
+          if (readable(eventIndex) && readable(turnIndex)) {
+            derivation = Object.freeze({ eventIndex, turnIndex });
+          }
         }
       }
-    }
-    // `data` is read once, and it is DELIBERATELY unconstrained: whether a
-    // payload is representable is the canonical digest's question, not this
-    // shape gate's, exactly as it is for a proposal.
-    const data = record.data;
-    if (issues.length > 0) return { kind: "malformed", issues };
-    return {
-      kind: "ok",
-      fact: Object.freeze({
-        nodeId,
-        attemptId,
-        executionId,
-        outcomeId,
-        ...(data === undefined ? {} : { data }),
-        ...(rawRefs === undefined ? {} : { evidenceRefs: Object.freeze(evidenceRefs) }),
-        ...(derivation === undefined ? {} : { derivation }),
-      }),
-    };
-  } catch (error) {
-    return {
-      kind: "malformed",
-      issues: [
-        {
-          code: "malformed-host-derived-completion",
-          path: "$",
-          message:
-            "the host-derived completion could not be read (" + errorText(error) + ")",
-        },
-      ],
-    };
+      // `data` is read once, and it is DELIBERATELY unconstrained: whether a
+      // payload is representable is the canonical digest's question, not this
+      // shape gate's, exactly as it is for a proposal.
+      const data = envelope.readField("data");
+      if (envelope.hasIssues) return { ok: false };
+      return {
+        ok: true,
+        value: Object.freeze({
+          nodeId,
+          attemptId,
+          executionId,
+          outcomeId,
+          ...(data === undefined ? {} : { data }),
+          ...(refs.present ? { evidenceRefs: Object.freeze(refs.values) } : {}),
+          ...(derivation === undefined ? {} : { derivation }),
+        }),
+      };
+    },
+  });
+  if (reading.kind === "malformed") {
+    return { kind: "malformed", issues: reading.issues };
   }
+  return { kind: "ok", fact: reading.value };
 }
 
 // ── The provenance namespace ────────────────────────────────────────────────

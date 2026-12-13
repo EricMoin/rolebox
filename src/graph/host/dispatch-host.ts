@@ -1,4 +1,4 @@
-import { logEvent, withLogScope } from "../../log/index.ts";
+import { createLogger, logEvent, withLogScope } from "../../log/index.ts";
 import type {
   OutcomeDispatchEffectKey,
   OutcomeDispatchHost,
@@ -25,6 +25,8 @@ import {
   type InputDeliveryLocation,
   type InputDeliveryRefusal,
 } from "./input-view.ts";
+
+const log = createLogger("graph:host");
 
 // ── The seam and the completion sink ────────────────────────────────────────
 
@@ -54,7 +56,7 @@ export type HostDispatchDelivery = (
   effect: OutcomeDispatchEffectKey,
   invocation?: HostDispatchInvocation,
   /**
-   * THE INPUT VIEW THIS WORKER IS HANDED (D7), materialized by this adapter from
+   * THE INPUT VIEW THIS WORKER IS HANDED, materialized by this adapter from
    * the content store. PRESENT exactly when the attempt consumes at least one
    * upstream result — the entries' retained revisions are already real files
    * whose digests were verified, and `undefined` means this node declares no
@@ -71,7 +73,7 @@ export type HostDispatchDelivery = (
  * A SESSION, and optionally the agent acting in it. Both components are
  * optional in the type because they carry different weights: the platform needs
  * the session to compose the worker under its parent, while the agent is the
- * attribution a host may additionally declare (D9). The host passes the value
+ * attribution a host may additionally declare. The host passes the value
  * it recorded for the GRAPH, so the declaring call, a worker's accepted
  * submission, an observed completion and a boot sweep all name the same parent.
  */
@@ -83,7 +85,7 @@ export interface HostAttemptBinding {
   readonly nodeId: string;
   readonly attemptId: string;
   /**
-   * The HOST INVOCATION the attempt was dispatched under (D9), captured from
+   * The HOST INVOCATION the attempt was dispatched under, captured from
    * the host's attribution at the moment the delivery was created — the same
    * identity the runtime recorded on the attempt.
    *
@@ -113,13 +115,13 @@ export interface HostOutcomeDispatchOptions {
   readonly deliver: HostDispatchDelivery;
   /**
    * The PLATFORM'S own answer about whether an execution exists for one stable
-   * effect id (P2 item 5). Optional: a host that cannot ask the platform
+   * effect id. Optional: a host that cannot ask the platform
    * answers `unknown` for a `creating` effect and blocks.
    *
    * With a port installed, an `absent` answer is a PROOF: it can release a
    * stranded claim so the attempt is created exactly once, and it joins the
    * host's own answer so a lookup never turns "I cannot see" into `absent`. A
-   * `created` answer NAMES the execution (F2): the adapter BINDS that name
+   * `created` answer NAMES the execution: the adapter BINDS that name
    * locally when this process still holds the claim, and answers with it either
    * way, so a process that never saw the confirmation finds the SAME execution
    * instead of creating a second one.
@@ -151,7 +153,19 @@ export interface HostOutcomeDispatchOptions {
    */
   readonly dispatchInvocation?: (graphId: string) => HostDispatchInvocation | undefined;
   /**
-   * WHERE A DISPATCH MATERIALIZES ITS INPUTS (D7): the root the retained CONTENT
+   * Notified whenever this adapter establishes an execution for one effect —
+   * a confirmation written through {@link HostOutcomeDispatch.confirmStarted},
+   * or the platform's named execution bound (or observed) in
+   * {@link HostOutcomeDispatch.lookup}. The host records its worker principal
+   * from this host fact so a memory-mode worker boundary is never skipped when
+   * the confirmation arrived outside `OutcomeHost.confirmExecution`.
+   */
+  readonly onExecutionBound?: (
+    effect: OutcomeDispatchEffectKey,
+    execution: HostExecutionIdentity,
+  ) => void;
+  /**
+   * WHERE A DISPATCH MATERIALIZES ITS INPUTS: the root the retained CONTENT
    * objects live under, and the root per-consumer directories are published in.
    *
    * OMITTED, a dispatch whose node declares inputs is REFUSED
@@ -175,13 +189,17 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
   private readonly dispatchInvocation:
     | ((graphId: string) => HostDispatchInvocation | undefined)
     | undefined;
+  /** Records each execution this adapter establishes as a host fact. */
+  private readonly onExecutionBound:
+    | ((effect: OutcomeDispatchEffectKey, execution: HostExecutionIdentity) => void)
+    | undefined;
   /** Where this host's retained objects live and where deliveries are published. */
   private readonly inputDelivery: InputDeliveryLocation | undefined;
   /**
-   * THE PLATFORM'S OWN NAMES, as this process has read them (F2).
+   * THE PLATFORM'S OWN NAMES, as this process has read them.
    *
    * A per-process reading of the platform's answer for effects whose create
-   * confirmation this host never recorded — the W4 window. It is NOT a second
+   * confirmation this host never recorded. It is NOT a second
    * authority and NOT a durable record: the platform re-answers the same stable
    * question in any process, and the durable execution row (fenced) remains the
    * host's record of what it created. It exists so the boot sweep, the worker
@@ -202,13 +220,14 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
     this.completions = options.completions;
     this.invocation = options.invocation;
     this.dispatchInvocation = options.dispatchInvocation;
+    this.onExecutionBound = options.onExecutionBound;
     this.inputDelivery = options.inputDelivery;
   }
 
   /**
    * Start one effect's execution, at most once per `(graphId, effectId)`.
    *
-   * THE ONE DISPATCH PATH (see the module header): first dispatch, successor,
+   * THE ONE DISPATCH PATH (see the steps below): first dispatch, successor,
    * retry and recovery all take these steps, in this order.
    *
    * 1. CLAIM. The store's unique key hands the create right to exactly one
@@ -270,13 +289,17 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
         "was delivered and the effect is reported rather than started a second time",
       );
     }
-    // The platform invocation is read HERE, inside the runtime's dispatch
-    // window, and from the GRAPH's recorded origin rather than from the ambient
-    // attribution: a successor settled out of band must run under the invocation
-    // that declared the graph, not under whoever happens to be acting.
-    const dispatchInvocation = this.dispatchInvocation?.(request.graphId);
+    let dispatchInvocation: HostDispatchInvocation | undefined;
     try {
-      // THE VIEW IS MATERIALIZED BEFORE THE PLATFORM SEES ANYTHING (D7), and a
+      // The platform invocation is read HERE, inside the runtime's dispatch
+      // window, and from the GRAPH's recorded origin rather than from the
+      // ambient attribution: a successor settled out of band must run under the
+      // invocation that declared the graph, not under whoever happens to be
+      // acting. It is read INSIDE this protected pre-delivery window: a throw
+      // here still means nothing was handed to the platform, so the claim below
+      // is released exactly like a delivery refusal.
+      dispatchInvocation = this.dispatchInvocation?.(request.graphId);
+      // THE VIEW IS MATERIALIZED BEFORE THE PLATFORM SEES ANYTHING, and a
       // refusal is raised from inside this window: it is the same synchronous
       // throw the catch below treats as "nothing was handed over", so the claim
       // is released, the effect row stays pending and no worker is started for
@@ -289,25 +312,43 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
       // released and a later recovery creates the attempt exactly once. The
       // release is conditional on (owner, generation): if another process has
       // taken the row over in the meantime, nothing is released.
-      this.executions.release(
-        effect,
-        claim.ownerId,
-        hostExecutionNotCreated(
-          "the delivery refused synchronously, before handing the request to the platform",
-        ),
-      );
+      try {
+        this.executions.release(
+          effect,
+          claim.ownerId,
+          hostExecutionNotCreated(
+            "the delivery refused synchronously, before handing the request to the platform",
+          ),
+        );
+      } catch (releaseError) {
+        reportHostStepFailure(effect, "release", releaseError);
+      }
       throw error;
     }
-    // The identity is read HERE, synchronously inside the runtime's dispatch
-    // window: it is the host's own attribution of the invocation that armed
-    // this attempt, and the runtime recorded the same value on the state entry.
-    const dispatchIdentity = this.invocation?.();
-    this.completions?.bind({
-      graphId: effect.graphId,
-      nodeId: request.nodeId,
-      attemptId: request.attemptId,
-      ...(dispatchIdentity === undefined ? {} : { dispatchIdentity }),
-    });
+    // AFTER THIS POINT THE PLATFORM MAY HAVE RECEIVED THE REQUEST. A failure
+    // reading the binding identity or recording the completion binding is a
+    // host-side diagnostic, NOT a synchronous delivery refusal: throwing here
+    // would tell the runtime nothing was handed over while the external work
+    // may already be running. Report it and KEEP the claim (`creating`).
+    let dispatchIdentity: HostInvocationIdentity | undefined;
+    try {
+      // The identity is read HERE, synchronously inside the runtime's dispatch
+      // window: it is the host's own attribution of the invocation that armed
+      // this attempt, and the runtime recorded the same value on the state entry.
+      dispatchIdentity = this.invocation?.();
+    } catch (error) {
+      reportHostStepFailure(effect, "invocation", error);
+    }
+    try {
+      this.completions?.bind({
+        graphId: effect.graphId,
+        nodeId: request.nodeId,
+        attemptId: request.attemptId,
+        ...(dispatchIdentity === undefined ? {} : { dispatchIdentity }),
+      });
+    } catch (error) {
+      reportHostStepFailure(effect, "bind", error);
+    }
   }
 
   /**
@@ -375,12 +416,14 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
     effect: OutcomeDispatchEffectKey,
     execution: HostExecutionIdentity,
   ): boolean {
-    return this.executions.confirm(effect, execution);
+    const confirmed = this.executions.confirm(effect, execution);
+    if (confirmed) this.notifyExecutionBound(effect, execution);
+    return confirmed;
   }
 
   /**
    * Whether an execution for this effect exists, as the host can tell — AND
-   * WHICH ONE, when either answerer can name it (F2).
+   * WHICH ONE, when either answerer can name it.
    *
    * THE JOIN OF TWO ANSWERERS, and it is deliberately conservative: the host's
    * own durable registry answers for every create it performed, and the platform
@@ -393,8 +436,8 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
    * therefore never degrades into "absent" — which is what would license a
    * second create.
    *
-   * A NAMED `created` IS BOUND LOCALLY WHEN THIS PROCESS STILL OWNS THE CLAIM
-   * (F2). The one window where that is possible is the confirmation that never
+   * A NAMED `created` IS BOUND LOCALLY WHEN THIS PROCESS STILL OWNS THE CLAIM.
+   * The one window where that is possible is the confirmation that never
    * arrived while the claim stayed this process's: the platform's answer is the
    * fact the lost callback would have carried, so recording it is the same write
    * `confirmStarted` performs, and it is the SAME conditional write (the store
@@ -412,6 +455,7 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
       if (local.kind !== "created") {
         this.bindPlatformExecution(effect, joined.execution);
       }
+      this.notifyExecutionBound(effect, joined.execution);
     }
     return joined;
   }
@@ -423,7 +467,7 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
    * A READING, NOT A SECOND AUTHORITY: it is the platform's own answer to the
    * stable question, re-derivable by asking again in any process, and it exists
    * so the host's completion path and boot sweep can name the execution of an
-   * attempt whose durable row never got the confirmation (the W4 window). The
+   * attempt whose durable row never got the confirmation. The
    * durable row stays the authority for what this host created; this is what the
    * PLATFORM says it created.
    */
@@ -550,7 +594,7 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
   }
 
   /**
-   * The host's OWN answer, with the execution the row records named on it (F2).
+   * The host's OWN answer, with the execution the row records named on it.
    *
    * {@link HostExecutionIndex.lookup} answers the three facts but not the name,
    * and the name is exactly what a recovery needs to find the SAME execution.
@@ -582,6 +626,24 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
     execution: HostExecutionIdentity,
   ): void {
     this.platformExecutions.set(executionCacheKeyOf(effect), execution);
+  }
+
+  /** Notify the host of one established execution fact without letting it break dispatch. */
+  private notifyExecutionBound(
+    effect: OutcomeDispatchEffectKey,
+    execution: HostExecutionIdentity,
+  ): void {
+    if (this.onExecutionBound === undefined) return;
+    try {
+      this.onExecutionBound(effect, execution);
+    } catch (error) {
+      withLogScope({ graphId: effect.graphId, effectId: effect.effectId }, () =>
+        log.warn("host-dispatch: recording a bound execution failed", {
+          executionId: execution.executionId,
+          failure: error instanceof Error ? error.name : typeof error,
+        }),
+      );
+    }
   }
 
   /**
@@ -628,9 +690,34 @@ export class HostOutcomeDispatch implements OutcomeDispatchHost {
   }
 }
 
-/** One caught value, described without quoting host text wholesale. */
+/** Report a host-side failure around delivery without throwing into the dispatch seam. */
+function reportHostStepFailure(
+  effect: OutcomeDispatchEffectKey,
+  stage: "release" | "invocation" | "bind",
+  error: unknown,
+): void {
+  withLogScope({ graphId: effect.graphId, effectId: effect.effectId }, () =>
+    log.warn("host-dispatch: host step around delivery failed", {
+      stage,
+      failure: error instanceof Error ? error.name : typeof error,
+    }),
+  );
+}
+
+/**
+ * One caught value, described without quoting host text: the error's name and
+ * numeric/string `code` when it carries one, never its `message`. A message from
+ * the platform/SQLite layer can contain arbitrary host text (paths, rows, even a
+ * credential echoed by a remote), so it is not copied into a diagnostic log.
+ */
 function describeError(error: unknown): string {
-  return error instanceof Error ? error.name + ": " + error.message : typeof error;
+  if (error instanceof Error) {
+    const code: unknown = (error as { readonly code?: unknown }).code;
+    return typeof code === "string" || typeof code === "number"
+      ? error.name + " (" + String(code) + ")"
+      : error.name;
+  }
+  return typeof error;
 }
 
 /**
@@ -638,7 +725,7 @@ function describeError(error: unknown): string {
  * create the other one knows about.
  *
  * - `created` from EITHER side is a fact and wins;
- * - when BOTH say `created`, the answer that NAMES the execution wins (F2): the
+ * - when BOTH say `created`, the answer that NAMES the execution wins: the
  *   caller needs the platform's own id to find the SAME execution, and a local
  *   answer that names it is preferred because it is this host's own durable row;
  * - `absent` from EITHER side is a PROOF and wins over the other side's

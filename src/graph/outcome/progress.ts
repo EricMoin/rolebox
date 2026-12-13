@@ -191,7 +191,8 @@ export function projectProgress(
       refusals: [
         {
           code: "progress-evaluator-unavailable",
-          path: "$.plan.loopGroups." + loopGroupId + ".progress.evaluator",
+          path: jsonPathField(jsonPathField("$.plan.loopGroups", loopGroupId), "progress") +
+            ".evaluator",
           message:
             "progress: loop group " + JSON.stringify(loopGroupId) +
             " declares evaluator " + JSON.stringify(policy.evaluator) +
@@ -232,7 +233,7 @@ export function projectProgress(
       refusals: [
         {
           code: "progress-subject-missing",
-          path: "$.data." + policy.subject,
+          path: jsonPathField("$.data", policy.subject),
           message:
             "progress: loop group " + JSON.stringify(loopGroupId) +
             " declares progress subject " + JSON.stringify(policy.subject) +
@@ -485,3 +486,16 @@ function reportOf(
 }
 
 // ── Descriptions ────────────────────────────────────────────────────────────
+
+const PATH_SEGMENT = /^[A-Za-z0-9_-]+$/u;
+
+/**
+ * Append one JSONPath field, keeping the dot form for plain segments and
+ * quoting anything else so an id or subject containing `.` or `[` cannot make
+ * the diagnostic path ambiguous.
+ */
+function jsonPathField(parent: string, field: string): string {
+  return PATH_SEGMENT.test(field)
+    ? parent + "." + field
+    : parent + "[" + JSON.stringify(field) + "]";
+}

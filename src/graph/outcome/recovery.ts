@@ -16,7 +16,6 @@ export interface PersistedOutcomePlan {
   readonly graphId: string;
   readonly plan: CompiledPlan;
   readonly planRevision: string;
-  readonly bindingRevision: string;
 }
 export type PersistedOutcomePlanReading =
   | { readonly kind: "ok"; readonly plan: PersistedOutcomePlan }
@@ -104,10 +103,18 @@ export function readPersistedOutcomePlan(
       graphId,
       plan: compiled,
       planRevision: compiled.planRevision,
-      bindingRevision: binding.planRevision,
     }),
   };
 }
+/**
+ * Options for {@link resumePersistedOutcomeGraph}, a convenience entry point
+ * over the persisted plan and the outcome runtime.
+ *
+ * It forwards a restricted subset of the outcome runtime's options: the
+ * credential-reissue fence, the host-completion authority, the credential
+ * source and the clock are not exposed here, so a caller that needs those
+ * constructs the runtime directly with those options.
+ */
 export interface ResumePersistedOutcomeGraphOptions {
   readonly state: Pick<StoredDeclaredGraph, "graphId" | "record" | "binding">;
   readonly ledger: AcceptanceLedger;

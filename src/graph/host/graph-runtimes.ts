@@ -1,4 +1,5 @@
 import { SqliteAcceptanceLedger } from "../ledger/sqlite-ledger.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { OutcomeGraphRuntime } from "../outcome/runtime.ts";
 import type { OutcomeGraphRuntimeOptions } from "../outcome/runtime-contract.ts";
 import { describeStoredReading, readStoredDefinitionSnapshot } from "../persistence/declared-record.ts";
@@ -61,7 +62,11 @@ export class HostGraphRuntimes {
       if (pending === undefined) {
         pending = this.open(graphId).then((opened) => {
           if (this.closed) {
-            opened.ledger.close();
+            try {
+              opened.ledger.close();
+            } catch {
+              // The host is already closed; the caller still gets "closed".
+            }
             this.assertOpen();
           }
           this.opened.set(graphId, opened);
@@ -96,14 +101,45 @@ export class HostGraphRuntimes {
     this.evictOverflow();
   }
 
-  /** Close and forget every cached runtime. Idempotent. */
+  /**
+   * Close and forget every cached runtime, INCLUDING pinned ones: closing the
+   * host makes it inert, so no lease may outlive it.
+   *
+   * Every ledger close is isolated: one failing handle must not leave the rest
+   * open or hide which ones failed. All entries are forgotten either way, and
+   * the collected failures are rethrown as one `AggregateError` for the host's
+   * own close boundary to report. Idempotent.
+   */
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    for (const entry of this.opened.values()) entry.ledger.close();
+    const failures: Error[] = [];
+    for (const entry of this.opened.values()) {
+      try {
+        entry.ledger.close();
+      } catch (error) {
+        failures.push(
+          new Error(
+            "closing cached runtime for graph " +
+              JSON.stringify(entry.graphId) +
+              " failed (" +
+              errorText(error) +
+              ")",
+            { cause: error },
+          ),
+        );
+      }
+    }
     this.opened.clear();
     this.byRuntime.clear();
     this.pending.clear();
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures,
+        "outcome-host: one or more cached graph runtimes failed to close: " +
+          failures.map((failure) => failure.message).join("; "),
+      );
+    }
   }
 
   /** How many runtimes the cache currently holds — a count, never a listing. */

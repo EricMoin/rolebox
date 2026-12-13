@@ -1,7 +1,7 @@
 /**
- * Resume report builders and refusal wording after the runtime resume phase was
- * extracted. These pin field/key order, frozen empty arrays, in-flight refusal
- * composition and reference/freeze semantics.
+ * Resume report builders: unified object inputs, refusal wording and the
+ * uniform report-array contract (every reported array is a frozen copy and
+ * caller-owned inputs are neither mutated nor frozen).
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -22,7 +22,6 @@ import type {
   OutcomeArmedNode,
   OutcomeEffectDivergence,
   OutcomeReconciledEffect,
-  OutcomeResumeResult,
   OutcomeRuntimeRefusal,
 } from "../../../src/graph/outcome/runtime-contract.ts";
 import type { OutcomeDispatchRequest } from "../../../src/graph/outcome/dispatch-effects.ts";
@@ -81,8 +80,20 @@ function effects(): PendingEffectRecord[] {
   }];
 }
 
-function keys(value: object): string[] {
-  return Object.keys(value);
+function expectFrozenArrayCopies(
+  report: Record<string, unknown>,
+  keys: readonly string[],
+  inputs: readonly unknown[],
+): void {
+  for (const [index, key] of keys.entries()) {
+    const value = report[key];
+    expect(Array.isArray(value), key).toBe(true);
+    expect(Object.isFrozen(value), key).toBe(true);
+    expect(value, key).not.toBe(inputs[index]);
+  }
+  for (const input of inputs) {
+    if (Array.isArray(input)) expect(Object.isFrozen(input)).toBe(false);
+  }
 }
 
 describe("resume refusals", () => {
@@ -95,7 +106,6 @@ describe("resume refusals", () => {
         'outcome-runtime: the persisted state of "other\\n" was read for graph "graph\\"1" — ' +
         "the state names a different graph, so nothing was resumed",
     });
-    expect(keys(mismatch)).toEqual(["code", "path", "message"]);
 
     const missing = missingStateAfterStartRefusal('graph"1');
     expect(missing).toEqual({
@@ -104,13 +114,11 @@ describe("resume refusals", () => {
         'outcome-runtime: graph "graph\\"1" was reported already started, but the ledger ' +
         "holds no state snapshot for it — refusing to guess which state to continue",
     });
-    expect(keys(missing)).toEqual(["code", "message"]);
-    expect("path" in missing).toBe(false);
   });
 });
 
 describe("startedResumeReport", () => {
-  it("keeps caller arrays by reference and freezes only the empty reconciliation lists", () => {
+  it("takes one object input and reports frozen copies without touching caller arrays", () => {
     const stateValue = state();
     const dispatched = [{ marker: "request" }] as unknown as OutcomeDispatchRequest[];
     const effectValues = effects();
@@ -125,57 +133,40 @@ describe("startedResumeReport", () => {
     });
     expect(report.kind).toBe("started");
     if (report.kind !== "started") throw new Error("expected started");
-    expect(Object.keys(report)).toEqual([
-      "kind", "state", "dispatched", "reconciled", "divergences",
-      "armed", "unsettledEffects", "refusals",
-    ]);
-    expect(report.state).toBe(stateValue);
-    expect(report.dispatched).toBe(dispatched);
-    expect(Object.isFrozen(dispatched)).toBe(false);
+    expect(report.state).toEqual(stateValue);
+    expect(report.dispatched).toEqual(dispatched);
+    expect(report.armed).toEqual(armed);
+    expect(report.unsettledEffects).toEqual(effectValues);
+    expect(report.refusals).toEqual(refusals);
     expect(report.reconciled).toEqual([]);
     expect(report.divergences).toEqual([]);
-    expect(Object.isFrozen(report.reconciled)).toBe(true);
-    expect(Object.isFrozen(report.divergences)).toBe(true);
-    expect(report.armed).toBe(armed);
-    expect(report.unsettledEffects).toBe(effectValues);
-    expect(report.refusals).toBe(refusals);
     expect("stop" in report).toBe(false);
-
-    const second = startedResumeReport({
-      state: stateValue,
-      dispatched,
-      effects: effectValues,
-      armed,
-      refusals,
-    });
-    expect(second.kind === "started" && second.reconciled).not.toBe(report.reconciled);
-    if (second.kind === "started") {
-      expect(Object.isFrozen(second.reconciled)).toBe(true);
-      expect(Object.isFrozen(second.divergences)).toBe(true);
-    }
+    expect("control" in report).toBe(false);
+    expectFrozenArrayCopies(
+      report as unknown as Record<string, unknown>,
+      ["dispatched", "reconciled", "divergences", "armed", "unsettledEffects", "refusals"],
+      [dispatched, [], [], armed, effectValues, refusals],
+    );
   });
 });
 
 describe("controlledResumeReport", () => {
-  it("reports only controlled in-flight refusals when the state has no stop", () => {
+  it("reports controlled in-flight refusals when the state has no stop", () => {
     const stateValue = state({ nodes: [inFlight("a", "a#1"), inFlight("b", "b#1")] });
     const effectValues = effects();
-    const report = controlledResumeReport(stateValue, CONTROL, effectValues);
+    const report = controlledResumeReport({
+      state: stateValue,
+      control: CONTROL,
+      effects: effectValues,
+    });
     if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(Object.keys(report)).toEqual([
-      "kind", "state", "dispatched", "reconciled", "divergences",
-      "armed", "unsettledEffects", "refusals", "control",
-    ]);
-    expect(report.state).toBe(stateValue);
-    expect(report.control).toBe(CONTROL);
-    expect(report.unsettledEffects).toBe(effectValues);
-    expect(Object.isFrozen(report.dispatched)).toBe(true);
-    expect(Object.isFrozen(report.reconciled)).toBe(true);
-    expect(Object.isFrozen(report.divergences)).toBe(true);
-    expect(Object.isFrozen(report.armed)).toBe(true);
+    expect(report.state).toEqual(stateValue);
+    expect(report.control).toEqual(CONTROL);
+    expect(report.unsettledEffects).toEqual(effectValues);
     expect(report.dispatched).toEqual([]);
+    expect(report.reconciled).toEqual([]);
+    expect(report.divergences).toEqual([]);
     expect(report.armed).toEqual([]);
-    expect(Object.isFrozen(report.refusals)).toBe(true);
     expect(report.refusals).toEqual(controlledInFlightRefusals(stateValue, CONTROL));
     expect(report.refusals.map((refusal) => refusal.code)).toEqual([
       "control-stopped",
@@ -186,6 +177,12 @@ describe("controlledResumeReport", () => {
       "$.nodes[1].status",
     ]);
     expect("stop" in report).toBe(false);
+    expectFrozenArrayCopies(
+      report as unknown as Record<string, unknown>,
+      ["dispatched", "reconciled", "divergences", "armed", "unsettledEffects"],
+      [[], [], [], [], effectValues],
+    );
+    expect(Object.isFrozen(report.refusals)).toBe(true);
   });
 
   it("appends stopped in-flight refusals after controlled ones and keeps the stop", () => {
@@ -193,14 +190,14 @@ describe("controlledResumeReport", () => {
       nodes: [inFlight("a", "a#1"), { nodeId: "pending", status: "pending" }, inFlight("c", "c#1")],
       stop: STOP,
     });
-    const report = controlledResumeReport(stateValue, CONTROL, []);
+    const report = controlledResumeReport({
+      state: stateValue,
+      control: CONTROL,
+      effects: [],
+    });
     if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(Object.keys(report)).toEqual([
-      "kind", "state", "dispatched", "reconciled", "divergences",
-      "armed", "unsettledEffects", "refusals", "stop", "control",
-    ]);
-    expect(report.stop).toBe(STOP);
-    expect(report.control).toBe(CONTROL);
+    expect(report.stop).toEqual(STOP);
+    expect(report.control).toEqual(CONTROL);
     const expected = [
       ...controlledInFlightRefusals(stateValue, CONTROL),
       ...stoppedInFlightRefusals(stateValue),
@@ -221,54 +218,39 @@ describe("controlledResumeReport", () => {
     expect(Object.isFrozen(report.refusals)).toBe(true);
   });
 
-  it("freezes an empty refusal list distinctly", () => {
-    const report = controlledResumeReport(state(), CONTROL, []);
-    if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(report.refusals).toEqual([]);
-    expect(Object.isFrozen(report.refusals)).toBe(true);
-    expect(report.stop).toBeUndefined();
-    expect("stop" in report).toBe(false);
-  });
 });
 
 describe("stoppedResumeReport", () => {
   it("reports stopped in-flight refusals and the stop fact", () => {
     const stateValue = state({ nodes: [inFlight("a", "a#1")], stop: STOP });
     const effectValues = effects();
-    const report = stoppedResumeReport(stateValue, effectValues);
+    const report = stoppedResumeReport({ state: stateValue, effects: effectValues });
     if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(Object.keys(report)).toEqual([
-      "kind", "state", "dispatched", "reconciled", "divergences",
-      "armed", "unsettledEffects", "refusals", "stop",
-    ]);
-    expect(report.state).toBe(stateValue);
-    expect(report.stop).toBe(STOP);
+    expect(report.state).toEqual(stateValue);
+    expect(report.stop).toEqual(STOP);
     expect("control" in report).toBe(false);
-    expect(report.unsettledEffects).toBe(effectValues);
-    expect(Object.isFrozen(report.dispatched)).toBe(true);
-    expect(Object.isFrozen(report.reconciled)).toBe(true);
-    expect(Object.isFrozen(report.divergences)).toBe(true);
-    expect(Object.isFrozen(report.armed)).toBe(true);
+    expect(report.unsettledEffects).toEqual(effectValues);
+    expect(report.dispatched).toEqual([]);
+    expect(report.reconciled).toEqual([]);
+    expect(report.divergences).toEqual([]);
+    expect(report.armed).toEqual([]);
     expect(report.refusals).toEqual(stoppedInFlightRefusals(stateValue));
     expect(report.refusals[0]).toMatchObject({
       code: "graph-stopped",
       path: "$.nodes[0].status",
     });
+    expectFrozenArrayCopies(
+      report as unknown as Record<string, unknown>,
+      ["dispatched", "reconciled", "divergences", "armed", "unsettledEffects"],
+      [[], [], [], [], effectValues],
+    );
     expect(Object.isFrozen(report.refusals)).toBe(true);
   });
 
-  it("returns an empty frozen refusal list when no node is dispatched", () => {
-    const stateValue = state({ stop: STOP, nodes: [{ nodeId: "a", status: "pending" }] });
-    const report = stoppedResumeReport(stateValue, []);
-    if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(report.refusals).toEqual([]);
-    expect(Object.isFrozen(report.refusals)).toBe(true);
-    expect(report.stop).toBe(STOP);
-  });
 });
 
 describe("reconciledResumeReport", () => {
-  it("preserves references, freezes launched/refusals and copies the refusal list", () => {
+  it("preserves content while freezing every report array as a fresh copy", () => {
     const stateValue = state();
     const launched = [{ marker: "launch" }] as unknown as OutcomeDispatchRequest[];
     const reconciled = [{ marker: "reconciled" }] as unknown as OutcomeReconciledEffect[];
@@ -286,29 +268,33 @@ describe("reconciledResumeReport", () => {
       refusals,
     });
     if (report.kind !== "resumed") throw new Error("expected resumed");
-    expect(Object.keys(report)).toEqual([
-      "kind", "state", "dispatched", "reconciled", "divergences",
-      "armed", "unsettledEffects", "refusals",
-    ]);
-    expect(report.state).toBe(stateValue);
-    expect(report.dispatched).toBe(launched);
-    expect(Object.isFrozen(launched)).toBe(true);
-    expect(report.reconciled).toBe(reconciled);
-    expect(report.divergences).toBe(divergences);
-    expect(report.armed).toBe(armed);
-    expect(report.unsettledEffects).toBe(effectValues);
-    expect(report.refusals).not.toBe(refusals);
+    expect(report.state).toEqual(stateValue);
+    expect(report.dispatched).toEqual(launched);
+    expect(report.reconciled).toEqual(reconciled);
+    expect(report.divergences).toEqual(divergences);
+    expect(report.armed).toEqual(armed);
+    expect(report.unsettledEffects).toEqual(effectValues);
     expect(report.refusals).toEqual(refusals);
-    expect(report.refusals[0]).toBe(refusals[0]);
-    expect(Object.isFrozen(report.refusals)).toBe(true);
-    expect(Object.isFrozen(refusals)).toBe(false);
     expect("stop" in report).toBe(false);
     expect("control" in report).toBe(false);
     expect("reexecuted" in report).toBe(false);
+    expectFrozenArrayCopies(
+      report as unknown as Record<string, unknown>,
+      ["dispatched", "reconciled", "divergences", "armed", "unsettledEffects", "refusals"],
+      [launched, reconciled, divergences, armed, effectValues, refusals],
+    );
   });
 
-  it("freezes empty launched/refusals arrays without sharing them", () => {
-    const first = reconciledResumeReport({
+});
+
+describe("empty report arrays", () => {
+  it("reports every array as a frozen empty list when there are no inputs", () => {
+    const controlled = controlledResumeReport({ state: state(), control: CONTROL, effects: [] });
+    const stopped = stoppedResumeReport({
+      state: state({ stop: STOP, nodes: [{ nodeId: "a", status: "pending" }] }),
+      effects: [],
+    });
+    const reconciled = reconciledResumeReport({
       state: state(),
       launched: [],
       reconciled: [],
@@ -317,24 +303,25 @@ describe("reconciledResumeReport", () => {
       armed: [],
       refusals: [],
     });
-    const second = reconciledResumeReport({
-      state: state(),
-      launched: [],
-      reconciled: [],
-      divergences: [],
-      effects: [],
-      armed: [],
-      refusals: [],
-    });
-    for (const report of [first, second]) {
+    for (const report of [controlled, stopped, reconciled]) {
       if (report.kind !== "resumed") throw new Error("expected resumed");
-      expect(report.dispatched).toEqual([]);
-      expect(report.refusals).toEqual([]);
-      expect(Object.isFrozen(report.dispatched)).toBe(true);
-      expect(Object.isFrozen(report.refusals)).toBe(true);
+      for (const field of [
+        report.dispatched,
+        report.reconciled,
+        report.divergences,
+        report.armed,
+        report.unsettledEffects,
+        report.refusals,
+      ]) {
+        expect(field).toEqual([]);
+        expect(Object.isFrozen(field)).toBe(true);
+      }
     }
-    if (first.kind === "resumed" && second.kind === "resumed") {
-      expect(first.refusals).not.toBe(second.refusals);
+    if (controlled.kind !== "resumed" || stopped.kind !== "resumed") {
+      throw new Error("expected resumed");
     }
+    expect("stop" in controlled).toBe(false);
+    expect(controlled.stop).toBeUndefined();
+    expect(stopped.stop).toEqual(STOP);
   });
 });

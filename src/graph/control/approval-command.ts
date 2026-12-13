@@ -1,6 +1,14 @@
 import { STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import { approvalSpecProblem, type ApprovalCommandName } from "./approval.ts";
-import { principalOf, refuse, resolveNodeTarget, type ControlCommandContext, type ControlCommandOutcome } from "./command-context.ts";
+import {
+  approvalRequestSpecAbsentRefusal,
+  approvalRequestSpecMalformedRefusal,
+  principalOf,
+  refuse,
+  resolveNodeTarget,
+  type ControlCommandContext,
+  type ControlCommandOutcome,
+} from "./command-context.ts";
 import { unconfirmedExecutionsOf } from "./reports.ts";
 
 export function applyApprovalCommand(ctx: ControlCommandContext<ApprovalCommandName>): ControlCommandOutcome {
@@ -33,24 +41,11 @@ export function applyApprovalCommand(ctx: ControlCommandContext<ApprovalCommandN
     if (target.kind === "refused") return target.result;
     const spec = request.approval;
     if (spec === undefined) {
-      return refuse(
-        graphId,
-        "approval-request-malformed",
-        "$.approval",
-        "graph-control refused [approval-request-malformed]: an approval request must carry " +
-        "the session that may decide it and the deadline it expires at, and this call " +
-        "carried neither — a request no decision could legitimately resolve is a strand, " +
-        "so nothing was written",
-      );
+      return approvalRequestSpecAbsentRefusal(graphId);
     }
     const problem = approvalSpecProblem(spec, request.at);
     if (problem !== undefined) {
-      return refuse(
-        graphId,
-        "approval-request-malformed",
-        "$.approval",
-        "graph-control refused [approval-request-malformed]: " + problem + " — nothing was written",
-      );
+      return approvalRequestSpecMalformedRefusal(graphId, problem);
     }
     const authority = request.approvalPolicy?.authorize(graphId, target.nodeId, principal.sessionId, spec.approverSessionId);
     if (authority === undefined) {

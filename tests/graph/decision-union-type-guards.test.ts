@@ -408,9 +408,9 @@ describe("F-25: every effect-inventory site reads a declared discriminant", () =
     });
   });
 
-  it("site A — reexecute: the refused arm leaves the inventory empty, as before", async () => {
+  it("site A — reexecute: an unreadable inventory refuses before minting anything", async () => {
     await withGraph(BRANCHING, (fixture) => {
-      const { runtime, ledger, graphId, control, credentialOf } = fixture;
+      const { runtime, ledger, graphId, control } = fixture;
       stopOnStrandedShip(fixture);
       const run = ledger.runs?.readRun(graphId);
       if (run === undefined) throw new Error("fixture: the graph holds no run identity");
@@ -420,18 +420,18 @@ describe("F-25: every effect-inventory site reads a declared discriminant", () =
         reason: "the F-25 probe re-executes the terminal run",
         decidedAt: NOW + 2,
       });
+      const before = ledger.runs?.readRun(graphId);
+      const requestsBefore = fixture.requests.length;
       control.breakAfter(0);
-      const reexecuted = runtime.reexecute(NOW + 3);
-      expect(reexecuted.kind).toBe("reexecuted");
-      if (reexecuted.kind !== "reexecuted") {
-        throw new Error("fixture: the re-execution was refused");
-      }
-      // The site's own contract, preserved: an unreadable graph-wide inventory
-      // leaves the report with an EMPTY inventory rather than failing the
-      // re-execution the transaction already committed.
-      expect(reexecuted.dispatched.length).toBeGreaterThan(0);
-      expect(reexecuted.unsettledEffects).toEqual([]);
-      expect(credentialOf("work#2").length).toBeGreaterThan(0);
+      // The inventory read is a precondition of the commit (P3-24): an
+      // unreadable ledger refuses before the successor transaction opens, never
+      // returning a committed re-execution with a silently empty inventory.
+      expect(runtime.reexecute(NOW + 3)).toEqual({
+        kind: "refused",
+        refusals: [effectReadRefusal(graphId)],
+      });
+      expect(ledger.runs?.readRun(graphId)).toEqual(before);
+      expect(fixture.requests.length).toBe(requestsBefore);
     });
   });
 

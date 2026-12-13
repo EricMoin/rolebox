@@ -97,10 +97,12 @@ export function isAttemptActiveInLedger(
 /**
  * Classify a child graph's current lifecycle state from narrow ledger rows so
  * cascade cancellation and restart recovery can distinguish:
- * - `unstarted`: no run yet (never dispatch under an inactive parent)
+ * - `unstarted`: no run and no state yet (never dispatch under an inactive parent)
  * - `complete`: terminal success (preserve; never overwrite with `stopped`)
  * - `stopped`: already stopped (do not rewrite control, DO replay unconfirmed cancels)
  * - `executing`: active run (cancel and deliver cancel intents)
+ * - `unreadable`: the rows are absent/malformed in a combination this build did
+ *   not write (for example a run with no state row), so nothing is assumed
  */
 export function classifyChildGraphLifecycle(
   ledger: AcceptanceLedgerTx,
@@ -116,7 +118,10 @@ export function classifyChildGraphLifecycle(
       const control = runs.readRunControl(graphId);
       if (control !== undefined && control.command !== "retry") return "stopped";
     }
-    if (stateRecord === undefined) return "unstarted";
+    // A run that exists without its state row is half-initialized or damaged,
+    // never "unstarted": treating it as never-started would silently skip the
+    // cancellation/recovery every caller owes an executing child graph.
+    if (stateRecord === undefined) return "unreadable";
     const summary = readNarrowStateSummary(stateRecord.body);
     if (summary === undefined) return "unreadable";
     if (summary.hasStop || summary.phase === "stopped") return "stopped";

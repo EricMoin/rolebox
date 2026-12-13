@@ -1,4 +1,4 @@
-import { spawnProcess } from "../../scripts/node-process.ts";
+import { spawnProcess, type NodeSubprocess } from "../../scripts/node-process.ts";
 import { approvalPolicyFor } from "./helpers/approval-policy.ts";
 /**
  * P3 item 3 — THE APPROVAL RESTART, ACROSS REAL PROCESSES
@@ -40,7 +40,8 @@ import { approvalPolicyFor } from "./helpers/approval-policy.ts";
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { waitForFiles } from "../helpers/barrier.ts";
 import { removeTempTrees } from "./helpers/temp-dirs.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -127,12 +128,7 @@ function childSessionOf(attemptId: string): string {
 
 /** One launched child, with the timer that kills a child which overruns. */
 interface LaunchedWorker {
-  readonly proc: {
-    readonly stdout: ReadableStream<Uint8Array>;
-    readonly stderr: ReadableStream<Uint8Array>;
-    readonly exited: Promise<number>;
-    kill: () => void;
-  };
+  readonly proc: NodeSubprocess;
   readonly mode: string;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -395,22 +391,6 @@ describe("approval restart across real processes", () => {
 /** How many raise-then-sweep rounds each of the two children runs. */
 const SWEEP_ROUNDS = 20;
 
-/**
- * Wait until every barrier file exists, or fail after a safety deadline.
- *
- * The deadline is not an assertion: it only stops a broken child from hanging
- * the case. Nothing here measures how long a sweep takes.
- */
-async function waitForFiles(paths: readonly string[], timeoutMs = 20_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!paths.every((path) => existsSync(path))) {
-    if (Date.now() > deadline) {
-      throw new Error("approval-restart: the sweep children never reached the barrier");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
 describe("approval sweep across real processes", () => {
   it("sweeps the same due requests from two processes with no lock failure", async () => {
     const fixture = await openParentFixture();
@@ -433,7 +413,27 @@ describe("approval sweep across real processes", () => {
         spawnWorker("sweep-race", fixture.storeRoot, extra(readyA)),
         spawnWorker("sweep-race", fixture.storeRoot, extra(readyB)),
       ];
-      await waitForFiles([readyA, readyB]);
+      // The deadline is not an assertion: it only stops a broken child from
+      // hanging the case. Nothing here measures how long a sweep takes.
+      await waitForFiles(
+        [
+          { path: readyA, label: "the first sweep child's ready file" },
+          { path: readyB, label: "the second sweep child's ready file" },
+        ],
+        {
+          timeoutMs: 20_000,
+          description: "approval-restart sweep barrier",
+          children: children.map((child) => ({
+            pid: child.proc.pid,
+            get exitCode() {
+              return child.proc.exitCode;
+            },
+            get signalCode() {
+              return child.proc.signalCode;
+            },
+          })),
+        },
+      );
       writeFileSync(go, "");
       const reports = await Promise.all(children.map((child) => collectWorker(child)));
 

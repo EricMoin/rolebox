@@ -1,4 +1,4 @@
-import { isRecord } from "../domain/reading.ts";
+import { isIdentifierString, isPlainRecord } from "../domain/reading.ts";
 import type { RunBudgetSpec } from "../domain/budget.ts";
 import type { WorkerToolPresentation } from "../domain/worker-tools.ts";
 import type { ContractRef } from "../contracts/contract-definition.ts";
@@ -248,6 +248,11 @@ export interface GraphDeclarationV3 {
    * Human-readable graph name. The compiler uses it as the plan's `graphId`:
    * this grammar carries no separate graph identifier yet, so the name is the
    * only graph identity a declaration provides.
+   *
+   * Both the authoring front-end and the direct compiler entry refuse a
+   * whitespace-only (blank) name: a blank id names no graph, and a plan whose
+   * name only the direct compiler accepted could never be loaded back through
+   * the parsing reader. The authored spelling is preserved.
    */
   name: string;
   /** All nodes in the graph, in declaration order (order is not topology). */
@@ -284,13 +289,15 @@ export interface GraphDeclarationV3 {
  * collapsing "this edge binds no outcome" and "this loop group has no cap" into
  * one opaque failure.
  *
- * Two deliberate omissions, each with its own compiler code:
+ * Two deliberate omissions, each with its own compiler diagnostic:
  * - an edge's `outcome` is NOT required here, so an unbound edge is reported
  *   as `missing-edge-outcome` instead of a generic malformation;
  * - a loop group's `max_traversals`, `continuation_outcome` and
- *   `exit_outcome` are NOT required here, so an open limit or an unknown
- *   route is reported as `loop-group-missing-limits` /
- *   `unknown-loop-*-outcome`.
+ *   `exit_outcome` are NOT required here: a missing or non-positive cap is
+ *   reported as `loop-group-missing-limits`, a missing/empty route as
+ *   `malformed-declaration` (the route reader), and a present route no member
+ *   node declares as `unknown-loop-continuation-outcome` /
+ *   `unknown-loop-exit-outcome`.
  *
  * `completion` is checked at the shape level only (a non-null object). The
  * grammar admits one policy object; an array is not one, but it is the shape in
@@ -303,9 +310,9 @@ export interface GraphDeclarationV3 {
 export function isGraphDeclarationV3(
   value: unknown,
 ): value is GraphDeclarationV3 {
-  if (!isRecord(value)) return false;
+  if (!isPlainRecord(value)) return false;
   if (value.version !== 3) return false;
-  if (!isNonEmptyString(value.name)) return false;
+  if (!isIdentifierString(value.name)) return false;
   if (!Array.isArray(value.nodes) || !value.nodes.every(isNodeDeclarationV3)) {
     return false;
   }
@@ -338,8 +345,8 @@ export function isGraphDeclarationV3(
  * of failing the whole declaration.
  */
 function isNodeDeclarationV3(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (!isNonEmptyString(value.id)) return false;
+  if (!isPlainRecord(value)) return false;
+  if (!isIdentifierString(value.id)) return false;
   // Shape level only, like every other optional field: a non-array can never be
   // an input list, while a record with wrong members is the compiler's own
   // diagnostic at its own path.
@@ -348,9 +355,9 @@ function isNodeDeclarationV3(value: unknown): boolean {
     (!Array.isArray(value.inputs) ||
       !value.inputs.every(
         (entry) =>
-          isRecord(entry) &&
-          isNonEmptyString(entry.from) &&
-          isNonEmptyString(entry.outcome),
+          isPlainRecord(entry) &&
+          isIdentifierString(entry.from) &&
+          isIdentifierString(entry.outcome),
       ))
   ) {
     return false;
@@ -358,7 +365,7 @@ function isNodeDeclarationV3(value: unknown): boolean {
   // Shape level only, like the input list above: a non-array can never be a
   // host-tool grant, while what an ENTRY may say is the front-end's refusal.
   if (value.tools !== undefined && !Array.isArray(value.tools)) return false;
-  if (value.toolPresentation !== undefined && !isRecord(value.toolPresentation)) return false;
+  if (value.toolPresentation !== undefined && !isPlainRecord(value.toolPresentation)) return false;
   if (typeof value.agent !== "string") return false;
   if (typeof value.prompt !== "string") return false;
   if (!Array.isArray(value.outcomes)) return false;
@@ -380,20 +387,20 @@ function isNodeDeclarationV3(value: unknown): boolean {
  * (see the guard doc): the compiler needs to see an unbound edge to name it.
  */
 function isEdgeDeclarationV3(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (!isNonEmptyString(value.from)) return false;
-  if (!isNonEmptyString(value.to)) return false;
+  if (!isPlainRecord(value)) return false;
+  if (!isIdentifierString(value.from)) return false;
+  if (!isIdentifierString(value.to)) return false;
   return true;
 }
 
 /**
  * Shape check for one loop group. The traversal cap and the two route outcomes
- * are deliberately absent from this list (see the guard doc): each has its own
- * compiler diagnostic.
+ * are deliberately absent from this list (see the guard doc): each is read by
+ * the compiler's dedicated rule and reported with its own diagnostic.
  */
 function isLoopGroupDeclarationV3(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  if (!isNonEmptyString(value.id)) return false;
+  if (!isPlainRecord(value)) return false;
+  if (!isIdentifierString(value.id)) return false;
   if (!Array.isArray(value.nodes)) return false;
   return true;
 }
@@ -401,9 +408,4 @@ function isLoopGroupDeclarationV3(value: unknown): boolean {
 /** Whether a value is a non-null object container (arrays included). */
 function isObjectContainer(value: unknown): boolean {
   return typeof value === "object" && value !== null;
-}
-
-/** Whether a value is a non-empty string. */
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0;
 }

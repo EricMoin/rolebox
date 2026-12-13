@@ -13,7 +13,9 @@ export type OutcomeNodeStatus = "pending" | "dispatched" | "settled";
  * refuse for it. `arrivals` is required of EVERY node — `readNodeState` reads
  * the arrival list unconditionally and refuses a body that omits it
  * (`nodes[i].arrivals is undefined, not the predecessor arrival list …`), so a
- * pending node records the empty list too.
+ * pending node records its arrival list too: empty until a settled predecessor
+ * routes to it, and holding those arrivals while it waits for the rest of its
+ * join.
  *
  * The refused fields are declared `never` rather than omitted so that a read
  * through the union still type-checks — and answers `undefined`, exactly as an

@@ -1,11 +1,11 @@
 /** The only two fields cycle detection reads from an edge. */
-export interface CycleEdge {
+interface CycleEdge {
   readonly from: string;
   readonly to: string;
 }
 
 /** One Tarjan result: the SCCs plus the self-loop membership set. */
-export interface TarjanResult {
+interface TarjanResult {
   /** Components keyed by discovery order; each list is in pop order. */
   readonly components: Map<number, string[]>;
   /** Nodes with an edge to themselves — a cyclic component of one node. */
@@ -68,42 +68,67 @@ export function stronglyConnectedComponents(
   let index = 0;
   let componentId = 0;
 
-  function strongConnect(node: string): void {
+  /** One suspended DFS frame; `next` is the adjacency slot to read next. */
+  interface Frame {
+    readonly node: string;
+    next: number;
+  }
+
+  function enterFrame(frames: Frame[], node: string): void {
     indices.set(node, index);
     lowlink.set(node, index);
     index++;
     stack.push(node);
     onStack.add(node);
-
-    for (const neighbor of adj.get(node) ?? []) {
-      const neighborIndex = indices.get(neighbor);
-      if (neighborIndex === undefined) {
-        strongConnect(neighbor);
-        lowlink.set(
-          node,
-          Math.min(lowlink.get(node) ?? 0, lowlink.get(neighbor) ?? 0),
-        );
-      } else if (onStack.has(neighbor)) {
-        lowlink.set(node, Math.min(lowlink.get(node) ?? 0, neighborIndex));
-      }
-    }
-
-    if (lowlink.get(node) === indices.get(node)) {
-      const component: string[] = [];
-      let popped = stack.pop();
-      while (popped !== undefined) {
-        onStack.delete(popped);
-        component.push(popped);
-        if (popped === node) break;
-        popped = stack.pop();
-      }
-      components.set(componentId, component);
-      componentId++;
-    }
+    frames.push({ node, next: 0 });
   }
 
-  for (const node of nodes) {
-    if (!indices.has(node)) strongConnect(node);
+  // Explicit stack: a deep chain must not overflow the JavaScript call stack.
+  // The frame loop mirrors recursive Tarjan's visit/discover/back-edge/return
+  // order so component ids and pop order stay identical to the recursive form.
+  for (const root of nodes) {
+    if (indices.has(root)) continue;
+    const frames: Frame[] = [];
+    enterFrame(frames, root);
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1]!;
+      const neighbors = adj.get(frame.node) ?? [];
+      if (frame.next < neighbors.length) {
+        const neighbor = neighbors[frame.next]!;
+        frame.next++;
+        if (!indices.has(neighbor)) {
+          enterFrame(frames, neighbor);
+        } else if (onStack.has(neighbor)) {
+          lowlink.set(
+            frame.node,
+            Math.min(lowlink.get(frame.node) ?? 0, indices.get(neighbor) ?? 0),
+          );
+        }
+        continue;
+      }
+
+      frames.pop();
+      if (frames.length > 0) {
+        const parent = frames[frames.length - 1]!.node;
+        lowlink.set(
+          parent,
+          Math.min(lowlink.get(parent) ?? 0, lowlink.get(frame.node) ?? 0),
+        );
+      }
+
+      if (lowlink.get(frame.node) === indices.get(frame.node)) {
+        const component: string[] = [];
+        let popped = stack.pop();
+        while (popped !== undefined) {
+          onStack.delete(popped);
+          component.push(popped);
+          if (popped === frame.node) break;
+          popped = stack.pop();
+        }
+        components.set(componentId, component);
+        componentId++;
+      }
+    }
   }
 
   return { components, selfLoop };
@@ -117,13 +142,4 @@ export function isCyclicComponent(
   if (component.length > 1) return true;
   const only = component[0];
   return only !== undefined && selfLoop.has(only);
-}
-
-/** True when the given edge set contains at least one directed cycle. */
-export function hasDirectedCycle(edges: readonly unknown[]): boolean {
-  const { components, selfLoop } = stronglyConnectedComponents(edges);
-  for (const component of components.values()) {
-    if (isCyclicComponent(component, selfLoop)) return true;
-  }
-  return false;
 }

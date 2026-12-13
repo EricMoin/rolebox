@@ -136,9 +136,10 @@ function describeNonPlain(value: object): string {
 
 /**
  * Canonicalize one array: index order, own elements only, no holes, no
- * non-index properties, no symbol keys and no accessor elements — the object
- * path rejects the same values, so an array carrying one cannot be hashed as
- * if it were absent or already pinned.
+ * non-index properties, no symbol keys and no accessor elements. Arrays are
+ * recognized with `Array.isArray` regardless of their prototype; the canonical
+ * form covers only own indexed data elements, so a custom prototype contributes
+ * nothing and cannot be used to smuggle a value past the digest.
  */
 function writeCanonicalArray(
   value: readonly unknown[],
@@ -205,7 +206,7 @@ function writeCanonicalObject(
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
     throw new Error(
-      `contract-digest: ${describeNonPlain(value)} at ${path} is not representable — only plain objects and arrays have a canonical form`,
+      `contract-digest: ${describeNonPlain(value)} at ${path} is not representable — only plain objects (Object.prototype or null prototype) and arrays have a canonical form`,
     );
   }
   if (Object.getOwnPropertySymbols(value).length > 0) {
@@ -264,6 +265,8 @@ function writeCanonicalContainer(
   }
   buffer.ancestors.add(value);
   if (Array.isArray(value)) {
+    // An array's prototype is not part of its canonical form; only its own
+    // indexed data elements are. Non-array objects require a plain prototype.
     writeCanonicalArray(value, path, depth, buffer);
   } else {
     writeCanonicalObject(value, path, depth, buffer);
@@ -362,9 +365,10 @@ function writeCanonical(
  *
  * REJECTS BEFORE HASHING — a value the canonical form cannot represent (a
  * function, symbol, BigInt, `undefined`, non-finite number, reference cycle,
- * hole, symbol key, accessor property or non-plain container) and a body beyond
- * {@link CONTRACT_DIGEST_MAX_BYTES} / {@link CONTRACT_DIGEST_MAX_DEPTH} throw a
- * descriptive error. There is no partial or truncated digest.
+ * array hole, symbol key, accessor property or non-plain object) and a body
+ * beyond {@link CONTRACT_DIGEST_MAX_BYTES} /
+ * {@link CONTRACT_DIGEST_MAX_DEPTH} throw a descriptive error. There is no
+ * partial or truncated digest.
  */
 export function contractDigest(body: unknown): string {
   const buffer: CanonicalBuffer = {

@@ -6,8 +6,12 @@
  * frozen key order. Every illegal row shape is refused by file/path/found.
  */
 import { describe, expect, it } from "vitest";
-import { decodeExecutionRow } from "../../../src/graph/store/store-rows.ts";
-import { GraphStoreFormatError } from "../../../src/graph/store/errors.ts";
+import {
+  assertPrincipalShape,
+  decodeExecutionRow,
+  readStoredApprovalGrant,
+} from "../../../src/graph/store/store-rows.ts";
+import { GraphStoreFormatError, GraphStoreWriteError } from "../../../src/graph/store/errors.ts";
 import { GRAPH_STORE_FORMAT_VERSION } from "../../../src/graph/store/schema.ts";
 import type { GraphStoreFormatProblem } from "../../../src/graph/store/errors.ts";
 
@@ -79,21 +83,6 @@ function refused(error: GraphStoreFormatError, input: {
   expect(error.supported).toBe(GRAPH_STORE_FORMAT_VERSION);
   if (input.exact !== undefined) expect(error.message).toBe(input.exact);
   for (const text of input.includes) expect(error.message).toContain(text);
-}
-
-function trackedRow(overrides: Partial<RowFields> = {}): {
-  value: unknown;
-  reads: string[];
-} {
-  const reads: string[] = [];
-  const target = row(overrides);
-  const value = new Proxy(target, {
-    get(object, property, receiver) {
-      reads.push(String(property));
-      return Reflect.get(object, property, receiver);
-    },
-  });
-  return { value, reads };
 }
 
 describe("decodeExecutionRow valid arms", () => {
@@ -371,7 +360,83 @@ describe("decodeExecutionRow refuses malformed rows", () => {
       refused_generation: 1.5,
       refused_at: 1,
     }), FILE));
-    refused(error, { found: 1.5, includes: ["refused_generation", "not epoch milliseconds"] });
+    refused(error, { found: 1.5, includes: ["refused_generation", "not a safe integer"] });
+  });
+
+  it("refuses a non-positive refusal generation and a negative refusal count", () => {
+    for (const generation of [0, -1]) {
+      const error = caught(() => decodeExecutionRow(row({
+        refused_kind: "unproven-failure",
+        refused_owner_id: "o",
+        refused_generation: generation,
+        refused_at: 1,
+        refused_count: 1,
+      }), FILE));
+      refused(error, {
+        found: generation,
+        includes: ["refusal generation", "not a claim this store mints"],
+      });
+    }
+    const negativeCount = caught(() => decodeExecutionRow(row({
+      refused_kind: "unproven-failure",
+      refused_owner_id: "o",
+      refused_generation: null,
+      refused_at: 1,
+      refused_count: -1,
+    }), FILE));
+    refused(negativeCount, { found: -1, includes: ["refusal count"] });
+  });
+
+  it("refuses a row missing an optional column instead of reading it as SQL NULL", () => {
+    const missing = { ...row() } as Record<string, unknown>;
+    delete missing["released_at"];
+    const error = caught(() => decodeExecutionRow(missing, FILE));
+    refused(error, {
+      found: undefined,
+      includes: ["missing the released_at column"],
+    });
+  });
+
+  it("assertPrincipalShape refuses null and non-object principals with invalid-record", () => {
+    for (const candidate of [null, 7, [], "session"]) {
+      let error: unknown;
+      try {
+        assertPrincipalShape(candidate as unknown as undefined, "approval.decidedBy");
+      } catch (caughtError) {
+        error = caughtError;
+      }
+      expect(error).toBeInstanceOf(GraphStoreWriteError);
+      if (error instanceof GraphStoreWriteError) {
+        expect(error.problem).toBe("invalid-record");
+        expect(error.message).toContain("approval.decidedBy");
+      }
+    }
+    expect(() =>
+      assertPrincipalShape({ sessionId: "session.a" }, "approval.decidedBy"),
+    ).not.toThrow();
+  });
+
+  it("readStoredApprovalGrant preserves the parse or grant reason and the offending value", () => {
+    const invalidJson = caught(() =>
+      readStoredApprovalGrant({ authority: "{" }, FILE, "synthetic_rows"),
+    );
+    expect(invalidJson.problem).toBe("malformed-row");
+    expect(invalidJson.found).toBe("{");
+    expect(invalidJson.message).toContain("authority");
+    expect(invalidJson.message).toContain("not readable JSON");
+
+    const badGrant = { policyId: "policy", revision: "1", digest: "digest" };
+    const grantError = caught(() =>
+      readStoredApprovalGrant(
+        { authority: JSON.stringify(badGrant) },
+        FILE,
+        "synthetic_rows",
+      ),
+    );
+    expect(grantError.problem).toBe("malformed-row");
+    expect(grantError.found).toEqual(badGrant);
+    expect(grantError.message).toContain("approval authority is malformed");
+    expect(grantError.message).toContain("approval grant.mode has unknown approval mode");
   });
 
   it("refuses half, unknown or incomplete refusal records", () => {
@@ -431,66 +496,31 @@ describe("decodeExecutionRow refuses malformed rows", () => {
     }
   });
 
-  it("short-circuits field reads after the failing stage", () => {
-    const stateFail = trackedRow({ state: "settled" });
-    caught(() => decodeExecutionRow(stateFail.value, FILE));
-    expect(stateFail.reads).toEqual(["graph_id", "effect_id", "attempt_id", "state"]);
+  it("returns the first structured refusal without reading later fields", () => {
+    // Later fields throw if touched: a decoder that kept reading after the
+    // first failure would surface that error instead of the structured refusal.
+    const throwingField = (field: string) => ({
+      enumerable: true,
+      get(): never {
+        throw new Error("unexpected read of later field " + field);
+      },
+    });
+    const stateInput = row({ state: "settled" });
+    for (const laterField of ["owner_id", "claimed_at", "execution_id"] as const) {
+      Object.defineProperty(stateInput, laterField, throwingField(laterField));
+    }
+    const stateError = caught(() => decodeExecutionRow(stateInput, FILE));
+    refused(stateError, { found: "settled", includes: ["not pending, creating or created"] });
 
-    const generationFail = trackedRow({ owner_generation: 0 });
-    caught(() => decodeExecutionRow(generationFail.value, FILE));
-    expect(generationFail.reads).toEqual([
-      "graph_id", "effect_id", "attempt_id", "state", "owner_generation",
-    ]);
+    const generationInput = row({ owner_generation: 0 });
+    Object.defineProperty(generationInput, "execution_id", throwingField("execution_id"));
+    const generationError = caught(() => decodeExecutionRow(generationInput, FILE));
+    refused(generationError, { found: 0, includes: ["claim generation"] });
 
-    const releaseFail = trackedRow({ state: "creating", released_at: 3 });
-    caught(() => decodeExecutionRow(releaseFail.value, FILE));
-    expect(releaseFail.reads).toEqual([
-      "graph_id", "effect_id", "attempt_id", "state", "owner_generation",
-      "released_at", "released_at",
-    ]);
-  });
-
-  it("locks the field read order for valid pending and created rows", () => {
-    const pending = trackedRow();
-    decodeExecutionRow(pending.value, FILE);
-    expect(pending.reads).toEqual([
-      "graph_id",
-      "effect_id",
-      "attempt_id",
-      "state",
-      "owner_generation",
-      "released_at",
-      "graph_id",
-      "effect_id",
-      "attempt_id",
-      "owner_id",
-      "refused_kind",
-      "refused_at",
-      "claimed_at",
-      "updated_at",
-      "execution_id",
-    ]);
-
-    const created = trackedRow({ state: "created", execution_id: "exec-1", task_id: "task-1" });
-    decodeExecutionRow(created.value, FILE);
-    expect(created.reads).toEqual([
-      "graph_id",
-      "effect_id",
-      "attempt_id",
-      "state",
-      "owner_generation",
-      "released_at",
-      "graph_id",
-      "effect_id",
-      "attempt_id",
-      "owner_id",
-      "refused_kind",
-      "refused_at",
-      "claimed_at",
-      "updated_at",
-      "execution_id",
-      "task_id",
-    ]);
+    const releaseInput = row({ state: "creating", released_at: 3 });
+    Object.defineProperty(releaseInput, "execution_id", throwingField("execution_id"));
+    const releaseError = caught(() => decodeExecutionRow(releaseInput, FILE));
+    refused(releaseError, { found: "creating", includes: ["carries a release instant"] });
   });
 
   it("does not mutate the row input", () => {

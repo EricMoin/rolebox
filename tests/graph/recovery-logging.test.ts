@@ -338,8 +338,8 @@ for (const child of ["matching", "foreign", "missing"] as const) {
       expect(creates).toBe(0);
       if (child === "matching") {
         expect(report.completed).toEqual([GRAPH_ID + ":work#1:derived"]);
-        expect(report.effectRefusals.map(entry => entry.code)).toEqual(["credential-reissue-forbidden"]);
-        expect(aggregate()).toMatchObject({ code: "sweep.attention", level: "warn" });
+        expect(report.effectRefusals).toEqual([]);
+        expect(aggregate()).toMatchObject({ code: "sweep.summary", level: "info" });
       } else {
         expect(report.completed).toEqual([]);
         expect(report.awaitingCompletion.map(entry => entry.status)).toEqual(["unknown"]);
@@ -375,8 +375,8 @@ it("keeps an unbound dispatch unknown when its parent is missing and never creat
     expect(reads).toBe(0);
     expect(creates).toBe(0);
     expect(report.completed).toEqual([]);
-    expect(report.effectRefusals.length).toBeGreaterThan(0);
-    expect(aggregate()).toMatchObject({ code: "sweep.attention", level: "warn" });
+    expect(report.effectRefusals).toEqual([]);
+    expect(aggregate()).toMatchObject({ code: "sweep.summary", level: "info" });
   } finally { adapter.close(); }
 });
 

@@ -64,6 +64,7 @@ import {
 import { HostCredentialVault } from "../../src/graph/host/credential-vault.ts";
 import { hostExecutionNotCreated } from "../../src/graph/host/execution-index.ts";
 import { GRAPH_STORE_FILE } from "../../src/graph/store/schema.ts";
+import { GraphStoreFormatError } from "../../src/graph/store/errors.ts";
 import { HostOutcomeDispatch } from "../../src/graph/host/dispatch-host.ts";
 import {
   createHostInvocationHolder,
@@ -283,8 +284,18 @@ describe("host credential vault — the credential lives here and nowhere else",
     try {
       // The vault's records live in the workspace's ONE graph store now, so the
       // file a damaged store must be refused at is that store's file.
-      writeFileSync(join(dir, GRAPH_STORE_FILE), "{ not json", "utf8");
-      expect(() => openTrackedCredentialVault({ root: dir })).toThrow();
+      const storeFile = join(dir, GRAPH_STORE_FILE);
+      writeFileSync(storeFile, "{ not json", "utf8");
+      let refusal: unknown;
+      try {
+        openTrackedCredentialVault({ root: dir });
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal).toBeInstanceOf(GraphStoreFormatError);
+      expect((refusal as GraphStoreFormatError).problem).toBe("foreign-store");
+      // The refusal leaves the damaged bytes untouched rather than replacing them.
+      expect(readFileSync(storeFile, "utf8")).toBe("{ not json");
     } finally {
       removeTempTree(dir);
     }

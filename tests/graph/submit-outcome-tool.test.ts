@@ -17,7 +17,7 @@
  * block; nothing here writes outside a temp dir.
  */
 
-import { describe, expect, it, afterEach } from "vitest";
+import { describe, expect, it, afterEach, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { removeTempTrees } from "./helpers/temp-dirs.ts";
 import { tmpdir } from "node:os";
@@ -26,7 +26,11 @@ import { join } from "node:path";
 import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3.ts";
 import { engineStateDir } from "../../src/graph/persistence/paths.ts";
 import { OutcomeHost } from "../../src/graph/host/outcome-host.ts";
+import type { HostIdentityCapability } from "../../src/graph/outcome/host-identity.ts";
+import type { CredentialIsolationCapability } from "../../src/graph/outcome/credential-isolation.ts";
 import { SqliteAcceptanceLedger } from "../../src/graph/ledger/sqlite-ledger.ts";
+import { GraphStore } from "../../src/graph/store/graph-store.ts";
+import { OutcomeGraphRuntime } from "../../src/graph/outcome/runtime.ts";
 import { proposalDigest } from "../../src/graph/outcome/proposal.ts";
 import {
   readOutcomeGraphState,
@@ -40,6 +44,7 @@ import {
 } from "../../src/graph/outcome/validators.ts";
 import {
   OutcomeSubmissionRefusedError,
+  submitDeclaredOutcome,
   type GraphSubmitOutcomeArgs,
   type GraphSubmitOutcomeResult,
 } from "../../src/graph/tools/submit-outcome.ts";
@@ -52,6 +57,27 @@ import type { DispatchTask } from "../../src/dispatch/types.ts";
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
 const NOW = 1_700_000_000_000;
+
+/**
+ * A READABLE version-3 credential-isolation capability whose store is inert.
+ *
+ * Cases that test plan resolution or host-capability gate ordering need the
+ * capability check to pass without constructing a vault/store alongside the
+ * fixture (a retired-container directory cannot even be opened as a store).
+ */
+function readableCredentialIsolation(credentialStoreRoot: string): CredentialIsolationCapability {
+  return {
+    version: 3,
+    id: "test:readable",
+    credentialStoreRoot,
+    guarantees: { digestOnlyPersistedState: true, perAttemptDelivery: true },
+    durableCredentialStore: "none",
+    store: {
+      remember: () => undefined,
+      resolve: () => undefined,
+    },
+  };
+}
 
 /** work -> ship: one successor edge, one terminal outcome. */
 const LINEAR: GraphDeclarationV3 = {
@@ -737,7 +763,10 @@ describe("graph_submit_outcome — a not-committed verdict wrote nothing and say
     expect(distinct.decision).toBeUndefined();
     expect(distinct.refusals.length).toBeGreaterThan(0);
     expect(distinct.refusals[0]?.code).toBe("submission-settled");
-    expect(distinct.verdict_reason).toBeDefined();
+    expect(distinct.verdict_reason).toBe(
+      `attempt work#1 of graph ${graphId} already settled on submission ${first.submission_id} ` +
+      "with outcome done — a distinct terminal submission is refused and nothing was written",
+    );
 
     // NOTHING MOVED: no event, no effect, no rebinding of the consumer.
     const ledgerAfter = await openLedger(dir);
@@ -757,7 +786,6 @@ describe("graph_submit_outcome — a not-committed verdict wrote nothing and say
 describe("graph_submit_outcome — the graphs it serves", () => {
   it("refuses a graph whose id is owned by a retired v2 container, without opening a ledger", async () => {
     const dir = makeTmpDir("submit-outcome-legacy-");
-    const ts = createGraphToolSet({ stateDir: dir });
     // A RETIRED per-graph container owns the id. This build has no decoder for
     // it, so the store REFUSES to be initialized beside it and this ingress
     // reports an unreadable plan rather than treating the id as a graph it
@@ -769,6 +797,11 @@ describe("graph_submit_outcome — the graphs it serves", () => {
       JSON.stringify({ version: 2, graphId: "legacy.graph", phase: "executing" }),
       "utf-8",
     );
+    const ts = createGraphToolSet({
+      stateDir: dir,
+      outcomeDispatch: recorder([]),
+      credentialIsolation: readableCredentialIsolation(stateDir),
+    });
 
     let caught: unknown;
     try {
@@ -793,7 +826,11 @@ describe("graph_submit_outcome — the graphs it serves", () => {
 
   it("refuses an unknown graph with a clear next step", async () => {
     const dir = makeTmpDir("submit-outcome-unknown-");
-    const ts = createGraphToolSet({ stateDir: dir });
+    const ts = createGraphToolSet({
+      stateDir: dir,
+      outcomeDispatch: recorder([]),
+      credentialIsolation: readableCredentialIsolation(engineStateDir(dir)),
+    });
     let caught: unknown;
     try {
       await ts.graph_submit_outcome({
@@ -812,22 +849,177 @@ describe("graph_submit_outcome — the graphs it serves", () => {
   });
 
   it("refuses a graph whose declared plan never reached the store", async () => {
-    const ts = createGraphToolSet();
-    const declared = ts.graph_declare({ declaration: LINEAR });
+    const dir = makeTmpDir("submit-outcome-unpersisted-");
+    const stateDir = engineStateDir(dir);
     let caught: unknown;
     try {
-      await ts.graph_submit_outcome({
-        graph_id: declared.graph_id,
-        node_id: "work",
-        outcome_id: "done",
-      });
+      await submitDeclaredOutcome(
+        { workspaceDir: dir, graphId: LINEAR.name, declaredInMemory: true },
+        { graph_id: LINEAR.name, node_id: "work", outcome_id: "done" },
+        {
+          dispatch: recorder([]),
+          credentialIsolation: readableCredentialIsolation(stateDir),
+          artifactRoot: dir,
+        },
+      );
     } catch (error) {
       caught = error;
     }
     if (!(caught instanceof OutcomeSubmissionRefusedError)) {
       throw new Error("expected OutcomeSubmissionRefusedError, got " + String(caught));
     }
-    expect(caught.reason).toBe("no-state-directory");
+    expect(caught.reason).toBe("plan-not-persisted");
+  });
+
+  it("checks every host-capability gate before reading the persisted plan (TC-P2-1)", async () => {
+    const dir = makeTmpDir("submit-outcome-gate-order-");
+    const stateDir = engineStateDir(dir);
+    const setup = createGraphToolSet({
+      stateDir: dir,
+      outcomeNow: NOW,
+      outcomeDispatch: recorder([]),
+      credentialIsolation: testHostCredentialIsolation(stateDir),
+    });
+    setup.graph_declare({ declaration: LINEAR });
+    const readDefinition = vi.spyOn(GraphStore.prototype, "readDefinition");
+    const validDeps = {
+      dispatch: recorder([]),
+      credentialIsolation: readableCredentialIsolation(stateDir),
+      artifactRoot: dir,
+    };
+    const knownTarget = { workspaceDir: dir, graphId: LINEAR.name, declaredInMemory: true };
+    const unknownTarget = { workspaceDir: dir, graphId: "never.declared", declaredInMemory: false };
+    const argsFor = (graphId: string): GraphSubmitOutcomeArgs => ({
+      graph_id: graphId,
+      node_id: "work",
+      outcome_id: "done",
+    });
+    const expectRefused = async (
+      target: { readonly workspaceDir: string | undefined; readonly graphId: string; readonly declaredInMemory: boolean },
+      deps: Parameters<typeof submitDeclaredOutcome>[2],
+      reason: string,
+      planWasRead: boolean,
+    ): Promise<void> => {
+      readDefinition.mockClear();
+      let caught: unknown;
+      try {
+        await submitDeclaredOutcome(target, argsFor(target.graphId), deps);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(OutcomeSubmissionRefusedError);
+      if (!(caught instanceof OutcomeSubmissionRefusedError)) {
+        throw new Error("expected OutcomeSubmissionRefusedError, got " + String(caught));
+      }
+      expect(caught.reason).toBe(reason);
+      if (planWasRead) expect(readDefinition).toHaveBeenCalled();
+      else expect(readDefinition).not.toHaveBeenCalled();
+    };
+    try {
+      // THE CAPABILITY GATES PRECEDE THE PLAN READ, even for a known graph.
+      await expectRefused(
+        knownTarget,
+        { ...validDeps, credentialIsolation: undefined },
+        "credential-isolation-unavailable",
+        false,
+      );
+      await expectRefused(
+        knownTarget,
+        {
+          ...validDeps,
+          hostIdentity: {
+            version: 1,
+            id: "host",
+            current: "not-a-function",
+          } as unknown as HostIdentityCapability,
+        },
+        "host-identity-unavailable",
+        false,
+      );
+      await expectRefused(
+        knownTarget,
+        { ...validDeps, dispatch: undefined },
+        "dispatch-unavailable",
+        false,
+      );
+      // On an UNKNOWN graph the deployment capability wins over storage state.
+      await expectRefused(
+        unknownTarget,
+        { ...validDeps, credentialIsolation: undefined },
+        "credential-isolation-unavailable",
+        false,
+      );
+      await expectRefused(
+        unknownTarget,
+        {
+          ...validDeps,
+          hostIdentity: {
+            version: 1,
+            id: "host",
+            current: "not-a-function",
+          } as unknown as HostIdentityCapability,
+        },
+        "host-identity-unavailable",
+        false,
+      );
+      await expectRefused(
+        unknownTarget,
+        { ...validDeps, dispatch: undefined },
+        "dispatch-unavailable",
+        false,
+      );
+      // All capabilities absent: the credential gate is the stable first refusal,
+      // even when there is also no state directory to resolve.
+      await expectRefused(
+        { graphId: "never.declared", workspaceDir: undefined, declaredInMemory: false },
+        { artifactRoot: dir },
+        "credential-isolation-unavailable",
+        false,
+      );
+      // Once every gate passes, plan resolution runs and refuses by its own reason
+      // (an absent store yields unknown-graph; a declared-in-memory graph yields
+      // plan-not-persisted, pinned by the case above).
+      const emptyDir = makeTmpDir("submit-outcome-gate-order-empty-");
+      await expectRefused(
+        { workspaceDir: emptyDir, graphId: "never.declared", declaredInMemory: false },
+        {
+          ...validDeps,
+          credentialIsolation: readableCredentialIsolation(engineStateDir(emptyDir)),
+        },
+        "unknown-graph",
+        false,
+      );
+    } finally {
+      readDefinition.mockRestore();
+    }
+  });
+
+  it("renders an empty runtime refusal as a structured internal diagnostic (TC-P2-2)", async () => {
+    const dir = makeTmpDir("submit-outcome-empty-refusal-");
+    const ts = createGraphToolSet({
+      stateDir: dir,
+      outcomeNow: NOW,
+      outcomeDispatch: recorder([]),
+      credentialIsolation: testHostCredentialIsolation(engineStateDir(dir)),
+    });
+    const declared = ts.graph_declare({ declaration: LINEAR });
+    const submit = vi
+      .spyOn(OutcomeGraphRuntime.prototype, "submit")
+      .mockReturnValueOnce({ kind: "refused", refusals: [] });
+    try {
+      const result = await ts.graph_submit_outcome({
+        graph_id: declared.graph_id,
+        node_id: "work",
+        outcome_id: "done",
+        credential: "any-credential",
+      });
+      expect(result.decision).toBeUndefined();
+      expect(result.refusals).toHaveLength(1);
+      expect(result.refusals[0]?.code).toBe("internal-empty-refusal");
+      expect(JSON.stringify(result)).not.toContain("null");
+    } finally {
+      submit.mockRestore();
+    }
   });
 });
 

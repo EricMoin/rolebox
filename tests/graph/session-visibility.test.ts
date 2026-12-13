@@ -8,7 +8,7 @@ import { buildDeclaredOutcomeGraph } from "../../src/graph/tools/declare-graph.t
 import { createGraphToolSet } from "../../src/graph/tools/graph-tools.ts";
 import { createOutcomeGraphTools } from "../../src/graph/tools/index.ts";
 import { graphStoreFilePath } from "../../src/graph/store/schema.ts";
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });

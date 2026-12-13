@@ -321,7 +321,7 @@ describe("the stored graph record", () => {
       const audit = await reader.graph_audit();
       expect(audit.ledger).toBe("opened");
       expect(audit.verdict).toBe("blocked");
-      expect(audit.blockers.map((blocker) => blocker.code)).toContain("state-malformed");
+      expect(audit.blockers.map((blocker) => blocker.code)).toContain("state-plan-mismatch");
 
       // ...and the BOOT SWEEP refuses the graph instead of re-running it.
       const report = await host.recoverDeclaredGraphs();

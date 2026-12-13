@@ -933,6 +933,64 @@ describe("graph_control — approval racing a cancel or a completion", () => {
       fixture.host.close();
     }
   });
+
+  it("keeps a sibling's pending approval alive when a node-scoped failure or timeout stops another attempt", async () => {
+    for (const command of ["failure", "timeout"] as const) {
+      const fixture = await openFixture(FAN_OUT);
+      try {
+        const betaAttempt = attemptOf(fixture, "beta");
+        const raised = raise(fixture, {
+          nodeId: "beta",
+          reason: "hold beta for sign-off",
+        });
+        expect(raised.kind).toBe("applied");
+        expect(raised.approval?.request.attemptId).toBe(betaAttempt);
+        expect(raised.approval?.request.status).toBe("pending");
+
+        const stopped = control(
+          fixture,
+          {
+            graph_id: fixture.graphId,
+            command,
+            node_id: "alpha",
+            reason: "stop alpha's attempt only",
+          },
+          DECLARER,
+          "agent.declarer",
+          AT + 1,
+        );
+        expect(stopped.kind).toBe("applied");
+        expect(stopped.scope).toBe("attempt");
+        // A node-scoped stop ends one attempt; it must not expire the sibling's
+        // pending request or report it as expired.
+        expect(stopped.expiredApprovals ?? []).toEqual([]);
+        const facts = readFacts(fixture);
+        expect(facts.control).toBeUndefined();
+        expect(facts.requests.find((entry) => entry.attemptId === betaAttempt)?.status).toBe("pending");
+        expect(facts.requests.some((entry) => entry.status === "expired")).toBe(false);
+
+        // The sibling's pause is still answerable and can settle normally.
+        const approved = control(
+          fixture,
+          {
+            graph_id: fixture.graphId,
+            command: "approve",
+            node_id: "beta",
+            reason: "beta reviewed",
+          },
+          APPROVER,
+          "agent.approver",
+          AT + 2,
+        );
+        expect(approved.kind).toBe("applied");
+        expect(approved.approval?.request.status).toBe("approved");
+        const settled = await submit(fixture, "beta", "done");
+        expect(settled.decision).toBe("accepted");
+      } finally {
+        fixture.host.close();
+      }
+    }
+  });
 });
 
 // ── Permission ──────────────────────────────────────────────────────────────

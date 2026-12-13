@@ -1747,6 +1747,38 @@ describe("compileGraph — the plan-level inspector owns the rules (B9)", () => 
     ]);
   });
 
+  it("does not cascade cycle-not-in-loop-group for a cycle inside a malformed loop group", () => {
+    const nodes = [
+      { id: "a", outcomes: [{ id: "x", acceptance: [] }, { id: "y", acceptance: [] }] },
+      { id: "b", outcomes: [{ id: "z", acceptance: [] }] },
+    ];
+    const edges = [
+      { from: "a", to: "b", outcome: "x" },
+      { from: "b", to: "a", outcome: "z" },
+    ];
+    const terminalOutcomes = [{ nodeId: "a", outcome: "y" }];
+    const cases = [
+      {
+        group: { id: "L", nodes: ["a", "b"], maxTraversals: 0, continuationOutcome: "x", exitOutcome: "y" },
+        expected: ["loop-group-missing-limits"],
+      },
+      {
+        group: { id: "L", nodes: ["a", "b", "ghost"], maxTraversals: 2, continuationOutcome: "x", exitOutcome: "y" },
+        expected: ["unknown-loop-member"],
+      },
+    ];
+    for (const testCase of cases) {
+      const inspection = inspectCompiledTopology(
+        nodes,
+        edges,
+        [testCase.group],
+        terminalOutcomes,
+        { kind: "executable" },
+      );
+      expect(inspection.issues.map((found) => found.code)).toEqual(testCase.expected);
+    }
+  });
+
   it("reports a node with no outcomes from the inspector's own rule", () => {
     // The load side refuses a persisted empty outcomes list with this code;
     // the inspector is what produces it, and missing-outcomes is also what the
@@ -2397,6 +2429,19 @@ describe("parseGraphDeclarationV3 — the strict v3 front-end (C1)", () => {
     }
   });
 
+  it("rejects non-plain object documents consistently instead of reading missing fields", () => {
+    for (const value of [new Map([["version", 3]]), new Date(0)]) {
+      const errors = expectParseErrors(value);
+      expect(errors.map((error) => error.code)).toEqual(["not-an-object"]);
+      expect(errors[0]?.path).toBe("$");
+      const compiled = compileFixture(value);
+      expect(compiled.ok).toBe(false);
+      if (compiled.ok) throw new Error("non-plain document compiled");
+      expect(compiled.errors.map((error) => error.code)).toEqual(["malformed-declaration"]);
+      expect(compiled.errors[0]?.path).toBe("$");
+    }
+  });
+
   it("contains a value that throws while being read (unreadable, never a throw)", () => {
     const hostile: Record<string, unknown> = { ...authoredRecord() };
     Object.defineProperty(hostile, "loop_groups", {
@@ -2599,6 +2644,24 @@ describe("parseGraphDeclarationV3 — the strict v3 front-end (C1)", () => {
       expect(expectParseErrors(group(entry.progress)).map((issue) => issue.path)).toContain(
         entry.path,
       );
+    }
+  });
+});
+
+describe("compileGraph — blank graph name parity with the parser", () => {
+  it("refuses a whitespace-only graph name at $.name like the authoring front-end", () => {
+    for (const blank of ["   ", "\t\n"]) {
+      const input = { ...declaration([node("a", ["done"])], []), name: blank };
+      const parsed = parseGraphDeclarationV3(input);
+      expect(parsed.ok).toBe(false);
+      if (!parsed.ok) {
+        expect(parsed.errors.map((issue) => issue.code)).toEqual(["invalid-value"]);
+        expect(parsed.errors[0]?.path).toBe("$.name");
+      }
+      const errors = expectErrors(compileFixture(input));
+      expect(errors).toHaveLength(1);
+      expect(errors[0]?.code).toBe("malformed-declaration");
+      expect(errors[0]?.path).toBe("$.name");
     }
   });
 });

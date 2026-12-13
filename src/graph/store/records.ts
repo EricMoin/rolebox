@@ -1,11 +1,8 @@
-import type { GraphDeclarationV3 } from "../compiler/declaration-v3.ts";
-import type { CompiledPlan } from "../compiler/plan.ts";
 import type {
   CredentialStoreIdentity,
   HostInvocationOrigin,
   OutcomeExecutionIdentity,
 } from "../domain/identity.ts";
-import type { CommitResult } from "../ledger/types.ts";
 
 export type { GraphAcceptanceBatch, AcceptedResultRecord } from "../ledger/types.ts";
 export { ACCEPTED_DATA_MAX_BYTES } from "../domain/accepted.ts";
@@ -18,14 +15,6 @@ export type StoreEffectKey = {
 };
 
 // ── Graph definition ────────────────────────────────────────────────────────
-
-/** The immutable declaration and compiled plan of one logical graph. */
-export interface GraphDefinition {
-  readonly graphId: string;
-  readonly declaration: GraphDeclarationV3;
-  readonly declarationDigest: string;
-  readonly plan: CompiledPlan;
-}
 
 /**
  * The persisted projection of the domain's definition: the immutable definition
@@ -45,9 +34,6 @@ export type DefinitionWriteResult =
   | { readonly kind: "recorded" }
   | { readonly kind: "preserved"; readonly definition: GraphDefinitionRecord }
   | { readonly kind: "changed"; readonly definition: GraphDefinitionRecord };
-
-/** The domain shape one definition row hydrates. */
-export type StoreGraphDefinition = GraphDefinition;
 
 /** A cheap identity reading of one stored definition row. */
 export interface GraphDefinitionFingerprint {
@@ -140,7 +126,6 @@ export type ExecutionIdentity = OutcomeExecutionIdentity;
 export type ExecutionNotCreated = HostExecutionNotCreated;
 export type ExecutionConfirmation = HostExecutionConfirmation;
 export type ExecutionRefusalKind = HostExecutionRefusalKind;
-export type ExecutionRefusal = HostExecutionRefusal;
 
 /** The answer to "may THIS instance create the execution?". */
 export type ExecutionClaim =
@@ -165,6 +150,3 @@ export interface RetainedCredential {
 
 /** The declaring invocation of one graph. */
 export type InvocationOriginRecord = HostInvocationOrigin;
-
-/** Re-exported so a store reader names the ledger's verdict through one import. */
-export type StoreCommitResult = CommitResult;

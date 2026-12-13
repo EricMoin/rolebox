@@ -19,7 +19,7 @@ export type OutcomeRuntimeRefusalCode =
   | "no-entry-node"
   /**
    * A dispatch was NOT created because the node's declared inputs could not be
-   * resolved from the durable facts (D6). The attempt is not started with a hole
+   * resolved from the durable facts. The attempt is not started with a hole
    * where its input should be: at a start the refusal names every offending
    * input and nothing is written, and at an arming the refusals are recorded on
    * the node's own state entry.
@@ -78,19 +78,19 @@ export type OutcomeRuntimeRefusalCode =
    * Recovery never guesses a plan: an absent one is reported, not recompiled.
    */
   | "missing-persisted-plan"
-  /** A dispatch seam threw while launching an unsettled effect (C3c resume). */
+  /** A dispatch seam threw while launching an unsettled effect. */
   | "dispatch-failed"
   /**
-   * No dispatch adapter is installed, so a node cannot be started at all
-   * (D8). Production entry points refuse with this BEFORE opening a ledger
+   * No dispatch adapter is installed, so a node cannot be started at all.
+   * Production entry points refuse with this BEFORE opening a ledger
    * rather than running the graph against a no-op that would record an
    * execution nobody started. The runtime itself refuses with it too, for a
    * caller that bypasses the typed option.
    */
   | "dispatch-unavailable"
   /**
-   * The creation of a dispatch effect could not be established from host facts
-   * (D8). The effect stays unsettled and is reported for host/manual
+   * The creation of a dispatch effect could not be established from host facts.
+   * The effect stays unsettled and is reported for host/manual
    * reconciliation: a process may have started the execution and died inside
    * the window, and this runtime has no query capability (or its host answered
    * `unknown`) — so it neither re-issues the create (which could duplicate a
@@ -118,7 +118,7 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "progress-evaluator-unavailable"
   /**
-   * The plan pins at least one natural-completion authorization (D6), but this
+   * The plan pins at least one natural-completion authorization, but this
    * runtime was given no completion-policy capability at all, so it cannot
    * corroborate an authorization the plan depends on. Nothing is started,
    * resumed or settled, and no state is written.
@@ -140,8 +140,8 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "completion-policy-digest-mismatch"
   /**
-   * This process was given no readable HOST credential-isolation capability
-   * (D7), so the credential itself has no store that can hold it and no
+   * This process was given no readable HOST credential-isolation capability,
+   * so the credential itself has no store that can hold it and no
    * channel that can deliver it per attempt. The durable record now carries
    * only a digest, but a digest cannot be handed to a recovered worker, so the
    * outcome run path REFUSES to start, resume or settle anything without the
@@ -149,7 +149,7 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "credential-isolation-unavailable"
   /**
-   * The host identity capability this process holds is unreadable (D9): a value
+   * The host identity capability this process holds is unreadable: a value
    * was injected that is not a version-1 `{ version, id, current }` capability.
    * A declared identity constraint is never downgraded to an unconstrained run,
    * so the operation is refused rather than performed without the check.
@@ -157,14 +157,14 @@ export type OutcomeRuntimeRefusalCode =
   | "host-identity-unavailable"
   /**
    * The host reports an invocation identity for this submission that differs
-   * from the identity recorded when the attempt was dispatched (D9). The
+   * from the identity recorded when the attempt was dispatched. The
    * attempt's own record is the reference, so nothing is written and no
    * rebinding to the current invocation is attempted.
    */
   | "host-identity-mismatch"
   /**
    * The attempt recorded a dispatch identity and the host reports NO identity
-   * for this submission (D9), so the binding cannot be checked. Distinct from a
+   * for this submission, so the binding cannot be checked. Distinct from a
    * mismatch: there is nothing to compare, and settling anyway would drop the
    * constraint the host declared at dispatch.
    */
@@ -180,8 +180,8 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "malformed-natural-delivery"
   /**
-   * The plan pins NO natural-completion authorization for the delivered node
-   * (D6): either the node is not in the plan, or it is not declared with a
+   * The plan pins NO natural-completion authorization for the delivered node:
+   * either the node is not in the plan, or it is not declared with a
    * `natural` completion policy, or the mapping the plan pinned does not agree
    * with the node's own declared mapping. The delivery is refused — a completion
    * is NEVER re-interpreted as an explicit submission and the policy is never
@@ -216,7 +216,7 @@ export type OutcomeRuntimeRefusalCode =
    * no HOST COMPLETION AUTHORITY, so it cannot check the fact against the
    * host's own durable execution record. The channel is refused by name rather
    * than settled on the caller's word: "the host says so" is exactly the claim
-   * that has to be substantiated (plan §3.3).
+   * that has to be substantiated.
    */
   | "host-completion-unavailable"
   /**
@@ -248,15 +248,15 @@ export type OutcomeRuntimeRefusalCode =
   | "derived-completion-natural-node"
   /**
    * A recovered attempt's credential is gone and the runtime refuses to
-   * re-issue one, because the restart-authorization conditions of plan §3.3 are
-   * not met: the effect is not an UNSTARTED one, or the host did not answer
+   * re-issue one, because the restart-authorization conditions are not met:
+   * the effect is not an UNSTARTED one, or the host did not answer
    * `absent` for it (the answer was `unknown` or `created`). Re-issuing and
    * re-delivering under an unknown create outcome is forbidden — a blind retry
    * could run the attempt twice — so the effect stays unsettled and is reported.
    */
   | "credential-reissue-forbidden"
   /**
-   * A TRUSTED RUN-WIDE CONTROL COMMAND stopped this run (P3 item 1): a
+   * A TRUSTED RUN-WIDE CONTROL COMMAND stopped this run: a
    * `cancel` or a `budget-stop` claims the run's control fact, so the run takes
    * no further step — it dispatches nothing, arms nothing and settles nothing.
    * The command, its reason and the principal that decided it are the durable
@@ -270,7 +270,7 @@ export type OutcomeRuntimeRefusalCode =
   | "control-stopped"
   /**
    * The ATTEMPT carries a STOPPING trusted control decision — a `failure`, a
-   * `timeout`, a `cancel` or a `budget-stop` (P3 item 1) — so it accepts and
+   * `timeout`, a `cancel` or a `budget-stop` — so it accepts and
    * dispatches nothing more.
    *
    * THE RUN ITSELF CONTINUES. A node-scoped stop names one attempt: its
@@ -290,7 +290,7 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "attempt-stopped"
   /**
-   * The attempt was SUPERSEDED by a trusted `retry` (P3 item 2). The retry is a
+   * The attempt was SUPERSEDED by a trusted `retry`. The retry is a
    * successor command, not a stopping one: the run continues, but the attempt it
    * replaced accepts nothing — its result would belong to an execution the node
    * no longer holds. The successor attempt named in the refusal carries the node
@@ -299,7 +299,7 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "attempt-superseded"
   /**
-   * The attempt belongs to a run the graph has SUPERSEDED (P3 item 2). A
+   * The attempt belongs to a run the graph has SUPERSEDED. A
    * run-scoped `retry` closed that run and minted a successor, so the closed
    * run's attempts can never settle afterwards: their results would be new
    * terminal facts about a run whose receipts are already the record of what it
@@ -310,8 +310,8 @@ export type OutcomeRuntimeRefusalCode =
   | "run-superseded"
   /**
    * No trusted order to re-execute this run is recorded, so the runtime refuses
-   * to mint a successor run on its own. A new run is a trusted decision (§3.2:
-   * "终态图重新运行创建新 Run"), and the order is what makes it durable before
+   * to mint a successor run on its own. A new run is a trusted decision, and
+   * the order is what makes it durable before
    * anything is minted; a caller that wants one applies the run-scoped `retry`
    * command through the control entry.
    */
@@ -326,8 +326,8 @@ export type OutcomeRuntimeRefusalCode =
    * The terminal run still owes external work whose fate is UNKNOWN — at least
    * one unsettled dispatch effect whose attempt the run never superseded and
    * which no platform-confirmed cancellation covers. Re-executing the graph
-   * could run a side effect that is still live, which is exactly what §4's
-   * "不能把已完成外部副作用自动重跑" forbids; the effects stay visible and the
+   * could run a side effect that is still live, which this protocol forbids;
+   * the effects stay visible and the
    * caller resolves them (or waits) before re-executing.
    */
   | "reexecution-unsettled-effects"
@@ -338,8 +338,8 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "reexecution-raced"
   /**
-   * The attempt is PAUSED on a trusted approval request that is still `pending`
-   * (P3 item 3). Approval is CONTROL, not an outcome (§3.4): the worker's
+   * The attempt is PAUSED on a trusted approval request that is still `pending`.
+   * Approval is CONTROL, not an outcome: the worker's
    * submission — including any `approved` field, any claim inside `data`, and
    * every other byte of it — is not read as an approval, and nothing was
    * accepted. The refusal names the request, the session that must decide it and
@@ -348,13 +348,13 @@ export type OutcomeRuntimeRefusalCode =
    */
   | "approval-pending"
   /**
-   * The attempt's approval request was REJECTED (P3 item 3): the pause was
+   * The attempt's approval request was REJECTED: the pause was
    * answered with a no, so the attempt can never settle and nothing was accepted.
    * A rejection is terminal — no later approval rewrites it.
    */
   | "approval-rejected"
   /**
-   * The attempt's approval request EXPIRED (P3 item 3): the deadline passed
+   * The attempt's approval request EXPIRED: the deadline passed
    * before a decision was recorded, and the expiry is itself the durable
    * outcome. An expired request is never approved afterwards, so this attempt
    * cannot settle; the trusted repair is a retry or a cancellation of the run.
@@ -362,7 +362,7 @@ export type OutcomeRuntimeRefusalCode =
   | "approval-expired"
   /**
    * This runtime was handed no BUDGET surface, and the plan declares at least
-   * one per-node ceiling (P3 item 3). A ceiling a substrate cannot record a
+   * one per-node ceiling. A ceiling a substrate cannot record a
    * claim against is a ceiling NOTHING enforces, so the operation is refused by
    * name rather than dispatched ungated. A plan that declares no ceiling needs
    * no claim and is not refused by this code.
@@ -370,7 +370,7 @@ export type OutcomeRuntimeRefusalCode =
   | "budget-unavailable"
   /**
    * The node's declared ceiling leaves no headroom for the dispatch this call
-   * would arm (P3 item 3, "超限停止新派发"). The claim is refused by the STORE's
+   * would arm. The claim is refused by the STORE's
    * conditional write — the refusal names the dimension, the committed amount
    * and the declared ceiling — so the attempt is NOT recorded and no external
    * execution is created for it. An attempt already in flight is not killed by

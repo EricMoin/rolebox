@@ -1,5 +1,5 @@
 import { describeValue } from "../domain/reading.ts";
-import { errorText } from "../../utils/error-text.ts";
+import { readClosedEnvelope } from "./closed-envelope.ts";
 import type { CompiledPlan } from "../compiler/plan.ts";
 import type { CompletionPolicyRef } from "../policy/completion-policy.ts";
 import type { OutcomeProposal } from "./proposal.ts";
@@ -26,8 +26,23 @@ export interface NaturalCompletionDelivery {
   readonly credential?: string;
 }
 
+/**
+ * The keys a delivery may carry, as CLOSED LITERALS — the source the widened
+ * view below and the completeness assertion under it are derived from.
+ */
+const DELIVERY_KEY_LITERALS = [
+  "nodeId",
+  "attemptId",
+  "credential",
+] as const satisfies readonly (keyof NaturalCompletionDelivery)[];
+
+type AssertNever<T extends never> = T;
+type _EveryDeliveryFieldIsRead = AssertNever<
+  Exclude<keyof NaturalCompletionDelivery, (typeof DELIVERY_KEY_LITERALS)[number]>
+>;
+
 /** The keys a delivery may carry; anything else is an unknown key. */
-const DELIVERY_KEYS: readonly string[] = ["nodeId", "attemptId", "credential"];
+const DELIVERY_KEYS: readonly string[] = DELIVERY_KEY_LITERALS;
 
 /** One shape violation of a raw delivery value. */
 export interface NaturalCompletionDeliveryIssue {
@@ -64,95 +79,56 @@ export type NaturalCompletionDeliveryReading =
 export function readNaturalCompletionDelivery(
   value: unknown,
 ): NaturalCompletionDeliveryReading {
-  const issues: NaturalCompletionDeliveryIssue[] = [];
-  const malformed = (path: string, message: string): void => {
-    issues.push({ code: "malformed-natural-delivery", path, message });
-  };
-  try {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      return {
-        kind: "malformed",
-        issues: [
-          {
-            code: "malformed-natural-delivery",
-            path: "$",
-            message:
-              "a natural-completion delivery is a record of { nodeId, attemptId, credential? }, received " +
-              describeValue(value),
-          },
-        ],
-      };
-    }
-    const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-      if (!DELIVERY_KEYS.includes(key)) {
-        malformed(
-          "$." + key,
-          "unknown key " +
-          JSON.stringify(key) +
-          " — a natural-completion delivery carries only nodeId, attemptId and the attempt " +
-          "credential, and an unrecognized field is refused rather than dropped: a completion " +
-          "fact is not a submission and has no channel for an outcome, a payload or evidence",
-        );
-      }
-    }
-    // Read each field EXACTLY ONCE into a local, so an accessor-backed record
-    // cannot answer one value to the check and another to the construction.
-    const rawNodeId = record.nodeId;
-    const nodeId = typeof rawNodeId === "string" ? rawNodeId : "";
-    if (nodeId.length === 0) {
-      malformed(
-        "$.nodeId",
-        "nodeId is " + describeValue(rawNodeId) + ", not a non-empty node id",
+  const reading = readClosedEnvelope<
+    "malformed-natural-delivery",
+    NaturalCompletionDelivery
+  >(value, {
+    code: "malformed-natural-delivery",
+    keys: DELIVERY_KEYS,
+    rootMessage: (raw) =>
+      "a natural-completion delivery is a record of { nodeId, attemptId, credential? }, received " +
+      describeValue(raw),
+    unknownKeyMessage: (key) =>
+      "unknown key " +
+      JSON.stringify(key) +
+      " — a natural-completion delivery carries only nodeId, attemptId and the attempt " +
+      "credential, and an unrecognized field is refused rather than dropped: a completion " +
+      "fact is not a submission and has no channel for an outcome, a payload or evidence",
+    catchSubject: "natural-completion delivery",
+    read: (envelope) => {
+      // Read each field EXACTLY ONCE into a local, so an accessor-backed record
+      // cannot answer one value to the check and another to the construction.
+      const nodeId = envelope.requiredText(
+        "nodeId",
+        (raw) => "nodeId is " + describeValue(raw) + ", not a non-empty node id",
       );
-    }
-    const rawAttemptId = record.attemptId;
-    const attemptId = typeof rawAttemptId === "string" ? rawAttemptId : "";
-    if (attemptId.length === 0) {
-      malformed(
-        "$.attemptId",
-        "attemptId is " +
-        describeValue(rawAttemptId) +
-        ", not a non-empty attempt id",
+      const attemptId = envelope.requiredText(
+        "attemptId",
+        (raw) =>
+          "attemptId is " + describeValue(raw) + ", not a non-empty attempt id",
       );
-    }
-    let credential: string | undefined;
-    if (record.credential !== undefined) {
-      if (typeof record.credential === "string" && record.credential.length > 0) {
-        credential = record.credential;
-      } else {
-        malformed(
-          "$.credential",
+      const credential = envelope.optionalText(
+        "credential",
+        (raw) =>
           "credential is " +
-          describeValue(record.credential) +
+          describeValue(raw) +
           ", not the non-empty attempt credential the runtime issued",
-        );
-      }
-    }
-    if (issues.length > 0) return { kind: "malformed", issues };
-    return {
-      kind: "ok",
-      delivery: Object.freeze({
-        nodeId,
-        attemptId,
-        ...(credential === undefined ? {} : { credential }),
-      }),
-    };
-  } catch (error) {
-    return {
-      kind: "malformed",
-      issues: [
-        {
-          code: "malformed-natural-delivery",
-          path: "$",
-          message:
-            "the natural-completion delivery could not be read (" +
-            errorText(error) +
-            ")",
-        },
-      ],
-    };
+      );
+      if (envelope.hasIssues) return { ok: false };
+      return {
+        ok: true,
+        value: Object.freeze({
+          nodeId,
+          attemptId,
+          ...(credential === undefined ? {} : { credential }),
+        }),
+      };
+    },
+  });
+  if (reading.kind === "malformed") {
+    return { kind: "malformed", issues: reading.issues };
   }
+  return { kind: "ok", delivery: reading.value };
 }
 
 // ── The provenance namespace ────────────────────────────────────────────────
@@ -310,6 +286,21 @@ export function naturalCompletionAuthorityOf(
   );
   const declared = node.completion;
   if (authorization === undefined || declared?.mode !== "natural") {
+    const policyFact =
+      declared === undefined
+        ? "declares no completion policy"
+        : declared.mode === "natural"
+          ? "declares natural completion of outcome " + JSON.stringify(declared.outcome)
+          : "declares explicit completion";
+    const authorizationFact =
+      authorization === undefined
+        ? " and plan revision " +
+          planRevision +
+          " pins no natural-completion authorization for it"
+        : " but plan revision " +
+          planRevision +
+          " pins a natural-completion authorization for it — the node's completion policy " +
+          "and the pinned authorization disagree";
     return {
       refusal: {
         code: "natural-completion-unauthorized",
@@ -317,15 +308,10 @@ export function naturalCompletionAuthorityOf(
         message:
           "outcome-runtime: node " +
           JSON.stringify(nodeId) +
-          " declares " +
-          (declared === undefined
-            ? "no completion policy"
-            : declared.mode === "natural"
-              ? "natural completion of outcome " + JSON.stringify(declared.outcome)
-              : "explicit completion") +
-          " and plan revision " +
-          planRevision +
-          " pins no natural-completion authorization for it — a completion fact is never " +
+          " " +
+          policyFact +
+          authorizationFact +
+          " — a completion fact is never " +
           "re-interpreted as an explicit submission and the completion policy is never " +
           "ignored, so nothing was settled",
       },
@@ -352,5 +338,3 @@ export function naturalCompletionAuthorityOf(
   }
   return { outcome: authorization.outcome, policy: authorization.policy };
 }
-
-// ── Helpers ─────────────────────────────────────────────────────────────────

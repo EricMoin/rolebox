@@ -26,7 +26,7 @@ export interface ControlWriteTransaction {
     attemptId: string,
     except: ControlCommandName,
   ): ControlDecisionRecord | undefined;
-  readRunControl(graphId: string): RunControlRecord | undefined;
+  readRunControlOf(graphId: string, runId: string): RunControlRecord | undefined;
 }
 
 export function writeControlDecisionInTransaction(
@@ -97,7 +97,7 @@ export function writeControlDecisionInTransaction(
       return Object.freeze({
         kind: "replayed" as const,
         decision: raced,
-        runControl: tx.readRunControl(key.graphId),
+        runControl: tx.readRunControlOf(key.graphId, key.runId),
       });
     }
     const competing = tx.readStoppingControlDecision(
@@ -112,12 +112,12 @@ export function writeControlDecisionInTransaction(
         ? {
           kind: "settled" as const,
           attemptId: key.attemptId,
-          runControl: tx.readRunControl(key.graphId),
+          runControl: tx.readRunControlOf(key.graphId, key.runId),
         }
         : {
           kind: "conflict" as const,
           existing: competing,
-          runControl: tx.readRunControl(key.graphId),
+          runControl: tx.readRunControlOf(key.graphId, key.runId),
         },
     );
   }
@@ -141,7 +141,7 @@ export function writeControlDecisionInTransaction(
     // update, and reporting this call's candidate would name a command that
     // is not the one that stands. A run row that is not there at all is an
     // inconsistency, not a fact to invent.
-    const stored = tx.readRunControl(key.graphId);
+    const stored = tx.readRunControlOf(claimed.graphId, claimed.runId);
     if (stored === undefined) {
       throw new GraphStoreWriteError(
         "invalid-record",
@@ -163,6 +163,6 @@ export function writeControlDecisionInTransaction(
   return Object.freeze({
     kind: "recorded" as const,
     decision: key,
-    runControl: tx.readRunControl(key.graphId),
+    runControl: tx.readRunControlOf(key.graphId, key.runId),
   });
 }

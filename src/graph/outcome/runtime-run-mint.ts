@@ -2,6 +2,7 @@ import type { CompiledPlan } from "../compiler/plan.ts";
 import type {
   AcceptanceLedgerTx,
   PendingEffectRecord,
+  StoredRunIdentity,
 } from "../ledger/types.ts";
 import {
   CURRENT_OUTCOME_STATE_BODY,
@@ -49,19 +50,55 @@ export interface RunMintInput {
 }
 
 export function initialLoopProgressOf(plan: CompiledPlan): Record<string, OutcomeLoopProgress> {
-  const loopProgress: Record<string, OutcomeLoopProgress> = {};
+  const entries: [string, OutcomeLoopProgress][] = [];
   for (const group of plan.loopGroups) {
     const policy = group.progress;
     if (policy === undefined) continue;
-    loopProgress[group.id] = Object.freeze({
-      loopGroupId: group.id,
-      evaluator: policy.evaluator,
-      version: policy.version,
-      subject: policy.subject,
-      unchanged: 0,
-    });
+    entries.push([
+      group.id,
+      Object.freeze({
+        loopGroupId: group.id,
+        evaluator: policy.evaluator,
+        version: policy.version,
+        subject: policy.subject,
+        unchanged: 0,
+      }),
+    ]);
   }
-  return loopProgress;
+  return Object.fromEntries(entries);
+}
+
+/**
+ * The run identity the ledger vouched for: the minted/current run id when the
+ * substrate holds runs, otherwise the caller's derived candidate.
+ *
+ * `mintRun` is a first-wins conditional insert that answers the run the store
+ * actually holds, so a pre-existing run identity wins over the candidate here
+ * just as it does in the store's `runs` row. Every budget reservation in this
+ * transaction must address THAT run: the budget ledger refuses a claim addressed
+ * to a run other than the graph's current one, and the state/effect rows written
+ * without an explicit `runId` resolve to that same current run.
+ */
+function mintedRunIdOf(
+  context: RunMintContext,
+  requestedRunId: string,
+  minted: StoredRunIdentity | undefined,
+): string {
+  if (minted === undefined) return requestedRunId;
+  if (
+    minted.graphId !== context.graphId ||
+    typeof minted.runId !== "string" ||
+    minted.runId.length === 0
+  ) {
+    throw new Error(
+      "outcome-runtime: the ledger's mintRun answered run identity " +
+      JSON.stringify({ graphId: minted.graphId, runId: minted.runId }) +
+      " for graph " +
+      JSON.stringify(context.graphId) +
+      " — refusing to claim a dispatch under a run the ledger did not record",
+    );
+  }
+  return minted.runId;
 }
 
 export function mintRunInTransaction(
@@ -81,12 +118,13 @@ export function mintRunInTransaction(
   // either — nothing minted here, and the control entry refuses by name. For
   // a RE-EXECUTION the successor was already minted by `mintNextRun`, so this
   // call is the idempotent no-op that answers the run that is current.
-  tx.runs?.mintRun({
+  const mintedRun = tx.runs?.mintRun({
     graphId: context.graphId,
     runId: input.runId,
     startedAt: at,
     planRevision: context.planRevision,
   });
+  const runId = mintedRunIdOf(context, input.runId, mintedRun);
   const entryIds = new Set(entries.map((node) => node.id));
   const nodes: OutcomeNodeState[] = [];
   const dispatched: OutcomeDispatchRequest[] = [];
@@ -108,7 +146,7 @@ export function mintRunInTransaction(
     }
     attemptSeq += 1;
     const attemptId = node.id + "#" + attemptSeq;
-    // THE ENTRY DISPATCH IS BOUND BEFORE ANYTHING IS RECORDED (D6). An entry
+    // THE ENTRY DISPATCH IS BOUND BEFORE ANYTHING IS RECORDED. An entry
     // node normally declares no inputs — but a plan may declare one whose
     // producer is reachable only through a loop's back edge, and at a start
     // NOTHING has settled, so such an input cannot resolve. The refusal aborts
@@ -123,8 +161,8 @@ export function mintRunInTransaction(
     if (entryInputs.kind === "blocked") {
       throw new DispatchInputBlockedError(entryInputs.refusals);
     }
-    // THE DISPATCH IS CLAIMED AGAINST THE DECLARED BUDGET BEFORE IT IS ARMED
-    // (P3 item 3). The claim is a conditional row write inside THIS
+    // THE DISPATCH IS CLAIMED AGAINST THE DECLARED BUDGET BEFORE IT IS ARMED.
+    // The claim is a conditional row write inside THIS
     // transaction, so a node whose ceiling has no headroom aborts the whole
     // start: no attempt, no state, no effect and no credential is left behind
     // for a dispatch nothing authorized. An entry node with no declared
@@ -132,7 +170,7 @@ export function mintRunInTransaction(
     // usage fact.
     const unbudgetedDispatch = context.budget.reserveDispatchIn(
       tx,
-      input.runId,
+      runId,
       node.id,
       attemptId,
       at,
@@ -161,7 +199,7 @@ export function mintRunInTransaction(
         attemptId,
         attemptSeq,
         attemptCredentialDigest: attemptCredentialDigest(credential),
-        // The host attribution this attempt is bound to (D9). Absent when the
+        // The host attribution this attempt is bound to. Absent when the
         // host declared no identity for this invocation — the absence IS the
         // record, and no later process back-fills one.
         ...(input.dispatchIdentity === undefined
@@ -169,7 +207,7 @@ export function mintRunInTransaction(
           : { dispatchIdentity: input.dispatchIdentity }),
         dispatchedAt: at,
         arrivals: Object.freeze([]),
-        // The input view this attempt was armed with (D6) — empty for the
+        // The input view this attempt was armed with — empty for the
         // ordinary entry node, and written down where it was decided.
         inputs: entryInputs.entries,
       }),
@@ -184,7 +222,7 @@ export function mintRunInTransaction(
         credential,
       ),
     );
-    // THE INTENT IS PART OF THE SAME SNAPSHOT (D8). The effect names this
+    // THE INTENT IS PART OF THE SAME SNAPSHOT. The effect names this
     // attempt under the stable id its host dedupes and looks up by, so a
     // process that dies between this commit and the create leaves a row a
     // recovery can reconcile instead of a state that merely looks armed.

@@ -7,7 +7,7 @@ import type {
   ExecutionRefusalKind,
   StoreEffectKey,
 } from "./records.ts";
-import { GraphStoreWriteError } from "./errors.ts";
+import { GraphStoreWriteError, readChangedRowCount } from "./errors.ts";
 import { GRAPH_STORE_TABLES } from "./schema.ts";
 import { fencedReason, heldClaim, identityOf } from "./store-rows.ts";
 
@@ -74,16 +74,48 @@ export function claimExecutionInTransaction(
   );
   if (io.changes() === 1) {
     const claimed = io.readExecution(effect);
+    if (claimed === undefined) {
+      throw new GraphStoreWriteError(
+        "write-rejected",
+        "graph-store: the execution binding for effect " +
+        JSON.stringify(effect.effectId) +
+        " reported one claimed row but could not be read back — refusing to report a claim this store does not hold",
+      );
+    }
+    if (
+      claimed.state !== "pending" ||
+      claimed.ownerId !== ownerId ||
+      claimed.generation !== row.generation + 1
+    ) {
+      throw new GraphStoreWriteError(
+        "invalid-record",
+        "graph-store: the execution binding for effect " +
+        JSON.stringify(effect.effectId) +
+        " was claimed but reads back as owner " +
+        JSON.stringify(claimed.ownerId) +
+        " generation " +
+        String(claimed.generation) +
+        " state " +
+        JSON.stringify(claimed.state) +
+        " — refusing to report a claim this store does not hold",
+      );
+    }
     return Object.freeze({
       kind: "claimed" as const,
       ownerId,
-      generation: claimed?.generation ?? row.generation + 1,
+      generation: claimed.generation,
     });
   }
   const after = io.readExecution(effect);
-  return after === undefined
-    ? Object.freeze({ kind: "claimed" as const, ownerId, generation: row.generation + 1 })
-    : heldClaim(after);
+  if (after === undefined) {
+    throw new GraphStoreWriteError(
+      "write-rejected",
+      "graph-store: the execution binding for effect " +
+      JSON.stringify(effect.effectId) +
+      " disappeared when its conditional takeover applied to no row — refusing to report a claim this store does not hold",
+    );
+  }
+  return heldClaim(after);
 }
 
 export function assertConfirmableExecution(
@@ -155,6 +187,7 @@ export function confirmExecutionInTransaction(
       generation,
       execution.executionId,
       now,
+      () => io.changes(),
     );
     return Object.freeze({
       kind: "conflict" as const,
@@ -171,6 +204,7 @@ export function confirmExecutionInTransaction(
       generation,
       execution.executionId,
       now,
+      () => io.changes(),
     );
     return Object.freeze({
       kind: "fenced" as const,
@@ -199,6 +233,14 @@ export function confirmExecutionInTransaction(
   });
 }
 
+/** Read SQLite's changed-row count strictly, or refuse an unreadable counter. */
+function changedRowCount(db: DatabaseDriver): number {
+  return readChangedRowCount(
+    db.query("SELECT changes() AS changed").get(),
+    "the execution refusal write",
+  );
+}
+
 export function recordExecutionRefusal(
   db: DatabaseDriver,
   effect: StoreEffectKey,
@@ -207,6 +249,7 @@ export function recordExecutionRefusal(
   generation: number,
   executionId: string | undefined,
   now: number,
+  changed: () => number = () => changedRowCount(db),
 ): void {
   db.run(
     `UPDATE ${GRAPH_STORE_TABLES.executions}
@@ -220,4 +263,14 @@ export function recordExecutionRefusal(
     effect.graphId,
     effect.effectId,
   );
+  if (changed() !== 1) {
+    throw new GraphStoreWriteError(
+      "invalid-record",
+      "graph-store: the " +
+      kind +
+      " refusal of effect " +
+      JSON.stringify(effect.effectId) +
+      " was not recorded because the execution binding does not exist — refusing to report a failure audit this store does not hold",
+    );
+  }
 }

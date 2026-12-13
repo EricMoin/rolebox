@@ -1,7 +1,7 @@
 // ── Cancel-delivery report vocabulary (host/tool-binding leaf) ──────────────
 
 /**
- * ONE ATTEMPT'S CANCEL DELIVERY (P3 cancel).
+ * ONE ATTEMPT'S CANCEL DELIVERY.
  *
  * `requested` is not a cancellation and `confirmed` is the only state that may
  * be read as one; `unsupported` and `blocked` leave the execution visible.

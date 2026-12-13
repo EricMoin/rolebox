@@ -111,18 +111,14 @@ describe("host runtime lifecycle", () => {
 });
 
 describe("host runtime cache lifecycle", () => {
-  it("does not re-read and re-verify the immutable definition on cached access", async () => {
+  it("reuses the opened runtime on cached access", async () => {
     const { runtimes } = runtimeFixture();
-    const read = vi.spyOn(GraphStore.prototype, "readDefinition");
     try {
       const first = await runtimes.get(PLAIN_GRAPH_ID);
-      const callsAfterOpen = read.mock.calls.length;
-      expect(callsAfterOpen).toBeGreaterThan(0);
       const second = await runtimes.get(PLAIN_GRAPH_ID);
       expect(second).toBe(first);
-      expect(read.mock.calls.length).toBe(callsAfterOpen);
+      expect(second.runtime).toBe(first.runtime);
     } finally {
-      read.mockRestore();
       runtimes.close();
     }
   });
@@ -158,5 +154,50 @@ describe("host runtime cache lifecycle", () => {
       runtimes.close();
     }
     expect(runtimes.size).toBe(0);
+  });
+
+  it("isolates one runtime's close failure, closes the rest and aggregates the errors", async () => {
+    const root = mkdtempSync(join(tmpdir(), "host-runtime-close-failure-"));
+    roots.push(root);
+    for (const name of ["graph.runtime.0", "graph.runtime.1"]) {
+      persistDeclaredGraph(buildDeclaredOutcomeGraph({
+        declaration: { ...plainDeclaration(), name },
+      }), root);
+    }
+    const runtimes = new HostGraphRuntimes(root, {
+      validators: EMPTY_VALIDATORS,
+      artifactRoot: root,
+      clock: () => NOW,
+    });
+    const first = await runtimes.get("graph.runtime.0");
+    const second = await runtimes.get("graph.runtime.1");
+    runtimes.release(first);
+    runtimes.release(second);
+    const closeSpy = vi
+      .spyOn(first.ledger, "close")
+      .mockImplementation(() => {
+        throw new Error("first ledger close failed");
+      });
+    try {
+      let caught: unknown;
+      try {
+        runtimes.close();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as Error).message).toContain("first ledger close failed");
+      expect(runtimes.size).toBe(0);
+      expect(() => second.ledger.readGraphState("graph.runtime.1")).toThrow("closed");
+      await expect(runtimes.get("graph.runtime.0")).rejects.toThrow("closed");
+    } finally {
+      closeSpy.mockRestore();
+      try {
+        first.ledger.close();
+      } catch {
+        // Already closed if a previous run closed it.
+      }
+      runtimes.close();
+    }
   });
 });

@@ -96,6 +96,10 @@ export function createDispatchOptions(input: {
   };
   originOf: (graphId: string) => HostDispatchInvocation | undefined;
   bridgeFor: (graphId: string) => HostDispatchCompletionBridge;
+  onExecutionBound?: (
+    effect: OutcomeDispatchEffectKey,
+    execution: HostExecutionIdentity,
+  ) => void;
 }): HostOutcomeDispatchOptions {
   return {
     executions: input.executions,
@@ -110,11 +114,12 @@ export function createDispatchOptions(input: {
     // port is asked with, so the child it correlates is the one this graph
     // dispatched under this parent.
     dispatchInvocation: (graphId) => input.originOf(graphId),
-    // THE INPUT VIEW'S TWO ROOTS (D7): the content store the acceptance gate
+    // THE INPUT VIEW'S TWO ROOTS: the content store the acceptance gate
     // deposited into (this host's own store root), and the tree each consumer's
     // isolated directory is published under.
     inputDelivery: input.inputDelivery,
     ...(input.options.query === undefined ? {} : { query: input.options.query }),
+    ...(input.onExecutionBound === undefined ? {} : { onExecutionBound: input.onExecutionBound }),
     completions: {
       bind: (binding) => {
         input.bridgeFor(binding.graphId).bind(binding);

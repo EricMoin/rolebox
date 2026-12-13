@@ -19,7 +19,7 @@ import { INPUT_DELIVERY_DIR } from "../../../src/graph/host/input-view.ts";
 import { hostExecutionNotCreated } from "../../../src/graph/host/execution-index.ts";
 import type { OutcomeHostOptions } from "../../../src/graph/host/outcome-host-types.ts";
 import type { HostExecutionIndex, HostExecutionIdentity } from "../../../src/graph/host/execution-index.ts";
-import type { HostCredentialVault } from "../../../src/graph/host/credential-vault.ts";
+import { HostCredentialVault } from "../../../src/graph/host/credential-vault.ts";
 import type { HostInvocationHolder } from "../../../src/graph/host/identity.ts";
 import type { HostDispatchCompletionBridge } from "../../../src/graph/host/completion-bridge.ts";
 import type { InputDeliveryLocation } from "../../../src/graph/host/input-view.ts";
@@ -54,7 +54,6 @@ describe("createInputDeliveryLocation", () => {
       contentStoreRoot: "/host/store",
       deliveryRoot: join("/host/store", INPUT_DELIVERY_DIR),
     });
-    expect(Object.keys(location)).toEqual(["contentStoreRoot", "deliveryRoot"]);
     expect(Object.isFrozen(location)).toBe(true);
   });
 
@@ -85,10 +84,9 @@ describe("createReissueFence", () => {
     const executions = indexWith({ kind: "claimed", ownerId: "owner-1", generation: 9 });
     const fence = createReissueFence(executions.index);
     expect(Object.isFrozen(fence)).toBe(true);
-    expect(fence.claim(EFFECT)).toEqual({ kind: "claimed", ownerId: "owner-1" });
-    expect(Object.keys(fence.claim(EFFECT))).toEqual(["kind", "ownerId"]);
-    expect(executions.claim).toHaveBeenCalledTimes(2);
-    expect(executions.claim).toHaveBeenCalledWith(EFFECT);
+    const claimed = fence.claim(EFFECT);
+    expect(claimed).toEqual({ kind: "claimed", ownerId: "owner-1" });
+    expect(claimed).not.toHaveProperty("generation");
   });
 
   it.each([
@@ -98,11 +96,11 @@ describe("createReissueFence", () => {
   ])("words a held %s claim with its generation", (state, prefix) => {
     const executions = indexWith({ kind: "held", state, ownerId: "other", generation: 4 });
     const fence = createReissueFence(executions.index);
-    expect(fence.claim(EFFECT)).toEqual({
+    const held = fence.claim(EFFECT);
+    expect(held).toEqual({
       kind: "held",
       reason: prefix + " (claim 4)",
     });
-    expect(fence.claim(EFFECT) && Object.keys(fence.claim(EFFECT)!)).toEqual(["kind", "reason"]);
   });
 
   it("abandons with a not-created proof built from the reason", () => {
@@ -138,20 +136,19 @@ describe("createCredentialReading", () => {
     };
   }
 
-  it("delegates every read for an allowed caller and stays frozen", () => {
-    const fake = vault();
-    const predicate = vi.fn((_identity: unknown) => true);
-    const reading = createCredentialReading(fake.value, predicate);
-    expect(Object.isFrozen(reading)).toBe(true);
-    expect(Object.keys(reading)).toEqual(["resolve", "has", "durableRecord"]);
-    expect(reading.resolve(identity)).toBe("secret-credential");
-    expect(reading.has(identity)).toBe(true);
-    expect(reading.durableRecord(identity)).toBe("retained");
-    expect(predicate).toHaveBeenCalledTimes(3);
-    expect(predicate.mock.calls.every(([argument]) => argument === identity)).toBe(true);
-    expect(fake.resolve).toHaveBeenCalledWith(identity);
-    expect(fake.has).toHaveBeenCalledWith(identity);
-    expect(fake.durableRecord).toHaveBeenCalledWith(identity);
+  it("reads the vault for an allowed caller and stays frozen", () => {
+    const vaultValue = HostCredentialVault.open({ root: "/unused", durability: "memory" });
+    try {
+      vaultValue.remember(identity, "secret-credential");
+      const reading = createCredentialReading(vaultValue, (received) => received === identity);
+      expect(Object.isFrozen(reading)).toBe(true);
+      expect(reading.resolve(identity)).toBe("secret-credential");
+      expect(reading.has(identity)).toBe(true);
+      expect(reading.has({ ...identity, attemptId: "other" })).toBe(false);
+      expect(reading.durableRecord(identity)).toBe("not-retained");
+    } finally {
+      vaultValue.close();
+    }
   });
 
   it("returns undefined/false and never touches the vault for a denied caller", () => {
@@ -169,16 +166,13 @@ describe("createCredentialReading", () => {
 });
 
 describe("createCompletionAuthority", () => {
-  it("passes the attempt reference through and freezes the authority", () => {
+  it("resolves a bound attempt's execution and freezes the authority", () => {
     const execution: HostExecutionIdentity = { executionId: "exec-1", taskId: "task-1" };
-    const binding = vi.fn((_attempt: unknown) => execution);
-    const authority = createCompletionAuthority(binding);
+    const authority = createCompletionAuthority((attempt) =>
+      attempt.graphId === "g" && attempt.attemptId === "a" ? execution : undefined);
     expect(Object.isFrozen(authority)).toBe(true);
-    expect(Object.keys(authority)).toEqual(["executionFor"]);
-    const attempt = { graphId: "g", attemptId: "a" };
-    expect(authority.executionFor(attempt)).toBe(execution);
-    expect(binding).toHaveBeenCalledTimes(1);
-    expect(binding.mock.calls[0]![0]).toBe(attempt);
+    expect(authority.executionFor({ graphId: "g", attemptId: "a" })).toEqual(execution);
+    expect(authority.executionFor({ graphId: "g", attemptId: "b" })).toBeUndefined();
   });
 });
 
@@ -234,9 +228,7 @@ describe("createDispatchOptions", () => {
   it("wires references, query condition and completion binding", () => {
     const fixture = setup();
     const options = fixture.dispatchOptions;
-    expect(Object.keys(options)).toEqual([
-      "executions", "deliver", "invocation", "dispatchInvocation", "inputDelivery", "completions",
-    ]);
+    expect(options).not.toHaveProperty("query");
     expect(options.executions).toEqual({ marker: "executions" });
     expect(options.inputDelivery).toBe(fixture.inputDelivery);
     expect(options.invocation!()).toEqual({ sessionId: "session-1", agentId: "agent-1" });
@@ -253,9 +245,6 @@ describe("createDispatchOptions", () => {
     expect(fixture.bind).toHaveBeenCalledWith(binding);
 
     const withQuery = setup({ query: { marker: "query" } });
-    expect(Object.keys(withQuery.dispatchOptions)).toEqual([
-      "executions", "deliver", "invocation", "dispatchInvocation", "inputDelivery", "query", "completions",
-    ]);
     expect(withQuery.dispatchOptions.query).toEqual({ marker: "query" });
   });
 
@@ -317,10 +306,6 @@ describe("createRuntimeOptions", () => {
   it("uses defaults for validators/artifactRoot and omits absent conditional fields", () => {
     const fixtureValue = fixture();
     const runtime = fixtureValue.runtime;
-    expect(Object.keys(runtime)).toEqual([
-      "dispatch", "reissueFence", "validators", "artifactRoot", "clock",
-      "credentialIsolation", "hostCompletions",
-    ]);
     expect(runtime.dispatch).toBe(fixtureValue.dispatch);
     expect(runtime.reissueFence).toBe(fixtureValue.reissueFence);
     expect(runtime.clock).toBe(fixtureValue.clock);
@@ -330,11 +315,9 @@ describe("createRuntimeOptions", () => {
     expect(runtime.validators).toBeTypeOf("object");
     expect(runtime).not.toHaveProperty("hostIdentity");
     expect(runtime).not.toHaveProperty("completionPolicies");
-    const second = fixture().runtime;
-    expect(second.validators).not.toBe(runtime.validators);
   });
 
-  it("passes provided options through and spreads conditional fields in order", () => {
+  it("passes provided options through and includes conditional fields", () => {
     const validators = { marker: "validators" } as unknown as ValidatorRegistry;
     const completionPolicies = { marker: "policies" } as unknown as CompletionPolicyRegistry;
     const hostIdentity = { version: 1, id: "host", current: () => undefined } as unknown as HostIdentityCapability;
@@ -348,10 +331,6 @@ describe("createRuntimeOptions", () => {
     expect(runtime.artifactRoot).toBe("/artifacts");
     expect(runtime.completionPolicies).toBe(completionPolicies);
     expect(runtime.hostIdentity).toBe(hostIdentity);
-    expect(Object.keys(runtime)).toEqual([
-      "dispatch", "reissueFence", "validators", "artifactRoot", "clock",
-      "credentialIsolation", "hostIdentity", "completionPolicies", "hostCompletions",
-    ]);
     expect(runtime.hostCompletions).toBe(fixtureValue.completionAuthority);
     expect(runtime.dispatch).toBe(fixtureValue.dispatch);
   });

@@ -8,6 +8,7 @@ import type {
 import { GraphStore } from "../store/graph-store.ts";
 import { GRAPH_STORE_TABLES } from "../store/schema.ts";
 import type { OutcomeExecutionIdentity } from "../domain/identity.ts";
+import { tupleKey } from "../domain/reading.ts";
 import type {
   HostDispatchExecution,
   HostExecutionConfirmation,
@@ -42,7 +43,7 @@ export type HostExecutionIndexDurability =
 /**
  * What the HOST's platform named the execution it started.
  *
- * AN ALIAS OF THE ONE DECLARATION (F-08): the outcome contract's
+ * AN ALIAS OF ONE SHARED DECLARATION: the outcome contract's
  * `OutcomeExecutionIdentity` owns the shape, and the runtime contract's
  * `HostCompletionExecution` aliases it as well, so a field added there reaches
  * every host registry that names an execution. It is required for `created`: a
@@ -117,9 +118,12 @@ export interface HostExecutionIndexOptions {
    * An ALREADY OPEN workspace store to share.
    *
    * Omitted (the default), this registry opens its own connection to
-   * `root` — or a private in-memory store for `durability: "memory"`. A host
-   * that assembles several capabilities passes ONE store so all of them address
-   * one database and one transaction boundary even in memory mode.
+   * `root` — or a private in-memory store for `durability: "memory"` — and owns
+   * it: closing the registry closes that connection. A host that assembles
+   * several capabilities passes ONE store so all of them address one database
+   * and one transaction boundary even in memory mode; the shared store is
+   * BORROWED, so closing the registry never closes it — the creator that opened
+   * it closes it.
    */
   readonly store?: GraphStore;
   /**
@@ -158,6 +162,8 @@ const CLAIM_CACHE_LIMIT = 4096;
  */
 export class HostExecutionIndex {
   private readonly store: GraphStore;
+  /** Whether this registry opened (and therefore closes) its store connection. */
+  private readonly ownsStore: boolean;
   private readonly durability: HostExecutionIndexDurability;
   private readonly leaseMs: number;
   private readonly now: () => number;
@@ -173,10 +179,12 @@ export class HostExecutionIndex {
 
   private constructor(
     store: GraphStore,
+    ownsStore: boolean,
     durability: HostExecutionIndexDurability,
     options: HostExecutionIndexOptions,
   ) {
     this.store = store;
+    this.ownsStore = ownsStore;
     this.durability = durability;
     this.leaseMs = options.leaseMs ?? HOST_EXECUTION_CLAIM_LEASE_MS;
     this.now = options.now ?? (() => Date.now());
@@ -189,7 +197,7 @@ export class HostExecutionIndex {
     const store =
       options.store ??
       (durability === "memory" ? GraphStore.openMemory() : GraphStore.openFile(options.root));
-    return new HostExecutionIndex(store, durability, options);
+    return new HostExecutionIndex(store, options.store === undefined, durability, options);
   }
 
   /**
@@ -475,10 +483,14 @@ export class HostExecutionIndex {
     return this.claims.size;
   }
 
-  /** Close the underlying store connection. Idempotent. */
+  /**
+   * Drop this process's claim tokens and close the underlying store connection
+   * when this registry owns it. Idempotent. A borrowed store (passed as
+   * `store`) stays open for its owner and the other capabilities sharing it.
+   */
   close(): void {
     this.claims.clear();
-    this.store.close();
+    if (this.ownsStore) this.store.close();
   }
 }
 
@@ -497,19 +509,21 @@ export const HOST_EXECUTION_TABLE = GRAPH_STORE_TABLES.executions;
  * The in-process cache key of one dispatch effect: graph and effect, NEVER the
  * node (a loop round reuses a node id).
  *
- * THE ONE SPELLING (F-08). This join used to be written twice — once here and
- * once in dispatch-host.ts — with the key typed `string` on both maps, so a
- * change to the separator or the field order in one builder silently missed the
- * other map and the miss was diagnosed as an ownership race.
+ * ONE CACHE-KEY SPELLING: every map that addresses an effect shares this
+ * helper, so a change to the separator or the field order in one builder cannot
+ * silently miss the other map and be misdiagnosed as an ownership race. The
+ * encoding is the shared JSON array tuple key, which is injective for arbitrary
+ * string parts — a NUL or separator inside an id cannot collide two keys.
  */
 export function executionCacheKeyOf(effect: OutcomeDispatchEffectKey): string {
-  return effect.graphId + "\u0000" + effect.effectId;
+  return tupleKey([effect.graphId, effect.effectId]);
 }
 
 /**
- * The in-process cache key of one attempt: graph and attempt.
+ * The in-process cache key of one attempt: graph and attempt, encoded with the
+ * same injective tuple key as the effect cache.
  *
- * THE ONE SPELLING (F-08) for the completion bridge's binding map; the vault's
+ * ONE CACHE-KEY SPELLING for the completion bridge's binding map; the vault's
  * three-part credential identity has its own derivation
  * (`credentialCacheKeyOf`).
  */
@@ -517,7 +531,7 @@ export function attemptCacheKeyOf(identity: {
   readonly graphId: string;
   readonly attemptId: string;
 }): string {
-  return identity.graphId + "\u0000" + identity.attemptId;
+  return tupleKey([identity.graphId, identity.attemptId]);
 }
 
 /** Whether a confirmation's verdict means the row now reads `created`. */

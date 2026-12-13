@@ -38,7 +38,7 @@ import { spawnProcess, readableToText } from "../../scripts/node-process.ts";
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,7 @@ function makeFixture(prefix: string): {
 
 /** One worker that has been spawned but whose report is not awaited yet. */
 interface RunningWorker {
+  readonly id: string;
   readonly pid: number;
   readonly report: Promise<WorkerReport>;
 }
@@ -224,7 +225,7 @@ function startWorker(
     }
     return parsed;
   })();
-  return { pid: proc.pid, report };
+  return { id, pid: proc.pid, report };
 }
 
 /** Spawn one worker and await its report. */
@@ -237,22 +238,110 @@ async function runWorker(
   return await startWorker(id, mode, fixture, extra).report;
 }
 
-/** Wait until every named marker exists under `dir`, or fail with what is missing. */
-async function waitForMarkers(dir: string, names: readonly string[]): Promise<void> {
-  const deadline = Date.now() + BARRIER_DEADLINE_MS;
-  for (;;) {
-    const missing = names.filter((name) => !existsSync(join(dir, name)));
-    if (missing.length === 0) return;
-    if (Date.now() > deadline) {
-      throw new Error(
-        "the race barrier did not complete within " +
-          String(BARRIER_DEADLINE_MS) +
-          "ms; missing: " +
-          missing.join(", "),
+/**
+ * Wait until every named marker exists under `dir` using filesystem
+ * notifications (no short polling loop), failing early when a racer process
+ * exits before reaching the barrier and on the overall deadline otherwise.
+ */
+async function waitForMarkers(
+  dir: string,
+  names: readonly string[],
+  participants: readonly RunningWorker[] = [],
+): Promise<void> {
+  const missing = (): string[] =>
+    names.filter((name) => !existsSync(join(dir, name))).map((name) => join(dir, name));
+  if (missing().length === 0) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const watchers: ReturnType<typeof watch>[] = [];
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      for (const watcher of watchers.splice(0)) {
+        try {
+          watcher.close();
+        } catch {
+          // already closed
+        }
+      }
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+
+    const check = (): void => {
+      if (settled) return;
+      if (missing().length === 0) finish();
+    };
+
+    timer = setTimeout(() => {
+      finish(
+        new Error(
+          "the race barrier did not complete within " +
+            String(BARRIER_DEADLINE_MS) +
+            "ms; missing: " +
+            missing().join(", "),
+        ),
+      );
+    }, BARRIER_DEADLINE_MS);
+
+    try {
+      const watcher = watch(dir, { persistent: false }, () => check());
+      watcher.on("error", (error) => {
+        finish(
+          new Error(
+            "the race barrier watcher failed: " +
+              (error instanceof Error ? error.message : String(error)),
+          ),
+        );
+      });
+      watchers.push(watcher);
+    } catch (error) {
+      finish(
+        new Error(
+          "the race barrier could not watch markers: " +
+            (error instanceof Error ? error.message : String(error)),
+        ),
+      );
+      return;
+    }
+
+    for (const participant of participants) {
+      void participant.report.then(
+        () => {
+          const absent = missing();
+          if (absent.length > 0) {
+            finish(
+              new Error(
+                "worker " +
+                  participant.id +
+                  " exited before the race barrier; missing: " +
+                  absent.join(", "),
+              ),
+            );
+          } else {
+            check();
+          }
+        },
+        (error: unknown) => {
+          finish(
+            new Error(
+              "worker " +
+                participant.id +
+                " failed before the race barrier: " +
+                (error instanceof Error ? error.message : String(error)),
+            ),
+          );
+        },
       );
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 5));
-  }
+
+    // Close the register-then-check race if the markers already appeared.
+    check();
+  });
 }
 
 describe("retry — decided in one process, honoured in the next", () => {
@@ -358,7 +447,7 @@ describe("terminal-graph re-execution — two REAL processes race the successor 
       "--id",
       "b",
     ]);
-    await waitForMarkers(markerDir, ["ready-a.marker", "ready-b.marker"]);
+    await waitForMarkers(markerDir, ["ready-a.marker", "ready-b.marker"], [racerA, racerB]);
     writeFileSync(join(markerDir, "go.marker"), "");
     const [first, second] = await Promise.all([racerA.report, racerB.report]);
     expect(first.pid).not.toBe(second.pid);

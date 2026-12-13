@@ -1,4 +1,5 @@
-import { describeValue } from "../domain/reading.ts";
+import { describeValue, isRecord } from "../domain/reading.ts";
+import { isEpochMilliseconds } from "./epoch.ts";
 import { errorText } from "../../utils/error-text.ts";
 import { ACCEPTED_DATA_MAX_BYTES, acceptedDataBytes, type AcceptedData, type JsonValue } from "../domain/accepted.ts";
 import type { GraphAcceptanceBatch } from "../ledger/types.ts";
@@ -274,9 +275,8 @@ export function bindingsEqual(a: ValidationBinding, b: ValidationBinding): boole
 }
 
 /**
- * What one acceptance must RETAIN if it commits (P4 item 5 / A17): the
- * normalized proposal's payload and the artifact revisions the gates actually
- * read.
+ * What one acceptance must RETAIN if it commits: the normalized proposal's
+ * payload and the artifact revisions the gates actually read.
  *
  * It is captured at VALIDATION time on purpose. Re-deriving it at commit time
  * would read the paths again, and a path is exactly what may have changed in
@@ -425,7 +425,7 @@ type RequestReading =
  */
 function readRequest(request: AcceptanceRequest): RequestReading {
   const refusals: SubmissionRefusal[] = [];
-  if (!Number.isSafeInteger(request.now)) {
+  if (!isEpochMilliseconds(request.now)) {
     refusals.push({
       code: "invalid-timestamp",
       path: "$.now",
@@ -492,7 +492,7 @@ function planRefusals(request: AcceptanceRequest): SubmissionRefusal[] {
   if (executability.kind === "draft") {
     // The reading classifies; the BODY carries what is unresolved, so the
     // refusal can name every reason the draft left open — acceptance gates
-    // (B9) and unauthorized natural-completion mappings (D6) alike.
+    // and unauthorized natural-completion mappings alike.
     const draft =
       request.plan.executability.kind === "draft"
         ? request.plan.executability
@@ -537,10 +537,17 @@ function planRefusals(request: AcceptanceRequest): SubmissionRefusal[] {
   return refusals;
 }
 
-/** The effect-batch gates: ids and kinds are non-empty, ids are unique. */
-function effectRefusals(
-  effects: readonly PendingEffectInput[] | undefined,
-): SubmissionRefusal[] {
+/**
+ * The effect-batch gates: each element is a well-formed record, ids and kinds
+ * are non-empty, ids are unique and an explicit attemptId is a non-empty id.
+ *
+ * Payload representability is deliberately NOT judged here: the payload is
+ * opaque to the acceptance core, and the store's encoder is the boundary that
+ * refuses a value JSON cannot carry (`unrepresentable-payload`) inside the
+ * same transaction, rolling every write back. This gate only makes sure an
+ * untrusted batch can be read without throwing a TypeError.
+ */
+function effectRefusals(effects: unknown): SubmissionRefusal[] {
   if (effects === undefined) return [];
   const refusals: SubmissionRefusal[] = [];
   if (!Array.isArray(effects)) {
@@ -553,27 +560,48 @@ function effectRefusals(
     ];
   }
   const seen = new Set<string>();
-  effects.forEach((effect, index) => {
-    if (typeof effect.effectId !== "string" || effect.effectId.length === 0) {
+  effects.forEach((effect: unknown, index) => {
+    if (!isRecord(effect)) {
       refusals.push({
         code: "malformed-effect",
-        path: `$.effects[${index}].effectId`,
-        message: `effect id is ${describeValue(effect.effectId)}, not a non-empty stable id`,
+        path: `$.effects[${index}]`,
+        message: `an effect is ${describeValue(effect)}, not the { effectId, kind, payload, attemptId? } record a pending effect is`,
       });
-    } else if (seen.has(effect.effectId)) {
+      return;
+    }
+    const effectId = effect["effectId"];
+    if (typeof effectId !== "string" || effectId.length === 0) {
       refusals.push({
         code: "malformed-effect",
         path: `$.effects[${index}].effectId`,
-        message: `effect id ${JSON.stringify(effect.effectId)} appears twice in one batch — one stable id names one effect, and a duplicate would be refused by the store's own key anyway`,
+        message: `effect id is ${describeValue(effectId)}, not a non-empty stable id`,
+      });
+    } else if (seen.has(effectId)) {
+      refusals.push({
+        code: "malformed-effect",
+        path: `$.effects[${index}].effectId`,
+        message: `effect id ${JSON.stringify(effectId)} appears twice in one batch — one stable id names one effect, and a duplicate would be refused by the store's own key anyway`,
       });
     } else {
-      seen.add(effect.effectId);
+      seen.add(effectId);
     }
-    if (typeof effect.kind !== "string" || effect.kind.length === 0) {
+    const kind = effect["kind"];
+    if (typeof kind !== "string" || kind.length === 0) {
       refusals.push({
         code: "malformed-effect",
         path: `$.effects[${index}].kind`,
-        message: `effect kind is ${describeValue(effect.kind)}, not a non-empty kind`,
+        message: `effect kind is ${describeValue(kind)}, not a non-empty kind`,
+      });
+    }
+    const attemptId = effect["attemptId"];
+    if (
+      attemptId !== undefined &&
+      (typeof attemptId !== "string" || attemptId.length === 0)
+    ) {
+      refusals.push({
+        code: "malformed-effect",
+        path: `$.effects[${index}].attemptId`,
+        message: `effect attemptId is ${describeValue(attemptId)}, not a non-empty attempt id — omit the field to bind the submitting attempt, or name the attempt this effect is work for`,
       });
     }
   });
@@ -664,7 +692,7 @@ export function validateSubmission(
           planRevision,
           identity,
           artifactRoot: request.artifactRoot,
-          // THE PLAN'S OWN DATA CONTRACT (P4 item 2): the schema identity the
+          // THE PLAN'S OWN DATA CONTRACT: the schema identity the
           // outcome declares is trusted plan content, so a payload-shape
           // validator resolves what the PLAN pinned rather than anything the
           // submission carried.
@@ -717,7 +745,7 @@ export function validateSubmission(
     };
   }
 
-  // EVERY GATE MUST HAVE JUDGED THE SAME REVISION (D5). The evidence below comes
+  // EVERY GATE MUST HAVE JUDGED THE SAME REVISION. The evidence below comes
   // from the pass results themselves — never from a second read of the paths —
   // and it is CONFLICT-CHECKED and DEDUPLICATED by reference rather than
   // concatenated: two passes that digested different bytes for one reference
@@ -785,7 +813,7 @@ export function validateSubmission(
 }
 
 /**
- * The explicit presence envelope for one submission's data (D1).
+ * The explicit presence envelope for one submission's data.
  *
  * `undefined` is the ONLY spelling of ABSENT: the proposal gate drops an absent
  * `data` key, so nothing else can mean "carried no data". Every other value —
@@ -795,10 +823,10 @@ export function validateSubmission(
  *
  * The `JsonValue` assertion is discharged by an ENFORCED CHECK already taken on
  * this exact value, not by a convention: `validateSubmission` digests the
- * normalized proposal (`proposalDigest(normalized)`, line 609) before it reaches
- * the payload, and that digest REFUSES every reachable value that is not
- * losslessly JSON (no `undefined`, function, symbol, BigInt, non-finite number,
- * cycle or non-plain container) by THROWING out of `contractDigest`. A non-JSON
+ * normalized proposal (`proposalDigest(normalized)`) before it reaches the
+ * payload, and that digest REFUSES every reachable value that is not losslessly
+ * JSON (no `undefined`, function, symbol, BigInt, non-finite number, cycle or
+ * non-plain container) by THROWING out of `contractDigest`. A non-JSON
  * `normalized.data` therefore cannot arrive here.
  *
  * WHY NO SECOND CHECK IS TAKEN HERE. A checked conversion would re-implement
@@ -904,8 +932,8 @@ export function commitSubmission(
           // receipt's, which is the guarantee that one batch describes one
           // submission.
           effects,
-          // THE ACCEPTED RESULT RIDES THE SAME BATCH (P4 item 5 / A17). The
-          // payload and the artifact revisions this acceptance RETAINED commit
+          // THE ACCEPTED RESULT RIDES THE SAME BATCH. The payload and the
+          // artifact revisions this acceptance RETAINED commit
           // with the receipt, the event and the effects, so a result can never
           // be readable for an attempt whose receipt did not commit — and a
           // consumer resolves the revision THIS RECORD names, never the path
@@ -928,7 +956,7 @@ export function commitSubmission(
     // The state joins only a batch that actually COMMITTED: a replay, conflict
     // or settlement must not advance the state a second time.
     if (verdict.kind === "committed") {
-      // AN ARMED SUCCESSOR'S EFFECT IS WRITTEN WITH THE ADVANCE (P3 item 2). It
+      // AN ARMED SUCCESSOR'S EFFECT IS WRITTEN WITH THE ADVANCE. It
       // is work for the attempt the acceptance ARMED, not for the submitting
       // attempt whose receipt this batch holds, so it cannot ride the
       // submission's batch without weakening the one-submission rule above. It
