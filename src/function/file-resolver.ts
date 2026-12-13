@@ -1,21 +1,39 @@
-import { join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { join, relative, isAbsolute, sep } from "node:path";
 import type { FunctionMetadata, ResolvedFunction } from "../types.ts";
 import { FunctionSource } from "../constants.ts";
 import { FrontmatterShapeError, parseFrontmatter, validateFunctionMetadata } from "../resolver/frontmatter.ts";
 import { functionPath, toPosixPath } from "../utils/paths.ts";
 import type { FunctionCall } from "./parser.ts";
-import { createSubLogger } from "../logger.ts";
+import { createSubLogger, formatError } from "../logger.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
+import { isValidFunctionName } from "./names.ts";
 
 const log = createSubLogger("function-resolver");
+
+/** True when an existing candidate file's real path stays inside its root. */
+async function isContainedExistingFile(rootDir: string, filePath: string): Promise<boolean> {
+  try {
+    const [rootReal, fileReal] = await Promise.all([
+      realpath(rootDir),
+      realpath(filePath),
+    ]);
+    const rel = relative(rootReal, fileReal);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Resolve function names to their file locations using fileExists().
  *
  * For each function name, three candidate locations are checked in priority
- * order.  The first existing file wins.  Functions whose body is empty after
- * frontmatter are skipped.  Functions that cannot be found in any location
- * are silently skipped (a warning is logged).
+ * order. The first existing valid file wins. Functions whose body is empty
+ * after frontmatter or whose frontmatter is invalid are skipped. Functions
+ * that cannot be resolved are logged with the searched paths, and a function
+ * whose candidate definitions existed but were all skipped is reported as
+ * found-but-skipped rather than not found.
  *
  * Resolution priority:
  *  1. {roleDir}/functions/{name}.md  (role-local)
@@ -31,11 +49,15 @@ export async function resolveFunctions(
   const resolved: ResolvedFunction[] = [];
 
   for (const name of names) {
+    if (!isValidFunctionName(name)) {
+      log.warn(`Skipping invalid function name "${String(name)}"`);
+      continue;
+    }
     const roleFunctionsDir = join(roleDir, "functions");
-    const candidates: { source: ResolvedFunction["source"]; path: string }[] = [
-      { source: FunctionSource.RoleLocal, path: functionPath(roleFunctionsDir, name) },
-      { source: FunctionSource.Global, path: functionPath(globalFunctionsDir, name) },
-      { source: FunctionSource.BuiltIn, path: functionPath(builtinDir, name) },
+    const candidates: { source: ResolvedFunction["source"]; root: string; path: string }[] = [
+      { source: FunctionSource.RoleLocal, root: roleDir, path: functionPath(roleFunctionsDir, name) },
+      { source: FunctionSource.Global, root: globalFunctionsDir, path: functionPath(globalFunctionsDir, name) },
+      { source: FunctionSource.BuiltIn, root: builtinDir, path: functionPath(builtinDir, name) },
     ];
 
     // Parallel existence checks — all three candidates checked concurrently
@@ -44,21 +66,35 @@ export async function resolveFunctions(
     );
 
     let matched = false;
+    let skippedExistingCandidates = 0;
 
     for (let i = 0; i < candidates.length; i++) {
       if (!existsResults[i]) {
+        continue;
+      }
+      if (!(await isContainedExistingFile(candidates[i].root, candidates[i].path))) {
+        skippedExistingCandidates++;
+        log.warn(`Skipping function "${name}": file resolves outside its function directory`, {
+          file: candidates[i].path,
+        });
         continue;
       }
 
       let content: string;
       try {
         content = await readTextFile(candidates[i].path);
-      } catch {
+      } catch (err) {
+        skippedExistingCandidates++;
+        log.warn(`Skipping function "${name}": failed to read candidate file`, {
+          file: candidates[i].path,
+          error: formatError(err).message,
+        });
         continue;
       }
 
       const { metadata, body, error: frontmatterError } = parseFrontmatter(content);
       if (frontmatterError !== undefined) {
+        skippedExistingCandidates++;
         log.warn(`Skipping function "${name}": invalid frontmatter`, {
           file: candidates[i].path,
           error: frontmatterError,
@@ -67,6 +103,10 @@ export async function resolveFunctions(
       }
 
       if (body.trim() === "") {
+        skippedExistingCandidates++;
+        log.warn(`Skipping function "${name}": candidate body is empty`, {
+          file: candidates[i].path,
+        });
         continue;
       }
 
@@ -74,6 +114,7 @@ export async function resolveFunctions(
       try {
         m = validateFunctionMetadata(metadata);
       } catch (err) {
+        skippedExistingCandidates++;
         log.warn(`Skipping function "${name}": invalid frontmatter`, {
           file: candidates[i].path,
           error: err instanceof Error ? err.message : String(err),
@@ -108,13 +149,21 @@ export async function resolveFunctions(
 
     if (!matched) {
       const roleFuncDir = join(roleDir, "functions");
-      log.info(
-        `Function "${name}" not found. Searched:\n` +
-          `  1. ${functionPath(roleFuncDir, name)}\n` +
-          `  2. ${functionPath(globalFunctionsDir, name)}\n` +
-          `  3. ${functionPath(builtinDir, name)}\n` +
-          `Create the file at any of these locations to enable this function.`,
-      );
+      const searched =
+        `Searched:\n` +
+        `  1. ${functionPath(roleFuncDir, name)}\n` +
+        `  2. ${functionPath(globalFunctionsDir, name)}\n` +
+        `  3. ${functionPath(builtinDir, name)}`;
+      if (skippedExistingCandidates > 0) {
+        log.info(
+          `Function "${name}" was found but every matching definition was skipped (${skippedExistingCandidates} invalid candidate(s)). ${searched}`,
+        );
+      } else {
+        log.info(
+          `Function "${name}" not found. ${searched}\n` +
+            `Create the file at any of these locations to enable this function.`,
+        );
+      }
     }
   }
 
@@ -166,13 +215,17 @@ export function applyParams(
 }
 
 /**
- * Read a function file and extract its frontmatter metadata and body content.
+ * Read a function file and return its validated name/description metadata and
+ * body content.
  *
- * @throws If the file cannot be read.
+ * @throws If the file cannot be read or its frontmatter is invalid.
  */
 export async function loadFunctionContent(
   filePath: string,
-): Promise<{ metadata: FunctionMetadata; content: string }> {
+): Promise<{
+  metadata: Pick<FunctionMetadata, "name"> & { description: string };
+  content: string;
+}> {
   if (!(await fileExists(filePath))) {
     throw new Error(
       `Function file not found at "${filePath}". ` +

@@ -1,22 +1,11 @@
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { uniqueTmpPath } from "../utils/tmp-path.ts";
 
-/** Monotonic per-process counter — part of the per-write unique temp path. */
-let tmpSeq = 0;
-
-/**
- * Build a collision-free sibling temp path for `target`.
- *
- * The temp name is unique per write (`target.<pid>.<seq>.<rand>.tmp`), so
- * concurrent writers to the same target never share one temp file. Sharing a
- * single `target.tmp` allowed an in-flight async write to race a later write's
- * rename sequence, letting a stale write land last (or throw ENOENT on rename).
- */
-export function uniqueTmpPath(target: string): string {
-  tmpSeq += 1;
-  return `${target}.${process.pid}.${tmpSeq}.${Math.random().toString(36).slice(2)}.tmp`;
-}
+// Compatibility re-export: the implementation now lives in utils so utils
+// consumers do not depend upward on the function runtime.
+export { uniqueTmpPath };
 
 function isReplaceFallback(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException)?.code;

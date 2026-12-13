@@ -2,8 +2,9 @@ import type { Condition } from "../types.ts";
 import type { FnState } from "./runtime-state.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { createSubLogger } from "../logger.ts";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { resolveWithinRoot } from "../utils/workspace-path.ts";
 import { sessionSignalLedger } from "../signal/session-signal-ledger.ts";
 
 
@@ -30,6 +31,7 @@ function stateEquals(arg: string, env: CondEnv): boolean {
   const eq = arg.indexOf("=");
   const key = (eq === -1 ? arg : arg.slice(0, eq)).trim();
   const expected = eq === -1 ? "" : arg.slice(eq + 1).trim();
+  if (!Object.hasOwn(env.state.kv, key)) return false;
   return String(env.state.kv[key]) === expected;
 }
 
@@ -50,17 +52,21 @@ function stateEquals(arg: string, env: CondEnv): boolean {
  * - `turn_count(n)` — true when N or more turns have passed since activation
  * - `plan_incomplete(name)` — true when plan file has unchecked `- [ ]` checkboxes
  */
-const NAMED_CONDITIONS: Record<string, (arg: string, env: CondEnv) => boolean> = {
-  user_approval:       (_arg, env) => env.userMessagedThisTurn,
-  artifact_exists:     (arg, env) => env.artifacts.exists(env.sessionID, arg),
-  plan_todos_complete: (_arg, env) => uncheckedTodos(env) === 0,
-  evidence_met:        (_arg, env) => env.requiredEvidence.every((t) => env.state.evidenceObserved[t] === true),
-  tool_observed:       (arg, env) => env.state.toolsObserved.includes(arg),
-  signal_observed: (arg, env) => {
+type ConditionHandler = (arg: string, env: CondEnv) => boolean;
+
+// Map-backed so user/config-controlled condition names never reach the
+// prototype chain (`constructor`, `toString`, `__proto__`).
+const NAMED_CONDITIONS = new Map<string, ConditionHandler>([
+  ["user_approval",       (_arg, env) => env.userMessagedThisTurn],
+  ["artifact_exists",     (arg, env) => env.artifacts.exists(env.sessionID, arg)],
+  ["plan_todos_complete", (_arg, env) => uncheckedTodos(env) === 0],
+  ["evidence_met",        (_arg, env) => env.requiredEvidence.every((t) => env.state.evidenceObserved[t] === true)],
+  ["tool_observed",       (arg, env) => env.state.toolsObserved.includes(arg)],
+  ["signal_observed", (arg, env) => {
     const raw = env.state.kv["__signals_observed"];
     // Record format: Record<string, unknown> where key = signal type
     if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-      if (arg in (raw as Record<string, unknown>)) return true;
+      if (Object.hasOwn(raw, arg)) return true;
     }
     // Legacy string-array format (pre-ledger migration)
     if (Array.isArray(raw)) {
@@ -70,10 +76,10 @@ const NAMED_CONDITIONS: Record<string, (arg: string, env: CondEnv) => boolean> =
     // with no active functions is recorded only there (see signal-tool.ts),
     // and must still satisfy `continue_until: signal_observed(...)`.
     return sessionSignalLedger.hasSignal(env.sessionID, arg);
-  },
-  turn_count:          (arg, env) => (env.state.currentTurn - env.state.activatedAtTurn) >= Number(arg || "0"),
-  state_eq:            stateEquals,
-};
+  }],
+  ["turn_count",          (arg, env) => (env.state.currentTurn - env.state.activatedAtTurn) >= Number(arg || "0")],
+  ["state_eq",            stateEquals],
+]);
 
 const CALL_RE = /^([a-z][a-z0-9_]*)\(([^)]*)\)$/;
 
@@ -81,8 +87,9 @@ function evalNamed(name: string, env: CondEnv): boolean {
   const call = name.match(CALL_RE);
   const id = call ? call[1] : name;
   const arg = call ? call[2].trim() : "";
-  const handler = NAMED_CONDITIONS[id];
-  return handler ? handler(arg, env) : false;
+  const handler = NAMED_CONDITIONS.get(id);
+  if (!handler) return false;
+  return Boolean(handler(arg, env));
 }
 
 export function evaluateCondition(cond: Condition | undefined, env: CondEnv): boolean {
@@ -97,17 +104,7 @@ export function evaluateCondition(cond: Condition | undefined, env: CondEnv): bo
 /** Known condition names, derived from NAMED_CONDITIONS keys.
  * Includes both built-in conditions and any registered via registerCondition().
  */
-export const KNOWN_CONDITIONS = new Set<string>(Object.keys(NAMED_CONDITIONS));
-
-/**
- * Refresh KNOWN_CONDITIONS to include any dynamically registered conditions.
- * Called after registerCondition() adds new entries.
- */
-export function refreshKnownConditions(): void {
-  for (const key of Object.keys(NAMED_CONDITIONS)) {
-    KNOWN_CONDITIONS.add(key);
-  }
-}
+export const KNOWN_CONDITIONS = new Set<string>(NAMED_CONDITIONS.keys());
 
 /**
  * Register a custom named condition at runtime.
@@ -119,29 +116,44 @@ export function registerCondition(
   name: string,
   handler: (arg: string, env: CondEnv) => boolean,
 ): () => void {
-  const previous = NAMED_CONDITIONS[name] as ((arg: string, env: CondEnv) => boolean) | undefined;
+  const previous = NAMED_CONDITIONS.get(name);
   if (previous) {
     log.warn(`Condition '${name}' already registered — overwriting`);
   }
-  NAMED_CONDITIONS[name] = handler;
+  NAMED_CONDITIONS.set(name, handler);
   KNOWN_CONDITIONS.add(name);
   let disposed = false;
   return () => {
     if (disposed) return;
     disposed = true;
-    if (NAMED_CONDITIONS[name] !== handler) return;
+    if (NAMED_CONDITIONS.get(name) !== handler) return;
     if (previous) {
-      NAMED_CONDITIONS[name] = previous;
-      KNOWN_CONDITIONS.add(name);
+      NAMED_CONDITIONS.set(name, previous);
     } else {
-      delete NAMED_CONDITIONS[name];
+      NAMED_CONDITIONS.delete(name);
       KNOWN_CONDITIONS.delete(name);
     }
   };
 }
 
+const PLAN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function planFilePath(env: CondEnv, name: string): string | null {
+  if (!PLAN_NAME_RE.test(name) || name.includes("..")) return null;
+  try {
+    return resolveWithinRoot(env.workspaceDir, join(".rolebox", "plans", `${name}.md`));
+  } catch {
+    return null;
+  }
+}
+
 registerCondition("plan_incomplete", (arg, env) => {
-  const plansDir = join(env.workspaceDir, ".rolebox", "plans");
+  let plansDir: string;
+  try {
+    plansDir = resolveWithinRoot(env.workspaceDir, join(".rolebox", "plans"));
+  } catch {
+    return false;
+  }
   const names: string[] = arg
     ? [arg]
     : (() => {
@@ -154,8 +166,10 @@ registerCondition("plan_incomplete", (arg, env) => {
         }
       })();
   for (const name of names) {
+    const filePath = planFilePath(env, name);
+    if (filePath === null) continue;
     try {
-      const content = readFileSync(join(plansDir, `${name}.md`), "utf-8");
+      const content = readFileSync(filePath, "utf-8");
       if (/\- \[ \]/.test(content)) return true;
     } catch {
       continue;

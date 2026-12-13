@@ -131,14 +131,10 @@ describe("loadProjectConfig", () => {
     expect(result).toBeNull();
   });
 
-  it("never throws on any filesystem error (e.g. permission denied)", () => {
-    // Can't easily simulate permission errors in cross-platform tests,
-    // but the try-catch in loadProjectConfig ensures no throw.
-    const dotRolebox = join(tmpDir, ".rolebox");
-    mkdirSync(dotRolebox, { recursive: true });
-    writeFileSync(join(dotRolebox, "config.json"), "broken json", "utf-8");
+  it("returns null when the config path cannot be read as a file", () => {
+    mkdirSync(join(tmpDir, ".rolebox", "config.json"), { recursive: true });
 
-    expect(() => loadProjectConfig(tmpDir)).not.toThrow();
+    expect(loadProjectConfig(tmpDir)).toBeNull();
   });
 });
 
@@ -243,9 +239,11 @@ describe("applyProjectConfig", () => {
     expect(roles.find((r) => r.id === "gamma")!.config.mode).toBe("all");
   });
 
-  it("handles empty roles array gracefully", () => {
+  it("leaves an empty roles array empty when defaultRole does not match", () => {
     const roles: ResolvedRole[] = [];
 
-    expect(() => applyProjectConfig(roles, { defaultRole: "ghost" })).not.toThrow();
+    applyProjectConfig(roles, { defaultRole: "ghost" });
+
+    expect(roles).toEqual([]);
   });
 });

@@ -4,9 +4,10 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { discoverRoles, __setLoggerForTest } from "../../src/loader/role-loader.js";
+import { createSubLogger } from "../../src/logger.ts";
 
 const logs: unknown[][] = [];
-__setLoggerForTest({
+const mockLogger = {
   warn: (...args: unknown[]) => { logs.push(args); },
   debug: () => {},
   error: (...args: unknown[]) => { logs.push(args); },
@@ -16,17 +17,24 @@ __setLoggerForTest({
   fatal: () => {},
   getSubLogger: () => ({}),
   attachTransport: () => {},
-} as never);
+} as never;
 
 let dir: string;
+const originalHome = process.env.HOME;
 beforeEach(() => {
+  __setLoggerForTest(mockLogger);
   dir = mkdtempSync(join(tmpdir(), "rolebox-tools-field-"));
   logs.length = 0;
   const home = join(dir, "home");
   mkdirSync(home);
   process.env.HOME = home;
 });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  __setLoggerForTest(createSubLogger("role-loader"));
+});
 
 async function writeRole(name: string, body: Record<string, unknown>): Promise<void> {
   const root = join(dir, name);

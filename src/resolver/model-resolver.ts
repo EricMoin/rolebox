@@ -129,15 +129,17 @@ export function initModelResolver(configDir?: string, platformId?: string): void
   const models = scanModelsForTarget(resolvedTarget, {
     configDirs: { [resolvedTarget]: dir },
   });
-  knownModelIds = new Set(models.map((m) => m.id));
+  const nextKnownModelIds = new Set(models.map((m) => m.id));
 
   // 2. Load model aliases from role_config.yaml
-  modelAliases = loadModelAliases(dir);
+  const nextModelAliases = loadModelAliases(dir);
 
-  // 3. New cache generation → re-arm the advisory reports
+  // 3. Swap the new generation in together so a failure halfway through cannot
+  //    leave a half-updated cache, and re-arm the advisory reports.
+  knownModelIds = nextKnownModelIds;
+  modelAliases = nextModelAliases;
   reportedModels = new Set();
   uninitializedWarned = false;
-
   initialized = true;
 }
 

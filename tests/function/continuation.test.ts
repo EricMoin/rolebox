@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { decideContinuation } from "../../src/function/continuation.ts";
+import { DEFAULT_COOLDOWN_RULES, decideContinuation } from "../../src/function/continuation.ts";
 import type { SafetyConfig } from "../../src/function/continuation.ts";
 import type { FnState } from "../../src/function/runtime-state.ts";
 
@@ -216,5 +216,12 @@ describe("decideContinuation", () => {
     expect(result.shouldContinue).toBe(true);
     expect(result.reminder!).toContain("1/5");
     expect(result.reminder!).not.toContain("FINAL");
+  });
+
+  it("keeps the exported default cooldown rules frozen", () => {
+    expect(Object.isFrozen(DEFAULT_COOLDOWN_RULES)).toBe(true);
+    for (const rule of DEFAULT_COOLDOWN_RULES) {
+      expect(Object.isFrozen(rule)).toBe(true);
+    }
   });
 });

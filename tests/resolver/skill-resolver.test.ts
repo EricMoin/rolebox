@@ -1,11 +1,12 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveSkills, loadSkillContent } from "../../src/resolver/skill-resolver.js";
 import { parseFrontmatter } from "../../src/resolver/frontmatter.js";
 import { buildSkillBlock } from "../../src/prompt/builder.js";
 import { toPosixPath } from "../../src/utils/paths.js";
+import { createDirSymlink } from "../helpers/symlink.ts";
 
 let tmpRoots: string[] = [];
 
@@ -131,6 +132,17 @@ describe("resolveSkills", () => {
     );
 
     expect(result).toEqual([]);
+  });
+
+  it("deduplicates repeated skill names while preserving first occurrence order", async () => {
+    const roleDir = tmpDir();
+    const globalDir = tmpDir();
+    mkSkillFile(roleDir, "dup", "---\ndescription: Dup\n---\nbody", true);
+    mkSkillFile(roleDir, "other", "---\ndescription: Other\n---\nbody", true);
+
+    const result = await resolveSkills(["dup", "other", "dup"], roleDir, globalDir);
+
+    expect(result.map((skill) => skill.name)).toEqual(["dup", "other"]);
   });
 
   it("resolves multiple skills at once", async () => {
@@ -357,7 +369,7 @@ unclosed frontmatter`;
     expect(body).toBe(content);
   });
 
-  it("returns a distinguishable syntax error and full content on invalid YAML", () => {
+  it("returns a distinguishable syntax error and the body after the closing delimiter on invalid YAML", () => {
     const content = `---
 \x00invalid: true
 ---
@@ -366,7 +378,7 @@ body after bad frontmatter`;
     const { metadata, body, error } = parseFrontmatter(content);
 
     expect(metadata).toEqual({});
-    expect(body).toBe(content);
+    expect(body).toBe("body after bad frontmatter");
     expect(error).toMatch(/invalid YAML frontmatter/);
   });
 
@@ -519,5 +531,83 @@ describe("resolveSkills validation hardening", () => {
     writeFileSync(join(refDir, "guide.md"), "# Guide", "utf-8");
     const result = await resolveSkills(["with-ref"], roleDir, globalDir);
     expect(result[0].references.map((r) => r.name)).toEqual(["guide"]);
+  });
+});
+
+describe("skill resolver path containment", () => {
+  it.skipIf(process.platform === "win32")("skips a skill whose file escapes the role directory through a symlinked skills dir", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    const outside = join(root, "outside-skills");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    mkdirSync(join(outside, "escaped"), { recursive: true });
+    writeFileSync(join(outside, "escaped", "SKILL.md"), "---\ndescription: outside\n---\nbody", "utf-8");
+    symlinkSync(outside, join(roleDir, "skills"), "dir");
+
+    const result = await resolveSkills(["escaped"], roleDir, globalDir);
+    expect(result).toEqual([]);
+  });
+
+  it("allows the rolebox-managed built-in skill directory symlink", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    const source = resolve(import.meta.dirname, "../../skills/rolebox-config");
+    createDirSymlink(source, join(globalDir, "rolebox-config"));
+
+    const result = await resolveSkills(["rolebox-config"], roleDir, globalDir);
+    expect(result).toHaveLength(1);
+    expect(result[0].name).toBe("rolebox-config");
+    expect(result[0].scope).toBe("global");
+    expect(result[0].references.length).toBeGreaterThan(0);
+  });
+
+  it("rejects an arbitrary external symlink even for a managed built-in skill name", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    const external = join(root, "external");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(external, "SKILL.md"), "---\ndescription: outside\n---\nbody", "utf-8");
+    createDirSymlink(external, join(globalDir, "rolebox-config"));
+
+    const result = await resolveSkills(["rolebox-config"], roleDir, globalDir);
+    expect(result).toEqual([]);
+  });
+
+  it("rejects a chained symlink that reaches the packaged built-in skill through another link", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    const alias = join(root, "alias");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    const source = resolve(import.meta.dirname, "../../skills/rolebox-config");
+    createDirSymlink(source, alias);
+    createDirSymlink(alias, join(globalDir, "rolebox-config"));
+
+    const result = await resolveSkills(["rolebox-config"], roleDir, globalDir);
+    expect(result).toEqual([]);
+  });
+
+  it("still skips an unmanaged global skill symlink pointing outside the skills directory", async () => {
+    const root = tmpDir();
+    const roleDir = join(root, "role");
+    const globalDir = join(root, "global");
+    const outside = join(root, "outside-skill");
+    mkdirSync(roleDir, { recursive: true });
+    mkdirSync(globalDir, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, "SKILL.md"), "---\ndescription: outside\n---\nbody", "utf-8");
+    createDirSymlink(outside, join(globalDir, "external-skill"));
+
+    const result = await resolveSkills(["external-skill"], roleDir, globalDir);
+    expect(result).toEqual([]);
   });
 });

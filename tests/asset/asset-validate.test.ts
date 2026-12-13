@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { join } from "node:path";
 import type { ResolvedRole } from "../../src/types.ts";
 import { ReferenceScope, FunctionSource } from "../../src/constants.ts";
 import { createAssetValidateTool } from "../../src/asset/asset-validate.ts";
@@ -321,12 +322,8 @@ describe("asset-validate — empty / edge cases", () => {
     }
   });
 
-  it("keeps a single production validation implementation and renderer", async () => {
-    const { existsSync } = await import("node:fs");
-    const { join, resolve } = await import("node:path");
-    const assetDir = resolve(import.meta.dirname, "..", "..", "src", "asset");
-    expect(existsSync(join(assetDir, "asset-validators.ts"))).toBe(false);
-    const missingPath = join(assetDir, "does-not-exist.md");
+  it("renders validation through the production issue renderer", async () => {
+    const missingPath = join(import.meta.dirname, "does-not-exist.md");
     const role = makeMinimalRole({
       functions: [buildFn("bad-fn", {
         requires: ["missing-dep"],

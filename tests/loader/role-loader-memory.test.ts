@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, afterAll, beforeEach, describe, expect, it } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { __setLoggerForTest, applyInheritance, discoverRoles } from "../../src/loader/role-loader.ts";
+import { createSubLogger } from "../../src/logger.ts";
 import type { MemoryConfig, RoleConfig, SubAgentConfig } from "../../src/types.ts";
 
 let root: string;
@@ -17,6 +18,10 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
+});
+
+afterAll(() => {
+  __setLoggerForTest(createSubLogger("role-loader"));
 });
 
 function writeRole(path: string, fields: Record<string, unknown>): void {

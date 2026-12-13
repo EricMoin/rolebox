@@ -6,6 +6,9 @@ export interface TransitionResult {
   deactivate: string[];
 }
 
+/** `TransitionSpec.when` sentinel referring to the function's current gate result. */
+const GATE_SENTINEL = "gate";
+
 export function evaluateGateAndTransitions(
   fn: ResolvedFunction,
   env: CondEnv,
@@ -18,7 +21,7 @@ export function evaluateGateAndTransitions(
   }
   for (const t of fn.transitions ?? []) {
     const fired =
-      t.when === "gate"
+      t.when === GATE_SENTINEL
         ? st.gateSatisfied
         : evaluateCondition(t.when, env);
     if (fired) {

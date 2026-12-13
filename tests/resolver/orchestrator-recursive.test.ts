@@ -375,11 +375,11 @@ describe("Top-level teammate prompt wiring", () => {
       // The producer's own subagent full id is visible on the producer side.
       expect(producer.prompt).toContain("- `producer--helper` — Does the helper work");
 
-      // Namespace disjointness: the open-role id referenced as a public agent
-      // never contains the separator; subagent full ids always do.
-      expect("producer".includes("--")).toBe(false);
-      expect("consumer--worker".includes("--")).toBe(true);
-      expect("producer--helper".includes("--")).toBe(true);
+      // Namespace disjointness: top-level role ids never contain the
+      // subagent separator; subagent full ids always do.
+      expect(resolved.filter((role) => role.id.includes("--"))).toEqual([]);
+      expect(consumer.subagents[0].id).toBe("consumer--worker");
+      expect(producer.subagents[0].id).toBe("producer--helper");
 
       // Both blocks appear in the SAME consumer prompt, subagents first.
       const subIdx = consumer.prompt.indexOf("## Available sub-agents");

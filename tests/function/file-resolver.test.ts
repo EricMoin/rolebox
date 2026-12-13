@@ -6,6 +6,9 @@ import { resolveFunctions, loadFunctionContent, applyParams } from "../../src/fu
 import { toPosixPath } from "../../src/utils/paths.js";
 import type { ResolvedFunction } from "../../src/types.js";
 import type { FunctionCall } from "../../src/function/parser.js";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
+import { configureLogging } from "../../src/log/index.ts";
+import { createMemorySink } from "../../src/log/sinks/memory.ts";
 
 let tmpRoots: string[] = [];
 
@@ -347,6 +350,30 @@ const x: string = "hello";
     const result = await resolveFunctions([], roleDir, globalDir, builtinDir);
 
     expect(result).toEqual([]);
+  });
+
+  it("distinguishes found-but-skipped definitions from not found", async () => {
+    const logState = beginLogTest();
+    const memory = createMemorySink({ capacity: 64 });
+    configureLogging({ sinks: [memory], level: "debug" });
+    try {
+      const roleDir = tmpDir();
+      const globalDir = tmpDir();
+      const builtinDir = tmpDir();
+      mkFuncFile(roleDir, "functions", "empty-body-diag", "---\nname: empty-body-diag\n---\n   ");
+
+      const result = await resolveFunctions(["empty-body-diag"], roleDir, globalDir, builtinDir);
+
+      expect(result).toEqual([]);
+      const messages = memory.records()
+        .filter((record) => record.channel === "function-resolver")
+        .map((record) => record.message);
+      expect(messages.some((message) => message.includes("candidate body is empty"))).toBe(true);
+      expect(messages.some((message) => message.includes("was found but every matching definition was skipped"))).toBe(true);
+      expect(messages.some((message) => message.includes('Function "empty-body-diag" not found'))).toBe(false);
+    } finally {
+      endLogTest(logState);
+    }
   });
 });
 

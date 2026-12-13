@@ -21,23 +21,29 @@ describe("atomic writes", () => {
     const dir = tmpDir();
     const target = join(dir, "state.json");
     writeFileSync(target, "old", "utf-8");
+    const largeContent = "new-content".repeat(64_000);
     let missing = false;
-    let reading = true;
-    const reader = setInterval(() => {
-      try {
-        readFileSync(target, "utf-8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") missing = true;
+    let stop = false;
+    const observed = new Set<string>();
+    const reader = (async () => {
+      while (!stop) {
+        try {
+          observed.add(readFileSync(target, "utf-8"));
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") missing = true;
+          else throw err;
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
       }
-    }, 0);
+    })();
     try {
-      await atomicWrite(target, "new-content".repeat(64_000));
-      expect(readFileSync(target, "utf-8").startsWith("new-content")).toBe(true);
+      await atomicWrite(target, largeContent);
     } finally {
-      clearInterval(reader);
-      reading = false;
+      stop = true;
+      await reader;
     }
-    void reading;
+    expect(readFileSync(target, "utf-8")).toBe(largeContent);
+    expect(observed.has("old")).toBe(true);
     expect(missing).toBe(false);
     expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });

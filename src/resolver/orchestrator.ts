@@ -1,16 +1,17 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 
 import { resolveSkills } from "./skill-resolver.ts";
 import { resolveAllReferences } from "./reference-resolver.ts";
 import { resolveFunctions } from "../function/file-resolver.ts";
 import { buildAgentPrompt, buildPrimaryRolePrompt } from "../prompt/builder.ts";
 import { collectOpenRoles, type OpenRoleEntry } from "./open-roles.ts";
-import { subagentDir, globalFunctionsPath } from "../utils/paths.ts";
+import { subagentDir, globalFunctionsPath, toPosixPath } from "../utils/paths.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type { RoleConfig, ResolvedRole, ResolvedSubAgent, ResolvedSkill, ResolvedFunction, ResolvedReference, SubAgentConfig } from "../types.ts";
 import { ReferenceScope, DEFAULT_FUNCTIONS, SUBAGENT_ID_SEPARATOR, INHERITABLE_FIELDS } from "../constants.ts";
+import { MAX_SUBAGENT_DEPTH, isRealPathContained, isValidAgentName, isValidRoleId } from "../loader/validation.ts";
 
 const log = createSubLogger("orchestrator");
 
@@ -31,6 +32,8 @@ interface ResolveAgentBundleInput {
   builtinDir: string;
   referenceConfig?: RoleConfig["references"];
   baseReferences?: ResolvedReference[];
+  /** False when the agent shares its parent's directory and inherits its references. */
+  discoverRoleReferences?: boolean;
 }
 
 interface ResolveAgentBundleOutput {
@@ -38,6 +41,40 @@ interface ResolveAgentBundleOutput {
   functions: ResolvedFunction[];
   roleReferences: ResolvedReference[];
   references: ResolvedReference[];
+}
+
+/** Deduplicate references by normalized file path, keeping the first (highest-priority) entry. */
+function dedupeReferences(references: ResolvedReference[]): ResolvedReference[] {
+  const seen = new Set<string>();
+  const unique: ResolvedReference[] = [];
+  for (const reference of references) {
+    const key = toPosixPath(reference.filePath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(reference);
+  }
+  return unique;
+}
+
+/**
+ * Resolve an existing subagent directory and verify its real path stays inside
+ * the parent role directory (a symlink must not redirect resolution outside).
+ */
+function containedSubagentDir(roleDir: string, slug: string): string | null {
+  const candidate = subagentDir(roleDir, slug);
+  if (!existsSync(candidate)) return null;
+  try {
+    const rootReal = realpathSync(path.resolve(roleDir));
+    const candidateReal = realpathSync(candidate);
+    if (!statSync(candidateReal).isDirectory()) return null;
+    const rel = path.relative(rootReal, candidateReal);
+    if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 async function resolveAgentBundle(
@@ -52,6 +89,7 @@ async function resolveAgentBundle(
     builtinDir,
     referenceConfig,
     baseReferences,
+    discoverRoleReferences = true,
   } = input;
 
   const skills = skillNames.length > 0
@@ -62,9 +100,15 @@ async function resolveAgentBundle(
     ? await resolveFunctions(enabledFunctionNames, roleDir, globalFunctionsDir, builtinDir)
     : [];
 
-  const ownRoleRefs = await resolveAllReferences(roleDir, ReferenceScope.Role, referenceConfig);
+  const ownRoleRefs = discoverRoleReferences
+    ? await resolveAllReferences(roleDir, ReferenceScope.Role, referenceConfig)
+    : [];
   const skillRefs = skills.flatMap((s) => s.references);
-  const references = [...(baseReferences ?? []), ...ownRoleRefs, ...skillRefs];
+  const references = dedupeReferences([
+    ...(baseReferences ?? []),
+    ...ownRoleRefs,
+    ...skillRefs,
+  ]);
 
   return { skills, functions, roleReferences: ownRoleRefs, references };
 }
@@ -77,24 +121,51 @@ async function resolveSubagents(
   roleDir: string,
   ctx: ResolveContext,
   roleReferences: ResolvedReference[],
-  inheritedParent: RoleConfig,
+  inheritedParent: RoleConfig | SubAgentConfig,
+  functionsOut: Map<string, ResolvedFunction[]>,
+  ancestors: readonly unknown[] = [],
 ): Promise<ResolvedSubAgent[]> {
+  if (depth >= MAX_SUBAGENT_DEPTH) {
+    log.warn("Skipping subagents beyond max depth", {
+      parentId: parentFullId,
+      maxDepth: MAX_SUBAGENT_DEPTH,
+    });
+    return [];
+  }
 
   const globalFunctionsDir = globalFunctionsPath(ctx.configDir);
 
-  const uniqueConfigs = new Map(configs.map(config => [subagentIdSlug(config.name), config]));
-  const results = await Promise.all(
+  const uniqueConfigs = new Map<string, SubAgentConfig>();
+  for (const config of configs) {
+    if (config === null || typeof config !== "object" || Array.isArray(config)) {
+      log.warn("Skipping malformed subagent definition", { parentId: parentFullId });
+      continue;
+    }
+    if (!isValidAgentName(config.name)) {
+      log.warn(`Skipping subagent with invalid name "${String((config as { name?: unknown }).name)}"`, {
+        parentId: parentFullId,
+      });
+      continue;
+    }
+    if (ancestors.includes(config)) {
+      log.warn("Skipping circular nested subagent definition", {
+        parentId: parentFullId,
+        name: config.name,
+      });
+      continue;
+    }
+    uniqueConfigs.set(subagentIdSlug(config.name), config);
+  }
+
+  const settled = await Promise.allSettled(
     [...uniqueConfigs.values()].map(async (saConfig) => {
       const childSlug = subagentIdSlug(saConfig.name);
       const childId = `${parentFullId}${SUBAGENT_ID_SEPARATOR}${childSlug}`;
 
-      const slugDir = subagentDir(roleDir, childSlug);
-      const nameDir = subagentDir(roleDir, saConfig.name);
-      const saRoleDir = existsSync(slugDir)
-        ? slugDir
-        : existsSync(nameDir)
-          ? nameDir
-          : roleDir;
+      const slugDir = containedSubagentDir(roleDir, childSlug);
+      const nameDir = containedSubagentDir(roleDir, saConfig.name);
+      const hasOwnDir = slugDir !== null || nameDir !== null;
+      const saRoleDir = slugDir ?? nameDir ?? roleDir;
       const saLocalSkills = saConfig.skills ?? [];
       const saGlobalSkills = saConfig.opencode_skills ?? [];
       const saAllSkillNames = [...saLocalSkills, ...saGlobalSkills];
@@ -111,6 +182,7 @@ async function resolveSubagents(
         globalFunctionsDir,
         builtinDir: ctx.builtinDir,
         baseReferences: roleReferences,
+        discoverRoleReferences: hasOwnDir,
       });
       const { skills: saSkills, functions: saFunctions, references: saReferences } = saBundle;
 
@@ -125,7 +197,9 @@ async function resolveSubagents(
             saRoleDir,
             ctx,
             saReferences,
-            saConfig as unknown as RoleConfig,
+            saConfig,
+            functionsOut,
+            [...ancestors, saConfig],
           )
         : [];
 
@@ -141,14 +215,13 @@ async function resolveSubagents(
         ...(childMetadata.length > 0 ? { subagents: childMetadata } : {}),
       });
 
-      ctx.roleFunctionsMap.set(childId, saFunctions);
+      functionsOut.set(childId, saFunctions);
 
       const inheritedFrom: Record<string, unknown> = {};
-      const parentObj = inheritedParent as unknown as Record<string, unknown>;
-      const childObj = saConfig as unknown as Record<string, unknown>;
       for (const key of INHERITABLE_FIELDS) {
-        if (parentObj[key] !== undefined && childObj[key] === parentObj[key]) {
-          inheritedFrom[key] = parentObj[key];
+        const parentVal = inheritedParent[key];
+        if (parentVal !== undefined && saConfig[key] === parentVal) {
+          inheritedFrom[key] = parentVal;
         }
       }
 
@@ -166,7 +239,11 @@ async function resolveSubagents(
     }),
   );
 
-  return results;
+  const failed = settled.find(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (failed !== undefined) throw failed.reason;
+  return settled.map((result) => (result as PromiseFulfilledResult<ResolvedSubAgent>).value);
 }
 
 /** Resolve top-level teammates, excluding the requesting role when known. */
@@ -184,11 +261,24 @@ export async function resolveAllRoles(
   roles: Map<string, RoleConfig>,
   ctx: ResolveContext,
 ): Promise<ResolvedRole[]> {
-  const resolved: ResolvedRole[] = [];
+  interface PendingRole {
+    role: ResolvedRole;
+    functions: ResolvedFunction[];
+    localFunctions: Map<string, ResolvedFunction[]>;
+  }
+  const pending: PendingRole[] = [];
 
   for (const [roleId, config] of roles) {
+    if (!isValidRoleId(roleId)) {
+      log.error("Skipping role with invalid ID", { roleId });
+      continue;
+    }
     try {
       const roleDir = path.join(ctx.roleboxDir, roleId);
+      if (existsSync(roleDir) && !isRealPathContained(ctx.roleboxDir, roleDir)) {
+        log.error("Skipping role whose directory escapes the rolebox root", { roleId });
+        continue;
+      }
 
       const localSkills = config.skills ?? [];
       const globalSkills = config.opencode_skills ?? [];
@@ -208,41 +298,72 @@ export async function resolveAllRoles(
         enabledFunctionNames: enabledFunctions,
         globalFunctionsDir,
         builtinDir: ctx.builtinDir,
-        referenceConfig: config.references as RoleConfig["references"],
+        referenceConfig: config.references,
       });
       const { skills, functions, roleReferences, references: allReferences } = bundle;
 
+      // Child functions stay in a role-local map until the whole role
+      // (including its prompt) resolves successfully, so a failed role cannot
+      // leak partial entries into the shared roleFunctionsMap.
+      const localFunctions = new Map<string, ResolvedFunction[]>();
       const resolvedSubagents = config.subagents?.length
-        ? await resolveSubagents(roleId, config.subagents, 0, roleId, roleDir, ctx, roleReferences, config)
+        ? await resolveSubagents(
+            roleId,
+            config.subagents,
+            0,
+            roleId,
+            roleDir,
+            ctx,
+            roleReferences,
+            config,
+            localFunctions,
+            [config],
+          )
         : [];
 
-      resolved.push({
-        id: roleId,
-        config,
-        prompt: config.prompt,
-        skills,
+      pending.push({
+        role: {
+          id: roleId,
+          config,
+          prompt: config.prompt,
+          skills,
+          functions,
+          references: allReferences,
+          subagents: resolvedSubagents,
+          ...(config.dispatch ? { dispatchConfig: config.dispatch as ResolvedRole["dispatchConfig"] } : {}),
+          ...(Array.isArray(config.auto_activate)
+            ? { auto_activate: config.auto_activate }
+            : {}),
+          ...(typeof config.locked === "boolean"
+            ? { locked: config.locked }
+            : {}),
+        },
         functions,
-        references: allReferences,
-        subagents: resolvedSubagents,
-        ...(config.dispatch ? { dispatchConfig: config.dispatch as ResolvedRole["dispatchConfig"] } : {}),
-        ...(Array.isArray(config.auto_activate)
-          ? { auto_activate: config.auto_activate as string[] }
-          : {}),
-        ...(typeof config.locked === "boolean"
-          ? { locked: config.locked as boolean }
-          : {}),
+        localFunctions,
       });
-      ctx.roleFunctionsMap.set(roleId, functions);
     } catch (err) {
       log.error("Failed to process role, skipping", { roleId, error: formatError(err) });
     }
   }
 
-  const openRegistry = collectOpenRoles(resolved);
-  for (const role of resolved) {
-    role.prompt = buildPrimaryRolePrompt(role, {
-      publicAgents: resolvePublicAgents(role.config, openRegistry, role.id),
-    });
+  const openRegistry = collectOpenRoles(pending.map((item) => item.role));
+  const resolved: ResolvedRole[] = [];
+  for (const item of pending) {
+    try {
+      item.role.prompt = buildPrimaryRolePrompt(item.role, {
+        publicAgents: resolvePublicAgents(item.role.config, openRegistry, item.role.id),
+      });
+      resolved.push(item.role);
+      for (const [id, functions] of item.localFunctions) {
+        ctx.roleFunctionsMap.set(id, functions);
+      }
+      ctx.roleFunctionsMap.set(item.role.id, item.functions);
+    } catch (err) {
+      log.error("Failed to build role prompt, skipping", {
+        roleId: item.role.id,
+        error: formatError(err),
+      });
+    }
   }
 
   return resolved;

@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,6 +7,11 @@ import { evaluateGateAndTransitions } from "../../src/function/phase-machine.ts"
 import type { ResolvedFunction } from "../../src/types.ts";
 import type { FnState } from "../../src/function/runtime-state.ts";
 import type { CondEnv } from "../../src/function/conditions.ts";
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 function mockFn(overrides: Partial<ResolvedFunction> = {}): ResolvedFunction {
   return {
@@ -37,6 +42,7 @@ function mockState(overrides: Partial<FnState> = {}): FnState {
 
 function mockEnv(overrides: Partial<CondEnv> = {}): CondEnv {
   const workspaceDir = mkdtempSync(join(tmpdir(), "phase-test-"));
+  tempDirs.push(workspaceDir);
   const base: CondEnv = {
     sessionID: "test-session",
     fnName: "test-fn",
@@ -165,5 +171,26 @@ describe("evaluateGateAndTransitions", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("blocks an all-gate when the artifact is missing even with user approval", () => {
+    const env = mockEnv({ userMessagedThisTurn: true });
+    const fn = mockFn({ gate: { all: ["artifact_exists(plan)", "user_approval"] } });
+
+    evaluateGateAndTransitions(fn, env);
+
+    expect(env.state.gateSatisfied).toBe(false);
+    expect(env.state.phase).toBe("gated");
+  });
+
+  it("blocks an all-gate when the artifact exists but user approval is missing", () => {
+    const env = mockEnv({ userMessagedThisTurn: false });
+    env.artifacts.write(env.sessionID, "plan", "Step 1\nStep 2");
+    const fn = mockFn({ gate: { all: ["artifact_exists(plan)", "user_approval"] } });
+
+    evaluateGateAndTransitions(fn, env);
+
+    expect(env.state.gateSatisfied).toBe(false);
+    expect(env.state.phase).toBe("gated");
   });
 });

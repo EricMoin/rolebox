@@ -13,13 +13,13 @@ export interface SafetyConfig {
    * When `continuationCount` reaches `atCount`, force a cooldown of
    * `cooldownTurns` turns. Defaults to {@link DEFAULT_COOLDOWN_RULES}.
    */
-  cooldownRules?: CooldownRule[];
+  cooldownRules?: readonly CooldownRule[];
 }
 
-export const DEFAULT_COOLDOWN_RULES: CooldownRule[] = [
-  { atCount: 3, cooldownTurns: 1 },
-  { atCount: 5, cooldownTurns: 3 },
-];
+export const DEFAULT_COOLDOWN_RULES: readonly CooldownRule[] = Object.freeze([
+  Object.freeze({ atCount: 3, cooldownTurns: 1 }),
+  Object.freeze({ atCount: 5, cooldownTurns: 3 }),
+]);
 
 export interface ContinuationDecision {
   shouldContinue: boolean;

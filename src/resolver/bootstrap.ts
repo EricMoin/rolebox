@@ -1,15 +1,14 @@
 /**
  * Shared bootstrap logic for role discovery and resolution.
  *
- * Both the OpenCode plugin entry point (src/index.ts) and the Pi extension
- * (src/pi-extension.ts) need to: discover roles → resolve them → populate
- * the registry maps. This module provides a single `bootstrapRoles()` function
- * that encapsulates that flow, eliminating duplication and ensuring both
- * platforms use the same resolution logic.
+ * Host entries need to discover roles → resolve them → populate the registry
+ * maps. This module provides a single `bootstrapRoles()` function that
+ * encapsulates that flow so every platform uses the same resolution logic.
  */
 import { discoverRoles } from "../loader/role-loader.ts";
 import { resolveAllRoles, type ResolveContext } from "./orchestrator.ts";
 import { initModelResolver } from "./model-resolver.ts";
+import { bindRoleFunctionsMap } from "./registry.ts";
 import type { ResolvedRole, ResolvedFunction } from "../types.ts";
 import { createSubLogger } from "../logger.ts";
 
@@ -64,6 +63,10 @@ export async function bootstrapRoles(opts: BootstrapRolesOptions): Promise<Boots
   // Initialize model resolver before role discovery so that load-time
   // model resolution (via resolveModel) has access to known models and aliases.
   initModelResolver(configDir, platformId);
+
+  // A caller-provided context map becomes the canonical registry map so leaf
+  // consumers importing `roleFunctionsMap` observe the same entries.
+  bindRoleFunctionsMap(roleFunctionsMap);
 
   const roles = await discoverRoles(roleboxDir);
 

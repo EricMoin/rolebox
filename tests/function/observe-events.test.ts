@@ -38,6 +38,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  functionRuntime.resetAll();
   rmSync(workspaceDir, { recursive: true, force: true });
 });
 
@@ -128,7 +129,7 @@ describe("runMessageObserve", () => {
     expect(result).toEqual(["SHOULD_APPEAR"]);
   });
 
-  it("collects injects from multiple active functions", () => {
+  it("message observe collects injects from multiple active functions", () => {
     const fn1 = makeFn({
       name: "fn1",
       observe: [{ on: "message", inject: "inject-1" }],
@@ -149,7 +150,7 @@ describe("runMessageObserve", () => {
     expect(result).toEqual(["inject-1", "inject-2"]);
   });
 
-  it("skips functions with no runtime state", () => {
+  it("message observe skips functions with no runtime state", () => {
     const fn = makeFn({
       name: "inactive",
       observe: [{ on: "message", inject: "SHOULD_NOT_APPEAR" }],
@@ -196,7 +197,7 @@ describe("runActivateObserve", () => {
     expect(result).toEqual([]);
   });
 
-  it("collects injects from multiple active functions", () => {
+  it("activate observe collects injects from multiple active functions", () => {
     const fn1 = makeFn({
       name: "a1",
       observe: [{ on: "activate", inject: "a-inject-1" }],
@@ -216,7 +217,7 @@ describe("runActivateObserve", () => {
     expect(result).toEqual(["a-inject-1", "a-inject-2"]);
   });
 
-  it("skips functions with no runtime state", () => {
+  it("activate observe skips functions with no runtime state", () => {
     const fn = makeFn({
       name: "inactive-a",
       observe: [{ on: "activate", inject: "SHOULD_NOT_APPEAR" }],

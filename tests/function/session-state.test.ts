@@ -52,9 +52,13 @@ describe("FunctionSessionState", () => {
     expect(state.getActive("ses1").size).toBe(0);
   });
 
-  it("clear is no-op for unknown session", () => {
+  it("clear leaves other sessions and call args intact for an unknown session", () => {
     const state = new FunctionSessionState();
-    expect(() => state.clear("unknown")).not.toThrow();
+    state.activate("ses1", ["plan"], [{ name: "plan", args: { depth: "2" } } as never]);
+    state.clear("unknown");
+    expect(state.getActive("unknown").size).toBe(0);
+    expect(state.isActive("ses1", "plan")).toBe(true);
+    expect(state.getCall("ses1", "plan")?.args).toEqual({ depth: "2" });
   });
 
   it("isActive returns correct boolean", () => {
@@ -63,5 +67,52 @@ describe("FunctionSessionState", () => {
     expect(state.isActive("ses1", "plan")).toBe(true);
     expect(state.isActive("ses1", "review")).toBe(false);
     expect(state.isActive("unknown", "plan")).toBe(false);
+  });
+
+  it("deactivate clears call args so reactivation does not reuse stale arguments", () => {
+    const state = new FunctionSessionState();
+    state.activate("ses1", ["plan"], [{ name: "plan", args: { depth: "2" } } as never]);
+    expect(state.getCall("ses1", "plan")?.args).toEqual({ depth: "2" });
+
+    state.deactivate("ses1", "plan");
+    expect(state.getCall("ses1", "plan")).toBeUndefined();
+
+    state.activate("ses1", ["plan"]);
+    expect(state.getCall("ses1", "plan")).toBeUndefined();
+  });
+
+  it("keeps call args when a locked function refuses deactivation", () => {
+    const state = new FunctionSessionState();
+    state.activateDefaults("ses1", ["plan"], ["plan"]);
+    state.activate("ses1", [], [{ name: "plan", args: { depth: "3" } } as never]);
+
+    state.deactivate("ses1", "plan");
+
+    expect(state.isActive("ses1", "plan")).toBe(true);
+    expect(state.getCall("ses1", "plan")?.args).toEqual({ depth: "3" });
+  });
+
+  it("resetAll clears sessions, call args and locks in place", () => {
+    const state = new FunctionSessionState();
+    state.activateDefaults("ses1", ["plan", "review"], ["plan"]);
+    state.activate(
+      "ses1",
+      [],
+      [{ name: "plan", args: { depth: "2" } } as never],
+    );
+    expect(state.getActive("ses1").has("plan")).toBe(true);
+    expect(state.getCall("ses1", "plan")).toBeDefined();
+
+    state.resetAll();
+
+    expect(state.getActive("ses1").size).toBe(0);
+    expect(state.getCall("ses1", "plan")).toBeUndefined();
+    expect(state.isActive("ses1", "plan")).toBe(false);
+
+    // Locks are reset too: a fresh activation is no longer protected by the
+    // previous generation's lock.
+    state.activate("ses1", ["plan"]);
+    state.deactivate("ses1", "plan");
+    expect(state.isActive("ses1", "plan")).toBe(false);
   });
 });

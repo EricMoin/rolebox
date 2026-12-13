@@ -10,7 +10,7 @@
  */
 
 import { readFile } from "node:fs/promises";
-import { basename, dirname, resolve as pathResolve } from "node:path";
+import { basename, dirname } from "node:path";
 import fglob from "fast-glob";
 import yaml from "js-yaml";
 import { resolveEnvVarsDeep, resolveEnvVars } from "../resolver/env-resolver.ts";
@@ -18,20 +18,33 @@ import { resolveModel } from "../resolver/model-resolver.ts";
 import { subagentIdSlug } from "../utils/subagent-id.ts";
 import type { RoleConfig, SubAgentConfig, DispatchRoleConfig, GraphRoleConfig, MemoryConfig } from "../types.ts";
 import { parseMemoryConfig } from "../memory/config.ts";
+import { parseNotificationConfig, validateNotificationConfig } from "../notifications/config.ts";
+import type { NotificationConfig } from "../notifications/types.ts";
+import type { ExtensionConfig } from "../extensions/types.ts";
 import { roleToolPreloadField } from "./tool-preload.ts";
 import { parseToolsField } from "./tools-field.ts";
-import { splitSkillNames } from "../utils/skill-name.ts";
-import { RoleMode, ROLE_MODE_VALUES, SUBAGENT_ID_SEPARATOR, INHERITABLE_FIELDS, ROLE_YAML } from "../constants.ts";
+import { RoleMode, ROLE_MODE_VALUES, INHERITABLE_FIELDS, ROLE_YAML } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type { Logger, ILogObj } from "../logger.ts";
 import {
-  resolveSubagentEntry,
-  buildSubAgentFields,
-  parseNestedSubagents,
   parseInlineSubagents,
   discoverFileBasedSubagents,
   setSubagentLogger,
 } from "./subagents.ts";
+import { isPlainRecord, isRealPathContained, isValidRoleId, resolvePromptFilePath } from "./validation.ts";
+import {
+  formatFieldValue,
+  parseCopilotField,
+  parseDescriptionField,
+  parseFunctionNameArray,
+  parseHooksField,
+  parsePermissionField,
+  parseReferencesField,
+  parseRoleIdArray,
+  parseSamplingParam,
+  parseSkillNameField,
+  type FieldWarn,
+} from "./field-parsers.ts";
 
 let log: Logger<ILogObj> = createSubLogger("role-loader");
 
@@ -42,8 +55,7 @@ export function __setLoggerForTest(mockLogger: Logger<ILogObj>): void {
 }
 
 export function validateRoleId(id: string): boolean {
-  if (id === "") return false;
-  return !id.includes(SUBAGENT_ID_SEPARATOR);
+  return isValidRoleId(id);
 }
 
 // ── Public API ─────────────────────────────────────────────────────────
@@ -60,7 +72,11 @@ export async function discoverRoles(
       absolute: true,
       deep: 2,
     });
-  } catch {
+  } catch (err) {
+    log.warn("Role discovery scan failed", {
+      directory: roleboxDir,
+      error: formatError(err).message,
+    });
     return roles;
   }
 
@@ -69,11 +85,17 @@ export async function discoverRoles(
 
     if (!validateRoleId(roleId)) {
       log.info(
-              `Skipping "${roleId}": role ID must not contain "--". Rename the directory to avoid the "--" separator.`,
-            );
+        `Skipping "${roleId}": role ID must be a single safe directory name and must not contain "--". Rename the directory to avoid the "--" separator.`,
+      );
       continue;
     }
 
+    if (!isRealPathContained(roleboxDir, yamlPath)) {
+      log.warn(
+        `Skipping "${roleId}": role.yaml resolves outside the rolebox directory`,
+      );
+      continue;
+    }
     try {
       const config = await loadOneRole(yamlPath, roleId);
       if (config !== null) {
@@ -143,8 +165,8 @@ export function applyInheritance(
   };
 
   for (const key of INHERITABLE_FIELDS) {
-    const childVal = (child as unknown as Record<string, unknown>)[key];
-    const parentVal = (parent as unknown as Record<string, unknown>)[key];
+    const childVal = child[key];
+    const parentVal = parent[key];
     const resolved = childVal ?? parentVal;
     if (resolved !== undefined) {
       merged[key] = resolved;
@@ -184,15 +206,6 @@ function inheritSubagentMemory(child: SubAgentConfig, parentMemory: MemoryConfig
 const ENV_PLACEHOLDER_EXACT = /^\{env:[A-Za-z_][A-Za-z0-9_]*\}$/;
 const NUMERIC_STRING = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
 
-function formatConfigValue(value: unknown): string {
-  if (typeof value === "number") return String(value);
-  try {
-    return JSON.stringify(value) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
-
 /**
  * Accept only finite positive numbers as dispatch values.
  *
@@ -218,14 +231,18 @@ function parseDispatchPositiveNumber(resolved: unknown, rawValue: unknown): numb
 }
 
 function parseDispatchConfig(
-  raw: Record<string, unknown> | null | undefined,
+  raw: unknown,
   roleId: string,
-  rawOriginal?: Record<string, unknown> | null,
+  rawOriginal?: unknown,
 ): DispatchRoleConfig | undefined {
-  if (raw == null || typeof raw !== "object") return undefined;
-  const original = rawOriginal != null && typeof rawOriginal === "object" ? rawOriginal : undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    log.warn(`Skipping "${roleId}" dispatch: must be an object — field ignored`);
+    return undefined;
+  }
+  const original = isPlainRecord(rawOriginal) ? rawOriginal : undefined;
 
-  const validFields: Record<string, number> = {};
+  const validFields: DispatchRoleConfig = {};
   const knownKeys = [
     "maxInputTokensPerRequest",
     "maxOutputTokensPerRequest",
@@ -235,16 +252,16 @@ function parseDispatchConfig(
     "budgetSampleIntervalMs",
     "backgroundStaleTimeoutMs",
     "syncPromptTimeoutMs",
-  ];
+  ] as const satisfies readonly (keyof DispatchRoleConfig)[];
 
   for (const key of knownKeys) {
-    const val = (raw as Record<string, unknown>)[key];
+    const val = raw[key];
     if (val === undefined || val === null) continue;
 
     const num = parseDispatchPositiveNumber(val, original?.[key]);
     if (num === undefined) {
       log.warn(
-        `Skipping "${roleId}" dispatch.${key}: ${formatConfigValue(val)} — must be a finite positive number`,
+        `Skipping "${roleId}" dispatch.${key}: ${formatFieldValue(val)} — must be a finite positive number`,
       );
       continue;
     }
@@ -253,24 +270,7 @@ function parseDispatchConfig(
   }
 
   if (Object.keys(validFields).length === 0) return undefined;
-  return validFields as unknown as DispatchRoleConfig;
-}
-
-function parseSamplingParam(
-  raw: unknown,
-  roleId: string,
-  field: "temperature" | "top_p",
-  min: number,
-  max: number,
-): number | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < min || raw > max) {
-    log.warn(
-      `Skipping "${roleId}" ${field}: ${formatConfigValue(raw)} — must be a finite number between ${min} and ${max}`,
-    );
-    return undefined;
-  }
-  return raw;
+  return validFields;
 }
 
 // ── Graph config parsing ─────────────────────────────────────────────
@@ -292,12 +292,16 @@ function isKnownOrchestration(value: string): value is GraphRoleConfig["orchestr
  * the key; malformed declarations are warned about and omitted.
  */
 function parseGraphConfig(
-  raw: Record<string, unknown> | null | undefined,
+  raw: unknown,
   roleId: string,
 ): GraphRoleConfig | undefined {
-  if (raw == null || typeof raw !== "object") return undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    log.warn(`Role "${roleId}" declares "graph:" with a non-object value — key ignored`);
+    return undefined;
+  }
 
-  const orchestration = (raw as Record<string, unknown>).orchestration;
+  const orchestration = raw.orchestration;
   if (typeof orchestration !== "string" || orchestration.trim() === "") {
     log.warn(
       `Role "${roleId}" declares "graph:" without a valid orchestration selector — key ignored`
@@ -319,6 +323,114 @@ function parseGraphConfig(
   return { orchestration: engine };
 }
 
+// ── Notifications and extensions parsing ──────────────────────────────
+
+/**
+ * Parse the role-level `notifications:` block.
+ *
+ * Uses the same schema/parser as the global notification config so a
+ * role.yaml block and the shared YAML file cannot drift. Malformed values warn
+ * and fall back to defaults; a non-object block is warned about and omitted.
+ */
+function parseNotificationsConfig(raw: unknown, roleId: string): NotificationConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    log.warn(`Role "${roleId}": "notifications" must be an object — field ignored`);
+    return undefined;
+  }
+  const config = parseNotificationConfig(raw);
+  for (const warning of validateNotificationConfig(config)) {
+    log.warn(`Role "${roleId}" notifications: ${warning}`);
+  }
+  return config;
+}
+
+const EXTENSION_SCOPES = [
+  "conditions",
+  "recovery_strategies",
+  "recovery_patterns",
+  "notification_channels",
+  "notification_events",
+  "observe_events",
+] as const;
+
+/**
+ * Validate the role-level `extensions:` block.
+ *
+ * Each recognized scope must be a list of entries carrying a non-empty `name`
+ * (`kind` for notification_channels) and `module`. Malformed scopes/entries
+ * warn and are skipped so one bad entry cannot break the rest of the role's
+ * extensions.
+ */
+function parseExtensionsConfig(raw: unknown, roleId: string): ExtensionConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainRecord(raw)) {
+    log.warn(`Role "${roleId}": "extensions" must be an object of scope lists — field ignored`);
+    return undefined;
+  }
+
+  const result: Record<string, unknown[]> = {};
+  for (const [scope, entriesRaw] of Object.entries(raw)) {
+    if (!(EXTENSION_SCOPES as readonly string[]).includes(scope)) {
+      log.warn(`Role "${roleId}": ignoring unknown extensions scope "${scope}"`);
+      continue;
+    }
+    if (!Array.isArray(entriesRaw)) {
+      log.warn(`Role "${roleId}": extensions.${scope} must be an array — scope ignored`);
+      continue;
+    }
+
+    const idField = scope === "notification_channels" ? "kind" : "name";
+    const valid: Record<string, unknown>[] = [];
+    for (let index = 0; index < entriesRaw.length; index++) {
+      const entry = entriesRaw[index];
+      const label = `extensions.${scope}[${index}]`;
+      if (!isPlainRecord(entry)) {
+        log.warn(`Role "${roleId}": ${label} must be an object — entry ignored`);
+        continue;
+      }
+      const idValue = entry[idField];
+      if (typeof idValue !== "string" || idValue.trim() === "") {
+        log.warn(`Role "${roleId}": ${label}.${idField} must be a non-empty string — entry ignored`);
+        continue;
+      }
+      if (typeof entry.module !== "string" || entry.module.trim() === "") {
+        log.warn(`Role "${roleId}": ${label}.module must be a non-empty string — entry ignored`);
+        continue;
+      }
+
+      const clean: Record<string, unknown> = { [idField]: idValue, module: entry.module };
+      if (entry.description !== undefined) {
+        if (typeof entry.description === "string") clean.description = entry.description;
+        else log.warn(`Role "${roleId}": ${label}.description must be a string — field ignored`);
+      }
+      if (scope === "recovery_patterns") {
+        if (typeof entry.category !== "string" || entry.category.trim() === "") {
+          log.warn(`Role "${roleId}": ${label}.category must be a non-empty string — entry ignored`);
+          continue;
+        }
+        clean.category = entry.category;
+      }
+      if (scope === "recovery_strategies" && entry.categories !== undefined) {
+        if (
+          Array.isArray(entry.categories) &&
+          entry.categories.every((category): category is string => typeof category === "string")
+        ) {
+          clean.categories = [...entry.categories];
+        } else {
+          log.warn(`Role "${roleId}": ${label}.categories must be an array of strings — field ignored`);
+        }
+      }
+      valid.push(clean);
+    }
+    if (valid.length > 0) {
+      result[scope] = valid;
+    }
+  }
+
+  return Object.keys(result).length > 0 ? (result as ExtensionConfig) : undefined;
+}
+
 // ── Single role loading ────────────────────────────────────────────────
 
 async function parseAndValidateYaml(
@@ -337,14 +449,14 @@ async function parseAndValidateYaml(
     return null;
   }
 
-  if (raw === null || raw === undefined || typeof raw !== "object") {
+  if (!isPlainRecord(raw)) {
     log.info(
       `Skipping "${roleId}": YAML does not contain an object`,
     );
     return null;
   }
 
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
 
   if (!obj.name || typeof obj.name !== "string" || obj.name.trim() === "") {
     log.info(
@@ -362,7 +474,16 @@ async function resolveRolePrompt(
   roleId: string,
 ): Promise<string | null> {
   if (typeof obj.prompt_file === "string" && obj.prompt_file.trim() !== "") {
-    const promptFilePath = pathResolve(dirname(yamlPath), obj.prompt_file);
+    let promptFilePath: string;
+    try {
+      promptFilePath = resolvePromptFilePath(dirname(yamlPath), obj.prompt_file);
+    } catch (err) {
+      log.info(
+        `Skipping "${roleId}": prompt_file "${obj.prompt_file}" must stay within the role directory`,
+        formatError(err),
+      );
+      return null;
+    }
     try {
       const content = await readFile(promptFilePath, "utf-8");
       return resolveEnvVars(content);
@@ -384,26 +505,6 @@ async function resolveRolePrompt(
   return null;
 }
 
-/** Validate a role/subagent skills field, warning about rejected entries. */
-function parseSkillNameField(
-  raw: unknown,
-  context: string,
-  field: "skills" | "opencode_skills",
-): string[] | undefined {
-  if (raw === undefined) return undefined;
-  const parsed = splitSkillNames(raw);
-  if (parsed.malformed) {
-    log.warn(`${context}: "${field}" must be an array of skill names — field ignored`);
-    return undefined;
-  }
-  if (parsed.rejected.length > 0) {
-    log.warn(`${context}: ignoring invalid ${field} entries`, {
-      rejected: parsed.rejected.map((value) => String(value)),
-    });
-  }
-  return parsed.names;
-}
-
 function buildRoleConfig(
   resolved: Record<string, unknown>,
   prompt: string,
@@ -411,16 +512,45 @@ function buildRoleConfig(
   graphConfig: GraphRoleConfig | undefined,
   memoryConfig: MemoryConfig | undefined,
   roleId: string,
+  roleDir: string,
 ): RoleConfig {
-  const skills = parseSkillNameField(resolved.skills, `Role "${roleId}"`, "skills");
-  const opencodeSkills = parseSkillNameField(resolved.opencode_skills, `Role "${roleId}"`, "opencode_skills");
-  const tools = parseToolsField(resolved.tools, `Role "${roleId}"`, message => log.warn(message));
+  const warn: FieldWarn = (message, details) => {
+    if (details === undefined) log.warn(message);
+    else log.warn(message, details);
+  };
+  const context = `Role "${roleId}"`;
+  const name = resolved.name as string;
+  const skills = parseSkillNameField(resolved.skills, context, "skills", warn);
+  const opencodeSkills = parseSkillNameField(resolved.opencode_skills, context, "opencode_skills", warn);
+  const tools = parseToolsField(resolved.tools, context, warn);
   const toolField = tools === undefined ? {} : { tools };
-  const temperature = parseSamplingParam(resolved.temperature, roleId, "temperature", 0, 2);
-  const topP = parseSamplingParam(resolved.top_p, roleId, "top_p", 0, 1);
+  const temperature = parseSamplingParam(resolved.temperature, `"${roleId}"`, "temperature", 0, 2, warn);
+  const topP = parseSamplingParam(resolved.top_p, `"${roleId}"`, "top_p", 0, 1, warn);
+  const notificationsConfig = parseNotificationsConfig(resolved.notifications, roleId);
+  const extensionsConfig = parseExtensionsConfig(resolved.extensions, roleId);
+  const description = parseDescriptionField(resolved.description, context, warn);
+  const permission = parsePermissionField(resolved.permission, context, warn);
+  const references = parseReferencesField(resolved.references, context, roleDir, warn);
+  const functions = parseFunctionNameArray(resolved.functions, context, "functions", warn);
+  const disableFunctions = parseFunctionNameArray(
+    resolved.disable_functions,
+    context,
+    "disable_functions",
+    warn,
+  );
+  const autoActivate = parseFunctionNameArray(
+    resolved.auto_activate,
+    context,
+    "auto_activate",
+    warn,
+  );
+  const exportsField = parseRoleIdArray(resolved.exports, context, "exports", warn);
+  const openRoles = parseRoleIdArray(resolved.open_roles, context, "open_roles", warn);
+  const hooks = parseHooksField(resolved.hooks, context, warn);
+  const copilot = parseCopilotField(resolved.copilot, context, warn);
   return {
-    name: resolved.name as string,
-    description: (resolved.description as string) ?? "",
+    name,
+    description,
     prompt,
     ...(typeof resolved.prompt_file === "string"
       ? { prompt_file: resolved.prompt_file }
@@ -440,49 +570,33 @@ function buildRoleConfig(
       : {}),
     ...(skills !== undefined ? { skills } : {}),
     ...(opencodeSkills !== undefined ? { opencode_skills: opencodeSkills } : {}),
-    ...(resolved.permission != null && typeof resolved.permission === "object"
-      ? { permission: resolved.permission as RoleConfig["permission"] }
-      : {}),
+    ...(permission !== undefined ? { permission } : {}),
     ...toolField,
-    ...roleToolPreloadField(resolved.tool_preload, resolved.name as string, message => log.warn(message)),
+    ...roleToolPreloadField(resolved.tool_preload, name, warn),
     ...(temperature !== undefined ? { temperature } : {}),
     ...(topP !== undefined ? { top_p: topP } : {}),
-    ...(Array.isArray(resolved.functions)
-      ? { functions: resolved.functions as string[] }
-      : {}),
-    ...(Array.isArray(resolved.disable_functions)
-      ? { disable_functions: resolved.disable_functions as string[] }
-      : {}),
-    ...(resolved.references != null && typeof resolved.references === "object"
-      ? { references: resolved.references as RoleConfig["references"] }
-      : {}),
+    ...(functions !== undefined ? { functions } : {}),
+    ...(disableFunctions !== undefined ? { disable_functions: disableFunctions } : {}),
+    ...(references !== undefined ? { references } : {}),
     ...(dispatchConfig ? { dispatch: dispatchConfig } : {}),
     ...(graphConfig ? { graph: graphConfig } : {}),
     ...(memoryConfig === undefined ? {} : { memory: memoryConfig }),
-    ...(Array.isArray(resolved.auto_activate)
-      ? { auto_activate: resolved.auto_activate as string[] }
-      : {}),
+    ...(autoActivate !== undefined ? { auto_activate: autoActivate } : {}),
     ...(typeof resolved.locked === "boolean"
       ? { locked: resolved.locked }
       : {}),
     ...(typeof resolved.open === "boolean"
       ? { open: resolved.open }
       : {}),
-    ...(Array.isArray(resolved.exports)
-      ? { exports: resolved.exports as string[] }
-      : {}),
-    ...(Array.isArray(resolved.open_roles)
-      ? { open_roles: resolved.open_roles as string[] }
-      : {}),
+    ...(exportsField !== undefined ? { exports: exportsField } : {}),
+    ...(openRoles !== undefined ? { open_roles: openRoles } : {}),
     ...(typeof resolved.version === "string"
       ? { version: resolved.version }
       : {}),
-    ...(resolved.hooks != null && typeof resolved.hooks === "object"
-      ? { hooks: resolved.hooks as RoleConfig["hooks"] }
-      : {}),
-    ...(resolved.copilot != null && typeof resolved.copilot === "object"
-      ? { copilot: resolved.copilot as RoleConfig["copilot"] }
-      : {}),
+    ...(hooks !== undefined ? { hooks } : {}),
+    ...(copilot !== undefined ? { copilot } : {}),
+    ...(notificationsConfig ? { notifications: notificationsConfig } : {}),
+    ...(extensionsConfig ? { extensions: extensionsConfig } : {}),
   };
 }
 
@@ -496,7 +610,16 @@ async function loadOneRole(
   const prompt = await resolveRolePrompt(obj, yamlPath, roleId);
   if (prompt === null) return null;
 
-  const resolved = resolveEnvVarsDeep(obj) as Record<string, unknown>;
+  let resolved: Record<string, unknown>;
+  try {
+    resolved = resolveEnvVarsDeep(obj) as Record<string, unknown>;
+  } catch (err) {
+    log.warn(
+      `Skipping "${roleId}": invalid configuration structure`,
+      formatError(err),
+    );
+    return null;
+  }
 
   let memoryConfig: MemoryConfig | undefined;
   try {
@@ -506,16 +629,9 @@ async function loadOneRole(
     return null;
   }
 
-  const dispatchConfig = parseDispatchConfig(
-    resolved.dispatch as Record<string, unknown> | null | undefined,
-    roleId,
-    obj.dispatch as Record<string, unknown> | null | undefined,
-  );
+  const dispatchConfig = parseDispatchConfig(resolved.dispatch, roleId, obj.dispatch);
 
-  const graphConfig = parseGraphConfig(
-    resolved.graph as Record<string, unknown> | null | undefined,
-    roleId,
-  );
+  const graphConfig = parseGraphConfig(resolved.graph, roleId);
 
   const validSubagents = await parseInlineSubagents(
     resolved.subagents,
@@ -531,12 +647,25 @@ async function loadOneRole(
     mergedMap.set(subagentIdSlug(sa.name), sa);
   }
   for (const sa of fileBasedSubagents) {
-    if (!mergedMap.has(subagentIdSlug(sa.name))) {
-      mergedMap.set(subagentIdSlug(sa.name), sa);
+    const slug = subagentIdSlug(sa.name);
+    if (mergedMap.has(slug)) {
+      log.info(
+        `Ignoring file-based subagent "${sa.name}" in "${roleId}": shadowed by a definition with the same ID`,
+      );
+      continue;
     }
+    mergedMap.set(slug, sa);
   }
 
-  const config = buildRoleConfig(resolved, prompt, dispatchConfig, graphConfig, memoryConfig, roleId);
+  const config = buildRoleConfig(
+    resolved,
+    prompt,
+    dispatchConfig,
+    graphConfig,
+    memoryConfig,
+    roleId,
+    roleDir,
+  );
 
   const mergedSubagents = mergedMap.size > 0 ? Array.from(mergedMap.values()) : undefined;
   if (mergedSubagents) {

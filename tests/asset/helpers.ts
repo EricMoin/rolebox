@@ -1,22 +1,9 @@
 /**
  * Shared fixtures for the tests/asset suite.
+ *
+ * `makeToolContext` now lives in tests/helpers/tool-context.ts because graph,
+ * dispatch, core and platform/asset tests all use it too; this re-export keeps
+ * the existing `./helpers.ts` imports working until callers migrate.
  */
 
-import type { CanonicalToolContext } from "../../src/platform/types.ts";
-
-/** Supply an owning role id when exercising private subagent assets. */
-export function makeToolContext(
-  overrides: Partial<CanonicalToolContext> = {},
-): CanonicalToolContext {
-  return {
-    sessionID: "test-session",
-    messageID: "test-message",
-    agent: "",
-    directory: process.cwd(),
-    worktree: process.cwd(),
-    abort: new AbortController().signal,
-    metadata: () => {},
-    ask: async () => {},
-    ...overrides,
-  };
-}
+export { makeToolContext } from "../helpers/tool-context.ts";

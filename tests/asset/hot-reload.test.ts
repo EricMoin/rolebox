@@ -82,14 +82,15 @@ describe("hot-reload", () => {
   });
 
   describe("disabled mode", () => {
-    const OLD_ENV = process.env;
+    const originalHotReload = process.env.ROLEBOX_HOT_RELOAD;
 
     beforeEach(() => {
-      process.env = { ...OLD_ENV };
+      delete process.env.ROLEBOX_HOT_RELOAD;
     });
 
     afterEach(() => {
-      process.env = OLD_ENV;
+      if (originalHotReload === undefined) delete process.env.ROLEBOX_HOT_RELOAD;
+      else process.env.ROLEBOX_HOT_RELOAD = originalHotReload;
     });
 
     it("reports disabled status when env var is false even if the service reloaded", async () => {

@@ -9,8 +9,9 @@ export interface FunctionCall {
 /**
  * Parse `|fn|` function activation syntax from user messages.
  *
- * Matches `|fn|` patterns at the start of any line (multiline).
- * Mid-line `|fn|` is NOT activation and is left untouched.
+ * Parses the first activation block that starts a line (multiline); mid-line
+ * `|fn|` is NOT activation and is left untouched. Later activation blocks in
+ * the same message are not parsed by this function.
  *
  * Supports parameterized activation:
  *   - Positional: |review:security,strict|  → mapped to param order in frontmatter
@@ -25,7 +26,8 @@ export function parseFunctionActivation(text: string): {
   // Matches consecutive |fn| or |fn:args| or |fn key=val| patterns at the start of any line.
   // The inner content between pipes can contain: letters, digits, hyphens, colons,
   // equals, commas, spaces (for key=val pairs), underscores, dots, slashes.
-  // Multiline flag allows matching at the start of any line, not just start of text.
+  // Multiline flag allows matching at the start of any line, not just start of
+  // text; `match` returns the first such block only.
   const fullPattern =
     /^\|[a-z][a-z0-9-]*(?:[: ][^|]*)?\|(?:\|?[a-z][a-z0-9-]*(?:[: ][^|]*)?\|)*/m;
   const match = text.match(fullPattern);

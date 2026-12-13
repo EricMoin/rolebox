@@ -149,7 +149,7 @@ function renderStateMachine(functions: FunctionEntry[]): string {
     const roleLabel = entry.roleId;
     sections.push(`### ${fnName} (${roleLabel})`);
 
-    for (const t of entry.fn.transitions!) {
+    for (const t of entry.fn.transitions ?? []) {
       const condition = formatCondition(t.when);
 
       if (t.activate && t.activate.length > 0) {

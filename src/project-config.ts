@@ -11,10 +11,9 @@
  * @module
  */
 
-import path from "node:path";
-import { existsSync, readFileSync } from "node:fs";
 import type { ResolvedRole } from "./types.ts";
 import { createSubLogger } from "./logger.ts";
+import { isConfigRecord, projectConfigPath, readConfigFile } from "./loader/config-file.ts";
 
 const log = createSubLogger("project-config");
 
@@ -41,28 +40,27 @@ export interface ProjectConfig {
  */
 export function loadProjectConfig(workspaceDir: string): ProjectConfig | null {
   try {
-    const configPath = path.join(workspaceDir, ".rolebox", "config.json");
+    const configPath = projectConfigPath(workspaceDir);
+    const document = readConfigFile(configPath, "json");
 
-    if (!existsSync(configPath)) {
+    if (document.kind === "absent") return null;
+    if (document.kind === "invalid") {
+      log.warn("Failed to load project config", { error: String(document.error) });
       return null;
     }
-
-    const raw = readFileSync(configPath, "utf-8");
-    const parsed: unknown = JSON.parse(raw);
-
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    if (!isConfigRecord(document.value)) {
       log.warn("Project config must be a JSON object, ignoring");
       return null;
     }
 
-    const obj = parsed as Record<string, unknown>;
+    const defaultRole = document.value.defaultRole;
 
-    if (obj.defaultRole !== undefined && typeof obj.defaultRole !== "string") {
+    if (defaultRole !== undefined && typeof defaultRole !== "string") {
       log.warn("Project config 'defaultRole' must be a string, ignoring");
       return null;
     }
 
-    return { defaultRole: obj.defaultRole as string | undefined };
+    return { defaultRole: typeof defaultRole === "string" ? defaultRole : undefined };
   } catch (err) {
     log.warn("Failed to load project config", { error: String(err) });
     return null;

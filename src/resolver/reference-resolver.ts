@@ -1,12 +1,13 @@
-import { resolve as pathResolve, relative, basename, extname } from "node:path";
+import { realpath } from "node:fs/promises";
+import { resolve as pathResolve, relative, basename, extname, isAbsolute, sep } from "node:path";
 import fg from "fast-glob";
-import yaml from "js-yaml";
 import type { ReferenceEntry, ResolvedReference } from "../types.ts";
 import type { ReferenceScope } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
 import { toPosixPath } from "../utils/paths.ts";
 import { resolveWithinRoot } from "../utils/workspace-path.ts";
+import { parseFrontmatter } from "./frontmatter.ts";
 
 const log = createSubLogger("reference-resolver");
 
@@ -51,27 +52,40 @@ async function extractFrontmatterDescription(
 ): Promise<string | undefined> {
   try {
     const content = await readTextFile(filePath);
-    const trimmed = content.trimStart();
-
-    if (!trimmed.startsWith("---")) return undefined;
-
-    const endIdx = trimmed.indexOf("\n---", 3);
-    if (endIdx === -1) return undefined;
-
-    const yamlStr = trimmed.slice(4, endIdx);
-    const parsed = yaml.load(yamlStr);
-
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const meta = parsed as Record<string, unknown>;
-      if (typeof meta.description === "string") {
-        return meta.description;
-      }
+    const { metadata, error } = parseFrontmatter(content);
+    if (error !== undefined) {
+      log.debug("Failed to parse file frontmatter", { path: filePath, error });
+      return undefined;
+    }
+    if (typeof metadata.description === "string") {
+      return metadata.description;
     }
   } catch (err) {
-    // File unreadable or invalid frontmatter — skip
+    // File unreadable — skip
     log.debug("Failed to read file", { path: filePath, error: formatError(err) });
   }
   return undefined;
+}
+
+/**
+ * Verify a resolved file's real path stays inside the declaring root real
+ * path. Returns the original (lexical) candidate on success so display paths
+ * keep their caller-visible spelling.
+ */
+async function containedRealPath(rootDir: string, candidate: string): Promise<string | null> {
+  try {
+    const [rootReal, candidateReal] = await Promise.all([
+      realpath(pathResolve(rootDir)),
+      realpath(candidate),
+    ]);
+    const rel = relative(rootReal, candidateReal);
+    if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -95,9 +109,13 @@ export async function discoverReferences(
     return [];
   }
 
-  // Batch-read all discovered files with Promise.all using the cache
-  const resolved = await Promise.all(
+  // Batch-read all discovered files with Promise.all.
+  const resolved = (await Promise.all(
     matches.map(async (filePath) => {
+      if ((await containedRealPath(baseDir, filePath)) === null) {
+        log.warn("Skipping reference outside the declaring directory", { path: filePath });
+        return null;
+      }
       const relativePath = toPosixPath(relative(baseDir, filePath));
       const name = deriveNameFromPath(relativePath);
       const frontmatterDesc = await extractFrontmatterDescription(filePath);
@@ -110,7 +128,7 @@ export async function discoverReferences(
         relativePath,
       };
     }),
-  );
+  )).filter((reference): reference is ResolvedReference => reference !== null);
 
   // Sort for deterministic output
   resolved.sort((a, b) => a.name.localeCompare(b.name));
@@ -165,6 +183,12 @@ export async function resolveExplicitReferences(
       }
     } catch (err) {
       log.debug("Failed to check file existence", { path: filePath, error: formatError(err) });
+      continue;
+    }
+    if ((await containedRealPath(baseDir, filePath)) === null) {
+      log.warn(`Skipping reference "${key}": path escapes the declaring directory through a symlink`, {
+        path: entry.path,
+      });
       continue;
     }
 

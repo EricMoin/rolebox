@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, rmSync, mkdtempSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { discoverRoles, __setLoggerForTest } from "../../src/loader/role-loader.js";
 import { functionSessionState } from "../../src/function/session-state.js";
+import { createSubLogger } from "../../src/logger.ts";
 
 // ---------------------------------------------------------------------------
 // Mock logger (same pattern as role-loader.test.ts)
@@ -22,6 +23,10 @@ __setLoggerForTest({
   getSubLogger: () => ({}),
   attachTransport: () => {},
 } as any);
+
+afterAll(() => {
+  __setLoggerForTest(createSubLogger("role-loader"));
+});
 
 // ---------------------------------------------------------------------------
 // Test helpers

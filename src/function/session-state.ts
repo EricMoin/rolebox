@@ -55,13 +55,29 @@ export class FunctionSessionState {
   deactivate(sessionID: string, functionName: string): void {
     const lockedSet = this.locked.get(sessionID);
     if (lockedSet?.has(functionName)) return;
-    this.sessions.get(sessionID)?.delete(functionName);
+    if (!this.sessions.get(sessionID)?.delete(functionName)) return;
+    // A deactivated function's call arguments must not survive into a later
+    // activation that carries no arguments of its own.
+    const argsMap = this.callArgs.get(sessionID);
+    if (argsMap?.delete(functionName) && argsMap.size === 0) {
+      this.callArgs.delete(sessionID);
+    }
   }
 
   clear(sessionID: string): void {
     this.sessions.delete(sessionID);
     this.callArgs.delete(sessionID);
     this.locked.delete(sessionID);
+  }
+
+  /**
+   * Clear every session in place so callers holding the shared singleton keep
+   * a live reference (no split-brain copies after a reset).
+   */
+  resetAll(): void {
+    this.sessions.clear();
+    this.callArgs.clear();
+    this.locked.clear();
   }
 }
 

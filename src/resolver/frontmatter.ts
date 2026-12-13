@@ -277,45 +277,53 @@ function describeFrontmatterError(error: unknown): string {
  * run {@link validateSkillMetadata} or {@link validateFunctionMetadata}
  * before using typed metadata fields.
  */
+const DELIMITER_LINE_RE = /^---[ \t]*$/;
+
 export function parseFrontmatter(content: string): FrontmatterParseResult {
   // Normalize Windows CRLF line endings to LF. git's `core.autocrlf` on
   // Windows checks out .md files with CRLF, which would otherwise break the
-  // literal `\n---` frontmatter-delimiter match and leave stray `\r` chars
-  // at the start of the extracted body (`body.startsWith("\n")` would not
-  // strip the leading blank line because the body begins with `\r`).
+  // delimiter-line matching and leave stray `\r` chars in the body.
   content = content.replace(/\r\n/g, "\n");
 
   const trimmed = content.trimStart();
-
-  if (!trimmed.startsWith("---")) {
+  const firstNewline = trimmed.indexOf("\n");
+  const openingLine = firstNewline === -1 ? trimmed : trimmed.slice(0, firstNewline);
+  if (!DELIMITER_LINE_RE.test(openingLine)) {
+    return { metadata: {}, body: content };
+  }
+  if (firstNewline === -1) {
     return { metadata: {}, body: content };
   }
 
-  const endIdx = trimmed.indexOf("\n---", 3);
-  if (endIdx === -1) {
-    return { metadata: {}, body: content };
+  let lineStart = firstNewline + 1;
+  while (lineStart <= trimmed.length) {
+    const nextNewline = trimmed.indexOf("\n", lineStart);
+    const lineEnd = nextNewline === -1 ? trimmed.length : nextNewline;
+    const line = trimmed.slice(lineStart, lineEnd);
+    if (DELIMITER_LINE_RE.test(line)) {
+      const yamlStr = trimmed.slice(firstNewline + 1, lineStart);
+      const bodyStart = nextNewline === -1 ? trimmed.length : nextNewline + 1;
+      const body = trimmed.slice(bodyStart);
+      try {
+        const parsed = yaml.load(yamlStr);
+        if (isPlainRecord(parsed)) {
+          return { metadata: parsed, body };
+        }
+        if (parsed === undefined || parsed === null) {
+          return { metadata: {}, body };
+        }
+        return {
+          metadata: {},
+          body,
+          error: "invalid YAML frontmatter: frontmatter must be a mapping",
+        };
+      } catch (error) {
+        return { metadata: {}, body, error: describeFrontmatterError(error) };
+      }
+    }
+    if (nextNewline === -1) break;
+    lineStart = nextNewline + 1;
   }
 
-  const yamlStr = trimmed.slice(4, endIdx);
-  let body = trimmed.slice(endIdx + 4);
-  if (body.startsWith("\n")) {
-    body = body.slice(1);
-  }
-
-  try {
-    const parsed = yaml.load(yamlStr);
-    if (isPlainRecord(parsed)) {
-      return { metadata: parsed, body };
-    }
-    if (parsed === undefined || parsed === null) {
-      return { metadata: {}, body };
-    }
-    return {
-      metadata: {},
-      body,
-      error: "invalid YAML frontmatter: frontmatter must be a mapping",
-    };
-  } catch (error) {
-    return { metadata: {}, body: content, error: describeFrontmatterError(error) };
-  }
+  return { metadata: {}, body: content };
 }

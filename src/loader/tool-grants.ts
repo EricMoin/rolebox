@@ -1,23 +1,12 @@
 /** Shared per-role grant decision for the browse and computer tool families. */
 
-import type { ResolvedRole, ResolvedSubAgent } from "../types.ts";
+import type { ResolvedRole } from "../types.ts";
 import { roleToolGranted, roleToolGrantHint } from "../utils/tool-grant.ts";
+import { findRoleAgent } from "../resolver/role-visibility.ts";
 
 export type ToolGrantDecision =
   | { readonly granted: true }
   | { readonly granted: false; readonly reason: string };
-
-function findRole(
-  roles: readonly (ResolvedRole | ResolvedSubAgent)[],
-  id: string,
-): ResolvedRole | ResolvedSubAgent | undefined {
-  for (const role of roles) {
-    if (role.id === id) return role;
-    const child = findRole(role.subagents, id);
-    if (child) return child;
-  }
-  return undefined;
-}
 
 /** A base agent is allowed; a named role must resolve to its current config. */
 export function decideFamilyToolGrant(input: {
@@ -28,7 +17,7 @@ export function decideFamilyToolGrant(input: {
 }): ToolGrantDecision {
   const { familyLabel, toolName, roleId, roles } = input;
   if (roleId === null || roleId === undefined || roleId.length === 0) return { granted: true };
-  const role = findRole(roles, roleId);
+  const role = findRoleAgent(roles, roleId);
   if (role === undefined) {
     return {
       granted: false,

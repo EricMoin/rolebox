@@ -49,7 +49,7 @@
  *  I10. bootstrapRoles({ platformId }) threads the id to the harness catalog
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
 
 import {
   mkdtempSync,
@@ -710,6 +710,11 @@ describe("initModelResolver platform-aware catalogs", () => {
 
 import { discoverRoles, __setLoggerForTest as setRoleLoaderLogger } from "../../src/loader/role-loader.js";
 import { bootstrapRoles } from "../../src/resolver/bootstrap.js";
+
+afterAll(() => {
+  __setLoggerForTest(createSubLogger("model-resolver") as any);
+  setRoleLoaderLogger(createSubLogger("role-loader"));
+});
 
 // ── Integration helpers ─────────────────────────────────────────────────
 

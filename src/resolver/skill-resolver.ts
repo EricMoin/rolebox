@@ -1,4 +1,5 @@
-import { dirname, join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { dirname, join, relative, isAbsolute, sep } from "node:path";
 import fg from "fast-glob";
 import type { ResolvedReference, ResolvedSkill, SkillMetadata } from "../types.ts";
 import { SkillScope, ReferenceScope } from "../constants.ts";
@@ -8,12 +9,14 @@ import { createSubLogger, formatError } from "../logger.ts";
 import { parseFrontmatter, validateSkillMetadata } from "./frontmatter.ts";
 import { isValidSkillName } from "../utils/skill-name.ts";
 import { readTextFile, fileExists } from "../utils/fs.ts";
+import { isManagedBuiltinSkillFile } from "../sync/builtin-skills.ts";
 
 const log = createSubLogger("skill-resolver");
 
 interface Candidate {
   scope: ResolvedSkill["scope"];
   pattern: string;
+  root: string;
 }
 
 // Resolution priority:
@@ -28,19 +31,32 @@ function buildCandidates(
 ): Candidate[] {
   const roleSkillsDir = join(roleDir, "skills");
   return [
-    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name) },
-    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name) },
-    { scope: SkillScope.Global, pattern: skillDirPath(globalSkillsDir, name) },
-    { scope: SkillScope.Global, pattern: skillFilePath(globalSkillsDir, name) },
+    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name), root: roleDir },
+    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name), root: roleDir },
+    { scope: SkillScope.Global, pattern: skillDirPath(globalSkillsDir, name), root: globalSkillsDir },
+    { scope: SkillScope.Global, pattern: skillFilePath(globalSkillsDir, name), root: globalSkillsDir },
   ];
+}
+
+async function isContainedSkillFile(rootDir: string, filePath: string): Promise<boolean> {
+  try {
+    const [rootReal, fileReal] = await Promise.all([
+      realpath(rootDir),
+      realpath(filePath),
+    ]);
+    const rel = relative(rootReal, fileReal);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Resolve skill names to their file locations using fast-glob.
  *
  * For each skill name the four candidate locations are checked in priority
- * order.  The first existing file wins.  Skills that cannot be found in any
- * location are silently skipped (no error is thrown).
+ * order. The first existing file wins. Skills that cannot be found in any
+ * location are logged at info and skipped (no error is thrown).
  */
 export async function resolveSkills(
   skillNames: string[],
@@ -51,11 +67,14 @@ export async function resolveSkills(
 
   // Collect all candidate patterns across all skill names for a single batch glob call
   const candidateTasks: { name: string; candidates: Candidate[] }[] = [];
+  const seenNames = new Set<string>();
   for (const name of skillNames) {
+    if (seenNames.has(name)) continue;
     if (!isValidSkillName(name)) {
       log.warn("Skipping invalid skill name", { name });
       continue;
     }
+    seenNames.add(name);
     candidateTasks.push({ name, candidates: buildCandidates(name, roleDir, globalSkillsDir) });
   }
   if (candidateTasks.length === 0) return [];
@@ -68,7 +87,13 @@ export async function resolveSkills(
   // comes back forward-slash and agrees with the existing comparison. On
   // POSIX toPosixPath is a no-op, so behavior is unchanged there.
   const allPatterns = candidateTasks.flatMap(t => t.candidates.map(c => toPosixPath(c.pattern)));
-  const matchedPaths = await fg(allPatterns, { onlyFiles: true });
+  let matchedPaths: string[];
+  try {
+    matchedPaths = await fg(allPatterns, { onlyFiles: true });
+  } catch (err) {
+    log.warn("Skill discovery failed", { error: formatError(err) });
+    return [];
+  }
   const matchSet = new Set(matchedPaths);
 
   // First pass: determine winner for each skill (fast — no I/O, just Set lookups)
@@ -76,6 +101,7 @@ export async function resolveSkills(
     name: string;
     filePath: string;
     scope: ResolvedSkill["scope"];
+    root: string;
   }
   const winners: Winner[] = [];
   const notFoundNames: string[] = [];
@@ -91,7 +117,12 @@ export async function resolveSkills(
         // the glob-normalized pattern: consumers use filePath for actual
         // fs access and path joins (dirname, symlink targets, Pi's
         // resources_discover), which must agree with join-built paths.
-        winners.push({ name, filePath: toNativePath(pattern), scope: candidate.scope });
+        winners.push({
+          name,
+          filePath: toNativePath(pattern),
+          scope: candidate.scope,
+          root: candidate.root,
+        });
         found = true;
         break;
       }
@@ -103,7 +134,15 @@ export async function resolveSkills(
 
   // Second pass: read files and resolve references in parallel
   const resolved: ResolvedSkill[] = (await Promise.all(
-    winners.map(async ({ name, filePath, scope }): Promise<ResolvedSkill | null> => {
+    winners.map(async ({ name, filePath, scope, root }): Promise<ResolvedSkill | null> => {
+      const contained = await isContainedSkillFile(root, filePath);
+      const managedBuiltin = !contained
+        && scope === SkillScope.Global
+        && (await isManagedBuiltinSkillFile(name, globalSkillsDir, filePath));
+      if (!contained && !managedBuiltin) {
+        log.warn("Skipping skill file that resolves outside its skills directory", { name, filePath });
+        return null;
+      }
       let content: string;
       try {
         content = await readTextFile(filePath);
@@ -151,7 +190,6 @@ export async function resolveSkills(
       const candidatePaths = task.candidates.map(c => c.pattern);
       log.info(`Skill "${name}" not found. Searched:`, { candidates: candidatePaths });
     }
-
   }
   return resolved;
 }

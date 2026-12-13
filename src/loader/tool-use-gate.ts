@@ -9,14 +9,19 @@
  */
 
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { load as parseYaml } from "js-yaml";
 import { roleboxConfigPath } from "../platform/paths.ts";
+import {
+  isConfigRecord,
+  isMissingConfigPathError,
+  parseConfigSource,
+  projectConfigPath,
+  type ConfigDocument,
+  type ConfigFormat,
+} from "./config-file.ts";
 
-/** Workspace-relative path of the project config file. */
-export const PROJECT_CONFIG_RELATIVE_PATH = join(".rolebox", "config.json");
+export { PROJECT_CONFIG_RELATIVE_PATH } from "./config-file.ts";
 
-export type ToolGateConfigFormat = "yaml" | "json";
+export type ToolGateConfigFormat = ConfigFormat;
 
 export interface ToolGateSources {
   /** Explicit false vetoes enablement from any other source. */
@@ -37,11 +42,6 @@ export interface ResolvedToolGateInputs {
   readonly enabledBy: string[];
 }
 
-type ConfigDocument =
-  | { readonly kind: "absent" }
-  | { readonly kind: "invalid" }
-  | { readonly kind: "parsed"; readonly value: unknown };
-
 interface CachedDocument {
   readonly mtimeMs: number;
   readonly size: number;
@@ -60,8 +60,7 @@ function parseDocument(path: string, format: ToolGateConfigFormat): ConfigDocume
   try {
     stat = statSync(path);
   } catch (error) {
-    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
-    if (code === "ENOENT" || code === "ENOTDIR") {
+    if (isMissingConfigPathError(error)) {
       documentCache.delete(path);
       return { kind: "absent" };
     }
@@ -75,9 +74,8 @@ function parseDocument(path: string, format: ToolGateConfigFormat): ConfigDocume
 
   let document: ConfigDocument;
   try {
-    const source = readFileSync(path, "utf-8");
-    const value = format === "json" ? JSON.parse(source) : parseYaml(source);
-    document = { kind: "parsed", value };
+    const parsed = parseConfigSource(readFileSync(path, "utf-8"), format);
+    document = parsed.kind === "parsed" ? parsed : { kind: "invalid" };
   } catch {
     document = { kind: "invalid" };
   }
@@ -92,9 +90,9 @@ export function gateFlagOf(value: unknown): boolean | undefined {
 
 function configFlagOf(parsed: unknown, key: string): boolean | undefined {
   if (parsed === undefined) return undefined;
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (!isConfigRecord(parsed)) return false;
   if (!Object.hasOwn(parsed, key)) return undefined;
-  return gateFlagOf((parsed as Record<string, unknown>)[key]) ?? false;
+  return gateFlagOf(parsed[key]) ?? false;
 }
 
 export function readGateSetting(
@@ -116,20 +114,20 @@ export function resolveGateInputs(
   const host = gateFlagOf(sources.hostOverride);
   const globalConfigPath = sources.globalConfigPath ?? roleboxConfigPath();
   const workspaceDir = sources.workspaceDir ?? process.cwd();
-  const projectConfigPath = sources.projectConfigPath ?? join(workspaceDir, PROJECT_CONFIG_RELATIVE_PATH);
+  const projectConfigPathValue = sources.projectConfigPath ?? projectConfigPath(workspaceDir);
   const globalConfig = readGateSetting(globalConfigPath, key, "yaml");
-  const projectConfig = readGateSetting(projectConfigPath, key, "json");
+  const projectConfig = readGateSetting(projectConfigPathValue, key, "json");
   const settings = [
     { name: "the host plugin option", value: host },
     { name: globalConfigPath, value: globalConfig },
-    { name: projectConfigPath, value: projectConfig },
+    { name: projectConfigPathValue, value: projectConfig },
   ];
   return {
     host,
     globalConfig,
     projectConfig,
     globalConfigPath,
-    projectConfigPath,
+    projectConfigPath: projectConfigPathValue,
     disabledBy: settings.filter(setting => setting.value === false).map(setting => setting.name),
     enabledBy: settings.filter(setting => setting.value === true).map(setting => setting.name),
   };

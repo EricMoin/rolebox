@@ -4,7 +4,7 @@
  * Consumers continue importing via the top-level types.ts barrel.
  */
 
-import type { Condition, ObserveSpec, TransitionSpec } from "../types.graph.ts";
+import type { FunctionSpecFields } from "../types.graph.ts";
 import type { ReferenceEntry } from "../types.core.ts";
 
 /**
@@ -32,24 +32,9 @@ export interface SkillMetadata {
  * YAML frontmatter metadata parsed from function files.
  * Fields follow a simpler subset of the skill frontmatter schema.
  */
-export interface FunctionMetadata {
+export interface FunctionMetadata extends FunctionSpecFields {
   /** Function name */
   name?: string;
   /** Human-readable description */
   description?: string;
-  /** Parameter declarations: name → default value or description */
-  params?: Record<string, string>;
-  phase?: string;
-  priority?: number;
-  requires?: string[];
-  produces?: string;
-  consumes?: string;
-  gate?: Condition;
-  continue_until?: Condition;
-  requires_evidence?: string[];
-  observe?: ObserveSpec[];
-  transitions?: TransitionSpec[];
-  state_schema_version?: number;
-  continue_max?: number;
-  handlers?: string;
 }

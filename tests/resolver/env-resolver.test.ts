@@ -34,7 +34,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  process.env.HOME = ORIGINAL_HOME;
+  if (ORIGINAL_HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = ORIGINAL_HOME;
   process.env.PATH = ORIGINAL_PATH;
   delete process.env.TEST_VAR;
   delete process.env.ANOTHER_VAR;
@@ -179,5 +180,30 @@ describe("resolveEnvVarsDeep", () => {
     expect(result.x).toBe("{env:MISSING_VAR_DEEP}");
     expect(capturedWarnings.length).toBe(1);
     expect(JSON.stringify(capturedWarnings[0])).toContain("MISSING_VAR_DEEP");
+  });
+});
+
+describe("resolveEnvVarsDeep structural guards", () => {
+  it("rejects circular object and array aliases", () => {
+    const cyclicObject: Record<string, unknown> = { value: "{env:HOME}" };
+    cyclicObject.self = cyclicObject;
+    expect(() => resolveEnvVarsDeep(cyclicObject)).toThrow(/circular/i);
+
+    const cyclicArray: unknown[] = [];
+    cyclicArray.push(cyclicArray);
+    expect(() => resolveEnvVarsDeep(cyclicArray)).toThrow(/circular/i);
+  });
+
+  it("rejects excessively deep nesting", () => {
+    let nested: unknown = "leaf";
+    for (let i = 0; i < 70; i++) nested = { nested };
+    expect(() => resolveEnvVarsDeep(nested)).toThrow(/too deeply/i);
+  });
+
+  it("resolves shared acyclic aliases in both branches", () => {
+    const shared = { home: "{env:HOME}" };
+    const result = resolveEnvVarsDeep({ a: shared, b: shared }) as Record<string, { home: string }>;
+    expect(result.a.home).toBe(FIXED_HOME);
+    expect(result.b.home).toBe(FIXED_HOME);
   });
 });

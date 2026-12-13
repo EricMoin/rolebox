@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -244,5 +244,42 @@ describe("reference resolver hardening", () => {
   it("ignores malformed declaration shapes instead of throwing", async () => {
     await expect(resolveAllReferences(tmpDir, "role", "nope" as never)).resolves.toEqual([]);
     await expect(resolveAllReferences(tmpDir, "role", { bad: 42 } as never)).resolves.toEqual([]);
+  });
+});
+
+describe("reference resolver frontmatter and symlink hardening", () => {
+  it("uses strict delimiters and CRLF normalization for descriptions", async () => {
+    await writeRef("references/strict.md", "---\ndescription: Should Not Parse\n----\nbody");
+    await writeRef("references/crlf.md", "---\r\ndescription: Windows Description\r\n---\r\nbody");
+
+    const result = await discoverReferences(tmpDir, "role");
+    expect(result.find(ref => ref.name === "references/strict" || ref.name === "strict")?.description)
+      .toBe("Strict");
+    expect(result.find(ref => ref.name.endsWith("crlf"))?.description).toBe("Windows Description");
+  });
+
+  it("falls back to the derived description when reference frontmatter is malformed", async () => {
+    await writeRef("references/broken.md", "---\ndescription: [unterminated\n---\nbody");
+    const result = await discoverReferences(tmpDir, "role");
+    expect(result[0]?.description).toBe("Broken");
+  });
+
+  it.skipIf(process.platform === "win32")("skips discovered and explicit references that symlink outside the base directory", async () => {
+    const base = path.join(tmpDir, "base");
+    const refs = path.join(base, "references");
+    mkdirSync(refs, { recursive: true });
+    const outside = path.join(tmpDir, "outside.md");
+    await writeFile(outside, "---\ndescription: Outside\n---\nsecret", "utf-8");
+    symlinkSync(outside, path.join(refs, "evil.md"));
+
+    const discovered = await discoverReferences(base, "role");
+    expect(discovered).toEqual([]);
+
+    const explicit = await resolveExplicitReferences(
+      { evil: "references/evil.md" },
+      base,
+      "role",
+    );
+    expect(explicit).toEqual([]);
   });
 });

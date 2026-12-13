@@ -2,9 +2,94 @@ import type { ObserveSpec, ResolvedFunction } from "../types.ts";
 import { functionRuntime, type FnState } from "./runtime-state.ts";
 import { ArtifactStore } from "./artifact-store.ts";
 import { extractResultBlockNamed } from "./fence.ts";
-import { evaluateCondition } from "./conditions.ts";
+import { evaluateCondition, type CondEnv } from "./conditions.ts";
 import { wrapObserveCapability } from "../extensions/capabilities.ts";
 import { recordSignal } from "../signal/signal-ledger.ts";
+import { createSubLogger, formatError } from "../logger.ts";
+
+const log = createSubLogger("function:observe");
+
+/** JSON-like stringification for when_output checks that cannot throw. */
+function gateOutputString(value: unknown): string {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value ?? "") ?? "";
+  } catch {
+    return String(value ?? "");
+  }
+}
+
+/**
+ * Structural equality for when_args values. Compares own enumerable keys
+ * without relying on insertion order and never throws on BigInt/cycles.
+ */
+function gateValuesEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (depth > 32) return false;
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!gateValuesEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const recordA = a as Record<string, unknown>;
+  const recordB = b as Record<string, unknown>;
+  const keysA = Object.keys(recordA);
+  const keysB = Object.keys(recordB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.hasOwn(recordB, key)) return false;
+    if (!gateValuesEqual(recordA[key], recordB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
+function argMatches(args: Record<string, unknown>, key: string, expected: unknown): boolean {
+  return Object.hasOwn(args, key) && gateValuesEqual(args[key], expected);
+}
+
+/**
+ * Build the evaluation environment shared by every observer's `when` guard.
+ * Optional context (workspace directory, whether the user messaged this turn)
+ * falls back to conservative defaults when a host call site does not pass it.
+ */
+function conditionEnv(
+  sessionID: string,
+  fn: ResolvedFunction,
+  st: FnState,
+  artifacts: ArtifactStore,
+  workspaceDir?: string,
+  userMessagedThisTurn?: boolean,
+): CondEnv {
+  return {
+    sessionID,
+    fnName: fn.name,
+    state: st,
+    artifacts,
+    requiredEvidence: fn.requires_evidence ?? [],
+    userMessagedThisTurn: userMessagedThisTurn ?? false,
+    workspaceDir: workspaceDir ?? process.cwd(),
+  };
+}
+
+/** True when the spec has no `when` guard or its condition evaluates truthy. */
+function observeWhenPasses(
+  spec: ObserveSpec,
+  sessionID: string,
+  fn: ResolvedFunction,
+  st: FnState,
+  artifacts: ArtifactStore,
+  workspaceDir?: string,
+  userMessagedThisTurn?: boolean,
+): boolean {
+  if (!spec.when) return true;
+  return evaluateCondition(
+    spec.when,
+    conditionEnv(sessionID, fn, st, artifacts, workspaceDir, userMessagedThisTurn),
+  );
+}
 
 // Shared skeleton for the message/activate observers. Always marks the runtime
 // dirty, even when no spec matched.
@@ -32,6 +117,10 @@ export function runToolObserve(opts: {
   lastAssistantText: string | null;
   toolArgs?: unknown;
   toolOutput?: unknown;
+  /** Workspace root for conditions such as plan_incomplete. */
+  workspaceDir?: string;
+  /** Whether the user messaged this turn (user_approval condition). */
+  userMessagedThisTurn?: boolean;
 }): string[] {
   const injects: string[] = [];
   for (const fn of opts.activeFns) {
@@ -63,12 +152,19 @@ export function runToolObserve(opts: {
     for (const spec of fn.observe ?? []) {
       if (spec.on !== "tool_after") continue;
       if (spec.tool && spec.tool !== opts.tool) continue;
+      // when guard: skip the whole spec when the condition is false
+      if (!observeWhenPasses(
+        spec,
+        opts.sessionID,
+        fn,
+        st,
+        opts.artifacts,
+        opts.workspaceDir,
+        opts.userMessagedThisTurn,
+      )) continue;
       // when_output gate: skip spec if output doesn't meet conditions
       if (spec.when_output) {
-        const outputStr =
-          typeof opts.toolOutput === "string"
-            ? opts.toolOutput
-            : JSON.stringify(opts.toolOutput ?? "");
+        const outputStr = gateOutputString(opts.toolOutput);
         if (spec.when_output.contains && !outputStr.includes(spec.when_output.contains)) continue;
         if (spec.when_output.not_contains && outputStr.includes(spec.when_output.not_contains)) continue;
       }
@@ -79,13 +175,13 @@ export function runToolObserve(opts: {
           : {};
         if (spec.when_args.match) {
           const allMatch = Object.entries(spec.when_args.match).every(
-            ([key, val]) => JSON.stringify(args[key]) === JSON.stringify(val),
+            ([key, val]) => argMatches(args, key, val),
           );
           if (!allMatch) continue;
         }
         if (spec.when_args.not_match) {
           const anyMatch = Object.entries(spec.when_args.not_match).some(
-            ([key, val]) => JSON.stringify(args[key]) === JSON.stringify(val),
+            ([key, val]) => argMatches(args, key, val),
           );
           if (anyMatch) continue;
         }
@@ -108,7 +204,9 @@ export function runToolObserve(opts: {
       }
       if (spec.sync_todos && opts.tool === "todowrite") {
         const rendered = renderTodosFromArgs(opts.toolArgs);
-        if (rendered) st.kv["__todos"] = rendered;
+        // An empty todo list mirrors an empty state ("" rather than absent)
+        // so plan_todos_complete cannot fall back to a stale plan artifact.
+        if (rendered !== null) st.kv["__todos"] = rendered;
       }
       if (spec.inject) injects.push(spec.inject);
     }
@@ -124,7 +222,8 @@ export function runToolObserve(opts: {
 function renderTodosFromArgs(args: unknown): string | null {
   if (!args || typeof args !== "object") return null;
   const todos = (args as { todos?: unknown }).todos;
-  if (!Array.isArray(todos) || todos.length === 0) return null;
+  if (!Array.isArray(todos)) return null;
+  if (todos.length === 0) return "";
   return todos
     .map((t: { content?: string; status?: string }) => {
       const checked = t.status === "completed";
@@ -141,10 +240,27 @@ export function runTextCapture(opts: {
   activeFns: ResolvedFunction[];
   artifacts: ArtifactStore;
   assistantText: string;
+  /** Workspace root for conditions such as plan_incomplete. */
+  workspaceDir?: string;
+  /** Whether the user messaged this turn (user_approval condition). */
+  userMessagedThisTurn?: boolean;
 }): void {
   for (const fn of opts.activeFns) {
     for (const spec of fn.observe ?? []) {
       if (spec.on !== "tool_after" || !spec.capture_artifact) continue;
+      if (spec.when) {
+        const st = functionRuntime.get(opts.sessionID, fn.name);
+        if (!st) continue;
+        if (!observeWhenPasses(
+          spec,
+          opts.sessionID,
+          fn,
+          st,
+          opts.artifacts,
+          opts.workspaceDir,
+          opts.userMessagedThisTurn,
+        )) continue;
+      }
       const block = extractResultBlockNamed(opts.assistantText, spec.capture_artifact);
       if (block !== null) opts.artifacts.write(opts.sessionID, spec.capture_artifact, block);
     }
@@ -161,18 +277,15 @@ export function runMessageObserve(opts: {
   const injects: string[] = [];
   const artifacts = opts.artifacts ?? new ArtifactStore(opts.workspaceDir);
   forEachObserveSpec(opts.sessionID, opts.activeFns, "message", (fn, st, spec) => {
-    if (spec.when) {
-      const condResult = evaluateCondition(spec.when, {
-        sessionID: opts.sessionID,
-        fnName: fn.name,
-        state: st,
-        artifacts,
-        requiredEvidence: fn.requires_evidence ?? [],
-        userMessagedThisTurn: opts.userMessagedThisTurn ?? false,
-        workspaceDir: opts.workspaceDir,
-      });
-      if (!condResult) return;
-    }
+    if (!observeWhenPasses(
+      spec,
+      opts.sessionID,
+      fn,
+      st,
+      artifacts,
+      opts.workspaceDir,
+      opts.userMessagedThisTurn,
+    )) return;
     if (spec.set_evidence) st.evidenceObserved[spec.set_evidence] = true;
     if (spec.inject) injects.push(spec.inject);
   });
@@ -182,9 +295,24 @@ export function runMessageObserve(opts: {
 export function runActivateObserve(opts: {
   sessionID: string;
   activeFns: ResolvedFunction[];
+  artifacts?: ArtifactStore;
+  /** Workspace root for conditions such as plan_incomplete. */
+  workspaceDir?: string;
+  /** Whether the user messaged this turn (user_approval condition). */
+  userMessagedThisTurn?: boolean;
 }): string[] {
   const injects: string[] = [];
-  forEachObserveSpec(opts.sessionID, opts.activeFns, "activate", (_fn, _st, spec) => {
+  const artifacts = opts.artifacts ?? new ArtifactStore(opts.workspaceDir ?? process.cwd());
+  forEachObserveSpec(opts.sessionID, opts.activeFns, "activate", (fn, st, spec) => {
+    if (!observeWhenPasses(
+      spec,
+      opts.sessionID,
+      fn,
+      st,
+      artifacts,
+      opts.workspaceDir,
+      opts.userMessagedThisTurn,
+    )) return;
     if (spec.inject) injects.push(spec.inject);
   });
   return injects;
@@ -211,6 +339,9 @@ export function registerObserveHandler(
   capability: boolean = false,
 ): () => void {
   const previous = customObserveHandlers.get(eventName);
+  if (previous) {
+    log.warn(`Observe handler for "${eventName}" already registered — overwriting`);
+  }
   const entry = { handler, capability };
   customObserveHandlers.set(eventName, entry);
   let disposed = false;
@@ -253,8 +384,16 @@ export function runCustomObserve(opts: {
             opts.observeExtras,
           )
         : opts.ctx;
-      const result = entry.handler(ctx, spec);
-      injects.push(...result);
+      try {
+        const result = entry.handler(ctx, spec);
+        injects.push(...result);
+      } catch (err) {
+        log.warn("Custom observe handler threw", {
+          event: opts.eventName,
+          fn: fn.name,
+          error: formatError(err).message,
+        });
+      }
     }
   }
   functionRuntime.markDirty();

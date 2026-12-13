@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, rmSync, mkdtempSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { discoverRoles, validateRoleId, __setLoggerForTest } from "../../src/loader/role-loader.js";
+import { createSubLogger } from "../../src/logger.ts";
 
 const capturedLogs: unknown[][] = [];
 
@@ -30,6 +31,9 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
+});
+afterAll(() => {
+  __setLoggerForTest(createSubLogger("role-loader"));
 });
 
 async function writeRoleYaml(roleName: string, content: string): Promise<string> {
@@ -184,7 +188,7 @@ describe("open-role consumer declaration", () => {
     const config = roles.get("consumer-sloppy")!;
     expect(config.open_roles).toBeUndefined();
     expect("open_roles" in config).toBe(false);
-    expect(capturedLogs.length).toBe(0);
+    expect(capturedLogs.flat().map(String).join("\n")).toContain("open_roles");
   });
 });
 

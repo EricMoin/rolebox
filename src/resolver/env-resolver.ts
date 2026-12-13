@@ -3,7 +3,7 @@
  *
  * Replaces `{env:VARIABLE_NAME}` patterns in strings with the corresponding
  * environment variable value. If the variable is not set, the original pattern
- * is preserved and a warning is logged.
+ * is preserved and an info message is logged.
  */
 
 import { createSubLogger } from "../logger.ts";
@@ -46,28 +46,53 @@ export function resolveEnvVars(value: string): string {
  * @param obj - The value to resolve (string, object, array, or primitive).
  * @returns A deeply resolved copy of the input.
  */
+const MAX_DEEP_RESOLVE_DEPTH = 64;
+
 export function resolveEnvVarsDeep(obj: unknown): unknown {
-  if (typeof obj === 'string') {
-    return resolveEnvVars(obj);
-  }
-
-  if (Array.isArray(obj)) {
-    return obj.map((item) => resolveEnvVarsDeep(item));
-  }
-
-  if (obj !== null && typeof obj === 'object') {
-    // Only plain records are structural containers here. Non-plain YAML
-    // values (timestamps, !!binary byte arrays, class instances) must keep
-    // their identity so later field validators can reject them instead of
-    // seeing an emptied/rekeyed plain object.
-    const prototype = Object.getPrototypeOf(obj) as unknown;
-    if (prototype !== Object.prototype && prototype !== null) return obj;
-    const result: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj)) {
-      result[key] = resolveEnvVarsDeep(value);
+  const ancestors = new WeakSet<object>();
+  const walk = (value: unknown, depth: number): unknown => {
+    if (depth > MAX_DEEP_RESOLVE_DEPTH) {
+      throw new Error(
+        `Configuration is nested too deeply (limit ${MAX_DEEP_RESOLVE_DEPTH})`,
+      );
     }
-    return result;
-  }
+    if (typeof value === 'string') {
+      return resolveEnvVars(value);
+    }
 
-  return obj;
+    if (Array.isArray(value)) {
+      if (ancestors.has(value)) {
+        throw new Error('Configuration contains a circular YAML alias');
+      }
+      ancestors.add(value);
+      try {
+        return value.map((item) => walk(item, depth + 1));
+      } finally {
+        ancestors.delete(value);
+      }
+    }
+
+    if (value !== null && typeof value === 'object') {
+      // Only plain records are structural containers here. Non-plain YAML
+      // values (timestamps, !!binary byte arrays, class instances) must keep
+      // their identity so later field validators can reject them instead of
+      // seeing an emptied/rekeyed plain object.
+      const prototype = Object.getPrototypeOf(value) as unknown;
+      if (prototype !== Object.prototype && prototype !== null) return value;
+      if (ancestors.has(value)) {
+        throw new Error('Configuration contains a circular YAML alias');
+      }
+      ancestors.add(value);
+      try {
+        return Object.fromEntries(
+          Object.entries(value).map(([key, entry]) => [key, walk(entry, depth + 1)]),
+        );
+      } finally {
+        ancestors.delete(value);
+      }
+    }
+
+    return value;
+  };
+  return walk(obj, 0);
 }

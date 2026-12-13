@@ -1,14 +1,25 @@
-import { describe, it, expect } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, describe, it, expect } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ArtifactStore } from "../../src/function/artifact-store.ts";
-import { evaluateCondition, KNOWN_CONDITIONS } from "../../src/function/conditions.ts";
+import { evaluateCondition, KNOWN_CONDITIONS, registerCondition } from "../../src/function/conditions.ts";
 import type { CondEnv } from "../../src/function/conditions.ts";
 import type { FnState } from "../../src/function/runtime-state.ts";
 import { sessionSignalLedger } from "../../src/signal/session-signal-ledger.ts";
 
+const tempDirs: string[] = [];
+function makeTempDir(prefix = "cond-test-"): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
 function mockEnv(overrides: Partial<CondEnv> = {}): CondEnv {
+  const workspaceDir = makeTempDir();
   const base: CondEnv = {
     sessionID: "test-session",
     fnName: "test-fn",
@@ -24,10 +35,10 @@ function mockEnv(overrides: Partial<CondEnv> = {}): CondEnv {
       kv: {},
       schemaVersion: 1,
     } satisfies FnState,
-    artifacts: new ArtifactStore(mkdtempSync(join(tmpdir(), "cond-test-"))),
+    artifacts: new ArtifactStore(workspaceDir),
     requiredEvidence: [],
     userMessagedThisTurn: false,
-    workspaceDir: mkdtempSync(join(tmpdir(), "cond-test-")),
+    workspaceDir,
   };
   return { ...base, ...overrides };
 }
@@ -93,6 +104,14 @@ describe("evaluateCondition", () => {
         kv: { __todos: "" },
       },
     });
+    expect(evaluateCondition("plan_todos_complete", env)).toBe(true);
+  });
+
+  it("plan_todos_complete falls back to the plan artifact when kv.__todos is absent", () => {
+    const env = mockEnv();
+    env.artifacts.write(env.sessionID, "plan", "- [ ] pending");
+    expect(evaluateCondition("plan_todos_complete", env)).toBe(false);
+    env.artifacts.write(env.sessionID, "plan", "- [x] done");
     expect(evaluateCondition("plan_todos_complete", env)).toBe(true);
   });
 
@@ -223,6 +242,11 @@ describe("evaluateCondition", () => {
     expect(evaluateCondition("evidence_met", env)).toBe(true);
   });
 
+  it("evidence_met → true when requiredEvidence is empty", () => {
+    const env = mockEnv({ requiredEvidence: [] });
+    expect(evaluateCondition("evidence_met", env)).toBe(true);
+  });
+
   it("tool_observed → false when tool not observed", () => {
     const env = mockEnv({
       state: {
@@ -349,8 +373,8 @@ describe("signal_observed session-ledger fallback (no active functions)", () => 
     }
   });
 
-  it("FnState ledger takes precedence when both record the type", () => {
-    sessionSignalLedger.record(SID, "answer", { data: 42 });
+  it("consults both the FnState and session ledgers when both have entries", () => {
+    sessionSignalLedger.record(SID, "blocked", { reason: "waiting" });
     try {
       const env = mockEnv({
         sessionID: SID,
@@ -360,6 +384,7 @@ describe("signal_observed session-ledger fallback (no active functions)", () => 
         },
       });
       expect(evaluateCondition("signal_observed(answer)", env)).toBe(true);
+      expect(evaluateCondition("signal_observed(blocked)", env)).toBe(true);
     } finally {
       sessionSignalLedger.clearSession(SID);
     }
@@ -378,5 +403,100 @@ describe("KNOWN_CONDITIONS", () => {
     expect(KNOWN_CONDITIONS.has("turn_count")).toBe(true);
     expect(KNOWN_CONDITIONS.has("state_eq")).toBe(true);
     expect(KNOWN_CONDITIONS.has("plan_incomplete")).toBe(true);
+  });
+});
+
+
+describe("prototype-safe condition evaluation", () => {
+  it.each(["__proto__", "constructor", "toString", "hasOwnProperty", "__proto__()", "constructor()", "toString(x)"])(
+    "special key %s is unknown and returns false without throwing",
+    (name) => {
+      const env = mockEnv({ userMessagedThisTurn: true });
+      let result: unknown;
+      expect(() => {
+        result = evaluateCondition(name, env);
+      }).not.toThrow();
+      expect(result).toBe(false);
+    },
+  );
+
+  it("signal_observed only matches own keys of the observation record", () => {
+    const env = mockEnv({
+      sessionID: "proto-signal-session",
+      state: {
+        ...mockEnv().state,
+        kv: { __signals_observed: { answer: null } },
+      },
+    });
+    expect(evaluateCondition("signal_observed(__proto__)", env)).toBe(false);
+    expect(evaluateCondition("signal_observed(constructor)", env)).toBe(false);
+    expect(evaluateCondition("signal_observed(toString)", env)).toBe(false);
+    expect(evaluateCondition("signal_observed(hasOwnProperty)", env)).toBe(false);
+    expect(evaluateCondition("signal_observed(answer)", env)).toBe(true);
+  });
+
+  it("signal_observed matches an explicitly recorded own key even when it is a prototype name", () => {
+    const env = mockEnv({
+      sessionID: "proto-signal-own-session",
+      state: {
+        ...mockEnv().state,
+        kv: { __signals_observed: { constructor: null } },
+      },
+    });
+    expect(evaluateCondition("signal_observed(constructor)", env)).toBe(true);
+  });
+
+  it("coerces custom condition handler results to boolean", () => {
+    const env = mockEnv();
+    const dispose = registerCondition("truthy_custom", () => 1 as unknown as boolean);
+    try {
+      expect(evaluateCondition("truthy_custom", env)).toBe(true);
+      expect(typeof evaluateCondition("truthy_custom", env)).toBe("boolean");
+    } finally {
+      dispose();
+    }
+    expect(evaluateCondition("truthy_custom", env)).toBe(false);
+  });
+
+  it("supports registering and disposing a prototype-named condition safely", () => {
+    const env = mockEnv();
+    const dispose = registerCondition("__proto__", () => true);
+    try {
+      expect(evaluateCondition("__proto__", env)).toBe(true);
+    } finally {
+      dispose();
+    }
+    expect(evaluateCondition("__proto__", env)).toBe(false);
+    expect(KNOWN_CONDITIONS.has("__proto__")).toBe(false);
+  });
+});
+
+describe("plan_incomplete path containment", () => {
+  it("ignores traversal arguments and symlinked plans outside the workspace", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "cond-plan-ws-"));
+    const outside = mkdtempSync(join(tmpdir(), "cond-plan-out-"));
+    try {
+      const plans = join(workspace, ".rolebox", "plans");
+      mkdirSync(plans, { recursive: true });
+      writeFileSync(join(outside, "secret.md"), "- [ ] hidden", "utf-8");
+      writeFileSync(join(plans, "real.md"), "- [x] done", "utf-8");
+      if (process.platform !== "win32") {
+        symlinkSync(join(outside, "secret.md"), join(plans, "linked.md"));
+      }
+      const env = mockEnv({ workspaceDir: workspace });
+      expect(evaluateCondition("plan_incomplete(real)", env)).toBe(false);
+      expect(evaluateCondition("plan_incomplete(../secret)", env)).toBe(false);
+      if (process.platform !== "win32") {
+        expect(evaluateCondition("plan_incomplete(linked)", env)).toBe(false);
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("does not treat a missing state key as equal to undefined", () => {
+    const env = mockEnv({ state: { ...mockEnv().state, kv: {} } });
+    expect(evaluateCondition("state_eq(missing=undefined)", env)).toBe(false);
   });
 });

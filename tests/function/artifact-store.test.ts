@@ -16,6 +16,16 @@ describe("ArtifactStore", () => {
     }
   });
 
+  it("read returns null when no artifact exists", () => {
+    const dir = mkdtempSync(join(tmpdir(), "artifact-test-"));
+    try {
+      const store = new ArtifactStore(dir);
+      expect(store.read("session1", "plan")).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("append extends content", () => {
     const dir = mkdtempSync(join(tmpdir(), "artifact-test-"));
     try {
