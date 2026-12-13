@@ -6,13 +6,65 @@ import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
-import { prepareLspDocument, lspToolError, errorDetail, extractLanguageId } from "./utils.ts";
-import { pathFromFileUri, writeTextEdits, type WorkspaceTextEdit } from "./edits.ts";
-import { normalizeDocumentUri } from "../uri.ts";
-import type { CodeAction, TextEdit } from "../types.ts";
+import {
+  prepareLspDocument,
+  lspToolError,
+  errorDetail,
+  capabilityNotSupported,
+} from "./utils.ts";
+import {
+  collectApplicableWorkspaceTextEdits,
+  resyncDocumentsAfterEdit,
+  synchronizedEditBaseline,
+  writeTextEdits,
+  NO_FILES_WRITTEN,
+  type WorkspaceTextEdit,
+} from "./edits.ts";
+import type { CodeAction, Command, Diagnostic } from "../types.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Normalize an LSP code-action response item. The protocol allows both a
+ * literal CodeAction and a shorthand Command; commands are wrapped so the
+ * execute path always sees an object command instead of reading `.command`
+ * off a string.
+ */
+function normalizeActionItem(value: unknown): CodeAction | null {
+  if (!isRecord(value) || typeof value.title !== "string") return null;
+  if (typeof value.command === "string") {
+    return {
+      title: value.title,
+      command: {
+        title: value.title,
+        command: value.command,
+        ...(Array.isArray(value.arguments) ? { arguments: value.arguments } : {}),
+      },
+    };
+  }
+  const action: CodeAction = { title: value.title };
+  if (typeof value.kind === "string") action.kind = value.kind;
+  if (typeof value.isPreferred === "boolean") action.isPreferred = value.isPreferred;
+  if (Array.isArray(value.diagnostics)) action.diagnostics = value.diagnostics as Diagnostic[];
+  if (isRecord(value.edit)) action.edit = value.edit as unknown as CodeAction["edit"];
+  if (isRecord(value.command) && typeof value.command.command === "string") {
+    const command: Command = {
+      title: typeof value.command.title === "string" ? value.command.title : value.title,
+      command: value.command.command,
+      ...(Array.isArray(value.command.arguments) ? { arguments: value.command.arguments } : {}),
+    };
+    action.command = command;
+  }
+  return action;
+}
+
+function normalizeActionResponse(result: unknown): CodeAction[] {
+  if (!Array.isArray(result)) return [];
+  return result
+    .map(normalizeActionItem)
+    .filter((action): action is CodeAction => action !== null);
 }
 
 /** Collect the file edits of a WorkspaceEdit, with authoritative baselines. */
@@ -21,55 +73,20 @@ function collectWorkspaceEdits(
   root: string,
   docManager: LspDocumentManager,
 ): WorkspaceTextEdit[] {
-  const byPath = new Map<string, { edits: TextEdit[]; baseline: string }>();
-  const add = (uri: unknown, edits: unknown): void => {
-    if (typeof uri !== "string" || !Array.isArray(edits)) {
-      throw new Error("Malformed WorkspaceEdit: text edit target must be a URI and an edits array");
-    }
-    const filePath = pathFromFileUri(root, uri);
-    const baseline = docManager.getContent(normalizeDocumentUri(uri));
-    if (baseline === undefined) {
-      throw new Error(
-        `Refusing workspace edit for unsynchronized document ${uri}: no snapshot was synchronized with ` +
-        "the language server, so the edit cannot be verified against the content it was computed from. " +
-        "No files were written.",
-      );
-    }
-    const existing = byPath.get(filePath);
-    if (existing) {
-      existing.edits.push(...(edits as TextEdit[]));
-    } else {
-      byPath.set(filePath, { edits: [...(edits as TextEdit[])], baseline });
-    }
-  };
-
   const edit = action.edit;
   if (!edit) return [];
-  // LSP: mere presence of documentChanges makes it authoritative; changes is
-  // never merged in (and a malformed shape is refused, not ignored).
-  if ("documentChanges" in edit) {
-    if (!Array.isArray(edit.documentChanges)) {
-      throw new Error("Malformed WorkspaceEdit: documentChanges must be an array");
+  const collected = collectApplicableWorkspaceTextEdits(edit, root, docManager);
+  return collected.targets.map(target => {
+    const baseline = synchronizedEditBaseline(target.uri, docManager);
+    if (baseline === undefined) {
+      throw new Error(
+        `Refusing workspace edit for unsynchronized document ${target.uri}: no snapshot was synchronized with ` +
+        "the language server, so the edit cannot be verified against the content it was computed from. " +
+        NO_FILES_WRITTEN,
+      );
     }
-    for (const change of edit.documentChanges) {
-      if (!isRecord(change)) throw new Error("Malformed WorkspaceEdit: documentChanges entry must be an object");
-      if (change.kind === "create" || change.kind === "rename" || change.kind === "delete") {
-        // File resource operations remain unsupported; only text edits apply.
-        continue;
-      }
-      if (!isRecord(change.textDocument)) {
-        throw new Error("Malformed WorkspaceEdit: documentChanges entry is not a textDocument edit or file operation");
-      }
-      add(change.textDocument.uri, change.edits);
-    }
-  } else if (edit.changes) {
-    for (const [uri, edits] of Object.entries(edit.changes)) add(uri, edits);
-  }
-  return [...byPath.entries()].map(([filePath, value]) => ({
-    filePath,
-    edits: value.edits,
-    baseline: value.baseline,
-  }));
+    return { filePath: target.filePath, edits: target.edits, baseline };
+  });
 }
 
 interface LspPositionInput {
@@ -89,10 +106,9 @@ async function requestCodeActions(
   clientManager: LspClientManager,
   doc: PreparedActionDocument,
   input: LspPositionInput,
-  diagnostics: readonly { range: unknown; severity?: number; message: string }[],
-  contextDiagnostics = diagnostics,
-): Promise<CodeAction[] | null> {
-  return clientManager.request<CodeAction[]>(
+  contextDiagnostics: readonly { range: unknown; severity?: number; message: string }[],
+): Promise<CodeAction[]> {
+  const result = await clientManager.request<unknown>(
     "textDocument/codeAction",
     {
       textDocument: { uri: doc.uri },
@@ -110,6 +126,7 @@ async function requestCodeActions(
     },
     doc.languageId,
   );
+  return normalizeActionResponse(result);
 }
 
 function actionMatchesTitle(action: CodeAction, title: string): boolean {
@@ -139,22 +156,6 @@ async function applyActionWorkspaceEdit(
     changes.push(`  - ${file.filePath}: ${file.editCount} edit(s) applied`);
   }
   return { changes, files: applied.map((file) => file.filePath) };
-}
-
-/** Best-effort document sync after the action's command has run. */
-async function syncActionFiles(
-  files: readonly string[],
-  clientManager: LspClientManager,
-  docManager: LspDocumentManager,
-): Promise<void> {
-  for (const filePath of files) {
-    try {
-      const languageId = extractLanguageId(filePath);
-      await docManager.sync(filePath, clientManager, languageId);
-    } catch {
-      // Best-effort sync after a write.
-    }
-  }
 }
 
 async function runActionCommand(
@@ -232,7 +233,7 @@ export function createLspCodeActionsTool(
       try {
         const doc = await prepareLspDocument(
           input.filePath, docManager, clientManager, "codeActionProvider",
-          "This language server does not support code actions.",
+          capabilityNotSupported("code actions"),
         );
         if (typeof doc === "string") return doc;
 
@@ -249,44 +250,32 @@ export function createLspCodeActionsTool(
           return !endsBefore && !startsAfter;
         });
 
-        const result = await clientManager.request<CodeAction[]>(
-          "textDocument/codeAction",
-          {
-            textDocument: { uri: doc.uri },
-            range: {
-              start: { line: input.startLine, character: input.startChar },
-              end: { line: input.endLine, character: input.endChar },
-            },
-            context: {
-              diagnostics: rangeDiags.map((d) => ({
-                range: d.range,
-                severity: d.severity,
-                message: d.message,
-              })),
-            },
-          },
-          doc.languageId,
+        const actions = await requestCodeActions(
+          clientManager,
+          doc,
+          input,
+          rangeDiags,
         );
 
-        if (!result || result.length === 0) {
+        if (actions.length === 0) {
           return "No code actions available for the specified range.";
         }
 
-        let actions = result;
+        let filteredActions = actions;
         if (input.kind) {
-          actions = actions.filter((a) => a.kind?.startsWith(input.kind!));
-          if (actions.length === 0) {
+          filteredActions = filteredActions.filter((a) => a.kind?.startsWith(input.kind!));
+          if (filteredActions.length === 0) {
             return `No code actions found matching kind filter: '${input.kind}'.`;
           }
         }
 
-        const lines = actions.map((a, i) => {
+        const lines = filteredActions.map((a, i) => {
           const preferred = a.isPreferred ? " ★" : "";
           const kindStr = a.kind ? ` (${a.kind})` : "";
           return `${i + 1}. **${a.title}**${kindStr}${preferred}`;
         });
 
-        return `## Code Actions (${actions.length})\n\n${lines.join("\n")}`;
+        return `## Code Actions (${filteredActions.length})\n\n${lines.join("\n")}`;
       } catch (err) {
         return lspToolError(err, "retrieving code actions");
       }
@@ -332,12 +321,12 @@ export function createLspExecuteCodeActionTool(
       try {
         const doc = await prepareLspDocument(
           input.filePath, docManager, clientManager, "codeActionProvider",
-          "This language server does not support code actions.",
+          capabilityNotSupported("code actions"),
         );
         if (typeof doc === "string") return doc;
         const diagnostics = await clientManager.readDiagnostics(doc.uri, doc.languageId) ?? [];
         const result = await requestCodeActions(clientManager, doc, input, diagnostics);
-        if (!result || result.length === 0) return "No code actions available for the specified range.";
+        if (result.length === 0) return "No code actions available for the specified range.";
         const action = result.find((candidate) => actionMatchesTitle(candidate, input.title));
         if (!action) return noActionFoundMessage(result, input.title);
         const applied = await applyActionWorkspaceEdit(action, clientManager, docManager);
@@ -345,7 +334,7 @@ export function createLspExecuteCodeActionTool(
         const command = await runActionCommand(action, doc.languageId, clientManager);
         if (command !== undefined) changes.push(command);
         // Original order: edit -> executeCommand -> best-effort doc sync.
-        await syncActionFiles(applied.files, clientManager, docManager);
+        await resyncDocumentsAfterEdit(applied.files, docManager, clientManager);
         return formatActionSummary(action, changes);
       } catch (err) {
         return lspToolError(err, "executing code action");

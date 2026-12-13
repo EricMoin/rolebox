@@ -1,4 +1,5 @@
-import type { LspServerState, Diagnostic } from "./types.ts";
+import type { LspServerState, Diagnostic, Position, Range } from "./types.ts";
+import { LspResponseError } from "./errors.ts";
 import { getLanguageIdFromExtension } from "./servers.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { normalizeDocumentUri } from "./uri.ts";
@@ -13,14 +14,35 @@ const HEADER_END = Buffer.from("\r\n\r\n", "latin1");
 
 /** Minimal process shape needed to send a frame. */
 export interface LspMessageTarget {
-  readonly stdin: { write(data: string): unknown } | null;
+  readonly stdin: {
+    write(data: string): unknown;
+    readonly destroyed?: boolean;
+    readonly writableEnded?: boolean;
+  } | null;
 }
 
 export function writeMessage(process: LspMessageTarget, message: object): void {
-  if (!process.stdin) throw new Error("LSP process stdin is unavailable");
+  const stdin = process.stdin;
+  if (!stdin) throw new Error("LSP process stdin is unavailable");
+  if (stdin.destroyed === true || stdin.writableEnded === true) {
+    throw new Error("LSP process stdin is closed");
+  }
   const json = JSON.stringify(message);
   const content = `Content-Length: ${Buffer.byteLength(json, "utf-8")}\r\n\r\n${json}`;
-  process.stdin.write(content);
+  stdin.write(content);
+}
+
+function jsonRpcErrorResponse(error: unknown): Error {
+  if (isRecord(error)) {
+    const code = typeof error.code === "number" || typeof error.code === "string"
+      ? error.code
+      : undefined;
+    const message = typeof error.message === "string" && error.message.length > 0
+      ? error.message
+      : JSON.stringify(error);
+    return new LspResponseError(message, code, error.data);
+  }
+  return new LspResponseError(JSON.stringify(error));
 }
 
 interface ServerBuffer {
@@ -158,7 +180,7 @@ export function dispatchMessage(
       clearTimeout(pending.timeout);
       state.pendingRequests.delete(id);
       if (msg.error) {
-        pending.reject(new Error(`JSON-RPC error: ${JSON.stringify(msg.error)}`));
+        pending.reject(jsonRpcErrorResponse(msg.error));
       } else {
         pending.resolve(msg.result);
       }
@@ -185,6 +207,34 @@ export function dispatchMessage(
   }
 }
 
+function isPosition(value: unknown): value is Position {
+  if (!isRecord(value)) return false;
+  return typeof value.line === "number" && Number.isInteger(value.line) && value.line >= 0 &&
+    typeof value.character === "number" && Number.isInteger(value.character) && value.character >= 0;
+}
+
+function isRange(value: unknown): value is Range {
+  return isRecord(value) && isPosition(value.start) && isPosition(value.end);
+}
+
+function isValidDiagnostic(value: unknown): value is Diagnostic {
+  if (!isRecord(value) || typeof value.message !== "string" || !isRange(value.range)) {
+    return false;
+  }
+  if (value.severity !== undefined &&
+    (typeof value.severity !== "number" || !Number.isInteger(value.severity) ||
+      value.severity < 1 || value.severity > 4)) {
+    return false;
+  }
+  if (value.code !== undefined && typeof value.code !== "string" && typeof value.code !== "number") {
+    return false;
+  }
+  if (value.source !== undefined && typeof value.source !== "string") {
+    return false;
+  }
+  return true;
+}
+
 function handlePublishDiagnostics(
   state: LspServerState,
   languageId: string,
@@ -197,8 +247,8 @@ function handlePublishDiagnostics(
   const currentVersion = state.documentVersions?.get(uri);
   if (version !== undefined && currentVersion !== undefined && version < currentVersion) return;
 
-  const diags = Array.isArray(params.diagnostics)
-    ? params.diagnostics.filter(item => isRecord(item)) as unknown as Diagnostic[]
+  const diags: Diagnostic[] = Array.isArray(params.diagnostics)
+    ? params.diagnostics.filter(isValidDiagnostic)
     : [];
   state.diagnosticCache.set(uri, diags);
   const errors = diags.filter((d: Diagnostic) => d.severity === 1).length;

@@ -5,6 +5,9 @@ import type { LspDocumentManager } from "../document-manager.ts";
 import {
   prepareLspDocument,
   lspToolError,
+  capabilityNotSupported,
+  checkCapability,
+  formatPosition,
   formatRange,
 } from "./utils.ts";
 import type {
@@ -12,23 +15,20 @@ import type {
   InlayHint,
   DocumentLink,
   ColorInformation,
+  Color,
   Range,
 } from "../types.ts";
 
-function colorToHex(color: {
-  red: number;
-  green: number;
-  blue: number;
-  alpha: number;
-}): string {
-  const r = Math.round(color.red * 255);
-  const g = Math.round(color.green * 255);
-  const b = Math.round(color.blue * 255);
-  const a = Math.round(color.alpha * 255);
-  if (a === 255) {
-    return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
-  }
-  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}${a.toString(16).padStart(2, "0")}`;
+function clampChannel(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(Math.min(1, Math.max(0, value)) * 255);
+}
+
+function colorToHex(color: Color): string {
+  const toHex = (value: number): string => clampChannel(value).toString(16).padStart(2, "0");
+  const alpha = clampChannel(color.alpha);
+  const rgb = `${toHex(color.red)}${toHex(color.green)}${toHex(color.blue)}`;
+  return alpha === 255 ? `#${rgb}` : `#${rgb}${toHex(color.alpha)}`;
 }
 
 export function createLspCodeLensTool(
@@ -44,7 +44,7 @@ export function createLspCodeLensTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "codeLensProvider", "This language server does not support code lenses.",
+          input.filePath, docManager, clientManager, "codeLensProvider", capabilityNotSupported("code lenses"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -60,9 +60,22 @@ export function createLspCodeLensTool(
           return "No code lenses found.";
         }
 
+        const canResolve = checkCapability(languageId, clientManager, "codeLensProvider.resolveProvider");
         const lines = [`## Code Lenses (${result.length})`, ""];
         for (let i = 0; i < result.length; i++) {
-          const lens = result[i];
+          let lens = result[i];
+          if (!lens.command && canResolve) {
+            try {
+              const resolved = await clientManager.request<CodeLens | null>(
+                "codeLens/resolve",
+                lens,
+                languageId,
+              );
+              if (resolved && typeof resolved === "object") lens = resolved;
+            } catch {
+              // Best-effort resolution; keep the unresolved lens description.
+            }
+          }
           const rangeStr = formatRange(lens.range);
           const cmdTitle = lens.command?.title ?? "(no command)";
           const cmdName = lens.command?.command
@@ -98,8 +111,18 @@ export function createLspInlayHintsTool(
     },
     async execute(input) {
       try {
+        const rangeValues = [input.startLine, input.startChar, input.endLine, input.endChar];
+        const supplied = rangeValues.filter((value) => value !== undefined).length;
+        if (supplied > 0 && supplied < 4) {
+          return "Incomplete range: provide all four of startLine, startChar, endLine, endChar, or omit all of them.";
+        }
+        if (supplied === 4 &&
+          (input.startLine! > input.endLine! ||
+            (input.startLine === input.endLine && input.startChar! > input.endChar!))) {
+          return "Invalid range: start position must not be after end position.";
+        }
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "inlayHintProvider", "This language server does not support inlay hints.",
+          input.filePath, docManager, clientManager, "inlayHintProvider", capabilityNotSupported("inlay hints"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -142,7 +165,7 @@ export function createLspInlayHintsTool(
               ? " (Parameter)"
               : "";
           lines.push(
-            `${i + 1}. \`${labelStr}\`${kindStr} — L${pos.line}:${pos.character}`,
+            `${i + 1}. \`${labelStr}\`${kindStr} — ${formatPosition(pos)}`,
           );
         }
 
@@ -167,7 +190,7 @@ export function createLspDocumentLinksTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "documentLinkProvider", "This language server does not support document links.",
+          input.filePath, docManager, clientManager, "documentLinkProvider", capabilityNotSupported("document links"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -186,9 +209,13 @@ export function createLspDocumentLinksTool(
         const lines = [`## Document Links (${result.length})`, ""];
         for (let i = 0; i < result.length; i++) {
           const link = result[i];
-          const target = link.target ?? "(no target)";
           const rangeStr = formatRange(link.range);
-          lines.push(`${i + 1}. [${target}]`);
+          if (typeof link.target === "string" && link.target.length > 0) {
+            const label = link.target.replace(/\r?\n/g, " ");
+            lines.push(`${i + 1}. [${label}](<${link.target}>)`);
+          } else {
+            lines.push(`${i + 1}. (no target)`);
+          }
           lines.push(`   Range: ${rangeStr}`);
           if (link.tooltip) {
             lines.push(`   Tooltip: ${link.tooltip}`);
@@ -218,7 +245,7 @@ export function createLspDocumentColorsTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "colorProvider", "This language server does not support document colors.",
+          input.filePath, docManager, clientManager, "colorProvider", capabilityNotSupported("document colors"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;

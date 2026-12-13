@@ -7,6 +7,7 @@ import {
   prepareLspDocument,
   lspToolError,
   capabilityNotSupported,
+  documentationText,
 } from "./utils.ts";
 
 // ---------------------------------------------------------------------------
@@ -64,10 +65,11 @@ function formatHoverContents(contents: Hover["contents"]): string {
   // MarkupContent
   if (typeof contents === "object" && contents !== null && "kind" in contents && "value" in contents) {
     const mc = contents as MarkupContent;
+    const value = typeof mc.value === "string" ? mc.value : "";
     if (mc.kind === "markdown") {
-      return mc.value;
+      return value;
     }
-    return "```\n" + mc.value + "\n```";
+    return "```\n" + value + "\n```";
   }
 
   // Single MarkedString (plain string)
@@ -143,17 +145,35 @@ export function createLspSignatureHelpTool(
   });
 }
 
+function parameterName(
+  param: { label: string | [number, number] },
+  signatureLabel: string,
+  index: number,
+): string {
+  if (typeof param.label === "string") return param.label;
+  const [start, end] = param.label;
+  if (
+    Number.isInteger(start) && Number.isInteger(end) &&
+    start >= 0 && end >= start && end <= signatureLabel.length
+  ) {
+    const sliced = signatureLabel.slice(start, end);
+    if (sliced.length > 0) return sliced;
+  }
+  return `Parameter ${index + 1}`;
+}
+
 function formatSignatureHelp(help: SignatureHelp): string {
   const lines: string[] = [];
   lines.push("## Signature Help");
   lines.push("");
 
   const activeSigIndex = help.activeSignature ?? 0;
-  const activeParamIndex = help.activeParameter ?? 0;
 
   for (let si = 0; si < help.signatures.length; si++) {
     const sig = help.signatures[si];
     const isActive = si === activeSigIndex;
+    // Per-signature activeParameter overrides the help-level index.
+    const activeParamIndex = sig.activeParameter ?? help.activeParameter ?? 0;
 
     if (isActive) {
       lines.push(`### ▶ Active Signature (${si + 1}/${help.signatures.length})`);
@@ -162,36 +182,20 @@ function formatSignatureHelp(help: SignatureHelp): string {
     }
     lines.push("");
 
-    // Show the signature label with active parameter highlighted
-    let label = sig.label;
-
-    // Try to highlight the active parameter within the label
-    if (isActive && sig.parameters && sig.parameters.length > 0) {
-      const activeParam = sig.parameters[activeParamIndex];
-      if (activeParam && typeof activeParam.label === "string") {
-        const paramLabel = activeParam.label;
-        const idx = label.indexOf(paramLabel);
-        if (idx >= 0) {
-          label =
-            label.slice(0, idx) +
-            "**" + paramLabel + "**" +
-            label.slice(idx + paramLabel.length);
-        }
-      }
-    }
-
+    // Markdown emphasis is literal inside a fenced code block; the parameter
+    // list below marks the active parameter instead.
     lines.push("```");
-    lines.push(label);
+    lines.push(typeof sig.label === "string" ? sig.label : "");
     lines.push("```");
     lines.push("");
 
     // Documentation for the signature
     if (sig.documentation) {
-      const docs = typeof sig.documentation === "string"
-        ? sig.documentation
-        : (sig.documentation as MarkupContent).value;
-      lines.push(docs);
-      lines.push("");
+      const docs = documentationText(sig.documentation);
+      if (docs) {
+        lines.push(docs);
+        lines.push("");
+      }
     }
 
     // Parameters
@@ -201,13 +205,11 @@ function formatSignatureHelp(help: SignatureHelp): string {
         const param = sig.parameters[pi];
         const isActiveParam = isActive && pi === activeParamIndex;
         const marker = isActiveParam ? "▶ " : "  ";
-        const paramName = typeof param.label === "string" ? param.label : `Parameter ${pi + 1}`;
+        const paramName = parameterName(param, sig.label, pi);
         let paramLine = `${marker}- \`${paramName}\``;
         if (param.documentation) {
-          const docs = typeof param.documentation === "string"
-            ? param.documentation
-            : (param.documentation as MarkupContent).value;
-          paramLine += ` — ${docs}`;
+          const docs = documentationText(param.documentation);
+          if (docs) paramLine += ` — ${docs}`;
         }
         lines.push(paramLine);
       }

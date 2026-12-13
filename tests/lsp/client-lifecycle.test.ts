@@ -11,7 +11,7 @@ function child(options: { initialize?: "fail" | "hang"; ignoreTerm?: boolean; ha
   const process = Object.assign(new EventEmitter(), {
     pid: 12345, exitCode: null as number | null, signalCode: null as string | null,
     stdout: new EventEmitter(), stderr: new EventEmitter(),
-    stdin: { write: vi.fn<(text: string) => void>() },
+    stdin: Object.assign(new EventEmitter(), { write: vi.fn<(text: string) => void>() }),
     kill: vi.fn<(signal?: string) => boolean>(),
   });
   function response(id: number, result: unknown, error?: object) {
@@ -120,6 +120,19 @@ describe("LSP process lifecycle failures", () => {
     await manager.shutdownAll();
   });
 
+  it("rejects pending requests and marks the server failed when stdin errors", async () => {
+    spawn.mockReturnValue(child({ hangRequests: true }));
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    const spawned = spawn.mock.results[0]!.value;
+    const pending = expect(manager.request("test/hang", {}, "typescript")).rejects.toThrow("stdin failed");
+    spawned.stdin.emit("error", new Error("EPIPE"));
+    await pending;
+    expect(manager.servers.get("typescript")?.status).toBe("failed");
+    expect(vi.getTimerCount()).toBe(0);
+    await manager.shutdownAll();
+  });
+
   it("advertises the package version in initialize clientInfo", async () => {
     spawn.mockImplementation(() => child());
     const manager = new LspClientManager("/tmp");
@@ -130,6 +143,23 @@ describe("LSP process lifecycle failures", () => {
     const initialize = writes.map((text: string) => JSON.parse(text.split("\r\n\r\n")[1]!))
       .find((message: { method?: string }) => message.method === "initialize");
     expect(initialize.params.clientInfo).toEqual({ name: "rolebox", version: packageVersion });
+    await manager.shutdownAll();
+  });
+
+  it("advertises client capabilities in initialize", async () => {
+    spawn.mockImplementation(() => child());
+    const manager = new LspClientManager("/tmp");
+    await manager.startServer("typescript");
+    const spawned = spawn.mock.results[0]!.value;
+    const writes = spawned.stdin.write.mock.calls.map((call: [string]) => call[0]);
+    const initialize = writes.map((text: string) => JSON.parse(text.split("\r\n\r\n")[1]!))
+      .find((message: { method?: string }) => message.method === "initialize");
+    expect(initialize.params.capabilities.textDocument.synchronization.dynamicRegistration).toBe(false);
+    expect(initialize.params.capabilities.textDocument.diagnostic.dynamicRegistration).toBe(false);
+    expect(initialize.params.capabilities.textDocument.rename.prepareSupport).toBe(true);
+    expect(initialize.params.capabilities.textDocument.codeAction.isPreferredSupport).toBe(true);
+    expect(initialize.params.capabilities.workspace.symbol.dynamicRegistration).toBe(false);
+    expect(initialize.params.capabilities.general.positionEncodings).toEqual(["utf-16"]);
     await manager.shutdownAll();
   });
 
@@ -261,6 +291,33 @@ describe("diagnostic availability", () => {
     expect(manager.getAllDiagnostics().size).toBe(0);
     expect(state.documentVersions!.has(uri)).toBe(false);
     expect(state.closedDocuments.has(uri)).toBe(true);
+  });
+
+  it("wakes a diagnostics waiter when the document is forgotten", async () => {
+    const { manager, state, uri } = fixture();
+    state.closedDocuments = new Set();
+    const waiting = expect(manager.waitForDiagnostics(uri, "typescript", 5000))
+      .rejects.toThrow("closed while waiting for diagnostics");
+    manager.forgetDocument(uri);
+    await waiting;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("prunes expired diagnostic misses when new waits start", async () => {
+    const { manager, uri } = fixture();
+    const misses = (manager as unknown as { diagnosticMisses: Map<string, unknown> }).diagnosticMisses;
+    const other = "file:///other.ts";
+    let pending = manager.readDiagnostics(uri, "typescript", 10);
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(pending).resolves.toBeUndefined();
+    expect(misses.size).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(30_001);
+    pending = manager.readDiagnostics(other, "typescript", 10);
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(pending).resolves.toBeUndefined();
+    expect(misses.size).toBe(1);
+    expect([...misses.keys()][0]).toContain(other);
   });
 });
 

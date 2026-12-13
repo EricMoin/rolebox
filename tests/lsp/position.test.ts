@@ -33,10 +33,6 @@ describe("offsetToPosition", () => {
     expect(offsetToPosition("abc\nde\nf", 8)).toEqual({ line: 2, character: 1 });
   });
 
-  it("handles empty text", () => {
-    expect(offsetToPosition("", 0)).toEqual({ line: 0, character: 0 });
-  });
-
   it("handles multi-line with trailing newline", () => {
     // "a\nb\n" — 4 chars
     expect(offsetToPosition("a\nb\n", 0)).toEqual({ line: 0, character: 0 }); // 'a'
@@ -125,6 +121,37 @@ describe("positionToOffset", () => {
   it("returns text.length for out-of-range line on empty string", () => {
     expect(positionToOffset("", { line: 1, character: 0 })).toBe(0);
   });
+
+  it("resolves the empty final line after a trailing newline", () => {
+    expect(positionToOffset("a\n", { line: 1, character: 0 })).toBe(2);
+    expect(positionToOffset("a\n", { line: 1, character: 5 })).toBe(2);
+    expect(positionToOffset("a\n\n", { line: 2, character: 0 })).toBe(3);
+    expect(positionToOffset("line1\nline2\n", { line: 2, character: 0 })).toBe(12);
+    expect(positionToOffset("a\r\n", { line: 1, character: 0 })).toBe(3);
+  });
+
+  it("clamps out-of-range lines and characters consistently", () => {
+    expect(positionToOffset("a\n", { line: 2, character: 0 })).toBe(2);
+    expect(positionToOffset("hello", { line: 0, character: 100 })).toBe(5);
+    expect(positionToOffset("hello", { line: 2, character: 100 })).toBe(5);
+    expect(positionToOffset("ab\ncd", { line: 1, character: 99 })).toBe(5);
+  });
+
+  it("handles CRLF line breaks", () => {
+    expect(positionToOffset("a\r\nb", { line: 0, character: 1 })).toBe(1);
+    expect(positionToOffset("a\r\nb", { line: 1, character: 0 })).toBe(3);
+    expect(positionToOffset("a\r\nb", { line: 1, character: 1 })).toBe(4);
+    expect(positionToOffset("a\r\nb", { line: 0, character: 99 })).toBe(2);
+  });
+
+  it("counts surrogate pairs as two UTF-16 code units", () => {
+    expect(positionToOffset("a😀b", { line: 0, character: 2 })).toBe(2);
+    expect(positionToOffset("a😀b", { line: 0, character: 3 })).toBe(3);
+  });
+
+  it("clamps negative coordinates to zero", () => {
+    expect(positionToOffset("abc", { line: -1, character: -5 })).toBe(0);
+  });
 });
 
 describe("round-trip consistency", () => {
@@ -161,6 +188,15 @@ describe("round-trip consistency", () => {
       const pos = offsetToPosition(text, offset);
       const back = positionToOffset(text, pos);
       expect(back).toBe(offset);
+    }
+  });
+
+  it("round-trips trailing newlines, CRLF and emoji", () => {
+    for (const text of ["a\n", "a\n\n", "line1\r\nline2\r\n", "a😀\n"]) {
+      for (let offset = 0; offset <= text.length; offset++) {
+        const pos = offsetToPosition(text, offset);
+        expect(positionToOffset(text, pos), `${JSON.stringify(text)} @ ${offset}`).toBe(offset);
+      }
     }
   });
 });

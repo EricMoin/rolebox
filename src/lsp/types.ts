@@ -39,7 +39,8 @@ export interface DiagnosticRelatedInformation {
 /** A diagnostic (warning, error, hint) in a text document. */
 export interface Diagnostic {
   range: Range;
-  severity: DiagnosticSeverity;
+  /** Optional in LSP 3.17 when a server omits it. */
+  severity?: DiagnosticSeverity;
   code?: string | number;
   source?: string;
   message: string;
@@ -158,11 +159,12 @@ export interface SignatureInformation {
   label: string;
   documentation?: string | MarkupContent;
   parameters?: ParameterInformation[];
+  activeParameter?: number;
 }
 
-/** Parameter information. */
+/** Parameter information. Label may be an inclusive [start, end] slice of the signature label. */
 export interface ParameterInformation {
-  label: string;
+  label: string | [number, number];
   documentation?: string | MarkupContent;
 }
 
@@ -235,8 +237,8 @@ export interface InlayHint {
   paddingRight?: boolean;
 }
 
-/** Call hierarchy item. */
-export interface CallHierarchyItem {
+/** Shared shape of call- and type-hierarchy items. */
+export interface HierarchyItem {
   name: string;
   kind: SymbolKind;
   uri: string;
@@ -245,6 +247,9 @@ export interface CallHierarchyItem {
   detail?: string;
   data?: unknown;
 }
+
+/** Call hierarchy item. */
+export interface CallHierarchyItem extends HierarchyItem {}
 
 /** Incoming call (from caller). */
 export interface CallHierarchyIncomingCall {
@@ -259,15 +264,7 @@ export interface CallHierarchyOutgoingCall {
 }
 
 /** Type hierarchy item. */
-export interface TypeHierarchyItem {
-  name: string;
-  kind: SymbolKind;
-  uri: string;
-  range: Range;
-  selectionRange: Range;
-  detail?: string;
-  data?: unknown;
-}
+export interface TypeHierarchyItem extends HierarchyItem {}
 
 /** Semantic tokens (flat array of uint32). */
 export interface SemanticTokens {
@@ -341,7 +338,6 @@ export interface LspServerConfig {
   languageId: string;
   command: string;
   args?: string[];
-  rootUri: string;
   initializationOptions?: Record<string, unknown>;
   filePatterns: string[];
   extensions: string[];

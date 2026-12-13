@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
 import type { Diagnostic } from "../types.ts";
+import { renderMarkdownTable } from "../../utils/text-format.ts";
 import { extractLanguageId, ensureSynced, fileUri, formatSeverity, lspToolError } from "./utils.ts";
 
 export function createLspDiagnosticsTool(
@@ -11,13 +12,13 @@ export function createLspDiagnosticsTool(
 ) {
   return defineTool({
     description:
-      "Get diagnostics (errors, warnings, hints) for a file or across all open documents. " +
+      "Get diagnostics (errors, warnings, hints) for a file or across all documents with cached diagnostics. " +
       "Optionally filter by severity level.",
     args: {
       filePath: z
         .string()
         .optional()
-        .describe("Absolute path to the file (omit to aggregate across all open documents)"),
+        .describe("Absolute path to the file (omit to aggregate across all documents with cached diagnostics)"),
       severity: z
         .enum(["error", "warning", "information", "hint", "all"])
         .optional()
@@ -64,11 +65,14 @@ function getAllDiagnostics(
 
   const sections: string[] = [];
   for (const [uri, diags] of all) {
-    const formatted = formatDiagnosticsTable(uri, diags, severity);
-    sections.push(formatted);
+    const filtered = filterBySeverity(diags, severity);
+    // Aggregating skips documents whose only entries were filtered out instead
+    // of emitting a no-op section per URI.
+    if (filtered.length === 0) continue;
+    sections.push(formatDiagnosticsRows(uri, filtered));
   }
 
-  return sections.join("\n\n");
+  return sections.length === 0 ? "No diagnostics found." : sections.join("\n\n");
 }
 
 function formatDiagnosticsTable(uri: string, diags: Diagnostic[], severity: string): string {
@@ -76,36 +80,36 @@ function formatDiagnosticsTable(uri: string, diags: Diagnostic[], severity: stri
   if (filtered.length === 0) {
     return `No diagnostics found for \`${uri}\`.`;
   }
-
-  const lines: string[] = [];
-  lines.push(`## Diagnostics: \`${uri}\``);
-  lines.push("");
-  lines.push("| File | Line | Severity | Message | Source |");
-  lines.push("|------|------|----------|---------|--------|");
-
-  for (const d of filtered) {
-    const line = d.range.start.line;
-    const sev = formatSeverity(d.severity ?? 0);
-    const message = d.message.replace(/\|/g, "\\|").replace(/\n/g, " ");
-    const source = d.source ?? "";
-    lines.push(`| \`${uri}\` | ${line} | ${sev} | ${message} | ${source} |`);
-  }
-
-  return lines.join("\n");
+  return formatDiagnosticsRows(uri, filtered);
 }
+
+function formatDiagnosticsRows(uri: string, filtered: readonly Diagnostic[]): string {
+  const rows = filtered.map((d) => [
+    `\`${uri}\``,
+    String(d.range.start.line),
+    formatSeverity(d.severity ?? 0),
+    d.message,
+    d.source ?? "",
+  ]);
+  return [
+    `## Diagnostics: \`${uri}\``,
+    "",
+    renderMarkdownTable(["File", "Line", "Severity", "Message", "Source"], rows),
+  ].join("\n");
+}
+
+const SEVERITY_LEVELS: Record<string, number> = {
+  error: 1,
+  warning: 2,
+  information: 3,
+  hint: 4,
+};
 
 function filterBySeverity(diags: Diagnostic[], severity: string): Diagnostic[] {
   if (severity === "all") return diags;
-
-  const severityMap: Record<string, number> = {
-    error: 1,
-    warning: 2,
-    information: 3,
-    hint: 4,
-  };
-
-  const minLevel = severityMap[severity];
+  const minLevel = SEVERITY_LEVELS[severity];
   if (minLevel === undefined) return diags;
-
-  return diags.filter((d) => (d.severity ?? 4) <= minLevel);
+  // A diagnostic without a severity displays as Unknown(0); it only matches
+  // the explicit "all" filter rather than leaking into a concrete level.
+  return diags.filter((d) => d.severity !== undefined && d.severity <= minLevel);
 }

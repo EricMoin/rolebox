@@ -11,7 +11,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "typescript",
       command: "typescript-language-server",
       args: ["--stdio"],
-      rootUri: "",
       filePatterns: ["tsconfig.json", "package.json"],
       extensions: [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"],
     },
@@ -21,7 +20,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "python",
       command: "pyright-langserver",
       args: ["--stdio"],
-      rootUri: "",
       filePatterns: ["pyproject.toml", "setup.py", "requirements.txt"],
       extensions: [".py"],
     },
@@ -31,7 +29,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "go",
       command: "gopls",
       args: [],
-      rootUri: "",
       filePatterns: ["go.mod"],
       extensions: [".go"],
     },
@@ -41,7 +38,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "rust",
       command: "rust-analyzer",
       args: [],
-      rootUri: "",
       filePatterns: ["Cargo.toml"],
       extensions: [".rs"],
     },
@@ -51,7 +47,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "c",
       command: "clangd",
       args: [],
-      rootUri: "",
       filePatterns: ["compile_commands.json", "CMakeLists.txt"],
       extensions: [".c", ".h"],
     },
@@ -61,7 +56,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "cpp",
       command: "clangd",
       args: [],
-      rootUri: "",
       filePatterns: ["compile_commands.json", "CMakeLists.txt"],
       extensions: [
         ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h",
@@ -73,7 +67,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "java",
       command: "jdtls",
       args: ["-data", "jdtls-workspace"],
-      rootUri: "",
       filePatterns: ["pom.xml", "build.gradle", "build.gradle.kts"],
       extensions: [".java"],
     },
@@ -83,7 +76,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "ruby",
       command: "solargraph",
       args: ["stdio"],
-      rootUri: "",
       filePatterns: ["Gemfile"],
       extensions: [".rb"],
     },
@@ -93,7 +85,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "bash",
       command: "bash-language-server",
       args: ["start"],
-      rootUri: "",
       filePatterns: [],
       extensions: [".sh", ".bash", ".zsh", ".ksh"],
     },
@@ -103,7 +94,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "lua",
       command: "lua-language-server",
       args: [],
-      rootUri: "",
       filePatterns: [".luarc.json"],
       extensions: [".lua"],
     },
@@ -113,7 +103,6 @@ export const LANGUAGE_SERVER_REGISTRY: Record<string, LspServerConfig[]> = {
       languageId: "kotlin",
       command: "kotlin-lsp",
       args: ["--stdio"],
-      rootUri: "",
       filePatterns: ["build.gradle.kts", "build.gradle", "settings.gradle.kts"],
       extensions: [".kt", ".kts"],
     },
@@ -156,8 +145,12 @@ function findCommandOnPath(command: string): string | null {
 
   const home = process.env.HOME || process.env.USERPROFILE || "";
   const commonPaths = [
-    path.join(home, ".local", "bin", command),
-    path.join(home, ".local", "bin", command + (isWin ? ".cmd" : "")),
+    ...(home !== "" && path.isAbsolute(home)
+      ? [
+          path.join(home, ".local", "bin", command),
+          path.join(home, ".local", "bin", command + (isWin ? ".cmd" : "")),
+        ]
+      : []),
     "/usr/local/bin/" + command,
     "/opt/homebrew/bin/" + command,
     "/usr/bin/" + command,
@@ -172,7 +165,7 @@ function findCommandOnPath(command: string): string | null {
 
 export function autoDetectServers(directory: string): string[] {
   const detected: string[] = [];
-  const searchDirs = [directory, process.cwd()];
+  const searchDirs = [directory];
 
   for (const [langId, configs] of Object.entries(LANGUAGE_SERVER_REGISTRY)) {
     for (const config of configs) {

@@ -4,7 +4,7 @@ import { fileUri, normalizeDocumentUri } from "./uri.ts";
 import { EventEmitter } from "node:events";
 import { createSubLogger, formatError } from "../logger.ts";
 import { autoDetectServers, getServerConfig, getLanguageIdFromExtension } from "./servers.ts";
-import type { Diagnostic, LspCapabilities, LspServerState } from "./types.ts";
+import type { Diagnostic, InitializeParams, InitializeResult, LspCapabilities, LspServerState } from "./types.ts";
 import { LspRequestTimeoutError } from "./errors.ts";
 import { writeMessage, processBuffer, dispatchMessage, resolveLanguageIdFromParams } from "./rpc-handler.ts";
 
@@ -200,6 +200,23 @@ export class LspClientManager {
       if (text) log.warn(`[${languageId}][stderr] ${text}`);
     });
 
+    const stdin = child.stdin as unknown as {
+      on?: (event: "error", listener: (error: Error) => void) => unknown;
+    } | null | undefined;
+    if (stdin && typeof stdin.on === "function") {
+      stdin.on("error", (error: Error) => {
+        log.error(`Server ${languageId} stdin error: ${formatError(error).message}`);
+        if (this.servers.get(languageId) !== state) return;
+        for (const [, entry] of state.pendingRequests) {
+          clearTimeout(entry.timeout);
+          entry.reject(new Error(`Server ${languageId} stdin failed: ${formatError(error).message}`));
+        }
+        state.pendingRequests.clear();
+        if (state.status !== "stopping") state.status = "failed";
+        this.diagnosticChanges.emit(languageId);
+      });
+    }
+
     child.on("exit", (code: number | null, signal: string | null) => {
       log.warn(`Server ${languageId} exited (code=${code}, signal=${signal})`);
       const s = this.servers.get(languageId);
@@ -231,12 +248,13 @@ export class LspClientManager {
     });
 
     try {
-      const result = await this.request<{ capabilities?: LspCapabilities } | null>("initialize", {
+      const params: InitializeParams = {
         processId: process.pid,
         rootUri: fileUri(this.directory),
         capabilities: this._buildClientCapabilities(),
         clientInfo: { name: "rolebox", version: lspClientVersion() },
-      }, languageId);
+      };
+      const result = await this.request<InitializeResult | null>("initialize", params, languageId);
 
       if (this.servers.get(languageId) !== state || state.status !== "starting" || this.stopping.has(languageId)) {
         await this.terminate(child);
@@ -370,8 +388,15 @@ export class LspClientManager {
     return merged;
   }
 
+  private pruneDiagnosticMisses(now: number): void {
+    for (const [key, miss] of this.diagnosticMisses) {
+      if (miss.until <= now) this.diagnosticMisses.delete(key);
+    }
+  }
+
   async readDiagnostics(uri: string, languageId: string, timeoutMs = 5000): Promise<Diagnostic[] | undefined> {
     uri = normalizeDocumentUri(uri);
+    this.pruneDiagnosticMisses(Date.now());
     const state = this.servers.get(languageId);
     if (!state || state.status !== "running") throw new Error(`Server ${languageId} is not running`);
     const cached = state.diagnosticCache.get(uri);
@@ -414,6 +439,9 @@ export class LspClientManager {
       state.documentVersions?.delete(uri);
       state.closedDocuments?.add(uri);
       this.diagnosticMisses.delete(`${languageId}\0${uri}`);
+      // Wake waiters so closing a document finishes their diagnostics wait
+      // immediately instead of leaving them until the timeout.
+      this.diagnosticChanges.emit(languageId);
     }
   }
 
@@ -435,6 +463,8 @@ export class LspClientManager {
           finish(new Error(`Server ${languageId} stopped before publishing diagnostics`));
         } else if (state.diagnosticCache.has(uri)) {
           finish(undefined, state.diagnosticCache.get(uri));
+        } else if (state.closedDocuments?.has(uri)) {
+          finish(new Error(`Document ${uri} was closed while waiting for diagnostics from ${languageId}`));
         }
       };
       const timeout = setTimeout(() => finish(new DiagnosticsTimeoutError(`Timed out waiting for diagnostics from ${languageId}`)), timeoutMs);

@@ -9,19 +9,15 @@ import {
   prepareLspDocument,
   lspToolError,
   formatLocation,
+  formatRange,
   formatDocumentHighlightKind,
   capabilityNotSupported,
+  normalizeLocations,
 } from "./utils.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function normalizeLocations(result: unknown): Location[] {
-  if (!result) return [];
-  if (Array.isArray(result)) return result as Location[];
-  return [result as Location];
-}
 
 function formatLocationList(locations: Location[], header: string): string {
   if (locations.length === 0) return "No results found.";
@@ -38,11 +34,22 @@ function formatLocationList(locations: Location[], header: string): string {
   return lines.join("\n");
 }
 
-function extractContextSnippet(filePath: string, line: number): string {
+function extractContextSnippet(
+  filePath: string,
+  line: number,
+  cache?: Map<string, string[] | null>,
+): string {
   try {
-    if (!existsSync(filePath)) return "";
-    const content = readFileSync(filePath, "utf-8");
-    const lines = content.split("\n");
+    let lines = cache?.get(filePath);
+    if (lines === undefined) {
+      if (!existsSync(filePath)) {
+        cache?.set(filePath, null);
+        return "";
+      }
+      lines = readFileSync(filePath, "utf-8").split("\n");
+      cache?.set(filePath, lines);
+    }
+    if (lines === null) return "";
 
     const start = Math.max(0, line - 2);
     const end = Math.min(lines.length, line + 3);
@@ -54,8 +61,18 @@ function extractContextSnippet(filePath: string, line: number): string {
     }
     return snippetLines.join("\n");
   } catch {
+    cache?.set(filePath, null);
     return "";
   }
+}
+
+/** Choose a backtick fence longer than any run in the snippet content. */
+function fenceFor(content: string): string {
+  let longest = 0;
+  for (const match of content.matchAll(/`+/g)) {
+    longest = Math.max(longest, match[0].length);
+  }
+  return "`".repeat(Math.max(3, longest + 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +204,7 @@ export function createLspFindReferencesTool(
         );
         if (typeof doc === "string") return doc;
 
-        const result = await clientManager.request<Location[]>(
+        const result = await clientManager.request<unknown>(
           "textDocument/references",
           {
             textDocument: { uri: doc.uri },
@@ -197,26 +214,29 @@ export function createLspFindReferencesTool(
           doc.languageId,
         );
 
-        if (!result || result.length === 0) {
+        const locations = normalizeLocations(result);
+        if (locations.length === 0) {
           return "No references found.";
         }
 
         const lines: string[] = [];
-        lines.push(`## References (${result.length})`);
+        lines.push(`## References (${locations.length})`);
         lines.push("");
+        const fileCache = new Map<string, string[] | null>();
 
-        for (let i = 0; i < result.length; i++) {
-          const ref = result[i];
+        for (let i = 0; i < locations.length; i++) {
+          const ref = locations[i];
           lines.push(`### ${i + 1}. \`${formatLocation(ref)}\``);
 
           // Extract file path from URI for context snippet
           const refPath = ref.uri.startsWith("file:") ? fileURLToPath(ref.uri) : ref.uri;
-          const snippet = extractContextSnippet(refPath, ref.range.start.line);
+          const snippet = extractContextSnippet(refPath, ref.range.start.line, fileCache);
           if (snippet) {
+            const fence = fenceFor(snippet);
             lines.push("");
-            lines.push("```");
+            lines.push(fence);
             lines.push(snippet);
-            lines.push("```");
+            lines.push(fence);
           }
           lines.push("");
         }
@@ -271,8 +291,7 @@ export function createLspDocumentHighlightsTool(
         for (let i = 0; i < result.length; i++) {
           const h = result[i];
           const kind = h.kind != null ? formatDocumentHighlightKind(h.kind) : "Text";
-          const rangeStr = `L${h.range.start.line}:${h.range.start.character}-L${h.range.end.line}:${h.range.end.character}`;
-          lines.push(`${i + 1}. \`${rangeStr}\` — **${kind}**`);
+          lines.push(`${i + 1}. \`${formatRange(h.range)}\` — **${kind}**`);
         }
 
         return lines.join("\n");

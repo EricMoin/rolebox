@@ -2,13 +2,33 @@ import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
-import type { CompletionItem, MarkupContent } from "../types.ts";
+import type { CompletionItem } from "../types.ts";
 import {
   prepareLspDocument,
   lspToolError,
   formatCompletionKind,
   capabilityNotSupported,
+  documentationText,
+  normalizeCompletionResponse,
 } from "./utils.ts";
+
+function collapseLines(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/\n/g, " ");
+}
+
+/** Render text as an inline code span even when it contains backticks/newlines. */
+function inlineCode(text: string): string {
+  const collapsed = collapseLines(text);
+  let longest = 0;
+  for (const match of collapsed.matchAll(/`+/g)) {
+    longest = Math.max(longest, match[0].length);
+  }
+  const fence = "`".repeat(longest + 1);
+  const needsPadding = collapsed.startsWith("`") || collapsed.endsWith("`") ||
+    collapsed.startsWith(" ") || collapsed.endsWith(" ");
+  const pad = needsPadding ? " " : "";
+  return `${fence}${pad}${collapsed}${pad}${fence}`;
+}
 
 export function createLspCompletionTool(
   clientManager: LspClientManager,
@@ -38,7 +58,7 @@ export function createLspCompletionTool(
         );
         if (typeof doc === "string") return doc;
 
-        const result = await clientManager.request<CompletionItem[] | { isIncomplete: boolean; items: CompletionItem[] } | null>(
+        const result = await clientManager.request<CompletionItem[] | { isIncomplete?: boolean; items?: CompletionItem[] } | null>(
           "textDocument/completion",
           {
             textDocument: { uri: doc.uri },
@@ -52,14 +72,7 @@ export function createLspCompletionTool(
         }
 
         // Normalize result — LSP can return either CompletionItem[] or { isIncomplete, items }
-        let items: CompletionItem[];
-        let isIncomplete = false;
-        if (Array.isArray(result)) {
-          items = result;
-        } else {
-          items = result.items ?? [];
-          isIncomplete = result.isIncomplete ?? false;
-        }
+        const { items, isIncomplete } = normalizeCompletionResponse(result);
 
         if (items.length === 0) {
           return "No completion items available at this position.";
@@ -70,6 +83,10 @@ export function createLspCompletionTool(
 
         const lines: string[] = [];
         lines.push(`## Completion Items (showing ${display.length} of ${items.length}${isIncomplete ? "+" : ""})`);
+        if (isIncomplete) {
+          lines.push("");
+          lines.push("_The server marked the completion list incomplete; request completion again for more items._");
+        }
         lines.push("");
 
         for (let i = 0; i < display.length; i++) {
@@ -77,16 +94,14 @@ export function createLspCompletionTool(
           const kind = item.kind != null ? formatCompletionKind(item.kind) : "";
           const kindBadge = kind ? `**\`[${kind}]\`**` : "";
           const detail = item.detail ?? "";
-          lines.push(`### ${i + 1}. ${kindBadge} \`${item.label}\``);
+          lines.push(`### ${i + 1}. ${kindBadge} ${inlineCode(item.label)}`);
 
           if (detail) {
-            lines.push(`**Detail:** ${detail}`);
+            lines.push(`**Detail:** ${collapseLines(detail)}`);
           }
 
-          if (item.documentation) {
-            const docs = typeof item.documentation === "string"
-              ? item.documentation
-              : (item.documentation as MarkupContent).value;
+          const docs = item.documentation ? documentationText(item.documentation) : "";
+          if (docs) {
             lines.push("");
             lines.push(docs);
           }

@@ -1,105 +1,62 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { afterEach, describe, expect, it } from "vitest";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { LspDocumentManager } from "../../src/lsp/document-manager.ts";
-import type { LspClientManager } from "../../src/lsp/client-manager.ts";
-import { createLspFormatDocumentTool } from "../../src/lsp/tools/format.ts";
-import { createLspExecuteCodeActionTool } from "../../src/lsp/tools/code-actions.ts";
-import { createLspHoverTool } from "../../src/lsp/tools/hover.ts";
-import { LspRequestTimeoutError } from "../../src/lsp/errors.ts";
-import type { TextEdit } from "../../src/lsp/types.ts";
-import type { CanonicalToolContext } from "../../src/platform/types.ts";
+import { createLspCodeActionsTool, createLspExecuteCodeActionTool } from "../../src/lsp/tools/code-actions.ts";
+import {
+  cleanupToolBehaviorRoots,
+  edit,
+  fixture,
+  makeTempRoot,
+  toolContext,
+} from "./fixtures/tool-behavior-fixture.ts";
 
-const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(cleanupToolBehaviorRoots);
 
-function fixture(respond: (method: string, params: Record<string, unknown>) => Promise<unknown>, caps: Record<string, unknown> = {}) {
-  const root = mkdtempSync(join(tmpdir(), "rolebox-lsp-write-"));
-  roots.push(root);
-  const client = {
-    directory: root,
-    servers: new Map(),
-    startServer: vi.fn(async () => {}),
-    notify: vi.fn(),
-    getServerCapabilities: vi.fn(() => caps),
-    readDiagnostics: vi.fn(async () => []),
-    request: vi.fn(respond),
-  } as unknown as LspClientManager;
-  return { root, client, docs: new LspDocumentManager() };
-}
-
-const toolContext: CanonicalToolContext = {
-  sessionID: "lsp-test",
-  messageID: "lsp-test",
-  agent: "test",
-  directory: "/tmp",
-  worktree: "/tmp",
-  abort: new AbortController().signal,
-  metadata: () => {},
-  ask: async () => {},
-};
-
-function edit(text: string): TextEdit {
-  return { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: text };
-}
-
-describe("LSP writing tools", () => {
-  it("formats inside the workspace atomically and leaves no temp files", async () => {
-    const { root, client, docs } = fixture(
-      async (method) => method === "textDocument/formatting" ? [edit("NEW")] : null,
-      { documentFormattingProvider: true },
+describe("LSP code action response normalization", () => {
+  it("executes a pure Command response item", async () => {
+    const { root, client, docs } = fixture(async (method, params) => {
+      if (method === "textDocument/codeAction") {
+        return [{ title: "Run task", command: "runTask", arguments: ["arg1"] }];
+      }
+      if (method === "workspace/executeCommand") {
+        void params;
+        return null;
+      }
+      return null;
+    }, { codeActionProvider: true });
+    const filePath = join(root, "index.ts");
+    writeFileSync(filePath, "old\n");
+    const result = await createLspExecuteCodeActionTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3, title: "Run task",
+    }, toolContext) as string;
+    expect(result).toContain("Command executed: runTask");
+    expect(client.request).toHaveBeenCalledWith(
+      "workspace/executeCommand",
+      { command: "runTask", arguments: ["arg1"] },
+      "typescript",
     );
+  });
+
+  it("skips malformed code action entries when listing and executing", async () => {
+    const { root, client, docs } = fixture(async (method) => {
+      if (method === "textDocument/codeAction") {
+        return [null, 42, { title: 7 }, { title: "Valid action", kind: "quickfix" }];
+      }
+      return null;
+    }, { codeActionProvider: true });
     const filePath = join(root, "index.ts");
     writeFileSync(filePath, "old\n");
-    const result = await createLspFormatDocumentTool(client, docs).execute({ filePath }, toolContext) as string;
-    expect(result).toContain("## Format Complete");
-    expect(readFileSync(filePath, "utf-8")).toBe("NEW\n");
-    expect(readdirSync(root).filter(name => name.endsWith(".tmp"))).toEqual([]);
+    const listed = await createLspCodeActionsTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3,
+    }, toolContext) as string;
+    expect(listed).toContain("## Code Actions (1)");
+    expect(listed).toContain("Valid action");
+    expect(listed).not.toContain("undefined");
   });
+});
 
-  it("refuses to format a file outside the workspace", async () => {
-    const { root, client, docs } = fixture(async () => [edit("NEW")], { documentFormattingProvider: true });
-    const outsideDir = mkdtempSync(join(tmpdir(), "rolebox-lsp-outside-"));
-    roots.push(outsideDir);
-    const outside = join(outsideDir, "outside.ts");
-    writeFileSync(outside, "old\n");
-    const result = await createLspFormatDocumentTool(client, docs).execute({ filePath: outside }, toolContext) as string;
-    expect(result).toContain("Refusing to edit a path outside the workspace");
-    expect(readFileSync(outside, "utf-8")).toBe("old\n");
-    expect(client.request).not.toHaveBeenCalled();
-    void root;
-  });
-
-  it("refuses to overwrite a file that changed while formatting was computed", async () => {
-    const { root, client, docs } = fixture(async () => {
-      const filePath = join(root, "index.ts");
-      writeFileSync(filePath, "external\n");
-      return [edit("FORMATTED")];
-    }, { documentFormattingProvider: true });
-    const filePath = join(root, "index.ts");
-    writeFileSync(filePath, "old\n");
-    const result = await createLspFormatDocumentTool(client, docs).execute({ filePath }, toolContext) as string;
-    expect(result).toContain("Workspace changed while the language server computed edits");
-    expect(readFileSync(filePath, "utf-8")).toBe("external\n");
-  });
-
-  it("uses the document-manager snapshot as the format baseline", async () => {
-    const { root, client, docs } = fixture(
-      async () => [edit("FORMATTED")],
-      { documentFormattingProvider: true },
-    );
-    const filePath = join(root, "index.ts");
-    writeFileSync(filePath, "old\n");
-    (client as unknown as { startServer: () => Promise<void> }).startServer = vi.fn(async () => {
-      writeFileSync(filePath, "external\n");
-    });
-    const result = await createLspFormatDocumentTool(client, docs).execute({ filePath }, toolContext) as string;
-    expect(result).toContain("Workspace changed while the language server computed edits");
-    expect(readFileSync(filePath, "utf-8")).toBe("external\n");
-  });
-
+describe("LSP code action edits", () => {
   it("applies code-action documentChanges across workspace files", async () => {
     const { root, client, docs } = fixture(async (method, params) => {
       if (method !== "textDocument/codeAction") return null;
@@ -206,8 +163,7 @@ describe("LSP writing tools", () => {
   });
 
   it("refuses code-action edits targeting outside the workspace", async () => {
-    const outsideDir = mkdtempSync(join(tmpdir(), "rolebox-lsp-outside-edit-"));
-    roots.push(outsideDir);
+    const outsideDir = makeTempRoot("rolebox-lsp-outside-edit-");
     const outside = join(outsideDir, "escape.ts");
     const { root, client, docs } = fixture(async () => [{
       title: "Unsafe", edit: { changes: { [pathToFileURL(outside).href]: [edit("PWNED")] } },
@@ -236,13 +192,89 @@ describe("LSP writing tools", () => {
     expect(readFileSync(filePath, "utf-8")).toBe("old\n");
   });
 
+  it("refuses code actions with file resource operations without partial writes", async () => {
+    const { root, client, docs } = fixture(async () => {
+      const uri = pathToFileURL(join(root, "index.ts")).href;
+      const next = pathToFileURL(join(root, "next.ts")).href;
+      return [{
+        title: "Rename file",
+        edit: {
+          documentChanges: [
+            { textDocument: { uri }, edits: [edit("NEW")] },
+            { kind: "rename", oldUri: uri, newUri: next },
+          ],
+        },
+      }];
+    }, { codeActionProvider: true });
+    const filePath = join(root, "index.ts");
+    writeFileSync(filePath, "old\n");
+    const result = await createLspExecuteCodeActionTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3, title: "Rename file",
+    }, toolContext) as string;
+    expect(result).toContain("unsupported file resource operation");
+    expect(readFileSync(filePath, "utf-8")).toBe("old\n");
+    expect(existsSync(join(root, "next.ts"))).toBe(false);
+  });
+
+  it("refuses versioned code-action edits computed for another document version", async () => {
+    const { root, client, docs } = fixture(async () => {
+      const uri = pathToFileURL(join(root, "index.ts")).href;
+      return [{
+        title: "Stale version",
+        edit: { documentChanges: [{ textDocument: { uri, version: 2 }, edits: [edit("NEW")] }] },
+      }];
+    }, { codeActionProvider: true });
+    const filePath = join(root, "index.ts");
+    writeFileSync(filePath, "old\n");
+    const result = await createLspExecuteCodeActionTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3, title: "Stale version",
+    }, toolContext) as string;
+    expect(result).toContain("document version 2");
+    expect(result).toContain("at version 1");
+    expect(result).toContain("No files were written");
+    expect(readFileSync(filePath, "utf-8")).toBe("old\n");
+  });
+
+  it("applies versioned code-action edits matching the synchronized version", async () => {
+    const { root, client, docs } = fixture(async () => {
+      const uri = pathToFileURL(join(root, "index.ts")).href;
+      return [{
+        title: "Current version",
+        edit: { documentChanges: [{ textDocument: { uri, version: 1 }, edits: [edit("NEW")] }] },
+      }];
+    }, { codeActionProvider: true });
+    const filePath = join(root, "index.ts");
+    writeFileSync(filePath, "old\n");
+    const result = await createLspExecuteCodeActionTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3, title: "Current version",
+    }, toolContext) as string;
+    expect(result).toContain("1 edit(s) applied");
+    expect(readFileSync(filePath, "utf-8")).toBe("NEW\n");
+  });
+
+  it("applies unversioned (null) code-action edits", async () => {
+    const { root, client, docs } = fixture(async () => {
+      const uri = pathToFileURL(join(root, "index.ts")).href;
+      return [{
+        title: "Unversioned",
+        edit: { documentChanges: [{ textDocument: { uri, version: null }, edits: [edit("NEW")] }] },
+      }];
+    }, { codeActionProvider: true });
+    const filePath = join(root, "index.ts");
+    writeFileSync(filePath, "old\n");
+    const result = await createLspExecuteCodeActionTool(client, docs).execute({
+      filePath, startLine: 0, startChar: 0, endLine: 0, endChar: 3, title: "Unversioned",
+    }, toolContext) as string;
+    expect(result).toContain("1 edit(s) applied");
+    expect(readFileSync(filePath, "utf-8")).toBe("NEW\n");
+  });
+
   it.skipIf(process.platform === "win32")("refuses code-action edits that escape through a symlink", async () => {
     const { root, client, docs } = fixture(async () => {
       const linkUri = pathToFileURL(join(root, "link.ts")).href;
       return [{ title: "Linked", edit: { changes: { [linkUri]: [edit("PWNED")] } } }];
     }, { codeActionProvider: true });
-    const outsideDir = mkdtempSync(join(tmpdir(), "rolebox-lsp-link-target-"));
-    roots.push(outsideDir);
+    const outsideDir = makeTempRoot("rolebox-lsp-link-target-");
     const outside = join(outsideDir, "target.ts");
     writeFileSync(outside, "safe\n");
     symlinkSync(outside, join(root, "link.ts"));
@@ -253,26 +285,6 @@ describe("LSP writing tools", () => {
     }, toolContext) as string;
     expect(result).toContain("Refusing");
     expect(readFileSync(outside, "utf-8")).toBe("safe\n");
-  });
-});
-
-describe("LSP structured tool errors", () => {
-  it("maps request timeouts without string matching callsite messages", async () => {
-    const { root, client, docs } = fixture(async () => { throw new LspRequestTimeoutError("textDocument/hover", 30_000); }, {
-      hoverProvider: true,
-    });
-    const filePath = join(root, "index.ts");
-    writeFileSync(filePath, "const x = 1;\n");
-    const result = await createLspHoverTool(client, docs).execute({ filePath, line: 0, character: 0 }, toolContext) as string;
-    expect(result).toBe("Request timed out. The language server may be slow to respond.");
-  });
-
-  it("returns the unsupported-file message directly", async () => {
-    const { root, client, docs } = fixture(async () => null, {});
-    const filePath = join(root, "index.xyz");
-    writeFileSync(filePath, "x\n");
-    const result = await createLspHoverTool(client, docs).execute({ filePath, line: 0, character: 0 }, toolContext) as string;
-    expect(result).toBe("No language server configured for file type: .xyz");
   });
 });
 

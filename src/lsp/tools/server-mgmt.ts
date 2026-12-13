@@ -2,7 +2,8 @@ import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspCapabilities } from "../types.ts";
-import { lspToolError } from "./utils.ts";
+import { LANGUAGE_SERVER_REGISTRY } from "../servers.ts";
+import { lspToolError, hasCapability } from "./utils.ts";
 import { formatDuration } from "../../utils/text-format.ts";
 
 export function createLspServersTool(
@@ -22,17 +23,21 @@ export function createLspServersTool(
         return "No language servers detected or running.";
       }
 
-      // Build a set of already-started language IDs
+      // Build a set of already-started language IDs (including stopped/failed
+      // entries) so detected-only languages are listed separately.
       const runningIds = new Set(running.map((s) => s.languageId));
+      const active = running.filter(
+        (server) => server.status === "running" || server.status === "starting" || server.status === "stopping",
+      );
 
-      // Running servers
-      if (running.length > 0) {
+      // Running servers (active lifecycles only)
+      if (active.length > 0) {
         lines.push("### Running");
         lines.push("");
         lines.push("| Language | PID | Status | Uptime | Capabilities |");
         lines.push("|----------|-----|--------|--------|--------------|");
 
-        for (const server of running) {
+        for (const server of active) {
           const uptimeMs = Date.now() - server.startedAt.getTime();
           const uptime = formatDuration(uptimeMs, "clock");
           const capSummary = summarizeCapabilities(server.capabilities);
@@ -89,10 +94,14 @@ export function createLspRestartServerTool(
       try {
         const langId = input.languageId;
 
-        // Check if the language is in the detected set
-        const registered = clientManager.detectedLanguages.includes(langId);
+        // Allow any detected language, configured language, or a server this
+        // manager already tracks (tools can start servers outside auto-detect).
+        const configured = Object.hasOwn(LANGUAGE_SERVER_REGISTRY, langId);
+        const registered = clientManager.detectedLanguages.includes(langId) ||
+          configured ||
+          clientManager.servers.has(langId);
         if (!registered) {
-          return `Language '${langId}' is not in the detected server list. Available: ${clientManager.detectedLanguages.join(", ") || "(none)"}`;
+          return `Language '${langId}' is not configured or detected. Available: ${clientManager.detectedLanguages.join(", ") || "(none)"}`;
         }
 
         await clientManager.restartServer(langId);
@@ -126,15 +135,7 @@ function summarizeCapabilities(caps: LspCapabilities | null): string {
   if (textDoc) features.push(textDoc);
 
   const check = (path: string, label: string) => {
-    const parts = path.split(".");
-    let current: unknown = caps;
-    for (const part of parts) {
-      if (current === null || typeof current !== "object") return;
-      current = (current as Record<string, unknown>)[part];
-    }
-    if (current != null && current !== false) {
-      features.push(label);
-    }
+    if (hasCapability(caps, path)) features.push(label);
   };
 
   check("completionProvider", "completion");

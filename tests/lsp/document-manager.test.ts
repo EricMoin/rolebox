@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LspDocumentManager } from "../../src/lsp/document-manager.ts";
+import { LspDocumentSyncCancelledError, LspDocumentTooLargeError } from "../../src/lsp/errors.ts";
 import type { LspClientManager } from "../../src/lsp/client-manager.ts";
 
 // ---------------------------------------------------------------------------
@@ -283,5 +284,115 @@ describe("bounded document retention", () => {
     expect(mgr.isOpen(mgr.getUri(w))).toBe(true);
     const total = [...mgr.openDocuments.values()].reduce((sum, doc) => sum + Buffer.byteLength(doc.content, "utf8"), 0);
     expect(total).toBeLessThanOrEqual(20);
+  });
+
+  it("rejects a single document larger than the byte budget before starting the server", async () => {
+    const mgr = new LspDocumentManager({ maxTotalBytes: 16 });
+    const filePath = join(tmpDir, "huge.ts");
+    writeFileSync(filePath, "x".repeat(17), "utf-8");
+
+    await expect(mgr.sync(filePath, client, "typescript")).rejects.toBeInstanceOf(LspDocumentTooLargeError);
+    expect(client.startServer).not.toHaveBeenCalled();
+    expect(client.notify).not.toHaveBeenCalled();
+    expect(mgr.openDocuments.size).toBe(0);
+    expect(mgr.isOpen(mgr.getUri(filePath))).toBe(false);
+  });
+
+  it("accepts a document exactly at the byte budget", async () => {
+    const mgr = new LspDocumentManager({ maxTotalBytes: 4 });
+    const filePath = join(tmpDir, "exact.ts");
+    writeFileSync(filePath, "abcd", "utf-8");
+
+    await mgr.sync(filePath, client, "typescript");
+    expect(mgr.isOpen(mgr.getUri(filePath))).toBe(true);
+    expect(mgr.getContent(mgr.getUri(filePath))).toBe("abcd");
+  });
+
+  it("keeps the previous snapshot when an update exceeds the byte budget", async () => {
+    const mgr = new LspDocumentManager({ maxTotalBytes: 8 });
+    const filePath = join(tmpDir, "growing.ts");
+    writeFileSync(filePath, "12345678", "utf-8");
+    await mgr.sync(filePath, client, "typescript");
+    const uri = mgr.getUri(filePath);
+    (client.notify as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+
+    writeFileSync(filePath, "123456789", "utf-8");
+    await expect(mgr.sync(filePath, client, "typescript")).rejects.toBeInstanceOf(LspDocumentTooLargeError);
+    expect(mgr.getContent(uri)).toBe("12345678");
+    expect(mgr.openDocuments.get(uri)?.version).toBe(1);
+    expect(client.notify).not.toHaveBeenCalled();
+  });
+
+  it("serializes concurrent sync operations for the same document", async () => {
+    const mgr = new LspDocumentManager();
+    let releaseFirstStart!: () => void;
+    const firstStart = new Promise<void>((resolve) => { releaseFirstStart = resolve; });
+    let startCalls = 0;
+    (client as unknown as { startServer: ReturnType<typeof vi.fn> }).startServer = vi.fn(() => {
+      startCalls++;
+      return startCalls === 1 ? firstStart : Promise.resolve();
+    });
+    const filePath = join(tmpDir, "serial.ts");
+    writeFileSync(filePath, "v1", "utf-8");
+
+    const first = mgr.sync(filePath, client, "typescript");
+    await vi.waitFor(() => expect(client.startServer).toHaveBeenCalledTimes(1));
+    writeFileSync(filePath, "v2", "utf-8");
+    const second = mgr.sync(filePath, client, "typescript");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(client.startServer).toHaveBeenCalledTimes(1);
+    expect(client.notify).not.toHaveBeenCalled();
+
+    releaseFirstStart();
+    await Promise.all([first, second]);
+    const uri = mgr.getUri(filePath);
+    expect(mgr.getContent(uri)).toBe("v2");
+    expect(mgr.openDocuments.get(uri)?.version).toBe(2);
+    const calls = (client.notify as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls;
+    expect(calls.map((call) => call[0])).toEqual(["textDocument/didOpen", "textDocument/didChange"]);
+    expect(calls[0]![1].textDocument.text).toBe("v1");
+    expect(calls[1]![1].textDocument.version).toBe(2);
+    expect(calls[1]![1].contentChanges[0].text).toBe("v2");
+  });
+
+  it("cancels a pending sync when the document is closed during server startup", async () => {
+    const mgr = new LspDocumentManager();
+    let releaseStart!: () => void;
+    (client as unknown as { startServer: ReturnType<typeof vi.fn> }).startServer = vi.fn(
+      () => new Promise<void>((resolve) => { releaseStart = resolve; }),
+    );
+    const filePath = join(tmpDir, "closing.ts");
+    writeFileSync(filePath, "content", "utf-8");
+
+    const pending = mgr.sync(filePath, client, "typescript");
+    await vi.waitFor(() => expect(client.startServer).toHaveBeenCalledTimes(1));
+    mgr.close(filePath, client);
+    releaseStart();
+
+    await expect(pending).rejects.toBeInstanceOf(LspDocumentSyncCancelledError);
+    const uri = mgr.getUri(filePath);
+    expect(mgr.isOpen(uri)).toBe(false);
+    expect(mgr.getContent(uri)).toBeUndefined();
+    expect(client.notify).not.toHaveBeenCalled();
+  });
+
+  it("closeAll cancels pending syncs that have not opened yet", async () => {
+    const mgr = new LspDocumentManager();
+    let releaseStart!: () => void;
+    (client as unknown as { startServer: ReturnType<typeof vi.fn> }).startServer = vi.fn(
+      () => new Promise<void>((resolve) => { releaseStart = resolve; }),
+    );
+    const filePath = join(tmpDir, "closing-all.ts");
+    writeFileSync(filePath, "content", "utf-8");
+
+    const pending = mgr.sync(filePath, client, "typescript");
+    await vi.waitFor(() => expect(client.startServer).toHaveBeenCalledTimes(1));
+    mgr.closeAll(client);
+    releaseStart();
+
+    await expect(pending).rejects.toBeInstanceOf(LspDocumentSyncCancelledError);
+    expect(mgr.openDocuments.size).toBe(0);
+    expect(client.notify).not.toHaveBeenCalled();
   });
 });

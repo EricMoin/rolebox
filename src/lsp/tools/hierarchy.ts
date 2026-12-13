@@ -5,29 +5,56 @@ import type { LspDocumentManager } from "../document-manager.ts";
 import {
   prepareLspDocument,
   lspToolError,
+  capabilityNotSupported,
   formatRange,
   formatSymbolKind,
+  formatUriRange,
+  responseList,
 } from "./utils.ts";
 import type {
   CallHierarchyItem,
   CallHierarchyIncomingCall,
   CallHierarchyOutgoingCall,
   TypeHierarchyItem,
+  Range,
 } from "../types.ts";
 
 const hierarchyItemSchema = z.record(z.string(), z.unknown())
   .describe("Call/Type hierarchy item (JSON object from prepare response)");
 
-function formatCallHierarchyItem(item: CallHierarchyItem, indent: string = ""): string {
-  const kind = formatSymbolKind(item.kind);
-  const detail = item.detail ? ` — ${item.detail}` : "";
-  return `${indent}- **${item.name}** (${kind})${detail}\n  ${item.uri} ${formatRange(item.range)}`;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function formatTypeHierarchyItem(item: TypeHierarchyItem, indent: string = ""): string {
+function isRangeValue(value: unknown): value is Range {
+  if (!isRecord(value) || !isRecord(value.start) || !isRecord(value.end)) return false;
+  const positionValid = (position: Record<string, unknown>): boolean =>
+    typeof position.line === "number" && Number.isInteger(position.line) &&
+    typeof position.character === "number" && Number.isInteger(position.character);
+  return positionValid(value.start) && positionValid(value.end);
+}
+
+function isHierarchyItem(value: unknown): value is CallHierarchyItem {
+  if (!isRecord(value)) return false;
+  return typeof value.name === "string" &&
+    typeof value.kind === "number" &&
+    typeof value.uri === "string" &&
+    isRangeValue(value.range) &&
+    isRangeValue(value.selectionRange);
+}
+
+function formatHierarchyItemTitle(item: CallHierarchyItem | TypeHierarchyItem): string {
   const kind = formatSymbolKind(item.kind);
   const detail = item.detail ? ` — ${item.detail}` : "";
-  return `${indent}- **${item.name}** (${kind})${detail}\n  ${item.uri} ${formatRange(item.range)}`;
+  return `**${item.name}** (${kind})${detail}`;
+}
+
+function formatHierarchyItemLocation(item: CallHierarchyItem | TypeHierarchyItem): string {
+  return formatUriRange(item.uri, item.range);
+}
+
+function formatHierarchyItem(item: CallHierarchyItem | TypeHierarchyItem, indent: string = ""): string {
+  return `${indent}- ${formatHierarchyItemTitle(item)}\n  ${formatHierarchyItemLocation(item)}`;
 }
 
 export function createLspPrepareCallHierarchyTool(
@@ -47,7 +74,8 @@ export function createLspPrepareCallHierarchyTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "callHierarchyProvider", "This language server does not support call hierarchy.",
+          input.filePath, docManager, clientManager, "callHierarchyProvider",
+          capabilityNotSupported("call hierarchy"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -62,16 +90,12 @@ export function createLspPrepareCallHierarchyTool(
           languageId,
         );
 
-        if (!result) {
-          return "No call hierarchy found at the specified position.";
-        }
-
-        const items = Array.isArray(result) ? result : [result];
+        const items = responseList(result);
         if (items.length === 0) {
           return "No call hierarchy found at the specified position.";
         }
 
-        const formatted = items.map((item) => formatCallHierarchyItem(item)).join("\n\n");
+        const formatted = items.map((item) => formatHierarchyItem(item)).join("\n\n");
         return `## Call Hierarchy — ${items.length} item(s)\n\n${formatted}`;
       } catch (err) {
         return lspToolError(err, "preparing call hierarchy");
@@ -80,36 +104,44 @@ export function createLspPrepareCallHierarchyTool(
   });
 }
 
-export function createLspIncomingCallsTool(
+interface CallHierarchyDirectionToolConfig<TCall extends { fromRanges?: Range[] }> {
+  readonly description: string;
+  readonly method: "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls";
+  readonly heading: string;
+  readonly emptyMessage: string;
+  readonly action: string;
+  readonly callItem: (call: TCall) => CallHierarchyItem;
+}
+
+function createCallHierarchyCallsTool<TCall extends { fromRanges?: Range[] }>(
+  config: CallHierarchyDirectionToolConfig<TCall>,
   clientManager: LspClientManager,
-  _docManager: LspDocumentManager,
 ) {
   return defineTool({
-    description:
-      "Retrieve incoming calls (callers) for a call hierarchy item. " +
-      "Pass an item returned from lsp_prepare_call_hierarchy.",
+    description: config.description,
     args: {
       item: hierarchyItemSchema.describe("Call hierarchy item (from lsp_prepare_call_hierarchy)"),
     },
     async execute(input) {
       try {
-        const result = await clientManager.request<CallHierarchyIncomingCall[]>(
-          "callHierarchy/incomingCalls",
+        if (!isHierarchyItem(input.item)) {
+          return "Invalid hierarchy item: expected name, kind, uri, range and selectionRange from lsp_prepare_call_hierarchy.";
+        }
+        const result = await clientManager.request<TCall[]>(
+          config.method,
           { item: input.item },
         );
 
         if (!result || result.length === 0) {
-          return "No incoming calls found for this item.";
+          return config.emptyMessage;
         }
 
-        const lines: string[] = [`## Incoming Calls (${result.length})`, ""];
+        const lines: string[] = [`## ${config.heading} (${result.length})`, ""];
         for (let i = 0; i < result.length; i++) {
           const call = result[i];
-          const from = call.from;
-          const kind = formatSymbolKind(from.kind);
-          const detail = from.detail ? ` — ${from.detail}` : "";
-          lines.push(`### ${i + 1}. **${from.name}** (${kind})${detail}`);
-          lines.push(`  ${from.uri} ${formatRange(from.range)}`);
+          const item = config.callItem(call);
+          lines.push(`### ${i + 1}. ${formatHierarchyItemTitle(item)}`);
+          lines.push(`  ${formatHierarchyItemLocation(item)}`);
           if (call.fromRanges && call.fromRanges.length > 0) {
             lines.push("  Call sites:");
             for (const r of call.fromRanges) {
@@ -121,54 +153,103 @@ export function createLspIncomingCallsTool(
 
         return lines.join("\n");
       } catch (err) {
-        return lspToolError(err, "retrieving incoming calls");
+        return lspToolError(err, config.action);
       }
     },
   });
 }
 
+export function createLspIncomingCallsTool(
+  clientManager: LspClientManager,
+  _docManager?: LspDocumentManager,
+) {
+  return createCallHierarchyCallsTool<CallHierarchyIncomingCall>({
+    description:
+      "Retrieve incoming calls (callers) for a call hierarchy item. " +
+      "Pass an item returned from lsp_prepare_call_hierarchy.",
+    method: "callHierarchy/incomingCalls",
+    heading: "Incoming Calls",
+    emptyMessage: "No incoming calls found for this item.",
+    action: "retrieving incoming calls",
+    callItem: (call) => call.from,
+  }, clientManager);
+}
+
 export function createLspOutgoingCallsTool(
   clientManager: LspClientManager,
-  _docManager: LspDocumentManager,
+  _docManager?: LspDocumentManager,
 ) {
-  return defineTool({
+  return createCallHierarchyCallsTool<CallHierarchyOutgoingCall>({
     description:
       "Retrieve outgoing calls (callees) for a call hierarchy item. " +
       "Pass an item returned from lsp_prepare_call_hierarchy.",
+    method: "callHierarchy/outgoingCalls",
+    heading: "Outgoing Calls",
+    emptyMessage: "No outgoing calls found for this item.",
+    action: "retrieving outgoing calls",
+    callItem: (call) => call.to,
+  }, clientManager);
+}
+
+interface TypeHierarchyRelationConfig {
+  readonly description: string;
+  readonly method: "typeHierarchy/supertypes" | "typeHierarchy/subtypes";
+  readonly heading: string;
+  readonly emptyMessage: string;
+  readonly action: string;
+}
+
+function createTypeHierarchyRelationTool(
+  config: TypeHierarchyRelationConfig,
+  clientManager: LspClientManager,
+  docManager: LspDocumentManager,
+) {
+  return defineTool({
+    description: config.description,
     args: {
-      item: hierarchyItemSchema.describe("Call hierarchy item (from lsp_prepare_call_hierarchy)"),
+      filePath: z.string().describe("Absolute path to the file"),
+      line: z.number().int().min(0).describe("Line (0-based)"),
+      character: z.number().int().min(0).describe("Character (0-based)"),
     },
     async execute(input) {
       try {
-        const result = await clientManager.request<CallHierarchyOutgoingCall[]>(
-          "callHierarchy/outgoingCalls",
-          { item: input.item },
+        const doc = await prepareLspDocument(
+          input.filePath, docManager, clientManager, "typeHierarchyProvider",
+          capabilityNotSupported("type hierarchy"),
+        );
+        if (typeof doc === "string") return doc;
+        const languageId = doc.languageId;
+        const uri = doc.uri;
+
+        const prepared = await clientManager.request<TypeHierarchyItem | TypeHierarchyItem[]>(
+          "textDocument/prepareTypeHierarchy",
+          {
+            textDocument: { uri },
+            position: { line: input.line, character: input.character },
+          },
+          languageId,
+        );
+
+        const items = responseList(prepared);
+        if (items.length === 0) {
+          return "No type hierarchy found at the specified position.";
+        }
+
+        const result = await clientManager.request<TypeHierarchyItem[]>(
+          config.method,
+          { item: items[0] },
         );
 
         if (!result || result.length === 0) {
-          return "No outgoing calls found for this item.";
+          return config.emptyMessage;
         }
 
-        const lines: string[] = [`## Outgoing Calls (${result.length})`, ""];
-        for (let i = 0; i < result.length; i++) {
-          const call = result[i];
-          const to = call.to;
-          const kind = formatSymbolKind(to.kind);
-          const detail = to.detail ? ` — ${to.detail}` : "";
-          lines.push(`### ${i + 1}. **${to.name}** (${kind})${detail}`);
-          lines.push(`  ${to.uri} ${formatRange(to.range)}`);
-          if (call.fromRanges && call.fromRanges.length > 0) {
-            lines.push("  Call sites:");
-            for (const r of call.fromRanges) {
-              lines.push(`    - ${formatRange(r)}`);
-            }
-          }
-          lines.push("");
-        }
-
-        return lines.join("\n");
+        const formatted = result
+          .map((item) => formatHierarchyItem(item))
+          .join("\n\n");
+        return `## ${config.heading} (${result.length})\n\n${formatted}`;
       } catch (err) {
-        return lspToolError(err, "retrieving outgoing calls");
+        return lspToolError(err, config.action);
       }
     },
   });
@@ -178,119 +259,28 @@ export function createLspTypeHierarchySupertypesTool(
   clientManager: LspClientManager,
   docManager: LspDocumentManager,
 ) {
-  return defineTool({
+  return createTypeHierarchyRelationTool({
     description:
       "Retrieve supertypes (parent types) for a symbol at the given position. " +
       "Returns parent type hierarchy items.",
-    args: {
-      filePath: z.string().describe("Absolute path to the file"),
-      line: z.number().int().min(0).describe("Line (0-based)"),
-      character: z.number().int().min(0).describe("Character (0-based)"),
-    },
-    async execute(input) {
-      try {
-        const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "typeHierarchyProvider", "This language server does not support type hierarchy.",
-        );
-        if (typeof doc === "string") return doc;
-        const languageId = doc.languageId;
-        const uri = doc.uri;
-
-        const prepared = await clientManager.request<TypeHierarchyItem | TypeHierarchyItem[]>(
-          "textDocument/prepareTypeHierarchy",
-          {
-            textDocument: { uri },
-            position: { line: input.line, character: input.character },
-          },
-          languageId,
-        );
-
-        if (!prepared) {
-          return "No type hierarchy found at the specified position.";
-        }
-
-        const items = Array.isArray(prepared) ? prepared : [prepared];
-        if (items.length === 0) {
-          return "No type hierarchy found at the specified position.";
-        }
-
-        // Use the first prepared item to query supertypes
-        const result = await clientManager.request<TypeHierarchyItem[]>(
-          "typeHierarchy/supertypes",
-          { item: items[0] },
-        );
-
-        if (!result || result.length === 0) {
-          return "No supertypes found for this symbol.";
-        }
-
-        const formatted = result
-          .map((item) => formatTypeHierarchyItem(item))
-          .join("\n\n");
-        return `## Supertypes (${result.length})\n\n${formatted}`;
-      } catch (err) {
-        return lspToolError(err, "retrieving supertypes");
-      }
-    },
-  });
+    method: "typeHierarchy/supertypes",
+    heading: "Supertypes",
+    emptyMessage: "No supertypes found for this symbol.",
+    action: "retrieving supertypes",
+  }, clientManager, docManager);
 }
 
 export function createLspTypeHierarchySubtypesTool(
   clientManager: LspClientManager,
   docManager: LspDocumentManager,
 ) {
-  return defineTool({
+  return createTypeHierarchyRelationTool({
     description:
       "Retrieve subtypes (child types) for a symbol at the given position. " +
       "Returns child type hierarchy items.",
-    args: {
-      filePath: z.string().describe("Absolute path to the file"),
-      line: z.number().int().min(0).describe("Line (0-based)"),
-      character: z.number().int().min(0).describe("Character (0-based)"),
-    },
-    async execute(input) {
-      try {
-        const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "typeHierarchyProvider", "This language server does not support type hierarchy.",
-        );
-        if (typeof doc === "string") return doc;
-        const languageId = doc.languageId;
-        const uri = doc.uri;
-
-        const prepared = await clientManager.request<TypeHierarchyItem | TypeHierarchyItem[]>(
-          "textDocument/prepareTypeHierarchy",
-          {
-            textDocument: { uri },
-            position: { line: input.line, character: input.character },
-          },
-          languageId,
-        );
-
-        if (!prepared) {
-          return "No type hierarchy found at the specified position.";
-        }
-
-        const items = Array.isArray(prepared) ? prepared : [prepared];
-        if (items.length === 0) {
-          return "No type hierarchy found at the specified position.";
-        }
-
-        const result = await clientManager.request<TypeHierarchyItem[]>(
-          "typeHierarchy/subtypes",
-          { item: items[0] },
-        );
-
-        if (!result || result.length === 0) {
-          return "No subtypes found for this symbol.";
-        }
-
-        const formatted = result
-          .map((item) => formatTypeHierarchyItem(item))
-          .join("\n\n");
-        return `## Subtypes (${result.length})\n\n${formatted}`;
-      } catch (err) {
-        return lspToolError(err, "retrieving subtypes");
-      }
-    },
-  });
+    method: "typeHierarchy/subtypes",
+    heading: "Subtypes",
+    emptyMessage: "No subtypes found for this symbol.",
+    action: "retrieving subtypes",
+  }, clientManager, docManager);
 }

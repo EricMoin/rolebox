@@ -1,9 +1,9 @@
 import type { Position } from "./types.ts";
 
 /**
- * Convert byte offset in file content to LSP Position (0-based line/character).
- * LSP spec mandates UTF-16 code unit counting. Surrogate pairs (codepoints > U+FFFF)
- * count as 2 UTF-16 code units, which is the natural behavior of charCodeAt iteration.
+ * Convert a UTF-16 code unit offset in file content to LSP Position (0-based
+ * line/character). LSP counts characters in UTF-16 code units, so surrogate
+ * pairs (codepoints > U+FFFF) count as 2.
  */
 export function offsetToPosition(text: string, offset: number): Position {
   const clampedOffset = Math.max(0, Math.min(offset, text.length));
@@ -12,14 +12,9 @@ export function offsetToPosition(text: string, offset: number): Position {
   let character = 0;
 
   for (let i = 0; i < clampedOffset; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 0x0a) {
+    if (text.charCodeAt(i) === 0x0a) {
       line++;
       character = 0;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      character++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      character++;
     } else {
       character++;
     }
@@ -29,38 +24,43 @@ export function offsetToPosition(text: string, offset: number): Position {
 }
 
 /**
- * Convert LSP Position (0-based line/character) to byte offset in file content.
- * Handles UTF-16 surrogate pairs per LSP spec.
+ * Convert an LSP Position (0-based line/character, UTF-16 code units) to a
+ * UTF-16 code unit offset in `text`.
+ *
+ * A position past the last line, or a character past the end of its line,
+ * clamps to the end of the text or line respectively. A trailing newline
+ * therefore defines a valid empty final line starting at `text.length`.
  */
 export function positionToOffset(text: string, position: Position): number {
-  const { line, character } = position;
+  const line = normalizePositionNumber(position.line);
+  const character = normalizePositionNumber(position.character);
 
-  let currentLine = 0;
-  let lineStart = 0;
-
-  for (let i = 0; i < text.length; i++) {
-    if (currentLine === line) {
-      lineStart = i;
-      break;
-    }
-    if (text.charCodeAt(i) === 0x0a) {
-      currentLine++;
-    }
-  }
-
-  if (currentLine < line) {
-    return text.length;
-  }
+  const lineStart = findLineStart(text, line);
+  if (lineStart === undefined) return text.length;
 
   let offset = lineStart;
-  let charCount = 0;
-
-  while (offset < text.length && charCount < character) {
-    const code = text.charCodeAt(offset);
-    if (code === 0x0a) break;
+  let remaining = character;
+  while (offset < text.length && remaining > 0) {
+    if (text.charCodeAt(offset) === 0x0a) break;
     offset++;
-    charCount++;
+    remaining--;
   }
 
   return offset;
+}
+
+function normalizePositionNumber(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.floor(value));
+}
+
+function findLineStart(text: string, line: number): number | undefined {
+  if (line === 0) return 0;
+  let currentLine = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) !== 0x0a) continue;
+    currentLine++;
+    if (currentLine === line) return i + 1;
+  }
+  return undefined;
 }

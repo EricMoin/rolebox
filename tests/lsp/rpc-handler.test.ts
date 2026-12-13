@@ -6,6 +6,7 @@ import {
   resolveLanguageIdFromParams,
 } from "../../src/lsp/rpc-handler.ts";
 import type { LspServerState, Diagnostic } from "../../src/lsp/types.ts";
+import { LspResponseError } from "../../src/lsp/errors.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -27,8 +28,8 @@ function makeServerState(overrides: Partial<LspServerState> = {}): LspServerStat
 
 /**
  * processBuffer() invokes its dispatch callback with the languageId, the server
- * state and the parsed message (src/lsp/rpc-handler.ts:18-21). Declare the
- * double with that signature so `mock.calls[0]` is a real tuple, not `[]`.
+ * state and the parsed message. Declare the double with that signature so
+ * `mock.calls[0]` is a real tuple, not `[]`.
  */
 function makeDispatchMock() {
   return vi.fn<(languageId: string, state: LspServerState, msg: unknown) => void>(
@@ -77,6 +78,15 @@ describe("writeMessage", () => {
     expect(parts.length).toBe(2);
     const parsed = JSON.parse(parts[1]!);
     expect(parsed).toEqual(msg);
+  });
+
+  it("refuses to write when stdin is unavailable or closed", () => {
+    expect(() => writeMessage({ stdin: null }, { jsonrpc: "2.0", method: "x" }))
+      .toThrow("stdin is unavailable");
+    expect(() => writeMessage({ stdin: { write: () => {}, destroyed: true } }, { jsonrpc: "2.0", method: "x" }))
+      .toThrow("stdin is closed");
+    expect(() => writeMessage({ stdin: { write: () => {}, writableEnded: true } }, { jsonrpc: "2.0", method: "x" }))
+      .toThrow("stdin is closed");
   });
 
   it("computes Content-Length based on Buffer.byteLength", () => {
@@ -165,7 +175,7 @@ describe("processBuffer", () => {
     expect(dispatchMock).not.toHaveBeenCalled();
   });
 
-  it("trims buffer when it exceeds 1MB without a valid header", () => {
+  it("discards an oversized header block without a valid delimiter", () => {
     const state = makeServerState();
     const junk = Buffer.alloc(1024 * 1024 + 1, 0x41); // 'A' * 1MB + 1
 
@@ -348,9 +358,65 @@ describe("dispatchMessage", () => {
 
     const errArg = reject.mock.calls[0]![0];
     expect(errArg.message).toContain("Method not found");
+    expect(errArg).toBeInstanceOf(LspResponseError);
+    expect((errArg as LspResponseError).code).toBe(-32601);
     expect(resolve).not.toHaveBeenCalled();
     expect(state.pendingRequests.has(1)).toBe(false);
     clearTimeout(timeout);
+  });
+
+  it("preserves JSON-RPC error code and data on the rejected error", () => {
+    const reject = vi.fn<(error: Error) => void>(() => {});
+    const timeout = setTimeout(() => {}, 10_000);
+    const state = makeServerState();
+    state.pendingRequests.set(2, { resolve: vi.fn(), reject, timeout });
+
+    dispatchMessage("typescript", state, {
+      jsonrpc: "2.0",
+      id: 2,
+      error: { code: -32001, message: "Overloaded", data: { retryAfter: 5 } },
+    });
+
+    const error = reject.mock.calls[0]![0] as LspResponseError;
+    expect(error).toBeInstanceOf(LspResponseError);
+    expect(error.code).toBe(-32001);
+    expect(error.data).toEqual({ retryAfter: 5 });
+    expect(error.message).toContain("Overloaded");
+    clearTimeout(timeout);
+  });
+
+  it("drops malformed diagnostic entries while keeping valid ones", () => {
+    const state = makeServerState();
+    const valid: Diagnostic = {
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+      severity: 2,
+      message: "careful",
+      source: "ts",
+    };
+    dispatchMessage("typescript", state, {
+      jsonrpc: "2.0",
+      method: "textDocument/publishDiagnostics",
+      params: {
+        uri: "file:///test.ts",
+        diagnostics: [
+          null,
+          42,
+          { message: "missing range" },
+          { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } },
+          {
+            range: { start: { line: -1, character: 0 }, end: { line: 0, character: 1 } },
+            message: "negative line",
+          },
+          {
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+            severity: 9,
+            message: "bad severity",
+          },
+          valid,
+        ],
+      },
+    });
+    expect(state.diagnosticCache.get("file:///test.ts")).toEqual([valid]);
   });
 
   it("handles textDocument/publishDiagnostics notification", () => {
@@ -380,26 +446,32 @@ describe("dispatchMessage", () => {
     expect(state.diagnosticCache.size).toBe(0);
   });
 
-  it("does not crash on unknown notification", () => {
-    const state = makeServerState();
-    expect(() => {
+  it("ignores unknown notifications and unknown response ids without writing or mutating state", () => {
+    const write = vi.fn();
+    const resolve = vi.fn();
+    const timeout = setTimeout(() => {}, 10_000);
+    const state = makeServerState({
+      process: { stdin: { write } } as unknown as LspServerState["process"],
+      pendingRequests: new Map([[1, { resolve, reject: vi.fn(), timeout }]]),
+    });
+    try {
       dispatchMessage("typescript", state, {
         jsonrpc: "2.0",
         method: "unknown/notification",
         params: {},
       });
-    }).not.toThrow();
-  });
-
-  it("does not crash on response for unknown request id", () => {
-    const state = makeServerState();
-    expect(() => {
       dispatchMessage("typescript", state, {
         jsonrpc: "2.0",
         id: 999,
         result: "orphan",
       });
-    }).not.toThrow();
+      expect(write).not.toHaveBeenCalled();
+      expect(state.pendingRequests.has(1)).toBe(true);
+      expect(resolve).not.toHaveBeenCalled();
+      expect(state.diagnosticCache.size).toBe(0);
+    } finally {
+      clearTimeout(timeout);
+    }
   });
 });
 
@@ -408,41 +480,44 @@ describe("dispatchMessage", () => {
 // ---------------------------------------------------------------------------
 
 describe("resolveLanguageIdFromParams", () => {
-  it.each(["relative/file.ts", "C:\\project\\file.ts", "/project/file.ts"])("accepts a plain path without throwing: %s", uri => {
-    expect(resolveLanguageIdFromParams({ textDocument: { uri } })).toBe("typescript");
+  it.each([
+    ["relative/file.ts", "typescript"],
+    ["C:\\project\\file.ts", "typescript"],
+    ["/project/file.ts", "typescript"],
+    ["file:///test.py", "python"],
+  ])("resolves %s to %s", (uri, expected) => {
+    expect(resolveLanguageIdFromParams({ textDocument: { uri } })).toBe(expected);
   });
-  it.each(["not a URI", "http://[invalid", "file:///bad%encoding"])("does not throw for an invalid URI: %s", uri => {
-    expect(() => resolveLanguageIdFromParams({ textDocument: { uri } })).not.toThrow();
-  });
+
   it("routes hierarchy requests using the item's URI", () => {
     expect(resolveLanguageIdFromParams({ item: { uri: "file:///project/file.ts" } })).toBe("typescript");
   });
-  it("returns typescript for .ts file", () => {
-    const result = resolveLanguageIdFromParams({ textDocument: { uri: "file:///test.ts" } });
-    expect(result).toBe("typescript");
-  });
 
-  it("returns python for .py file", () => {
-    const result = resolveLanguageIdFromParams({ textDocument: { uri: "file:///test.py" } });
-    expect(result).toBe("python");
-  });
+  it.each(["not a URI", "http://[invalid", "file:///bad%encoding"])(
+    "returns undefined for an invalid URI without throwing: %s",
+    (uri) => {
+      expect(resolveLanguageIdFromParams({ textDocument: { uri } })).toBeUndefined();
+    },
+  );
 
-  it("returns undefined for unknown extension", () => {
-    const result = resolveLanguageIdFromParams({ textDocument: { uri: "file:///test.xyz" } });
-    expect(result).toBeUndefined();
-  });
+  it.each(["file:///test.xyz", "file:///file.unknown"])(
+    "returns undefined for an unknown extension: %s",
+    (uri) => {
+      expect(resolveLanguageIdFromParams({ textDocument: { uri } })).toBeUndefined();
+    },
+  );
 
-  it("returns undefined when params is not an object", () => {
-    expect(resolveLanguageIdFromParams(null as unknown as object)).toBeUndefined();
-    expect(resolveLanguageIdFromParams(undefined as unknown as object)).toBeUndefined();
-    expect(resolveLanguageIdFromParams("string" as unknown as object)).toBeUndefined();
-  });
+  it.each([null, undefined, "string"])(
+    "returns undefined when params is not an object: %j",
+    (params) => {
+      expect(resolveLanguageIdFromParams(params as unknown as object)).toBeUndefined();
+    },
+  );
 
-  it("returns undefined when textDocument is missing", () => {
-    expect(resolveLanguageIdFromParams({})).toBeUndefined();
-  });
-
-  it("returns undefined when textDocument.uri is missing", () => {
-    expect(resolveLanguageIdFromParams({ textDocument: {} })).toBeUndefined();
+  it.each([
+    ["missing textDocument.uri", { textDocument: {} }],
+    ["missing textDocument", {}],
+  ])("returns undefined when %s", (_label, params) => {
+    expect(resolveLanguageIdFromParams(params)).toBeUndefined();
   });
 });

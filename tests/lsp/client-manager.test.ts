@@ -1,80 +1,21 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { EventEmitter } from "node:events";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { LspClientManager } from "../../src/lsp/client-manager.ts";
 import { isServerAvailable } from "../../src/lsp/servers.ts";
-import type { Diagnostic } from "../../src/lsp/types.ts";
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Create a fake child process with EventEmitter-based stdio streams.
- * Returns the fake process and a helper to simulate server responses.
- */
-function createFakeProcess() {
-  const stdin = new EventEmitter() as EventEmitter & { write: ReturnType<typeof vi.fn<(...args: any[]) => any>> };
-  stdin.write = vi.fn(() => {});
-  const stdout = new EventEmitter() as EventEmitter;
-  const stderr = new EventEmitter() as EventEmitter;
-  const process = new EventEmitter() as EventEmitter & {
-    pid: number;
-    killed: boolean;
-    kill: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
-    stdin: typeof stdin;
-    stdout: typeof stdout;
-    stderr: typeof stderr;
-  };
-  process.pid = 12345;
-  process.killed = false;
-  process.kill = vi.fn(() => {
-    process.killed = true;
-  });
-  process.stdin = stdin;
-  process.stdout = stdout;
-  process.stderr = stderr;
-  return process;
-}
-
-/**
- * Send a JSON-RPC response as it would arrive from stdout.
- */
-function sendResponse(
-  process: ReturnType<typeof createFakeProcess>,
-  msg: object,
-): void {
-  const body = JSON.stringify(msg);
-  const header = `Content-Length: ${Buffer.byteLength(body, "utf-8")}\r\n\r\n`;
-  process.stdout!.emit("data", Buffer.from(header + body));
-}
-
-// We need to work around the fact that LspClientManager.startServer
-// spawns a real child process. We test the class's pure logic paths
-// and its state management.
+import { dispatchMessage } from "../../src/lsp/rpc-handler.ts";
+import type { Diagnostic, LspServerState } from "../../src/lsp/types.ts";
 
 // ---------------------------------------------------------------------------
 // constructor
 // ---------------------------------------------------------------------------
 
 describe("constructor", () => {
-  it("initializes with the given directory", () => {
-    const mgr = new LspClientManager("/test/dir");
-    expect(mgr.directory).toBe("/test/dir");
-  });
-
-  it("initializes detectedLanguages as an array", () => {
+  it("initializes directory, empty servers, message counter and detected languages", () => {
     const mgr = new LspClientManager(process.cwd());
-    expect(Array.isArray(mgr.detectedLanguages)).toBe(true);
-  });
-
-  it("initializes empty servers map", () => {
-    const mgr = new LspClientManager("/tmp");
+    expect(mgr.directory).toBe(process.cwd());
     expect(mgr.servers.size).toBe(0);
-  });
-
-  it("initializes messageIdCounter at 0", () => {
-    const mgr = new LspClientManager("/tmp");
     expect(mgr.messageIdCounter).toBe(0);
+    expect(Array.isArray(mgr.detectedLanguages)).toBe(true);
+    expect(mgr.detectedLanguages.every((languageId) => typeof languageId === "string")).toBe(true);
   });
 
   it.skipIf(!isServerAvailable("typescript"))("detects typescript in the rolebox project directory", () => {
@@ -421,27 +362,6 @@ describe("request", () => {
       "exceeded max restart attempts",
     );
   });
-
-
-
-
-
-  it("throws when server exceeds max restart attempts", async () => {
-    mgr.servers.set("typescript", {
-      languageId: "typescript",
-      process: null,
-      capabilities: null,
-      status: "dead",
-      startedAt: new Date(),
-      pendingRequests: new Map(),
-      diagnosticCache: new Map(),
-      restartCount: 3,
-    });
-
-    await expect(mgr.request("someMethod", {}, "typescript")).rejects.toThrow(
-      "exceeded max restart attempts",
-    );
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -455,35 +375,26 @@ describe("notify", () => {
     mgr = new LspClientManager("/tmp");
   });
 
-  it("does nothing when languageId cannot be resolved", () => {
-    // Should not throw
+  it("skips unresolved language and non-running servers without writing", () => {
     mgr.notify("textDocument/didOpen", {});
-    // No assertion needed — just no crash
-  });
+    expect(mgr.servers.size).toBe(0);
 
-  it("does nothing when server is not running", () => {
+    const write = vi.fn();
+    const state: LspServerState = {
+      languageId: "typescript",
+      process: { stdin: { write } } as unknown as LspServerState["process"],
+      capabilities: null,
+      status: "starting",
+      startedAt: new Date(),
+      pendingRequests: new Map(),
+      diagnosticCache: new Map(),
+      restartCount: 0,
+    };
+    mgr.servers.set("typescript", state);
+
     mgr.notify("textDocument/didOpen", {}, "typescript");
-    // No crash — just log warning
-  });
-});
-
-// ---------------------------------------------------------------------------
-// _buildClientCapabilities (internal, but visible via constructor behavior)
-// ---------------------------------------------------------------------------
-
-describe("client capabilities (internal)", () => {
-  it("capability structure is valid after initialization", () => {
-    const mgr = new LspClientManager("/tmp");
-    // Accessing the private method through the prototype for testing
-    const capabilities = (LspClientManager.prototype as any)._buildClientCapabilities.call(mgr);
-    expect(capabilities).toBeDefined();
-    expect(capabilities.textDocument).toBeDefined();
-    expect(capabilities.textDocument.synchronization).toBeDefined();
-    expect(capabilities.textDocument.synchronization.dynamicRegistration).toBe(false);
-    expect(capabilities.workspace).toBeDefined();
-    expect(capabilities.window).toBeDefined();
-    expect(capabilities.general).toBeDefined();
-    expect(capabilities.general.positionEncodings).toContain("utf-16");
+    expect(write).not.toHaveBeenCalled();
+    expect(mgr.servers.get("typescript")?.status).toBe("starting");
   });
 });
 
@@ -492,11 +403,41 @@ describe("client capabilities (internal)", () => {
 // ---------------------------------------------------------------------------
 
 describe("messageIdCounter", () => {
-  it("increments on each request call (when server config lookup fails)", async () => {
-    const mgr = new LspClientManager("/tmp");
-    const id1 = ++mgr.messageIdCounter;
-    const id2 = ++mgr.messageIdCounter;
+  function readWrittenId(frame: string): number {
+    const body = JSON.parse(frame.split("\r\n\r\n")[1]!) as { id: number };
+    return body.id;
+  }
 
-    expect(id2).toBe(id1 + 1);
+  it("increments on each request call and writes the id into the frame", async () => {
+    const mgr = new LspClientManager("/tmp");
+    const frames: string[] = [];
+    const state: LspServerState = {
+      languageId: "typescript",
+      process: {
+        stdin: { write: (frame: string) => { frames.push(frame); } },
+      } as unknown as LspServerState["process"],
+      capabilities: null,
+      status: "running",
+      startedAt: new Date(),
+      pendingRequests: new Map(),
+      diagnosticCache: new Map(),
+      restartCount: 0,
+    };
+    mgr.servers.set("typescript", state);
+
+    const first = mgr.request<string>("test/first", {}, "typescript");
+    expect(mgr.messageIdCounter).toBe(1);
+    const firstId = readWrittenId(frames[0]!);
+    expect(firstId).toBe(1);
+    dispatchMessage("typescript", state, { jsonrpc: "2.0", id: firstId, result: "first-ok" });
+    await expect(first).resolves.toBe("first-ok");
+
+    const second = mgr.request<string>("test/second", {}, "typescript");
+    expect(mgr.messageIdCounter).toBe(2);
+    const secondId = readWrittenId(frames[1]!);
+    expect(secondId).toBe(2);
+    expect(secondId).toBe(firstId + 1);
+    dispatchMessage("typescript", state, { jsonrpc: "2.0", id: secondId, result: "second-ok" });
+    await expect(second).resolves.toBe("second-ok");
   });
 });

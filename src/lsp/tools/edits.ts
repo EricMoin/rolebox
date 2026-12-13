@@ -1,30 +1,80 @@
 /** Shared text-edit application, path confinement and atomic LSP writes. */
 
 import { fileURLToPath } from "node:url";
+import { normalizeDocumentUri } from "../uri.ts";
 import { positionToOffset } from "../position.ts";
-import type { TextEdit } from "../types.ts";
+import type { LspClientManager } from "../client-manager.ts";
+import type { LspDocumentManager } from "../document-manager.ts";
+import type { TextEdit, WorkspaceEdit } from "../types.ts";
+import { extractLanguageId } from "./utils.ts";
+import { createSubLogger } from "../../logger.ts";
+import { errorText } from "../../utils/error-text.ts";
 import { resolveWithinRoot } from "../../utils/workspace-path.ts";
 import { withPathLocks } from "../../hashline/path-lock.ts";
 import { atomicWriteFile, atomicWriteBatch, verifyFileUnchanged } from "../../hashline/atomic-write.ts";
 import { canonicalizeFileContent, computeFileVersion } from "../../hashline/hash.ts";
 
-/** Apply non-overlapping LSP text edits to content in reverse offset order. */
-export function applyTextEdits(content: string, edits: TextEdit[]): string {
-  const sorted = [...edits].sort((a, b) => {
-    const aStart = positionToOffset(content, a.range.start);
-    const bStart = positionToOffset(content, b.range.start);
-    if (bStart !== aStart) return bStart - aStart;
-    const aEnd = positionToOffset(content, a.range.end);
-    const bEnd = positionToOffset(content, b.range.end);
-    return bEnd - aEnd;
-  });
-  let result = content;
-  for (const edit of sorted) {
-    const start = positionToOffset(result, edit.range.start);
-    const end = positionToOffset(result, edit.range.end);
-    result = result.slice(0, start) + edit.newText + result.slice(end);
+/** Shared refusal trailer: these guards run before any filesystem write. */
+export const NO_FILES_WRITTEN = "No files were written.";
+
+const log = createSubLogger("lsp:edits");
+
+export class LspInvalidTextEditError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LspInvalidTextEditError";
   }
-  return result;
+}
+
+interface ResolvedTextEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly newText: string;
+  readonly index: number;
+}
+
+/**
+ * Apply non-overlapping LSP text edits against the original `content`.
+ *
+ * Every range is converted to UTF-16 code unit offsets once, validated for
+ * reversed or overlapping ranges, then applied in-order while slicing the
+ * untouched original content. Invalid edits throw before any content is
+ * produced so callers cannot write a partial or corrupted result.
+ */
+export function applyTextEdits(content: string, edits: readonly TextEdit[]): string {
+  const resolved: ResolvedTextEdit[] = edits.map((edit, index) => {
+    const start = positionToOffset(content, edit.range.start);
+    const end = positionToOffset(content, edit.range.end);
+    if (start > end) {
+      throw new LspInvalidTextEditError(
+        `Invalid LSP text edit #${index}: range start (${edit.range.start.line}:${edit.range.start.character}) ` +
+        `resolves after range end (${edit.range.end.line}:${edit.range.end.character}).`,
+      );
+    }
+    return { start, end, newText: edit.newText, index };
+  });
+
+  resolved.sort((a, b) => a.start - b.start || a.end - b.end || a.index - b.index);
+
+  let previous: ResolvedTextEdit | undefined;
+  for (const edit of resolved) {
+    if (previous && edit.start < previous.end) {
+      throw new LspInvalidTextEditError(
+        `Overlapping LSP text edits: edit #${previous.index} [${previous.start}, ${previous.end}) ` +
+        `overlaps edit #${edit.index} [${edit.start}, ${edit.end}).`,
+      );
+    }
+    previous = edit;
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const edit of resolved) {
+    parts.push(content.slice(cursor, edit.start), edit.newText);
+    cursor = edit.end;
+  }
+  parts.push(content.slice(cursor));
+  return parts.join("");
 }
 
 /** Resolve one edit target under the workspace root, refusing escapes. */
@@ -55,6 +105,148 @@ export function pathFromFileUri(root: string, uri: string): string {
     throw new Error(`Refusing workspace edit for invalid file URI: ${uri}`);
   }
   return resolveWorkspaceEditPath(root, path);
+}
+
+export interface CollectedTextEditTarget {
+  readonly uri: string;
+  readonly filePath: string;
+  readonly edits: TextEdit[];
+  /** Document versions declared in `documentChanges` (absent for `changes`). */
+  readonly versions: (number | null)[];
+}
+
+export interface CollectedWorkspaceEdit {
+  readonly targets: CollectedTextEditTarget[];
+  readonly resourceOperations: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Parse a WorkspaceEdit into path-confined, per-file text-edit targets.
+ *
+ * Per LSP semantics, the mere presence of `documentChanges` makes it
+ * authoritative and `changes` is not merged in; malformed shapes are refused.
+ * File resource operations are reported separately so each tool can enforce its
+ * own behavior instead of silently applying a partial edit.
+ */
+export function collectWorkspaceTextEdits(edit: WorkspaceEdit, root: string): CollectedWorkspaceEdit {
+  const byPath = new Map<string, CollectedTextEditTarget>();
+  const resourceOperations: string[] = [];
+  const add = (uri: unknown, edits: unknown, version?: unknown): void => {
+    if (typeof uri !== "string" || !Array.isArray(edits)) {
+      throw new Error("Malformed WorkspaceEdit: text edit target must be a URI and an edits array");
+    }
+    if (version !== undefined && version !== null && typeof version !== "number") {
+      throw new Error("Malformed WorkspaceEdit: textDocument.version must be a number or null");
+    }
+    const filePath = pathFromFileUri(root, uri);
+    const existing = byPath.get(filePath);
+    if (existing) {
+      existing.edits.push(...(edits as TextEdit[]));
+      if (version !== undefined) existing.versions.push(version as number | null);
+    } else {
+      byPath.set(filePath, {
+        uri,
+        filePath,
+        edits: [...(edits as TextEdit[])],
+        versions: version === undefined ? [] : [version as number | null],
+      });
+    }
+  };
+
+  if ("documentChanges" in edit) {
+    if (!Array.isArray(edit.documentChanges)) {
+      throw new Error("Malformed WorkspaceEdit: documentChanges must be an array");
+    }
+    for (const change of edit.documentChanges) {
+      if (!isRecord(change)) throw new Error("Malformed WorkspaceEdit: documentChanges entry must be an object");
+      if (change.kind === "create" || change.kind === "rename" || change.kind === "delete") {
+        resourceOperations.push(change.kind);
+        continue;
+      }
+      if (!isRecord(change.textDocument)) {
+        throw new Error("Malformed WorkspaceEdit: documentChanges entry is not a textDocument edit or file operation");
+      }
+      add(change.textDocument.uri, change.edits, change.textDocument.version);
+    }
+  } else if (edit.changes) {
+    for (const [uri, edits] of Object.entries(edit.changes)) add(uri, edits);
+  }
+  return { targets: [...byPath.values()], resourceOperations };
+}
+
+/** Refuse edits containing file resource operations that this client cannot apply. */
+export function assertNoResourceOperations(collected: CollectedWorkspaceEdit): void {
+  if (collected.resourceOperations.length === 0) return;
+  throw new Error(
+    "Refusing workspace edit with unsupported file resource operation(s) " +
+    `(${collected.resourceOperations.join(", ")}). ${NO_FILES_WRITTEN}`,
+  );
+}
+
+/**
+ * Verify versioned documentChanges against the synchronized document versions.
+ * A versioned edit computed for another version (or for a document that is not
+ * open) would apply to content the server did not see, so it is refused.
+ */
+export function assertWorkspaceEditVersions(
+  targets: readonly CollectedTextEditTarget[],
+  docManager: LspDocumentManager,
+): void {
+  for (const target of targets) {
+    for (const version of target.versions) {
+      if (version === null) continue;
+      const currentVersion = docManager.getVersion(normalizeDocumentUri(target.uri));
+      if (currentVersion === undefined || currentVersion !== version) {
+        const state = currentVersion === undefined ? "not open" : `at version ${currentVersion}`;
+        throw new Error(
+          `Refusing workspace edit for ${target.uri}: the language server computed edits for document ` +
+          `version ${version}, but the synchronized document is ${state}. ` +
+          `Re-sync the document and retry. ${NO_FILES_WRITTEN}`,
+        );
+      }
+    }
+  }
+}
+
+/** Synchronized snapshot content for a WorkspaceEdit target, when available. */
+export function synchronizedEditBaseline(uri: string, docManager: LspDocumentManager): string | undefined {
+  return docManager.getContent(normalizeDocumentUri(uri));
+}
+
+/** Parse and validate a WorkspaceEdit target list ready for application. */
+export function collectApplicableWorkspaceTextEdits(
+  edit: WorkspaceEdit,
+  root: string,
+  docManager: LspDocumentManager,
+): CollectedWorkspaceEdit {
+  const collected = collectWorkspaceTextEdits(edit, root);
+  assertNoResourceOperations(collected);
+  assertWorkspaceEditVersions(collected.targets, docManager);
+  return collected;
+}
+
+/** Best-effort LSP resync of files changed by a workspace edit or format. */
+export async function resyncDocumentsAfterEdit(
+  filePaths: readonly string[],
+  docManager: LspDocumentManager,
+  clientManager: LspClientManager,
+): Promise<void> {
+  for (const filePath of filePaths) {
+    try {
+      await docManager.sync(filePath, clientManager, extractLanguageId(filePath));
+    } catch (error) {
+      // Best-effort sync after a write, but a failure leaves the server's view
+      // stale, so surface it in the log instead of swallowing silently.
+      log.warn("Failed to resync document after edit", {
+        filePath,
+        error: errorText(error),
+      });
+    }
+  }
 }
 
 export class LspEditConflictError extends Error {
@@ -121,7 +313,7 @@ export async function writeTextEdits(
     }
     if (conflicts.length > 0) {
       throw new LspEditConflictError(
-        `Workspace changed while the language server computed edits; no files were written. ${conflicts.join(" ")}`,
+        `Workspace changed while the language server computed edits. ${NO_FILES_WRITTEN} ${conflicts.join(" ")}`,
       );
     }
 

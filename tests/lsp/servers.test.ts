@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
@@ -156,11 +156,6 @@ describe("isServerAvailable", () => {
     expect(isServerAvailable("unknown-lang")).toBe(false);
   });
 
-  it("returns boolean for known languages", () => {
-    // This is a platform-dependent check — we just verify the type
-    const result = isServerAvailable("typescript");
-    expect(typeof result).toBe("boolean");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -172,17 +167,14 @@ describe("getServerConfig", () => {
     expect(getServerConfig("nonexistent")).toBeNull();
   });
 
-  it("returns config for known language (command may not be on PATH)", () => {
+  it("returns the configured shape for a known language", () => {
     const config = getServerConfig("typescript");
-    if (config) {
-      expect(config.languageId).toBe("typescript");
-      expect(config.command).toBeTruthy();
-      expect(Array.isArray(config.args)).toBe(true);
-    } else {
-      // If typescript-language-server is not on PATH, config is still the first entry
-      // but command is not resolved to a binary
-      expect(config).toBeNull();
-    }
+    expect(config).not.toBeNull();
+    expect(config!.languageId).toBe("typescript");
+    expect(config!.command.length).toBeGreaterThan(0);
+    expect(Array.isArray(config!.args)).toBe(true);
+    expect(Array.isArray(config!.filePatterns)).toBe(true);
+    expect(config!.extensions).toContain(".ts");
   });
 });
 
@@ -191,22 +183,10 @@ describe("getServerConfig", () => {
 // ---------------------------------------------------------------------------
 
 describe("autoDetectServers", () => {
-  it("returns an array of detected languages", () => {
-    const result = autoDetectServers(process.cwd());
-    expect(Array.isArray(result)).toBe(true);
-  });
-
   it.skipIf(!isServerAvailable("typescript"))("detects typescript when package.json is present", () => {
     // rolebox project has package.json, so typescript should be detected
     const result = autoDetectServers(process.cwd());
     expect(result).toContain("typescript");
-  });
-
-  it("returns empty array for an empty directory with no language markers", () => {
-    const result = autoDetectServers("/tmp");
-    // No project markers in /tmp — only languages with no filePatterns (bash, lua)
-    // might still be detected based on binary availability
-    expect(Array.isArray(result)).toBe(true);
   });
 });
 
@@ -254,4 +234,57 @@ describe("autoDetectServers project gating", () => {
 
     expect(autoDetectServers(emptyProject)).toContain("bash");
   });
+});
+
+
+describe("autoDetectServers target-directory scope", () => {
+  const roots: string[] = [];
+  const temporary = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    roots.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  it("does not use the process cwd as an extra project root", () => {
+    const emptyProject = temporary("rolebox-lsp-empty-cwd-");
+    const bin = temporary("rolebox-lsp-bin-cwd-");
+    const home = temporary("rolebox-lsp-home-cwd-");
+    const suffix = process.platform === "win32" ? ".CMD" : "";
+    writeFileSync(join(bin, "typescript-language-server" + suffix), "", { mode: 0o755 });
+    vi.stubEnv("PATH", bin);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    vi.stubEnv("PATHEXT", ".CMD");
+
+    // The repository cwd has package.json, so scanning cwd would falsely detect
+    // typescript for this empty target directory.
+    expect(autoDetectServers(emptyProject)).not.toContain("typescript");
+  });
+
+  it.skipIf(process.platform === "win32" ||
+    existsSync("/usr/local/bin/bash-language-server") ||
+    existsSync("/opt/homebrew/bin/bash-language-server") ||
+    existsSync("/usr/bin/bash-language-server"))(
+    "ignores relative common paths when HOME is unset",
+    () => {
+      const root = temporary("rolebox-lsp-home-relative-");
+      mkdirSync(join(root, ".local", "bin"), { recursive: true });
+      writeFileSync(join(root, ".local", "bin", "bash-language-server"), "", { mode: 0o755 });
+      const previous = process.cwd();
+      vi.stubEnv("PATH", "");
+      vi.stubEnv("HOME", "");
+      vi.stubEnv("USERPROFILE", "");
+      vi.stubEnv("PATHEXT", ".CMD");
+      try {
+        process.chdir(root);
+        expect(isServerAvailable("bash")).toBe(false);
+      } finally {
+        process.chdir(previous);
+      }
+    },
+  );
 });

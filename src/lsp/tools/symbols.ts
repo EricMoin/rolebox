@@ -6,8 +6,12 @@ import type { DocumentSymbol, SymbolInformation } from "../types.ts";
 import {
   prepareLspDocument,
   lspToolError,
+  errorDetail,
   formatSymbolKind,
   formatRange,
+  formatUriRange,
+  responseArray,
+  normalizeDocumentSymbolResult,
   capabilityNotSupported,
 } from "./utils.ts";
 
@@ -46,15 +50,13 @@ export function createLspDocumentSymbolsTool(
           return "No symbols found in the document.";
         }
 
-        // Check if the result is DocumentSymbol[] (has "range" and "selectionRange") or SymbolInformation[]
-        const first = result[0] as Record<string, unknown>;
-        const isHierarchical = "range" in first && "selectionRange" in first;
-
-        if (isHierarchical) {
-          return formatDocumentSymbolTree(result as DocumentSymbol[], 0);
+        // DocumentSymbol[] carries "range"/"selectionRange"; SymbolInformation[] does not.
+        const normalized = normalizeDocumentSymbolResult(result);
+        if (normalized.hierarchical) {
+          return formatDocumentSymbolTree(normalized.symbols, 0);
         }
 
-        return formatSymbolInformationList(result as SymbolInformation[]);
+        return formatSymbolInformationList(normalized.symbols);
       } catch (err) {
         return lspToolError(err);
       }
@@ -82,6 +84,10 @@ function formatDocumentSymbolTree(symbols: DocumentSymbol[], depth: number): str
   return lines.join("\n");
 }
 
+function formatSymbolContainer(containerName?: string): string {
+  return containerName ? ` (in \`${containerName}\`)` : "";
+}
+
 function formatSymbolInformationList(symbols: SymbolInformation[]): string {
   const lines: string[] = [];
   lines.push("## Document Symbols");
@@ -89,8 +95,8 @@ function formatSymbolInformationList(symbols: SymbolInformation[]): string {
 
   for (const sym of symbols) {
     const kind = formatSymbolKind(sym.kind);
-    const container = sym.containerName ? ` (in \`${sym.containerName}\`)` : "";
-    lines.push(`- **${kind}** \`${sym.name}\`${container} — \`${sym.location.uri} ${formatRange(sym.location.range)}\``);
+    const container = formatSymbolContainer(sym.containerName);
+    lines.push(`- **${kind}** \`${sym.name}\`${container} — \`${formatUriRange(sym.location.uri, sym.location.range)}\``);
   }
 
   return lines.join("\n");
@@ -99,6 +105,29 @@ function formatSymbolInformationList(symbols: SymbolInformation[]): string {
 // ---------------------------------------------------------------------------
 // Workspace Symbols
 // ---------------------------------------------------------------------------
+
+interface WorkspaceSymbolSuccess {
+  readonly ok: true;
+  readonly languageId: string;
+  readonly symbols: SymbolInformation[];
+}
+
+interface WorkspaceSymbolFailure {
+  readonly ok: false;
+  readonly languageId: string;
+  readonly detail: string;
+}
+
+type WorkspaceSymbolOutcome = WorkspaceSymbolSuccess | WorkspaceSymbolFailure;
+
+function appendServerFailures(lines: string[], failures: readonly WorkspaceSymbolFailure[]): void {
+  if (failures.length === 0) return;
+  if (lines.length > 0) lines.push("");
+  lines.push("### Server failures");
+  for (const failure of failures) {
+    lines.push(`- ${failure.languageId}: ${failure.detail}`);
+  }
+}
 
 export function createLspWorkspaceSymbolsTool(
   clientManager: LspClientManager,
@@ -112,48 +141,52 @@ export function createLspWorkspaceSymbolsTool(
     },
     async execute(input) {
       try {
-        // Workspace symbols don't need a specific language ID — try each running server
+        // Workspace symbols don't need a specific language ID — query every running server that supports them
         const runningServers = clientManager.getRunningServers();
         if (runningServers.length === 0) {
           return "No language servers are currently running. Open a file first.";
         }
 
         // Check if any running server supports workspace symbols
-        let anySupport = false;
-        for (const srv of runningServers) {
-          const caps = clientManager.getServerCapabilities(srv.languageId);
-          if (caps?.workspaceSymbolProvider) {
-            anySupport = true;
-            break;
-          }
-        }
-        if (!anySupport) {
+        const supportingServers = runningServers.filter((srv) =>
+          Boolean(clientManager.getServerCapabilities(srv.languageId)?.workspaceSymbolProvider));
+        if (supportingServers.length === 0) {
           return capabilityNotSupported("workspace symbols");
         }
 
-        // Try each server until we get results
-        const allSymbols: { languageId: string; symbols: SymbolInformation[] }[] = [];
-
-        for (const srv of runningServers) {
-          const caps = clientManager.getServerCapabilities(srv.languageId);
-          if (!caps?.workspaceSymbolProvider) continue;
-
+        // Aggregate results from every supporting server concurrently so one
+        // slow server cannot multiply the request timeout. Failures are kept
+        // per server and reported instead of being swallowed as "no results".
+        const outcomes = await Promise.all(supportingServers.map(async (srv): Promise<WorkspaceSymbolOutcome> => {
           try {
             const result = await clientManager.request<SymbolInformation[]>(
               "workspace/symbol",
               { query: input.query },
               srv.languageId,
             );
-            if (result && result.length > 0) {
-              allSymbols.push({ languageId: srv.languageId, symbols: result });
-            }
-          } catch {
-            // Server may not support workspace/symbol — skip
+            return { ok: true, languageId: srv.languageId, symbols: responseArray<SymbolInformation>(result) };
+          } catch (error) {
+            return { ok: false, languageId: srv.languageId, detail: errorDetail(error) };
           }
+        }));
+
+        const allSymbols = outcomes
+          .filter((outcome): outcome is WorkspaceSymbolSuccess => outcome.ok && outcome.symbols.length > 0)
+          .map((outcome) => ({ languageId: outcome.languageId, symbols: outcome.symbols }));
+        const failures = outcomes.filter((outcome): outcome is WorkspaceSymbolFailure => !outcome.ok);
+
+        if (allSymbols.length === 0 && failures.length === supportingServers.length) {
+          const lines = [
+            `Error searching workspace symbols: all ${failures.length} supporting server(s) failed.`,
+          ];
+          appendServerFailures(lines, failures);
+          return lines.join("\n");
         }
 
         if (allSymbols.length === 0) {
-          return "No workspace symbols found matching your query.";
+          const lines = ["No workspace symbols found matching your query."];
+          appendServerFailures(lines, failures);
+          return lines.join("\n");
         }
 
         const lines: string[] = [];
@@ -176,13 +209,14 @@ export function createLspWorkspaceSymbolsTool(
           for (const [kind, kindSymbols] of grouped) {
             lines.push(`**${kind}:**`);
             for (const sym of kindSymbols) {
-              const container = sym.containerName ? ` (in \`${sym.containerName}\`)` : "";
-              lines.push(`- \`${sym.name}\`${container} — \`${sym.location.uri} ${formatRange(sym.location.range)}\``);
+              const container = formatSymbolContainer(sym.containerName);
+              lines.push(`- \`${sym.name}\`${container} — \`${formatUriRange(sym.location.uri, sym.location.range)}\``);
             }
             lines.push("");
           }
         }
 
+        appendServerFailures(lines, failures);
         return lines.join("\n");
       } catch (err) {
         return lspToolError(err);

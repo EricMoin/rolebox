@@ -2,21 +2,21 @@ import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
-import { prepareLspDocument, lspToolError, extractLanguageId } from "./utils.ts";
-import { resolveWorkspaceEditPath, writeTextEdits } from "./edits.ts";
+import {
+  prepareLspDocument,
+  lspToolError,
+  extractLanguageId,
+  capabilityNotSupported,
+  formatRange,
+} from "./utils.ts";
+import { resolveWorkspaceEditPath, resyncDocumentsAfterEdit, writeTextEdits } from "./edits.ts";
 import type { TextEdit } from "../types.ts";
 
-async function syncBestEffort(
-  filePath: string,
-  docManager: LspDocumentManager,
-  clientManager: LspClientManager,
-): Promise<void> {
-  try {
-    const languageId = extractLanguageId(filePath);
-    await docManager.sync(filePath, clientManager, languageId);
-  } catch {
-    // Best-effort sync after write.
-  }
+/** Snapshot content for a document prepared for formatting. */
+function synchronizedDocumentContent(docManager: LspDocumentManager, uri: string): string {
+  const content = docManager.getContent(uri);
+  if (content === undefined) throw new Error("Document is not synchronized with the language server");
+  return content;
 }
 
 export function createLspFormatDocumentTool(
@@ -35,12 +35,11 @@ export function createLspFormatDocumentTool(
         const filePath = resolveWorkspaceEditPath(clientManager.directory, input.filePath);
         const doc = await prepareLspDocument(
           filePath, docManager, clientManager, "documentFormattingProvider",
-          "This language server does not support document formatting.",
+          capabilityNotSupported("document formatting"),
         );
         if (typeof doc === "string") return doc;
 
-        const originalContent = docManager.getContent(doc.uri);
-        if (originalContent === undefined) throw new Error("Formatted document is not synchronized");
+        const originalContent = synchronizedDocumentContent(docManager, doc.uri);
         const edits = await clientManager.request<TextEdit[]>(
           "textDocument/formatting",
           {
@@ -59,7 +58,7 @@ export function createLspFormatDocumentTool(
           edits,
           baseline: originalContent,
         }]);
-        await syncBestEffort(filePath, docManager, clientManager);
+        await resyncDocumentsAfterEdit([filePath], docManager, clientManager);
 
         const origLines = applied.before.split("\n");
         const newLines = applied.after.split("\n");
@@ -116,6 +115,12 @@ export function createLspFormatRangeTool(
     },
     async execute(input) {
       try {
+        if (
+          input.startLine > input.endLine ||
+          (input.startLine === input.endLine && input.startChar > input.endChar)
+        ) {
+          return "Invalid range: start position must not be after end position.";
+        }
         const filePath = resolveWorkspaceEditPath(clientManager.directory, input.filePath);
         const doc = await prepareLspDocument(
           filePath, docManager, clientManager, "documentRangeFormattingProvider",
@@ -128,8 +133,7 @@ export function createLspFormatRangeTool(
           return doc;
         }
 
-        const originalContent = docManager.getContent(doc.uri);
-        if (originalContent === undefined) throw new Error("Formatted document is not synchronized");
+        const originalContent = synchronizedDocumentContent(docManager, doc.uri);
         const edits = await clientManager.request<TextEdit[]>(
           "textDocument/rangeFormatting",
           {
@@ -152,7 +156,7 @@ export function createLspFormatRangeTool(
           edits,
           baseline: originalContent,
         }]);
-        await syncBestEffort(filePath, docManager, clientManager);
+        await resyncDocumentsAfterEdit([filePath], docManager, clientManager);
 
         const newLines = applied.after.split("\n");
         const rangeLines = newLines.slice(input.startLine, input.endLine + 1);
@@ -162,7 +166,10 @@ export function createLspFormatRangeTool(
           "## Range Format Complete",
           "",
           `File: ${filePath}`,
-          `Range: L${input.startLine}:${input.startChar}-L${input.endLine}:${input.endChar}`,
+          `Range: ${formatRange({
+            start: { line: input.startLine, character: input.startChar },
+            end: { line: input.endLine, character: input.endChar },
+          })}`,
           `Edits applied: ${edits.length}`,
           "",
           "### Formatted Range",

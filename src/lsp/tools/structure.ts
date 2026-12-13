@@ -2,9 +2,12 @@ import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { LspClientManager } from "../client-manager.ts";
 import type { LspDocumentManager } from "../document-manager.ts";
+import { renderMarkdownTable } from "../../utils/text-format.ts";
 import {
   prepareLspDocument,
   lspToolError,
+  capabilityNotSupported,
+  formatPosition,
   formatRange,
 } from "./utils.ts";
 import type { FoldingRange, SelectionRange, SemanticTokens } from "../types.ts";
@@ -23,7 +26,7 @@ export function createLspFoldingRangesTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "foldingRangeProvider", "This language server does not support folding ranges.",
+          input.filePath, docManager, clientManager, "foldingRangeProvider", capabilityNotSupported("folding ranges"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -104,7 +107,7 @@ export function createLspSelectionRangesTool(
     async execute(input) {
       try {
         const doc = await prepareLspDocument(
-          input.filePath, docManager, clientManager, "selectionRangeProvider", "This language server does not support selection ranges.",
+          input.filePath, docManager, clientManager, "selectionRangeProvider", capabilityNotSupported("selection ranges"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -119,15 +122,15 @@ export function createLspSelectionRangesTool(
           languageId,
         );
 
-        if (!result || result.length === 0) {
+        if (!Array.isArray(result) || result.length === 0) {
           return "No selection ranges found.";
         }
 
-        const lines = [`## Selection Ranges (${result.length} position(s))`, ""];
-        for (let i = 0; i < result.length; i++) {
+        const lines = [`## Selection Ranges (${input.positions.length} position(s))`, ""];
+        for (let i = 0; i < input.positions.length; i++) {
+          const pos = input.positions[i]!;
           const sr = result[i];
-          const pos = input.positions[i];
-          lines.push(`### Position ${i + 1}: L${pos.line}:${pos.character}`);
+          lines.push(`### Position ${i + 1}: ${formatPosition(pos)}`);
           if (sr) {
             const tree = formatSelectionRangeTree(sr);
             lines.push(tree);
@@ -150,9 +153,13 @@ function decodeTokenModifiers(
   modifierLegend: string[],
 ): string[] {
   const modifiers: string[] = [];
-  for (let i = 0; i < modifierLegend.length; i++) {
-    if (mask & (1 << i)) {
-      modifiers.push(modifierLegend[i]);
+  const unsigned = Number.isFinite(mask) ? mask >>> 0 : 0;
+  // Semantic token modifier masks are uint32: bits beyond the first 32 legend
+  // entries cannot be represented and must not wrap around.
+  const count = Math.min(modifierLegend.length, 32);
+  for (let i = 0; i < count; i++) {
+    if (((unsigned >>> i) & 1) === 1) {
+      modifiers.push(modifierLegend[i]!);
     }
   }
   return modifiers;
@@ -173,7 +180,7 @@ export function createLspSemanticTokensTool(
       try {
         const doc = await prepareLspDocument(
           input.filePath, docManager, clientManager, "semanticTokensProvider",
-          "This language server does not support semantic tokens.",
+          capabilityNotSupported("semantic tokens"),
         );
         if (typeof doc === "string") return doc;
         const languageId = doc.languageId;
@@ -193,7 +200,7 @@ export function createLspSemanticTokensTool(
           languageId,
         );
 
-        if (!result || !result.data || result.data.length === 0) {
+        if (!result || !Array.isArray(result.data) || result.data.length === 0) {
           return "No semantic tokens found.";
         }
 
@@ -208,14 +215,17 @@ export function createLspSemanticTokensTool(
 
         let currentLine = 0;
         let currentChar = 0;
-
-        for (let i = 0; i < data.length; i += 5) {
-          const deltaLine = data[i];
-          const deltaStartChar = data[i + 1];
-          const length = data[i + 2];
-          const tokenTypeIdx = data[i + 3];
-          const modifierMask = data[i + 4];
-
+        const tokenCount = Math.floor(data.length / 5);
+        for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex++) {
+          const base = tokenIndex * 5;
+          const tuple = data.slice(base, base + 5);
+          // A malformed trailing tuple is truncated rather than producing rows
+          // with undefined cells.
+          if (tuple.length !== 5 || !tuple.every((value) =>
+            typeof value === "number" && Number.isInteger(value) && value >= 0)) {
+            break;
+          }
+          const [deltaLine, deltaStartChar, length, tokenTypeIdx, modifierMask] = tuple as [number, number, number, number, number];
           currentLine += deltaLine;
           if (deltaLine === 0) {
             currentChar += deltaStartChar;
@@ -236,21 +246,24 @@ export function createLspSemanticTokensTool(
           });
         }
 
-        const lines = [
-          `## Semantic Tokens (${tokens.length})`,
-          "",
-          "| Line | Char | Length | Type | Modifiers |",
-          "|------|------|--------|------|-----------|",
-        ];
+        if (tokens.length === 0) {
+          return "No semantic tokens found.";
+        }
 
         // Show first 500 tokens to avoid overflow
         const displayTokens = tokens.slice(0, 500);
-        for (const t of displayTokens) {
-          lines.push(
-            `| ${t.line} | ${t.char} | ${t.length} | ${t.type} | ${t.modifiers} |`,
-          );
-        }
+        const table = renderMarkdownTable(
+          ["Line", "Char", "Length", "Type", "Modifiers"],
+          displayTokens.map((t) => [
+            String(t.line),
+            String(t.char),
+            String(t.length),
+            t.type,
+            t.modifiers,
+          ]),
+        );
 
+        const lines = [`## Semantic Tokens (${tokens.length})`, "", table];
         if (tokens.length > 500) {
           lines.push(
             "",
