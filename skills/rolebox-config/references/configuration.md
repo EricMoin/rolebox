@@ -30,17 +30,24 @@ Pi also enforces these host-side limits:
   role/subagent skill directory. A role with two distinct skills exposes both
   directories; a later skill registration never overwrites an earlier one.
 - `session_*` tools validate the model-controlled `session_id`: non-empty,
-  at most 255 characters, characters `[A-Za-z0-9._-]` only, and no `.`, `..`,
-  `..` substring, path separator or absolute path. Invalid ids behave as
-  session not found/empty in the session tools; sidecar and system-prompt path
-  helpers reject them, and every resolved path stays under
-  `<workspace>/.rolebox/pi-sessions`.
+  at most 200 characters, characters `[A-Za-z0-9._-]` only, not `.`/`..`, no
+  `..` substring, no trailing `.`, no Windows reserved device name
+  (`CON`/`PRN`/`AUX`/`NUL`/`COM1-9`/`LPT1-9`), and no path separator or absolute
+  path. Invalid ids behave as session not found/empty in the session tools;
+  sidecar and system-prompt path helpers reject them and keep every resolved
+  path under `<workspace>/.rolebox/pi-sessions`. That sidecar root and its
+  ancestor path from the workspace (including a symlinked `.rolebox` or
+  `pi-sessions`) must be real directories with no symlink components, uses
+  `0700` directories and `0600` files, and rejects symlinked or non-regular
+  sidecar files. Native session listing/reads also skip symlinked workspace
+  session directories.
 - The Pi prompt no longer advertises withheld `loop_*` tools or `/stop-loop`;
   orchestration is graph-only. `/stop-loop` stays registered but unadvertised.
-  Chat activation's JSONL restore fallback runs only for legacy role-less
-  events or explicit resume/restore signals (booleans `resume`/`restore`/
-  `isResume`/`isRestore`, or matching reason/trigger/source/signal values);
-  ordinary live assistant `message_start` events do not read the transcript.
+  Chat activation restores by replaying the session's last user message on host
+  `session_start` with reasons `startup`, `reload`, `resume` and `fork`, while
+  `new` sessions and ordinary live assistant `message_start` events do not read
+  the transcript. Legacy role-less/explicit resume events remain supported and
+  live/fallback paths share a timestamp + content-hash dedup fingerprint.
   Known limitation: the public-agent collaboration paragraph can still mention
   `team_*` tools conditionally ("when available"), which Pi does not register.
 
@@ -259,8 +266,13 @@ Codex where `rolebox sync codex` also writes and registers a local marketplace.
 | Antigravity | Run `rolebox sync antigravity` to write `<antigravity-config>/plugins/rolebox`; Antigravity discovers and enables it automatically without editing `config.json` |
 
 Use the host's own documentation for its installation command and provider
-configuration. The built-in skill's synchronization itself does not register a
-plugin, enable an MCP server, or install a model provider.
+configuration. The built-in skill is exposed as a directory symlink at
+`<global-skills-dir>/rolebox-config` pointing at the package's
+`skills/rolebox-config`; sync creates or refreshes that link while preserving an
+existing regular file or directory at the destination, and skill resolution
+accepts only that managed direct link as the containment exception (see
+[Assets and functions](assets.md)). The built-in skill's synchronization itself
+does not register a plugin, enable an MCP server, or install a model provider.
 
 DSH graph and loop workers support the published `0.2.2-rc.5` host line and source
 hosts with flattened activation task options; the declared minimum remains
@@ -277,8 +289,11 @@ unresolved rather than automatically launching another worker.
 `<antigravity-config>/plugins/rolebox` (`plugin.json`, `mcp_config.json`, `hooks.json`,
 `rules/AGENTS.md`, a `skills` symlink to `<antigravity-config>/skills`, and native public
 agent Markdown files under `agents/rolebox--<role-id>.md` tracked by `rolebox-agents.json`).
-Rolebox never edits `<antigravity-config>/config.json`; toggle enablement in Antigravity's
-Customizations UI if needed.
+If a real directory or file already occupies the bundle's `skills` link path, sync
+preserves it unchanged and reports a warning that Antigravity may not see rolebox
+skills until that entry is removed or relocated and `rolebox sync antigravity` is
+run again. Rolebox never edits `<antigravity-config>/config.json`; toggle enablement in
+Antigravity's Customizations UI if needed.
 
 When the Antigravity MCP server (`rolebox mcp --harness antigravity` / `dist/entries/antigravity.js`)
 boots with a workspace `rolebox/` directory, it exports workspace public roles to
@@ -291,7 +306,11 @@ state under `<rolebox-data-home>/antigravity/sessions/`. `SessionStart` activate
 `<workspace>/.rolebox/config.json`'s `defaultRole`, `PreInvocation` injects prompts after
 `role_switch`, and `PreToolUse` denies tools blocked by the active role while returning
 `{"decision": "allow"}` for permitted calls (delegating to the next hook or Antigravity's
-default permission policy without auto-approving prompts).
+default permission policy without auto-approving prompts). Internal `PreToolUse` hook errors
+and malformed `PreToolUse` input fail closed with an explicit `deny`; other hook events keep
+the permissive `{}` fallback. If the cross-process state lock cannot be acquired within its
+wait timeout or created, the hook fails with `antigravity-state-lock-unavailable` instead of
+writing unlocked.
 
 Declared graphs (`graph_declare`) work without LS credentials via host-driven native subagent
 dispatches (`pending_subagent_dispatches` launched with `define_subagent` + `invoke_subagent`),
@@ -313,21 +332,34 @@ when creation succeeds) and is cleared only on creation failure or adapter close
 while creation is in flight. Immediately after creation the adapter records the
 confirmed conversation id and any graph binding for restart reconciliation;
 expired or replayed markers still fail closed.
-Across hosts, `session_read` reads the complete transcript and applies `offset`
-then `limit` in chronological order (oldest first), so `limit: 10, offset: 5`
-starts at the sixth message and returns up to ten messages. The lower-level
+Across hosts, `session_read` reads the complete transcript, filters by
+`role_filter` when supplied, and then applies `offset` then `limit` in
+chronological order (oldest first), so without a role filter `limit: 10,
+offset: 5` starts at the sixth message and returns up to ten messages; displayed
+message numbers retain the original transcript positions. The lower-level
 `ISessionClient.messages(limit)` contract used by other subsystems is a tail
 window (the most recent N messages); `session_read` intentionally does not push
 its page limit through that tail window. `session_search` scans sessions in
 fixed-size batches with each session's match collection capped at the requested
-limit; `session_list` also fetches message counts with bounded concurrency.
+limit; `session_list` rejects invalid `from_date`/`to_date` values with an
+explicit parameter error instead of ignoring the filter and also fetches message
+counts with bounded concurrency. An unknown session passed to `session_diff`
+reports `Session not found: <id>`.
 
 ### Codex native agents and session execution
 
 Codex sync creates `<codex-home>/rolebox-marketplace`, a plugin manifest, a skills
-link and an MCP configuration launching `dist/entries/codex.js` with Node. It updates
+link and an MCP configuration launching `dist/entries/codex.js` with Node. If a
+real directory or file already occupies the plugin `skills` link path, sync
+preserves it unchanged and reports a warning that Codex may not see rolebox
+skills until that entry is removed or relocated and `rolebox sync codex` is run
+again. It updates
 one managed block in `config.toml`, preserving other text, and exports public roles
-to `<codex-home>/agents/rolebox--<role-id>.toml`. A fingerprint manifest at
+to `<codex-home>/agents/rolebox--<role-id>.toml`. Managed-block updates replace the
+file atomically through a same-directory temp file with `fsync` and rename,
+preserve the existing file mode (`0600` for a new file on POSIX), clean up the temp
+file on failure, and retry up to 4 times when a concurrent edit is detected before
+failing without overwriting the other change. A fingerprint manifest at
 `<codex-home>/rolebox-agents.json` tracks generated files. Unmanaged files, symlinks
 and local edits are preserved with warnings; only unchanged tracked files are
 updated or removed.
@@ -853,7 +885,7 @@ invalid value is treated as absent so a lower source can supply it. See [Runtime
 | --- | --- |
 | OpenCode 1.x / 2 | Reads project `defaultRole`, promotes that role to `primary`, and demotes other primaries to `all`. This does not set the host's default-agent selection or force a switch in an existing conversation. |
 | DSH | Does not read project `defaultRole` for role selection. The rolebox plugin's `defaultRole` promotes role mode; its `activeRole` activates a valid primary role for a new root session without a saved selection. |
-| Pi | Does not read project `defaultRole`. Select with `/role <role-id>`; the role switcher restores the saved choice when that session resumes. A fresh session without a saved choice is not automatically activated by this JSON file. |
+| Pi | Does not read project `defaultRole`. Select with `/role <role-id>`; the role switcher restores the saved choice when that session resumes. Clearing with `/role none`, `/role off`, `/role clear` or the selector's clear entry restores the host model active before the first role switch; the base-model reference is persisted with the role entry, so clearing after `/resume` still restores the pre-role model. A fresh session without a saved choice is not automatically activated by this JSON file. |
 | Codex | The MCP server reads project `defaultRole` at boot, promotes that role to `primary` and demotes other primaries to `all` before generating native agents and building the runtime. It does not switch an existing native agent, model or conversation prompt; public roles remain generated native agents selected through Codex, and private children launch through the owning role's graph. |
 | Antigravity | Reads project `defaultRole` at `SessionStart` for new interactive conversations and injects that role's prompt (graph workers launched via `graph_declare` retain their assigned worker role). Use `role_switch` to change or clear the active role in-session. |
 
@@ -882,12 +914,22 @@ is unavailable or unclear. Native skill catalogs may also require a host reload.
 On hosts with PluginCore (OpenCode), the asset hot reload watcher remains active
 after a successful reload; it suppresses only the short settle window covering
 its own generated file writes. A reload re-runs role/skill/reference resolution
-and restarts dependent services. If resolution, disk sync or service restart
-fails, resolved roles, function maps, the open-role registry, model aliases and
-synced agent files are rolled back to the previous state. Extension, custom hook
-and function-handler modules are re-imported after reload. Disable the watcher
-with `ROLEBOX_HOT_RELOAD=false` or `0`; `asset_hot_reload` can then be used only
-as a manual trigger (disabled mode reports that nothing ran).
+and restarts dependent services. Fast skill-only reloads also re-resolve the
+role's own and skill-contributed references, updating `role.references` and the
+prompt. File changes arriving while a reload is running are retained and trigger
+one follow-up reload after the current reload and its settle window instead of
+being dropped. If resolution, disk sync or service restart fails, resolved roles,
+function maps, the open-role registry, model aliases and synced agent files are
+rolled back to the previous state; if a fast reload already wrote preview skill
+symlinks or agent files, the previous disk snapshot is restored before full
+fallback, rollback restores agent files and skill symlinks independently, and the
+original failure is preserved as the error cause. Extension, custom hook
+and function-handler modules are re-imported after reload. If a directory watcher
+fails to start, the hot reload service reports health status `degraded` with the
+number of failed watcher directories until a fresh initialization succeeds.
+Disable the watcher with `ROLEBOX_HOT_RELOAD=false` or `0`; `asset_hot_reload`
+can then be used only as a manual trigger (disabled mode reports that nothing
+ran).
 
 ## DSH Web UI
 
@@ -990,7 +1032,7 @@ values fall back to the stated default unless noted.
 | --- | --- | --- |
 | `ROLEBOX_HEALTH_CHECK` | enabled | PluginCore health monitor (OpenCode entries). Literal `false` or `0` disables periodic service health checks and supervised restarts; the health result reports detail `disabled`. Any other value leaves monitoring enabled. Read at service init. |
 | `ROLEBOX_HEALTH_CHECK_INTERVAL_MS` | `30000` | Same health monitor; interval in milliseconds between health polls. Positive numbers override; missing/NaN/non-positive falls back to 30000. Read at service init. |
-| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | PluginCore DispatchService startup (OpenCode entries); deletes stale `.rolebox/state/dispatch-*.json` and `.json.lock` files older than this many days by mtime. Sweep is fire-and-forget and logs failures; non-positive/NaN falls back to 7. Read at DispatchService init. |
+| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | PluginCore DispatchService startup (OpenCode entries); deletes stale `.rolebox/state/dispatch-*.json` and `.json.lock` files older than this many days by mtime. Sweep is fire-and-forget and logs failures; non-positive, NaN or non-finite values (including `Infinity`/`-Infinity`) fall back to 7. Read at DispatchService init. |
 | `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default backend preference for `interactive_terminal` sessions when an open request does not set `backend`: `auto` prefers node-pty and falls back to pipes if unavailable/spawn fails; `pty` requires node-pty and errors if unavailable/failing; `pipe` forces the pipe backend. Unrecognized values behave like `auto`. Read when a session opens. |
 | `ROLEBOX_HASHLINE_WIDTH` | auto (`2` for ≤1000 lines, `3` for ≤10000, `4` above) | `hashline_read`/`hashline_edit` anchor hash width; integer `2`–`8`. Invalid or out-of-range values are ignored in favor of auto width. Read process-wide at each width computation; re-read files after changing so anchors match. |
 | `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default timeout (positive integer ms) for external client/session calls that use the timeout guard, including notification prompt delivery, copilot transcript reads, notification content and hook context. Invalid/non-positive falls back to 30000. Read once at module load; restart the host to change. |

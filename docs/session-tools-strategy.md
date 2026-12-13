@@ -4,6 +4,20 @@
 **Target:** rolebox v0.17.0
 **Objective:** Implement a 10-tool session management suite comprising 4 parity tools (matching omo capabilities) and 6 new tools (exceeding omo), with full unit-test coverage.
 
+> **Historical design draft.** This 2026-07-03 v0.17.0 plan records the original
+> 10-tool session suite proposal and is kept for design context only. It is not a
+> description of the current implementation: rolebox ships six session tools —
+> `session_list`, `session_read`, `session_search`, `session_info`, `session_diff`
+> and `session_fork` — assembled from `src/session/session-browse-tools.ts`,
+> `src/session/session-inspect-tools.ts` and their shared formatters/helpers via
+> `src/platform/tool-assembly.ts`. `session_analytics`, `session_export`,
+> `session_tag`, `session_resume`, `session_timeline`, `session_link` and the
+> `src/plugin-hooks.ts` wiring described below were never implemented; the
+> adapter client is the platform `ISessionClient` seam rather than the opencode v2
+> SDK envelope in §1.4. For the current tool surface see
+> [compatibility.md](compatibility.md), [codex.md](codex.md) and the shipped
+> `rolebox-config` skill references.
+
 ---
 
 ## 1. Architecture Overview

@@ -22,10 +22,18 @@ memory:
 ```
 
 Create the declared skill before loading this role; see [Assets](assets.md).
-The directory `reviewer` is the ID. Top-level IDs cannot contain the reserved
-`--` separator. Give each role a non-empty `name`, a useful `description` and
-either `prompt` or `prompt_file`. `prompt_file` is relative to the role directory;
-use one prompt source to avoid ambiguity.
+The directory `reviewer` is the ID. A role ID must be a single safe path
+component: non-empty, at most 200 characters, trimmed, starting with a letter or
+digit and containing only letters, digits, `.`, `_` and `-`; it cannot be `.` or
+`..` and cannot contain path separators, whitespace, control characters or the
+reserved `--` separator. A role directory whose `role.yaml` resolves (including
+through symlinks) outside the rolebox discovery root is warned about and
+skipped. Give each role a non-empty `name`, a useful `description` and either
+`prompt` or `prompt_file`. `prompt_file` is relative to the role directory and
+must resolve inside it, including symlink targets; escapes are warned about and
+the role is skipped. Use one prompt source to avoid ambiguity. Cyclic YAML
+aliases or excessive nesting (depth limit 64) warn about and skip the affected
+role instead of overflowing the stack.
 
 Rolebox adds a temporary-file instruction to every role and subagent prompt:
 put agent-created temporary files under the current project's `.rolebox/`
@@ -60,6 +68,8 @@ conversations without a rolebox role do not receive this instruction.
 | `subagents` | Inline child definitions; directories also work |
 | `dispatch` | Dispatch timeouts, request/session token-cost limits and budget sampling interval |
 | `hooks`, `copilot` | Lifecycle hooks and composer draft suggestions (`copilot.draft`; the removed turn-end `enabled`/`rules`/`llm` keys are ignored with a warning) |
+| `notifications` | Per-role notification config; same schema and defaults as the global notification file |
+| `extensions` | Extension module lists for conditions, recovery strategies/patterns, notification channels/events and observe events |
 | `graph` | Legacy selector only; see [Orchestration](orchestration.md) for effective graph configuration |
 
 Sampling validation is strict for roles and for inline, nested and file-based
@@ -73,12 +83,43 @@ applies. Dispatch numeric fields follow a separate finite-positive rule in
 effect. All resolved top-level roles are discoverable; children stay private to
 their owning role tree. Do not use those fields to publish a child.
 
-The current YAML loader does not retain `notifications` or `extensions`, even
-though programmatic role types expose them. See [Runtime features](runtime.md)
-for effective notification configuration and the extension limitation.
+The YAML loader retains and validates `notifications` and `extensions`.
+`notifications` is parsed with the same schema and defaults as the global
+notification file; invalid values warn and fall back to defaults, and a
+non-object block is ignored with a warning. `extensions` accepts scope lists
+(`conditions`, `recovery_strategies`, `recovery_patterns`,
+`notification_channels`, `notification_events`, `observe_events`); each entry
+needs a non-empty `name` (`kind` for `notification_channels`) and `module`, and
+invalid entries or unknown scopes are warned about and skipped without dropping
+the role. See [Runtime features](runtime.md) for which hosts apply role
+notifications and extensions.
 
-Invalid skill-name entries and malformed reference paths are warned about and
-ignored rather than being used for lookup or sync; see [Assets](assets.md).
+Other YAML fields are validated at load time for top-level roles and for
+inline, nested and file-based subagents; malformed values warn and are skipped
+(array fields filter invalid entries):
+
+- `description` must be a string (a non-string becomes an empty description with
+  a warning).
+- `functions`, `disable_functions` and `auto_activate` must be arrays of safe
+  function-name components: a letter/digit start followed by letters, digits,
+  `.`, `_` or `-`, at most 200 characters, with no path separators, `..`,
+  whitespace, control characters or NUL.
+- `permission` must be an object; `allow` and `deny`, when present, must be
+  non-empty string arrays.
+- `references` must be a mapping of name to a non-empty path string or
+  `{ path, description }`, with paths staying inside the role directory
+  (lexically and through symlink resolution); malformed entries are skipped.
+- `hooks` must be an object; `hooks.builtin` is a boolean map, `hooks.custom`
+  entries need non-empty `name`, `module` and a string `events` array, and
+  `hooks.recovery` must be an object. Invalid custom entries or optional fields
+  are skipped with a warning.
+- `copilot` must be an object, and `copilot.draft` when present must be an
+  object.
+- Legacy `exports` and `open_roles` entries are validated as safe role IDs.
+
+Invalid skill names, malformed references and these invalid entries are warned
+about and ignored rather than used for lookup or sync; valid configurations
+produce no warnings. See [Assets](assets.md).
 
 `{env:VARIABLE_NAME}` is substituted in string values at load time, including
 prompt files. Missing variables stay as placeholders. Keep credentials in the
@@ -180,7 +221,19 @@ Inline and directory children can coexist; use distinct names.
 Child IDs use the parent ID plus a slug of the child's name, separated by `--`,
 for example `reviewer--researcher`. Discover the actual resolved ID before
 dispatching. Children are always `subagent` mode. Recursive nesting is bounded
-to three levels by default.
+to three levels: a top-level child is level 1, and deeper definitions beyond
+level 3 are warned about and skipped consistently for inline, nested and
+file-based children.
+
+Child display names must be a single safe path component: start with a letter or
+digit and contain only letters, digits, spaces, `.`, `_` and `-`, with no
+leading/trailing whitespace, `.`/`..`, `--`, path separators or control
+characters; the derived lowercase slug must also be safe. Unsafe child names are
+warned about and skipped. A child's own directory is used only when it is a real
+directory inside the parent role directory (symlink escapes are rejected), and
+`prompt_file` must resolve inside its declaring directory including symlink
+targets. Inline, nested and file-based children use the same field validation as
+top-level roles (for the fields they accept).
 
 Child names are compared by that canonical slug: case and whitespace/hyphen
 variants share one identity. Later inline definitions replace earlier ones;
@@ -316,3 +369,13 @@ Project memories live in `<workspace>/.rolebox/memory.db`. Use
 and `scope: workspace` for shared project knowledge. With no active role, choose
 `workspace` explicitly. DSH session-focus entries use `workspace_role` when a
 role is active.
+
+Opening an existing memory database whose schema is current performs no WAL
+switch or schema write, so read-only workspaces can still use reads such as
+`memory_read`, `memory_recall` and `memory_list`; access-count
+updates are skipped for a read-only database. Writes against a read-only
+database (`memory_write`, `memory_update`, delete) fail with an explicit
+read-only error. Close, attach and query failures surface as structured memory
+store errors instead of being reported as not-found or empty results. Schema
+migration runs only when creating a database or encountering an older schema in
+a write transaction.

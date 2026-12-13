@@ -59,15 +59,17 @@ function buildCandidates(
 ): Candidate[] {
   const roleSkillsDir = join(roleDir, "skills");
   return [
-    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name) },
-    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name) },
-    { scope: SkillScope.Global, pattern: skillDirPath(globalSkillsDir, name) },
-    { scope: SkillScope.Global, pattern: skillFilePath(globalSkillsDir, name) },
+    { scope: SkillScope.Rolebox, pattern: skillDirPath(roleSkillsDir, name), root: roleDir },
+    { scope: SkillScope.Rolebox, pattern: skillFilePath(roleSkillsDir, name), root: roleDir },
+    { scope: SkillScope.Global, pattern: skillDirPath(globalSkillsDir, name), root: globalSkillsDir },
+    { scope: SkillScope.Global, pattern: skillFilePath(globalSkillsDir, name), root: globalSkillsDir },
   ];
 }
 ```
 
-The global directory follows the active harness's config dir — see [Supported harnesses](../README.md#supported-harnesses) for the per-harness paths.
+The global directory follows the active harness's config dir — see [Configuration and hosts](../skills/rolebox-config/references/configuration.md#locations) for the per-harness paths.
+
+Resolved skill files must keep their real path inside the role or global skills directory; uncontained symlink targets are warned about and skipped. The sole exception is the managed packaged built-in `rolebox-config` directory link: the resolver accepts it only for the packaged built-in name when the link points directly at the packaged source directory (chained symlinks are rejected), the resolved real paths match, and `SKILL.md` is a regular file inside it. References keep their own declaring-directory containment.
 
 ## Skill vs Function
 

@@ -102,7 +102,9 @@ per-conversation state store under `<rolebox-data-dir>/antigravity/sessions/`:
   `defaultRole` (when configured) for interactive conversations by injecting
   its prompt via `injectSteps`.
 - **`PreInvocation`**: whenever `role_switch` activates a new role, injects that
-  role's prompt into the conversation trajectory once and marks it injected.
+  role's prompt into the conversation trajectory once and marks it injected. A
+  worker rejected by an invalid or expired launch marker terminates on its first
+  `PreInvocation` with the rejection reason, even when `SessionStart` did not run.
 - **`PreToolUse`**: bridges the host-trusted `conversationId` to the shared
   stdio MCP server for MCP tool calls (so `role_switch`, `role_current`, and
   worker `graph_submit_outcome` attribute to the exact conversation even when
@@ -113,6 +115,13 @@ per-conversation state store under `<rolebox-data-dir>/antigravity/sessions/`:
   `{"decision": "deny", "reason": "..."}`; permitted calls return
   `{"decision": "allow"}` so execution delegates to the next hook or
   Antigravity's default permission gates without auto-approving prompts.
+  Internal hook errors and malformed `PreToolUse` payloads (a non-string
+  `conversationId` or malformed `toolCall`) fail closed with an explicit
+  `deny` instead of falling back to `allow`; other hook events keep the
+  permissive `{}` fallback. Tool-policy lookups treat prototype names such as
+  `toString`, `constructor` and `__proto__` as ordinary tool names, and unknown
+  non-native, non-rolebox-prefixed tools are neither attributed as rolebox MCP
+  calls nor queued for pending MCP attribution.
 - **`PostToolUse`**: updates conversation metadata only when changed, marks
   host-driven `invoke_subagent` launch tokens as dispatched so `graph_wait` does
   not re-surface already-launched workers, and clears unconsumed pending MCP
@@ -122,6 +131,13 @@ per-conversation state store under `<rolebox-data-dir>/antigravity/sessions/`:
   otherwise, on final stops (skipping intermediate `continuationActive: true`
   and `fullyIdle: false` stops), records an idempotent terminal state for bound
   graph workers.
+
+State-file updates run under a cross-process lock file carrying an owner token,
+with rename + inode-verified takeover of stale locks. If the lock cannot be
+acquired within the wait timeout (1000 ms by default) or cannot be created, the
+store fails with `antigravity-state-lock-unavailable` instead of performing an
+unlocked write that could lose updates; when this reaches a hook, `PreToolUse`
+fails closed with an explicit deny.
 
 Use `role_list`, `role_current`, and `role_switch` in any conversation to
 inspect installed roles, activate a role, or clear the active role.
@@ -146,11 +162,23 @@ It registers 33 base tools — the 30 Codex-equivalent base tools plus `role_lis
   worker's host-trusted `conversationId`, track `invoke_subagent` dispatch on
   `PostToolUse`, and record `Stop` terminal status so workers authenticate
   `graph_submit_outcome` and multi-wave DAGs advance without LS credentials.
+  `pending_subagent_dispatches` is a read-only projection; expired pending
+  dispatches are evicted during worker sync, which clears their launch token,
+  confirmation and terminal markers and records a durable `timeout` control
+  decision (preferring the parent conversation id and falling back to the
+  graph's declaring session principal; a missing or refused principal is logged
+  as a warning). Closing the graph host clears its unconsumed host-driven launch
+  tokens and cancels pending deadlines.
 - **ConversationService**: `session_list`, `session_info`, `session_status`,
   and (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are set)
   direct `graph_declare` worker creation call Antigravity's local Connect
   endpoint at `http://${ANTIGRAVITY_LS_ADDRESS}/product.v1.ConversationService/<Method>`
-  using `ANTIGRAVITY_CSRF_TOKEN`. Direct `CreateConversation` worker launches use
+  using `ANTIGRAVITY_CSRF_TOKEN`. Managed worker polling marks the worker failed
+  after 10 consecutive missing or unknown `runState` responses (the
+  `maxConsecutivePollErrors` default; the failure reason includes
+  `unknown run state`), after 10 consecutive poll errors, or immediately on a
+  fatal HTTP error (401/403/404) or missing conversation, so a stuck worker does
+  not hang `graph_wait`. Direct `CreateConversation` worker launches use
   the same single-use launch marker with a 30-minute default TTL: the token
   remains valid until the child `SessionStart` consumes it or the TTL expires
   (it is not cleared when creation succeeds) and is cleared only on creation

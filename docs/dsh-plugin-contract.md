@@ -44,11 +44,12 @@ extension points, so the adapter supports both APIs:
   duplicate matches remain ambiguous.
 - A worker published outside its async start scope recovers its startup role
   and tool grant from that descriptor label before its first prompt assembly.
-- Rolebox's DSH entry does not install the shared rolebox hook pipeline
-  (`HookService` / `DshHookProvider`); `hooks.custom`, `hooks.builtin` and
-  `hooks.recovery` declarations have no effect on DSH. Prompts/context flow
-  through `systemPrompt`, role tool policy through the DSH guards/discovery
-  adapters, and memory recall/scout separately in the entry.
+- Rolebox's DSH entry does not install rolebox host hooks: it does not compose
+  the shared hook pipeline and mounts no DSH hook-provider adapter, so
+  `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no
+  effect on DSH. Prompts/context flow through `systemPrompt`, role tool policy
+  through the DSH guards/discovery adapters, and memory recall/scout separately
+  in the entry.
 
 Run the deterministic SDK graph smoke against the installed packages:
 

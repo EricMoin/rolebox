@@ -94,7 +94,7 @@ the sync: the bundle is still written and registered, and a warning names the mi
 | `{codexHome}/rolebox-marketplace/.agents/plugins/marketplace.json` | Marketplace manifest: name `rolebox`, one `local` plugin source at `./plugins/rolebox` |
 | `{codexHome}/rolebox-marketplace/plugins/rolebox/.codex-plugin/plugin.json` | Plugin manifest: name `rolebox`, version read from rolebox's `package.json`, `skills: "./skills/"`, `mcpServers: "./.mcp.json"`, interface metadata |
 | `{codexHome}/rolebox-marketplace/plugins/rolebox/.mcp.json` | Starts the rolebox MCP server: `command: "node"`, `args: ["<abs path to dist/entries/codex.js>"]`, `startup_timeout_sec: 60`, `tool_timeout_sec: 600` |
-| `{codexHome}/rolebox-marketplace/plugins/rolebox/skills` | Directory symlink to `{codexHome}/skills` |
+| `{codexHome}/rolebox-marketplace/plugins/rolebox/skills` | Directory symlink to `{codexHome}/skills` (preserved with a warning if a real entry occupies the path) |
 | `{codexHome}/skills` | Created if missing; this is the directory exposed to the plugin as its `skills/` |
 | `{codexHome}/config.toml` | Exactly one managed registration block (below) |
 
@@ -134,7 +134,10 @@ options, an existing correct `skills` symlink is left untouched, and existing ma
 blocks are replaced in place — no byte outside the block is modified. When the block is
 appended for the first time, a single newline separates it from the existing config: a
 blank line when the file already ends with one, otherwise it terminates the last line.
-A real directory sitting where the `skills` symlink belongs is never destroyed.
+A real directory or file sitting where the `skills` symlink belongs is never destroyed:
+sync preserves it unchanged, does not create the link, and warns that Codex may not
+see rolebox skills until that entry is removed or relocated and `rolebox sync codex`
+is run again.
 
 Duplicate blocks left behind by a hand-edit are repaired rather than duplicated: the first
 is replaced with the fresh block and every later one is removed. A start marker without a
@@ -262,6 +265,16 @@ and `SIGTERM` flush handlers on first evaluation.
   the `rolebox` executable use Node.js. An embedder that calls `startCodexMcpServer()` itself gets no
   guard. Diagnostics go to stderr (`[rolebox codex] ...`) and rolebox's own logger writes
   to its log file.
+- **Input/output bounds**: One newline-framed input line is capped at 16 MiB by default
+  (`maxMessageBytes` on the embedded server). An over-limit line is reported on stderr,
+  answered with JSON-RPC `-32600` and a null id, and stops further input processing for
+  that server (pending `graph_wait` calls are cancelled). Output respects stream
+  backpressure: responses queue until `drain`, the queue ceiling is twice the input line
+  limit, and exceeding it or a write failure stops output and reports the error. `close()`
+  stops accepting new input lines and requests, aborts in-flight requests and waits,
+  detaches the input and output error listeners, and `serve()` drains queued handlers and
+  output before resolving. An omitted `tools/call` `arguments` field is treated as an empty
+  object; an explicit `null` is an invalid-arguments `isError` result.
 - **Methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **initialize**: echoes the client's requested protocol version when it is one of
   `2025-06-18`, `2025-03-26` or `2024-11-05`, and answers `2025-06-18` otherwise;
@@ -300,7 +313,11 @@ and `SIGTERM` flush handlers on first evaluation.
   the graph/session runtime and its app-server process trees.
   `SIGINT` and `SIGTERM` also release those descendants. A fatal transport failure
   terminates its process tree and rejects pending calls. Cleanup or connection loss
-  does not establish a native turn outcome. The server never calls `process.exit`;
+  does not establish a native turn outcome: a lost connection leaves the managed
+  thread's execution state `unknown` while the Codex graph host records a separate
+  durable graph `failure` control decision for an in-flight worker (see
+  [Sessions and graph execution](#sessions-and-graph-execution)); local shutdown
+  records no failure or terminal decision. The server never calls `process.exit`;
   a boot failure is reported on stderr and sets a non-zero exit code.
 - **Thread identity**: host-supplied `tools/call.params._meta.threadId` takes precedence.
   `_meta.sessionId` can be shared by forked threads and is not a worker identity.
@@ -358,10 +375,18 @@ does not confirm interruption.
 If an attempt is stopped while its thread is being created, the late acknowledgment
 records the thread without starting a model turn.
 
-A fatal connection failure stops the app-server process tree, but an execution with
-no native terminal event remains `unknown`. Local shutdown likewise does not invent
-a failed, completed or interrupted turn. Initialization failure also closes the
-app-server. There is no automatic transport restart or worker retry.
+A fatal connection failure stops the app-server process tree. A managed execution
+that loses its connection with no native terminal event keeps `executionState` as
+`unknown` (for example `Codex connection lost before a terminal turn event`):
+rolebox does not invent a completed, failed or interrupted turn, it aborts that
+worker's tool-call signal, wakes its waiters, and refuses late dynamic tool calls.
+The Codex graph host maps that lost-connection `unknown` for an in-flight worker to
+a failed execution observation and records a durable graph `failure` control
+decision whose reason names the connection loss, so the attempt settles instead of
+hanging. Local host/session shutdown likewise does not invent a failed, completed
+or interrupted turn, and records no graph failure or terminal decision.
+Initialization failure also closes the app-server. There is no automatic transport
+restart or worker retry.
 
 For a delegated launch, rolebox preserves the original opaque
 `_meta["codex/sandbox-state"]` and uses the executable in
@@ -381,7 +406,24 @@ no local fallback or automatic executor restart. The CLI must support `exec-serv
 `environment/add` and thread/turn environment selection. Missing launch metadata
 refuses execution. Changed authority gets a separate runtime; existing workers keep
 their original authority. Forks defer goal continuation and their later turns use
-the mandatory executor binding.
+the mandatory executor binding. Both `thread/start` and `thread/fork` are validated
+after creation: the returned thread must carry exactly one environment whose
+`environmentId` is rolebox's controlled executor. A missing or mismatched binding
+closes the connection and refuses the launch (fail-closed, no local fallback), so
+an old or unusual server that omits `environments` cannot create or fork a worker.
+
+Execution app-server connections are bounded independently of retained thread
+history. A session adapter keeps at most 16 live execution connections by default
+(`maxConnections`) and closes a connection with no active turn after 60 seconds
+idle (`connectionIdleMs`). At the connection cap an idle connection is released
+first; if every connection has an active worker turn, a new create or fork is
+refused with a connection-limit error instead of evicting active work. Replacing
+or removing a caller's launch authority releases obsolete idle connections
+immediately, while an active turn on an old-authority connection is released when
+that turn ends. Releasing a connection closes its app-server process and executor.
+History reads for a released thread (`thread/read`, turns, messages) fall back to
+the reader connection, but new prompts on that thread are refused because its
+owning connection was closed; start a new thread to continue.
 
 Managed workers disable plugins, apps, MCP servers, hooks, notifications, memories,
 hosted web/image tools, goals, shell snapshots, permission requests and recursive

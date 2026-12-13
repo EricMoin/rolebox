@@ -45,8 +45,29 @@ workspace scope, so do not infer private access from a catalog name.
 
 `rolebox-config` is a packaged global skill independent of any role. Its name
 does not use the `rolebox--` prefix reserved for generated role skill entries.
-It can be discovered by the host's ordinary skill mechanism; a role can also
-declare `opencode_skills: [rolebox-config]` to resolve it as a role resource.
+Skill synchronization exposes it through a same-named directory symlink in the
+global skills directory (`<global-skills-dir>/rolebox-config` -> the package's
+`skills/rolebox-config`); host startup and `rolebox sync <target>` create or
+refresh that link while preserving an existing regular file or directory at the
+destination. It can be discovered by the host's ordinary skill mechanism; a
+role can also declare `opencode_skills: [rolebox-config]` and, after the link
+has been synced, resolve its `SKILL.md` and `references/`.
+
+That managed built-in skill link is the only symlink-containment exception for
+skill resolution. The resolver accepts it only when the requested name is a
+packaged built-in skill, the link is a direct directory symlink whose immediate
+target is that packaged source directory (a chained link through another symlink
+is rejected), the link's real path equals the source directory, and `SKILL.md`
+is a regular file directly inside it. Any other link pointing outside the role
+or global skills directory — including an external link with the same
+`rolebox-config` name — is warned about and skipped.
+
+Skill synchronization materializes generated role skills in the global skills
+directory under the `rolebox--` prefix. Cleanup removes only symlinks, empty
+directories, or wrapper directories containing just the managed `SKILL.md`;
+a same-named directory containing any other file is preserved with a warning,
+and single-file skills never write `SKILL.md` into a wrapper directory that
+already contains unmanaged files.
 
 ## References
 
@@ -66,14 +87,24 @@ references:
 
 The same `references` map can appear in skill frontmatter. Paths resolve from
 the declaring role/skill directory and must stay inside it: absolute paths,
-`..` escapes and symlink escapes are warned about and skipped. Malformed
-declarations are ignored. Frontmatter is validated consistently for shape and
-parse failures: a skill with malformed known fields (for example a non-string
+`..` escapes and symlink escapes are warned about and skipped. Auto-discovered
+files under `references/` must also resolve inside the declaring directory;
+symlink escapes are warned about and skipped. Malformed declarations are
+ignored. Frontmatter is validated consistently for shape and parse failures:
+skill, function and reference frontmatter use the same strict parser, whose
+opening and closing delimiters must be standalone `---` lines (trailing spaces
+or tabs and CRLF are accepted; `----`, `--- text` and indented `---` inside a
+block scalar are not delimiters). On YAML syntax errors or non-mapping
+frontmatter the error result's `body` is the Markdown after the closing
+delimiter; a skill with malformed known fields (for example a non-string
 `description` or a non-mapping `references`), invalid YAML syntax, or
 frontmatter that parses to a non-mapping value is skipped with a warning rather
-than loaded with an empty description and the raw frontmatter as its body.
-References frontmatter is re-read when roles are resolved again, so hot reload
-picks up edits.
+than loaded with an empty description and the raw frontmatter as its body,
+while malformed reference frontmatter falls back to the filename-derived
+description. References frontmatter is re-read when roles are resolved again, so
+hot reload picks up edits; skill-only fast hot reload also re-resolves the
+role's own and skill-contributed references, updating `role.references` and the
+prompt without a full reload.
 `load_reference({ name: "api-spec" })` loads the whole document;
 `reference_search` searches passages. Use names returned by discovery instead
 of guessing nested IDs. Read files directly when the loader is unavailable.
@@ -95,7 +126,19 @@ locked: false
 Search order is `<role-dir>/functions/<name>.md`,
 `<harness-home>/functions/<name>.md`, then the package's built-in functions.
 Do not edit package files to override a built-in; create a local function with
-the same name.
+the same name. Function names in `functions`, `disable_functions`,
+`auto_activate` and lookups must be single safe filename components: a
+letter/digit start followed by letters, digits, `.`, `_` or `-`, at most 200
+characters, with no path separators, `..`, leading `.`, whitespace, control or
+NUL characters. Resolved function, skill and reference files must keep their
+real path inside the corresponding root; uncontained symlink targets (including
+a `functions/` or `skills/` directory symlinked outside) are warned about and
+skipped. The sole skill-resolution exception is the rolebox-managed packaged
+built-in skill directory link described under Skills above (exact built-in name,
+direct target at the packaged source directory, and realpath verification);
+ordinary and non-built-in skills receive no exception. Reference files must
+still resolve inside their declaring directory (for the built-in skill, the
+packaged skill directory), and escaping reference symlinks are skipped.
 
 `functions/review.md`:
 
@@ -135,6 +178,11 @@ invalid YAML syntax, or frontmatter that parses to a non-mapping value cause
 that function to be skipped with a warning instead of failing later at runtime.
 `handlers` modules and hook/extension modules are re-imported after hot reload;
 a failed import is not cached permanently and is retried on the next call.
+Function namespaces are scoped per role: prompt construction, observer rules,
+Tier-2 `handlers`, `state_schema_version` and runtime continuation resolve only
+definitions owned by the session's role, so a same-named function in another
+role does not contribute. When the active role is unknown and multiple role
+namespaces exist, resolution fails closed to an empty set.
 
 ### Function state-machine metadata
 
@@ -174,17 +222,42 @@ transitions:
 Replace `example_check` with an available tool whose output actually establishes
 the intended result. Observation filters use case-sensitive `contains` and
 `not_contains`; argument filters use `when_args.match` and `when_args.not_match`
-maps. Observers can `inject` instructions, `capture_artifact` from a named fenced
-assistant block, `capture_payload_as` from a tool's `payload`, or `sync_todos`
-from `todowrite`.
+maps. Argument checks compare values structurally (object key order is ignored,
+arrays are ordered) and require the named key to be present on the tool
+arguments, so a missing key does not match an expected absent value. Observers
+can `inject` instructions, `capture_artifact` from a named fenced assistant block,
+`capture_payload_as` from a tool's `payload`, or `sync_todos` from `todowrite`;
+`sync_todos` mirrors the latest todo list, including clearing the mirrored todos
+when `todowrite` receives an empty list. An observer entry may also declare a `when` condition guard:
+when it evaluates false the whole entry is skipped (no injection, evidence
+marking, artifact capture or todo sync) for `tool_after`, `message` and
+`activate` observers. Observers and idle text/artifact capture receive the real
+workspace directory and whether the current turn started with a genuine user
+message (`userMessagedThisTurn`).
 
 Conditions are strings or nested `{ all: [...] }`, `{ any: [...] }`, `{ not: ... }`
 objects. Built-ins include `artifact_exists(name)`, `plan_todos_complete`,
 `evidence_met`, `tool_observed(name)`, `signal_observed(type)`, `turn_count(n)`,
-`state_eq(key=value)` and `plan_incomplete(name)`. The historical `user_approval`
-condition only checks whether the user messaged this turn; it does not establish
-approval authority for an external action or a graph outcome. These function
-conditions are separate from graph-v3 acceptance and operator policies.
+`state_eq(key=value)` and `plan_incomplete(name)`. Unknown or malformed condition
+names evaluate to false instead of throwing. `state_eq` is false when the key is
+absent rather than comparing against `"undefined"`. `plan_incomplete` resolves
+under `<workspace>/.rolebox/plans`; a named plan must be a single safe filename
+(no path separators or `..`) inside that directory including symlink checks,
+and an invalid name evaluates to false. The historical `user_approval` condition
+is true only when the current turn started with a genuine user message (not
+synthetic injections, auto-continue or loop reminders) and is cleared after that
+`session.idle`; it does not establish approval authority for an external action
+or a graph outcome. Builtin automatic continuation evaluates `continue_until`
+against that same genuine-user-turn context, so `continue_until: user_approval()`
+completes on a real user turn and keeps continuing on auto-continue or synthetic
+reminder turns. These function conditions are separate from graph-v3 acceptance
+and operator policies.
+
+A function's activation clock is not reset on every user message:
+`turn_count(n)` counts turns since the turn that actually activated the
+function. When an idle is suppressed from builtin auto-continuation because of a
+sync session, in-flight dispatch or loop-owned phase, Tier-2 `onIdle` handlers
+and text/artifact capture still run; only auto-continuation is skipped.
 
 `plan` instructs investigation and planning; `execute` instructs implementation
 and verification. `loop` dispatches a fixed number of rounds to isolated child

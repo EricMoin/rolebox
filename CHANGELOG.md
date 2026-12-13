@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `lsp_rename` now applies edits to workspace files. Roles that used it to preview changes should use `lsp_prepare_rename` to check the symbol and its range, or disable `lsp_rename` for read-only work.
+- Pi reads the active branch of native sessions and creates forks through the host session API. Headerless message-only JSONL files produced by the previous fork implementation are skipped during native session discovery.
+- A graph node timing out leaves sibling approvals open. Retrying an entire run expires pending approvals on the run being replaced. Direct dispatch also exposes `approve_task` and `reject_task` to the parent session on hosts that provide those tools.
+
+The [中文变更日志与决策对照](docs/changelog-unreleased.zh-CN.md) covers the working-tree changes since `f3b0c7b`, compatibility by host, and six outstanding review findings, including a file-deletion regression during skill sync.
+
 ## 2.7.0
 
 2.7.0 closes a repository-wide security and correctness audit. Web tools re-validate every redirect hop and DNS answer, CLI output redacts URL credentials and escapes control characters, install, update, init and config writes become transactional, and LSP formatting and code actions can no longer write outside the workspace. Dispatch enforces request and session budgets with session-owned task tools, host adapters bound caches, pagination and session cleanup, and the graph engine's store, host and runtime phases move into owned modules. Antigravity now executes declared graphs through host-driven native subagents by default, DSH graph workers can delegate to their own private subagents, DSH accepts batch tool descriptions and auto-discloses an authorized tool, and a role staged on a blank session follows the user to another workspace.

@@ -365,6 +365,8 @@ The TUI dashboard shows: active loops, graph workflows, dispatch summary (queue 
 
 Dispatch summaries count `timeout` as `error` and `awaiting_approval` as `running`, matching snapshot health (`timeout` is ERROR, `awaiting_approval` is ACTIVE).
 
+Task snapshots in monitor output report `toolCalls` from the dispatch task's current-run `progress.toolCalls` (assistant tool calls observed at the latest transcript check), not from event message counts. Older state files without `progress` leave `toolCalls` absent; the TUI detail panel displays 0.
+
 Watch mode redraws incrementally and prints a diff summary (`+added -removed ~changed`);
 `~` counts only tasks whose displayed state changed (not elapsed duration or activity
 age). `--full-redraw` forces a full frame each refresh and skips the diff line. Ctrl+C
@@ -550,7 +552,7 @@ full scope notes):
 |---|---|---|
 | `ROLEBOX_HEALTH_CHECK` | enabled | Literal `false` or `0` disables PluginCore health monitoring on OpenCode. |
 | `ROLEBOX_HEALTH_CHECK_INTERVAL_MS` | `30000` | Health-monitor poll interval in ms; invalid/non-positive falls back to 30000. |
-| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | On DispatchService init, sweeps stale `.rolebox/state/dispatch-*.json{,.lock}` older than this many days. |
+| `ROLEBOX_STATE_RETENTION_DAYS` | `7` | On DispatchService init, sweeps stale `.rolebox/state/dispatch-*.json{,.lock}` older than this many days. Non-positive, `NaN` or non-finite values (including `Infinity`/`-Infinity`) fall back to `7`. |
 | `ROLEBOX_TERMINAL_BACKEND` | `auto` | Default interactive-terminal backend: `auto`, `pty`, or `pipe` (auto prefers node-pty and falls back to pipes). |
 | `ROLEBOX_HASHLINE_WIDTH` | auto (2/3/4) | Hash width 2–8 for hashline read/edit anchors; invalid values use automatic width by line count. |
 | `ROLEBOX_CLIENT_TIMEOUT_MS` | `30000` | Shared default deadline for guarded external client/session calls (read once at module load). |

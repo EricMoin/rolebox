@@ -35,8 +35,24 @@ dispatch:
   budgetSampleIntervalMs: 30000
 ```
 
-The manager takes these settings from the selected effective primary role's
-`dispatch` block. Supported global environment overrides are:
+A `dispatch:` block may be declared on any top-level role, including roles with
+`mode: subagent`. It applies to tasks dispatched by that role and by its
+descendant subagents (a descendant resolves to its owning top-level role's
+config); the effective primary role's block also supplies manager-wide defaults
+and timers. Values merge in precedence order: defaults, role `dispatch:`,
+`ROLEBOX_DISPATCH_*` environment overrides, then explicit programmatic
+overrides. The role YAML `dispatch:` block accepts the eight fields shown in the
+example above; other resolved fields (create retries, result-materialization
+timeout, task/result/sidecar lifetimes, cleanup TTLs and `minRuntimeMs`) come
+from defaults, environment overrides or programmatic overrides and are also
+resolved per role. Budget limits, budget sampling interval, stale and sync
+timeouts, create retries, result-materialization timeout, task/result/sidecar
+lifetimes and cleanup TTLs all resolve from the dispatching role's effective
+config. Budget sampling runs when any role enables budget limits, driven by the
+smallest
+configured sampling interval; hot reload replaces the role config map so updated
+values apply to subsequent checks and running tasks. Supported global environment
+overrides are:
 
 | Variable | Meaning and default |
 | --- | --- |
@@ -60,13 +76,20 @@ all dispatched sessions for one parent session and are checked when launching
 or reopening a task and during sampling; exceeding one cancels the parent's
 running tasks. Per-session limits cancel the offending session. These limits
 apply to direct dispatch only; use graph node budgets for declared graph
-execution.
+execution. Budget usage is persisted per workspace under that workspace's state
+directory, so restarting in the same workspace restores accumulated usage while
+different workspaces keep separate budget state. Failed state writes are logged
+and retried with backoff instead of surfacing as uncaught timer errors, and
+disposal flushes pending budget usage.
 
 Where available, `dispatch` accepts the resolved subagent ID and prompt;
 background dispatch returns a task ID, `dispatch_output` retrieves its result
 and `dispatch_cancel` cancels it. Reusing `session_id` continues a prior worker
 session. Wait for completion notifications before collecting results. Read the
 registered schema for background flags and per-task `timeout_ms` support.
+During result retention, `dispatch_output` can still return a completed task's
+retained sidecar result after the task record is cleaned up; unavailable display
+metadata (duration, description, session ID) is omitted.
 `dispatch_metrics` exports only inside the invoking tool's workspace root:
 `export_path` (and the `ROLEBOX_METRICS_EXPORT` fallback) is resolved against
 `worktree`/`directory`; relative paths are welcome, absolute paths outside that
@@ -75,19 +98,70 @@ directories are created atomically with a unique temp file.
 `dispatch_status`, `dispatch_output`, `dispatch_cancel` and the legacy
 `task_search`/`task_graph`/`task_chronology`/`task_export`/`task_retry` tools
 only expose tasks dispatched by the calling session;
-foreign IDs report the same not-found result as unknown IDs. `task_budget` only
-reports the current tool-context session's own request budget; passing another
-session ID returns the same no-budget/not-found result as an unknown session.
+foreign IDs report the same not-found result as unknown IDs. `task_budget`
+reports the current tool-context session's request-level usage plus the
+configured per-session token and cost limits; passing another session ID returns
+the same no-budget/not-found result as an unknown session, and non-positive,
+`NaN` or infinite limits render as unlimited with no percentage or remaining
+value.
+
+`dispatch_output` reports `Task Result Error` with the underlying reason when
+result fetching fails, instead of showing an empty success result, and its
+windows report the complete source text length as `totalChars`. `task_export`
+validates its path inside the invoking workspace root (including symlink
+confinement) before fetching the result and writes atomically through a unique
+temp file; in-root names beginning with `..` (such as `..notes.md`) are valid.
+It refuses to write while a task result is still unavailable (for example a
+running task), and when the task record was cleaned up but its sidecar result
+survives it exports missing metadata as `null` in JSON and `unknown`/`N/A` in
+Markdown instead of fabricating a completed status, placeholder agent value or
+epoch timestamps. `context_assemble`
+reports failed sources instead of "No matches found" when sources fail; its
+session search applies a per-call timeout, keeps matches from sessions that
+succeeded (appending the skipped count when some session reads fail), and counts
+the truncation marker toward each source's character budget. `task_retry` retries
+only `completed`, `error` and `timeout` tasks; a `cancelled` task is refused
+explicitly, and a failed retry rolls back `reset_budget` accounting.
+`task_graph` expands exactly `depth` levels of child tasks (`depth: 1` includes
+direct children). `task_search` and `task_chronology` return explicit errors for
+invalid `from_date`/`to_date` values instead of ignoring the filter;
+`task_chronology` groups and displays UTC hour (`YYYY-MM-DDTHH:00Z`) and day
+buckets, matching `task_search`'s UTC timestamps, and both tables escape
+Markdown cells (`task_search` also escapes result previews). `dispatch_status`
+reports `Calls` (distinct assistant tool invocations in the current run) and
+`Last Message Count` (total session messages observed) from the latest transcript
+check, refreshed during completion evaluation, idle/status checks, budget
+sampling and result materialization rather than on each streaming event;
+reopening a task resets the tool-call count at the new run boundary. Its
+per-task detail tells `awaiting_approval` tasks to use
+`approve_task`/`reject_task`/`dispatch_cancel`, and a failed task without a result
+reports that no result exists rather than claiming it is still materializing.
+
+All terminal paths — completion, error, timeout, cancellation, launch or reopen
+failure, HITL approval/rejection and recovery failure — share one finalization
+pipeline: `completedAt` is set only for terminal statuses, watchdog/debounce
+timers are cleared, termination listeners fire once after the transition,
+failure notifications use the true remaining inflight count and include the
+failure status (when other tasks remain they say the task ended rather than
+promising an all-complete notification), and final notifications enter the
+durable outbox for retry. Result materialization and parent notification recheck
+task status and reopen epoch after awaits, so stale results or completion
+reminders from a reopened task are discarded.
 
 **HITL pause, approval, rejection and reopen semantics.** When a dispatched
 subagent session carries a human-in-the-loop signal (`need_approval`, `blocked`
 or `need_clarification`), the task transitions to `awaiting_approval`. That state
 is a non-terminal pause, not a failure: the parent gets one
 `[HITL APPROVAL REQUIRED]` reminder, and termination listeners remain registered
-without firing at the pause. Approving resolves the task to `completed`;
-rejecting resolves it to `error` with the reason; the single terminal listener
-notification fires only after that transition. Approve/reject clear the session's
-HITL signals so a later continuation does not re-pause on an old signal.
+without firing at the pause. On hosts that expose the dispatch tools,
+`approve_task(task_id)` resolves the pause to `completed`,
+`reject_task(task_id, reason?)` resolves it to `error` (storing the reason), and
+`dispatch_cancel(task_id)` also cancels an `awaiting_approval` task; every tool
+is limited to tasks owned by the calling session. The single terminal listener
+notification fires only after that transition, and approve/reject/cancel clear
+the session's HITL signals so a later continuation does not re-pause on an old
+signal. The `[HITL APPROVAL REQUIRED]` reminder is classified as a synthetic
+dispatch notification when it reaches the chat hook, not a genuine user turn.
 Reopening/retrying a terminal task starts a fresh notification run: its final
 notification dedup entry is cleared, a stale outbox entry from the prior
 completion is dropped, and a subsequent completion sends a new
@@ -95,9 +169,8 @@ completion is dropped, and a subsequent completion sends a new
 `awaiting_worker` across restarts and resume on the terminal transition.
 Monitoring/CLI dispatch summaries count `timeout` as `error` and
 `awaiting_approval` as `running`, matching snapshot health (`timeout` is ERROR,
-`awaiting_approval` is ACTIVE). Limitation: the HITL reminder text mentions
-`approve_task`/`reject_task`, but this build registers neither tool; approval and
-rejection currently occur through the host/programmatic `DispatchManager` path.
+`awaiting_approval` is ACTIVE). `dispatch_cancel` reports an already-terminal
+task as `already <status> and cannot be cancelled` rather than as missing.
 
 ## Graph engine v3
 
@@ -105,7 +178,19 @@ The effective interface declares a complete version-3 document through
 `graph_declare`, starts/controls it through `graph_control`, and reads
 `graph_status`/`graph_audit`. Workers submit a declared outcome through their
 dedicated `graph_submit_outcome` entry point. Read actual tool schemas for the
-transport wrapper around the declaration and control commands.
+transport wrapper around the declaration and control commands. Node-scoped
+`failure`/`timeout` stops end only that attempt and leave sibling attempts and
+their pending approval requests intact; run-wide `cancel`/`budget-stop` claims
+the run control fact and expires the run's pending approval requests, and a
+run-scoped `retry` that closes the replaced run expires that run's still-pending
+approvals in the same transaction (reporting them in `expiredApprovals`) while
+leaving already-decided approvals unchanged.
+`graph_submit_outcome` evaluates missing local host capability gates before
+reading the persisted plan, and `graph_control` runs its read-only
+principal/graph/declaration/authorization/run preflight before call-shape or
+capability refusals, so unauthorized callers cannot probe host capabilities
+through error ordering. A malformed empty refusal set from the runtime is
+reported as an `internal-empty-refusal` diagnostic and writes nothing.
 
 `graph_status` omits node prompt bodies by default, including in run history.
 Use `include_prompt: true` when you need the full node instructions. Text search
@@ -147,7 +232,14 @@ one or more outcomes. Edges use `{ "from": "work", "to": "review",
 "outcome": "done" }`: the outcome must be declared by the source node.
 An outcome may declare `data: { schema, version? }` and ordered
 `acceptance: [{ validator, version? }]` requirements. Requested validators must
-be installed by the host at that exact identity.
+be installed by the host at that exact identity. Graph, node, outcome, edge,
+input, loop-group, progress-policy, schema/validator/contract and command-binding
+identifiers must not contain NUL (`U+0000`); parse/compile, completion-policy and
+trusted-command boundaries reject or skip NUL-bearing identifiers and composite
+keys are encoded without separator collisions. Artifact evidence reads are capped
+at 16 MiB per file; larger artifacts, non-regular files, and paths escaping the
+artifact root (including via symlinks or a concurrent path swap) are refused as
+evidence.
 
 Consumers can declare `inputs: [{ from: "work", outcome: "done" }]` to receive
 accepted upstream results. Fan-in uses `join: { strategy: "all" }`, `any`, or
@@ -167,7 +259,11 @@ loop iterations and new manual retries. Omission declares no ceiling; zero
 prevents the first dispatch. Node budgets accept `max_input_tokens`,
 `max_output_tokens`, `max_cost_usd` and `timeout_ms` (zero disables that node's
 staleness watchdog). `max_retries` is rejected, including zero. Recorded token
-usage limits future dispatch and does not cancel work already running.
+usage limits future dispatch and does not cancel work already running. Persisted
+compiled plans are revalidated on load: node budgets must match this same
+grammar (finite non-negative numbers, allowed keys only, no `max_retries`),
+duplicate loop-group IDs and missing or wrongly typed completion-index fields
+reject the plan instead of being silently accepted.
 
 ### Worker tool presentation
 
@@ -257,12 +353,15 @@ worker's grant excludes the corresponding tool. For `unknown tool "bash"`,
 check the node's resolved role, its preset catalog and the tools shown in
 that step's model request. Record any check the worker could not run.
 
-DSH task tools include `lsp_*` tools. Formatting and
-`lsp_execute_code_action` can write files and have no separate default LSP write
-gate. Use the node role's `tools` policy to deny `lsp_format_document`,
-`lsp_format_range` and/or `lsp_execute_code_action` before dispatch; canonical
-denials also cover `rb_` aliases. See [LSP runtime setup](runtime.md#lsp) for an
-example and workspace lifetime behavior.
+DSH task tools include `lsp_*` tools. Formatting, `lsp_execute_code_action` and
+`lsp_rename` can write files and have no separate default LSP write gate. Use the
+node role's `tools` policy to deny `lsp_format_document`, `lsp_format_range`,
+`lsp_execute_code_action` and/or `lsp_rename` before dispatch; canonical denials
+also cover `rb_` aliases. `lsp_rename` applies workspace text edits to files
+inside the workspace, reports modified files, and refuses file resource
+operations or malformed edits without writing. See
+[LSP runtime setup](runtime.md#lsp) for an example and workspace lifetime
+behavior.
 
 On DSH Standard and Workbench, omit `toolPresentation` from the graph. Name
 each node's `agent`, task, outcomes and dependencies. Both presets apply `discover` using
@@ -324,7 +423,10 @@ Graph execution supports two automatic delivery modes:
   `fullyIdle: false` stops). Workers settle explicit outcomes with `graph_submit_outcome`; when
   downstream waves become ready, `graph_wait` returns `status: "dispatch_required"` with the next
   wave's `pending_subagent_dispatches`. If a launch token expires before confirmation, the attempt
-  is timed out in the ledger and evicted rather than re-surfaced.
+  is timed out in the ledger and evicted rather than re-surfaced; host sync also
+  evicts expired pending entries (clearing their tokens, confirmations and terminal
+  markers) and records a `timeout` control decision, while closing the graph host
+  clears its unconsumed launch tokens.
 - **ConversationService mode** (when `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` are
   present): worker conversations launch directly via `ConversationService/CreateConversation`,
   poll `GetConversation` until `RUN_STATE_IDLE`, and settle outcomes with `graph_submit_outcome`.
@@ -377,7 +479,10 @@ command outside that executor. Environment registration or binding failure refus
 execution, and executor loss closes its owning app-server without local fallback
 or automatic restart. Codex must support `exec-server`, `environment/add` and
 thread/turn environment selection. Forks defer inherited goal continuation; any
-later worker turn receives the same mandatory environment binding.
+later worker turn receives the same mandatory environment binding. A
+`thread/fork` response is validated like `thread/start`: its thread must report
+exactly one environment matching the controlled executor, otherwise the
+connection is closed and fork is refused with no local fallback.
 An updated policy gets a separate connection, while existing workers retain their
 original policy. [Configuration](configuration.md#codex-native-agents-and-session-execution)
 describes installation and executable lookup.
@@ -449,9 +554,13 @@ parent is eligible: this feature does not resume it in another process. An exter
 desktop stdio conversation without that channel stays in `graph_wait`. The
 [experimental desktop setup](configuration.md#desktop-shared-host-experimental)
 describes a checked macOS connection and its bundled app-tool limitation. Boot
-does not redispatch persisted graphs. Fatal transport failure terminates its app-server process tree;
-local close and connection loss leave an execution without a native terminal event
-unknown, without inventing failure, completion or interruption. Uncertain create
+does not redispatch persisted graphs. Fatal transport failure terminates its app-server process tree.
+Local close writes no terminal decision; external connection loss still leaves
+the session's native execution state `unknown` (it does not invent a completed,
+interrupted or failed turn event), but the Codex graph host records a failure
+control decision for an in-flight graph worker attempt so it does not hang, and
+a `graph_wait` whose deadline already expired does not report an extra failure.
+Uncertain create
 claims are retained; credentials are not retained durably. Diagnose the recorded state before
 an explicit retry instead of declaring a duplicate graph to recover it. A
 run-wide retry re-executes the same persisted plan revision; a changed plan
@@ -484,16 +593,25 @@ install for itself:
 | --- | --- |
 | `ROLEBOX_GRAPH_APPROVAL_POLICY` | JSON `{ id, revision, rules }`; each rule binds `graphId`, `nodeId`, allowed `approverSessions` and optional `mode` |
 | `ROLEBOX_GRAPH_COMPLETION_POLICIES` | JSON `{ declare, authorize }`; declaration bodies plus exact authorized `id@revision` identities |
-| `ROLEBOX_GRAPH_COMMAND_CHECKS` | JSON array binding `graph`, `node`, `outcome`, `argv`, `cwd`, `timeout_ms`, `expect_exit_code` and non-empty `artifact_refs` |
+| `ROLEBOX_GRAPH_COMMAND_CHECKS` | JSON array binding `graph`, `node`, `outcome`, `argv`, absolute `cwd`, `timeout_ms`, `expect_exit_code` and non-empty `artifact_refs` |
 
 Approval mode defaults to `independent-review`, which forbids self-approval.
 `operator-confirmation` explicitly permits it but supplies no independent review.
 Requests pin policy identity/content, target session and an expiry. No installed
 policy means no approval authority. Natural completion requests an installed
 policy with root `completion_policy: { id, revision }`; an offered body without
-authorization is insufficient. Command-exit acceptance needs a trusted binding
-for that exact graph/node/outcome. Do not synthesize any of these authorities to
-make a failing declaration pass.
+authorization is insufficient. For `ROLEBOX_GRAPH_COMPLETION_POLICIES`,
+`declare` and `authorize` must each be arrays: a wrongly-shaped field installs or
+authorizes nothing for that field (the other valid field may still apply), and
+the host's authorized list reports only policies that actually installed with
+matching id, revision and digest. `ROLEBOX_GRAPH_COMMAND_CHECKS` and completion
+policy tokens reject NUL-bearing identifiers as malformed instead of installing
+them; a command binding also requires an absolute `cwd` and is refused (reporting
+a configuration issue without installing a command) for a relative path.
+Malformed entries are reported with their configured index while valid entries
+still install. Command-exit acceptance needs a trusted binding for that exact
+graph/node/outcome. Do not synthesize any of these authorities to make a failing
+declaration pass.
 
 Read the audit and results before claiming success. A `stopped` run cannot be
 fixed with node-scoped retry; inspect existing effects before an authorized

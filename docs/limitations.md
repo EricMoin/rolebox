@@ -3,7 +3,7 @@
 > Part of the rolebox documentation. See [README](../README.md) for overview.
 
 - No role inheritance
-- No in-session role switcher on OpenCode or Codex; on DSH the composer tool-row chip switches the session's active role, Pi selects a role with `/role <role-id>`, and Antigravity switches roles in-session via `role_switch` paired with lifecycle hooks.
+- No in-session role switcher on OpenCode or Codex; on DSH the composer tool-row chip switches the session's active role, Pi selects a role with `/role <role-id>` (`/role none`, `/role off` or `/role clear` clears it and restores the pre-role base model), and Antigravity switches roles in-session via `role_switch` paired with lifecycle hooks.
 - Functions persist for the entire session (no per-message deactivation yet)
 - No conditional functions based on project context
 - Recursive file-based subagent nesting is supported (max depth: 3). `--` is reserved as the parent/child separator.
@@ -33,6 +33,11 @@ Tool-surface parity with the opencode plugin is enforced by `tests/platform/adap
 
 - `dispatch_*` / `loop_*` / `task_retry` are intentionally withheld on both platforms: orchestration is graph-only, and bare dispatch/loop calls would bypass the graph engine's budget accounting, approval gates, and loop caps.
 - `asset_hot_reload` is opencode-only and is deliberately not forwarded to Pi.
+
+### Pi-specific limits
+
+- **Role clearing restores the base model:** `/role none`, `/role off`, `/role clear`, or the selector's clear entry restores the host model that was active before the first role switch. The base-model reference is kept across role-to-role switches and persisted with the active-role entry, so clearing after `/resume` still restores the pre-role model; if the model cannot be resolved or `setModel()` fails or returns false, Pi logs debug and still completes the role clear.
+- **Sidecar path confinement:** Pi session IDs are model-controlled and validated as filename-safe components (at most 200 characters, no `..` substring, no trailing dot, no separators and no Windows reserved names). Sidecars and system-prompt companions live under `<workspace>/.rolebox/pi-sessions`; that sidecar root and its ancestor path from the workspace (including `.rolebox` and `pi-sessions`) must be real directories with no symlink components, path helpers fail closed on symlinked roots/ancestors, directories are `0700` and files `0600`, and symlinked or non-regular sidecar files are rejected. Native session listing and reads skip symlinked workspace session directories.
 
 ### Platform-inherent gaps (explicit non-goals on Pi)
 

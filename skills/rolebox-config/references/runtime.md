@@ -354,6 +354,17 @@ dispatched, and cleans up unconsumed pending MCP call entries, and `Stop` handle
 pending continuations before recording idempotent worker terminal states only on final stops
 (skipping `continuationActive: true` and `fullyIdle: false` intermediate stops). PluginCore
 hot reload, extensions, recovery engine, and TUI are not installed on Antigravity.
+Antigravity `PreToolUse` fails closed: an internal hook error or a malformed
+`PreToolUse` payload returns an explicit `deny` decision instead of `allow`,
+while other hook events keep the permissive `{}` fallback. Tool-policy lookups
+treat prototype names such as `toString` or `__proto__` as ordinary tool names.
+A worker rejected by its launch marker terminates at its first `PreInvocation`
+even when `SessionStart` did not run. `ConversationService` worker polling stops
+and marks the worker failed after 10 consecutive missing or unknown `runState`
+responses. Antigravity state-file locks record an owner token, quarantine stale
+locks through rename with inode verification, and fail with
+`antigravity-state-lock-unavailable` when the lock cannot be acquired within the
+wait timeout or created instead of writing unlocked (hooks then fail closed).
 
 Codex's app-server adapter observes events only for managed worker threads. It does
 not install rolebox's `chat.message`, native tool-interception or idle hooks into
@@ -372,9 +383,26 @@ DSH.
 
 Pi runtime notes: the Pi system prompt no longer advertises withheld `loop_*` tools or
 `/stop-loop` (orchestration is graph-only; `/stop-loop` remains registered but unadvertised).
-Pi chat activation's JSONL restore fallback runs only for legacy role-less events or explicit
-resume/restore signals; ordinary live assistant `message_start` events do not read/parse the
-transcript.
+Pi chat activation subscribes to both `message_start` and host `session_start`:
+for `startup`, `reload`, `resume` and `fork` it replays the session's last user
+message to restore function activation, while `reason: "new"` and ordinary live
+assistant `message_start` events do not read/parse the transcript. Live and
+fallback paths share a timestamp + content-hash deduplication fingerprint, and
+`unsubscribe()` calls the host `pi.on` disposer. Pi subprocess failures, signal
+exits, cancellation and timeouts end with an error (`session.error` with raw
+type `process.exit`) instead of an empty successful completion; graph workers
+treat a truncated (`length`) response as failed. Pi continuation reuses the
+native session file without re-embedding prior history. Sidecar state under
+`.rolebox/pi-sessions` lives in private directories/files (`0700`/`0600`),
+rejects symlinked or non-regular sidecar files along with symlinked sidecar
+roots/ancestor components (including a symlinked `.rolebox`), skips symlinked
+native workspace session directories when listing/reading, writes prompt/dedup
+files atomically, and transcript replay/restore is read-only without synthetic
+completion events. Clearing the active role (`/role none`, `/role off`,
+`/role clear`, or the selector's clear entry) restores the host model that was
+active before the first role switch; the base-model reference is persisted in
+the active-role entry, so a clear after `/resume` still restores the pre-role
+model, and a failed or unresolved model restore still clears the role.
 
 Declare custom hooks in `role.yaml`:
 
@@ -410,11 +438,15 @@ export async function onToolAfter(ctx, input) {
 
 Supported events are `chat.message`,
 `tool.execute.before`, `tool.execute.after`, `system.transform`, and `event`.
-`filter.tools` selects tool names, `filter.eventTypes` selects event subtypes.
-Lower priorities run earlier; default is 50. Phase is `before` or `after`
-built-ins, default `after`. A hook failure is logged independently. Both
-built-in and custom `tool.execute.after` hooks run their `before` and `after`
-phases even when the session has no active functions. Hook modules are
+`filter.tools` selects tool names, `filter.eventTypes` selects event subtypes;
+with a filter present, an input missing its string tool name or event type is
+excluded rather than matched. `events` must be an array (the declaration is
+rejected before loading otherwise), and a hook module that fails to load is
+skipped without registering it. Lower priorities run earlier; default is 50.
+Phase is `before` or `after` built-ins, default `after`. A hook failure is logged
+independently. Both built-in and custom `tool.execute.after` hooks run their
+`before` and `after` phases even when the session has no active functions.
+`onLoad` and `onDispose` receive the same hook `config` payload. Hook modules are
 re-imported after hot reload; custom hooks with the same `name` declared by
 different roles each receive `onDispose`.
 
@@ -729,16 +761,36 @@ carries `excludeTurns: false` and `lastTurnId` (copying turns up to the fork
 point); without a `message_id` it carries `excludeTurns: true` and omits
 `lastTurnId` (turn-less fork). This request shape was inferred from the external
 Codex protocol description and has not been verified against a live Codex
-app-server/schema in this environment. Live todos and execution state require
+app-server/schema in this environment. As with `thread/start`, a `thread/fork`
+response must report exactly one environment whose `environmentId` equals the
+controlled executor; a missing or mismatched environment closes the connection
+and refuses the fork with no local fallback. Live todos and execution state require
 events from an app-server this adapter owns; another process's thread may report
 `notLoaded` here and remains unknown. Token/cost telemetry is not supplied by
 this adapter.
 
 Fatal transport failure rejects pending calls and terminates the app-server process
-tree. MCP close, `SIGINT` and `SIGTERM` also clean up managed descendants. These
-local actions do not establish a native turn outcome: absent a terminal event, the
-execution remains unknown. The adapter does not automatically restart the transport
-or retry a worker.
+tree. MCP close, `SIGINT` and `SIGTERM` also clean up managed descendants. Local
+close does not establish a native turn outcome. External connection loss also
+leaves execution state `unknown` (no completed, interrupted or failed turn event
+is invented), but the Codex graph host records a failed control decision for an
+in-flight graph worker attempt so it does not hang; a wait whose deadline already
+fired does not record an extra failure. The adapter does not automatically restart
+the transport or retry a worker.
+
+Each adapter bounds execution connections (at most 16 by default, `maxConnections`
+programmatic override) and closes connections with no running turn after 60 seconds
+idle (`connectionIdleMs` override). Replacing or removing a launch authority
+releases its idle connections immediately and active ones after their turn ends.
+History for released managed threads falls back to the reader connection, while
+new prompts on a released connection are refused; managed-thread state can be
+evicted at the thread cap after preserving a lightweight summary. An MCP stdio
+input line is capped at 16 MiB by default (`maxMessageBytes` programmatic
+override): an oversized line returns JSON-RPC `-32600` and stops reading further
+input. Explicit `arguments: null` yields an isError tool result (omitted
+`arguments` means `{}`), output respects write backpressure under a bounded queue,
+and after `close()` new input lines are ignored while in-flight responses can
+still flush.
 
 Per-call `_meta.threadId` supplies thread identity; `_meta.sessionId` may be shared
 by forks and is not a worker identity. Legacy connection identity remains usable
@@ -827,10 +879,13 @@ Custom-command and webhook logs keep only the executable/URL without arguments,
 userinfo, query or fragment; toast failure logs contain the sender error code.
 `ROLEBOX_NOTIFICATIONS_ENABLED=false` or `0` disables the global configuration.
 
-Programmatic role notification configuration replaces scalar defaults and the
-channel list, merging events by key. The current YAML role loader drops a
-`notifications:` field, so use the global file for file-authored roles. Do not
-claim a per-role YAML notification override will work in this version.
+A role file declares the same schema under a `notifications:` wrapper in
+`role.yaml`; the loader validates and normalizes it with the same defaults and
+warnings as the global file, and a non-object block is warned about and
+ignored. Role notification configuration replaces scalar defaults and the
+channel list, merging events by key on top of the global configuration. Role
+notifications are wired on OpenCode (v1 and v2) and Pi; DSH, Codex and
+Antigravity do not install the notification service.
 
 ## Dispatch checkpoints
 
@@ -840,9 +895,21 @@ current dispatch lifecycle: `task_retry` does not inject a checkpoint resume
 context, and `rolebox checkpoint list|clean` plus monitor snapshots operate on
 checkpoint files written explicitly through the exported programmatic API (or
 externally seeded files). Dispatch error/timeout/completion cleanup still deletes
-or prunes a task's checkpoint files when they exist. Checkpoint saves use a
-unique temp path plus rename-over and serialize read-modify-write per checkpoint
-file across store instances; cleanupExpired uses the same lock and temp path.
+or prunes a task's checkpoint files when they exist. Checkpoint saves serialize
+read-modify-write per checkpoint file across store instances and use a unique temp
+path plus rename-over. Reads validate each entry at runtime and drop invalid
+entries with a warning; a structurally corrupt JSON file is quarantined as
+`<taskId>.json.corrupt-<timestamp>` on save instead of being overwritten,
+a non-ENOENT read error during save propagates instead of resetting the file, and
+one failed file does not abort `cleanupExpired` for the rest. Periodic
+checkpoint GC uses the 24-hour checkpoint TTL rather than the task-record TTL
+and follows workspace directory changes. Task state, metrics, progress and
+result-sidecar files use unique-temp atomic replacement with temporary cleanup
+on failure (including Windows replace fallback), and orphan sidecar garbage
+collection also removes stale `.tmp` files. Debounced dispatch-state writes
+keep dirty state and retry with exponential backoff on failure; dirty state
+clears only after a successful save, and flush/dispose failures are logged or
+surfaced rather than silently dropping state.
 
 ## Extensions
 
@@ -854,11 +921,17 @@ hot reload, and unloading the registry removes the registrations it added
 engine strategies/patterns). A `recovery_patterns` module is validated
 at load: a category outside the built-in vocabulary or a non-callable `match`
 export is skipped with a warning, and a malformed match result is treated as no
-match with one warning per pattern. However, the current YAML role loader
-does not retain `extensions`, so merely adding an `extensions:` block to a role
-file does not register modules. A working programmatic integration is required.
-Do not invent a file configuration workaround or edit rolebox internals as part
-of an ordinary configuration task; explain this limitation if the user needs it.
+match with one warning per pattern. A role `role.yaml` declares `extensions:`
+directly: each scope (`conditions`, `recovery_strategies`, `recovery_patterns`,
+`notification_channels`, `notification_events`, `observe_events`) is a list of
+entries with a non-empty `name` (`kind` for `notification_channels`), a
+`module` path relative to the role directory or absolute, and scope-specific
+optional fields (`description`, `categories` for recovery strategies,
+`category` for recovery patterns). The loader warns about and skips malformed
+entries or unknown scopes without dropping the role or its valid entries. Role
+extensions are loaded by the PluginCore extension service in the OpenCode
+entries; Antigravity, Codex, DSH and the Pi lightweight stack do not compose
+that service.
 
 ## LSP
 
@@ -899,17 +972,24 @@ toolchain variables (`JAVA_HOME`, `JDK_HOME`, `GOROOT`, `GOPATH`, `GOMODCACHE`,
 `XDG_CACHE_HOME`, `XDG_STATE_HOME`). API keys, tokens, secrets and other host
 variables are never passed to language servers. Auto-detection reports a language
 only when its executable is available and its project marker file exists in the
-workspace or host CWD (`tsconfig.json`/`package.json` for TypeScript;
+target workspace directory (`tsconfig.json`/`package.json` for TypeScript;
 `pyproject.toml`/`setup.py`/`requirements.txt` for Python; `go.mod` for Go;
 `Cargo.toml` for Rust; `compile_commands.json`/`CMakeLists.txt` for C/C++;
 `pom.xml`/`build.gradle`/`build.gradle.kts` for Java; `Gemfile` for Ruby;
 `.luarc.json` for Lua; `build.gradle.kts`/`build.gradle`/`settings.gradle.kts`
-for Kotlin). Shell (`bash-language-server`) has no file patterns and is detected
-from the executable alone. Open LSP documents are bounded to the 32 most recently
+for Kotlin); the process working directory is not scanned as a fallback. Shell
+(`bash-language-server`) has no file patterns and is detected from the
+executable alone. Open LSP documents are bounded to the 32 most recently
 used documents and 4 MiB of UTF-8 content; least-recently-used documents receive
 `textDocument/didClose`, trigger `forgetDocument`, and drop cached diagnostics,
 while the current operation's document stays synchronized for edit/format
-baselines.
+baselines. A single document is also bounded by the 4 MiB UTF-8 budget: an
+oversized file is rejected at the `stat` check before any `didOpen`/`didChange`
+and is not retained, while updating an open document to oversized content keeps
+the previous snapshot and version and returns a structured error. Synchronization
+for one URI is serialized, and closing a document (`close`/`closeAll`)
+invalidates pending syncs so a late server startup cannot reopen it after
+`didClose`.
 
 On DSH the family is enabled by default. `enabledNamespaces: ["lsp"]` registers
 only LSP tools; `["*", "!lsp"]` excludes them. Exact names such as `lsp_hover`
@@ -955,6 +1035,9 @@ Positions are zero-based UTF-16 line/character offsets. Document synchronization
 requests and diagnostic caches use the same canonical file URI, including
 Windows drives, UNC paths and reserved filename characters. Equivalent file URI
 encodings returned by a server are normalized before diagnostics are cached.
+Position conversion clamps out-of-range lines/characters and handles the empty
+final line after a trailing newline, CRLF endings and multi-byte characters
+consistently.
 
 File diagnostics use pull diagnostics when advertised, otherwise they wait for
 the server's publication after synchronization. The initial read has a five-second
@@ -966,21 +1049,37 @@ their context; if diagnostics remain unavailable, the context is explicitly empt
 Closing a document removes its cached diagnostics and ignores late publications.
 Without `filePath`,
 `lsp_diagnostics` reads the workspace's cached diagnostics. `lsp_workspace_symbols`
-queries servers already started in that workspace, so use a file tool first.
-`lsp_restart_server` takes a detected `languageId` such as `typescript`; the next
-file call reopens its document in the replacement process.
+queries every already-started server in that workspace that advertises
+`workspace/symbol`, concurrently, and aggregates the results; per-server
+failures or timeouts are listed under `### Server failures`. If every supporting
+server fails it returns an error with details rather than reporting no results;
+a plain no-results message means all supporting servers succeeded with no
+matches. `lsp_restart_server` accepts a detected `languageId`, any language in
+the built-in server registry (such as `typescript`), or a server the manager
+already tracks (including one started from a file extension outside
+auto-detection); the next file call reopens its document in the replacement
+process.
 
 Individual operations depend on the server's advertised capabilities. An
 unsupported operation reports that limitation. Capabilities are negotiated at
 initialization; dynamic capability registration is not implemented or advertised.
-Rename returns an edit preview. Formatting and execute-code-action tools can
-write files only inside the workspace: non-`file:` or outside-workspace edit
-URIs are refused, writes use the atomic replace path under path locks, and a
-file changed while the server was computing edits is not overwritten. Use host
+Rename, formatting and execute-code-action tools can write files only inside
+the workspace: non-`file:` or outside-workspace edit URIs are refused, writes
+use the atomic replace path under path locks, and a file changed while the
+server was computing edits is not overwritten. `lsp_rename` applies text edits
+from `changes` or `documentChanges` (`documentChanges` is authoritative when
+both are present), reports the files it modified, and refuses file resource
+operations or malformed edits without writing. Both `lsp_execute_code_action`
+and `lsp_rename` reject `create`/`rename`/`delete` file resource operations as a
+whole and validate a numeric `textDocument.version` against the synchronized
+document version (a mismatch or unopened document is refused; `version: null`
+is unversioned and a malformed version is rejected). Reversed ranges or
+overlapping text edits are refused with a structured error before any file is
+written, and edit offsets are computed once from the original content. Use host
 logs for discovery, startup and protocol failures.
 
 DSH graph workers can use registered LSP tools allowed by the node role, including the file-writing
-`lsp_format_document`, `lsp_format_range` and `lsp_execute_code_action` tools.
+`lsp_format_document`, `lsp_format_range`, `lsp_execute_code_action` and `lsp_rename` tools.
 There is no additional default LSP write gate. Set these entries in the node
 role's `tools` map to exclude them:
 
@@ -989,6 +1088,7 @@ tools:
   lsp_format_document: false
   lsp_format_range: false
   lsp_execute_code_action: false
+  lsp_rename: false
 ```
 
 These policies also match `rb_` collision aliases by their canonical names.
