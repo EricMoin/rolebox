@@ -7,23 +7,30 @@
  * for all unsupported operations and filesystem-backed reading for
  * session data by scanning Pi JSONL session files.
  *
- * Pi stores sessions as JSONL files organized by workspace path within
- * the session directory. Each JSONL file represents one session, with one
- * JSON object per line (each line is a message).
+ * Current Pi hosts (1.9.x) store one session per JSONL file under the
+ * workspace directory derived from the session cwd:
+ *   {sessionsRoot}/--{cwd-with-[/\:]→- and one leading separator stripped}--/
+ *     {ISO-timestamp-with-[:.]→-}_{sessionId}.jsonl
+ * A file starts with a v3 `{type:"session", version:3, id, timestamp, cwd}`
+ * header followed by typed entries (`type:"message"`, model_change, compaction,
+ * ...). Bodies are parsed with the host's public `parseSessionEntries` and
+ * `buildSessionProjection`; forking uses `SessionManager.open` /
+ * `createBranchedSession` / `forkFrom`.
  *
- * Session directory structure:
- *   {sessionDir}/{workspace-dir-name}/{sessionId}.jsonl
+ * The native file layout / lookup / read boundary lives in
+ * `session-catalog.ts`; pure transcript projections live in
+ * `session-transcript.ts`; metadata projection lives in `session-info.ts`.
  *
- * The optional pi host package is imported **type-only**, so the event vocabulary this
- * replayer switches on is compiler-checked while the import erases at build time. This
- * module MUST NOT value-import the host and MUST NOT import from any opencode SDK.
+ * The optional pi host package is imported **type-only** at module scope; its
+ * session API is loaded lazily through `loadPiSessionHost()` only when a native
+ * session body is read or forked. This module MUST NOT statically value-import
+ * the host and MUST NOT import from any opencode SDK.
  *
  * @module
  */
 
-import { readdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, basename, extname, dirname, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Logger } from "../../../../logger.ts";
 import type { ILogObj } from "../../../../logger.ts";
@@ -36,78 +43,25 @@ import type {
   Todo,
   SessionStatus,
 } from "../../../types.ts";
-import type { Part, MessageInfo } from "../../../../session/types.ts";
-import type {
-  PiJsonEventType,
-  PiRuntimeOnlyEventType,
-} from "../hooks/event-bridge.ts";
-import { readSession } from "./sidecar-persister.ts";
-import {
-  assertPathWithinRoot,
-  assertSafeSessionId,
-  isValidSessionId,
-} from "./session-id.ts";
-import { piPlatformPaths } from "../../../paths.ts";
+import { getSidecarPath, readSession } from "./sidecar-persister.ts";
+import { isValidSessionId } from "./session-id.ts";
 import { applyPiTranscriptEvent } from "./message-reducer.ts";
+import {
+  loadPiSessionHost,
+  parsePiSessionFilename,
+  readPiSessionHeader,
+  type PiNativeSessionData,
+} from "./native-session.ts";
+import { PiSessionCatalog, expandPiSessionPath } from "./session-catalog.ts";
+import { buildPiSessionInfo } from "./session-info.ts";
+import {
+  deriveSessionStatus,
+  extractDiffsFromMessages,
+  extractTodosFromMessages,
+  hasInFlightToolPart,
+} from "./session-transcript.ts";
 
-/**
- * Resolve the default Pi session directory from `PlatformPaths`
- * (`$PI_CODING_AGENT_DIR/sessions` or `~/.pi/agent/sessions`).
- */
-function defaultPiSessionDir(): string {
-  return piPlatformPaths().sessionsDir ?? join(homedir(), ".pi", "agent", "sessions");
-}
-
-/**
- * Separator character used by Pi to encode paths into
- * workspace directory names.
- */
-const PI_PATH_SEPARATOR = ";";
-
-/**
- * Safely expand a file path, handling the ~ prefix.
- */
-function expandPath(p: string): string {
-  if (p === "~") return homedir();
-  if (p.startsWith("~/")) {
-    return join(homedir(), p.slice(2));
-  }
-  if (p.startsWith("~")) {
-    return join(homedir(), p.slice(1));
-  }
-  return p;
-}
-
-/**
- * Derive the Pi workspace directory name from an absolute path.
- * Pi replaces path separators with ";" in workspace directory names.
- * E.g., "/path/to/project" becomes ";path;to;project".
- */
-function workspaceDirFromPath(absPath: string): string {
-  // Normalize, strip leading slash, replace remaining slashes with separator.
-  const normalized = absPath.replace(/^\/+/, "");
-  const result = PI_PATH_SEPARATOR + normalized.split("/").join(PI_PATH_SEPARATOR);
-  return result;
-}
-
-/**
- * Return true when a message contains any tool part whose state is
- * 'pending' or 'running' — i.e. an active tool/shell command.
- *
- * Mirrors the tool-part state vocabulary in src/session/types.ts
- * (ToolPart.state.status: "pending" | "running" | "completed" | "error").
- * Used by status() to avoid deriving a false 'idle' while a node executes
- * shell commands, regardless of the message's `time.completed`.
- */
-export function hasInFlightToolPart(msg?: Message): boolean {
-  if (!msg?.parts) return false;
-  return msg.parts.some((p) => {
-    if (p.type !== "tool") return false;
-    const tool = p as { state?: { status?: string } };
-    const status = tool.state?.status;
-    return status === "pending" || status === "running";
-  });
-}
+export { hasInFlightToolPart };
 
 /**
  * ISessionClient adapter for the Pi platform.
@@ -120,208 +74,89 @@ export function hasInFlightToolPart(msg?: Message): boolean {
  */
 export class PiSessionAdapter implements ISessionClient {
   private _log: Logger<ILogObj>;
+  private readonly _catalog: PiSessionCatalog;
 
   constructor(
     /**
-     * Directory where Pi stores session JSONL files. When omitted, resolved at
-     * call time from `PlatformPaths` so `$PI_CODING_AGENT_DIR` is honored.
+     * Directory where Pi stores session JSONL files (the host's `sessions`
+     * root, containing one `--<encoded-cwd>--` subdirectory per workspace).
+     * When omitted, resolved at call time from `PlatformPaths` so
+     * `$PI_CODING_AGENT_DIR` is honored.
      */
     public readonly sessionDir?: string,
   ) {
-    this._resolvedOverride = sessionDir;
     this._log = createSubLogger("pi-session");
+    this._catalog = new PiSessionCatalog(sessionDir, this._log);
   }
-
-  private readonly _resolvedOverride?: string;
 
   // ── Private helpers ──────────────────────────────────────────────────────
 
-  /**
-   * Resolve the session directory, expanding ~ if present.
-   */
+  /** Resolve the configured session directory (kept for adapter-local callers/tests). */
   private _resolvedDir(): string {
-    return expandPath(this._resolvedOverride ?? defaultPiSessionDir());
+    return this._catalog.resolvedDir();
   }
 
-  /**
-   * Get the workspace subdirectory path for a given working directory.
-   * When directory is not provided, returns the root session dir.
-   */
-  private _workspacePath(directory?: string): string {
-    const base = this._resolvedDir();
-    if (!directory) return base;
-    return join(base, workspaceDirFromPath(directory));
-  }
-
-  /**
-   * Parse a JSONL file into an array of Message objects.
-   * Each line of the JSONL file should be a valid JSON object
-   * representing a Message (with `info` and `parts` fields).
-   * Lines that fail to parse are skipped with a debug log.
-   */
-  private _parseMessages(filePath: string): Message[] {
-    if (!existsSync(filePath)) {
-      this._log.debug("Session file not found", { filePath });
-      return [];
-    }
-
-    const raw = readFileSync(filePath, "utf-8");
-    const lines = raw.split("\n").filter((l) => l.trim().length > 0);
-    const messages: Message[] = [];
-
-    for (let i = 0; i < lines.length; i++) {
-      try {
-        const parsed = JSON.parse(lines[i]);
-        if (parsed && typeof parsed === "object") {
-          messages.push(parsed as Message);
-        }
-      } catch {
-        this._log.debug("Failed to parse JSONL line", {
-          filePath,
-          line: i + 1,
-        });
-      }
-    }
-
-    return messages;
-  }
-
-  /**
-   * Build a SessionInfo from parsed messages and session ID.
-   * Extracts metadata from the messages: title from first user message,
-   * timestamps from first/last messages, model from any message.
-   */
-  private _buildSessionInfo(
-    id: string,
-    messages: Message[],
-    workspaceDir: string,
-    directory?: string,
-  ): SessionInfo {
-    const first = messages[0];
-    const last = messages[messages.length - 1];
-
-    // Derive title from the first user message text.
-    let title = id;
-    if (first) {
-      const userPart = first.parts?.find(
-        (p) => p.type === "text" && "text" in p,
-      ) as { text?: string } | undefined;
-      if (userPart?.text) {
-        title = userPart.text.slice(0, 80).replace(/\n/g, " ").trim() || id;
-      }
-    }
-
-    // Find modelID from the first message that specifies one.
-    const firstWithModel = messages.find((m) => m.info?.modelID);
-    const version = firstWithModel?.info?.modelID ?? "1.0";
-
-    return {
-      id,
-      directory: directory ?? workspaceDir,
-      parentID: undefined,
-      summary: {
-        additions: 0,
-        deletions: 0,
-        files: 0,
-        diffs: [],
-      },
-      title,
-      version,
-      time: {
-        created: first?.info?.time?.created ?? Date.now(),
-        updated: last?.info?.time?.created ?? Date.now(),
-      },
-    };
-  }
-
-  /**
-   * List all JSONL session files in a given directory.
-   * When `recurse` is true (root dir), also scans one level of
-   * workspace subdirectories.
-   * Returns a generator of { id, filePath } pairs.
-   */
-  private *_scanSessionFiles(
-    scanDir: string,
-    recurse?: boolean,
-  ): Generator<{ id: string; filePath: string }> {
-    if (!existsSync(scanDir)) return;
-
-    const entries = readdirSync(scanDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isFile() && extname(entry.name) === ".jsonl") {
-        const id = basename(entry.name, ".jsonl");
-        yield { id, filePath: join(scanDir, entry.name) };
-      }
-    }
-
-    // When recursing, scan one level deep into workspace subdirectories.
-    if (recurse) {
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const subDir = join(scanDir, entry.name);
-        const subEntries = readdirSync(subDir, { withFileTypes: true });
-        for (const subEntry of subEntries) {
-          if (subEntry.isFile() && extname(subEntry.name) === ".jsonl") {
-            const id = basename(subEntry.name, ".jsonl");
-            yield { id, filePath: join(subDir, subEntry.name) };
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Find a session file by ID across all workspace subdirectories
-   * (or within a specific workspace directory if provided).
-   *
-   * Rejects unsafe session ids and ensures every candidate path stays inside
-   * the session root.
-   */
   private _findSessionFile(
     id: string,
     directory?: string,
   ): string | null {
-    if (!isValidSessionId(id)) {
-      this._log.warn("Rejected unsafe session id", { id });
-      return null;
+    return this._catalog.findSessionFile(id, directory);
+  }
+
+  private async _readSession(
+    filePath: string,
+  ): Promise<PiNativeSessionData | null> {
+    return this._catalog.readSessionFile(filePath);
+  }
+
+  private _resolveParentId(data: PiNativeSessionData): string | undefined {
+    const parentSessionPath = data.parentSessionPath;
+    if (!parentSessionPath) return undefined;
+    const parentPath = expandPiSessionPath(parentSessionPath);
+    if (existsSync(parentPath)) {
+      const header = readPiSessionHeader(parentPath);
+      if (header?.id && header.id.length > 0) return header.id;
     }
-    const base = this._resolvedDir();
-    if (!existsSync(base)) return null;
+    const fromName = parsePiSessionFilename(basename(parentPath)).id;
+    return fromName.length > 0 ? fromName : undefined;
+  }
 
-    const root = resolve(base);
-    const withinRoot = (candidate: string): string | null => {
-      try {
-        const resolved = assertPathWithinRoot(root, candidate);
-        const rel = resolved.slice(root.length + 1);
-        // Session files live at `<root>/<workspace>/<id>.jsonl` or `<root>/<id>.jsonl`.
-        if (rel.includes(sep) && rel.split(sep).length > 2) return null;
-        return resolved;
-      } catch {
-        this._log.warn("Rejected session file path outside session root", {
-          id,
-          candidate,
-        });
-        return null;
-      }
-    };
+  private _buildSessionInfo(
+    id: string,
+    messages: readonly Message[],
+    directory: string | undefined,
+    metadata?: {
+      createdAt?: number;
+      updatedAt?: number;
+      model?: string;
+      sessionName?: string;
+    },
+  ): SessionInfo {
+    return buildPiSessionInfo(id, messages, directory, metadata);
+  }
 
-    // If directory is specified, check only that workspace dir.
-    if (directory) {
-      const wsDir = this._workspacePath(directory);
-      const candidate = withinRoot(join(wsDir, `${id}.jsonl`));
-      if (candidate && existsSync(candidate)) return candidate;
-      return null;
-    }
-
-    // Otherwise scan all workspace subdirectories.
-    const entries = readdirSync(base, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const candidate = withinRoot(join(base, entry.name, `${id}.jsonl`));
-      if (candidate && existsSync(candidate)) return candidate;
-    }
-
-    return null;
+  private _sessionInfoFromData(
+    data: PiNativeSessionData,
+    directory?: string,
+  ): SessionInfo {
+    const headerCwd =
+      typeof data.header.cwd === "string" && data.header.cwd.length > 0
+        ? data.header.cwd
+        : undefined;
+    return buildPiSessionInfo(
+      data.id,
+      data.messages,
+      headerCwd ?? directory ?? basename(dirname(data.filePath)),
+      {
+        createdAt: data.createdAt,
+        updatedAt: data.updatedAt,
+        ...(data.model !== undefined ? { model: data.model } : {}),
+        ...(data.sessionName !== undefined
+          ? { sessionName: data.sessionName }
+          : {}),
+      },
+      this._resolveParentId(data),
+    );
   }
 
   // ── Unsupported methods ─────────────────────────────────────────────────
@@ -389,16 +224,17 @@ export class PiSessionAdapter implements ISessionClient {
   }
 
   /**
-   * Fork a session by copying its JSONL file to a new session id within
-   * the same workspace directory.
+   * Fork a session by writing a new native host session file in the same
+   * workspace directory.
    *
-   * When `options.messageID` is provided, the fork keeps only the messages
-   * up to and including that message (truncated prefix). When the messageID
-   * is not found in the source session, no truncation is applied and all
-   * messages are copied.
+   * Uses the host's `SessionManager.createBranchedSession` for conversations
+   * so the fork is a valid current-format v3 session with a timestamp-prefixed
+   * file name and `parentSession` header. When `options.messageID` is provided,
+   * the fork keeps the branch up to and including that entry; when it is not
+   * found, the full active branch is copied.
    *
-   * Returns a fresh SessionInfo derived from the copied file, or null only
-   * when the source session file does not exist.
+   * Returns a fresh SessionInfo derived from the new file, or null only when
+   * the source session file does not exist / cannot be forked.
    */
   async fork(
     id: string,
@@ -413,38 +249,108 @@ export class PiSessionAdapter implements ISessionClient {
       return null;
     }
 
-    const sourceMessages = this._parseMessages(sourcePath);
+    let host;
+    try {
+      host = await loadPiSessionHost();
+    } catch (error) {
+      this._log.warn("fork() Pi host session API unavailable", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
 
-    // Truncate at the given messageID — keep messages up to and including it.
-    let forkMessages = sourceMessages;
+    let manager;
+    try {
+      manager = host.SessionManager.open(sourcePath, dirname(sourcePath));
+    } catch (error) {
+      this._log.debug("fork() failed to open source session", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+    const header = manager.getHeader();
+    if (!header) return null;
+
+    let targetLeafId: string | undefined;
     if (options?.messageID) {
-      const idx = sourceMessages.findIndex(
-        (m) => m.info?.id === options.messageID,
-      );
-      if (idx === -1) {
+      const target = manager
+        .getBranch()
+        .find((entry) => entry.id === options.messageID);
+      if (target) {
+        targetLeafId = target.id;
+      } else {
         this._log.debug("fork() messageID not found — copying full session", {
           messageID: options.messageID,
         });
-      } else {
-        forkMessages = sourceMessages.slice(0, idx + 1);
       }
     }
 
-    // Write the fork as a new session file next to the source (same workspace dir).
-    const newId = randomUUID();
-    const forkPath = join(dirname(sourcePath), `${newId}.jsonl`);
-    const lines = forkMessages.map((m) => JSON.stringify(m)).join("\n");
-    writeFileSync(forkPath, lines ? lines + "\n" : "", "utf-8");
+    const leafId = targetLeafId ?? manager.getLeafId() ?? undefined;
+    const sessionDir = dirname(sourcePath);
+    const targetCwd =
+      typeof header.cwd === "string" && header.cwd.length > 0
+        ? header.cwd
+        : process.cwd();
 
-    const info = this._buildSessionInfo(
-      newId,
-      forkMessages,
-      basename(dirname(forkPath)),
-      options?.directory,
-    );
+    let forkPath: string | undefined;
+    try {
+      if (leafId !== undefined && manager.getEntries().length > 0) {
+        forkPath = manager.createBranchedSession(leafId);
+      }
+      if (!forkPath || !existsSync(forkPath)) {
+        if (manager.getEntries().length === 0) {
+          const forked = host.SessionManager.forkFrom(
+            sourcePath,
+            targetCwd,
+            sessionDir,
+          );
+          forkPath = forked.getSessionFile();
+        } else {
+          // createBranchedSession defers writing when the retained branch has
+          // no user/assistant message. Persist the selected branch ourselves in
+          // the host v3 format so truncation is still honored.
+          const branch = manager.getBranch(leafId);
+          if (branch.length === 0) return null;
+          const newId = randomUUID();
+          const timestamp = new Date().toISOString();
+          const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+          if (!existsSync(sessionDir)) mkdirSync(sessionDir, { recursive: true });
+          forkPath = join(sessionDir, `${fileTimestamp}_${newId}.jsonl`);
+          const forkHeader = {
+            type: "session",
+            version: host.CURRENT_SESSION_VERSION,
+            id: newId,
+            timestamp,
+            cwd: targetCwd,
+            parentSession: resolve(sourcePath),
+          };
+          const lines = [JSON.stringify(forkHeader)];
+          for (const entry of branch) {
+            lines.push(JSON.stringify(entry));
+          }
+          writeFileSync(forkPath, lines.join("\n") + "\n", {
+            encoding: "utf-8",
+            flag: "wx",
+          });
+        }
+      }
+    } catch (error) {
+      this._log.debug("fork() failed to create fork file", {
+        id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+
+    if (!forkPath) return null;
+    const data = await this._readSession(forkPath);
+    if (!data) return null;
+    const info = this._sessionInfoFromData(data, options?.directory);
     info.parentID = id;
 
-    this._log.debug("fork() created fork", { newId, forkPath });
+    this._log.debug("fork() created fork", { newId: info.id, forkPath });
     return info;
   }
 
@@ -453,13 +359,12 @@ export class PiSessionAdapter implements ISessionClient {
   /**
    * List sessions by scanning Pi JSONL session files.
    *
-   * When `directory` is provided, filters to sessions in that workspace.
-   * Workspace directories are derived from the path using Pi's path encoding.
-   *
-   * Returns session metadata derived from the JSONL content.
+   * When `directory` is provided, scans only that workspace's encoded
+   * directory; otherwise scans the session root and one level of workspace
+   * subdirectories. Session ids come from the v3 header.
    */
   async list(directory?: string): Promise<SessionInfo[]> {
-    const scanDir = this._workspacePath(directory);
+    const scanDir = this._catalog.workspacePath(directory);
     this._log.debug("list() scanning session directory", { scanDir });
 
     if (!existsSync(scanDir)) {
@@ -468,17 +373,17 @@ export class PiSessionAdapter implements ISessionClient {
     }
 
     const results: SessionInfo[] = [];
-    // When scanning root (no directory filter), recurse into workspace subdirs.
     const shouldRecurse = !directory;
-    for (const { id, filePath } of this._scanSessionFiles(scanDir, shouldRecurse)) {
-      const messages = this._parseMessages(filePath);
-      const info = this._buildSessionInfo(
-        id,
-        messages,
-        basename(scanDir),
-        directory,
-      );
-      results.push(info);
+    const root = resolve(this._catalog.resolvedDir());
+    for (const filePath of this._catalog.scanSessionFilePaths(scanDir, shouldRecurse)) {
+      const confined = this._catalog.confineSessionPath(filePath, root);
+      if (!confined) {
+        this._log.warn("Skipping session file path outside session root", { filePath });
+        continue;
+      }
+      const data = await this._readSession(confined);
+      if (!data) continue;
+      results.push(this._sessionInfoFromData(data, directory));
     }
 
     // Sort by created time descending (newest first).
@@ -491,7 +396,7 @@ export class PiSessionAdapter implements ISessionClient {
    * Get a single session by ID.
    * Searches workspace subdirectories (or a specific directory if provided).
    * Falls back to the retained rolebox sidecar when no Pi-native session
-   * file exists (sub-agent transcripts spawned via `pi --no-session`).
+   * file exists (sub-agent transcripts spawned via child processes).
    */
   async get(
     id: string,
@@ -508,26 +413,15 @@ export class PiSessionAdapter implements ISessionClient {
       const sidecarMessages = await this._messagesFromSidecar(id);
       if (sidecarMessages !== null && sidecarMessages.length > 0) {
         this._log.debug("get() fell back to retained sidecar", { id });
-        return this._buildSessionInfo(
-          id,
-          sidecarMessages,
-          basename(dirname(this._sidecarPath(id))),
-          directory,
-        );
+        return this._buildSessionInfo(id, sidecarMessages, directory);
       }
       this._log.debug("Session not found", { id });
       return null;
     }
 
-    const messages = this._parseMessages(filePath);
-    if (messages.length === 0) return null;
-
-    return this._buildSessionInfo(
-      id,
-      messages,
-      basename(dirname(filePath)),
-      directory,
-    );
+    const data = await this._readSession(filePath);
+    if (!data) return null;
+    return this._sessionInfoFromData(data, directory);
   }
 
   /**
@@ -537,7 +431,7 @@ export class PiSessionAdapter implements ISessionClient {
    * Falls back to the retained rolebox sidecar
    * (`.rolebox/pi-sessions/{id}.jsonl`) when the session has no Pi-native
    * session file — this is how sub-agent transcripts survive after their
-   * `pi --no-session` child exits (see sidecar-persister.ts).
+   * child exits (see sidecar-persister.ts).
    */
   async messages(
     id: string,
@@ -562,7 +456,9 @@ export class PiSessionAdapter implements ISessionClient {
       return [];
     }
 
-    const messages = this._parseMessages(filePath);
+    const data = await this._readSession(filePath);
+    if (!data) return [];
+    const messages = data.messages;
     if (options?.limit && options.limit > 0) {
       return messages.slice(-options.limit);
     }
@@ -572,9 +468,8 @@ export class PiSessionAdapter implements ISessionClient {
   /**
    * Get child sessions — unsupported on Pi.
    *
-   * Pi stores each session as a single JSONL file where all messages
-   * share the same sessionID. There is no parent-child relationship
-   * data available in the file format, so this always returns empty.
+   * Pi stores each session as a single JSONL file; parent linkage lives in the
+   * header (`parentSession`) rather than a queryable child list.
    */
   async children(
     _id: string,
@@ -585,8 +480,8 @@ export class PiSessionAdapter implements ISessionClient {
   }
 
   /**
-   * Get todo items from a session's messages.
-   * Searches message parts for structured data with todo-like content.
+   * Get todo items from a session's transcript.
+   * Extracts structured todo lists carried by message/tool payloads.
    */
   async todo(
     id: string,
@@ -598,29 +493,9 @@ export class PiSessionAdapter implements ISessionClient {
     const filePath = this._findSessionFile(id, directory);
     if (!filePath) return [];
 
-    const messages = this._parseMessages(filePath);
-    const todos: Todo[] = [];
-
-    // Extract any todo-like data from message parts.
-    // Pi sessions may store todos as structured part data.
-    for (const msg of messages) {
-      for (const part of msg.parts ?? []) {
-        // Check for structured parts with todo metadata.
-        const maybe = part as Record<string, unknown>;
-        if (
-          maybe.todos !== undefined &&
-          Array.isArray(maybe.todos)
-        ) {
-          for (const t of maybe.todos as Todo[]) {
-            if (t && typeof t === "object" && "content" in t) {
-              todos.push(t);
-            }
-          }
-        }
-      }
-    }
-
-    return todos;
+    const data = await this._readSession(filePath);
+    if (!data) return [];
+    return extractTodosFromMessages(data.messages);
   }
 
   /**
@@ -638,66 +513,16 @@ export class PiSessionAdapter implements ISessionClient {
     const filePath = this._findSessionFile(id, options?.directory);
     if (!filePath) return [];
 
-    const messages = this._parseMessages(filePath);
-    const diffs: FileDiff[] = [];
-
-    for (const msg of messages) {
-      // If messageID filter is set, skip non-matching messages.
-      if (options?.messageID && msg.info?.id !== options.messageID) continue;
-
-      for (const part of msg.parts ?? []) {
-        // Check tool parts for file diff data in their output.
-        if (part.type === "tool") {
-          const toolPart = part as { state?: { output?: string } };
-          const output = toolPart.state?.output;
-          if (output) {
-            try {
-              const parsed = JSON.parse(output);
-              if (Array.isArray(parsed)) {
-                for (const item of parsed) {
-                  if (item && typeof item === "object" && "file" in item) {
-                    diffs.push({
-                      file: item.file ?? "",
-                      before: item.before ?? "",
-                      after: item.after ?? "",
-                      additions: item.additions ?? 0,
-                      deletions: item.deletions ?? 0,
-                    });
-                  }
-                }
-              }
-            } catch {
-              // Output is not JSON — not a structured diff.
-            }
-          }
-        }
-
-        // Check for structured parts with diff data.
-        const maybe = part as Record<string, unknown>;
-        if (maybe.diffs !== undefined && Array.isArray(maybe.diffs)) {
-          for (const d of maybe.diffs as FileDiff[]) {
-            if (d && typeof d === "object" && "file" in d) {
-              diffs.push(d);
-            }
-          }
-        }
-      }
-    }
-
-    // Deduplicate by file path.
-    const seen = new Set<string>();
-    return diffs.filter((d) => {
-      if (seen.has(d.file)) return false;
-      seen.add(d.file);
-      return true;
-    });
+    const data = await this._readSession(filePath);
+    if (!data) return [];
+    return extractDiffsFromMessages(data.messages, options?.messageID);
   }
 
   /**
    * Get the status of a session.
    * Derives status from the session's message content.
    * Returns "idle" for sessions with complete messages,
-   * "busy" if the last message has no completion time.
+   * "busy" if the last message has in-flight tool work.
    * Falls back to the retained sidecar for sessions without a
    * Pi-native file (sub-agent transcripts).
    */
@@ -715,24 +540,12 @@ export class PiSessionAdapter implements ISessionClient {
       return this._deriveStatus(sidecarMessages);
     }
 
-    const messages = this._parseMessages(filePath);
-    if (messages.length === 0) return null;
-    return this._deriveStatus(messages);
+    const data = await this._readSession(filePath);
+    if (!data || data.messages.length === 0) return null;
+    return this._deriveStatus(data.messages);
   }
 
   // ── Sidecar fallback (retained sub-agent transcripts) ────────────────────
-
-  /**
-   * Resolve the rolebox sidecar path for a session id:
-   * `{cwd}/.rolebox/pi-sessions/{id}.jsonl` (the same layout used by
-   * sidecar-persister.ts). Unsafe ids are rejected and the resolved path is
-   * required to stay inside the sidecar directory.
-   */
-  private _sidecarPath(id: string): string {
-    const safeId = assertSafeSessionId(id);
-    const root = join(process.cwd(), ".rolebox", "pi-sessions");
-    return assertPathWithinRoot(root, join(root, `${safeId}.jsonl`));
-  }
 
   /**
    * Read messages from the retained rolebox sidecar for a session.
@@ -744,7 +557,7 @@ export class PiSessionAdapter implements ISessionClient {
     if (!isValidSessionId(id)) return null;
     let sidecarPath: string;
     try {
-      sidecarPath = this._sidecarPath(id);
+      sidecarPath = getSidecarPath(id);
     } catch {
       this._log.warn("Rejected unsafe session sidecar id", { id });
       return null;
@@ -768,30 +581,6 @@ export class PiSessionAdapter implements ISessionClient {
 
   /** Derive a SessionStatus from parsed messages (shared by status paths). */
   private _deriveStatus(messages: Message[]): SessionStatus | null {
-    if (messages.length === 0) return null;
-    const lastMsg = messages[messages.length - 1];
-    const lastInfo = lastMsg?.info;
-
-    // If the last message still contains an in-flight tool/shell command, the
-    // session is actively executing — report busy regardless of that message's
-    // completed time. This removes the false 'idle' derivation while a node
-    // runs shell commands.
-    if (hasInFlightToolPart(lastMsg)) {
-      return { type: "busy" };
-    }
-
-    // If the last message has completed time, session is likely finished.
-    if (lastInfo?.time?.completed) {
-      return { type: "idle" };
-    }
-
-    // If the last message is from the user and has no response,
-    // the session is waiting for input (idle).
-    if (lastInfo?.role === "user") {
-      return { type: "idle" };
-    }
-
-    // Otherwise assume busy (assistant message in progress).
-    return { type: "busy" };
+    return deriveSessionStatus(messages);
   }
 }

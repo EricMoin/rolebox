@@ -242,15 +242,11 @@ describe("Pi tool interceptor — deprecated tool warnings", () => {
     // not, so it is assigned after construction.
     legacyDef.deprecated = { since: "1.0", message: "use hashline_read instead" };
 
-    const stack = new PiLightweightServiceStack(
-      mockPi,
-      [emptyRole],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { legacy_stack_tool: legacyDef },
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: mockPi,
+      resolvedRoles: [emptyRole],
+      extraTools: { legacy_stack_tool: legacyDef },
+    });
     await stack.init();
 
     const tool = registered.find((t) => t.name === "legacy_stack_tool");
@@ -316,18 +312,63 @@ describe("Pi tool interceptor — custom hook before phase", () => {
     expect(result.content[0].text).toContain("File not found");
   });
 
-  it("does not run custom hooks when no hook wiring is provided", async () => {
-    const customHooks = new CustomHookRegistry();
-    const runHooks = vi.fn(() => Promise.resolve());
-    const deps = minimalDeps({ customHooks: { runHooks } as any });
-
+  it("executes a valid call normally when no hook wiring is provided", async () => {
     const def = createHashlineReadTool();
     registerToolSchema("hashline_read", def.args);
+    const tmpDir = makeTmpDir();
+    const filePath = join(tmpDir, "sample.txt");
+    writeFileSync(filePath, "hello\nworld\n", "utf-8");
 
-    // No state — handleToolBefore skips the hook phases.
+    const tool = compileTool("hashline_read", def);
+    const result = await invoke(tool, { filePath });
+
+    expect(result.content[0].text).toContain("version:");
+    expect(result.content[0].text).toContain("totalLines: 2");
+  });
+
+  it("does not run custom hooks when hook state is not wired", async () => {
+    const runHooks = vi.fn(() => Promise.resolve());
+    const deps = minimalDeps({ customHooks: { runHooks } as any });
+    const def = createHashlineReadTool();
+    registerToolSchema("hashline_read", def.args);
+    const tmpDir = makeTmpDir();
+    const filePath = join(tmpDir, "sample.txt");
+    writeFileSync(filePath, "hello\nworld\n", "utf-8");
+
+    // Valid args + deps with a hook spy, but no state: validation/execution
+    // still run while the custom-hook phases stay skipped.
     const tool = compileTool("hashline_read", def, { deps });
-    await invoke(tool, { filePath: "/tmp/x.ts", bogus: true });
+    const result = await invoke(tool, { filePath });
 
+    expect(result.content[0].text).toContain("version:");
+    expect(result.content[0].text).toContain("totalLines: 2");
     expect(runHooks).not.toHaveBeenCalled();
+  });
+
+  it("turns a throwing family-policy callback into an error result instead of throwing into Pi", async () => {
+    const state = new HookState();
+    const deps = minimalDeps();
+    const def = defineTool({
+      description: "browse test tool",
+      args: {},
+      async execute() {
+        return "executed";
+      },
+    });
+    const tool = compileTool("browse_open", def, {
+      state,
+      deps,
+      browseUse: {
+        enabled: true,
+        activeRoleFor: () => {
+          throw new Error("role lookup exploded");
+        },
+        roles: () => [],
+      },
+    } as never);
+
+    const result = await invoke(tool, {}, "sess-policy");
+    expect(result.content[0].text).toContain("role lookup exploded");
+    expect(state.pendingCorrections.get("sess-policy")).toContain("role lookup exploded");
   });
 });

@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { PiSessionAdapter } from "../../../../../src/platform/adapters/pi/session/session.ts";
+import { encodePiWorkspaceDirName } from "../../../../../src/platform/adapters/pi/session/native-session.ts";
 
 const originalPiDir = process.env.PI_CODING_AGENT_DIR;
 const originalHome = process.env.HOME;
@@ -20,26 +21,36 @@ afterEach(() => {
 });
 
 describe("PiSessionAdapter default session directory (M-14)", () => {
-  it("reads sessions from $PI_CODING_AGENT_DIR/sessions at call time (trimmed)", async () => {
+  it("reads host v3 sessions from $PI_CODING_AGENT_DIR/sessions at call time (trimmed)", async () => {
     const agentDir = join(tempRoot, "custom-agent");
-    const sessionsDir = join(agentDir, "sessions");
-    const workspaceDir = join(sessionsDir, ";workspace;project");
-    mkdirSync(workspaceDir, { recursive: true });
-    writeFileSync(
-      join(workspaceDir, "env-session-1.jsonl"),
-      JSON.stringify({
-        info: { id: "msg-1", sessionID: "env-session-1", role: "user", time: { created: 100 } },
-        parts: [{ id: "p1", sessionID: "env-session-1", messageID: "msg-1", type: "text", text: "hello env" }],
-      }) + "\n",
-      "utf-8",
-    );
-    process.env.PI_CODING_AGENT_DIR = `  ${agentDir}  `;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
 
+    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+    const workspace = "/workspace/project";
+    const manager = SessionManager.create(workspace, undefined, { id: "env-session-1" });
+    manager.appendMessage({
+      role: "user",
+      content: "hello env",
+      timestamp: 100,
+    } as unknown as Parameters<typeof manager.appendMessage>[0]);
+    const file = manager.getSessionFile();
+    expect(file).toBeDefined();
+    expect(basename(file!)).toMatch(/_env-session-1\.jsonl$/);
+    const header = manager.getHeader();
+    expect(header?.cwd).toBeDefined();
+    // Workspace directory name must match the host's own encoding rule.
+    expect(basename(dirname(file!))).toBe(encodePiWorkspaceDirName(header!.cwd));
+
+    process.env.PI_CODING_AGENT_DIR = `  ${agentDir}  `;
     const adapter = new PiSessionAdapter();
     const sessions = await adapter.list();
     expect(sessions.map((session) => session.id)).toContain("env-session-1");
     const messages = await adapter.messages("env-session-1");
     expect(messages).toHaveLength(1);
+    const textPart = messages[0]!.parts.find((part) => part.type === "text") as
+      | { text?: string }
+      | undefined;
+    expect(textPart?.text).toBe("hello env");
   });
 
   it("expands ~ through os.homedir() instead of falling back to /tmp", () => {

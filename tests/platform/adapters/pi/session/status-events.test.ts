@@ -29,24 +29,9 @@ import { wirePiSessionStatusEvents } from "../../../../../src/entries/pi.ts";
 import type { PiStatusWireResult } from "../../../../../src/entries/pi.ts";
 import type { CanonicalEvent } from "../../../../../src/platform/types.ts";
 import type { PiExtensionApi } from "../../../../../src/platform/adapters/pi/extension-api.ts";
+import { createMockPi } from "../../../../helpers/pi-mocks.ts";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-
-/** Capture pi.on registrations on a fake ExtensionAPI. */
-function createMockPi(): {
-  handlers: Map<string, (...args: unknown[]) => unknown>;
-  pi: any;
-} {
-  const handlers = new Map<string, (...args: unknown[]) => unknown>();
-  return {
-    handlers,
-    pi: {
-      on: (name: string, cb: (...args: unknown[]) => unknown) => {
-        handlers.set(name, cb);
-      },
-    },
-  };
-}
 
 /** Minimal DispatchManager spy — must NOT be called by the synthesis wiring. */
 function createDispatchSpy(): {
@@ -68,7 +53,7 @@ function createDispatchSpy(): {
 
 /** Flush fire-and-forget `void eventBridge.emit(...)` chains. */
 function flush(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 // ── wirePiSessionStatusEvents ──────────────────────────────────────────────
@@ -79,7 +64,7 @@ describe("wirePiSessionStatusEvents", () => {
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
     const wiring: PiStatusWireResult = wirePiSessionStatusEvents({
-      pi,
+      pi: pi as unknown as PiExtensionApi,
       eventBridge,
       dispatchManager: spy.dispatchManager,
     });
@@ -111,7 +96,7 @@ describe("wirePiSessionStatusEvents", () => {
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
     wirePiSessionStatusEvents({
-      pi,
+      pi: pi as unknown as PiExtensionApi,
       eventBridge,
       dispatchManager: spy.dispatchManager,
     });
@@ -141,7 +126,7 @@ describe("wirePiSessionStatusEvents", () => {
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
     wirePiSessionStatusEvents({
-      pi,
+      pi: pi as unknown as PiExtensionApi,
       eventBridge,
       dispatchManager: spy.dispatchManager,
     });
@@ -160,12 +145,61 @@ describe("wirePiSessionStatusEvents", () => {
     collect();
   });
 
+  it("resolves the session id from the host ctx for real host-shaped events", async () => {
+    const { handlers, pi } = createMockPi();
+    const eventBridge = new PiEventBridge();
+    const spy = createDispatchSpy();
+    wirePiSessionStatusEvents({
+      pi: pi as unknown as PiExtensionApi,
+      eventBridge,
+      dispatchManager: spy.dispatchManager,
+    });
+
+    const canonical: CanonicalEvent[] = [];
+    const collect = eventBridge.onType("session.status", (event) => {
+      canonical.push(event);
+    });
+    const ctx = { sessionManager: { getSessionId: () => "ses-ctx" } };
+
+    // Real Pi agent_start/agent_settled payloads carry no sessionID field.
+    await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+    await handlers.get("agent_settled")!({ type: "agent_settled", aborted: false }, ctx);
+
+    expect(canonical).toHaveLength(2);
+    expect(canonical[0]!.properties).toMatchObject({ sessionID: "ses-ctx", status: "busy" });
+    expect(canonical[1]!.properties).toMatchObject({ sessionID: "ses-ctx", status: "idle" });
+    collect();
+  });
+
+  it("falls back to the attached pi.ctx when the handler ctx is undefined", async () => {
+    const { handlers, pi } = createMockPi({
+      ctx: { sessionManager: { getSessionId: () => "ses-attached" } },
+    });
+    const eventBridge = new PiEventBridge();
+    const spy = createDispatchSpy();
+    wirePiSessionStatusEvents({
+      pi: pi as unknown as PiExtensionApi,
+      eventBridge,
+      dispatchManager: spy.dispatchManager,
+    });
+
+    const canonical: CanonicalEvent[] = [];
+    const collect = eventBridge.onType("session.status", (event) => {
+      canonical.push(event);
+    });
+
+    await handlers.get("agent_start")!({ type: "agent_start" }, undefined);
+    expect(canonical).toHaveLength(1);
+    expect(canonical[0]!.properties).toMatchObject({ sessionID: "ses-attached", status: "busy" });
+    collect();
+  });
+
   it("drops events with no resolvable sessionID", async () => {
     const { handlers, pi } = createMockPi();
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
     wirePiSessionStatusEvents({
-      pi,
+      pi: pi as unknown as PiExtensionApi,
       eventBridge,
       dispatchManager: spy.dispatchManager,
     });
@@ -189,7 +223,7 @@ describe("wirePiSessionStatusEvents", () => {
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
     const wiring = wirePiSessionStatusEvents({
-      pi,
+      pi: pi as unknown as PiExtensionApi,
       eventBridge,
       dispatchManager: spy.dispatchManager,
     });
@@ -212,16 +246,21 @@ describe("wirePiSessionStatusEvents", () => {
     collect();
   });
 
-  it("is a no-op when pi.on is unavailable", () => {
+  it("returns an inert wiring and does not route events when pi.on is unavailable", () => {
     const eventBridge = new PiEventBridge();
     const spy = createDispatchSpy();
-    expect(() =>
-      wirePiSessionStatusEvents({
-        pi: {} as PiExtensionApi,
-        eventBridge,
-        dispatchManager: spy.dispatchManager,
-      }),
-    ).not.toThrow();
+    const wiring = wirePiSessionStatusEvents({
+      pi: {} as PiExtensionApi,
+      eventBridge,
+      dispatchManager: spy.dispatchManager,
+    });
+
+    expect(wiring).toEqual({ unsubscribe: expect.any(Function) });
+    expect(() => {
+      wiring.unsubscribe();
+      wiring.unsubscribe();
+    }).not.toThrow();
+    expect(spy.calls).toEqual([]);
   });
 });
 

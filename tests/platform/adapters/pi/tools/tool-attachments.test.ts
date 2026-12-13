@@ -177,3 +177,39 @@ describe("PiToolFactory image attachment transport", () => {
     expect(content).toEqual([{ type: "text", text: "no attachments" }]);
   });
 });
+
+// ── Shared Pi/Codex image attachment boundary ───────────────────────────────
+
+describe("shared image attachment content helper", () => {
+  it("maps the same attachments as Pi and MCP results, keeping order and skipping invalid ones", async () => {
+    const {
+      imageAttachmentBlocks,
+      structuredToolResultBlocks,
+    } = await import("../../../../../src/platform/adapters/shared/tool-result-content.ts");
+    const attachments = [
+      {
+        type: "file" as const,
+        mime: "image/png",
+        url: `data:image/png;base64,${PNG_BASE64}`,
+        filename: "shot.png",
+      },
+      { type: "file" as const, mime: "application/pdf", url: "data:application/pdf;base64,AAAA" },
+      { type: "file" as const, mime: "image/png", url: "https://example.test/x.png" },
+      { type: "file" as const, mime: "image/png", url: "data:image/png;base64" },
+      { type: "file" as const, mime: "image/png", url: "data:image/jpeg;base64,/9j/4AAQ" },
+    ];
+    expect(imageAttachmentBlocks(attachments)).toEqual([
+      { type: "image", data: PNG_BASE64, mimeType: "image/png" },
+      { type: "image", data: "/9j/4AAQ", mimeType: "image/jpeg" },
+    ]);
+    expect(structuredToolResultBlocks({ output: "two images", attachments })).toEqual([
+      { type: "text", text: "two images" },
+      { type: "image", data: PNG_BASE64, mimeType: "image/png" },
+      { type: "image", data: "/9j/4AAQ", mimeType: "image/jpeg" },
+    ]);
+    expect(imageAttachmentBlocks(undefined)).toEqual([]);
+    expect(structuredToolResultBlocks({ output: "no attachments" })).toEqual([
+      { type: "text", text: "no attachments" },
+    ]);
+  });
+});

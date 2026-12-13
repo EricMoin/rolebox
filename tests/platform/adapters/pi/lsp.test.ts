@@ -94,7 +94,9 @@ describe("Pi LSP tools via the extraTools channel (S10)", () => {
     docManager = new LspDocumentManager();
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    docManager.closeAll(clientManager);
+    await clientManager.shutdownAll();
     try {
       rmSync(tempDir, { recursive: true, force: true });
     } catch {
@@ -111,17 +113,13 @@ describe("Pi LSP tools via the extraTools channel (S10)", () => {
       on: () => {},
     };
 
-    const stack = new PiLightweightServiceStack(
-      mockPi,
-      [makeRole()],
-      undefined, // sessionDir
-      undefined, // dispatchTools (disabled — graph-only orchestration)
-      undefined, // loopTools (disabled — graph_add_loop replaces loop_*)
-      undefined, // taskTools
+    const stack = new PiLightweightServiceStack({
+      pi: mockPi,
+      resolvedRoles: [makeRole()],
       // extraTools — the full createAllLspTools surface, as pi-extension.ts
       // forwards through the extraTools channel.
-      createAllLspTools(clientManager, docManager),
-    );
+      extraTools: createAllLspTools(clientManager, docManager),
+    });
 
     const count = await stack.init();
 
@@ -152,15 +150,33 @@ describe("Pi LSP tools via the extraTools channel (S10)", () => {
     expect(render.toLowerCase()).toContain("language servers");
   });
 
-  it("shutdown disposes the LSP managers without throwing (closeAll + shutdownAll)", async () => {
-    // Mirror the pi-extension shutdown handler's LSP disposal sequence
-    // (closeAll then shutdownAll); both are no-ops on a fresh manager and
-    // must never throw.
-    expect(() => docManager.closeAll(clientManager)).not.toThrow();
-    await expect(clientManager.shutdownAll()).resolves.toBeUndefined();
+  it("shutdown closes open documents and removes servers idempotently (closeAll + shutdownAll)", async () => {
+    const uri = docManager.getUri(join(tempDir, "sample.ts"));
+    docManager.openDocuments.set(uri, { version: 1, content: "const x = 1;\n", open: true });
+    clientManager.servers.set("typescript", {
+      languageId: "typescript",
+      process: null,
+      capabilities: null,
+      status: "dead",
+      startedAt: new Date(),
+      pendingRequests: new Map(),
+      diagnosticCache: new Map(),
+      restartCount: 0,
+    } as never);
+    expect(docManager.isOpen(uri)).toBe(true);
+    expect(clientManager.servers.size).toBe(1);
 
-    // Idempotent — a second disposal pass stays clean.
+    // Mirror the pi-extension shutdown handler's LSP disposal sequence.
+    docManager.closeAll(clientManager);
+    await clientManager.shutdownAll();
+
+    expect(docManager.isOpen(uri)).toBe(false);
+    expect(docManager.openDocuments.size).toBe(0);
+    expect(clientManager.servers.size).toBe(0);
+
+    // Idempotent — a second disposal pass changes nothing and stays clean.
     expect(() => docManager.closeAll(clientManager)).not.toThrow();
     await expect(clientManager.shutdownAll()).resolves.toBeUndefined();
+    expect(clientManager.servers.size).toBe(0);
   });
 });

@@ -1,11 +1,11 @@
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { PiLightweightServiceStack } from "../../../../src/platform/adapters/pi/service-stack.ts";
-import { PiEventBridge, mapPiEventType } from "../../../../src/platform/adapters/pi/hooks/event-bridge.ts";
+import { PiEventBridge } from "../../../../src/platform/adapters/pi/hooks/event-bridge.ts";
 import { PiAgentRegistrar } from "../../../../src/platform/adapters/pi/roles/agent-registrar.ts";
 import { createAssetHotReloadTool } from "../../../../src/asset/hot-reload.ts";
 import type { HotReloadService } from "../../../../src/core/services/hot-reload-service.ts";
-import type { ResolvedRole, ResolvedSubAgent } from "../../../../src/types.ts";
+import type { ResolvedRole } from "../../../../src/types.ts";
 
 // ════════════════════════════════════════════════════════════════════════════
 //  Fixtures
@@ -25,27 +25,6 @@ const emptyRole: ResolvedRole = {
   subagents: [],
 };
 
-const childRole: ResolvedSubAgent = {
-  id: "test-role--helper",
-  config: {
-    name: "Helper",
-    description: "Helper subagent for lifecycle tests",
-    prompt: "You are a helper.",
-  },
-  prompt: "You are a helper.",
-  skills: [],
-  functions: [],
-  references: [],
-  subagents: [],
-  parentId: "test-role",
-  inheritedFrom: {},
-};
-
-const roleWithSubagents: ResolvedRole = {
-  ...emptyRole,
-  subagents: [childRole],
-};
-
 /**
  * Mock Pi API that records registerTool calls.
  */
@@ -61,15 +40,6 @@ function createRecordingPi(): {
     on: vi.fn(async () => {}),
   };
   return { pi, registeredNames };
-}
-
-/**
- * Mock Pi API with no registerTool function (graceful degradation scenario).
- */
-function createBarePi(): Record<string, any> {
-  return {
-    on: vi.fn(async () => {}),
-  };
 }
 
 /**
@@ -132,35 +102,42 @@ function withHotReloadDisabled(): () => void {
 // ════════════════════════════════════════════════════════════════════════════
 
 describe("PI Extension — Initialization", () => {
-  it("PiLightweightServiceStack.init() with valid roles returns positive count", async () => {
-    const { pi } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
-    const count = await stack.init();
-
-    // Must register at least the core tools
-    expect(count).toBeGreaterThan(0);
-  });
-
-  it("PiLightweightServiceStack.init() with role list containing subagents succeeds", async () => {
-    const { pi } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [roleWithSubagents]);
-    const count = await stack.init();
-
-    expect(count).toBeGreaterThan(0);
-  });
-
   it("init with empty role list still registers core standalone and session tools", async () => {
-    const { pi } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, []);
+    const { pi, registeredNames } = createRecordingPi();
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [] });
     const count = await stack.init();
 
-    // Core standalone tools are registered even without roles
-    expect(count).toBeGreaterThan(0);
+    const expectedCore = [
+      "hashline_read",
+      "hashline_edit",
+      "memory_write",
+      "memory_recall",
+      "memory_list",
+      "web_search",
+      "web_read",
+      "web_fetch",
+      "signal",
+      "asset_search",
+      "asset_inspect",
+      "reference_search",
+      "load_reference",
+    ];
+    const expectedSession = [
+      "session_list",
+      "session_read",
+      "session_info",
+      "session_diff",
+      "session_fork",
+    ];
+    for (const toolName of [...expectedCore, ...expectedSession]) {
+      expect(registeredNames).toContain(toolName);
+    }
+    expect(count).toBeGreaterThanOrEqual(expectedCore.length + expectedSession.length);
   });
 
   it("exposes sessionAdapter and toolFactory after construction", async () => {
     const { pi } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
 
     expect(stack.sessionAdapter).toBeDefined();
     expect(stack.toolFactory).toBeDefined();
@@ -174,7 +151,7 @@ describe("PI Extension — Initialization", () => {
 describe("PI Extension — Extension Point Registration", () => {
   it("registers core standalone tools via pi.registerTool", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     // Core standalone tools that must always be registered
@@ -201,7 +178,7 @@ describe("PI Extension — Extension Point Registration", () => {
 
   it("does NOT register dispatch_* tools on Pi (graph-only orchestration)", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     // dispatch_* is graph-superseded: no stubs, no shims — exposing the names
@@ -221,7 +198,7 @@ describe("PI Extension — Extension Point Registration", () => {
 
   it("registers session tools when sessionAdapter is available", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     const sessionTools = [
@@ -239,7 +216,7 @@ describe("PI Extension — Extension Point Registration", () => {
 
   it("does NOT register deprecated alias tools (session_inspect, session_changes, session_branch)", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     expect(registeredNames).not.toContain("session_inspect");
@@ -249,7 +226,7 @@ describe("PI Extension — Extension Point Registration", () => {
 
   it("registers session_search and asset_validate as optional tools", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     expect(registeredNames).toContain("session_search");
@@ -258,7 +235,7 @@ describe("PI Extension — Extension Point Registration", () => {
 
   it("does not register duplicate tool names", async () => {
     const { pi, registeredNames } = createRecordingPi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     // All names should be unique
@@ -275,7 +252,7 @@ describe("PI Extension — Extension Point Registration", () => {
       on: vi.fn(async () => {}),
     };
 
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     await stack.init();
 
     for (const def of compiledDefs) {
@@ -294,31 +271,6 @@ describe("PI Extension — Extension Point Registration", () => {
 // ════════════════════════════════════════════════════════════════════════════
 
 describe("PI Extension — Hook Wiring", () => {
-  it("PiEventBridge maps session_start to canonical session.created", () => {
-    const type = mapPiEventType("session_start");
-    expect(type).toBe("session.created");
-  });
-
-  it("PiEventBridge maps agent_end to canonical session.idle", () => {
-    const type = mapPiEventType("agent_end");
-    expect(type).toBe("session.idle");
-  });
-
-  it("PiEventBridge maps message_end to canonical message.completed", () => {
-    const type = mapPiEventType("message_end");
-    expect(type).toBe("message.completed");
-  });
-
-  it("PiEventBridge maps tool_call to canonical part.created", () => {
-    const type = mapPiEventType("tool_call");
-    expect(type).toBe("part.created");
-  });
-
-  it("PiEventBridge maps unknown event type to 'unknown'", () => {
-    const type = mapPiEventType("nonexistent_event");
-    expect(type).toBe("unknown");
-  });
-
   it("PiEventBridge normalize extracts type and properties from a raw Pi event", () => {
     const bridge = new PiEventBridge();
     const raw = {
@@ -333,11 +285,14 @@ describe("PI Extension — Hook Wiring", () => {
     expect(canonical.properties.sessionId).toBe("ses_123");
   });
 
-  it("PiEventBridge normalize returns unknown for null input", () => {
+  it("PiEventBridge normalize returns unknown for null and undefined input", () => {
     const bridge = new PiEventBridge();
-    const canonical = bridge.normalize(null);
-    expect(canonical.type).toBe("unknown");
-    expect(canonical.properties).toEqual({});
+    for (const input of [null, undefined]) {
+      const canonical = bridge.normalize(input);
+      expect(canonical.type).toBe("unknown");
+      expect(canonical.rawType).toBe("unknown");
+      expect(canonical.properties).toEqual({});
+    }
   });
 
   it("PiEventBridge emit dispatches to general-purpose handlers", async () => {
@@ -451,6 +406,7 @@ describe("PI Extension — Asset Hot-Reload Trigger", () => {
     const result = await tool.execute({} as any, {} as any);
 
     expect(result).toContain("completed");
+    expect(result).toContain("assets (full reload)");
     expect(result).toContain("Discovered: 2");
     expect(result).toContain("Resolved: 2");
   });
@@ -477,14 +433,6 @@ describe("PI Extension — Asset Hot-Reload Trigger", () => {
     }
   });
 
-  it("asset_hot_reload tool executes and returns completion status", async () => {
-    const service = createMockHotReloadService();
-    const tool = createAssetHotReloadTool(service);
-    const result = await tool.execute({} as any, {} as any);
-
-    expect(result).toContain("completed");
-    expect(result).toContain("assets (full reload)");
-  });
 });
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -601,42 +549,26 @@ describe("PI Extension — Agent Registrar Sync", () => {
 // ════════════════════════════════════════════════════════════════════════════
 
 describe("PI Extension — Graceful Degradation", () => {
-  it("PiLightweightServiceStack handles missing pi.registerTool gracefully (returns 0)", async () => {
-    const pi = createBarePi();
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
-
-    // Should not throw when pi.registerTool is missing
-    const count = await stack.init();
-    // All tools fail to register — but init returns 0 instead of throwing
-    expect(count).toBe(0);
-  });
-
-  it("PiLightweightServiceStack handles completely empty Pi object gracefully", async () => {
-    const pi: Record<string, any> = {};
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
-
-    // Should not throw when pi has no methods at all
-    await expect(stack.init()).resolves.toBe(0);
-  });
-
-  it("PiLightweightServiceStack handles pi.on missing gracefully", async () => {
-    // This matches the pattern used in pi-extension.ts where pi.on is guarded
+  it("PiLightweightServiceStack does not require pi.on for tool registration", async () => {
+    const registeredNames: string[] = [];
     const pi: Record<string, any> = {
-      registerTool: vi.fn(() => {}),
+      registerTool: (toolDef: any) => registeredNames.push(toolDef.name),
       // Intentionally no 'on' method
     };
 
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
     const count = await stack.init();
 
-    // Tool registration works even without pi.on
     expect(count).toBeGreaterThan(0);
+    expect(registeredNames).toContain("hashline_read");
+    expect(registeredNames).toContain("session_list");
   });
+
   it("PiLightweightServiceStack with null pi throws TypeError", async () => {
-    const stack = new PiLightweightServiceStack(null as never, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: null as never, resolvedRoles: [emptyRole] });
 
     // null pi causes a TypeError when accessing registerTool
-    await expect(stack.init()).rejects.toThrow();
+    await expect(stack.init()).rejects.toThrow(TypeError);
   });
   it("PiLightweightServiceStack with throwing registerTool propagates error", async () => {
     const pi: Record<string, any> = {
@@ -645,28 +577,29 @@ describe("PI Extension — Graceful Degradation", () => {
       }),
     };
 
-    const stack = new PiLightweightServiceStack(pi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: pi, resolvedRoles: [emptyRole] });
 
     // Error from registerTool propagates through init
     await expect(stack.init()).rejects.toThrow("Pi registration error");
   });
-  it("mapPiEventType returns 'unknown' for undefined/null input", () => {
-    // The function is called by normalize — we test edge cases directly
-    const bridge = new PiEventBridge();
-    const canonical = bridge.normalize(undefined);
-    expect(canonical.type).toBe("unknown");
 
-    const canonicalNull = bridge.normalize(null);
-    expect(canonicalNull.type).toBe("unknown");
-  });
-
-  it("PiAgentRegistrar.unregister handles non-existent agent IDs silently", async () => {
+  it("PiAgentRegistrar.unregister ignores non-existent agent IDs without altering the registry", async () => {
     const registrar = new PiAgentRegistrar();
+    await registrar.register([
+      { id: "agent-1", name: "Agent One", description: "First", model: "", systemPrompt: "" },
+      { id: "agent-2", name: "Agent Two", description: "Second", model: "", systemPrompt: "" },
+    ]);
+    registrar.registerSkillPath("agent-1", "/tmp/skills/agent-1");
 
-    // Should not throw when unregistering an ID that was never registered
     await expect(
       registrar.unregister(["never-registered-id"]),
     ).resolves.toBeUndefined();
+
+    expect(registrar.getRegisteredAgents().map((agent) => agent.id).sort()).toEqual([
+      "agent-1",
+      "agent-2",
+    ]);
+    expect(registrar.getSkillPaths()).toContain("/tmp/skills/agent-1");
   });
 
   it("PiAgentRegistrar.sync with empty new set removes all agents", async () => {
@@ -683,12 +616,4 @@ describe("PI Extension — Graceful Degradation", () => {
     expect(registrar.getRegisteredAgents()).toHaveLength(0);
   });
 
-  it("asset_hot_reload tool handles null type gracefully", async () => {
-    const service = createMockHotReloadService();
-    const tool = createAssetHotReloadTool(service);
-
-    // Missing type should default to "role"
-    const result = await tool.execute({} as any, {} as any);
-    expect(result).toContain("completed");
-  });
 });

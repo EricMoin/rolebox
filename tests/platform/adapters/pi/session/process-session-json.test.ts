@@ -10,7 +10,7 @@
  *      double-count on top of the delta-assembled text.
  *   2. No tool part is left in "running" or "pending" state after
  *      tool_execution_end is processed.
- *   3. _extractLastAssistantText returns non-empty finalized text after
+ *   3. extractLastAssistantText returns non-empty finalized text after
  *      message_end.
  *   4. message_end with stopReason "error" propagates the errorMessage
  *      through detectCompletion as an error signal.
@@ -32,6 +32,7 @@
 
 import { describe, it, expect, beforeEach } from "vitest";
 import { PiProcessSessionAdapter, buildSpawnArgs } from "../../../../../src/platform/adapters/pi/session/process-session.ts";
+import { extractLastAssistantText } from "../../../../../src/platform/adapters/pi/session/process-session-helpers.ts";
 import { detectCompletion } from "../../../../../src/dispatch/completion/completion-detector.ts";
 import { PI_SUBAGENT_TOOLS } from "../../../../../src/entries/pi.ts";
 import type {
@@ -392,7 +393,7 @@ describe("PiProcessSessionAdapter — pi 0.81.x JSON event stream", () => {
     expect(typeof tools[0].state.time.end).toBe("number");
   });
 
-  it("_extractLastAssistantText returns the finalized assistant text after message_end", async () => {
+  it("extractLastAssistantText returns the finalized assistant text after message_end", async () => {
     const record = await createRecord(adapter);
 
     feedJsonl(
@@ -405,9 +406,7 @@ describe("PiProcessSessionAdapter — pi 0.81.x JSON event stream", () => {
       ),
     );
 
-    const extracted = (adapter as any)._extractLastAssistantText(
-      record.messages,
-    );
+    const extracted = extractLastAssistantText(record.messages);
     expect(typeof extracted).toBe("string");
     expect(extracted).not.toBe("");
     expect(extracted).toBe(FINAL_ASSISTANT_TEXT);
@@ -533,7 +532,7 @@ describe("PiProcessSessionAdapter — pi 0.81.x JSON event stream", () => {
     expect(record.messages[0].info.role).not.toBe("assistant");
     expect(record.messages[0].info.role).toBe("toolResult");
     // The tool result must never be extracted as the assistant's text.
-    expect((adapter as any)._extractLastAssistantText(record.messages)).toBe("");
+    expect(extractLastAssistantText(record.messages)).toBe("");
   });
 
   it("message_start with an undefined or unknown role is not classified assistant", async () => {

@@ -47,7 +47,6 @@ import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
 import { piCapabilities } from "../platform/capabilities.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type {
-  ResolvedFunction,
   ResolvedRole,
   ResolvedSkill,
   ResolvedSubAgent,
@@ -81,6 +80,7 @@ import {
   persistNotifyDedupSync,
 } from "../platform/adapters/pi/session/sidecar-persister.ts";
 import { resolveRoleboxDirectories, initializeRoleboxRuntime } from "../platform/factory.ts";
+import { roleFunctionsMap } from "../resolver/registry.ts";
 import {
   OutcomeHost,
   WORKER_GRANTED_GRAPH_TOOLS
@@ -100,8 +100,11 @@ import {
 } from "../lsp/index.ts";
 
 // ── Shared state maps ─────────────────────────────────────────────────────
-
-const roleFunctionsMap: Map<string, ResolvedFunction[]> = new Map();
+//
+// Pi imports the resolver registry's shared role→functions map (a live
+// binding) instead of creating a local map, so bootstrap, hook deps, tool
+// assembly (signal artifact capture) and other platform entries all observe
+// the same table.
 
 // ── Pi subagent tool allowlist ────────────────────────────────────────────
 //
@@ -355,10 +358,18 @@ export function wirePiSessionStatusEvents(
   if (typeof pi.on === "function") {
     // pi.on("agent_start") → session.status busy. A turn is starting:
     // the session is actively working (model call, tool execution).
-    const onAgentStart = async (event: unknown, _ctx: unknown): Promise<void> => {
+    const resolveStatusSessionId = (
+      canonical: { properties: Record<string, unknown> },
+      ctx: unknown,
+    ): string | undefined =>
+      extractSessionId(canonical.properties) ??
+      extensionSessionId(ctx) ??
+      extensionSessionId(pi.ctx);
+
+    const onAgentStart = async (event: unknown, ctx: unknown): Promise<void> => {
       try {
         const canonical = eventBridge.normalize(event);
-        const sessionID = extractSessionId(canonical.properties);
+        const sessionID = resolveStatusSessionId(canonical, ctx);
         if (!sessionID) return;
         await eventBridge.emit({
           type: "session.status",
@@ -375,10 +386,10 @@ export function wirePiSessionStatusEvents(
 
     // pi.on("agent_settled") → session.status idle. Fires after the agent
     // finishes with no retry/compaction pending — the turn is terminal.
-    const onAgentSettled = async (event: unknown, _ctx: unknown): Promise<void> => {
+    const onAgentSettled = async (event: unknown, ctx: unknown): Promise<void> => {
       try {
         const canonical = eventBridge.normalize(event);
-        const sessionID = extractSessionId(canonical.properties);
+        const sessionID = resolveStatusSessionId(canonical, ctx);
         if (!sessionID) return;
         await eventBridge.emit({
           type: "session.status",
@@ -1238,11 +1249,9 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // when its factory returns empty.
     //
     // graph_* tools are NOT registered by a separate tool-assembly layer:
-    // buildCanonicalTools only assembles them when a dispatchManager is
-    // threaded into this stack. The construction below passes the live
-    // dispatchManager (gates the eight graph_* tools), notifyClient as the
-    // graph-notify session client (emperor/orchestrator notifications), and
-    // process.cwd() as the engine-state stateDir (`.rolebox/state`).
+    // buildCanonicalTools only assembles the declared-graph tool face when
+    // outcomeGraphTools is threaded into this stack (and gates legacy graph
+    // tools through dispatchManager when supplied).
 
     // dispatch_*/loop_* tool registration DISABLED — orchestration is
     // graph-only (graph_* tools). Bare dispatch/loop calls would bypass the
@@ -1342,23 +1351,22 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // registered — the legacy construction tools are not assembled.
     const outcomeGraphTools = graphApplication.createTools(() => activeAgent.get() ?? "");
 
-    const serviceStack = new PiLightweightServiceStack(
+    const serviceStack = new PiLightweightServiceStack({
       pi,
       resolvedRoles,
-      piSessionDir,
-      undefined, // dispatchTools disabled (graph-only orchestration)
-      undefined, // loop tools disabled (a loop group is declared inside a graph)
+      sessionDir: piSessionDir,
+      // dispatchTools/loopTools are intentionally omitted: orchestration is
+      // graph-only and a loop group is declared inside a graph.
       taskTools,
       extraTools,
       dispatchManager,
-      notifyClient,
-      process.cwd(),
       interceptorHooks,
       // The OUTCOME run path's tool face (host layer above). Absent → the
       // stack registers no graph tools.
       outcomeGraphTools,
-      () => activeAgent.get(),
-    );
+      memoryRoleFor: () => activeAgent.get(),
+      roleFunctionsMap,
+    });
 
     // ── PiHookPipeline — single handleEvent dispatch (subtask S6) ──────
     //
@@ -1374,7 +1382,7 @@ export default async function(pi: PiExtensionApi): Promise<void> {
     // (src/hooks/event-handler.ts). handleEvent itself dispatches to
     // dispatchManager AND the notification manager, so keeping the old
     // handlers would double-handle every lifecycle event. It also wires the
-    // functionRuntime / sessionSignalLedger stores to
+    // pipeline's functionRuntime / sessionSignalLedger stores to
     // process.cwd() and recovers them (hook-service.ts:59-66 pattern).
 
     const hookPipeline = await createPiHookPipeline({
@@ -1502,9 +1510,9 @@ export default async function(pi: PiExtensionApi): Promise<void> {
       if (typeof pi.on !== "function") return;
       subscribePiEvent(pi, piEventName, async (event: unknown, ctx: unknown) => {
         try {
-          const context = extensionContext(ctx);
+          const context = extensionContext(ctx) ?? extensionContext(pi.ctx);
           if (context?.sessionManager?.getSessionId) {
-            graphSessionId = () => extensionSessionId(ctx);
+            graphSessionId = () => extensionSessionId(context);
           }
           const canonical = eventBridge.normalize(event);
           await eventBridge.emit(canonical);
@@ -1666,7 +1674,9 @@ export default async function(pi: PiExtensionApi): Promise<void> {
           if (piHookPipeline) {
             const ctxRecord = typeof ctx === "object" && ctx !== null
               ? ctx as Record<string, unknown>
-              : undefined;
+              : typeof pi.ctx === "object" && pi.ctx !== null
+                ? pi.ctx as Record<string, unknown>
+                : undefined;
             augmentedPrompt = await runPiSystemTransform(
               {
                 event: eventRecord,

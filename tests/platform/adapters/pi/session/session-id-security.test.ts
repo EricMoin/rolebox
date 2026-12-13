@@ -6,10 +6,19 @@
  * directory, and every resolved path must stay inside its root.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PiSessionAdapter } from "../../../../../src/platform/adapters/pi/session/session.ts";
+import { childSessionFile } from "../../../../../src/platform/adapters/pi/session/child-session.ts";
 import {
   InvalidSessionIdError,
   assertPathWithinRoot,
@@ -19,11 +28,17 @@ import {
 import {
   appendEvent,
   cleanup,
+  getNotifyDedupPath,
   getSidecarDir,
   getSidecarPath,
   getSystemPromptPath,
+  loadNotifyDedup,
+  pruneSidecars,
   readSession,
+  scanOrphanedSessions,
+  writeSystemPrompt,
 } from "../../../../../src/platform/adapters/pi/session/sidecar-persister.ts";
+import { encodePiWorkspaceDirName } from "../../../../../src/platform/adapters/pi/session/native-session.ts";
 import {
   createSessionDiffTool,
   createSessionForkTool,
@@ -128,6 +143,31 @@ describe("Pi session id validation", () => {
     );
   });
 
+  it("rejects Windows reserved names, trailing dots, and ids too long for suffixed files", () => {
+    for (const id of ["CON", "nul", "aux.txt", "COM1", "LPT9", "trailing.", "a".repeat(201)]) {
+      expect(isValidSessionId(id), id).toBe(false);
+      expect(() => assertSafeSessionId(id), id).toThrow(InvalidSessionIdError);
+    }
+    expect(isValidSessionId("a".repeat(200))).toBe(true);
+    expect(isValidSessionId("console-1")).toBe(true);
+  });
+
+  it("childSessionFile rejects unsafe ids and symlinked session files", async () => {
+    await expect(childSessionFile(workspace, "../escape")).rejects.toThrow(
+      InvalidSessionIdError,
+    );
+    if (process.platform !== "win32") {
+      const nativeRoot = join(workspace, ".rolebox", "pi-sessions", "native");
+      mkdirSync(nativeRoot, { recursive: true });
+      const outside = join(workspace, "outside-session.jsonl");
+      writeFileSync(outside, "{}\n", "utf8");
+      symlinkSync(outside, join(nativeRoot, "linked.jsonl"));
+      await expect(childSessionFile(workspace, "linked")).rejects.toThrow(
+        /not a regular file/,
+      );
+    }
+  });
+
   it("resolves every sidecar and system-prompt path inside the sidecar root", () => {
     process.chdir(workspace);
     const rootDir = resolve(getSidecarDir());
@@ -220,5 +260,114 @@ describe("PiSessionAdapter rejects traversal session ids", () => {
     );
     expect(String(sidecarRead)).toContain("Session not found");
     expect(String(sidecarRead)).not.toContain("SIDECAR SECRET");
+  });
+});
+
+describe("Pi path confinement through symlinks (P3-25)", () => {
+  it("rejects symlinked directories escaping the root and symlinked roots", () => {
+    if (process.platform === "win32") return;
+    const base = join(root, "symlink-base");
+    const outside = join(root, "symlink-outside");
+    const inside = join(base, "inside");
+    mkdirSync(base, { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(inside, { recursive: true });
+    symlinkSync(outside, join(base, "escape"));
+    symlinkSync(inside, join(base, "nested"));
+    symlinkSync(join(outside, "missing-target"), join(base, "dangling"));
+
+    expect(() => assertPathWithinRoot(base, join(base, "escape", "file.jsonl"))).toThrow(
+      RangeError,
+    );
+    expect(() => assertPathWithinRoot(base, join(base, "dangling", "file.jsonl"))).toThrow(
+      RangeError,
+    );
+    // Intermediate symlinks are refused even when their target sits inside root.
+    expect(() => assertPathWithinRoot(base, join(base, "nested", "file.jsonl"))).toThrow(
+      RangeError,
+    );
+    expect(assertPathWithinRoot(base, join(base, "inside", "file.jsonl"))).toBe(
+      resolve(base, "inside", "file.jsonl"),
+    );
+
+    const outsideRoot = join(outside, "root-inside");
+    mkdirSync(outsideRoot, { recursive: true });
+    const symlinkedRoot = join(root, "symlinked-root");
+    symlinkSync(outsideRoot, symlinkedRoot);
+    expect(() => assertPathWithinRoot(symlinkedRoot, join(symlinkedRoot, "id.jsonl"))).toThrow(
+      /must not be a symbolic link/,
+    );
+  });
+
+  it("refuses symlinked sidecar ancestors and never reads or writes outside the workspace", async () => {
+    if (process.platform === "win32") return;
+    process.chdir(workspace);
+    const outside = join(workspace, "outside-sidecar");
+    const outsideSidecars = join(outside, "pi-sessions");
+    mkdirSync(outsideSidecars, { recursive: true });
+    const outsideTranscript = join(outsideSidecars, "escape.jsonl");
+    writeFileSync(outsideTranscript, piEvents, "utf-8");
+    writeFileSync(
+      join(outsideSidecars, "notify-dedup.json"),
+      JSON.stringify(["leaked"]),
+      "utf-8",
+    );
+    symlinkSync(outside, join(workspace, ".rolebox"));
+
+    expect(() => getSidecarPath("escape")).toThrow(RangeError);
+    expect(() => getSystemPromptPath("escape")).toThrow(RangeError);
+    expect(() => getNotifyDedupPath()).toThrow(RangeError);
+    expect(loadNotifyDedup()).toEqual(new Set());
+    await expect(readSession("escape")).rejects.toThrow(RangeError);
+    expect(await appendEvent("escape", { type: "message_start" })).toBe(false);
+    expect(await writeSystemPrompt("escape", "secret prompt")).toBe(false);
+    expect(existsSync(join(outsideSidecars, "escape.systemprompt.txt"))).toBe(false);
+    expect(readFileSync(outsideTranscript, "utf8")).toBe(piEvents);
+
+    const adapter = new PiSessionAdapter(join(workspace, "no-native"));
+    expect(await adapter.messages("escape")).toEqual([]);
+    expect(await adapter.get("escape")).toBeNull();
+    expect(await adapter.status("escape")).toBeNull();
+  });
+
+  it("refuses a symlinked sidecar root for scan, prune, and path resolution", async () => {
+    if (process.platform === "win32") return;
+    process.chdir(workspace);
+    const outside = join(workspace, "outside-root");
+    const outsideSidecars = join(outside, "pi-sessions");
+    mkdirSync(outsideSidecars, { recursive: true });
+    const kept = join(outsideSidecars, "kept.jsonl");
+    writeFileSync(kept, "{}\n", "utf-8");
+    const roleboxDir = join(workspace, ".rolebox");
+    mkdirSync(roleboxDir, { recursive: true });
+    symlinkSync(outsideSidecars, join(roleboxDir, "pi-sessions"));
+
+    expect(() => getSidecarPath("kept")).toThrow(/must not be a symbolic link/);
+    expect(scanOrphanedSessions()).toEqual([]);
+    expect(pruneSidecars(0)).toBe(0);
+    expect(existsSync(kept)).toBe(true);
+  });
+
+  it("skips native session files reached through a symlinked workspace directory", async () => {
+    if (process.platform === "win32") return;
+    const sessionsRoot = join(root, "native-root");
+    mkdirSync(sessionsRoot, { recursive: true });
+    const outside = join(root, "outside-native");
+    mkdirSync(outside, { recursive: true });
+    const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+    const manager = SessionManager.create(workspace, outside, { id: "symlink-session" });
+    manager.appendMessage({
+      role: "user",
+      content: "OUTSIDE NATIVE SECRET",
+      timestamp: 1,
+    } as unknown as Parameters<typeof manager.appendMessage>[0]);
+    expect(manager.getSessionFile()).toBeDefined();
+    symlinkSync(outside, join(sessionsRoot, encodePiWorkspaceDirName(resolve(workspace))));
+
+    const adapter = new PiSessionAdapter(sessionsRoot);
+    expect(await adapter.list(workspace)).toEqual([]);
+    expect(await adapter.get("symlink-session", workspace)).toBeNull();
+    expect(await adapter.messages("symlink-session", { directory: workspace })).toEqual([]);
+    expect(await adapter.status("symlink-session", workspace)).toBeNull();
   });
 });

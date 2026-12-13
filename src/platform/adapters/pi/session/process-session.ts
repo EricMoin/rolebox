@@ -2,9 +2,11 @@ import type { HostExecutionObservation } from "../../../../graph/host/outcome-ho
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { WorkerChannelGrant } from "../../../../graph/application/worker-channel.ts";
 import type { OutcomeDispatchRequest } from "../../../../graph/outcome/dispatch-effects.ts";
-import { piWorkerToolAllowed, type PiWorkerToolConfig } from "../tools/worker-tools.ts";
-import { childSessionFile } from "./child-session.ts";
-import { readPiGraphObservation } from "../execution/graph-observation.ts";
+import type { PiWorkerToolConfig } from "../tools/worker-tools.ts";
+import {
+  classifyPiGraphStopReason,
+  readPiGraphObservation,
+} from "../execution/graph-observation.ts";
 /**
  * PiProcessSessionAdapter — ISessionClient adapter with spawn-based
  * process session management.
@@ -18,30 +20,30 @@ import { readPiGraphObservation } from "../execution/graph-observation.ts";
  * stderr buffer, exit code, and agent configuration. The spawn pattern
  * follows the project convention established in lsp/client-manager.ts.
  *
+ * Responsibilities are split by module:
+ *   - `process-session-spawn.ts`    — temp/system-prompt/session/CLI launch
+ *   - `process-session-turn.ts`     — turn completion + bridge emissions
+ *   - `process-session-replay.ts`   — pure sidecar transcript replay
+ *   - `process-session-recovery.ts` — orphan scan/replay reconstruction
+ *   - `process-events.ts`           — live JSON event dispatch
+ *   - `process-runner.ts`           — child process stdio/exit lifecycle
+ *
  * MUST NOT import the pi host package (@earendil-works/pi-coding-agent) — the
  * JSON-stream vocabulary is consumed as types from ./event-bridge.ts, which imports
  * the host type-only.
  */
 
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
 import { createSubLogger } from "../../../../logger.ts";
 import type { Logger } from "../../../../logger.ts";
 import type { ILogObj } from "../../../../logger.ts";
 import type { ISessionClient } from "../../../ports/session-client.ts";
 import type { IEventBridge } from "../../../ports/event-bridge.ts";
-import { resolveSpawnCommand } from "../../../system/spawn-command.ts";
-import { PiSessionAdapter, hasInFlightToolPart } from "./session.ts";
+import { PiSessionAdapter } from "./session.ts";
+import { hasInFlightToolPart } from "./session-transcript.ts";
 import {
-  getSidecarPath,
-  scanOrphanedSessions,
   readSession,
   MAX_RETAINED_SIDECARS,
-  writeSystemPrompt,
 } from "./sidecar-persister.ts";
 import type {
   SessionInfo,
@@ -50,28 +52,33 @@ import type {
   Todo,
   SessionStatus,
 } from "../../../types.ts";
-import type {
-  PiJsonEvent,
-  PiProcessAgentConfig,
-  ProcessRecord,
+import {
+  DEFAULT_AGENT_CONFIG,
+  type PiJsonEvent,
+  type PiProcessAgentConfig,
+  type ProcessRecord,
 } from "./process-session-types.ts";
-import { DEFAULT_AGENT_CONFIG } from "./process-session-types.ts";
+import {
+  DEFAULT_SIGKILL_GRACE_MS,
+  isChildProcessAlive,
+  terminateChildProcess,
+} from "./child-process-control.ts";
 export type { PiProcessAgentConfig } from "./process-session-types.ts";
-import { buildProcessSystemPrompt } from "../../../../prompt/process-system-prompt.ts";
-import { createRecoveredProcessRecord, replayRecoveredSessionEvents } from "./sidecar-recovery.ts";
-import { launchPiProcess } from "./process-runner.ts";
+import { DEFAULT_PI_PROCESS_TIMEOUT_MS } from "./process-runner.ts";
 import { ACTIVITY_HEARTBEAT_INTERVAL_MS, handlePiJsonEvent } from "./process-events.ts";
 import {
-  buildContinuationPrompt,
+  applyPiReplayTranscriptEvent,
+  applyRecoveredTranscriptEvent,
+  buildReplayedSidecarMessages,
+} from "./process-session-replay.ts";
+import { completePiTurn } from "./process-session-turn.ts";
+import { recoverOrphanedProcessSessions } from "./process-session-recovery.ts";
+import { spawnPiProcessSession } from "./process-session-spawn.ts";
+import {
   buildPromptText,
-  buildSpawnArgs,
-  cleanupTempDir,
-  extractLastAssistantText,
   isFinalTurn,
-  resolvePiBinary,
-  unrefHandle,
 } from "./process-session-helpers.ts";
-export { buildSpawnArgs };
+export { buildSpawnArgs } from "./process-session-helpers.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -109,17 +116,31 @@ export class PiProcessSessionAdapter implements ISessionClient {
 
   /** Liveness activity-heartbeat throttle (ms) for this adapter instance. */
   private readonly activityHeartbeatIntervalMs: number;
+  /** Per-run child timeout (injectable for deterministic tests). */
+  private readonly processTimeoutMs: number;
+  /** SIGTERM → SIGKILL grace period for child termination. */
+  private readonly sigkillGraceMs: number;
+  /** In-flight sidecar transcript replays keyed by record. */
+  private readonly sidecarReplays = new WeakMap<ProcessRecord, Promise<void>>();
+  /** Session IDs currently being recovered from orphan sidecars. */
+  private readonly recoveringSessions = new Set<string>();
+
+  private readonly maxRetainedProcessRecords: number;
 
   /**
    * @param agentConfigs - Optional pre-configured agent configs keyed by agent name.
    * @param sessionDir   - Optional session directory override (passed to PiSessionAdapter).
+   * @param options      - Heartbeat/retention/timeout tuning (injectable for tests).
    */
-  private readonly maxRetainedProcessRecords: number;
-
   constructor(
     agentConfigs?: Map<string, PiProcessAgentConfig>,
     sessionDir?: string,
-    options?: { activityHeartbeatIntervalMs?: number; maxRetainedProcessRecords?: number },
+    options?: {
+      activityHeartbeatIntervalMs?: number;
+      maxRetainedProcessRecords?: number;
+      processTimeoutMs?: number;
+      sigkillGraceMs?: number;
+    },
   ) {
     this.log = createSubLogger("pi-process-session");
     this.piSession = new PiSessionAdapter(sessionDir);
@@ -129,6 +150,8 @@ export class PiProcessSessionAdapter implements ISessionClient {
       options?.activityHeartbeatIntervalMs ?? ACTIVITY_HEARTBEAT_INTERVAL_MS;
     this.maxRetainedProcessRecords =
       options?.maxRetainedProcessRecords ?? MAX_RETAINED_PROCESS_RECORDS;
+    this.processTimeoutMs = options?.processTimeoutMs ?? DEFAULT_PI_PROCESS_TIMEOUT_MS;
+    this.sigkillGraceMs = options?.sigkillGraceMs ?? DEFAULT_SIGKILL_GRACE_MS;
 
     if (agentConfigs) {
       for (const [key, value] of agentConfigs) {
@@ -193,9 +216,11 @@ export class PiProcessSessionAdapter implements ISessionClient {
    * Scan the sidecar directory for orphaned sessions and reconstruct
    * in-memory ProcessRecords for each one.
    *
-   * Each orphaned session's sidecar JSONL file is read and its events
-   * replayed through _handleJsonEvent() to reconstruct the Message[].
-   * The recovered ProcessRecord has `proc: null` and `exitCode: 0`.
+   * Each orphaned session's sidecar JSONL file is read and its transcript
+   * events replayed through the pure transcript reducer to reconstruct the
+   * Message[]. Runtime side effects (completion, idle/error/activity events)
+   * are never triggered by recovery. The recovered ProcessRecord has
+   * `proc: null` and `exitCode: 0`.
    *
    * This method should be called during startup/recovery, before any
    * new sessions are created.
@@ -203,33 +228,13 @@ export class PiProcessSessionAdapter implements ISessionClient {
    * @returns The number of orphaned sessions recovered.
    */
   async recoverOrphanedSessions(): Promise<number> {
-    const orphanedIds = scanOrphanedSessions();
-    let recovered = 0;
-
-    for (const id of orphanedIds) {
-      // Skip sessions already in memory.
-      if (this.processes.has(id)) continue;
-
-      const events = await readSession(id);
-      if (!events || events.length === 0) continue;
-
-      const record = createRecoveredProcessRecord(id);
-
-      // Replay events through the handler to reconstruct messages.
-      replayRecoveredSessionEvents(record, events, {
-        handleEvent: (event, target) => this._handleJsonEvent(event, target),
-        onEventError: () => {
-          this.log.debug("Recovery — failed to replay event for session", { id });
-        },
-      });
-
-      this.processes.set(id, record);
-      this.pruneProcessRecords(id);
-      recovered++;
-      this.log.debug("Recovered orphaned Pi session", { id, messageCount: record.messages.length });
-    }
-
-    return recovered;
+    return recoverOrphanedProcessSessions({
+      processes: this.processes,
+      recoveringSessions: this.recoveringSessions,
+      log: this.log,
+      prune: (keepId) => this.pruneProcessRecords(keepId),
+      replayTranscriptEvent: (event, record) => this._replayTranscriptEvent(event, record),
+    });
   }
 
   // ── Agent config registration ───────────────────────────────────────────
@@ -266,11 +271,12 @@ export class PiProcessSessionAdapter implements ISessionClient {
 
     const record: ProcessRecord = {
       id,
+      runId: 0,
       proc: null,
       messages: [],
       exitCode: null,
       stderr: "",
-      agentConfig: config ?? { ...DEFAULT_AGENT_CONFIG },
+      agentConfig: config ?? { ...DEFAULT_AGENT_CONFIG, tools: [...DEFAULT_AGENT_CONFIG.tools] },
       resolve: null,
       reject: null,
       idleEmitted: false,
@@ -401,6 +407,13 @@ export class PiProcessSessionAdapter implements ISessionClient {
       return null;
     }
 
+    // A pre-aborted signal must never spawn an expensive child (an already
+    // aborted AbortSignal will not fire a future "abort" event).
+    if (options.signal?.aborted) {
+      this.log.debug("promptSync() — signal already aborted; skipping spawn", { id });
+      return null;
+    }
+
     // If already running, reject.
     if (record.proc && record.exitCode === null && !record.exited) {
       this.log.warn("promptSync() — session already has a running process", {
@@ -423,20 +436,32 @@ export class PiProcessSessionAdapter implements ISessionClient {
     // Register abort signal handler.
     const abortHandler = (): void => {
       const p = record.proc;
-      if (p && !p.killed) {
-        this.log.debug("promptSync() — abort signal received, killing process", { id });
-        p.kill("SIGTERM");
-        const sigkillHandle = setTimeout(() => {
-          try {
-            if (p && !p.killed) {
-              p.kill("SIGKILL");
-            }
-          } catch {
-            // Best-effort SIGKILL after timeout.
-          }
-        }, 5000);
-        unrefHandle(sigkillHandle);
+      if (
+        !p ||
+        record.exitCode !== null ||
+        record.exited === true ||
+        !isChildProcessAlive(p)
+      ) {
+        return;
       }
+      this.log.debug("promptSync() — abort signal received, killing process", { id });
+      const requested = terminateChildProcess(p, {
+        graceMs: this.sigkillGraceMs,
+        onEscalation: () => {
+          this.log.debug("promptSync() — sent SIGKILL after fallback", { id });
+        },
+        onKillError: (error) => {
+          this.log.error("promptSync() — process termination failed", {
+            id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      });
+      if (!requested) {
+        this.log.debug("promptSync() — process was no longer running on abort", { id });
+        return;
+      }
+      record.abortRequested = true;
     };
 
     if (options.signal) {
@@ -455,20 +480,27 @@ export class PiProcessSessionAdapter implements ISessionClient {
     );
 
     try {
-      await this._spawnProcess(id, model, tools, promptText, record, options.agent, sysPrompt);
+      try {
+        await this._spawnProcess(id, model, tools, promptText, record, options.agent, sysPrompt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log.error("promptSync() — failed", { id, error: msg });
+        record.exitCode = 1;
+        record.exited = true;
+        record.proc = null;
+        record.resolve = null;
+        record.reject = null;
+        return null;
+      }
+
+      // An abort that landed while spawn preparation was still running.
+      if (options.signal?.aborted) abortHandler();
 
       // Await completion via the stored resolver promise.
-      const result = await completion;
-
-      return result;
+      return await completion;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.error("promptSync() — failed", { id, error: msg });
-      record.exitCode = 1;
-      record.exited = true;
-      record.proc = null;
-      record.resolve = null;
-      record.reject = null;
       return null;
     } finally {
       if (record.resolve === settleResolve) {
@@ -496,15 +528,12 @@ export class PiProcessSessionAdapter implements ISessionClient {
       return this.piSession.messages(id, options);
     }
 
-    // If the record has a sidecar path and no in-memory messages,
-    // attempt to read from the sidecar (recovery path).
+    // If the record has a sidecar path and no in-memory messages, attempt a
+    // pure transcript replay (recovery path). Concurrent callers share one
+    // in-flight replay; live process records are never replayed into while
+    // their stdout events may still be mutating the transcript.
     if (record.messages.length === 0 && record.sidecarPath) {
-      const sidecarEvents = await readSession(id);
-      if (sidecarEvents && sidecarEvents.length > 0) {
-        for (const event of sidecarEvents) {
-          this._handleJsonEvent(event as PiJsonEvent, record);
-        }
-      }
+      await this._restoreMessagesFromSidecar(record);
     }
 
     const msgs = [...record.messages];
@@ -514,14 +543,60 @@ export class PiProcessSessionAdapter implements ISessionClient {
     return msgs;
   }
 
+  /**
+   * Rehydrate an idle/recovered record's transcript from its sidecar without
+   * firing runtime events. Deduplicated per record while a read is in flight;
+   * malformed events are skipped individually.
+   */
+  private async _restoreMessagesFromSidecar(record: ProcessRecord): Promise<void> {
+    if (record.messages.length > 0 || !record.sidecarPath) return;
+    const liveOrSpawning =
+      record.exitCode === null &&
+      !record.exited &&
+      (record.proc !== null || record.runId > 0);
+    if (liveOrSpawning) {
+      // Live/spawning child: events arrive through the runner; mixing replay
+      // with live transcript mutations would duplicate/corrupt messages.
+      return;
+    }
+
+    const inFlight = this.sidecarReplays.get(record);
+    if (inFlight) {
+      await inFlight;
+      return;
+    }
+
+    const runId = record.runId;
+    const replay = (async (): Promise<void> => {
+      const sidecarEvents = await readSession(record.id);
+      if (!sidecarEvents || sidecarEvents.length === 0) return;
+      if (record.messages.length > 0 || record.runId !== runId) return;
+
+      const replayed = buildReplayedSidecarMessages(sidecarEvents, record.id, this.log);
+      if (record.messages.length === 0 && record.runId === runId) {
+        record.messages = replayed;
+      }
+    })();
+
+    this.sidecarReplays.set(record, replay);
+    try {
+      await replay;
+    } finally {
+      if (this.sidecarReplays.get(record) === replay) {
+        this.sidecarReplays.delete(record);
+      }
+    }
+  }
+
   // ── status() ────────────────────────────────────────────────────────────
 
   /**
    * Get the session's current status.
    *
-   * - For process-managed sessions: checks proc.exitCode.
-   *   null = busy (process still running), non-null = idle.
-   * - For unknown sessions: delegates to PiSessionAdapter.
+   * - Process-managed sessions: busy while the child is live (`proc` set,
+   *   `exitCode === null`, and not `exited`) or while the last message still
+   *   carries an in-flight tool part; otherwise idle.
+   * - Unknown sessions: delegates to PiSessionAdapter.
    */
   async status(
     id: string,
@@ -551,12 +626,15 @@ export class PiProcessSessionAdapter implements ISessionClient {
     const record = this.processes.get(id);
     if (!record?.proc) return readPiGraphObservation(process.cwd(), id);
     const last = record.messages[record.messages.length - 1];
-    if (last?.info.error || last?.info.finish === "error" || last?.info.finish === "aborted") {
-      return { kind: "failed", reason: "Pi reported an unsuccessful terminal response" };
+    const terminal = classifyPiGraphStopReason(last?.info.finish);
+    if (last?.info.error || terminal?.kind === "failed") {
+      return terminal?.kind === "failed"
+        ? terminal
+        : { kind: "failed", reason: "Pi reported an unsuccessful terminal response" };
     }
     if (isFinalTurn(record.messages)) return { kind: "completed" };
     if (record.exited) return { kind: "failed", reason: "Pi process exited without a successful final response" };
-    return record.proc ? { kind: "running" } : { kind: "unknown", reason: "A retained Pi transcript does not prove the process has ended" };
+    return { kind: "running" };
   }
 
   async confirmGraphWorkerStopped(id: string): Promise<boolean> {
@@ -572,8 +650,9 @@ export class PiProcessSessionAdapter implements ISessionClient {
   /**
    * Abort a running process session.
    *
-   * Sends SIGTERM to the child process, with a 5-second fallback to
-   * SIGKILL if the process does not terminate gracefully.
+   * Treats the child as running based on its real exit state (not
+   * `ChildProcess.killed`), sends SIGTERM, and escalates to an unconditional
+   * SIGKILL backstop after the grace period.
    */
   async abort(id: string): Promise<boolean> {
     const record = this.processes.get(id);
@@ -583,34 +662,35 @@ export class PiProcessSessionAdapter implements ISessionClient {
     }
 
     const proc = record.proc;
-    if (!proc || proc.killed) {
+    if (
+      !proc ||
+      record.exitCode !== null ||
+      record.exited === true ||
+      !isChildProcessAlive(proc)
+    ) {
       this.log.debug("abort() — no running process to abort", { id });
       return false;
     }
 
-    try {
-      proc.kill("SIGTERM");
-
-      // 5-second SIGKILL fallback.
-      const sigkillHandle = setTimeout(() => {
-        try {
-          if (proc && !proc.killed) {
-            proc.kill("SIGKILL");
-            this.log.debug("abort() — sent SIGKILL after fallback", { id });
-          }
-        } catch {
-          // Best-effort: process may have already exited.
-        }
-      }, 5000);
-      unrefHandle(sigkillHandle);
-
-      this.log.debug("abort() — sent SIGTERM", { id });
-      return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log.error("abort() — failed", { id, error: msg });
+    const requested = terminateChildProcess(proc, {
+      graceMs: this.sigkillGraceMs,
+      onEscalation: () => {
+        this.log.debug("abort() — sent SIGKILL after fallback", { id });
+      },
+      onKillError: (error) => {
+        this.log.error("abort() — failed", {
+          id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
+    if (!requested) {
+      this.log.debug("abort() — failed to deliver SIGTERM", { id });
       return false;
     }
+    record.abortRequested = true;
+    this.log.debug("abort() — sent SIGTERM", { id });
+    return true;
   }
 
   // ── compact() ──────────────────────────────────────────────────────────
@@ -626,9 +706,13 @@ export class PiProcessSessionAdapter implements ISessionClient {
   // ── reopenForContinuation() ─────────────────────────────────────────────
 
   /**
-   * Reopen a session for continuation by reading its accumulated
-   * messages, constructing a context-inclusive prompt that includes
-   * the prior conversation, and spawning a fresh process.
+   * Reopen a session for continuation by spawning a fresh Pi child on the
+   * same native session file.
+   *
+   * The child receives the same `--session <file>` as the first run, so the
+   * host loads the persisted conversation itself. Only the new prompt is sent:
+   * re-serializing `record.messages` into the prompt would duplicate history
+   * in the model context on every retry.
    *
    * This is used by the dispatch system's task retry mechanism.
    *
@@ -648,16 +732,21 @@ export class PiProcessSessionAdapter implements ISessionClient {
 
     // If there's an active process, abort it first.
     if (record.proc && record.exitCode === null && !record.exited) {
-      try {
-        record.proc.kill("SIGTERM");
-      } catch {
-        // Process may already be exiting.
-      }
+      record.abortRequested = true;
+      terminateChildProcess(record.proc, {
+        graceMs: this.sigkillGraceMs,
+        onEscalation: () => {
+          this.log.debug("reopenForContinuation() — sent SIGKILL after fallback", { id });
+        },
+        onKillError: (error) => {
+          this.log.error("reopenForContinuation() — failed to stop previous process", {
+            id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      });
       record.proc = null;
     }
-
-    // Build the continuation prompt: prior context + separator + new prompt.
-    const continuationPrompt = buildContinuationPrompt(record.messages, newPrompt);
 
     const model = record.agentConfig.model;
     const tools = record.agentConfig.tools;
@@ -669,7 +758,7 @@ export class PiProcessSessionAdapter implements ISessionClient {
     record.stderr = "";
 
     try {
-      await this._spawnProcess(id, model, tools, continuationPrompt, record);
+      await this._spawnProcess(id, model, tools, newPrompt, record);
       return id;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -751,11 +840,11 @@ export class PiProcessSessionAdapter implements ISessionClient {
 
   /**
    * Write the system prompt to a temporary file, spawn the Pi CLI
-   * process, and set up stdout/stderr/data/exit handlers.
+   * process, and set up stdout/stderr/data/close handlers.
    *
    * The spawned process uses:
-   *   pi --mode json -p --no-session --model <model> --tools <tools>
-   *      --append-system-prompt <tmpfile> "Task: <prompt>"
+   *   pi --mode json -p --session <nativeSessionFile> --model <model>
+   *      --tools <tools> --append-system-prompt <tmpfile> "Task: <prompt>"
    */
   private async _spawnProcess(
     id: string,
@@ -766,94 +855,30 @@ export class PiProcessSessionAdapter implements ISessionClient {
     agentId?: string,
     systemPrompt?: string,
   ): Promise<void> {
-    // Set up the sidecar path before spawning.
-    record.sidecarPath = getSidecarPath(id);
-    record.exitCode = null;
-    record.exited = false;
-    record.idleEmitted = false;
-
-    // Create a temp directory for this session's artifacts.
-    const tmpDir = mkdtempSync(join(tmpdir(), `pi-process-${id.slice(0, 8)}-`));
-    const sysPromptPath = join(tmpDir, "system-prompt.txt");
-
-    // Write the effective system prompt to the temp file (delivered via
-    // --append-system-prompt). Falls back to the record's config when no
-    // explicit prompt is passed (e.g. reopenForContinuation).
-    // If there is no system prompt, an empty file is written.
     const graphDispatch = this.graphDispatch.getStore();
-    const workerTools = graphDispatch && this.graphWorkerToolConfig?.(graphDispatch.request, tools);
-    const effectivePrompt = buildProcessSystemPrompt({
-      agentConfig: record.agentConfig,
-      agentId,
-      systemPrompt,
-      graphWorkerActive: graphDispatch !== undefined,
-      graphDispatchAgent: graphDispatch?.request?.agent,
-      workerTools,
-      workerToolAllowed: workerTools ? (name) => piWorkerToolAllowed(name, workerTools) : undefined,
-      log: this.log,
-    });
-    await writeFile(sysPromptPath, effectivePrompt, "utf-8");
-
-    // Persist the effective system prompt NEXT TO the transcript
-    // (`.rolebox/pi-sessions/{id}.systemprompt.txt`) so a completed or
-    // failed child's prompt can be inspected after the temp dir is cleaned
-    // up on exit. Best-effort; pruned in lockstep with the sidecar by
-    // pruneSidecars().
-    void writeSystemPrompt(id, effectivePrompt).then((ok) => {
-      if (ok === false) {
-        this.log.warn("Failed to persist Pi session system prompt", { id });
-      }
-    });
-
-    // Build CLI arguments (ordering locked by buildSpawnArgs + unit tests).
-    const nativeSessionFile = await childSessionFile(process.cwd(), id);
-    const args = buildSpawnArgs(model, workerTools ? [...workerTools.baseline] : tools, sysPromptPath, promptText, undefined, nativeSessionFile);
-
-    this.log.debug("Spawning Pi process", { id, model, toolCount: tools.length, agent: agentId });
-
-    // Seed the child process with its own agent identity so that its dispatch
-    // tool (which sees an empty `context.agent` on Pi) can resolve *its* direct
-    // children for nested dispatch. Read back in pi-extension.ts at startup.
-    const childEnv = { ...process.env };
-    if (agentId) {
-      childEnv.ROLEBOX_ACTIVE_AGENT = agentId;
-    }
-
-    // How THIS system starts that binary. An npm-installed pi on Windows is a
-    // `pi.cmd` batch shim, which CreateProcess cannot start at all, so the
-    // resolved path goes through the shell the system descriptor names
-    // (COMSPEC) with every argument quoted for it; every other system — and
-    // every non-batch binary — keeps the direct `[executable, ...args]` vector.
-    const command = resolveSpawnCommand(resolvePiBinary(), args);
-    if (this.graphWorkerChannel && this.graphDispatch.getStore()) {
-      const grant = this.graphWorkerChannel(id, agentId, workerTools);
-      childEnv.ROLEBOX_GRAPH_WORKER_ENDPOINT = grant.endpoint;
-      childEnv.ROLEBOX_GRAPH_WORKER_TOKEN = grant.token;
-      if (grant.routeFile) childEnv.ROLEBOX_GRAPH_WORKER_ROUTE = grant.routeFile;
-      if (workerTools) childEnv.ROLEBOX_GRAPH_WORKER_TOOLS = JSON.stringify(workerTools);
-      // NO OS PROFILE IS APPLIED HERE. This path has no host sandbox service to
-      // resolve the session's policy, so rolebox no longer wraps the child in a
-      // boundary of its own: it spawns the resolved pi binary directly and the
-      // child's boundary is whatever the host session gives that process. See
-      // docs/graph-outcome-protocol.md, "Worker execution boundary".
-    }
-
-    await launchPiProcess({
+    await spawnPiProcessSession({
       id,
+      model,
+      tools,
+      promptText,
       record,
-      command,
-      env: childEnv,
-      tmpDir,
-      sysPromptPath,
+      ...(agentId === undefined ? {} : { agentId }),
+      ...(systemPrompt === undefined ? {} : { systemPrompt }),
       log: this.log,
-      eventBridgeOf: () => this.eventBridge,
-      onEvent: (event) => this._handleJsonEvent(event, record),
+      ...(this.eventBridge === undefined ? {} : { eventBridge: this.eventBridge }),
+      ...(graphDispatch === undefined ? {} : { graphDispatch }),
+      ...(this.graphWorkerChannel === undefined
+        ? {}
+        : { graphWorkerChannel: this.graphWorkerChannel }),
+      ...(this.graphWorkerToolConfig === undefined
+        ? {}
+        : { graphWorkerToolConfig: this.graphWorkerToolConfig }),
+      processTimeoutMs: this.processTimeoutMs,
+      sigkillGraceMs: this.sigkillGraceMs,
+      onEvent: (event) => {
+        this._handleJsonEvent(event, record);
+      },
     });
-  }
-
-  /** @internal Kept as a test probe; delegates to the shared extractor. */
-  private _extractLastAssistantText(messages: Message[]): string {
-    return extractLastAssistantText(messages);
   }
 
   /**
@@ -870,88 +895,31 @@ export class PiProcessSessionAdapter implements ISessionClient {
   }
 
   /**
-   * Complete the session from the JSON event stream (turn_end).
-   *
-   * A live pi 0.81.1 `--mode json -p` child does not exit after the turn
-   * finishes (verified empirically: after turn_end/agent_settled the
-   * process idles indefinitely), so completion here mirrors what the
-   * process exit handler used to do exclusively:
-   *
-   *   1. Resolve the pending promptSync wait with the accumulated last
-   *      assistant text.
-   *   2. SIGTERM the still-running child so the record is not left
-   *      "busy" until the 600s timeout.
-   *   3. Emit session.idle so completion evaluation runs while the
-   *      messages are still on the record (the exit handler's own idle
-   *      emission is suppressed via record.idleEmitted).
-   *
-   * Idempotent per record — safe if both turn_end and process exit fire.
+   * Pure transcript replay for retained sidecar events (recovery and
+   * messages() rehydration). Never triggers completion, heartbeat or bridge
+   * emissions, and validates the event shape before applying it.
    */
-  private _completeTurn(record: ProcessRecord): void {
-    if (record.idleEmitted) return;
-    record.idleEmitted = true;
-
-    const id = record.id;
-
-    // 1. Resolve the pending promptSync/prompt wait.
-    if (record.resolve) {
-      const lastAssistantText = extractLastAssistantText(record.messages);
-      this.log.debug("Completing turn from event stream", {
-        id,
-        textLength: lastAssistantText.length,
-      });
-      record.resolve({
-        parts: [{ type: "text", text: lastAssistantText }],
-      });
-      record.resolve = null;
-      record.reject = null;
-    }
-
-    // 2. Terminate the child that would otherwise idle until the timeout.
-    const proc = record.proc;
-    if (proc && !proc.killed && record.exitCode === null) {
-      proc.kill("SIGTERM");
-    }
-
-    // The turn is terminal from the adapter's perspective: mark the record
-    // non-busy NOW so status() reports idle immediately at idle-event time.
-    // The exit handler overwrites this with the child's real exit code once
-    // the SIGTERM above lands.
-
-    // The turn is terminal from the adapter's perspective: mark the record
-    // non-busy NOW so status() reports idle immediately at idle-event time.
-    // The exit handler overwrites this with the child's real exit code once
-    // the SIGTERM above lands.
-    record.exitCode = 0;
-
-    // 3. Emit session.idle so completion evaluation triggers immediately.
-    if (this.eventBridge) {
-      void this.eventBridge.emit({
-        type: "session.idle",
-        rawType: "pi.turn_end",
-        properties: { sessionID: id },
-      }).catch((err: unknown) => {
-        this.log.debug("Failed to emit session.idle for turn_end", {
-          id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-
-      // 3b. Emit session.status idle so the dispatch status pipeline
-      // (pi-extension.ts bridge → dispatchManager.handleSessionStatus)
-      // observes the turn-level idle transition too. Additive — the
-      // canonical session.idle emission above is unchanged.
-      void this.eventBridge.emit({
-        type: "session.status",
-        rawType: "pi.turn_end",
-        properties: { sessionID: id, status: "idle" },
-      }).catch((err: unknown) => {
-        this.log.debug("Failed to emit session.status for turn_end", {
-          id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
-    }
+  private _replayTranscriptEvent(rawEvent: unknown, record: ProcessRecord): void {
+    applyRecoveredTranscriptEvent(rawEvent, record, this.log);
   }
 
-    }
+  private _applyReplayTranscriptEvent(
+    rawEvent: unknown,
+    messages: Message[],
+    id: string,
+  ): void {
+    applyPiReplayTranscriptEvent(rawEvent, messages, id, this.log);
+  }
+
+  /**
+   * Complete the session from the JSON event stream (turn_end) — resolves the
+   * pending waiter, stops the idling child, and emits idle/status events once.
+   */
+  private _completeTurn(record: ProcessRecord): void {
+    completePiTurn(record, {
+      log: this.log,
+      ...(this.eventBridge === undefined ? {} : { eventBridge: this.eventBridge }),
+      sigkillGraceMs: this.sigkillGraceMs,
+    });
+  }
+}

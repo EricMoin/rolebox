@@ -160,7 +160,7 @@ describe("runPiChatActivation — user message activation", () => {
     expect(state.userMessagedSessions.has(SID)).toBe(true);
   });
 
-  it("does not double-process a re-emitted user message (dedup by message id)", async () => {
+  it("does not double-process a re-emitted user message (shared fingerprint dedup)", async () => {
     const deps = makeDeps(tmpDir, {
       roleFunctionsMap: new Map([["agent-a", [makeFn("review")]]]),
     });
@@ -185,6 +185,66 @@ describe("runPiChatActivation — user message activation", () => {
     expect(first.processed).toBe(true);
     expect(second.processed).toBe(false);
     expect(pipelineRuns(deps)).toBe(1);
+  });
+
+  it("accepts the real host MessageStartEvent shape (no event id/sessionID, timestamp on message)", async () => {
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("host-fn")]]]),
+    });
+    const result = await runPiChatActivation(
+      {
+        type: "message_start",
+        message: {
+          role: "user",
+          content: [{ type: "text", text: "|host-fn| real host event" }],
+          timestamp: 123456789,
+        },
+      },
+      {
+        ctx: { sessionManager: { getSessionId: () => SID } },
+        state: new HookState(),
+        deps,
+        activeAgent: { get: () => "agent-a" },
+      },
+    );
+    expect(result.processed).toBe(true);
+    expect(functionSessionState.getActive(SID).has("host-fn")).toBe(true);
+  });
+
+  it("dedups a live host user message against the transcript fallback using the same fingerprint", async () => {
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("dedup-fn")]]]),
+    });
+    const text = "|dedup-fn| same host message";
+    const timestamp = 1_765_000_000_000;
+    const ctx = { sessionManager: { getSessionId: () => SID } };
+    deps.__fixture.messages.mockReturnValue([
+      {
+        info: { role: "user", id: "entry-1", time: { created: timestamp } },
+        parts: [{ type: "text", text }],
+      },
+    ]);
+    const dedup = new Map<string, string>();
+    const opts = { ctx, state: new HookState(), deps, activeAgent: { get: () => "agent-a" }, dedup };
+
+    const live = await runPiChatActivation(
+      {
+        type: "message_start",
+        message: { role: "user", content: text, timestamp },
+      },
+      opts,
+    );
+    const fallback = await runPiChatActivation(
+      { type: "session_start", reason: "resume" },
+      opts,
+    );
+
+    expect(live.processed).toBe(true);
+    expect(fallback.processed).toBe(false);
+    expect(pipelineRuns(deps)).toBe(1);
+    const stored = dedup.get(SID);
+    expect(stored).toMatch(/^u:\d+:[0-9a-f]{24}$/);
+    expect(stored).not.toContain(text);
   });
 });
 
@@ -377,6 +437,8 @@ describe("runPiChatActivation — JSONL fallback", () => {
     );
 
     expect(result.processed).toBe(false);
+    expect(deps.__fixture.messages).toHaveBeenCalledWith(SID);
+    expect(pipelineRuns(deps)).toBe(0);
   });
 
   it("does not read the JSONL transcript for ordinary assistant message_start events", async () => {
@@ -437,6 +499,48 @@ describe("runPiChatActivation — JSONL fallback", () => {
 
     expect(result.processed).toBe(false);
     expect(pipelineRuns(deps)).toBe(0);
+  });
+
+  it("restores from session_start with a host restore reason", async () => {
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("restore-fn")]]]),
+    });
+    deps.__fixture.messages.mockReturnValueOnce([
+      {
+        info: { role: "user", id: "entry-u1", time: { created: 1_765_000_000_001 } },
+        parts: [
+          { type: "text", text: "" },
+          { type: "text", text: "|restore-fn| resume me" },
+        ],
+      },
+    ]);
+    const result = await runPiChatActivation(
+      { type: "session_start", reason: "reload" },
+      {
+        ctx: { sessionManager: { getSessionId: () => SID } },
+        state: new HookState(),
+        deps,
+        activeAgent: { get: () => "agent-a" },
+      },
+    );
+    expect(result.processed).toBe(true);
+    // All text parts are joined, matching the live path (P3-3).
+    expect(functionSessionState.getActive(SID).has("restore-fn")).toBe(true);
+  });
+
+  it("does not read the transcript for a fresh session_start (reason new)", async () => {
+    const deps = makeDeps(tmpDir);
+    const result = await runPiChatActivation(
+      { type: "session_start", reason: "new" },
+      {
+        ctx: { sessionManager: { getSessionId: () => SID } },
+        state: new HookState(),
+        deps,
+        activeAgent: { get: () => "agent-a" },
+      },
+    );
+    expect(result.processed).toBe(false);
+    expect(deps.__fixture.messages).not.toHaveBeenCalled();
   });
 });
 
@@ -520,18 +624,22 @@ describe("runPiChatActivation — pipeline-scoped bounded dedup (M-5)", () => {
       { state: new HookState(), deps, activeAgent: { get: () => "agent-a" }, dedup },
     );
     expect(dedup.size).toBe(PI_CHAT_ACTIVATION_DEDUP_LIMIT);
-    expect(dedup.get("new-session")).toBe("new-msg");
+    expect(dedup.get("new-session")).toMatch(/^u:[0-9a-f]{24}$/);
   });
 });
 
 // ── wirePiChatActivation ─────────────────────────────────────────────────────
 
 describe("wirePiChatActivation — Pi wiring", () => {
-  it("subscribes pi.on('message_start') and drives the pipeline for role-user events", async () => {
-    const handlers: Record<string, (event: unknown, ctx: unknown) => void> = {};
+  it("subscribes message_start and session_start, drives the pipeline, and honors host unsubscribe functions", async () => {
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
+    const unsubscribes: Record<string, ReturnType<typeof vi.fn>> = {};
     const pi = {
-      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => void) => {
+      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
         handlers[name] = handler;
+        const unsub = vi.fn();
+        unsubscribes[name] = unsub;
+        return unsub;
       }),
     };
     const deps = makeDeps(tmpDir, {
@@ -546,7 +654,9 @@ describe("wirePiChatActivation — Pi wiring", () => {
     });
 
     expect(pi.on).toHaveBeenCalledWith("message_start", expect.any(Function));
+    expect(pi.on).toHaveBeenCalledWith("session_start", expect.any(Function));
     expect(typeof handlers["message_start"]).toBe("function");
+    expect(typeof handlers["session_start"]).toBe("function");
 
     await handlers["message_start"](
       {
@@ -559,14 +669,34 @@ describe("wirePiChatActivation — Pi wiring", () => {
     );
 
     expect(functionSessionState.getActive(SID).has("wire-fn")).toBe(true);
-    wiring.unsubscribe(); // no-op — must not throw
+
+    wiring.unsubscribe();
+    expect(unsubscribes["message_start"]).toHaveBeenCalledTimes(1);
+    expect(unsubscribes["session_start"]).toHaveBeenCalledTimes(1);
+
+    // Even if a host does not return an unsubscribe function, the handlers are
+    // inert after teardown.
+    await handlers["message_start"](
+      {
+        type: "message_start",
+        sessionID: SID,
+        messageID: "m-after",
+        message: { role: "user", content: "|wire-fn| again" },
+      },
+      {},
+    );
+    expect(pipelineRuns(deps)).toBe(1);
+    // Repeated unsubscribe is a safe no-op.
+    wiring.unsubscribe();
+    expect(unsubscribes["message_start"]).toHaveBeenCalledTimes(1);
   });
 
   it("does not fire the pipeline for assistant message events", async () => {
-    const handlers: Record<string, (event: unknown, ctx: unknown) => void> = {};
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
     const pi = {
-      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => void) => {
+      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
         handlers[name] = handler;
+        return vi.fn();
       }),
     };
     const deps = makeDeps(tmpDir);
@@ -591,36 +721,97 @@ describe("wirePiChatActivation — Pi wiring", () => {
     expect(functionSessionState.getActive(SID).size).toBe(0);
   });
 
-  it("swallows handler errors instead of throwing into the Pi runtime", async () => {
-    const handlers: Record<string, (event: unknown, ctx: unknown) => void> = {};
+  it("swallows handler errors, leaves state clean, and keeps later events retryable", async () => {
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
     const pi = {
-      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => void) => {
+      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
         handlers[name] = handler;
       }),
     };
-    // session.messages rejects AND the event lacks a user role → fallback
-    // error path is logged, never thrown.
-    const deps = makeDeps(tmpDir);
-    deps.__fixture.messages.mockReturnValue(Promise.reject(new Error("disk error")));
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("retry-fn")]]]),
+    });
+    const runHooks = vi.fn()
+      .mockRejectedValueOnce(new Error("custom hook exploded"))
+      .mockResolvedValue(undefined);
+    deps.customHooks = { runHooks } as never;
+    const state = new HookState();
+    const wiring = wirePiChatActivation({
+      pi,
+      state,
+      deps,
+      activeAgent: { get: () => "agent-a" },
+    });
+    const event = {
+      type: "message_start",
+      sessionID: SID,
+      messageID: "m-retry",
+      message: { role: "user", content: "|retry-fn| go" },
+    };
 
-    wirePiChatActivation({ pi, state: new HookState(), deps });
+    try {
+      // The first custom-hook call rejects inside handleChatMessage; the wiring
+      // must swallow it instead of throwing into the Pi runtime or marking state.
+      await expect(handlers["message_start"]!(event, {})).resolves.toBeUndefined();
+      expect(state.userMessagedSessions.has(SID)).toBe(false);
+      expect(functionSessionState.getActive(SID).size).toBe(0);
 
-    await expect(
-      handlers["message_start"](
-        { type: "message_start", sessionID: SID, messageID: "m-x", message: {} },
-        {},
-      ),
-    ).resolves.toBeUndefined();
+      // The failed message was not marked deduped, so a retry processes it.
+      await expect(handlers["message_start"]!(event, {})).resolves.toBeUndefined();
+      expect(state.userMessagedSessions.has(SID)).toBe(true);
+      expect(functionSessionState.getActive(SID).has("retry-fn")).toBe(true);
+    } finally {
+      wiring.unsubscribe();
+    }
   });
 
-  it("degrades gracefully when pi.on is missing", () => {
+  it("falls back to the attached pi.ctx sessionManager when the handler ctx is undefined", async () => {
+    const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void> | void> = {};
+    const pi = {
+      ctx: { sessionManager: { getSessionId: () => SID } },
+      on: vi.fn((name: string, handler: (event: unknown, ctx: unknown) => Promise<void> | void) => {
+        handlers[name] = handler;
+        return vi.fn();
+      }),
+    };
+    const deps = makeDeps(tmpDir, {
+      roleFunctionsMap: new Map([["agent-a", [makeFn("ctx-fallback-fn")]]]),
+    });
+    const wiring = wirePiChatActivation({
+      pi,
+      state: new HookState(),
+      deps,
+      activeAgent: { get: () => "agent-a" },
+    });
+    try {
+      await handlers["message_start"]!(
+        {
+          type: "message_start",
+          message: { role: "user", content: "|ctx-fallback-fn| go" },
+        },
+        undefined,
+      );
+      expect(pipelineRuns(deps)).toBe(1);
+      expect(functionSessionState.getActive(SID).has("ctx-fallback-fn")).toBe(true);
+    } finally {
+      wiring.unsubscribe();
+    }
+  });
+
+  it("returns an inert unsubscribe without registering handlers when pi.on is missing", () => {
     const deps = makeDeps(tmpDir);
     const wiring = wirePiChatActivation({
       pi: {},
       state: new HookState(),
       deps,
     });
-    wiring.unsubscribe();
+
+    expect(typeof wiring.unsubscribe).toBe("function");
+    expect(() => {
+      wiring.unsubscribe();
+      wiring.unsubscribe();
+    }).not.toThrow();
+    expect(deps.__fixture.messages).not.toHaveBeenCalled();
     expect(pipelineRuns(deps)).toBe(0);
   });
 });

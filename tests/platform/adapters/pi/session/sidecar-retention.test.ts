@@ -347,6 +347,11 @@ describe("PiSessionAdapter sidecar fallback", () => {
     expect(session).not.toBeNull();
     expect(session!.id).toBe(id);
     expect(session!.title).toContain("My title prompt");
+    // A sidecar has no native workspace directory: never report the sidecar
+    // storage directory name as one.
+    expect(session!.directory).toBe("");
+    const scoped = await adapter.get(id, "/workspace/reported");
+    expect(scoped?.directory).toBe("/workspace/reported");
   });
 
   it("status() derives idle from a completed sidecar session", async () => {

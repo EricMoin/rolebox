@@ -18,6 +18,7 @@ import type { ILogObj } from "../../../../logger.ts";
 import type { ISessionClient } from "../../../ports/session-client.ts";
 import type { IEventBridge } from "../../../ports/event-bridge.ts";
 import type { PiProcessSessionAdapter } from "./process-session.ts";
+import type { PiExtensionNotificationHost } from "../extension-api.ts";
 import type {
   SessionInfo,
   Message,
@@ -37,13 +38,13 @@ import type {
  */
 export class PiNotificationSessionClient implements ISessionClient {
   private readonly inner: PiProcessSessionAdapter;
-  private readonly pi: any;
+  private readonly pi: PiExtensionNotificationHost;
   private readonly log: Logger<ILogObj>;
   private readonly eventBridge?: IEventBridge;
 
   constructor(
     inner: PiProcessSessionAdapter,
-    pi: any,
+    pi: PiExtensionNotificationHost,
     log: Logger<ILogObj>,
     eventBridge?: IEventBridge,
   ) {
@@ -158,7 +159,7 @@ export class PiNotificationSessionClient implements ISessionClient {
       this.log.warn("Parent notification unavailable — no messaging API", {
         sessionId: id,
       });
-      void this._emitNotificationError(id, "No messaging API available");
+      void this._emitNotificationError(id, "No messaging API available").catch(() => {});
       return null;
     }
 
@@ -176,7 +177,7 @@ export class PiNotificationSessionClient implements ISessionClient {
         sessionId: id,
         error: message,
       });
-      void this._emitNotificationError(id, message);
+      void this._emitNotificationError(id, message).catch(() => {});
       return null;
     }
   }
@@ -236,7 +237,10 @@ export class PiNotificationSessionClient implements ISessionClient {
         type: "session.error",
         rawType: "notification.error",
         properties: {
-          sessionId,
+          // Canonical fields consumed by the hook event loop
+          // (src/hooks/event-handler.ts session.error: sessionID + error).
+          sessionID: sessionId,
+          error: reason,
           reason,
           source: "PiNotificationSessionClient",
         },
@@ -264,8 +268,10 @@ export class PiNotificationSessionClient implements ISessionClient {
    * @param triggerTurn - Whether to trigger an agent turn after delivery
    */
   private _sendMessage(text: string, triggerTurn: boolean): void {
-    if (typeof this.pi.sendMessage === "function") {
-      this.pi.sendMessage(
+    const sendMessage = this.pi.sendMessage;
+    if (typeof sendMessage === "function") {
+      sendMessage.call(
+        this.pi,
         {
           customType: "rolebox-inject",
           content: text,
@@ -284,8 +290,9 @@ export class PiNotificationSessionClient implements ISessionClient {
       "pi.sendMessage unavailable — falling back to pi.sendUserMessage (always triggers turn)",
     );
 
-    if (typeof this.pi.sendUserMessage === "function") {
-      this.pi.sendUserMessage(text);
+    const sendUserMessage = this.pi.sendUserMessage;
+    if (typeof sendUserMessage === "function") {
+      sendUserMessage.call(this.pi, text);
     }
   }
 }

@@ -85,10 +85,10 @@ describe("PiLightweightServiceStack", () => {
       on: () => {},
     };
 
-    const stack = new PiLightweightServiceStack(
-      mockPi,
-      [emptyRole],
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: mockPi,
+      resolvedRoles: [emptyRole],
+    });
 
     const count = await stack.init();
 
@@ -123,7 +123,7 @@ describe("PiLightweightServiceStack", () => {
   it("handles missing pi.registerTool gracefully", async () => {
     // Pi API without registerTool
     const mockPi = {};
-    const stack = new PiLightweightServiceStack(mockPi, [emptyRole]);
+    const stack = new PiLightweightServiceStack({ pi: mockPi, resolvedRoles: [emptyRole] });
 
     // Should not throw — just logs a warning
     const count = await stack.init();

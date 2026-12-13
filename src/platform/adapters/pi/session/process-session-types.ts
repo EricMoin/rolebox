@@ -29,14 +29,31 @@ export interface PiProcessAgentConfig {
 export interface ProcessRecord {
   /** Session ID — mirrored onto the record so event handlers can emit. */
   id: string;
-  /** The spawned child process, or null before/after spawn. */
+  /**
+   * Monotonic generation of the current child run. Incremented synchronously
+   * when a new spawn begins; async handlers/finalizers from an older run must
+   * verify both this id and their captured ChildProcess before touching the
+   * record.
+   */
+  runId: number;
+  /**
+   * The spawned child process, or null before the first spawn / after a
+   * failed spawn or continuation reset. Finalization leaves the reference so
+   * stale events stay attributable by `runId` + process identity; liveness is
+   * `proc !== null && exitCode === null && exited !== true`.
+   */
   proc: ChildProcess | null;
   /** Messages accumulated from parsed JSON events. */
   messages: Message[];
-  /** Exit code from the completed process, or null if still running. */
+  /**
+   * Exit code from the completed process. Null while running, and also when
+   * the process ended without an exit code (e.g. killed by a signal); consult
+   * `exited` rather than `exitCode === null` to test whether the run finished.
+   */
   exitCode: number | null;
+  /** True once the terminal exit/error path has finalized the run. Omitted on recovered records. */
   exited?: boolean;
-  /** Aggregated stderr output from the child process. */
+  /** Bounded stderr output from the child process. */
   stderr: string;
   /** Agent configuration used for the spawn CLI arguments. */
   agentConfig: PiProcessAgentConfig;
@@ -61,6 +78,13 @@ export interface ProcessRecord {
   lastActivityEmittedAt: number;
   /** Sidecar file path for appending JSON events (null if not available). */
   sidecarPath: string | null;
+  /**
+   * True when the caller requested cancellation for the current run. The
+   * process runner classifies any resulting exit as an abort failure rather
+   * than a successful completion. Kept optional so recovered records retain
+   * their persisted shape.
+   */
+  abortRequested?: boolean;
 }
 
 /**
@@ -158,12 +182,25 @@ export interface PiJsonEvent {
 }
 
 /**
+ * Runtime guard for one parsed stdout/sidecar JSON value: a plain object with
+ * a non-empty string `type`. Keeps `JSON.parse` results from being trusted as
+ * {@link PiJsonEvent} through an unchecked assertion.
+ */
+export function isPiJsonEvent(value: unknown): value is PiJsonEvent {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const type = (value as { type?: unknown }).type;
+  return typeof type === "string" && type.length > 0;
+}
+
+/**
  * Default agent configuration used when no agent config is provided
  * for a session. Uses a reasonable default model and empty tools.
  */
-export const DEFAULT_AGENT_CONFIG: PiProcessAgentConfig = {
+export const DEFAULT_AGENT_CONFIG: Readonly<PiProcessAgentConfig> = Object.freeze({
   model: "default",
-  tools: [],
+  tools: Object.freeze([]) as unknown as string[],
   systemPrompt: "",
-};
+});
 

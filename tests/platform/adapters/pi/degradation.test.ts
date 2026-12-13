@@ -2,18 +2,18 @@
  * Pi degradation tests — DispatchService and LoopService graceful degradation.
  *
  * Verifies that when platform capabilities indicate Pi (hasSessionCreate=false):
- *   - DispatchService.init() does not throw, marks itself degraded
+ *   - DispatchService.init() resolves and marks itself degraded
  *   - DispatchService provides stub tools with clear "not available" messages
- *   - LoopService.init() skips gracefully when dispatch is degraded
- *   - Stub dispatch tool returns the correct message when invoked
- *   - Full opencode capabilities work normally (no degradation)
- *   - Pi extension integration logs show degradation messages
+ *   - LoopService.init() resolves and marks itself degraded
+ *   - Stub dispatch tools return the platform-specific "not available" message
+ *   - Healthy capabilities (including an injected session client) do not degrade
+ *   - Degraded service disposal is idempotent and leaves no shared caches
  *
  * @module
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DispatchService } from "../../../../src/core/services/dispatch-service.ts";
@@ -22,6 +22,7 @@ import { EventBus } from "../../../../src/core/event-bus.ts";
 import { minimalCapabilities, opencodeCapabilities, piCapabilities, sessionCreateUnavailableMessage } from "../../../../src/platform/capabilities.ts";
 import type { PluginCoreLike } from "../../../../src/core/service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../../../../src/core/service-names.ts";
+import { hookState } from "../../../../src/hooks/state.ts";
 import type { CanonicalToolContext } from "../../../../src/platform/types.ts";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -75,7 +76,7 @@ function createServiceCtx(
   resolvedRoles?: any[],
 ) {
   const bus = new EventBus();
-  const dir = process.cwd();
+  const dir = tempDir;
   return {
     client: undefined as any,
     session: undefined as any,
@@ -90,37 +91,42 @@ function createServiceCtx(
 }
 
 /** Minimal host context for invoking a degraded stub tool. */
-const stubToolContext: CanonicalToolContext = {
-  sessionID: "test",
-  messageID: "",
-  agent: "test",
-  directory: process.cwd(),
-  worktree: process.cwd(),
-  abort: new AbortController().signal,
-  metadata: () => {},
-  ask: async () => {},
-};
+function stubToolContext(): CanonicalToolContext {
+  return {
+    sessionID: "test",
+    messageID: "",
+    agent: "test",
+    directory: tempDir,
+    worktree: tempDir,
+    abort: new AbortController().signal,
+    metadata: () => {},
+    ask: async () => {},
+  };
+}
+
+let tempDir: string;
+
+beforeEach(() => {
+  tempDir = mkdtempSync(join(tmpdir(), "pi-degradation-"));
+});
+
+afterEach(() => {
+  hookState.managerMap.delete(tempDir);
+  hookState.loopManagerMap.delete(tempDir);
+  hookState.loopStoreMap.delete(tempDir);
+  rmSync(tempDir, { recursive: true, force: true });
+});
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("DispatchService — Pi graceful degradation", () => {
-  it("init() with piCapabilities() does not throw", async () => {
+  it("init() with piCapabilities() resolves and marks itself degraded", async () => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
     const ctx = createServiceCtx(core, piCapabilities());
 
-    // Should not throw despite Pi's missing session create support
     await expect(svc.init(ctx)).resolves.toBeUndefined();
-  });
-
-  it("init() with piCapabilities() marks itself degraded", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
 
     expect(svc.isDegraded()).toBe(true);
     expect(svc.health().status).toBe("degraded");
@@ -150,7 +156,13 @@ describe("DispatchService — Pi graceful degradation", () => {
     expect(() => svc.getDispatchManager()).toThrow("permanently degraded");
   });
 
-  it("getTools() returns stub dispatch tools when degraded", async () => {
+  it.each([
+    "dispatch",
+    "dispatch_output",
+    "dispatch_cancel",
+    "dispatch_metrics",
+    "dispatch_status",
+  ] as const)("stub %s tool returns the not-available message", async (toolName) => {
     const { core, serviceMap } = createMiniCore();
     const svc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, svc);
@@ -159,88 +171,12 @@ describe("DispatchService — Pi graceful degradation", () => {
     await svc.init(ctx);
     const tools = svc.getTools();
 
-    // Should have stub dispatch tools
-    expect(tools.dispatch).toBeDefined();
-    expect(tools.dispatch_output).toBeDefined();
-    expect(tools.dispatch_cancel).toBeDefined();
-    expect(tools.dispatch_metrics).toBeDefined();
-    expect(tools.dispatch_status).toBeDefined();
-  });
-
-  it("stub dispatch tool returns clear not-available message", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    const tools = svc.getTools();
-
-    const result = await tools.dispatch.execute({}, stubToolContext);
+    const tool = tools[toolName];
+    expect(tool).toBeDefined();
+    const result = await tool!.execute({}, stubToolContext());
     expect(result).toBe(sessionCreateUnavailableMessage("pi"));
   });
 
-  it("stub dispatch_output tool returns same message", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    const tools = svc.getTools();
-
-    const result = await tools.dispatch_output.execute({}, stubToolContext);
-    expect(result).toBe(sessionCreateUnavailableMessage("pi"));
-  });
-
-  it("stub dispatch_cancel tool returns same message", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    const tools = svc.getTools();
-
-    const result = await tools.dispatch_cancel.execute({}, stubToolContext);
-    expect(result).toBe(sessionCreateUnavailableMessage("pi"));
-  });
-
-  it("stub dispatch_metrics tool returns same message", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    const tools = svc.getTools();
-
-    const result = await tools.dispatch_metrics.execute({}, stubToolContext);
-    expect(result).toBe(sessionCreateUnavailableMessage("pi"));
-  });
-
-  it("stub dispatch_status tool returns same message", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    const tools = svc.getTools();
-
-    const result = await tools.dispatch_status.execute({}, stubToolContext);
-    expect(result).toBe(sessionCreateUnavailableMessage("pi"));
-  });
-
-  it("dispose() is safe when degraded (no-op)", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const svc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, svc);
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await svc.init(ctx);
-    await expect(svc.dispose()).resolves.toBeUndefined();
-  });
 });
 
 describe("DispatchService — normal capabilities (no degradation)", () => {
@@ -254,8 +190,12 @@ describe("DispatchService — normal capabilities (no degradation)", () => {
 
     // With a valid session client and full capabilities, init should succeed
     // and the service should NOT be degraded.
-    await svc.init(ctx);
-    expect(svc.isDegraded()).toBe(false);
+    try {
+      await svc.init(ctx);
+      expect(svc.isDegraded()).toBe(false);
+    } finally {
+      await svc.dispose();
+    }
   });
 
   it("init() with minimal capabilities but an injected session client does not degrade", async () => {
@@ -269,13 +209,17 @@ describe("DispatchService — normal capabilities (no degradation)", () => {
     const ctx = createServiceCtx(core, minimalCapabilities("test-host"));
     ctx.session = createMockSessionClient() as any;
 
-    await svc.init(ctx);
-    expect(svc.isDegraded()).toBe(false);
+    try {
+      await svc.init(ctx);
+      expect(svc.isDegraded()).toBe(false);
+    } finally {
+      await svc.dispose();
+    }
   });
 });
 
 describe("LoopService — Pi graceful degradation", () => {
-  it("init() skips gracefully when DispatchService is degraded", async () => {
+  it("init() resolves and marks itself degraded when dispatch is degraded", async () => {
     const { core, serviceMap } = createMiniCore();
     const dispatchSvc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
@@ -284,24 +228,8 @@ describe("LoopService — Pi graceful degradation", () => {
 
     const ctx = createServiceCtx(core, piCapabilities());
 
-    // Init dispatch (degrades)
     await dispatchSvc.init(ctx);
-
-    // Init loop (should skip gracefully)
     await expect(loopSvc.init(ctx)).resolves.toBeUndefined();
-  });
-
-  it("marks itself degraded when dispatch is degraded", async () => {
-    const { core, serviceMap } = createMiniCore();
-    const dispatchSvc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
-    const loopSvc = new LoopService();
-    serviceMap.set(SERVICE_NAMES.loop, loopSvc);
-
-    const ctx = createServiceCtx(core, piCapabilities());
-
-    await dispatchSvc.init(ctx);
-    await loopSvc.init(ctx);
 
     expect(loopSvc.isDegraded()).toBe(true);
     expect(loopSvc.health().status).toBe("degraded");
@@ -353,33 +281,34 @@ describe("LoopService — Pi graceful degradation", () => {
     expect(() => loopSvc.getLoopStore()).toThrow("degraded");
   });
 
-  it("dispose() is safe when degraded", async () => {
+});
+
+describe("Pi degraded services — disposal", () => {
+  it("disposes idempotently and leaves no shared service caches behind", async () => {
     const { core, serviceMap } = createMiniCore();
     const dispatchSvc = new DispatchService();
     serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
     const loopSvc = new LoopService();
     serviceMap.set(SERVICE_NAMES.loop, loopSvc);
-
     const ctx = createServiceCtx(core, piCapabilities());
 
     await dispatchSvc.init(ctx);
     await loopSvc.init(ctx);
+    await dispatchSvc.dispose();
+    await loopSvc.dispose();
 
+    expect(dispatchSvc.isDegraded()).toBe(false);
+    expect(dispatchSvc.health()).toEqual({
+      status: "unhealthy",
+      detail: "DispatchManager not initialized",
+    });
+    expect(dispatchSvc.getTools()).toEqual({});
+    expect(hookState.managerMap.has(ctx.rawDirectory)).toBe(false);
+    expect(hookState.loopManagerMap.has(ctx.rawDirectory)).toBe(false);
+    expect(hookState.loopStoreMap.has(ctx.rawDirectory)).toBe(false);
+
+    await expect(dispatchSvc.dispose()).resolves.toBeUndefined();
     await expect(loopSvc.dispose()).resolves.toBeUndefined();
-  });
-
-  it("stub tools are not registered when dispatch is not degraded", async () => {
-    // Can't fully test without a real client, but we can verify that
-    // LoopService has no stub tool registration mechanism through its public API.
-    const { core, serviceMap } = createMiniCore();
-    const dispatchSvc = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, dispatchSvc);
-    const loopSvc = new LoopService();
-    serviceMap.set(SERVICE_NAMES.loop, loopSvc);
-
-    // Without Pi capabilities, both services should NOT degrade
-    // (but will fail on client access)
-    expect(loopSvc).toBeDefined();
   });
 });
 
@@ -404,12 +333,11 @@ describe("PiLightweightServiceStack — integration", () => {
       },
     };
 
-    const stack = new PiLightweightServiceStack(
-      piMock,
-      [],
-      undefined,
-      dispatchStubTools,
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: piMock,
+      resolvedRoles: [],
+      dispatchTools: dispatchStubTools,
+    });
 
     const count = await stack.init();
     expect(count).toBeGreaterThan(0);
@@ -425,8 +353,8 @@ describe("PiLightweightServiceStack — integration", () => {
   });
 });
 
-describe("Pi extension log messages — degradation verification", () => {
-  it("can create and init both services without errors (integration test)", async () => {
+describe("Pi degraded services — pairing", () => {
+  it("initializes both degraded services and exposes five unavailable dispatch stubs", async () => {
     // This tests the full flow used in pi-extension.ts
     const { core, serviceMap } = createMiniCore();
     const capabilities = piCapabilities();
@@ -454,30 +382,5 @@ describe("Pi extension log messages — degradation verification", () => {
       const result = await (tool as any).execute();
       expect(result).toContain("not available");
     }
-  });
-
-  it("Pi service stack correctly integrates service stub tools", async () => {
-    // Full integration: services degrade → stubs flow into PiLightweightServiceStack
-    const { PiLightweightServiceStack } = await import("../../../../src/platform/adapters/pi/service-stack.ts");
-
-    const { core, serviceMap } = createMiniCore();
-    const capabilities = piCapabilities();
-
-    const dispatchService = new DispatchService();
-    serviceMap.set(SERVICE_NAMES.dispatch, dispatchService);
-    const loopService = new LoopService();
-    serviceMap.set(SERVICE_NAMES.loop, loopService);
-
-    const ctx = createServiceCtx(core, capabilities);
-    await dispatchService.init(ctx);
-    await loopService.init(ctx);
-
-    // Collect stub tools from degraded services
-    const dispatchStubTools = dispatchService.getTools();
-
-    // Register via PiLightweightServiceStack
-    const piMock: any = { registerTool: () => {} };
-    const stack = new PiLightweightServiceStack(piMock, [], undefined, dispatchStubTools);
-    await expect(stack.init()).resolves.toBeGreaterThan(0);
   });
 });

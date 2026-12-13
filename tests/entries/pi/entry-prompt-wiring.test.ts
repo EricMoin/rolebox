@@ -10,11 +10,13 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import initExtension from "../../../src/entries/pi.ts";
+import { roleFunctionsMap } from "../../../src/resolver/registry.ts";
 import { PiEventBridge } from "../../../src/platform/adapters/pi/hooks/event-bridge.ts";
 import { PiProcessSessionAdapter } from "../../../src/platform/adapters/pi/session/process-session.ts";
+import { encodePiWorkspaceDirName } from "../../../src/platform/adapters/pi/session/native-session.ts";
 import type { PiWorkerToolConfig } from "../../../src/platform/adapters/pi/tools/worker-tools.ts";
 
 const repoRoot = join(import.meta.dirname, "../../..");
@@ -73,6 +75,11 @@ describe("Pi entry session-adapter wiring", () => {
       const mock = createMockPi(sessionsDir);
       await initExtension(mock.pi);
 
+      // Pi writes resolved functions into the shared resolver-registry map
+      // (live binding), so leaf tools like the signal tool see the same map.
+      expect(roleFunctionsMap.has("engineer")).toBe(true);
+      expect(roleFunctionsMap.get("engineer")?.map(fn => fn.name)).toContain("plan");
+
       // Entry executes the adapter wiring with the real PiEventBridge and
       // recovers orphaned sessions before any worker is spawned.
       expect(setEventBridgeSpy).toHaveBeenCalledTimes(1);
@@ -109,6 +116,7 @@ describe("Pi entry session-adapter wiring", () => {
         await handler({}, {});
       }
     } finally {
+      roleFunctionsMap.delete("engineer");
       setEventBridgeSpy.mockRestore();
       recoverSpy.mockRestore();
       setConfigSpy.mockRestore();
@@ -125,15 +133,30 @@ describe("Pi entry session-adapter wiring", () => {
   it("forwards the sessionDir constructor argument to the filesystem-backed session delegate", async () => {
     const sessionDir = mkdtempSync(join(tmpdir(), "rolebox-pi-adapter-dir-"));
     try {
-      const encodedWorkspace = ";Users;Example;project";
-      const wsDir = join(sessionDir, encodedWorkspace);
+      // Current Pi hosts (1.9.x) store v3 header + typed entries under the
+      // encoded workspace directory with a timestamp-prefixed file name.
+      const workspace = resolve("/workspace/wiring-project");
+      const wsDir = join(sessionDir, encodePiWorkspaceDirName(workspace));
       mkdirSync(wsDir, { recursive: true });
+      const lines = [
+        {
+          type: "session",
+          version: 3,
+          id: "wiring-session",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          cwd: workspace,
+        },
+        {
+          type: "message",
+          id: "entry-1",
+          parentId: null,
+          timestamp: "2026-01-01T00:00:01.000Z",
+          message: { role: "user", content: "hi", timestamp: 10 },
+        },
+      ];
       writeFileSync(
-        join(wsDir, "wiring-session.jsonl"),
-        JSON.stringify({
-          info: { id: "m1", sessionID: "wiring-session", role: "user", time: { created: 10 } },
-          parts: [{ id: "p1", sessionID: "wiring-session", messageID: "m1", type: "text", text: "hi" }],
-        }) + "\n",
+        join(wsDir, "2026-01-01T00-00-00-000Z_wiring-session.jsonl"),
+        lines.map((line) => JSON.stringify(line)).join("\n") + "\n",
         "utf-8",
       );
       const adapter = new PiProcessSessionAdapter(undefined, sessionDir);

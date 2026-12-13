@@ -77,10 +77,12 @@ export interface ToolInterceptorHooks {
 }
 
 /**
- * The browse policy the Pi entry wires into the interceptor — the same shape as
- * {@link ToolInterceptorComputerUse}, with the same call-time role lookup.
+ * Shared shape of a tool-family policy the Pi entry wires into the
+ * interceptor (computer-use and browse-use). Pi carries the acting role in its
+ * own active-agent ref rather than in the tool context, so the entry supplies
+ * the call-time lookup instead of the interceptor reaching into the platform.
  */
-export interface ToolInterceptorBrowseUse {
+export interface ToolInterceptorFamilyPolicy {
   /** The resolved global gate; `false` makes the seam inert. */
   enabled: boolean;
   /** The role id acting in a session, or `null` for the base agent. */
@@ -89,21 +91,11 @@ export interface ToolInterceptorBrowseUse {
   roles(): readonly ResolvedRole[];
 }
 
-/**
- * The computer-use policy the Pi entry wires into the interceptor.
- *
- * Pi carries the acting role in its own active-agent ref rather than in the
- * tool context, so the entry supplies the lookup instead of the interceptor
- * reaching into the platform.
- */
-export interface ToolInterceptorComputerUse {
-  /** The resolved global gate; `false` makes the seam inert. */
-  enabled: boolean;
-  /** The role id acting in a session, or `null` for the base agent. */
-  activeRoleFor(sessionID: string): string | null;
-  /** The CURRENT resolved roles (read at call time so a role reload is seen). */
-  roles(): readonly ResolvedRole[];
-}
+/** Browse-use policy seam (see {@link ToolInterceptorFamilyPolicy}). */
+export type ToolInterceptorBrowseUse = ToolInterceptorFamilyPolicy;
+
+/** Computer-use policy seam (see {@link ToolInterceptorFamilyPolicy}). */
+export type ToolInterceptorComputerUse = ToolInterceptorFamilyPolicy;
 
 /** Outcome of running the tool-before pipeline against a Pi invocation.
  * `ok: false` carries the human-readable error to return to the model. */
@@ -167,33 +159,58 @@ export async function interceptToolBefore(
   context: CanonicalToolContext,
   hooks?: ToolInterceptorHooks,
 ): Promise<ToolBeforeOutcome> {
-  // Family policies first: a denial must not depend on the tool being in the
-  // schema registry (an unregistered name returns early below).
-  const browseUse = hooks?.browseUse;
-  if (browseUse?.enabled === true && isBrowseToolName(tool)) {
-    const decision = decideBrowseToolGrant({
-      toolName: tool,
-      roleId: browseUse.activeRoleFor(context.sessionID),
-      roles: browseUse.roles(),
-    });
-    if (!decision.granted) {
-      return denyBrowseTool(decision.reason, context.sessionID, tool, hooks?.state);
+  const injectCorrection = (message: string): void => {
+    if (!hooks?.state) return;
+    try {
+      appendCorrection(hooks.state.pendingCorrections, context.sessionID, message);
+    } catch (error) {
+      log.debug("Failed to append tool correction", {
+        tool,
+        sessionID: context.sessionID,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-  }
-  const computerUse = hooks?.computerUse;
-  if (computerUse?.enabled === true && isComputerToolName(tool)) {
-    const decision = decideComputerToolGrant({
-      toolName: tool,
-      roleId: computerUse.activeRoleFor(context.sessionID),
-      roles: computerUse.roles(),
-    });
-    if (!decision.granted) {
-      return denyComputerTool(decision.reason, context.sessionID, tool, hooks?.state);
-    }
-  }
+  };
 
-  const output = { args: params };
   try {
+    // Family policies first: a denial must not depend on the tool being in the
+    // schema registry (an unregistered name returns early below).
+    const browseUse = hooks?.browseUse;
+    if (browseUse?.enabled === true && isBrowseToolName(tool)) {
+      const decision = decideBrowseToolGrant({
+        toolName: tool,
+        roleId: browseUse.activeRoleFor(context.sessionID),
+        roles: browseUse.roles(),
+      });
+      if (!decision.granted) {
+        log.warn("browse use denied", {
+          tool,
+          sessionID: context.sessionID,
+          reason: decision.reason,
+        });
+        injectCorrection(decision.reason);
+        return err(decision.reason);
+      }
+    }
+    const computerUse = hooks?.computerUse;
+    if (computerUse?.enabled === true && isComputerToolName(tool)) {
+      const decision = decideComputerToolGrant({
+        toolName: tool,
+        roleId: computerUse.activeRoleFor(context.sessionID),
+        roles: computerUse.roles(),
+      });
+      if (!decision.granted) {
+        log.warn("computer use denied", {
+          tool,
+          sessionID: context.sessionID,
+          reason: decision.reason,
+        });
+        injectCorrection(decision.reason);
+        return err(decision.reason);
+      }
+    }
+
+    const output = { args: params };
     await handleToolBefore(
       { tool, sessionID: context.sessionID, callID },
       output,
@@ -205,9 +222,7 @@ export async function interceptToolBefore(
     const error = caught instanceof Error ? caught.message : String(caught);
     // Correction injection: surface the rejection in the next system
     // transform, not only as a tool result.
-    if (hooks?.state) {
-      appendCorrection(hooks.state.pendingCorrections, context.sessionID, error);
-    }
+    injectCorrection(error);
     return err(error);
   }
 }

@@ -1,10 +1,7 @@
 import { existsSync } from "node:fs";
-import { rmdir, unlink } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import type { Message } from "../../../types.ts";
-import { hasInFlightToolPart } from "./session.ts";
-
-const CONTINUATION_SEPARATOR =
-  "\n\n— Previous messages reproduced above for context —\n\n";
+import { hasInFlightToolPart } from "./session-transcript.ts";
 
 // ── Spawn argument builder ─────────────────────────────────────────────────
 
@@ -12,16 +9,18 @@ const CONTINUATION_SEPARATOR =
  * Build the CLI argument array for a spawned Pi child process.
  *
  * Ordering contract (locked by tests/platform/adapters/pi/session/process-session-json.test.ts):
- *   --mode json -p --no-session --model <model>
+ *   --mode json -p [--no-session | --session <sessionFile>] --model <model>
  *   --tools <comma-joined>          — only when tools.length > 0
  *   --append-system-prompt <path>   — only when the file exists
  *   [extra args]                    — only when provided
  *   Task: <promptText>              — final positional
  *
- * Pure with respect to the caller: no side effects, no `this`. The
- * sysPromptPath existence check mirrors the former inline builder so
- * callers that always write the file first keep identical behavior, and
- * non-agent configs (empty tools) spawn exactly as before.
+ * When `sessionFile` is provided the host opens that persisted session and
+ * loads its history; omitting it keeps the legacy `--no-session` invocation.
+ *
+ * Does not mutate caller inputs and has no `this`: the only filesystem
+ * interaction is the `existsSync` probe on `sysPromptPath` (callers write
+ * that file first). Non-agent configs (empty tools) spawn without `--tools`.
  */
 export function buildSpawnArgs(
   model: string,
@@ -57,43 +56,6 @@ export function buildSpawnArgs(
 }
 
 /**
- * Serialize accumulated messages into a text block for inclusion as context in
- * a continuation prompt.
- */
-export function serializeMessagesForContext(messages: Message[]): string {
-  const lines: string[] = [];
-  for (const msg of messages) {
-    const role = msg.info?.role ?? "unknown";
-    lines.push(`[${role}]`);
-
-    for (const part of msg.parts ?? []) {
-      if (part.type === "text" && "text" in part) {
-        lines.push((part as { text: string }).text);
-      } else if (part.type === "reasoning" && "text" in part) {
-        lines.push(`[reasoning]: ${(part as { text: string }).text}`);
-      } else if (part.type === "tool" && "tool" in part) {
-        const toolPart = part as { tool: string; state?: { output?: string } };
-        lines.push(`[tool: ${toolPart.tool}]`);
-        const output = toolPart.state?.output;
-        if (output) {
-          lines.push(output);
-        }
-      }
-    }
-
-    lines.push("");
-  }
-
-  return lines.join("\n");
-}
-
-/** Build the context-inclusive prompt a reopened session receives. */
-export function buildContinuationPrompt(messages: Message[], newPrompt: string): string {
-  if (messages.length === 0) return newPrompt;
-  return `${serializeMessagesForContext(messages)}${CONTINUATION_SEPARATOR}${newPrompt}`;
-}
-
-/**
  * Build a flat prompt text from the parts array.
  * Concatenates text parts with newline separators.
  */
@@ -119,12 +81,11 @@ export function isFinalTurn(messages: Message[]): boolean {
   if (last.parts.some((p) => p.type === "tool")) return false;
   const finish = last.info?.finish;
   if (typeof finish === "string" && /tool/i.test(finish)) return false;
-  return last.parts.some(
-    (p) =>
-      p.type === "text" &&
-      "text" in p &&
-      (p as { text: string }).text.trim().length > 0,
-  );
+  return last.parts.some((p) => {
+    if (p.type !== "text") return false;
+    const text = (p as { text?: unknown }).text;
+    return typeof text === "string" && text.trim().length > 0;
+  });
 }
 
 /** Extract the last assistant text part from accumulated messages. */
@@ -135,9 +96,9 @@ export function extractLastAssistantText(messages: Message[]): string {
 
     for (let j = msg.parts.length - 1; j >= 0; j--) {
       const part = msg.parts[j];
-      if (part.type === "text" && "text" in part) {
-        return (part as { text: string }).text;
-      }
+      if (part.type !== "text") continue;
+      const text = (part as { text?: unknown }).text;
+      if (typeof text === "string") return text;
     }
   }
   return "";
@@ -152,17 +113,16 @@ export function resolvePiBinary(): string {
   return "pi";
 }
 
-/** Best-effort removal of the temporary prompt directory. */
-export async function cleanupTempDir(tmpDir: string, sysPromptPath: string): Promise<void> {
+/**
+ * Best-effort removal of the temporary prompt directory (including the system
+ * prompt file it holds). Recursive so a stray artifact can never make the
+ * directory undeletable; never throws.
+ */
+export async function cleanupTempDir(tmpDir: string): Promise<void> {
   try {
-    await unlink(sysPromptPath);
+    await rm(tmpDir, { recursive: true, force: true });
   } catch {
-    // Temp file may have already been cleaned up.
-  }
-  try {
-    await rmdir(tmpDir);
-  } catch {
-    // Temp dir may already be removed or have other contents.
+    // Temp dir may already be removed.
   }
 }
 

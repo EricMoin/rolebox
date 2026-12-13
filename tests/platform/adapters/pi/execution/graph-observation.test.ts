@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +43,18 @@ it("does not trust an incomplete or corrupt transcript", () => {
   expect(f.read().kind).toBe("unknown");
 });
 
+it("narrows non-object JSON lines and malformed agent_end payloads safely", () => {
+  const f = fixture();
+  f.append(ended("stop"));
+  appendFileSync(f.file, 'null\n[1,2]\n"text"\n7\n');
+  expect(f.read()).toEqual({ kind: "completed" });
+
+  f.append({ type: "agent_end", messages: [null, 42, "assistant"] });
+  expect(f.read().kind).toBe("unknown");
+  f.append({ type: "agent_end", messages: [{ role: "assistant", stopReason: 7 }] });
+  expect(f.read().kind).toBe("unknown");
+});
+
 it("keeps observing a launched worker when the task announcement precedes its native terminal fact", async () => {
   const { PiOutcomeDelivery } = await import("../../../../../src/platform/adapters/pi/execution/outcome-dispatch.ts");
   let observation: import("../../../../../src/graph/host/outcome-host.ts").HostExecutionObservation = { kind: "running" };
@@ -58,18 +70,23 @@ it("keeps observing a launched worker when the task announcement precedes its na
     },
     onStartFailed() {}, onSettled: result => { settlements.push(result.kind); },
   });
+  vi.useFakeTimers();
   try {
     delivery.deliver({ graphId: "late-end", planRevision: "revision", nodeId: "work", attemptId: "work#1",
       agent: "worker", outcomes: [{ id: "done", acceptance: [] }],
       prompt: "Work", credential: "fixture-credential" },
       { graphId: "late-end", effectId: "dispatch:work#1", attemptId: "work#1" }, { sessionId: "parent" });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await vi.advanceTimersByTimeAsync(0);
     announce!("task", "error");
     expect(settlements).toEqual([]);
     observation = { kind: "failed", reason: "native process exited" };
-    await new Promise(resolve => setTimeout(resolve, 350));
+    await vi.advanceTimersByTimeAsync(250);
     expect(settlements).toEqual(["failed"]);
+    expect(vi.getTimerCount()).toBe(0);
     announce!("task", "error");
     expect(settlements).toEqual(["failed"]);
-  } finally { delivery.close(); }
+  } finally {
+    delivery.close();
+    vi.useRealTimers();
+  }
 });

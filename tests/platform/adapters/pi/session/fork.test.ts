@@ -1,160 +1,153 @@
 /**
  * PiSessionAdapter fork() tests — filesystem-backed session forking.
  *
- * Verifies that fork() copies a session's JSONL file to a new id in the
- * same workspace directory, optionally truncating at a given messageID,
- * and returns null only when the source session file does not exist.
+ * Verifies that fork() writes a real host v3 session file with the host's
+ * timestamp-prefixed file name in the same encoded workspace directory,
+ * optionally truncating at a given message entry id, and returns null only
+ * when the source session cannot be found.
  *
  * @module
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, beforeAll } from "vitest";
 import {
   mkdtempSync,
-  rmSync,
-  mkdirSync,
-  writeFileSync,
-  existsSync,
+  readFileSync,
   readdirSync,
+  rmSync,
 } from "node:fs";
-import { join, basename, extname } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import type { SessionManager as HostSessionManager } from "@earendil-works/pi-coding-agent";
 import { PiSessionAdapter } from "../../../../../src/platform/adapters/pi/session/session.ts";
+import { encodePiWorkspaceDirName, parsePiSessionFilename } from "../../../../../src/platform/adapters/pi/session/native-session.ts";
+import type { Message } from "../../../../../src/session/types.ts";
 
-// ── Helpers ─────────────────────────────────────────────────────────────────
+type HostAppendMessage = Parameters<HostSessionManager["appendMessage"]>[0];
 
-/**
- * Create a temporary fixture directory with the given workspace path encoding.
- * Returns the temp root path.
- */
-function createFixtureDir(): string {
-  return mkdtempSync(join(tmpdir(), "pi-fork-test-"));
+let SessionManager: typeof import("@earendil-works/pi-coding-agent").SessionManager;
+beforeAll(async () => {
+  ({ SessionManager } = await import("@earendil-works/pi-coding-agent"));
+});
+
+function userMessage(content: string, timestamp: number): HostAppendMessage {
+  return { role: "user", content, timestamp } as unknown as HostAppendMessage;
 }
 
-/**
- * Build a workspace directory name matching Pi's path encoding.
- * Pi replaces "/" with ";" and prepends ";".
- */
-function encodeWorkspacePath(absPath: string): string {
-  const normalized = absPath.replace(/^\/+/, "");
-  return ";" + normalized.split("/").join(";");
-}
-
-/**
- * Create a minimal message JSON for a user message in a session.
- */
-function userMessage(
-  sessionID: string,
-  messageID: string,
-  text: string,
-  timestamp?: number,
-): object {
-  return {
-    info: {
-      id: messageID,
-      sessionID,
-      role: "user",
-      time: { created: timestamp ?? Date.now() },
-    },
-    parts: [
-      {
-        id: `${messageID}-p1`,
-        sessionID,
-        messageID,
-        type: "text",
-        text,
-      },
-    ],
-  };
-}
-
-/**
- * Create a minimal message JSON for an assistant message.
- */
 function assistantMessage(
-  sessionID: string,
-  messageID: string,
   text: string,
-  timestamp?: number,
-  modelID?: string,
-): object {
+  timestamp: number,
+  model = "claude-3",
+): HostAppendMessage {
   return {
-    info: {
-      id: messageID,
-      sessionID,
-      role: "assistant",
-      time: { created: timestamp ?? Date.now(), completed: (timestamp ?? Date.now()) + 1000 },
-      modelID: modelID ?? "test-model",
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: "test-api",
+    provider: "test-provider",
+    model,
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
-    parts: [
-      {
-        id: `${messageID}-p1`,
-        sessionID,
-        messageID,
-        type: "text",
-        text,
-      },
-    ],
-  };
+    stopReason: "stop",
+    timestamp,
+    durationMs: 1000,
+  } as unknown as HostAppendMessage;
 }
 
-/**
- * Create a JSONL file with the given message objects (one per line).
- */
-function writeJsonlFile(filePath: string, messages: object[]): void {
-  const lines = messages.map((m) => JSON.stringify(m)).join("\n");
-  writeFileSync(filePath, lines + "\n", "utf-8");
+function normalizeSessionScope(messages: Message[]): unknown {
+  return messages.map((message) => ({
+    info: { ...message.info, sessionID: "session" },
+    parts: message.parts.map((part) => ({
+      ...part,
+      sessionID: "session",
+    })),
+  }));
 }
-
-// ── Fixtures ────────────────────────────────────────────────────────────────
 
 const SESSION_ID = "session-fork-source";
+const TEST_WORKSPACE = resolve("/Users/test/project");
 const MESSAGES = [
-  userMessage(SESSION_ID, "msg-1", "Implement the login feature", 1700000000000),
-  assistantMessage(SESSION_ID, "msg-2", "I'll add a login form component", 1700000010000, "claude-3"),
-  userMessage(SESSION_ID, "msg-3", "Looks good, ship it", 1700000020000),
+  userMessage("Implement the login feature", 1700000000000),
+  assistantMessage("I'll add a login form component", 1700000010000),
+  userMessage("Looks good, ship it", 1700000020000),
 ];
 
 describe("PiSessionAdapter — fork()", () => {
   let tmpDir: string;
+  let sessionsRoot: string;
   let wsDir: string;
+  let sourcePath: string;
+  let entryIds: string[];
   let adapter: PiSessionAdapter;
-  const TEST_WORKSPACE = "/Users/test/project";
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
-  beforeEach(() => {
-    tmpDir = createFixtureDir();
-    wsDir = join(tmpDir, encodeWorkspacePath(TEST_WORKSPACE));
-    mkdirSync(wsDir, { recursive: true });
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "pi-fork-test-"));
+    const agentDir = join(tmpDir, "agent");
+    sessionsRoot = join(agentDir, "sessions");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
 
-    writeJsonlFile(join(wsDir, `${SESSION_ID}.jsonl`), MESSAGES);
-
-    adapter = new PiSessionAdapter(tmpDir);
+    const manager = SessionManager.create(TEST_WORKSPACE, undefined, {
+      id: SESSION_ID,
+    });
+    entryIds = MESSAGES.map((message) => manager.appendMessage(message));
+    const file = manager.getSessionFile();
+    if (!file) throw new Error("host SessionManager did not write the source session");
+    sourcePath = file;
+    wsDir = dirname(sourcePath);
+    adapter = new PiSessionAdapter(sessionsRoot);
   });
 
   afterEach(() => {
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("fork() returns SessionInfo with a different id", async () => {
+  it("fork() returns SessionInfo with a different id and source parentID", async () => {
     const forkInfo = await adapter.fork(SESSION_ID);
     expect(forkInfo).not.toBeNull();
     expect(forkInfo!.id).not.toBe(SESSION_ID);
     expect(forkInfo!.id.length).toBeGreaterThan(0);
+    expect(forkInfo!.parentID).toBe(SESSION_ID);
+    expect(forkInfo!.directory).toBe(TEST_WORKSPACE);
+    expect(forkInfo!.version).toBe("claude-3");
   });
 
-  it("fork() writes the new session file in the same workspace dir", async () => {
+  it("fork() writes a host-format session file in the same workspace dir", async () => {
     const forkInfo = await adapter.fork(SESSION_ID);
     expect(forkInfo).not.toBeNull();
 
-    const forkPath = join(wsDir, `${forkInfo!.id}.jsonl`);
-    expect(existsSync(forkPath)).toBe(true);
+    expect(wsDir).toBe(join(sessionsRoot, encodePiWorkspaceDirName(TEST_WORKSPACE)));
 
-    // Only the source + fork exist in the workspace dir.
     const files = readdirSync(wsDir)
-      .filter((f) => extname(f) === ".jsonl")
-      .map((f) => basename(f, ".jsonl"))
+      .filter((name) => name.endsWith(".jsonl"))
       .sort();
-    expect(files).toEqual([SESSION_ID, forkInfo!.id].sort());
+    expect(files).toHaveLength(2);
+    const forkFileName = files.find((name) => parsePiSessionFilename(name).id === forkInfo!.id);
+    expect(forkFileName).toBeDefined();
+    expect(forkFileName).toMatch(
+      new RegExp(`^\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z_${forkInfo!.id}\\.jsonl$`),
+    );
+
+    const forkPath = join(wsDir, forkFileName!);
+    const lines = readFileSync(forkPath, "utf-8").trim().split("\n");
+    const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(header).toMatchObject({
+      type: "session",
+      version: 3,
+      id: forkInfo!.id,
+      cwd: TEST_WORKSPACE,
+      parentSession: sourcePath,
+    });
+    expect(lines.slice(1).every((line) => JSON.parse(line).type !== "session")).toBe(true);
+    // Source file is untouched.
+    expect(basename(sourcePath)).toContain(SESSION_ID);
   });
 
   it("fork() produces a session whose messages equal the source", async () => {
@@ -163,26 +156,48 @@ describe("PiSessionAdapter — fork()", () => {
 
     const sourceMessages = await adapter.messages(SESSION_ID);
     const forkMessages = await adapter.messages(forkInfo!.id);
-    expect(forkMessages).toEqual(sourceMessages);
+    expect(normalizeSessionScope(forkMessages)).toEqual(normalizeSessionScope(sourceMessages));
     expect(forkMessages).toHaveLength(MESSAGES.length);
+    expect(forkMessages.map((m) => m.info.id)).toEqual(entryIds);
+  });
+
+  it("get() resolves the forked session's parentID from the v3 header", async () => {
+    const forkInfo = await adapter.fork(SESSION_ID);
+    expect(forkInfo).not.toBeNull();
+    const loaded = await adapter.get(forkInfo!.id);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.id).toBe(forkInfo!.id);
+    expect(loaded!.parentID).toBe(SESSION_ID);
   });
 
   it("fork() with messageID truncates to messages up to and including it", async () => {
-    const forkInfo = await adapter.fork(SESSION_ID, { messageID: "msg-2" });
+    const forkInfo = await adapter.fork(SESSION_ID, { messageID: entryIds[1] });
     expect(forkInfo).not.toBeNull();
 
     const forkMessages = await adapter.messages(forkInfo!.id);
     expect(forkMessages).toHaveLength(2);
-    expect(forkMessages).toEqual((await adapter.messages(SESSION_ID)).slice(0, 2));
-    expect(forkMessages.map((m) => m.info?.id)).toEqual(["msg-1", "msg-2"]);
+    expect(normalizeSessionScope(forkMessages)).toEqual(
+      normalizeSessionScope((await adapter.messages(SESSION_ID)).slice(0, 2)),
+    );
+    expect(forkMessages.map((m) => m.info.id)).toEqual(entryIds.slice(0, 2));
   });
 
   it("fork() with messageID equal to the last message copies the full session", async () => {
-    const forkInfo = await adapter.fork(SESSION_ID, { messageID: "msg-3" });
+    const forkInfo = await adapter.fork(SESSION_ID, { messageID: entryIds[2] });
     expect(forkInfo).not.toBeNull();
 
     const forkMessages = await adapter.messages(forkInfo!.id);
-    expect(forkMessages).toEqual(await adapter.messages(SESSION_ID));
+    expect(normalizeSessionScope(forkMessages)).toEqual(
+      normalizeSessionScope(await adapter.messages(SESSION_ID)),
+    );
+  });
+
+  it("fork() with an unknown messageID copies the full session", async () => {
+    const forkInfo = await adapter.fork(SESSION_ID, { messageID: "missing-entry-id" });
+    expect(forkInfo).not.toBeNull();
+    expect(normalizeSessionScope(await adapter.messages(forkInfo!.id))).toEqual(
+      normalizeSessionScope(await adapter.messages(SESSION_ID)),
+    );
   });
 
   it("fork() on a missing session id returns null", async () => {

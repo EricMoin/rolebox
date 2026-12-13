@@ -129,20 +129,12 @@ async function initStack(
     on: () => {},
   };
 
-  const stack = new PiLightweightServiceStack(
-    mockPi,
-    [emptyRole],
-    undefined, // sessionDir
-    undefined, // dispatchTools
-    undefined, // loopTools
-    undefined, // taskTools
-    undefined, // extraTools
+  const stack = new PiLightweightServiceStack({
+    pi: mockPi,
+    resolvedRoles: [emptyRole],
     dispatchManager,
-    undefined, // graphNotifyClient
-    undefined, // stateDir
-    undefined, // interceptorHooks
     outcomeGraphTools,
-  );
+  });
 
   const count = await stack.init();
   return { registeredNames, count };

@@ -105,21 +105,14 @@ export const PI_EVENT_TYPE_MAP = {
 } as const satisfies Partial<Record<PiEventType, CanonicalEventType>>;
 
 /**
- * String-keyed view used by the tolerant lookup in {@link mapPiEventType}.
- *
- * `piType` arrives as an arbitrary string (the host union is not validated at runtime), so
- * the typed table is widened once, here. Every key is host-declared — enforced by the
- * `satisfies` guard above — and any non-key resolves to "unknown", so the widening cannot
- * smuggle in an unchecked mapping.
- */
-const PI_EVENT_TYPE_LOOKUP: Record<string, CanonicalEventType> = PI_EVENT_TYPE_MAP;
-
-/**
  * Map a Pi Extension API event type string to a CanonicalEventType.
- * Unknown or unmapped types resolve to "unknown".
+ * Unknown or unmapped types resolve to "unknown". Only OWN keys of the
+ * literal table are accepted, so prototype keys such as `constructor` or
+ * `__proto__` can never leak a non-canonical value into the event stream.
  */
 export function mapPiEventType(piType: string): CanonicalEventType {
-  return PI_EVENT_TYPE_LOOKUP[piType] ?? "unknown";
+  if (!Object.hasOwn(PI_EVENT_TYPE_MAP, piType)) return "unknown";
+  return PI_EVENT_TYPE_MAP[piType as keyof typeof PI_EVENT_TYPE_MAP];
 }
 
 // ── Adapter implementation ─────────────────────────────────────────────────

@@ -25,9 +25,8 @@ import { PiToolFactory } from "./tools/tool-factory.ts";
 import type { ToolInterceptorHooks } from "./tools/tool-interceptor.ts";
 import { PiSessionAdapter } from "./session/session.ts";
 import { z } from "zod";
-import { registerToolSchema, registerDeprecatedTool } from "../../../hooks/tool-before.ts";
+import { clearToolSchemas, registerToolSchema, registerDeprecatedTool } from "../../../hooks/tool-before.ts";
 import type { DispatchManager } from "../../../dispatch/core/manager.ts";
-import type { ISessionClient } from "../../ports/session-client.ts";
 
 // ── Shared tool assembly ────────────────────────────────────────────────────
 
@@ -37,7 +36,7 @@ import { piCapabilities } from "../../capabilities.ts";
 // ── Logger ──────────────────────────────────────────────────────────────────
 
 import { createSubLogger } from "../../../logger.ts";
-import type { ResolvedRole } from "../../../types.ts";
+import type { ResolvedFunction, ResolvedRole } from "../../../types.ts";
 import type { CanonicalToolDef } from "../../types.ts";
 
 const log = createSubLogger("pi-service-stack");
@@ -55,6 +54,42 @@ type ToolRegistry = Record<string, CanonicalToolDef>;
  */
 export interface PiServiceStackHost {
   registerTool?(tool: object): void;
+}
+
+/**
+ * Named construction options for {@link PiLightweightServiceStack}. Replaces
+ * the former positional parameter list, including the two unconsumed
+ * graph-notify-client / engine-state parameters that were previously threaded
+ * by the entry but never read.
+ */
+export interface PiLightweightServiceStackOptions {
+  /** Minimal Pi extension host exposing registerTool. */
+  pi: PiServiceStackHost;
+  /** Resolved roles whose functions/assets tools are assembled. */
+  resolvedRoles: ResolvedRole[];
+  /** Optional Pi session root override (passed to PiSessionAdapter). */
+  sessionDir?: string;
+  /** Real dispatch tools merged into the canonical surface when non-empty. */
+  dispatchTools?: Record<string, CanonicalToolDef>;
+  /** Loop tool overrides merged when non-empty. */
+  loopTools?: Record<string, CanonicalToolDef>;
+  /** Restored legacy task_* tool overrides merged when non-empty. */
+  taskTools?: Record<string, CanonicalToolDef>;
+  /** Platform-extra tool overrides merged when non-empty. */
+  extraTools?: Record<string, CanonicalToolDef>;
+  /** Live dispatch manager threaded into buildCanonicalTools. */
+  dispatchManager?: DispatchManager;
+  /** Hook wiring for the Pi tool-execution interceptor. */
+  interceptorHooks?: ToolInterceptorHooks;
+  /**
+   * The OUTCOME run path's tool face, built by the Pi entry from its own host
+   * capability layer (`OutcomeHost` + `createOutcomeGraphTools`).
+   */
+  outcomeGraphTools?: Record<string, CanonicalToolDef>;
+  /** Per-session memory role lookup (memory tools + effective agent). */
+  memoryRoleFor?: (sessionID: string) => string | null | undefined;
+  /** Explicit shared role→functions map for tool assembly. */
+  roleFunctionsMap?: ReadonlyMap<string, ResolvedFunction[]>;
 }
 
 // ── Service Stack ───────────────────────────────────────────────────────────
@@ -85,6 +120,7 @@ export class PiLightweightServiceStack implements IHookProvider {
    */
   private _outcomeGraphTools?: Record<string, CanonicalToolDef>;
   private _roleFor?: (sessionID: string) => string | null | undefined;
+  private _roleFunctionsMap?: ReadonlyMap<string, ResolvedFunction[]>;
   /** Pi-compiled tools stored after init() for getHandlers(). */
   private _compiledTools: Record<string, unknown> = {};
   private _canonicalTools: Record<string, CanonicalToolDef> = {};
@@ -93,32 +129,19 @@ export class PiLightweightServiceStack implements IHookProvider {
     return this._canonicalTools;
   }
 
-  constructor(
-    pi: PiServiceStackHost,
-    resolvedRoles: ResolvedRole[],
-    sessionDir?: string,
-    dispatchTools?: Record<string, CanonicalToolDef>,
-    loopTools?: Record<string, CanonicalToolDef>,
-    taskTools?: Record<string, CanonicalToolDef>,
-    extraTools?: Record<string, CanonicalToolDef>,
-    dispatchManager?: DispatchManager,
-    _graphNotifyClient?: ISessionClient,
-    _stateDir: string = process.cwd(),
-    interceptorHooks?: ToolInterceptorHooks,
-    outcomeGraphTools?: Record<string, CanonicalToolDef>,
-    memoryRoleFor?: (sessionID: string) => string | null | undefined,
-  ) {
-    this._pi = pi;
-    this._resolvedRoles = resolvedRoles;
-    this._toolFactory = new PiToolFactory(interceptorHooks, memoryRoleFor);
-    this._sessionAdapter = new PiSessionAdapter(sessionDir);
-    this._dispatchTools = dispatchTools;
-    this._loopTools = loopTools;
-    this._taskTools = taskTools;
-    this._extraTools = extraTools;
-    this._dispatchManager = dispatchManager;
-    this._outcomeGraphTools = outcomeGraphTools;
-    this._roleFor = memoryRoleFor;
+  constructor(options: PiLightweightServiceStackOptions) {
+    this._pi = options.pi;
+    this._resolvedRoles = options.resolvedRoles;
+    this._toolFactory = new PiToolFactory(options.interceptorHooks, options.memoryRoleFor);
+    this._sessionAdapter = new PiSessionAdapter(options.sessionDir);
+    this._dispatchTools = options.dispatchTools;
+    this._loopTools = options.loopTools;
+    this._taskTools = options.taskTools;
+    this._extraTools = options.extraTools;
+    this._dispatchManager = options.dispatchManager;
+    this._outcomeGraphTools = options.outcomeGraphTools;
+    this._roleFor = options.memoryRoleFor;
+    this._roleFunctionsMap = options.roleFunctionsMap;
   }
 
   /** The PiSessionAdapter instance for external access. */
@@ -159,6 +182,7 @@ export class PiLightweightServiceStack implements IHookProvider {
     // 2. Assemble all tools via the shared canonical builder
     const allTools = buildCanonicalTools({
       resolvedRoles: this._resolvedRoles,
+      ...(this._roleFunctionsMap === undefined ? {} : { roleFunctionsMap: this._roleFunctionsMap }),
       getEffectiveAgent: sessionID => this._roleFor?.(sessionID ?? "") ?? undefined,
       sessionClient: this._sessionAdapter,
       directory: process.cwd(),
@@ -206,24 +230,31 @@ export class PiLightweightServiceStack implements IHookProvider {
     // 3. Compile all tools to Pi's native format
     const compiled = this._toolFactory.compileAll(allTools);
     this._canonicalTools = allTools;
-
-    // 4. Store compiled tools for getHandlers() (IHookProvider compliance)
     this._compiledTools = compiled;
 
-    // 5. Register each tool with pi.registerTool()
-    let registeredCount = 0;
+    // 4/5. Register each tool with pi.registerTool(). A registration failure
+    // rolls back the in-memory tool maps and the shared schema registries so
+    // a failed init cannot leave a half-populated stack behind.
     const registerTool = this._pi.registerTool;
-    for (const [name, toolDef] of Object.entries(compiled)) {
-      if (typeof registerTool === "function") {
+    if (typeof registerTool !== "function") {
+      log.warn("pi.registerTool is not a function — cannot register tools");
+      return 0;
+    }
+    let registeredCount = 0;
+    try {
+      for (const [name, toolDef] of Object.entries(compiled)) {
         if (typeof toolDef !== "object" || toolDef === null) {
           log.warn("compiled tool is not an object — cannot register tool", { name });
           continue;
         }
         registerTool.call(this._pi, toolDef);
         registeredCount++;
-      } else {
-        log.warn("pi.registerTool is not a function — cannot register tool", { name });
       }
+    } catch (error) {
+      this._canonicalTools = {};
+      this._compiledTools = {};
+      clearToolSchemas();
+      throw error;
     }
 
     log.info("Tool registration complete", { registeredCount, total: Object.keys(allTools).length });

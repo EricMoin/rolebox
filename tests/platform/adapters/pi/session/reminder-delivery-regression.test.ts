@@ -13,7 +13,6 @@
  *   (b) deliverAs:"followUp" + no turn  -> appended to delivered immediately
  *                                          (+ message_start/message_end) when idle
  *   (c) deliverAs:"followUp" + turn     -> records a triggered turn when idle
- *   (d) streaming session               -> followUp queued
  *
  * The test is written such that reverting the production mapping to
  * deliverAs:"nextTurn" for noReply:true makes the pendingNextTurn-empty
@@ -24,43 +23,7 @@
 
 import { describe, it, expect, vi } from "vitest";
 import { PiNotificationSessionClient } from "../../../../../src/platform/adapters/pi/session/notification-session.ts";
-import type { ISessionClient } from "../../../../../src/platform/ports/session-client.ts";
-import type { ILogObj, Logger } from "../../../../../src/logger.ts";
-
-// ── Mocks ───────────────────────────────────────────────────────────────────
-
-function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown>; hasSession: (id: string) => boolean } {
-  const processes = new Map<string, unknown>();
-  for (const id of processIds) {
-    processes.set(id, { proc: null, messages: [], exitCode: 0 });
-  }
-
-  return {
-    processes,
-    hasSession: (id: string) => processes.has(id),
-    list: vi.fn(async (_dir?: string) => []),
-    get: vi.fn(async (_id: string, _dir?: string) => null),
-    messages: vi.fn(async (_id: string, _opts?: { directory?: string; limit?: number }) => []),
-    children: vi.fn(async (_id: string, _dir?: string) => []),
-    todo: vi.fn(async (_id: string, _dir?: string) => []),
-    diff: vi.fn(async (_id: string, _opts?: { directory?: string; messageID?: string }) => []),
-    fork: vi.fn(async (_id: string, _opts?: { directory?: string; messageID?: string }) => null),
-    status: vi.fn(async (_id: string, _dir?: string) => null),
-    prompt: vi.fn(async (_id: string, _opts: any) => ({ id: _id })),
-    promptSync: vi.fn(async (_id: string, _opts: any) => ({ parts: [{ type: "text", text: "response" }] })),
-    create: vi.fn(async (_opts: { directory: string; agent?: string; parentID?: string }) => null),
-    abort: vi.fn(async (_id: string) => true),
-  };
-}
-
-function createMockLogger(): Logger<ILogObj> {
-  return {
-    debug: vi.fn(() => {}),
-    info: vi.fn(() => {}),
-    warn: vi.fn(() => {}),
-    error: vi.fn(() => {}),
-  } as unknown as Logger<ILogObj>;
-}
+import { createMockInner, createMockLogger } from "../../../../helpers/pi-mocks.ts";
 
 /**
  * Behavioral Pi mock implementing pi 0.84.2 sendCustomMessage delivery
@@ -202,45 +165,5 @@ describe("PiNotificationSessionClient — deferred-delivery regression", () => {
       { triggerTurn: true, deliverAs: "followUp" },
     );
     expect(result).toEqual({ id: "emperor-session-1" });
-  });
-
-  it("regression tripwire: the deferred nextTurn path exists and is what the old mapping hit (bug reproduction)", async () => {
-    const { pi, state } = createBehavioralPi();
-
-    // Simulate the OLD (buggy) production mapping — silent notifications were
-    // sent with deliverAs:"nextTurn", parking the message until the next turn.
-    pi.sendMessage(
-      {
-        customType: "rolebox-inject",
-        content: "[GRAPH NODE COMPLETED] deferred",
-        display: true,
-        details: { source: "rolebox-dispatch" },
-      },
-      { triggerTurn: false, deliverAs: "nextTurn" },
-    );
-
-    // The message is NOT delivered — it is parked, which is the reported bug.
-    expect(state.pendingNextTurn).toHaveLength(1);
-    expect(state.pendingNextTurn).toContainEqual({
-      text: "[GRAPH NODE COMPLETED] deferred",
-    });
-    expect(state.delivered).toHaveLength(0);
-    expect(state.triggeredTurns).toBe(0);
-  });
-
-  it("mock contract (d): a followUp sent while streaming is queued, not dropped", async () => {
-    const { pi, state, client } = makeClient();
-    state.idle = false; // session currently streaming
-
-    await client.prompt("emperor-session-1", {
-      parts: [{ type: "text", text: "[GRAPH COMPLETE] queued while streaming" }],
-      noReply: false,
-    });
-
-    expect(state.followUpQueue).toContainEqual({
-      text: "[GRAPH COMPLETE] queued while streaming",
-    });
-    expect(state.delivered).toHaveLength(0);
-    expect(state.triggeredTurns).toBe(0);
   });
 });

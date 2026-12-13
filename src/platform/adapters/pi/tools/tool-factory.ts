@@ -15,11 +15,16 @@
 
 import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
-import { parseImageDataUri, zodShapeToJsonSchema } from "../../../tool-factory-helpers.ts";
+import { zodShapeToJsonSchema } from "../../../tool-factory-helpers.ts";
+import {
+  imageAttachmentBlocks,
+  type ToolResultContentBlock,
+} from "../../shared/tool-result-content.ts";
 import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
 import { interceptToolBefore } from "./tool-interceptor.ts";
 import type { ToolInterceptorHooks } from "./tool-interceptor.ts";
 import { MEMORY_TOOL_NAMES } from "../../../../memory/tool-policy.ts";
+import { extensionNonEmptyString, extensionSessionId, isExtensionRecord } from "../extension-api.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -34,45 +39,31 @@ function toLabel(name: string): string {
 }
 
 /**
- * Pi's model-facing content-block vocabulary for tool results
- * (`@earendil-works/pi-ai/dist/types.d.ts:256-260`): text plus a base64 image.
- * `data` is the bare base64 payload — Pi adds the data-URI header itself from
- * `mimeType`. `AgentToolResult.content` is exactly this union
- * (`pi-agent-core/dist/types.d.ts:337-341`).
- */
-type PiContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
-
-
-
-/**
  * Map a canonical ToolResult to Pi's { content, details } format.
  * Canonical results can be either a plain string or a structured object
  * with output, metadata, and attachments.
  *
- * Image attachments become Pi `image` content blocks AFTER the text block, so
- * a fetched picture or a screenshot reaches the model as an image instead of
- * the bare `[image: ...]` text line. The conversion boundary is deliberately
- * narrow: only a `type: "file"` attachment whose `mime` starts with `image/`
- * AND whose `url` is a base64 `data:` URI is converted. Every other attachment
- * — PDFs included, which keep arriving as their existing text line — and every
- * malformed data URI is skipped silently. `metadata` never rides the text; it
- * stays in `details`.
+ * Pi's model-facing content-block vocabulary
+ * (`@earendil-works/pi-ai/dist/types.d.ts:256-260`) is the shared
+ * text-plus-base64-image union: `data` is the bare base64 payload — Pi adds
+ * the data-URI header itself from `mimeType`. Image attachment conversion uses
+ * the shared Pi/Codex boundary (`shared/tool-result-content.ts`): only a
+ * `type: "file"` attachment whose `mime` starts with `image/` AND whose `url`
+ * is a base64 `data:` URI becomes an `image` block AFTER the text block. Every
+ * other attachment — PDFs included, which keep arriving as their existing text
+ * line — and every malformed data URI is skipped silently. `metadata` never
+ * rides the text; it stays in `details`.
  */
 export function toPiResult(
   result: ToolResult,
-): { content: PiContentBlock[]; details: Record<string, unknown> } {
+): { content: ToolResultContentBlock[]; details: Record<string, unknown> } {
   if (typeof result === "string") {
     return { content: [{ type: "text", text: result }], details: {} };
   }
-  const content: PiContentBlock[] = [{ type: "text", text: result.output }];
-  for (const attachment of result.attachments ?? []) {
-    if (attachment.type !== "file" || !attachment.mime.startsWith("image/")) continue;
-    const image = parseImageDataUri(attachment.url);
-    if (!image) continue;
-    content.push({ type: "image", data: image.data, mimeType: image.mimeType });
-  }
+  const content: ToolResultContentBlock[] = [
+    { type: "text", text: result.output },
+    ...imageAttachmentBlocks(result.attachments),
+  ];
   return { content, details: result.metadata ?? {} };
 }
 
@@ -99,49 +90,56 @@ export function toPiResult(
  * call look like a different session (breaking owner-scoped state such
  * as interactive terminal sessions).
  */
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return undefined;
+}
+
 function extractPiSessionId(c: Record<string, unknown>, toolCallId: string): string {
   const direct =
-    (c.sessionID as string | undefined) ??
-    (c.session_id as string | undefined) ??
-    (c.sessionId as string | undefined);
-  if (typeof direct === "string" && direct.length > 0) return direct;
-  const sm = c.sessionManager as
-    | { getSessionId?: () => string; sessionId?: unknown }
-    | undefined;
-  if (sm) {
-    if (typeof sm.getSessionId === "function") {
-      const id = sm.getSessionId();
-      if (typeof id === "string" && id.length > 0) return id;
-    }
-    if (typeof sm.sessionId === "string" && sm.sessionId.length > 0) return sm.sessionId;
-  }
+    extensionNonEmptyString(c, "sessionID") ??
+    extensionNonEmptyString(c, "session_id") ??
+    extensionNonEmptyString(c, "sessionId");
+  if (direct !== undefined) return direct;
+  const fromSessionManager = extensionSessionId({ sessionManager: c.sessionManager });
+  if (fromSessionManager !== undefined) return fromSessionManager;
+  const propertyId = extensionNonEmptyString(c.sessionManager, "sessionId");
+  if (propertyId !== undefined) return propertyId;
   return toolCallId;
 }
 
+/** A never-aborting signal used when the host passes no `signal`. */
+const NEVER_ABORTED_SIGNAL = new AbortController().signal;
+
 function toCanonicalContext(
   toolCallId: string,
-  signal: AbortSignal,
-  _onUpdate: (msg: string) => void,
-  ctx: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+  _onUpdate: unknown,
+  ctx: unknown,
 ): CanonicalToolContext {
-  const c = ctx as Record<string, unknown>;
-  const directory = String(c.directory ?? c.dir ?? c.cwd ?? "");
+  const c: Record<string, unknown> = isExtensionRecord(ctx) ? ctx : {};
+  const directory = firstNonEmptyString(c.directory, c.dir, c.cwd) ?? "";
+  const worktree =
+    firstNonEmptyString(c.worktree, c.workTree, c.workspace, c.root) ?? directory;
 
   return {
-    sessionID: String(extractPiSessionId(c, toolCallId)),
-    messageID: String(c.messageID ?? c.message_id ?? c.messageId ?? toolCallId),
-    agent: String(c.agent ?? c.agentName ?? c.agent_name ?? ""),
+    sessionID: extractPiSessionId(c, toolCallId),
+    messageID:
+      firstNonEmptyString(c.messageID, c.message_id, c.messageId) ?? toolCallId,
+    agent: firstNonEmptyString(c.agent, c.agentName, c.agent_name) ?? "",
     directory,
-    worktree: String(c.worktree ?? c.workTree ?? c.workspace ?? c.root ?? directory),
-    abort: signal,
+    worktree,
+    abort: signal ?? NEVER_ABORTED_SIGNAL,
     metadata(input) {
-      const fn = c.metadata as unknown;
+      const fn = c.metadata;
       if (typeof fn === "function") {
         (fn as (input: { title?: string; metadata?: Record<string, unknown> }) => void)(input);
       }
     },
     async ask(input) {
-      const fn = c.ask as unknown;
+      const fn = c.ask;
       if (typeof fn === "function") {
         await (
           fn as (
@@ -207,10 +205,10 @@ export class PiToolFactory implements IToolFactory {
       async execute(
         toolCallId: string,
         params: Record<string, unknown>,
-        signal: AbortSignal,
-        onUpdate: (msg: string) => void,
-        ctx: Record<string, unknown>,
-      ): Promise<{ content: PiContentBlock[]; details: Record<string, unknown> }> {
+        signal?: AbortSignal,
+        onUpdate?: unknown,
+        ctx?: Record<string, unknown>,
+      ): Promise<{ content: ToolResultContentBlock[]; details: Record<string, unknown> }> {
         const context = toCanonicalContext(toolCallId, signal, onUpdate, ctx);
         if (!context.agent && (name === "context_assemble" || MEMORY_TOOL_NAMES.some(tool => tool === name))) {
           context.agent = memoryRoleFor?.(context.sessionID) ?? "";

@@ -20,11 +20,28 @@ export function registerPiGraphWorker(pi: PiWorkerApi): boolean {
   const routeFile = process.env.ROLEBOX_GRAPH_WORKER_ROUTE;
   const configuration = process.env.ROLEBOX_GRAPH_WORKER_TOOLS;
   if (!endpoint && !token) return false;
-  if (!endpoint || !token) throw new Error("Incomplete graph worker channel");
+  // Scrub the channel credentials/configuration from the environment before
+  // validating them: an incomplete channel must not leave its secret behind.
   delete process.env.ROLEBOX_GRAPH_WORKER_ENDPOINT;
   delete process.env.ROLEBOX_GRAPH_WORKER_TOKEN;
   delete process.env.ROLEBOX_GRAPH_WORKER_ROUTE;
   delete process.env.ROLEBOX_GRAPH_WORKER_TOOLS;
+  if (!endpoint || !token) throw new Error("Incomplete graph worker channel");
+  let config: ReturnType<typeof parsePiWorkerToolConfig> | undefined;
+  let hostGetAllTools: NonNullable<PiWorkerApi["getAllTools"]> | undefined;
+  let hostSetActiveTools: NonNullable<PiWorkerApi["setActiveTools"]> | undefined;
+  let hostOn: NonNullable<PiWorkerApi["on"]> | undefined;
+  if (configuration !== undefined) {
+    // Validate the host surface and parse the configuration BEFORE any tool is
+    // registered so a bad configuration fails without half-registered tools.
+    if (!pi.getAllTools || !pi.setActiveTools || !pi.on) {
+      throw new Error("Pi graph tool presentation requires getAllTools, setActiveTools and lifecycle hooks");
+    }
+    hostGetAllTools = pi.getAllTools;
+    hostSetActiveTools = pi.setActiveTools;
+    hostOn = pi.on;
+    config = parsePiWorkerToolConfig(configuration);
+  }
   const definitions = createOutcomeGraphTools(createGraphToolSet());
   const factory = new PiToolFactory();
   // THE FACE IS THE CHANNEL'S OWN (one declaration, not a second literal): the
@@ -45,14 +62,16 @@ export function registerPiGraphWorker(pi: PiWorkerApi): boolean {
     } });
     pi.registerTool(compiled[name]);
   }
-  if (configuration !== undefined) {
-    if (!pi.getAllTools || !pi.setActiveTools || !pi.on) {
-      throw new Error("Pi graph tool presentation requires getAllTools, setActiveTools and lifecycle hooks");
-    }
-    const config = parsePiWorkerToolConfig(configuration);
+  if (config !== undefined && hostGetAllTools !== undefined && hostSetActiveTools !== undefined && hostOn !== undefined) {
     const proxies = new Set(config.proxies.map(tool => tool.name));
     const capabilityNames = workerPresentationTools(config.presentation);
-    const visible = new Set<string>([...config.baseline, ...capabilityNames, ...(config.presentation?.preload ?? [])]);
+    const capabilitySet: ReadonlySet<string> = new Set(capabilityNames);
+    const baseVisible: readonly string[] = [
+      ...config.baseline,
+      ...capabilityNames,
+      ...(config.presentation?.preload ?? []),
+    ];
+    let visible = new Set<string>(baseVisible);
     for (const tool of config.proxies) {
       pi.registerTool({ name: tool.name, label: tool.name, description: tool.description, parameters: tool.inputSchema,
         execute: async (_callId: string, args: Record<string, unknown>, signal?: AbortSignal) =>
@@ -61,43 +80,46 @@ export function registerPiGraphWorker(pi: PiWorkerApi): boolean {
     }
     const runtime = createWorkerToolSession({
       presentation: config.presentation ?? { mode: "native" },
-      allowedTools: () => pi.getAllTools!().filter(tool => piWorkerToolAllowed(tool.name, config)).map(tool => tool.name),
+      allowedTools: () => hostGetAllTools().filter(tool => piWorkerToolAllowed(tool.name, config)).map(tool => tool.name),
       registry: {
-        list: () => pi.getAllTools!().map(tool => ({ name: tool.name, description: tool.description,
+        list: () => hostGetAllTools().map(tool => ({ name: tool.name, description: tool.description,
           inputSchema: tool.parameters, source: proxies.has(tool.name) ? "rolebox" : "pi" })),
         invoke: async name => { throw new Error(`Pi cannot broker ${name} through the complete host tool_call hooks. Describe it, then use the activated native tool.`); },
       },
       activate: tools => {
         for (const tool of tools) visible.add(tool.name);
-        pi.setActiveTools!([...visible].filter(name => piWorkerToolAllowed(name, config) || capabilityNames.includes(name as never)));
+        hostSetActiveTools([...visible].filter(name => piWorkerToolAllowed(name, config) || capabilitySet.has(name)));
       },
     });
-    const definitions = createWorkerCapabilityTools({ resolveSession: () => runtime });
-    const discovery = definitions.graph_worker_tools;
+    const capabilityDefinitions = createWorkerCapabilityTools({ resolveSession: () => runtime });
+    const discovery = capabilityDefinitions.graph_worker_tools;
     if (discovery) discovery.description = "List, search, or describe tools granted to this worker. Describing a tool activates its native tool for the next model turn; call that native tool to execute it through host tool_call hooks. The call action is unsupported on Pi.";
-    const capabilities = factory.compileAll(definitions);
+    const capabilities = factory.compileAll(capabilityDefinitions);
     for (const name of capabilityNames) pi.registerTool(capabilities[name]);
     let failed = false;
     const prepare = (_event: unknown, context: { shutdown(): void }) => {
       try {
-        const available = pi.getAllTools!();
+        // Discover-mode activations last for one turn: each run starts from the
+        // baseline/preload/capability surface again instead of growing forever.
+        visible = new Set(baseVisible);
+        const available = hostGetAllTools();
         validatePiWorkerTools(config, available);
-        const names = available.filter(tool => piWorkerToolAllowed(tool.name, config) || capabilityNames.includes(tool.name as never))
+        const names = available.filter(tool => piWorkerToolAllowed(tool.name, config) || capabilitySet.has(tool.name))
           .filter(tool => config.presentation === undefined || config.presentation.mode === "native" || visible.has(tool.name))
           .map(tool => tool.name);
-        pi.setActiveTools!(names);
+        hostSetActiveTools(names);
       } catch (error) {
         failed = true;
-        pi.setActiveTools!([]);
+        hostSetActiveTools([]);
         context.shutdown();
         throw error;
       }
     };
-    pi.on("session_start", prepare);
-    pi.on("before_agent_start", prepare);
-    pi.on("tool_call", event => {
+    hostOn("session_start", prepare);
+    hostOn("before_agent_start", prepare);
+    hostOn("tool_call", event => {
       const name = event.toolName ?? "";
-      if (failed || (!piWorkerToolAllowed(name, config) && !capabilityNames.includes(name as never))) {
+      if (failed || (!piWorkerToolAllowed(name, config) && !capabilitySet.has(name))) {
         return { block: true, reason: `Tool ${name} is not granted to this graph worker` };
       }
     });

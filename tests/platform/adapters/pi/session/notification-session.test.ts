@@ -14,61 +14,77 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { PiNotificationSessionClient } from "../../../../../src/platform/adapters/pi/session/notification-session.ts";
 import type { ISessionClient } from "../../../../../src/platform/ports/session-client.ts";
-import type { ILogObj, Logger } from "../../../../../src/logger.ts";
+import type { CanonicalEvent } from "../../../../../src/platform/types.ts";
+import { handleEvent } from "../../../../../src/hooks/event-handler.ts";
+import { HookState } from "../../../../../src/hooks/state.ts";
+import type { HookDeps } from "../../../../../src/hooks/deps.ts";
+import {
+  createMockInner,
+  createMockLogger,
+  createMockPi,
+  type MockLogger,
+  type MockPiApi,
+} from "../../../../helpers/pi-mocks.ts";
 
-// ── Mocks ───────────────────────────────────────────────────────────────────
+// ── Delegation fixtures ─────────────────────────────────────────────────────
 
-function createMockInner(processIds: string[] = []): ISessionClient & { processes: Map<string, unknown>; hasSession: (id: string) => boolean } {
-  const processes = new Map<string, unknown>();
-  for (const id of processIds) {
-    processes.set(id, { proc: null, messages: [], exitCode: 0 });
-  }
+const DELEGATED_SESSION = {
+  id: "session-1",
+  directory: "/tmp",
+  title: "Delegated session",
+  version: "1",
+  time: { created: 1, updated: 2 },
+};
 
-  return {
-    processes,
-    hasSession: (id: string) => processes.has(id),
-    list: vi.fn(async (_dir?: string) => []),
-    get: vi.fn(async (_id: string, _dir?: string) => null),
-    messages: vi.fn(async (_id: string, _opts?: { directory?: string; limit?: number }) => []),
-    children: vi.fn(async (_id: string, _dir?: string) => []),
-    todo: vi.fn(async (_id: string, _dir?: string) => []),
-    diff: vi.fn(async (_id: string, _opts?: { directory?: string; messageID?: string }) => []),
-    fork: vi.fn(async (_id: string, _opts?: { directory?: string; messageID?: string }) => null),
-    status: vi.fn(async (_id: string, _dir?: string) => null),
-    prompt: vi.fn(async (_id: string, _opts: any) => ({ id: _id })),
-    promptSync: vi.fn(async (_id: string, _opts: any) => ({ parts: [{ type: "text", text: "response" }] })),
-    create: vi.fn(async (_opts: { directory: string; agent?: string; parentID?: string }) => null),
-    abort: vi.fn(async (_id: string) => true),
-  };
-}
-
-function createMockPi(): { sendMessage: ReturnType<typeof vi.fn<(...args: any[]) => any>>; sendUserMessage: ReturnType<typeof vi.fn<(...args: any[]) => any>> } {
-  return {
-    sendMessage: vi.fn((_message: any, _opts?: any) => {}),
-    sendUserMessage: vi.fn((_text: string) => {}),
-  };
-}
-
-function createMockLogger(): Logger<ILogObj> {
-  return {
-    debug: vi.fn(() => {}),
-    info: vi.fn(() => {}),
-    warn: vi.fn(() => {}),
-    error: vi.fn(() => {}),
-  } as unknown as Logger<ILogObj>;
-}
+const DELEGATION_CASES: Array<{
+  method: keyof ISessionClient & string;
+  args: unknown[];
+  invoke: (client: PiNotificationSessionClient) => Promise<unknown>;
+  result: unknown;
+}> = [
+  { method: "list", args: ["/tmp"], invoke: (c) => c.list("/tmp"), result: [DELEGATED_SESSION] },
+  { method: "get", args: ["session-1", "/tmp"], invoke: (c) => c.get("session-1", "/tmp"), result: DELEGATED_SESSION },
+  {
+    method: "messages",
+    args: ["session-1", { limit: 10 }],
+    invoke: (c) => c.messages("session-1", { limit: 10 }),
+    result: [{ info: { id: "m1", sessionID: "session-1", role: "user", time: { created: 1 } }, parts: [] }],
+  },
+  { method: "children", args: ["session-1", "/tmp"], invoke: (c) => c.children("session-1", "/tmp"), result: [DELEGATED_SESSION] },
+  { method: "todo", args: ["session-1", "/tmp"], invoke: (c) => c.todo("session-1", "/tmp"), result: [{ content: "todo", status: "pending", priority: "high", id: "t1" }] },
+  {
+    method: "diff",
+    args: ["session-1", { directory: "/tmp", messageID: "msg-1" }],
+    invoke: (c) => c.diff("session-1", { directory: "/tmp", messageID: "msg-1" }),
+    result: [{ file: "f.ts", before: "", after: "x", additions: 1, deletions: 0 }],
+  },
+  {
+    method: "fork",
+    args: ["session-1", { directory: "/tmp", messageID: "msg-1" }],
+    invoke: (c) => c.fork("session-1", { directory: "/tmp", messageID: "msg-1" }),
+    result: DELEGATED_SESSION,
+  },
+  { method: "status", args: ["session-1", "/tmp"], invoke: (c) => c.status("session-1", "/tmp"), result: { type: "idle" } },
+  {
+    method: "create",
+    args: [{ directory: "/tmp", agent: "test-agent" }],
+    invoke: (c) => c.create({ directory: "/tmp", agent: "test-agent" }),
+    result: DELEGATED_SESSION,
+  },
+  { method: "abort", args: ["session-1"], invoke: (c) => c.abort("session-1"), result: true },
+];
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("PiNotificationSessionClient", () => {
   let inner: ReturnType<typeof createMockInner>;
-  let pi: ReturnType<typeof createMockPi>;
-  let log: Logger<ILogObj>;
+  let pi: MockPiApi;
+  let log: MockLogger;
   let client: PiNotificationSessionClient;
 
   beforeEach(() => {
     inner = createMockInner();
-    pi = createMockPi();
+    pi = createMockPi().pi;
     log = createMockLogger();
     client = new PiNotificationSessionClient(
       inner as any,
@@ -77,55 +93,16 @@ describe("PiNotificationSessionClient", () => {
     );
   });
 
-  it("delegates list to inner adapter", async () => {
-    await client.list("/tmp");
-    expect(inner.list).toHaveBeenCalledWith("/tmp");
-  });
+  it.each(DELEGATION_CASES)(
+    "delegates $method to inner adapter and returns its result",
+    async ({ method, args, invoke, result }) => {
+      const mock = (inner as unknown as Record<string, ReturnType<typeof vi.fn>>)[method]!;
+      mock.mockResolvedValueOnce(result);
 
-  it("delegates get to inner adapter", async () => {
-    await client.get("session-1", "/tmp");
-    expect(inner.get).toHaveBeenCalledWith("session-1", "/tmp");
-  });
-
-  it("delegates messages to inner adapter", async () => {
-    await client.messages("session-1", { limit: 10 });
-    expect(inner.messages).toHaveBeenCalledWith("session-1", { limit: 10 });
-  });
-
-  it("delegates children to inner adapter", async () => {
-    await client.children("session-1", "/tmp");
-    expect(inner.children).toHaveBeenCalledWith("session-1", "/tmp");
-  });
-
-  it("delegates todo to inner adapter", async () => {
-    await client.todo("session-1", "/tmp");
-    expect(inner.todo).toHaveBeenCalledWith("session-1", "/tmp");
-  });
-
-  it("delegates diff to inner adapter", async () => {
-    await client.diff("session-1", { directory: "/tmp", messageID: "msg-1" });
-    expect(inner.diff).toHaveBeenCalledWith("session-1", { directory: "/tmp", messageID: "msg-1" });
-  });
-
-  it("delegates fork to inner adapter", async () => {
-    await client.fork("session-1", { directory: "/tmp", messageID: "msg-1" });
-    expect(inner.fork).toHaveBeenCalledWith("session-1", { directory: "/tmp", messageID: "msg-1" });
-  });
-
-  it("delegates status to inner adapter", async () => {
-    await client.status("session-1", "/tmp");
-    expect(inner.status).toHaveBeenCalledWith("session-1", "/tmp");
-  });
-
-  it("delegates create to inner adapter", async () => {
-    await client.create({ directory: "/tmp", agent: "test-agent" });
-    expect(inner.create).toHaveBeenCalledWith({ directory: "/tmp", agent: "test-agent" });
-  });
-
-  it("delegates abort to inner adapter", async () => {
-    await client.abort("session-1");
-    expect(inner.abort).toHaveBeenCalledWith("session-1");
-  });
+      await expect(invoke(client)).resolves.toBe(result);
+      expect(mock).toHaveBeenCalledWith(...args);
+    },
+  );
 
   it("delegates prompt to inner for managed sessions", async () => {
     const managedInner = createMockInner(["managed-1"]);
@@ -136,13 +113,14 @@ describe("PiNotificationSessionClient", () => {
     );
 
     const options = { parts: [{ type: "text", text: "hello" }] };
-    await managedClient.prompt("managed-1", options);
+    const result = await managedClient.prompt("managed-1", options);
 
     expect(managedInner.prompt).toHaveBeenCalledWith("managed-1", options);
     expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(result).toEqual({ id: "managed-1" });
   });
 
-  it("calls pi.sendMessage with triggerTurn=true for external sessions on prompt", async () => {
+  it("joins multiple text parts and triggers a turn by default for external sessions", async () => {
     const options = {
       parts: [
         { type: "text", text: "hello" },
@@ -173,21 +151,6 @@ describe("PiNotificationSessionClient", () => {
 
     expect(inner.prompt).not.toHaveBeenCalled();
     expect(result).toBeNull();
-  });
-
-  it("calls pi.sendMessage with triggerTurn=false when noReply: true", async () => {
-    const options = {
-      parts: [{ type: "text", text: "silent note" }],
-      noReply: true,
-    };
-
-    const result = await client.prompt("external-1", options);
-
-    expect(pi.sendMessage).toHaveBeenCalledWith(
-      { customType: "rolebox-inject", content: "silent note", display: true, details: { source: "rolebox-dispatch" } },
-      { triggerTurn: false, deliverAs: "followUp" },
-    );
-    expect(result).toEqual({ id: "external-1" });
   });
 
   it("falls back to sendUserMessage when sendMessage is unavailable (legacy Pi)", async () => {
@@ -256,51 +219,71 @@ describe("PiNotificationSessionClient", () => {
     expect(result).toEqual({ id: "managed-public" });
   });
 
-  it("calls pi.sendMessage with triggerTurn=false when fromLoop:true and noReply:true", async () => {
-    const options = {
-      parts: [{ type: "text", text: "[loop-progress] round 1/3 completed]" }],
-      noReply: true,
-      fromLoop: true,
+  it.each([
+    { label: "noReply:false fromLoop:false", text: "sync dispatch result", options: { noReply: false, fromLoop: false }, triggerTurn: true },
+    { label: "noReply:true fromLoop:false", text: "dispatch completed", options: { noReply: true, fromLoop: false }, triggerTurn: false },
+    { label: "noReply:false fromLoop:true", text: "[loop-progress] loop complete]", options: { noReply: false, fromLoop: true }, triggerTurn: true },
+    { label: "noReply:true fromLoop:true", text: "[loop-progress] round 1/3 completed]", options: { noReply: true, fromLoop: true }, triggerTurn: false },
+  ])(
+    "external prompt ($label) sends triggerTurn=$triggerTurn via followUp delivery",
+    async ({ text, options, triggerTurn }) => {
+      const result = await client.prompt("external-1", {
+        parts: [{ type: "text", text }],
+        ...options,
+      });
+
+      expect(inner.prompt).not.toHaveBeenCalled();
+      expect(pi.sendMessage).toHaveBeenCalledWith(
+        { customType: "rolebox-inject", content: text, display: true, details: { source: "rolebox-dispatch" } },
+        { triggerTurn, deliverAs: "followUp" },
+      );
+      expect(result).toEqual({ id: "external-1" });
+    },
+  );
+});
+
+describe("PiNotificationSessionClient — session.error canonical fields (P2-13)", () => {
+  it("emits sessionID + error so the hook event loop consumes the failure", async () => {
+    const inner = createMockInner();
+    const log = createMockLogger();
+    const emitted: CanonicalEvent[] = [];
+    const eventBridge = {
+      emit: vi.fn(async (event: CanonicalEvent) => {
+        emitted.push(event);
+      }),
     };
-
-    const result = await client.prompt("external-1", options);
-
-    expect(pi.sendMessage).toHaveBeenCalledWith(
-      { customType: "rolebox-inject", content: "[loop-progress] round 1/3 completed]", display: true, details: { source: "rolebox-dispatch" } },
-      { triggerTurn: false, deliverAs: "followUp" },
+    const client = new PiNotificationSessionClient(
+      inner as never,
+      {} as never,
+      log,
+      eventBridge as never,
     );
-    expect(result).toEqual({ id: "external-1" });
-  });
 
-  it("calls pi.sendMessage with triggerTurn=true when fromLoop:true and noReply:false", async () => {
-    const options = {
-      parts: [{ type: "text", text: "[loop-progress] loop complete]" }],
-      noReply: false,
-      fromLoop: true,
-    };
+    const result = await client.prompt("external-1", {
+      parts: [{ type: "text", text: "hello" }],
+    });
+    expect(result).toBeNull();
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.type).toBe("session.error");
+    expect(emitted[0]!.properties).toMatchObject({
+      sessionID: "external-1",
+      error: "No messaging API available",
+    });
 
-    const result = await client.prompt("external-1", options);
-
-    expect(pi.sendMessage).toHaveBeenCalledWith(
-      { customType: "rolebox-inject", content: "[loop-progress] loop complete]", display: true, details: { source: "rolebox-dispatch" } },
-      { triggerTurn: true, deliverAs: "followUp" },
+    const handleSessionError = vi.fn(async () => {});
+    const deps = {
+      session: { messages: async () => [] } as never,
+      roleFunctionsMap: new Map(),
+      roleMap: new Map(),
+      dir: process.cwd(),
+      dispatchManager: { handleSessionError } as never,
+      loopManager: { isLoopSession: () => false } as never,
+      customHooks: { runHooks: async () => {} } as never,
+    } as HookDeps;
+    await handleEvent(emitted[0]!, new HookState(), deps);
+    expect(handleSessionError).toHaveBeenCalledWith(
+      "external-1",
+      "No messaging API available",
     );
-    expect(result).toEqual({ id: "external-1" });
-  });
-
-  it("non-loop dispatch notification with noReply:true uses triggerTurn:false with immediate silent delivery (no fromLoop)", async () => {
-    const options = {
-      parts: [{ type: "text", text: "dispatch completed" }],
-      noReply: true,
-      fromLoop: false,
-    };
-
-    const result = await client.prompt("external-1", options);
-
-    expect(pi.sendMessage).toHaveBeenCalledWith(
-      { customType: "rolebox-inject", content: "dispatch completed", display: true, details: { source: "rolebox-dispatch" } },
-      { triggerTurn: false, deliverAs: "followUp" },
-    );
-    expect(result).toEqual({ id: "external-1" });
   });
 });

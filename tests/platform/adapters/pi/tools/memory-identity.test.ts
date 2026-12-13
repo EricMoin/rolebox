@@ -26,11 +26,11 @@ describe("Pi memory role identity", () => {
   it("uses the active role for real tools when the Pi context has no agent", async () => {
     const tools = new Map<string, CompiledTool>();
     let activeRole = "role-a";
-    const stack = new PiLightweightServiceStack(
-      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) }, [],
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, directory,
-      undefined, undefined, () => activeRole,
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) },
+      resolvedRoles: [],
+      memoryRoleFor: () => activeRole,
+    });
     await stack.init();
     const writeResult = await invoke(tools.get("memory_write")!, {
       title: "Remembered decision", content: "Verified project decision", scope: "role", category: "decision",
@@ -68,11 +68,11 @@ describe("Pi memory role identity", () => {
 
   it("does not fabricate a role when no role is active", async () => {
     const tools = new Map<string, CompiledTool>();
-    const stack = new PiLightweightServiceStack(
-      { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) }, [],
-      undefined, undefined, undefined, undefined, undefined, undefined, undefined, directory,
-      undefined, undefined, () => null,
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: { registerTool: (tool: CompiledTool) => tools.set(tool.name, tool) },
+      resolvedRoles: [],
+      memoryRoleFor: () => null,
+    });
     await stack.init();
     expect(await invoke(tools.get("memory_write")!, {
       title: "No owner", content: "No role is active", scope: "role", category: "fact",

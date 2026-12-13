@@ -3,6 +3,7 @@ import { workerTaskToolAllowed } from "../../../../graph/host/tool-binding.ts";
 import type { WorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
 import { normalizeWorkerToolPresentation } from "../../../../graph/domain/worker-tools.ts";
 import type { CanonicalToolDef } from "../../../types.ts";
+import { zodShapeToJsonSchema } from "../../../tool-factory-helpers.ts";
 import type { WorkerToolDescriptor } from "../../../worker-tools/types.ts";
 
 export interface PiWorkerToolConfig {
@@ -13,6 +14,15 @@ export interface PiWorkerToolConfig {
   proxies: readonly WorkerToolDescriptor[];
 }
 
+/**
+ * Host-specific Pi worker tool policy:
+ * - `graph_submit_outcome` is the worker's only graph-face delivery channel
+ *   (`WORKER_GRANTED_GRAPH_TOOLS`), so it is always callable.
+ * - `bash` stays callable when the parent put it on the baseline surface; the
+ *   inherited-tool narrowing must not strip the shell the baseline explicitly
+ *   granted.
+ * Every other name follows the shared task-tool/inherited grants.
+ */
 export function piWorkerToolAllowed(name: string, config: PiWorkerToolConfig): boolean {
   if (name === "graph_submit_outcome") return true;
   if (name === "bash" && config.baseline.includes(name)) return true;
@@ -27,13 +37,15 @@ export function piWorkerToolConfig(
 ): PiWorkerToolConfig {
   if (presentation?.mode === "code") throw new Error("Pi code presentation is unsupported: the extension API cannot invoke tools through the complete host tool_call hooks. Use native or discover presentation.");
   const config: PiWorkerToolConfig = {
+    // Presentation modes need the baseline shell + outcome delivery channel
+    // active regardless of the caller-supplied baseline list.
     baseline: presentation === undefined ? baseline : ["bash", "graph_submit_outcome"],
     grants, inheritedTools, presentation, proxies: [],
   };
   return { ...config, proxies: Object.entries(definitions)
     .filter(([name]) => name !== "graph_submit_outcome" && piWorkerToolAllowed(name, config))
     .map(([name, tool]) => ({ name, description: tool.description,
-      inputSchema: z.toJSONSchema(z.object(tool.args)), source: "rolebox" })) };
+      inputSchema: zodShapeToJsonSchema(tool.args), source: "rolebox" })) };
 }
 
 export function parsePiWorkerToolConfig(raw: string): PiWorkerToolConfig {

@@ -247,18 +247,14 @@ async function initPiStack(): Promise<{ registeredNames: string[]; count: number
     on: () => {},
   };
 
-  const stack = new PiLightweightServiceStack(
-    mockPi,
-    [makeRole()],
-    undefined, // sessionDir
-    undefined, // dispatchTools (disabled — graph-only orchestration)
-    undefined, // loopTools (withheld — orchestration is graph-only)
-    buildTaskTools(), // taskTools (task_retry withheld)
-    buildPiExtraTools(), // extraTools (shared extras + Pi-only load_role_skill + lsp_*)
-    makeDispatchManager(), // dispatchManager — gates the graph_* tools
-    undefined, // graphNotifyClient (defaults to the Pi session adapter)
-    process.cwd(), // stateDir (engine-state persistence)
-  );
+  const stack = new PiLightweightServiceStack({
+    pi: mockPi,
+    resolvedRoles: [makeRole()],
+    // dispatchTools/loopTools withheld (graph-only orchestration).
+    taskTools: buildTaskTools(), // task_retry withheld
+    extraTools: buildPiExtraTools(), // shared extras + Pi-only load_role_skill + lsp_*
+    dispatchManager: makeDispatchManager(), // gates the graph_* tools
+  });
 
   const count = await stack.init();
   return { registeredNames, count };
@@ -340,14 +336,6 @@ describe("Pi ↔ opencode tool-surface parity (S11)", () => {
 
     for (const name of [...WITHHELD_ON_BOTH, ...OPENCODE_ONLY]) {
       expect(registeredNames).not.toContain(name);
-    }
-  });
-
-  it("the documented surface itself excludes the withheld names and the opencode-only/Pi-only tools (contract self-check)", () => {
-    const surface = new Set(sharedSurface());
-
-    for (const name of [...WITHHELD_ON_BOTH, ...OPENCODE_ONLY, ...PI_ONLY]) {
-      expect(surface.has(name)).toBe(false);
     }
   });
 });

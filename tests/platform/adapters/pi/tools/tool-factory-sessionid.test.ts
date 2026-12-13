@@ -88,3 +88,94 @@ describe("PiToolFactory sessionID extraction", () => {
     expect(out).toBe("sessionID=fallback-call");
   });
 });
+
+describe("PiToolFactory execute boundary normalization (P2-14)", () => {
+  type CompiledEcho = {
+    execute(
+      toolCallId: string,
+      params: Record<string, unknown>,
+      signal?: AbortSignal,
+      onUpdate?: unknown,
+      ctx?: Record<string, unknown>,
+    ): Promise<{ content: Array<{ type: "text"; text: string }> }>;
+  };
+
+  function compiledContextTool(factory = new PiToolFactory()): CompiledEcho {
+    const tool = defineTool({
+      description: "inspect canonical context",
+      args: {},
+      async execute(_input, context) {
+        return JSON.stringify({
+          sessionID: context.sessionID,
+          directory: context.directory,
+          abortIsSignal: context.abort instanceof AbortSignal,
+          aborted: context.abort.aborted,
+        });
+      },
+    });
+    return factory.compileAll({ context_probe: tool }).context_probe as CompiledEcho;
+  }
+
+  it("accepts missing signal/onUpdate/ctx without throwing", async () => {
+    const compiled = compiledContextTool();
+    const result = await compiled.execute("call-no-ctx", {});
+    const parsed = JSON.parse(result.content[0]!.text) as {
+      sessionID: string;
+      directory: string;
+      abortIsSignal: boolean;
+      aborted: boolean;
+    };
+    expect(parsed).toEqual({
+      sessionID: "call-no-ctx",
+      directory: "",
+      abortIsSignal: true,
+      aborted: false,
+    });
+  });
+
+  it("falls through empty/mistyped direct fields to the next valid session id source", async () => {
+    const compiled = compiledContextTool();
+    const mistyped = await compiled.execute("call-m", {}, undefined, undefined, {
+      sessionID: 42,
+      session_id: "valid-session-id",
+    });
+    expect(JSON.parse(mistyped.content[0]!.text).sessionID).toBe("valid-session-id");
+
+    const fromManager = await compiled.execute("call-sm", {}, undefined, undefined, {
+      sessionID: "",
+      sessionManager: { getSessionId: () => "manager-session" },
+    });
+    expect(JSON.parse(fromManager.content[0]!.text).sessionID).toBe("manager-session");
+  });
+
+  it("survives a throwing sessionManager.getSessionId and falls back to its property", async () => {
+    const compiled = compiledContextTool();
+    const result = await compiled.execute("call-throw", {}, undefined, undefined, {
+      sessionManager: {
+        getSessionId: () => {
+          throw new Error("host getSessionId exploded");
+        },
+        sessionId: "property-session",
+      },
+    });
+    expect(JSON.parse(result.content[0]!.text).sessionID).toBe("property-session");
+  });
+
+  it("ignores an array context bag and preserves a supplied AbortSignal", async () => {
+    const compiled = compiledContextTool();
+    const controller = new AbortController();
+    const tool = defineTool({
+      description: "echo abort identity",
+      args: {},
+      async execute(_input, context) {
+        return context.abort === controller.signal ? "same-signal" : "different-signal";
+      },
+    });
+    const abortTool = new PiToolFactory().compileAll({ abort_probe: tool }).abort_probe as CompiledEcho;
+    const withSignal = await abortTool.execute("call-sig", {}, controller.signal, undefined, {});
+    expect(withSignal.content[0]!.text).toBe("same-signal");
+
+    const arrayCtx = await compiled.execute("call-arr", {}, undefined, undefined, [] as never);
+    expect(JSON.parse(arrayCtx.content[0]!.text).sessionID).toBe("call-arr");
+  });
+});

@@ -18,18 +18,18 @@
  * User-message detection has two paths:
  *
  *   1. **Primary (live events):** `pi.on("message_start")` events whose
- *      `message.role === "user"`. The user text is read from
+ *      host `message.role === "user"`. The user text is read from
  *      `message.content` (a plain string for UserMessage, or a content
- *      array of text entries).
- *   2. **Fallback (session restore):** when the event does not identify a
- *      user or assistant message (legacy Pi versions without `message.role`)
- *      or carries an explicit resume/restore signal, the LAST user message
- *      of the invoking session is read from the Pi JSONL session file through
- *      `deps.session.messages(sessionID)` and replayed through the pipeline —
- *      this restores function activation state after an extension reload or
- *      `/resume`, when the in-memory hook state was lost. Ordinary live
- *      assistant `message_start` events skip the fallback entirely (no
- *      O(transcript) read).
+ *      array of text entries) and the fingerprint uses the host message
+ *      timestamp plus a content hash.
+ *   2. **Fallback (session restore):** on host `session_start` events with a
+ *      restore reason (`startup`/`reload`/`resume`/`fork`), or for legacy
+ *      events without a message role / with an explicit resume signal, the
+ *      LAST user message of the invoking session is read from the canonical
+ *      transcript through `deps.session.messages(sessionID)` and replayed
+ *      through the pipeline — restoring function activation state after an
+ *      extension reload or `/resume`. Ordinary live assistant `message_start`
+ *      events skip the fallback entirely (no O(transcript) read).
  *
  * Synthetic injections are skipped **exactly as chat-message.ts:26-29**:
  *
@@ -41,13 +41,15 @@
  *     historical synthetic injection (e.g. a persisted loop-progress marker
  *     or dispatch notification) is never replayed as a genuine user message.
  *
- * A per-session dedup map (keyed by the message id when available) prevents
- * a message from being fed through the pipeline twice — whether re-emitted
- * by Pi or re-read from the JSONL fallback.
+ * A per-session dedup map keyed by a shared short content-hash fingerprint
+ * (message timestamp + text when available) prevents a message from being fed
+ * through the pipeline twice — whether re-emitted by Pi or re-read from the
+ * transcript fallback — without retaining the full prompt as the cached key.
  *
  * @module
  */
 
+import { createHash } from "node:crypto";
 import { handleChatMessage } from "../../../../hooks/chat-message.ts";
 import type { HookDeps } from "../../../../hooks/deps.ts";
 import type { HookState } from "../../../../hooks/state.ts";
@@ -55,9 +57,16 @@ import { isDispatchNotification } from "../../../../dispatch/notification.ts";
 import { LOOP_PROGRESS_MARKER } from "../../../../loop/constants.ts";
 import { COPILOT_MARKER } from "../../../../copilot/constants.ts";
 import { createSubLogger } from "../../../../logger.ts";
-import { extractPiSessionId, extractPiAgent } from "./system-transform.ts";
 import type { PiEventType } from "./event-bridge.ts";
 import { setBoundedMap } from "../../../collections.ts";
+import {
+  extensionEventAgent,
+  extensionEventSessionId,
+  extensionField,
+  isExtensionRecord,
+  subscribeExtensionEvent,
+  type PiExtensionEventHost,
+} from "../extension-api.ts";
 
 /** Upper bound on dedup fingerprints remembered per pipeline instance. */
 export const PI_CHAT_ACTIVATION_DEDUP_LIMIT = 512;
@@ -140,48 +149,71 @@ function extractUserText(content: unknown): string {
   return "";
 }
 
-/** Loose shape of a message parsed from the Pi JSONL session file. */
-type JsonlMessage = {
-  info?: { role?: string; id?: string };
-  parts?: Array<{ type?: string; text?: string }>;
+/** Loose canonical shape of a message parsed from the session transcript. */
+type TranscriptMessage = {
+  info?: { role?: string; id?: string; time?: { created?: number } };
+  parts?: Array<{ type?: string; text?: unknown }>;
 };
 
 /**
- * Find the LAST user message in a session's parsed JSONL messages and return
- * its text plus its message id (when present). Returns `null` when the
- * session has no user message with text.
+ * Find the LAST user message in a session's transcript and return its text
+ * (every text part joined by newlines, matching the live path) plus its
+ * timestamp when present. Returns `null` when the session has no user message
+ * with text.
  */
 function lastUserMessage(
-  messages: JsonlMessage[],
-): { text: string; id?: string } | null {
+  messages: readonly unknown[],
+): { text: string; timestamp?: number } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg?.info?.role !== "user") continue;
-    const textPart = (msg.parts ?? []).find(
-      (p) => p?.type === "text" && typeof p?.text === "string",
-    );
-    if (textPart?.text) return { text: textPart.text, id: msg.info?.id };
+    const msg = messages[i] as TranscriptMessage | null | undefined;
+    if (!msg || !isExtensionRecord(msg.info) || msg.info.role !== "user") continue;
+    const parts = Array.isArray(msg.parts) ? msg.parts : [];
+    const texts: string[] = [];
+    for (const part of parts) {
+      if (
+        isExtensionRecord(part) &&
+        part.type === "text" &&
+        typeof part.text === "string"
+      ) {
+        texts.push(part.text);
+      }
+    }
+    const text = texts.join("\n");
+    if (text.length === 0) continue;
+    const created = isExtensionRecord(msg.info.time)
+      ? msg.info.time.created
+      : undefined;
+    const timestamp =
+      typeof created === "number" && Number.isFinite(created) && created > 0
+        ? created
+        : undefined;
+    return timestamp === undefined ? { text } : { text, timestamp };
   }
   return null;
 }
 
-/**
- * Dedup fingerprint for a live event — prefers the message id so identical
- * follow-up messages are still processed, falling back to a text token only
- * when the event carries no id at all.
- */
-function eventFingerprint(event: Record<string, unknown>, text: string): string {
-  if (typeof event.messageID === "string" && event.messageID.length > 0) {
-    return event.messageID;
-  }
-  if (typeof event.id === "string" && event.id.length > 0) return event.id;
-  return `evt:${text}`;
+/** Normalize a host message timestamp (positive finite epoch-ms only). */
+function messageTimestamp(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
 }
 
 /**
- * Detect an explicit resume/restore signal on a message_start event. Only
- * these (and legacy events without any role) may trigger the JSONL transcript
- * fallback, so ordinary live assistant events never pay O(transcript) I/O.
+ * Shared short fingerprint for the live and fallback paths. The prompt text
+ * is hashed (never stored raw) and the host message timestamp is included
+ * when available so two distinct prompts with identical text are not folded.
+ */
+function chatFingerprint(text: string, timestamp?: number): string {
+  const digest = createHash("sha256").update(text, "utf8").digest("hex").slice(0, 24);
+  return timestamp === undefined ? `u:${digest}` : `u:${timestamp}:${digest}`;
+}
+
+/**
+ * Detect an explicit legacy resume/restore signal on a message_start event.
+ * Current hosts signal restores through the `session_start` event's `reason`;
+ * this keeps old synthetic events working while ordinary live assistant
+ * events never pay O(transcript) I/O.
  */
 function isResumeOrRestoreEvent(event: Record<string, unknown>): boolean {
   if (
@@ -203,6 +235,14 @@ function isResumeOrRestoreEvent(event: Record<string, unknown>): boolean {
   }
   return false;
 }
+
+/** Host `session_start` reasons that mean there may be a prior transcript. */
+const RESTORE_SESSION_START_REASONS: ReadonlySet<string> = new Set([
+  "startup",
+  "reload",
+  "resume",
+  "fork",
+]);
 
 // ── Runner ───────────────────────────────────────────────────────────────────
 
@@ -250,28 +290,42 @@ export async function runPiChatActivation(
   options: PiChatActivationRunOptions,
 ): Promise<PiChatActivationResult> {
   const { state, deps, activeAgent } = options;
+  const eventRecord: Record<string, unknown> = isExtensionRecord(event) ? event : {};
 
-  const sessionID = extractPiSessionId(event, options.ctx);
+  const sessionID = extensionEventSessionId(eventRecord, options.ctx);
   if (!sessionID) {
     log.debug("runPiChatActivation: no session id — skipping");
     return { processed: false };
   }
-  const agent = extractPiAgent(event, activeAgent, options.ctx);
+  const agent = extensionEventAgent(eventRecord, activeAgent, options.ctx, (err) => {
+    log.debug("extractPiAgent: activeAgent.get() threw", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
   const dedup = dedupFor(options.dedup, options);
 
+  const eventType = extensionField(eventRecord, "type");
+  const isSessionStartEvent = eventType === "session_start";
+
   // ── Primary: the event itself is a user message ────────────────────────
-  // pi 0.81.x message_start carries message.role; legacy events may carry a
-  // top-level role instead.
-  const rawMessage = event.message as
-    | { role?: unknown; content?: unknown }
-    | undefined;
+  // Host MessageStartEvent shape: { type, message: AgentMessage }, where a
+  // user message carries role "user", content and timestamp. Legacy events
+  // may carry a top-level role instead.
+  const rawMessageField = extensionField(eventRecord, "message");
+  const rawMessage = isExtensionRecord(rawMessageField)
+    ? rawMessageField
+    : undefined;
   const isEventUserMessage =
-    rawMessage?.role === "user" || event.role === "user";
+    !isSessionStartEvent &&
+    (rawMessage?.role === "user" || extensionField(eventRecord, "role") === "user");
 
   if (isEventUserMessage) {
-    const text = extractUserText(rawMessage?.content ?? event.text);
-    const fingerprint = eventFingerprint(event, text);
-    if (fingerprint && dedup.get(sessionID) === fingerprint) {
+    const text = extractUserText(
+      rawMessage?.content ?? extensionField(eventRecord, "text"),
+    );
+    const timestamp = messageTimestamp(rawMessage?.timestamp);
+    const fingerprint = chatFingerprint(text, timestamp);
+    if (dedup.get(sessionID) === fingerprint) {
       // Re-emitted message — already handled.
       return { processed: false };
     }
@@ -281,27 +335,36 @@ export async function runPiChatActivation(
       state,
       deps,
     );
-    if (fingerprint) rememberFingerprint(dedup, sessionID, fingerprint);
+    rememberFingerprint(dedup, sessionID, fingerprint);
     return { processed: true };
   }
 
-  // Current Pi emits an assistant message_start for every assistant turn.
-  // Those are live events, not session-restore signals, so do not fall back
-  // to reading the whole JSONL transcript for them. The fallback remains for
-  // legacy events without a role and for explicit resume/restore signals.
-  const isEventAssistantMessage =
-    rawMessage?.role === "assistant" || event.role === "assistant";
-  if (isEventAssistantMessage && !isResumeOrRestoreEvent(event)) {
-    return { processed: false };
+  // ── Restore gate ────────────────────────────────────────────────────────
+  // Host: `session_start` with reason "new" has no history to restore;
+  // reasons "startup"/"reload"/"resume"/"fork" may have a prior transcript
+  // and restore function activation state. Legacy message_start events with
+  // no role or an explicit resume signal keep the old fallback behavior.
+  if (isSessionStartEvent) {
+    const reason = extensionField(eventRecord, "reason");
+    if (typeof reason !== "string" || !RESTORE_SESSION_START_REASONS.has(reason)) {
+      return { processed: false };
+    }
+  } else {
+    const isEventAssistantMessage =
+      rawMessage?.role === "assistant" ||
+      extensionField(eventRecord, "role") === "assistant";
+    if (isEventAssistantMessage && !isResumeOrRestoreEvent(eventRecord)) {
+      return { processed: false };
+    }
   }
 
-  // ── Fallback: replay the last JSONL user message of the invoking session ─
-  // Fires for events that do not identify a user message (legacy Pi versions
-  // without message.role, or a resumed/restored session). Restores function
-  // activation state that was lost when the extension reloaded mid-session.
-  let messages: JsonlMessage[];
+  // ── Fallback: replay the last transcript user message ────────────────────
+  // Fires on a restoring session_start, legacy events that do not identify a
+  // user message, or an explicit resume/restore signal. Restores function
+  // activation state lost when the extension reloaded mid-session.
+  let messages: unknown[];
   try {
-    messages = (await deps.session.messages(sessionID)) as unknown as JsonlMessage[];
+    messages = (await deps.session.messages(sessionID)) as unknown[];
   } catch (err) {
     log.debug("runPiChatActivation: session read failed", {
       sessionID,
@@ -309,6 +372,7 @@ export async function runPiChatActivation(
     });
     return { processed: false };
   }
+  if (!Array.isArray(messages)) return { processed: false };
 
   const last = lastUserMessage(messages);
   if (!last) return { processed: false };
@@ -317,7 +381,7 @@ export async function runPiChatActivation(
   // messages (chat-message.ts:26-29 predicate).
   if (isSyntheticInjection(last.text)) return { processed: false };
 
-  const fingerprint = last.id ? last.id : `jsonl:${last.text}`;
+  const fingerprint = chatFingerprint(last.text, last.timestamp);
   if (dedup.get(sessionID) === fingerprint) {
     return { processed: false };
   }
@@ -335,8 +399,8 @@ export async function runPiChatActivation(
 // ── Wiring ───────────────────────────────────────────────────────────────────
 
 export interface WirePiChatActivationOptions {
-  /** Pi ExtensionAPI instance (loosely typed optional peer dependency). */
-  pi: any;
+  /** Structural Pi extension host surface (optional peer dependency). */
+  pi: PiExtensionEventHost;
   /** S6 hook state (the shared pipeline's `state`). */
   state: HookState;
   /** S6 hook deps (the shared pipeline's `deps`). */
@@ -356,17 +420,16 @@ export interface WirePiChatActivationOptions {
 
 export interface PiChatActivationWireResult {
   /**
-   * Remove the subscription. Pi's `pi.on` has no unsubscribe API, so this is
-   * a no-op kept for uniform shutdown — same convention as
-   * `wirePiSessionStatusEvents`.
+   * Remove the Pi-side subscriptions (host `pi.on` returns an unsubscribe
+   * function) and drop the pipeline's dedup state. Safe to call repeatedly.
    */
   unsubscribe: () => void;
 }
 
 /**
- * Subscribe `pi.on("message_start")` and route every event through
- * `runPiChatActivation` using the shared S6 pipeline state/deps. Degrades
- * gracefully when the Pi API lacks `.on()`.
+ * Subscribe `pi.on("message_start")` and `pi.on("session_start")`, routing
+ * every event through `runPiChatActivation` using the shared S6 pipeline
+ * state/deps. Degrades gracefully when the Pi API lacks `.on()`.
  */
 export function wirePiChatActivation(
   options: WirePiChatActivationOptions,
@@ -378,42 +441,75 @@ export function wirePiChatActivation(
     return { unsubscribe: () => {} };
   }
 
-  if (typeof pi?.on !== "function") {
+  if (typeof pi.on !== "function") {
     log.debug("Pi API lacks .on() — chat activation not wired");
     return { unsubscribe: () => {} };
   }
 
   // One dedup map per wiring/pipeline instance; bounded per map.
   const dedup = new Map<string, string>();
+  const unsubscribers: Array<() => void> = [];
+  let active = true;
 
-  // `satisfies PiEventType` keeps the hook name checked against the host's Extension API
-  // union even though `pi` itself is loosely typed (optional peer).
-  pi.on("message_start" satisfies PiEventType, async (event: unknown, ctx: unknown) => {
-    try {
-      await runPiChatActivation(
-        (event ?? {}) as Record<string, unknown>,
-        {
-          ctx: (ctx ?? undefined) as Record<string, unknown> | undefined,
-          state,
-          deps,
-          activeAgent,
-          dedup,
-        },
-      );
-    } catch (err) {
-      // Never throw into the Pi runtime — log and move on.
-      log.debug("message_start activation handler error", {
-        error: err instanceof Error ? err.message : String(err),
+  const makeHandler = (eventName: string) =>
+    async (event: unknown, ctx: unknown): Promise<void> => {
+      if (!active) return;
+      try {
+        await runPiChatActivation(
+          isExtensionRecord(event) ? event : {},
+          {
+            ctx: isExtensionRecord(ctx)
+              ? ctx
+              : isExtensionRecord(pi.ctx)
+                ? pi.ctx
+                : undefined,
+            state,
+            deps,
+            activeAgent,
+            dedup,
+          },
+        );
+      } catch (err) {
+        // Never throw into the Pi runtime — log and move on.
+        log.debug(`${eventName} activation handler error`, {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    };
+
+  const subscribe = (eventName: PiEventType): void => {
+    const result = subscribeExtensionEvent(pi, eventName, makeHandler(eventName));
+    if (!result.ok) {
+      log.debug("Pi chat activation subscription failed", {
+        event: eventName,
+        error: result.error instanceof Error ? result.error.message : String(result.error),
       });
+      return;
     }
-  });
+    if (result.unsubscribe !== undefined) unsubscribers.push(result.unsubscribe);
+  };
 
-  log.info("Pi chat activation wired — message_start → handleChatMessage");
+  // `satisfies PiEventType` keeps the hook names checked against the host's
+  // Extension API union even though `pi` is a structural optional-peer surface.
+  subscribe("message_start" satisfies PiEventType);
+  subscribe("session_start" satisfies PiEventType);
+
+  log.info("Pi chat activation wired — message_start/session_start → handleChatMessage");
 
   return {
     unsubscribe: () => {
-      // No Pi-side unsubscribe API; drop the pipeline's dedup state.
+      if (!active) return;
+      active = false;
       dedup.clear();
+      for (const unsubscribe of unsubscribers.splice(0)) {
+        try {
+          unsubscribe();
+        } catch (err) {
+          log.debug("Pi chat activation unsubscribe failed", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
     },
   };
 }

@@ -216,15 +216,12 @@ describe("PiLightweightServiceStack extraTools channel", () => {
       on: () => {},
     };
 
-    const stack = new PiLightweightServiceStack(
-      mockPi,
-      [makeRole()],
-      undefined, // sessionDir
-      undefined, // dispatchTools (disabled — graph-only orchestration)
-      undefined, // loopTools (withheld — orchestration is graph-only)
-      undefined, // taskTools
-      buildExtraTools(), // extraTools
-    );
+    const stack = new PiLightweightServiceStack({
+      pi: mockPi,
+      resolvedRoles: [makeRole()],
+      // dispatchTools/loopTools/taskTools intentionally omitted (graph-only).
+      extraTools: buildExtraTools(),
+    });
 
     const count = await stack.init();
 
@@ -258,17 +255,13 @@ describe("PiLightweightServiceStack extraTools channel", () => {
   it("overrides shared memory_update without registering it twice", async () => {
     const registeredNames: string[] = [];
     const override = createMemoryUpdateTool();
-    const stack = new PiLightweightServiceStack(
-      {
+    const stack = new PiLightweightServiceStack({
+      pi: {
         registerTool: (toolDef: any) => registeredNames.push(toolDef.name),
       },
-      [makeRole()],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      { memory_update: override },
-    );
+      resolvedRoles: [makeRole()],
+      extraTools: { memory_update: override },
+    });
 
     expect(await stack.init()).toBe(BASE_TOOL_COUNT);
     expect(stack.getCanonicalTools().memory_update).toBe(override);

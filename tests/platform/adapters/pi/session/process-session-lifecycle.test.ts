@@ -6,37 +6,55 @@
  *   - H-1: messages(limit) is a tail window on process-managed records.
  *   - M-13: sidecar persistence returns failure instead of silently dropping.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PiProcessSessionAdapter } from "../../../../../src/platform/adapters/pi/session/process-session.ts";
 import { appendEvent, writeSystemPrompt, readSession, cleanup } from "../../../../../src/platform/adapters/pi/session/sidecar-persister.ts";
+import { createTempWorkspaces } from "../../../../helpers/temp-workspace.ts";
+import { drainSidecarPersistence } from "../helpers/sidecar-persistence-tracker.ts";
 
+vi.mock("../../../../../src/platform/adapters/pi/session/sidecar-persister.ts", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("../../../../../src/platform/adapters/pi/session/sidecar-persister.ts")
+  >();
+  const { trackSidecarPersistence } = await import("../helpers/sidecar-persistence-tracker.ts");
+  return trackSidecarPersistence(actual);
+});
+
+const workspaces = createTempWorkspaces();
 let workspace: string;
 let originalCwd: string;
 let originalBin: string | undefined;
 
 beforeEach(() => {
-  workspace = realpathSync(mkdtempSync(join(tmpdir(), "pi-process-lifecycle-")));
+  const created = realpathSync(mkdtempSync(join(tmpdir(), "pi-process-lifecycle-")));
+  workspaces.adopt(created);
+  workspace = created;
   originalCwd = process.cwd();
   originalBin = process.env.PI_BIN_PATH;
   process.chdir(workspace);
 });
 
-afterEach(() => {
-  process.chdir(originalCwd);
-  if (originalBin === undefined) delete process.env.PI_BIN_PATH;
-  else process.env.PI_BIN_PATH = originalBin;
-  rmSync(workspace, { recursive: true, force: true });
+afterEach(async () => {
+  try {
+    await drainSidecarPersistence();
+  } finally {
+    process.chdir(originalCwd);
+    if (originalBin === undefined) delete process.env.PI_BIN_PATH;
+    else process.env.PI_BIN_PATH = originalBin;
+    await workspaces.disposeAll();
+  }
 });
 
-async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 200; i += 1) {
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 3000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
     if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 describe("PiProcessSessionAdapter spawn error lifecycle (H-2)", () => {

@@ -102,20 +102,25 @@ function unknownAnswer(reason: string): OutcomeExecutionLookup {
   return Object.freeze({ kind: "unknown" as const, reason });
 }
 
-/**
- * Dispatch statuses that END an execution (the manager's own terminal set,
- * `src/dispatch/core/manager.ts` `TERMINAL_STATUSES` plus the async-dispatch
- * `awaiting_approval` pause, which is NOT an end).
- */
-const TERMINAL_STATUSES: ReadonlySet<string> = new Set<string>([
-  "completed",
+/** A terminal status that is a COMPLETION, as opposed to an end that is not. */
+const COMPLETION_STATUSES: ReadonlySet<string> = new Set<string>(["completed"]);
+
+/** Terminal dispatch statuses that are NOT a natural completion. */
+const NON_COMPLETION_STATUSES: ReadonlySet<string> = new Set<string>([
   "error",
   "cancelled",
   "timeout",
 ]);
 
-/** A terminal status that is a COMPLETION, as opposed to an end that is not. */
-const COMPLETION_STATUSES: ReadonlySet<string> = new Set<string>(["completed"]);
+/**
+ * Dispatch statuses that END an execution (the manager's own terminal set,
+ * derived from the completion/non-completion partition so the sets cannot
+ * drift apart).
+ */
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set<string>([
+  ...COMPLETION_STATUSES,
+  ...NON_COMPLETION_STATUSES,
+]);
 
 /** What the platform observed about one attempt. */
 export type PiOutcomeSettlement =
@@ -167,6 +172,15 @@ export interface PiOutcomeDispatchPort {
    * record read back ({@link PiOutcomeDispatchPort.getTask}) is.
    */
   cancelTask?(taskId: string): Promise<boolean>;
+  /**
+   * Remove a previously registered termination listener
+   * (`DispatchManager.removeTaskTerminatedListener`). Optional: close still
+   * drops its own references when the manager does not expose removal.
+   */
+  removeTaskTerminatedListener?(
+    taskId: string,
+    callback: (taskId: string, status: string) => void,
+  ): void;
 }
 
 export interface PiOutcomeDeliveryOptions {
@@ -200,12 +214,16 @@ export interface PiOutcomeDeliveryOptions {
   readonly loggerName?: string;
 }
 
-/** Terminal dispatch statuses that are NOT a natural completion. */
-const NON_COMPLETION_STATUSES: ReadonlySet<string> = new Set<string>([
-  "error",
-  "cancelled",
-  "timeout",
-]);
+interface PiNativeWatch {
+  readonly timer: ReturnType<typeof setInterval>;
+  readonly callbacks: Set<() => void>;
+  readonly execution: HostExecutionIdentity;
+}
+
+interface PiManagerListener {
+  readonly taskId: string;
+  readonly callback: (taskId: string, status: string) => void;
+}
 
 /**
  * The Pi delivery seam, one per host process, and STATELESS about invocations:
@@ -215,15 +233,27 @@ const NON_COMPLETION_STATUSES: ReadonlySet<string> = new Set<string>([
 export class PiOutcomeDelivery {
   private readonly log;
   private closed = false;
-  private readonly completionWatches = new Set<ReturnType<typeof setInterval>>();
-  close(): void {
-    this.closed = true;
-    for (const timer of this.completionWatches) clearInterval(timer);
-    this.completionWatches.clear();
-    this.attempts.clear();
-  }
   /** request per launched task id, so a terminal callback can name the attempt. */
   private readonly attempts = new Map<string, OutcomeDispatchRequest>();
+  /** termination listener registered per launched task, released on settle/close. */
+  private readonly taskListeners = new Map<string, PiManagerListener>();
+  /** every manager listener (task or watch) for close-time removal. */
+  private readonly managerListeners = new Set<PiManagerListener>();
+  /** live native-completion polls de-duplicated by execution identity. */
+  private readonly nativeWatches = new Map<string, PiNativeWatch>();
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const watch of this.nativeWatches.values()) clearInterval(watch.timer);
+    this.nativeWatches.clear();
+    for (const listener of [...this.managerListeners]) {
+      this.removeManagerListener(listener);
+    }
+    this.managerListeners.clear();
+    this.taskListeners.clear();
+    this.attempts.clear();
+  }
 
   constructor(private readonly opts: PiOutcomeDeliveryOptions) {
     this.log = createSubLogger(opts.loggerName ?? "pi-outcome-dispatch");
@@ -278,6 +308,13 @@ export class PiOutcomeDelivery {
             execution: Object.freeze({ executionId: task.sessionId, taskId: task.id }),
           });
         }
+        return unknownAnswer(
+          "one dispatch task carries the stable key " +
+          JSON.stringify(key) +
+          " but its record names no native session, so the execution for effect " +
+          JSON.stringify(probe.effect.effectId) +
+          " cannot be confirmed",
+        );
       }
       if (matches.length > 1) {
         return unknownAnswer(
@@ -380,21 +417,119 @@ export class PiOutcomeDelivery {
       return "unsupported";
     }
     if (known === undefined) return "unsupported";
-    this.opts.manager.onTaskTerminated(taskId, () => { if (!this.closed) onEnded(); });
+    let listener: PiManagerListener | undefined;
+    let fired = false;
+    const callback = (_taskId: string, _status: string): void => {
+      fired = true;
+      if (listener !== undefined) this.removeManagerListener(listener);
+      if (this.closed) return;
+      try {
+        onEnded();
+      } catch (error) {
+        this.log.warn("Pi outcome dispatch: completion watch callback threw", {
+          taskId,
+          error: errorText(error),
+        });
+      }
+    };
+    try {
+      listener = this.addManagerListener(taskId, callback);
+    } catch (error) {
+      this.log.warn("Pi outcome dispatch: watchCompletion registration failed", {
+        taskId,
+        error: errorText(error),
+      });
+      return "unsupported";
+    }
+    if (fired) this.removeManagerListener(listener);
     return "watching";
   };
 
   private watchNativeCompletion(execution: HostExecutionIdentity, onEnded: () => void): void {
+    if (this.closed) return;
+    const key = this.executionWatchKey(execution);
+    const existing = this.nativeWatches.get(key);
+    if (existing !== undefined) {
+      existing.callbacks.add(onEnded);
+      return;
+    }
+    const callbacks = new Set<() => void>([onEnded]);
     const timer = setInterval(() => {
-      if (this.closed) return;
-      const observation = this.observeExecution(execution);
+      if (this.closed) {
+        clearInterval(timer);
+        this.nativeWatches.delete(key);
+        return;
+      }
+      let observation: ReturnType<HostExecutionObservationPort>;
+      try {
+        observation = this.observeExecution(execution);
+      } catch (error) {
+        this.log.error("Pi outcome dispatch: completion watch observation threw", {
+          executionId: execution.executionId,
+          taskId: execution.taskId,
+          error: errorText(error),
+        });
+        clearInterval(timer);
+        this.nativeWatches.delete(key);
+        return;
+      }
       if (observation.kind !== "completed" && observation.kind !== "failed") return;
       clearInterval(timer);
-      this.completionWatches.delete(timer);
-      onEnded();
+      this.nativeWatches.delete(key);
+      for (const callback of callbacks) {
+        try {
+          callback();
+        } catch (error) {
+          this.log.warn("Pi outcome dispatch: completion watch callback threw", {
+            executionId: execution.executionId,
+            error: errorText(error),
+          });
+        }
+      }
     }, 250);
     timer.unref();
-    this.completionWatches.add(timer);
+    this.nativeWatches.set(key, { timer, callbacks, execution });
+  }
+
+  private executionWatchKey(execution: HostExecutionIdentity): string {
+    return `${execution.executionId}\u0000${execution.taskId ?? ""}`;
+  }
+
+  private cancelNativeWatches(execution: HostExecutionIdentity): void {
+    const key = this.executionWatchKey(execution);
+    const watch = this.nativeWatches.get(key);
+    if (watch === undefined) return;
+    clearInterval(watch.timer);
+    this.nativeWatches.delete(key);
+  }
+
+  private addManagerListener(
+    taskId: string,
+    callback: (taskId: string, status: string) => void,
+  ): PiManagerListener {
+    const listener: PiManagerListener = { taskId, callback };
+    this.managerListeners.add(listener);
+    try {
+      this.opts.manager.onTaskTerminated(taskId, callback);
+    } catch (error) {
+      this.managerListeners.delete(listener);
+      throw error;
+    }
+    return listener;
+  }
+
+  private removeManagerListener(listener: PiManagerListener): void {
+    if (!this.managerListeners.delete(listener)) return;
+    const remove = this.opts.manager.removeTaskTerminatedListener;
+    if (typeof remove !== "function") return;
+    try {
+      remove.call(this.opts.manager, listener.taskId, listener.callback);
+    } catch (error) {
+      this.log.debug("Pi outcome dispatch: removeTaskTerminatedListener failed", {
+        taskId: listener.taskId,
+        error: errorText(error),
+      });
+    }
   }
 
   /**
@@ -455,8 +590,22 @@ export class PiOutcomeDelivery {
         });
       }
       const status = this.dispatchTaskStatusOf(taskId);
-      if (status === "cancelled" && this.opts.confirmWorkerStopped && probe.execution && !await this.opts.confirmWorkerStopped(probe.execution)) {
-        return { kind: "requested", reason: "The Pi cancellation was issued, but native process termination has not been observed" };
+      if (status === "cancelled" && this.opts.confirmWorkerStopped && probe.execution) {
+        let stopped: boolean;
+        try {
+          stopped = await this.opts.confirmWorkerStopped(probe.execution);
+        } catch (error) {
+          return Object.freeze({
+            kind: "requested" as const,
+            reason:
+              "The Pi cancellation was issued, but confirming native process termination threw (" +
+              errorText(error) +
+              "), so the stop is not confirmed",
+          });
+        }
+        if (!stopped) {
+          return { kind: "requested", reason: "The Pi cancellation was issued, but native process termination has not been observed" };
+        }
       }
       if (status === "cancelled") {
         return Object.freeze({
@@ -518,12 +667,162 @@ export class PiOutcomeDelivery {
     }
   }
 
+  /** Report a start failure without letting the callback throw into a Promise tail. */
+  private reportStartFailure(
+    request: OutcomeDispatchRequest,
+    effect: OutcomeDispatchEffectKey,
+    reason: string,
+  ): void {
+    try {
+      this.opts.onStartFailed(request, effect, reason);
+    } catch (error) {
+      this.log.error("Pi outcome dispatch: onStartFailed callback threw", {
+        graphId: request.graphId,
+        attemptId: request.attemptId,
+        error: errorText(error),
+      });
+    }
+  }
+
+  private handleLaunchFulfilled(
+    request: OutcomeDispatchRequest,
+    effect: OutcomeDispatchEffectKey,
+    task: DispatchTask,
+  ): void {
+    if (this.closed) return;
+    this.attempts.set(task.id, request);
+    const execution = { executionId: task.sessionId, taskId: task.id };
+    // The platform named the task, so the host can record the execution it
+    // created; the terminal callback below may then settle against a
+    // `created` row instead of an unknown one.
+    if (task.sessionId) {
+      try {
+        this.opts.onStarted?.(request, effect, execution);
+      } catch (error) {
+        this.attempts.delete(task.id);
+        this.reportStartFailure(
+          request,
+          effect,
+          "onStarted callback failed: " + errorText(error),
+        );
+        return;
+      }
+      if (this.closed) {
+        this.attempts.delete(task.id);
+        return;
+      }
+    }
+    const settle = (status: string): void => {
+      this.settleTask(task.id, request, execution, status);
+    };
+    try {
+      const listener = this.addManagerListener(task.id, (_taskId, status) => settle(status));
+      this.taskListeners.set(task.id, listener);
+    } catch (error) {
+      this.attempts.delete(task.id);
+      this.reportStartFailure(
+        request,
+        effect,
+        "manager.onTaskTerminated failed: " + errorText(error),
+      );
+      return;
+    }
+    if (this.opts.observeWorker) {
+      try {
+        this.watchNativeCompletion(execution, () => settle("native-end"));
+      } catch (error) {
+        this.log.warn("Pi outcome dispatch: native completion watch failed", {
+          graphId: request.graphId,
+          attemptId: request.attemptId,
+          error: errorText(error),
+        });
+      }
+    }
+  }
+
+  private settleTask(
+    taskId: string,
+    request: OutcomeDispatchRequest,
+    execution: HostExecutionIdentity,
+    status: string,
+  ): void {
+    if (this.closed) return;
+    try {
+      const observed = this.attempts.get(taskId);
+      if (observed === undefined) return;
+      let native: ReturnType<HostExecutionObservationPort> | undefined;
+      if (this.opts.observeWorker) {
+        try {
+          native = this.opts.observeWorker(execution);
+        } catch (error) {
+          this.attempts.delete(taskId);
+          this.releaseTaskResources(taskId, execution);
+          this.reportSettledSafe({
+            kind: "failed",
+            request: observed,
+            reason: "observeWorker failed: " + errorText(error),
+          });
+          return;
+        }
+      }
+      if (native && native.kind !== "completed" && native.kind !== "failed") return;
+      this.attempts.delete(taskId);
+      this.releaseTaskResources(taskId, execution);
+      const settled = (native ? native.kind === "completed" : status === "completed")
+        ? { kind: "completed" as const, request: observed }
+        : {
+            kind: "failed" as const,
+            request: observed,
+            reason: native?.kind === "failed"
+              ? native.reason
+              : "The Pi dispatch task ended with status " + JSON.stringify(status) +
+                (NON_COMPLETION_STATUSES.has(status) ? "" : " (not a completion)"),
+          };
+      this.reportSettledSafe(settled);
+    } catch (error) {
+      this.log.error("Pi outcome dispatch: settlement failed", {
+        taskId,
+        graphId: request.graphId,
+        attemptId: request.attemptId,
+        error: errorText(error),
+      });
+    }
+  }
+
+  private reportSettledSafe(settlement: PiOutcomeSettlement): void {
+    try {
+      this.opts.onSettled(settlement);
+    } catch (error) {
+      this.log.error("Pi outcome dispatch: onSettled callback threw", {
+        graphId: settlement.request.graphId,
+        attemptId: settlement.request.attemptId,
+        kind: settlement.kind,
+        error: errorText(error),
+      });
+    }
+  }
+
+  private releaseTaskResources(taskId: string, execution: HostExecutionIdentity): void {
+    const listener = this.taskListeners.get(taskId);
+    if (listener !== undefined) {
+      this.taskListeners.delete(taskId);
+      this.removeManagerListener(listener);
+    }
+    this.cancelNativeWatches(execution);
+  }
+
   deliver = (
     request: OutcomeDispatchRequest,
     effect: OutcomeDispatchEffectKey,
     invocation?: HostDispatchInvocation,
     inputView?: DeliveredInputView,
   ): void => {
+    if (this.closed) {
+      throw new Error(
+        "Pi outcome dispatch: delivery is closed; refusing to start a new run for graph " +
+        JSON.stringify(request.graphId),
+      );
+    }
     const parentSessionId = invocation?.sessionId;
     if (parentSessionId === undefined || parentSessionId.length === 0) {
       throw new Error(
@@ -559,47 +858,55 @@ export class PiOutcomeDelivery {
       inputView,
       request,
     );
-    void Promise.resolve(launched).then(
-      (task) => {
-        this.attempts.set(task.id, request);
-        // The platform named the task, so the host can record the execution it
-        // created; the terminal callback below may then settle against a
-        // `created` row instead of an unknown one.
-        if (task.sessionId) {
-          if (this.closed) return;
-          this.opts.onStarted?.(request, effect, {
-            executionId: task.sessionId,
-            taskId: task.id,
+    // Synchronous launch throws propagate to the caller (the host records the
+    // undelivered effect); asynchronous rejection and ANY exception thrown by
+    // the fulfillment/rejection port callbacks are caught here and reported
+    // through onStartFailed so the chain can never become an unhandled reject.
+    void Promise.resolve(launched)
+      .then(
+        (task) => {
+          try {
+            this.handleLaunchFulfilled(request, effect, task);
+          } catch (error) {
+            this.attempts.delete(task.id);
+            this.releaseTaskResources(task.id, {
+              executionId: task.sessionId,
+              taskId: task.id,
+            });
+            this.log.error("Pi outcome dispatch: delivery fulfillment failed", {
+              graphId: request.graphId,
+              attemptId: request.attemptId,
+              error: errorText(error),
+            });
+            this.reportStartFailure(
+              request,
+              effect,
+              "delivery fulfillment failed: " + errorText(error),
+            );
+          }
+        },
+        (err: unknown) => {
+          this.log.warn("Pi outcome dispatch: launch rejected", {
+            graphId: request.graphId,
+            attemptId: request.attemptId,
+            error: errorText(err),
           });
-        }
-        const execution = { executionId: task.sessionId, taskId: task.id };
-        const settle = (status: string) => {
-          if (this.closed) return;
-          const observed = this.attempts.get(task.id);
-          if (observed === undefined) return;
-          const native = this.opts.observeWorker?.(execution);
-          if (native && native.kind !== "completed" && native.kind !== "failed") return;
-          this.attempts.delete(task.id);
-          this.opts.onSettled(
-            (native ? native.kind === "completed" : status === "completed")
-              ? { kind: "completed", request: observed }
-              : { kind: "failed", request: observed,
-                reason: native?.kind === "failed" ? native.reason :
-                  "The Pi dispatch task ended with status " + JSON.stringify(status) +
-                  (NON_COMPLETION_STATUSES.has(status) ? "" : " (not a completion)") },
-          );
-        };
-        this.opts.manager.onTaskTerminated(task.id, (_taskId, status) => settle(status));
-        if (this.opts.observeWorker) this.watchNativeCompletion(execution, () => settle("native-end"));
-      },
-      (err: unknown) => {
-        this.log.warn("Pi outcome dispatch: launch rejected", {
+          this.reportStartFailure(request, effect, errorText(err));
+        },
+      )
+      .catch((err: unknown) => {
+        // Defensive tail: no port callback failure may become an unhandled
+        // rejection. reportStartFailure itself never throws.
+        this.log.error("Pi outcome dispatch: delivery callback failed", {
           graphId: request.graphId,
           attemptId: request.attemptId,
           error: errorText(err),
         });
-        this.opts.onStartFailed(request, effect, errorText(err));
-      },
-    );
+        this.reportStartFailure(
+          request,
+          effect,
+          "delivery callback failed: " + errorText(err),
+        );
+      });
   };
 }

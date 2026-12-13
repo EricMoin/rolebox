@@ -311,3 +311,74 @@ describe("runPiSystemTransform — resolution and early return", () => {
     expect(result).toContain(fnName);
   });
 });
+
+describe("runPiSystemTransform — guarded degradation (P2-12)", () => {
+  it("degrades without throwing when sessionManager.getSessionId throws", async () => {
+    const result = await runPiSystemTransform(
+      {
+        event: { systemPrompt: "BASE" },
+        baseSection: "\nSECTION",
+        ctx: {
+          sessionManager: {
+            getSessionId: () => {
+              throw new Error("host session manager exploded");
+            },
+          },
+        },
+      },
+      new HookState(),
+      makeDeps(tmpDir, {}),
+    );
+    // No session id could be resolved, so the caller keeps its static prompt
+    // (the transform resolves to undefined instead of throwing into Pi).
+    expect(result).toBeUndefined();
+  });
+
+  it("degrades to the base prompt when the active-agent ref throws", async () => {
+    const result = await runPiSystemTransform(
+      {
+        event: { systemPrompt: "BASE", sessionID: "sess-throw" },
+        activeAgent: {
+          get: () => {
+            throw new Error("active agent read failed");
+          },
+        },
+      },
+      new HookState(),
+      makeDeps(tmpDir, {}),
+    );
+    expect(result).toBe("BASE");
+  });
+
+  it("skips empty session ids and falls back to the extension context session id", async () => {
+    const result = await runPiSystemTransform(
+      {
+        event: { systemPrompt: "BASE", sessionID: "" },
+        ctx: { sessionManager: { getSessionId: () => "sess-fallback" } },
+      },
+      new HookState(),
+      makeDeps(tmpDir, {}),
+    );
+    expect(result).toBe("BASE");
+  });
+
+  it("discards partially built prompt sections when the pipeline throws", async () => {
+    const sid = "sess-partial";
+    const state = new HookState();
+    state.pendingCorrections.set(sid, "SHOULD NOT LEAK");
+    const result = await runPiSystemTransform(
+      {
+        event: { systemPrompt: "BASE", sessionID: sid },
+        baseSection: "\nSTATIC",
+      },
+      state,
+      makeDeps(tmpDir, {
+        availableTools: () => {
+          throw new Error("tool list exploded");
+        },
+      }),
+    );
+    expect(result).toBe("BASE\nSTATIC");
+    expect(result).not.toContain("SHOULD NOT LEAK");
+  });
+});

@@ -1,102 +1,102 @@
 /**
  * PiSessionAdapter tests — filesystem-backed session reading.
  *
- * Verifies that the adapter correctly reads Pi JSONL session files
- * from a temporary fixture directory with realistic session data.
+ * Fixtures are written through the installed Pi host's public SessionManager so
+ * the JSONL files use the real v3 header + typed-entry format and the host's
+ * timestamp-prefixed file naming and encoded-workspace directory layout.
  *
  * @module
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { describe, it, expect, beforeEach, afterEach, beforeAll } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import type { SessionManager as HostSessionManager } from "@earendil-works/pi-coding-agent";
 import { PiSessionAdapter } from "../../../../../src/platform/adapters/pi/session/session.ts";
+import { encodePiWorkspaceDirName } from "../../../../../src/platform/adapters/pi/session/native-session.ts";
 
-// ── Helpers ─────────────────────────────────────────────────────────────────
+type HostAppendMessage = Parameters<HostSessionManager["appendMessage"]>[0];
 
-/**
- * Create a temporary fixture directory with the given workspace path encoding.
- * Returns the temp root path.
- */
-function createFixtureDir(): string {
-  const tmp = mkdtempSync(join(tmpdir(), "pi-session-test-"));
-  return tmp;
+let SessionManager: typeof import("@earendil-works/pi-coding-agent").SessionManager;
+beforeAll(async () => {
+  ({ SessionManager } = await import("@earendil-works/pi-coding-agent"));
+});
+
+// ── Host fixture helpers ────────────────────────────────────────────────────
+
+function userMessage(content: string, timestamp: number): HostAppendMessage {
+  return { role: "user", content, timestamp } as unknown as HostAppendMessage;
 }
 
-/**
- * Build a workspace directory name matching Pi's path encoding.
- * Pi replaces "/" with ";" and prepends ";".
- */
-function encodeWorkspacePath(absPath: string): string {
-  const normalized = absPath.replace(/^\/+/, "");
-  return ";" + normalized.split("/").join(";");
-}
-
-/**
- * Create a minimal message JSON for a user message in a session.
- */
-function userMessage(
-  sessionID: string,
-  messageID: string,
-  text: string,
-  timestamp?: number,
-): object {
-  return {
-    info: {
-      id: messageID,
-      sessionID,
-      role: "user",
-      time: { created: timestamp ?? Date.now() },
-    },
-    parts: [
-      {
-        id: `${messageID}-p1`,
-        sessionID,
-        messageID,
-        type: "text",
-        text,
-      },
-    ],
-  };
-}
-
-/**
- * Create a minimal message JSON for an assistant message.
- */
 function assistantMessage(
-  sessionID: string,
-  messageID: string,
-  text: string,
-  timestamp?: number,
-  modelID?: string,
-): object {
+  content: string | Array<Record<string, unknown>>,
+  timestamp: number,
+  model = "test-model",
+): HostAppendMessage {
   return {
-    info: {
-      id: messageID,
-      sessionID,
-      role: "assistant",
-      time: { created: timestamp ?? Date.now(), completed: (timestamp ?? Date.now()) + 1000 },
-      modelID: modelID ?? "test-model",
+    role: "assistant",
+    content: typeof content === "string" ? [{ type: "text", text: content }] : content,
+    api: "test-api",
+    provider: "test-provider",
+    model,
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
-    parts: [
-      {
-        id: `${messageID}-p1`,
-        sessionID,
-        messageID,
-        type: "text",
-        text,
-      },
-    ],
-  };
+    stopReason: "stop",
+    timestamp,
+    durationMs: 1000,
+  } as unknown as HostAppendMessage;
 }
 
-/**
- * Create a JSONL file with the given message objects (one per line).
- */
-function writeJsonlFile(filePath: string, messages: object[]): void {
-  const lines = messages.map((m) => JSON.stringify(m)).join("\n");
-  writeFileSync(filePath, lines + "\n", "utf-8");
+function toolResultMessage(
+  toolCallId: string,
+  toolName: string,
+  text: string,
+  timestamp: number,
+  options?: { details?: unknown; isError?: boolean },
+): HostAppendMessage {
+  return {
+    role: "toolResult",
+    toolCallId,
+    toolName,
+    content: [{ type: "text", text }],
+    ...(options?.details !== undefined ? { details: options.details } : {}),
+    isError: options?.isError ?? false,
+    timestamp,
+    durationMs: 5,
+  } as unknown as HostAppendMessage;
+}
+
+function rewriteHeaderTimestamp(filePath: string, timestampMs: number): void {
+  const raw = readFileSync(filePath, "utf-8");
+  const lines = raw.split("\n");
+  const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+  header.timestamp = new Date(timestampMs).toISOString();
+  lines[0] = JSON.stringify(header);
+  writeFileSync(filePath, lines.join("\n"), "utf-8");
+}
+
+function createHostSession(input: {
+  cwd: string;
+  id: string;
+  headerTimestamp: number;
+  messages: HostAppendMessage[];
+}): { id: string; filePath: string; entryIds: string[] } {
+  const manager = SessionManager.create(input.cwd, undefined, { id: input.id });
+  const entryIds: string[] = [];
+  for (const message of input.messages) {
+    entryIds.push(manager.appendMessage(message));
+  }
+  const filePath = manager.getSessionFile();
+  if (!filePath) throw new Error("host SessionManager did not persist the fixture session");
+  rewriteHeaderTimestamp(filePath, input.headerTimestamp);
+  return { id: input.id, filePath, entryIds };
 }
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -104,53 +104,81 @@ function writeJsonlFile(filePath: string, messages: object[]): void {
 const SESSION_A_ID = "session-a-123";
 const SESSION_B_ID = "session-b-456";
 const SESSION_C_ID = "other-ws-session-789";
-
-const MESSAGES_A = [
-  userMessage(SESSION_A_ID, "msg-1", "Implement the login feature", 1700000000000),
-  assistantMessage(SESSION_A_ID, "msg-2", "I'll add a login form component", 1700000010000, "claude-3"),
-  userMessage(SESSION_A_ID, "msg-3", "Looks good, ship it", 1700000020000),
-];
-
-const MESSAGES_B = [
-  userMessage(SESSION_B_ID, "msg-1", "Fix the navigation bug", 1700000100000),
-  assistantMessage(SESSION_B_ID, "msg-2", "Found the issue in router config", 1700000110000, "gpt-4"),
-];
-
-const MESSAGES_C = [
-  userMessage(SESSION_C_ID, "msg-1", "Refactor database layer", 1700000200000),
-  assistantMessage(SESSION_C_ID, "msg-2", "Extracted repository pattern", 1700000210000, "claude-3"),
-];
+const TEST_WORKSPACE = resolve("/Users/test/project");
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe("PiSessionAdapter — filesystem-backed reading", () => {
   let tmpDir: string;
-  let wsDir: string;
-  let otherWsDir: string;
+  let agentDir: string;
+  let sessionsRoot: string;
   let adapter: PiSessionAdapter;
-  const TEST_WORKSPACE = "/Users/test/project";
+  let fixtureA: { id: string; filePath: string; entryIds: string[] };
+  let fixtureB: { id: string; filePath: string; entryIds: string[] };
+  const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
-  beforeEach(() => {
-    tmpDir = createFixtureDir();
+  beforeEach(async () => {
+    tmpDir = mkdtempSync(join(tmpdir(), "pi-session-test-"));
+    agentDir = join(tmpDir, "agent");
+    sessionsRoot = join(agentDir, "sessions");
+    process.env.PI_CODING_AGENT_DIR = agentDir;
 
-    // Create workspace directory structure.
-    // Sessions A and B are in the same workspace; session C is in another.
-    const wsName = encodeWorkspacePath(TEST_WORKSPACE);
-    wsDir = join(tmpDir, wsName);
-    otherWsDir = join(tmpDir, ";other;project");
-    mkdirSync(wsDir, { recursive: true });
-    mkdirSync(otherWsDir, { recursive: true });
+    fixtureA = createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: SESSION_A_ID,
+      headerTimestamp: 1700000000000,
+      messages: [
+        userMessage("Implement the login feature", 1700000000000),
+        assistantMessage("I'll add a login form component", 1700000010000, "claude-3"),
+        userMessage("Looks good, ship it", 1700000020000),
+      ],
+    });
+    fixtureB = createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: SESSION_B_ID,
+      headerTimestamp: 1700000100000,
+      messages: [
+        userMessage("Fix the navigation bug", 1700000100000),
+        assistantMessage("Found the issue in router config", 1700000110000, "gpt-4"),
+      ],
+    });
+    createHostSession({
+      cwd: "/other/project",
+      id: SESSION_C_ID,
+      headerTimestamp: 1700000200000,
+      messages: [
+        userMessage("Refactor database layer", 1700000200000),
+        assistantMessage("Extracted repository pattern", 1700000210000, "claude-3"),
+      ],
+    });
 
-    // Write session JSONL files.
-    writeJsonlFile(join(wsDir, `${SESSION_A_ID}.jsonl`), MESSAGES_A);
-    writeJsonlFile(join(wsDir, `${SESSION_B_ID}.jsonl`), MESSAGES_B);
-    writeJsonlFile(join(otherWsDir, `${SESSION_C_ID}.jsonl`), MESSAGES_C);
-
-    adapter = new PiSessionAdapter(tmpDir);
+    adapter = new PiSessionAdapter(sessionsRoot);
   });
 
   afterEach(() => {
+    if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // ── host file contract ──────────────────────────────────────────────────
+
+  it("fixture files use the host v3 header and timestamp-prefixed file name layout", () => {
+    const raw = readFileSync(fixtureA.filePath, "utf-8").trim().split("\n");
+    const header = JSON.parse(raw[0]!) as Record<string, unknown>;
+    expect(header).toMatchObject({
+      type: "session",
+      version: 3,
+      id: SESSION_A_ID,
+      cwd: TEST_WORKSPACE,
+    });
+    expect(JSON.parse(raw[1]!)).toMatchObject({ type: "message" });
+    expect(basename(fixtureA.filePath)).toMatch(
+      new RegExp(`^\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-\\d{3}Z_${SESSION_A_ID}\\.jsonl$`),
+    );
+    expect(basename(dirname(fixtureA.filePath))).toBe(
+      encodePiWorkspaceDirName(TEST_WORKSPACE),
+    );
   });
 
   // ── list() ──────────────────────────────────────────────────────────────
@@ -158,6 +186,9 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
   it("list() returns all sessions when no directory filter", async () => {
     const sessions = await adapter.list();
     expect(sessions).toHaveLength(3);
+    expect(sessions.map((session) => session.id).sort()).toEqual(
+      [SESSION_A_ID, SESSION_B_ID, SESSION_C_ID].sort(),
+    );
   });
 
   it("list() filters sessions by workspace directory", async () => {
@@ -199,9 +230,9 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
     const session = await adapter.get(SESSION_A_ID);
     expect(session).not.toBeNull();
     expect(session!.id).toBe(SESSION_A_ID);
+    expect(session!.directory).toBe(TEST_WORKSPACE);
     // pi has no project concept: no projectID is fabricated from the path.
     expect(session!.projectID).toBeUndefined();
-    expect(session!.directory).toBeDefined();
   });
 
   it("get() returns null for non-existent session", async () => {
@@ -234,23 +265,28 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
   it("messages() returns parsed messages for a session", async () => {
     const messages = await adapter.messages(SESSION_A_ID);
     expect(messages).toHaveLength(3);
+    expect(messages.map((m) => m.info.id)).toEqual(fixtureA.entryIds);
   });
 
   it("messages() respects the tail-window limit option", async () => {
     const messages = await adapter.messages(SESSION_A_ID, { limit: 2 });
     expect(messages).toHaveLength(2);
-    expect(messages.map((m) => m.info.id)).toEqual(["msg-2", "msg-3"]);
+    expect(messages.map((m) => m.info.id)).toEqual(fixtureA.entryIds!.slice(1));
   });
 
   it("messages() returns correct message roles and content", async () => {
     const messages = await adapter.messages(SESSION_A_ID);
-    expect(messages[0].info.role).toBe("user");
-    expect(messages[1].info.role).toBe("assistant");
+    expect(messages[0]!.info.role).toBe("user");
+    expect(messages[1]!.info.role).toBe("assistant");
 
-    const firstText = messages[0].parts?.find((p) => p.type === "text") as
+    const firstText = messages[0]!.parts?.find((p) => p.type === "text") as
       | { text?: string }
       | undefined;
     expect(firstText?.text).toContain("login feature");
+    const assistantText = messages[1]!.parts?.find((p) => p.type === "text") as
+      | { text?: string }
+      | undefined;
+    expect(assistantText?.text).toBe("I'll add a login form component");
   });
 
   it("messages() returns empty array for non-existent session", async () => {
@@ -262,6 +298,44 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
     // This session is in another workspace, so it should not be found.
     const messages = await adapter.messages(SESSION_C_ID, { directory: TEST_WORKSPACE });
     expect(messages).toEqual([]);
+  });
+
+  it("messages() maps tool calls and tool results into canonical tool parts and messages", async () => {
+    const session = createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: "session-tools-v3",
+      headerTimestamp: 1700000300000,
+      messages: [
+        userMessage("list files", 1700000300000),
+        assistantMessage(
+          [{ type: "toolCall", id: "tc-v3-1", name: "bash", arguments: { command: "ls" } }],
+          1700000301000,
+          "claude-3",
+        ),
+        toolResultMessage("tc-v3-1", "bash", "README.md\n", 1700000302000),
+      ],
+    });
+    const messages = await adapter.messages("session-tools-v3");
+    expect(messages).toHaveLength(3);
+    expect(messages.map((m) => m.info.id)).toEqual(session.entryIds);
+    expect(messages[1]!.info.finish).toBe("stop");
+    expect(messages[1]!.info.modelID).toBe("claude-3");
+
+    const toolPart = messages[1]!.parts.find((part) => part.type === "tool") as
+      | { callID?: string; tool?: string; state?: { status?: string; output?: string; input?: Record<string, unknown> } }
+      | undefined;
+    expect(toolPart).toBeDefined();
+    expect(toolPart!.callID).toBe("tc-v3-1");
+    expect(toolPart!.tool).toBe("bash");
+    expect(toolPart!.state?.status).toBe("completed");
+    expect(toolPart!.state?.input).toEqual({ command: "ls" });
+    expect(toolPart!.state?.output).toBe("README.md\n");
+
+    expect(messages[2]!.info.role).toBe("toolResult");
+    const resultText = messages[2]!.parts.find((part) => part.type === "text") as
+      | { text?: string }
+      | undefined;
+    expect(resultText?.text).toBe("README.md\n");
   });
 
   // ── children() ──────────────────────────────────────────────────────────
@@ -283,6 +357,39 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
     expect(todos).toEqual([]);
   });
 
+  it("todo() extracts structured todo payloads from v3 tool calls", async () => {
+    createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: "session-todo-v3",
+      headerTimestamp: 1700000400000,
+      messages: [
+        userMessage("plan the work", 1700000400000),
+        assistantMessage(
+          [
+            {
+              type: "toolCall",
+              id: "tc-todo-1",
+              name: "todo_write",
+              arguments: {
+                todos: [
+                  { content: "Write tests", status: "in_progress", priority: "high", id: "t1" },
+                  { content: "Ship fix", status: "pending", priority: "medium", id: "t2" },
+                ],
+              },
+            },
+          ],
+          1700000401000,
+        ),
+        toolResultMessage("tc-todo-1", "todo_write", "ok", 1700000402000),
+      ],
+    });
+    const todos = await adapter.todo("session-todo-v3");
+    expect(todos).toEqual([
+      { content: "Write tests", status: "in_progress", priority: "high", id: "t1" },
+      { content: "Ship fix", status: "pending", priority: "medium", id: "t2" },
+    ]);
+  });
+
   // ── diff() ──────────────────────────────────────────────────────────────
 
   it("diff() returns empty array when no diffs in session", async () => {
@@ -293,6 +400,36 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
   it("diff() returns empty array for non-existent session", async () => {
     const diffs = await adapter.diff("non-existent");
     expect(diffs).toEqual([]);
+  });
+
+  it("diff() extracts structured diffs from v3 tool results and honors messageID", async () => {
+    const diffPayload = [
+      {
+        file: "src/app.ts",
+        before: "const a = 1;",
+        after: "const a = 2;",
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    const fixture = createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: "session-diff-v3",
+      headerTimestamp: 1700000500000,
+      messages: [
+        userMessage("edit app", 1700000500000),
+        assistantMessage(
+          [{ type: "toolCall", id: "tc-diff-1", name: "edit", arguments: { path: "src/app.ts" } }],
+          1700000501000,
+        ),
+        toolResultMessage("tc-diff-1", "edit", JSON.stringify(diffPayload), 1700000502000),
+      ],
+    });
+    const diffs = await adapter.diff("session-diff-v3");
+    expect(diffs).toEqual(diffPayload);
+    // Tool parts live on the assistant message that issued the call.
+    expect(await adapter.diff("session-diff-v3", { messageID: fixture.entryIds![1] })).toEqual(diffPayload);
+    expect(await adapter.diff("session-diff-v3", { messageID: fixture.entryIds![2] })).toEqual([]);
   });
 
   // ── status() ────────────────────────────────────────────────────────────
@@ -307,67 +444,38 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
     expect(status).toBeNull();
   });
 
-  it("status() returns busy when the last message has a pending/running tool part despite completed time", async () => {
-    const toolSessionId = "session-tool-busy";
-
-    for (const toolStatus of ["pending", "running"] as const) {
-      const msg: object = {
-        info: {
-          id: "msg-1",
-          sessionID: toolSessionId,
-          role: "assistant",
-          time: { created: 1700000300000, completed: 1700000301000 },
-        },
-        parts: [
-          {
-            id: "p1",
-            sessionID: toolSessionId,
-            messageID: "msg-1",
-            type: "tool",
-            callID: "call-1",
-            tool: "bash",
-            state: { status: toolStatus, input: { command: "sleep 1" } },
-          },
-        ],
-      };
-      writeJsonlFile(join(wsDir, `${toolSessionId}.jsonl`), [msg]);
-
-      const status = await adapter.status(toolSessionId);
-      expect(status).toEqual({ type: "busy" });
-    }
+  it("status() returns busy when the last message has an unmatched/running tool call", async () => {
+    createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: "session-tool-busy",
+      headerTimestamp: 1700000300000,
+      messages: [
+        userMessage("run something", 1700000300000),
+        assistantMessage(
+          [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 1" } }],
+          1700000301000,
+        ),
+      ],
+    });
+    const status = await adapter.status("session-tool-busy");
+    expect(status).toEqual({ type: "busy" });
   });
 
-  it("status() returns idle when the last message has a completed tool part", async () => {
-    const toolSessionId = "session-tool-idle";
-    const msg: object = {
-      info: {
-        id: "msg-1",
-        sessionID: toolSessionId,
-        role: "assistant",
-        time: { created: 1700000300000, completed: 1700000301000 },
-      },
-      parts: [
-        {
-          id: "p1",
-          sessionID: toolSessionId,
-          messageID: "msg-1",
-          type: "tool",
-          callID: "call-1",
-          tool: "bash",
-          state: {
-            status: "completed",
-            input: { command: "ls" },
-            output: "src/\n",
-            title: "bash",
-            metadata: {},
-            time: { start: 1700000300000, end: 1700000301000 },
-          },
-        },
+  it("status() returns idle when the last tool call has a matching tool result", async () => {
+    createHostSession({
+      cwd: TEST_WORKSPACE,
+      id: "session-tool-idle",
+      headerTimestamp: 1700000300000,
+      messages: [
+        userMessage("list files", 1700000300000),
+        assistantMessage(
+          [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "ls" } }],
+          1700000301000,
+        ),
+        toolResultMessage("call-1", "bash", "src/\n", 1700000302000),
       ],
-    };
-    writeJsonlFile(join(wsDir, `${toolSessionId}.jsonl`), [msg]);
-
-    const status = await adapter.status(toolSessionId);
+    });
+    const status = await adapter.status("session-tool-idle");
     expect(status).toEqual({ type: "idle" });
   });
 
@@ -382,29 +490,32 @@ describe("PiSessionAdapter — filesystem-backed reading", () => {
   });
 });
 
-describe("PiSessionAdapter — workspaceDirFromPath encoding", () => {
-  it("encodes absolute path to Pi workspace directory name", async () => {
+describe("PiSessionAdapter — host workspace directory encoding", () => {
+  it("finds sessions under the host-encoded workspace directory", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "pi-session-encoding-"));
+    const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const directory = resolve("/Users/Example/My Project");
     try {
-      const directory = "/Users/Example/My Project";
-      const encoded = encodeWorkspacePath(directory);
-      expect(encoded).toBe(";Users;Example;My Project");
+      const agentDir = join(tmp, "agent");
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      createHostSession({
+        cwd: directory,
+        id: "encoded-session",
+        headerTimestamp: 1700000000000,
+        messages: [userMessage("encoded workspace lookup", 1700000000000)],
+      });
 
-      const wsDir = join(tmp, encoded);
-      mkdirSync(wsDir, { recursive: true });
-      writeJsonlFile(
-        join(wsDir, "encoded-session.jsonl"),
-        [userMessage("encoded-session", "enc-msg-1", "encoded workspace lookup")],
-      );
-
-      const adapter = new PiSessionAdapter(tmp);
+      const adapter = new PiSessionAdapter(join(agentDir, "sessions"));
       const session = await adapter.get("encoded-session", directory);
       expect(session?.id).toBe("encoded-session");
+      expect(session?.directory).toBe(directory);
       const listed = await adapter.list(directory);
       expect(listed.map((entry) => entry.id)).toEqual(["encoded-session"]);
       const scopedMessages = await adapter.messages("encoded-session", { directory });
       expect(scopedMessages).toHaveLength(1);
     } finally {
+      if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
       rmSync(tmp, { recursive: true, force: true });
     }
   });

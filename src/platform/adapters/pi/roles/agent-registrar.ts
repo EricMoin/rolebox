@@ -17,16 +17,43 @@ import type { AgentDefinition } from "../../../types.ts";
 
 // ── Deep comparison helper ─────────────────────────────────────────────────
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Structural value equality independent of object key order. `undefined`
+ * object properties are ignored, matching the previous JSON serialization
+ * semantics without its key-order sensitivity.
+ */
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (!isRecord(a) || !isRecord(b)) return false;
+  const aKeys = Object.keys(a).filter((key) => a[key] !== undefined);
+  const bKeys = Object.keys(b).filter((key) => b[key] !== undefined);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(b, key) || !valuesEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 /**
  * Compare two agent definitions by value.
- * Uses JSON serialization for a simple deep equality check.
  *
  * @param a - First agent definition.
  * @param b - Second agent definition.
  * @returns `true` if both definitions are deeply equal.
  */
 function definitionsEqual(a: AgentDefinition, b: AgentDefinition): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return valuesEqual(a, b);
 }
 
 // ── Adapter implementation ─────────────────────────────────────────────────
@@ -51,10 +78,10 @@ export class PiAgentRegistrar implements IAgentRegistrar {
   // ── IAgentRegistrar implementation ───────────────────────────────────────
 
   /**
-   * Register (or update) a batch of agent definitions.
+   * Register (or replace) a batch of agent definitions.
    *
-   * Idempotent — registering the same definition for an existing agent ID
-   * has no effect.
+   * Registering an already-present agent ID replaces the stored definition.
+   * `sync()` reports unchanged when the replacement has identical content.
    *
    * @param agentDefs - Agent definitions to register.
    */
@@ -95,36 +122,35 @@ export class PiAgentRegistrar implements IAgentRegistrar {
   async sync(
     agentDefs: AgentDefinition[],
   ): Promise<{ added: string[]; removed: string[]; unchanged: string[] }> {
-    const newIds = new Set(agentDefs.map((def) => def.id));
     const newDefs = new Map(agentDefs.map((def) => [def.id, def]));
 
     const added: string[] = [];
     const removed: string[] = [];
     const unchanged: string[] = [];
 
-    // Determine which existing agents are removed or unchanged.
+    // Determine which existing agents are removed, unchanged or changed.
     for (const [id, existingDef] of this.agents) {
-      if (!newIds.has(id)) {
+      if (!newDefs.has(id)) {
         removed.push(id);
+        continue;
+      }
+      const newDef = newDefs.get(id)!;
+      if (definitionsEqual(existingDef, newDef)) {
+        unchanged.push(id);
       } else {
-        const newDef = newDefs.get(id)!;
-        if (definitionsEqual(existingDef, newDef)) {
-          unchanged.push(id);
-        } else {
-          added.push(id);
-        }
+        added.push(id);
       }
     }
 
     // Determine which agents are new (not in current registry at all).
-    for (const def of agentDefs) {
-      if (!this.agents.has(def.id)) {
-        added.push(def.id);
+    for (const id of newDefs.keys()) {
+      if (!this.agents.has(id)) {
+        added.push(id);
       }
     }
 
     // Apply changes: add/update all new definitions.
-    for (const def of agentDefs) {
+    for (const def of newDefs.values()) {
       this.agents.set(def.id, def);
     }
 

@@ -4,7 +4,7 @@
  * the same JSON event stream, including tool partial-result merging and
  * unknown finalized content passthrough.
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -108,5 +108,215 @@ describe("Pi transcript reducer parity (M-2)", () => {
     expect(tool.state.status).toBe("completed");
     expect(tool.state.output).toBe("final output");
     expect(direct[1].parts.some((part: any) => part.type === "customBlock" && part.payload?.kept === true)).toBe(true);
+  });
+});
+
+describe("Pi transcript reducer projection boundaries (P3-1/P3-2)", () => {
+  it("preserves tool input and partialResult when a tool ends with an error", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, {
+      type: "message_start",
+      sessionID: "s-error",
+      messageID: "m1",
+      message: { role: "assistant", timestamp: 1000 },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "tool_execution_start",
+      toolCallId: "tc-err",
+      toolName: "bash",
+      args: { command: "false" },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "tool_execution_update",
+      toolCallId: "tc-err",
+      partialResult: "partial",
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "tool_execution_end",
+      toolCallId: "tc-err",
+      result: "exit 1",
+      isError: true,
+    });
+    const part = messages[0].parts.find((entry: any) => entry.type === "tool");
+    expect(part.state).toMatchObject({
+      status: "error",
+      error: "exit 1",
+      input: { command: "false" },
+      partialResult: "partial",
+    });
+  });
+
+  it("keeps a message_end that has no preceding message_start", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, {
+      type: "message_end",
+      sessionID: "s-no-start",
+      messageID: "m-final",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "final answer" }],
+        stopReason: "stop",
+        timestamp: 5000,
+      },
+    });
+    expect(messages).toHaveLength(1);
+    expect(messages[0].info.id).toBe("m-final");
+    expect(messages[0].info.role).toBe("assistant");
+    expect(messages[0].info.time).toEqual({ created: 5000, completed: 5000 });
+    expect(messages[0].parts).toEqual([
+      expect.objectContaining({ type: "text", text: "final answer" }),
+    ]);
+  });
+
+  it("appends a standalone message_end after an earlier message instead of overwriting it", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, {
+      type: "message_start",
+      sessionID: "s-standalone",
+      messageID: "m1",
+      message: { role: "user", timestamp: 1000 },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "message_end",
+      sessionID: "s-standalone",
+      messageID: "m1",
+      message: { role: "user", content: "first", stopReason: "stop" },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "message_end",
+      sessionID: "s-standalone",
+      messageID: "m2",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "second" }],
+        stopReason: "stop",
+        timestamp: 2000,
+      },
+    });
+    expect(messages).toHaveLength(2);
+    expect(messages[0].info.id).toBe("m1");
+    expect(messages[0].parts[0]).toMatchObject({ type: "text", text: "first" });
+    expect(messages[1].info.id).toBe("m2");
+    expect(messages[1].info.role).toBe("assistant");
+    expect(messages[1].parts[0]).toMatchObject({ type: "text", text: "second" });
+    expect(messages[1].info.time).toEqual({ created: 2000, completed: 2000 });
+  });
+
+  it("creates containers for legacy events without a preceding message", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, { type: "text", sessionID: "s-legacy", id: "t1", text: "legacy text" });
+    expect(messages).toHaveLength(1);
+    expect(messages[0].info.role).toBe("assistant");
+    expect(messages[0].parts[0]).toMatchObject({ id: "t1", type: "text", text: "legacy text" });
+
+    applyPiTranscriptEvent(messages, {
+      type: "tool_call",
+      sessionID: "s-legacy",
+      id: "tc1",
+      callID: "call-legacy",
+      tool: "bash",
+      input: { cmd: "ls" },
+    });
+    expect(messages[0].parts).toHaveLength(2);
+    expect(messages[0].parts[1]).toMatchObject({
+      type: "tool",
+      callID: "call-legacy",
+      tool: "bash",
+      state: { status: "running", input: { cmd: "ls" } },
+    });
+
+    const standalone: any[] = [];
+    applyPiTranscriptEvent(standalone, {
+      type: "tool_call",
+      sessionID: "s-legacy",
+      callID: "call-alone",
+      tool: "read_file",
+      input: {},
+    });
+    expect(standalone).toHaveLength(1);
+    expect(standalone[0].parts[0]).toMatchObject({ type: "tool", callID: "call-alone" });
+  });
+
+  it("finds a legacy tool_result across earlier messages and honors isError", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, {
+      type: "message_start",
+      sessionID: "s-result",
+      messageID: "m1",
+      message: { role: "assistant", timestamp: 1000 },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "tool_call",
+      sessionID: "s-result",
+      callID: "call-1",
+      tool: "bash",
+      input: { cmd: "false" },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "message_start",
+      sessionID: "s-result",
+      messageID: "m2",
+      message: { role: "assistant", timestamp: 2000 },
+    });
+    applyPiTranscriptEvent(messages, {
+      type: "tool_result",
+      sessionID: "s-result",
+      callID: "call-1",
+      output: "permission denied",
+      isError: true,
+    });
+    const tool = messages[0].parts.find((entry: any) => entry.type === "tool");
+    expect(tool?.state).toMatchObject({
+      status: "error",
+      error: "permission denied",
+      input: { cmd: "false" },
+    });
+  });
+
+  it("projects assistant provider/model metadata from host message events", () => {
+    const messages: any[] = [];
+    applyPiTranscriptEvent(messages, {
+      type: "message_start",
+      sessionID: "s",
+      messageID: "m1",
+      message: { role: "assistant", timestamp: 1000, provider: "example-provider", model: "model-a" },
+    });
+    expect(messages[0].info).toMatchObject({
+      providerID: "example-provider",
+      modelID: "model-a",
+      model: { providerID: "example-provider", modelID: "model-a" },
+    });
+  });
+
+  it("produces identical snapshots regardless of call-time Date.now()", () => {
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(111_111);
+      const first: any[] = [];
+      for (const event of EVENTS) applyPiTranscriptEvent(first, event);
+      now.mockReturnValue(999_999);
+      const second: any[] = [];
+      for (const event of EVENTS) applyPiTranscriptEvent(second, event);
+      expect(second).toEqual(first);
+
+      // Events with no ids/timestamps still produce stable ids and times.
+      const sparse = [
+        { type: "message_start", sessionID: "s", message: { role: "assistant" } },
+        { type: "text", sessionID: "s", text: "hello" },
+        { type: "tool_call", sessionID: "s", tool: "bash", input: {} },
+        { type: "tool_result", sessionID: "s", callID: "call-msg-0-1", output: "ok" },
+        { type: "message_end", sessionID: "s", message: { role: "assistant", content: "hello", stopReason: "stop" } },
+      ];
+      const a: any[] = [];
+      for (const event of sparse) applyPiTranscriptEvent(a, event);
+      now.mockReturnValue(222_222);
+      const b: any[] = [];
+      for (const event of sparse) applyPiTranscriptEvent(b, event);
+      expect(b).toEqual(a);
+      expect(JSON.stringify(a)).not.toContain("111111");
+      expect(JSON.stringify(a)).not.toContain("222222");
+    } finally {
+      now.mockRestore();
+    }
   });
 });

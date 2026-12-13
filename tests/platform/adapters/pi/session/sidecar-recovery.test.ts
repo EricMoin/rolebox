@@ -72,6 +72,7 @@ describe("createRecoveredProcessRecord", () => {
     const record = createRecoveredProcessRecord("session-1");
     expect(Object.keys(record)).toEqual([
       "id",
+      "runId",
       "proc",
       "messages",
       "exitCode",
@@ -84,6 +85,7 @@ describe("createRecoveredProcessRecord", () => {
       "sidecarPath",
     ]);
     expect(record.id).toBe("session-1");
+    expect(record.runId).toBe(0);
     expect(record.proc).toBeNull();
     expect(record.messages).toEqual([]);
     expect(record.exitCode).toBe(0);
@@ -105,11 +107,16 @@ describe("createRecoveredProcessRecord", () => {
     expect(first).not.toBe(second);
     expect(first.messages).not.toBe(second.messages);
     expect(first.agentConfig).not.toBe(second.agentConfig);
+    expect(first.agentConfig.tools).not.toBe(second.agentConfig.tools);
+    expect(first.agentConfig.tools).not.toBe(DEFAULT_AGENT_CONFIG.tools);
     first.messages.push({} as never);
     first.agentConfig.model = "mutated";
+    first.agentConfig.tools.push("mutated-tool");
     expect(second.messages).toEqual([]);
     expect(second.agentConfig.model).toBe(DEFAULT_AGENT_CONFIG.model);
+    expect(second.agentConfig.tools).toEqual([]);
     expect(DEFAULT_AGENT_CONFIG.model).not.toBe("mutated");
+    expect(DEFAULT_AGENT_CONFIG.tools).toEqual([]);
 
     const firstPath = first.sidecarPath;
     const nextWorkspace = realpathSync(mkdtempSync(join(tmpdir(), "pi-sidecar-recovery-next-")));
@@ -153,7 +160,17 @@ describe("replayRecoveredSessionEvents", () => {
     expect(errors).toEqual([]);
     expect(record.messages).toEqual([{ marker: "first" }]);
     expect(JSON.stringify(events)).toBe(before);
-    expect(Object.keys(record)).toHaveLength(11);
+    expect(Object.keys(record)).toHaveLength(12);
+
+    // Empty event list is a no-op branch of the same replay contract.
+    const handle = vi.fn();
+    const onError = vi.fn();
+    replayRecoveredSessionEvents(createRecoveredProcessRecord("empty"), [], {
+      handleEvent: handle,
+      onEventError: onError,
+    });
+    expect(handle).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it("continues after a handler throw and reports the original error and event", () => {
@@ -193,14 +210,6 @@ describe("replayRecoveredSessionEvents", () => {
     expect(handled).toEqual(["a", "b"]);
   });
 
-  it("does nothing for an empty event list", () => {
-    const record = createRecoveredProcessRecord("r");
-    const handle = vi.fn();
-    const onError = vi.fn();
-    replayRecoveredSessionEvents(record, [], { handleEvent: handle, onEventError: onError });
-    expect(handle).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
-  });
 });
 
 describe("PiProcessSessionAdapter orphan recovery", () => {
@@ -289,13 +298,13 @@ describe("PiProcessSessionAdapter orphan recovery", () => {
     writeSidecar("bad-event", sidecarEvents(events));
     const { adapter, debug, processes } = adapterWithLog();
     const original = (PiProcessSessionAdapter.prototype as unknown as {
-      _handleJsonEvent: (event: unknown, record: unknown) => void;
-    })._handleJsonEvent;
+      _replayTranscriptEvent: (event: unknown, record: unknown) => void;
+    })._replayTranscriptEvent;
     const spy = vi.spyOn(
       PiProcessSessionAdapter.prototype as unknown as {
-        _handleJsonEvent(event: unknown, record: unknown): void;
+        _replayTranscriptEvent(event: unknown, record: unknown): void;
       },
-      "_handleJsonEvent",
+      "_replayTranscriptEvent",
     ).mockImplementation(function (event: unknown, record: unknown) {
       if ((event as { type?: string }).type === "explode") throw new Error("event exploded");
       return original.call(PiProcessSessionAdapter.prototype, event, record);

@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { registerPiGraphWorker } from "../../../../../src/platform/adapters/pi/execution/graph-worker.ts";
-import { piWorkerToolConfig, validatePiWorkerTools } from "../../../../../src/platform/adapters/pi/tools/worker-tools.ts";
+import {
+  piWorkerToolAllowed,
+  piWorkerToolConfig,
+  validatePiWorkerTools,
+} from "../../../../../src/platform/adapters/pi/tools/worker-tools.ts";
+import { zodShapeToJsonSchema } from "../../../../../src/platform/tool-factory-helpers.ts";
+import type { CanonicalToolDef } from "../../../../../src/platform/types.ts";
 
 const keys = ["ROLEBOX_GRAPH_WORKER_ENDPOINT", "ROLEBOX_GRAPH_WORKER_TOKEN", "ROLEBOX_GRAPH_WORKER_ROUTE", "ROLEBOX_GRAPH_WORKER_TOOLS"];
 const original = new Map(keys.map(key => [key, process.env[key]]));
@@ -74,9 +81,99 @@ describe("Pi graph tool presentation", () => {
     expect(fixture.hooks.get("tool_call")!({ toolName: "bash" })).toMatchObject({ block: true });
   });
 
-  it("ignores legacy node grants for tools not loaded by the worker", () => {
+  it("ignores legacy node grants for tools not loaded by the worker while still rejecting missing preloads", () => {
     const config = piWorkerToolConfig(["bash"], ["mcp_missing"], { mode: "native" }, {});
+
+    expect(config.grants).toEqual(["mcp_missing"]);
+    expect(config.presentation).toEqual({ mode: "native" });
     expect(() => validatePiWorkerTools(config, [{ name: "bash" }])).not.toThrow();
+
+    // Positive control: the same absent tool IS rejected when listed for preload.
+    const withPreload = {
+      ...config,
+      presentation: { mode: "native" as const, preload: ["mcp_missing"] },
+    };
+    expect(() => validatePiWorkerTools(withPreload, [{ name: "bash" }])).toThrow(
+      /unavailable or unauthorized/,
+    );
+  });
+
+  it("allows the delivery channel and baseline bash outside task-tool grants", () => {
+    const presented = piWorkerToolConfig(["bash"], undefined, { mode: "native" }, {});
+    expect(presented.baseline).toEqual(["bash", "graph_submit_outcome"]);
+    expect(piWorkerToolAllowed("graph_submit_outcome", presented)).toBe(true);
+    expect(piWorkerToolAllowed("bash", presented)).toBe(true);
+
+    const plain = piWorkerToolConfig([], undefined, undefined, {}, []);
+    expect(piWorkerToolAllowed("graph_submit_outcome", plain)).toBe(true);
+    expect(piWorkerToolAllowed("bash", plain)).toBe(false);
+  });
+
+  it("scrubs channel environment variables before throwing on incomplete or invalid configuration", () => {
+    process.env.ROLEBOX_GRAPH_WORKER_TOKEN = "secret-token";
+    delete process.env.ROLEBOX_GRAPH_WORKER_ENDPOINT;
+    expect(() => registerPiGraphWorker({ registerTool() {} })).toThrow("Incomplete graph worker channel");
+    for (const key of keys) expect(process.env[key]).toBeUndefined();
+
+    process.env.ROLEBOX_GRAPH_WORKER_ENDPOINT = "http://127.0.0.1:9/invoke";
+    process.env.ROLEBOX_GRAPH_WORKER_TOKEN = "secret-token";
+    process.env.ROLEBOX_GRAPH_WORKER_ROUTE = "/route";
+    process.env.ROLEBOX_GRAPH_WORKER_TOOLS = "{not json";
+    const registered: string[] = [];
+    expect(() =>
+      registerPiGraphWorker({
+        registerTool(tool: any) { registered.push(tool.name); },
+        getAllTools: () => [],
+        setActiveTools() {},
+        on() {},
+      }),
+    ).toThrow();
+    // Configuration is validated before any tool registration.
+    expect(registered).toEqual([]);
+    for (const key of keys) expect(process.env[key]).toBeUndefined();
+  });
+
+  it("resets discover-mode temporary activations on the next agent start", async () => {
+    const fixture = setup("discover");
+    fixture.start();
+    expect(fixture.active()).not.toContain("mcp_lookup");
+    await fixture.tools.get("graph_worker_tools").execute(
+      "describe",
+      { action: "describe", name: "mcp_lookup" },
+      new AbortController().signal,
+      () => {},
+      { sessionID: "worker" },
+    );
+    expect(fixture.active()).toContain("mcp_lookup");
+
+    await fixture.hooks.get("before_agent_start")!({}, { shutdown() {} });
+    expect(fixture.active()).not.toContain("mcp_lookup");
+    expect(fixture.active()).toContain("bash");
+  });
+
+  it("builds proxy schemas with the shared Pi tool schema mapper", () => {
+    const args = {
+      query: z.string().min(1),
+      limit: z.number().int().default(5),
+    };
+    const tool: CanonicalToolDef = {
+      description: "Lookup records",
+      args,
+      async execute() {
+        return "ok";
+      },
+    };
+
+    const config = piWorkerToolConfig(["bash"], undefined, undefined, { lookup: tool });
+
+    expect(config.proxies).toEqual([
+      {
+        name: "lookup",
+        description: "Lookup records",
+        inputSchema: zodShapeToJsonSchema(args),
+        source: "rolebox",
+      },
+    ]);
   });
 
   it("cannot bypass a native extension denial through the discovery call action", async () => {

@@ -30,7 +30,11 @@ import { tmpdir } from "node:os";
 
 import { createPiHookPipeline } from "../../../../../src/platform/adapters/pi/hooks/hook-pipeline.ts";
 import { PiEventBridge } from "../../../../../src/platform/adapters/pi/hooks/event-bridge.ts";
-import { functionRuntime } from "../../../../../src/function/runtime-state.ts";
+import {
+  FunctionRuntimeManager,
+  functionRuntime,
+} from "../../../../../src/function/runtime-state.ts";
+import { SessionSignalLedger } from "../../../../../src/signal/session-signal-ledger.ts";
 import { functionSessionState } from "../../../../../src/function/session-state.ts";
 import { runPiSystemTransform } from "../../../../../src/platform/adapters/pi/hooks/system-transform.ts";
 import { HookState } from "../../../../../src/hooks/state.ts";
@@ -401,6 +405,51 @@ describe("Pi hook pipeline — custom hooks", () => {
       await pipeline.dispose();
     }
   });
+
+  it("disposes already-registered custom hooks when a later registration fails", async () => {
+    writeFileSync(
+      join(tmpDir, "dispose-hook.ts"),
+      [
+        `export const onDispose = (): void => {`,
+        `  const g = globalThis as any;`,
+        `  g.__piHookDisposed = (g.__piHookDisposed ?? 0) + 1;`,
+        `};`,
+      ].join("\n"),
+    );
+    const role = makeRole({
+      config: {
+        name: "Test Role",
+        description: "A test role for the Pi hook pipeline",
+        prompt: "You are a test role.",
+        hooks: {
+          custom: [
+            { name: "dispose-hook", events: ["event"], module: "./dispose-hook.ts" },
+            {
+              name: "broken-hook",
+              events: 5 as never,
+              module: "./missing-hook.ts",
+            },
+          ],
+        },
+      },
+    });
+    (globalThis as Record<string, unknown>).__piHookDisposed = 0;
+    try {
+      await expect(
+        buildPipeline({
+          bridge: new PiEventBridge(),
+          client: makeSessionClient(),
+          roles: [role],
+          roleFunctionsMap: new Map(),
+          dispatch: makeDispatchManager().manager,
+          dir: tmpDir,
+        }),
+      ).rejects.toThrow();
+      expect((globalThis as Record<string, unknown>).__piHookDisposed).toBe(1);
+    } finally {
+      delete (globalThis as Record<string, unknown>).__piHookDisposed;
+    }
+  });
 });
 
 // ── (c) functionRuntime persistence + recovery ──────────────────────────────
@@ -641,6 +690,98 @@ describe("Pi hook pipeline — memory store lifecycle", () => {
       await pipeline.dispose();
       expect(close).toHaveBeenCalledTimes(1);
     } finally {
+      await pipeline.dispose();
+    }
+  });
+});
+
+describe("Pi hook pipeline — persistent store DI and cleanup", () => {
+  it("defaults to the shared runtime/ledger instances exposed on the pipeline", async () => {
+    const pipeline = await buildPipeline({
+      bridge: new PiEventBridge(),
+      client: makeSessionClient(),
+      roles: [makeRole()],
+      roleFunctionsMap: new Map(),
+      dispatch: makeDispatchManager().manager,
+      dir: tmpDir,
+    });
+    try {
+      expect(pipeline.stores.functionRuntime).toBe(functionRuntime);
+    } finally {
+      await pipeline.dispose();
+    }
+  });
+
+  it("wires/recover injected stores, routes them to custom hook deps, and flushes them on dispose", async () => {
+    const sid = "sess-injected";
+    const fnName = "injected-fn";
+    // Seed persisted state for the injected runtime to recover from disk.
+    const seed = new FunctionRuntimeManager();
+    seed.setStoreDirectory(tmpDir);
+    const seeded = seed.init(sid, fnName, 1);
+    seeded.phase = "gated";
+    seeded.evidenceObserved["paused"] = true;
+    seed.markDirty();
+    seed.flushSync();
+
+    functionRuntime.resetAll();
+    const injectedRuntime = new FunctionRuntimeManager();
+    const injectedLedger = new SessionSignalLedger();
+    writeFileSync(
+      join(tmpDir, "read-fn-state.ts"),
+      [
+        "export const onEvent = (ctx: any): void => {",
+        "  const g = globalThis as any;",
+        '  g.__piInjectedFnPhase = ctx.getFunctionState?.("injected-fn")?.phase;',
+        "};",
+      ].join("\n"),
+    );
+    const role = makeRole({
+      config: {
+        name: "Test Role",
+        description: "A test role",
+        prompt: "You are a test role.",
+        hooks: {
+          custom: [
+            { name: "read-fn-state", events: ["event"], module: "./read-fn-state.ts" },
+          ],
+        },
+      },
+    });
+    const bridge = new PiEventBridge();
+    const pipeline = await createPiHookPipeline({
+      eventBridge: bridge,
+      session: makeSessionClient(),
+      resolvedRoles: [role],
+      roleFunctionsMap: new Map(),
+      dispatchManager: makeDispatchManager().manager,
+      loopManager: makeLoopManager(),
+      dir: tmpDir,
+      stores: { functionRuntime: injectedRuntime, sessionSignalLedger: injectedLedger },
+    });
+    try {
+      expect(pipeline.stores.functionRuntime).toBe(injectedRuntime);
+      expect(pipeline.stores.sessionSignalLedger).toBe(injectedLedger);
+      expect(injectedRuntime.get(sid, fnName)?.phase).toBe("gated");
+      // The shared process singleton is untouched by the injected pipeline.
+      expect(functionRuntime.get(sid, fnName)).toBeUndefined();
+
+      (globalThis as Record<string, unknown>).__piInjectedFnPhase = undefined;
+      await bridge.emit({
+        type: "session.status",
+        rawType: "agent_settled",
+        properties: { sessionID: sid, status: "idle" },
+      });
+      expect((globalThis as Record<string, unknown>).__piInjectedFnPhase).toBe("gated");
+
+      const runtimeFlush = vi.spyOn(injectedRuntime, "flushSync");
+      const ledgerFlush = vi.spyOn(injectedLedger, "flushSync");
+      injectedRuntime.markDirty();
+      await pipeline.dispose();
+      expect(runtimeFlush).toHaveBeenCalled();
+      expect(ledgerFlush).toHaveBeenCalled();
+    } finally {
+      delete (globalThis as Record<string, unknown>).__piInjectedFnPhase;
       await pipeline.dispose();
     }
   });

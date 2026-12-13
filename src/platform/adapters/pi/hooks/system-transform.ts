@@ -33,34 +33,28 @@ import { handleSystemTransform } from "../../../../hooks/system-transform.ts";
 import type { HookDeps } from "../../../../hooks/deps.ts";
 import type { HookState } from "../../../../hooks/state.ts";
 import { createSubLogger } from "../../../../logger.ts";
+import {
+  extensionEventAgent,
+  extensionEventSessionId,
+  extensionField,
+} from "../extension-api.ts";
 
 const log = createSubLogger("pi-sys-xform");
 
 // ── Pi event shape helpers ───────────────────────────────────────────────────
 
 /**
- * Extract the session id from a Pi `before_agent_start` event with a
- * fallback chain mirroring `extractSessionId` (pi-extension.ts): direct
- * `sessionID` / `sessionId` fields, `info.sessionID` / `info.sessionId` /
- * `info.id`, then the extension context's `sessionManager.getSessionId()`.
+ * Extract the session id from a Pi event/context with a guarded fallback
+ * chain: direct non-empty `sessionID` / `sessionId` fields,
+ * `info.sessionID` / `info.sessionId` / `info.id`, then the extension
+ * context's `sessionManager.getSessionId()` through the safe extension-api
+ * helper (which catches host method throws and validates the return type).
  */
 export function extractPiSessionId(
   event: Record<string, unknown>,
   ctx?: Record<string, unknown> | undefined,
 ): string | undefined {
-  if (typeof event.sessionID === "string") return event.sessionID;
-  if (typeof event.sessionId === "string") return event.sessionId;
-  const info = event.info as Record<string, unknown> | undefined;
-  if (typeof info?.sessionID === "string") return info.sessionID;
-  if (typeof info?.sessionId === "string") return info.sessionId;
-  if (typeof info?.id === "string") return info.id;
-  const sessionManager = ctx?.sessionManager as
-    | { getSessionId?: () => string }
-    | undefined;
-  if (typeof sessionManager?.getSessionId === "function") {
-    return sessionManager.getSessionId();
-  }
-  return undefined;
+  return extensionEventSessionId(event, ctx);
 }
 
 /**
@@ -68,20 +62,19 @@ export function extractPiSessionId(
  * Pi active-agent ref (the role-switcher source of truth — Pi never
  * populates `context.agent` itself, per pi-extension.ts). Returns
  * `undefined` when unresolved; `handleSystemTransform` then falls back to
- * `state.sessionAgentRegistry`.
+ * `state.sessionAgentRegistry`. Empty/mistyped fields are skipped, and a
+ * throwing active-agent ref degrades to `undefined`.
  */
 export function extractPiAgent(
   event: Record<string, unknown>,
   activeAgent?: { get(): string | null } | undefined,
   ctx?: Record<string, unknown> | undefined,
 ): string | undefined {
-  if (typeof event.agent === "string") return event.agent;
-  if (typeof event.agentID === "string") return event.agentID;
-  if (typeof event.agentId === "string") return event.agentId;
-  const info = event.info as Record<string, unknown> | undefined;
-  if (typeof info?.agent === "string") return info.agent;
-  if (typeof ctx?.agent === "string") return ctx.agent;
-  return activeAgent?.get() ?? undefined;
+  return extensionEventAgent(event, activeAgent, ctx, (err) => {
+    log.debug("extractPiAgent: activeAgent.get() threw", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
 }
 
 // ── Options / result ─────────────────────────────────────────────────────────
@@ -127,26 +120,32 @@ export async function runPiSystemTransform(
   state: HookState,
   deps: HookDeps,
 ): Promise<string | undefined> {
-  const sessionID = extractPiSessionId(options.event, options.ctx);
-  if (!sessionID) {
-    log.debug("runPiSystemTransform: no session id — skipping transform");
-    return undefined;
-  }
-
+  const event = options?.event ?? {};
   const basePrompt =
-    typeof options.event.systemPrompt === "string"
-      ? options.event.systemPrompt
+    typeof extensionField(event, "systemPrompt") === "string"
+      ? (extensionField(event, "systemPrompt") as string)
       : "";
-  const output = { system: [basePrompt + (options.baseSection ?? "")] };
-  const agent = extractPiAgent(options.event, options.activeAgent, options.ctx);
+  const base = basePrompt + (options?.baseSection ?? "");
 
   try {
+    // Extraction is inside the guard too: a throwing host accessor or
+    // sessionManager method must degrade to the base prompt, never break
+    // Pi's before_agent_start.
+    const sessionID = extractPiSessionId(event, options?.ctx);
+    if (!sessionID) {
+      log.debug("runPiSystemTransform: no session id — skipping transform");
+      return undefined;
+    }
+    const agent = extractPiAgent(event, options?.activeAgent, options?.ctx);
+    // Work on a copy: a mid-pipeline failure discards any partially appended
+    // sections instead of returning a half-built prompt.
+    const output = { system: [base] };
     await handleSystemTransform({ sessionID, agent }, output, state, deps);
+    return output.system.join("\n");
   } catch (err) {
     log.warn("Pi system-prompt transform failed — returning base prompt", {
       error: err instanceof Error ? err.message : String(err),
     });
+    return base;
   }
-
-  return output.system.join("\n");
 }

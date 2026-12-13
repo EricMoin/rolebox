@@ -45,20 +45,12 @@ const DEAD_EVENT_TYPES = ["step-finish", "reasoning"] as const;
 
 const MAPPED_EVENT_TYPES = Object.keys(PI_EVENT_TYPE_MAP);
 
-/** Entries of `types` the adapter table does not map — the dead-vocabulary set. */
-function deadKeys(types: readonly string[]): string[] {
-  return types.filter((type) => !(type in PI_EVENT_TYPE_MAP));
-}
-
 describe("pi event vocabulary guard", () => {
-  it("the mapped table and the expected vocabulary are both non-empty", () => {
+  it("maps exactly the audited host-declared vocabulary (no drift either way)", () => {
     // Vacuity guard: a missing/renamed export or an empty expectation would let the
     // membership check below pass without checking anything.
     expect(MAPPED_EVENT_TYPES.length).toBeGreaterThan(0);
     expect(EXPECTED_HOST_EVENT_TYPES.length).toBeGreaterThan(0);
-  });
-
-  it("maps exactly the audited host-declared vocabulary (no drift either way)", () => {
     expect([...MAPPED_EVENT_TYPES].sort()).toEqual(
       [...EXPECTED_HOST_EVENT_TYPES].sort(),
     );
@@ -70,20 +62,13 @@ describe("pi event vocabulary guard", () => {
     }
   });
 
-  it("does not map the dead keys the two-source audit removed", () => {
-    expect(deadKeys(DEAD_EVENT_TYPES)).toEqual([...DEAD_EVENT_TYPES]);
-    for (const type of DEAD_EVENT_TYPES) {
+  it("returns unknown for dead, fabricated, and Object.prototype keys", () => {
+    for (const type of [...DEAD_EVENT_TYPES, "rolebox/not-a-pi-event"]) {
       expect(MAPPED_EVENT_TYPES).not.toContain(type);
       expect(mapPiEventType(type)).toBe("unknown");
     }
-  });
-
-  it("positive control: the same check flags a fabricated event name", () => {
-    // Proves the assertion above has teeth — a fabricated key (never host-declared) is
-    // reported by the exact function the guard uses.
-    expect(deadKeys([...MAPPED_EVENT_TYPES, "rolebox/not-a-pi-event"])).toEqual([
-      "rolebox/not-a-pi-event",
-    ]);
-    expect(mapPiEventType("rolebox/not-a-pi-event")).toBe("unknown");
+    for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(mapPiEventType(key)).toBe("unknown");
+    }
   });
 });
