@@ -26,13 +26,7 @@ export interface DshWorkerToolSchema {
   readonly parameters: unknown;
 }
 
-export interface WorkerPromptSection {
-  readonly name: string;
-  readonly text: string;
-  readonly complete?: boolean;
-  readonly retire?: boolean;
-  readonly replacement?: string;
-}
+export type { DshAssembledSection as WorkerPromptSection } from "../context/native-file-guidance.ts";
 
 export interface DshGraphWorkerRegistry {
   setExecutor?(executor: DshWorkerToolExecutor): () => void;

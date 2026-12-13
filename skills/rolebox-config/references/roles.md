@@ -182,11 +182,14 @@ produces files can start with these tools.
 tool_preload: [load_role_skill, load_reference, read, write]
 ```
 
-Each role and subagent has its own list. With the field omitted, a selected
-role starts with the available, permitted tools among `load_role_skill`,
-`load_reference` and `read`. Set `tool_preload: []` for discovery alone
-(graph workers also receive `graph_submit_outcome`). A session with no role
-starts with discovery and `read` when available. List up to 32 exact names.
+Each role and subagent has its own list. When `tool_preload` is omitted,
+Workbench preloads `hashline_read` and `hashline_edit`. Standard preloads
+`read`. A selected role or subagent also starts with `load_role_skill` and
+`load_reference`. A session without a role gets just the preset's file tools
+and discovery. An explicit list replaces all these defaults. For example,
+`tool_preload: [read]` selects native `read` even in Workbench. Set
+`tool_preload: []` for discovery alone (graph workers also receive
+`graph_submit_outcome`). List up to 32 exact names.
 A malformed list produces a warning and uses the default. Both presets skip
 unavailable or denied tools and resolve a Rolebox name to its registered
 alias after a collision. Other presets and hosts keep their own presentation.

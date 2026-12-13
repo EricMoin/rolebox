@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildWorkbenchPreset } from "../../../../src/platform/adapters/dsh/workbench-preset.ts";
+import { Context } from "@deepseek-ai/cordis";
+import { createScope } from "@deepseek-ai/dsh-scope";
+import SystemPrompt, { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
+import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { NativeToolExecutor } from "@deepseek-ai/dsh-tool-executor-native";
+import * as nativeFiles from "@deepseek-ai/dsh-tool-fs";
+import { buildWorkbenchPreset, workbenchPresetPlugin } from "../../../../src/platform/adapters/dsh/workbench-preset.ts";
 
 describe("dsh Workbench preset", () => {
   it("removes native delegation frontends while preserving services, expressions and profile additions", () => {
@@ -83,5 +89,65 @@ describe("dsh Workbench preset", () => {
     expect(buildWorkbenchPreset([complete, custom]).plugins).toEqual([complete, custom]);
     expect(buildWorkbenchPreset([dynamic, custom]).plugins).toEqual([dynamic, custom]);
     expect(buildWorkbenchPreset([custom]).plugins).toEqual([custom]);
+  });
+
+  it("replaces the installed DSH file guidance only when the Workbench persona supplies the alternative", async () => {
+    const ctx = new Context();
+    try {
+      await ctx.plugin(SystemPrompt);
+      await ctx.plugin(ToolRuntime);
+      ctx.tools.setExecutor(new NativeToolExecutor(ctx));
+      ctx.provide("fs", {} as never);
+      ctx.provide("workingDirectory", {} as never);
+      await ctx.plugin(nativeFiles);
+      ctx.provide("loader", { entries: () => [] } as never);
+      let preset = "rolebox-workbench";
+      ctx.provide("agentPresets", { composedPreset: () => preset } as never);
+      const fileTools = { read: "rolebox_hashline_read", edit: "hashline_edit" };
+      await ctx.plugin(workbenchPresetPlugin as never, fileTools as never);
+
+      const agent = { ctx };
+      const scoped = createScope(ctx, agent);
+      const persona = { name: "@deepseek-ai/dsh-persona", config: { suffix: "Follow the project guide." } };
+      const built = buildWorkbenchPreset([persona], fileTools);
+      let suffix = (built.plugins[0].config as typeof persona.config).suffix;
+      await scoped.ctx.plugin({
+        inject: ["systemPrompt"],
+        apply(owner: Context) {
+          owner.systemPrompt.section({ name: "deployment:persona-suffix", order: 200, text: () => suffix });
+        },
+      });
+      const assemble = () => ctx.systemPrompt.assemble({ scope: agent });
+      const workbench = await assemble();
+      const text = renderPrompt(workbench);
+      expect(text).toContain("use rolebox_hashline_read");
+      expect(text).toContain("use hashline_edit");
+      expect(text).toContain("LINE#HASH");
+      expect(text).toContain("Read an existing file before overwriting it with write.");
+      expect(text).not.toMatch(/Use the read tool|Read a file before editing it|prefer edit for targeted changes/);
+      for (const name of ["read", "edit", "write"]) expect(ctx.tools.get(name, agent)).toBeDefined();
+
+      preset = "standard";
+      const standard = await assemble();
+      expect(renderPrompt(standard)).toMatch(/Use the read tool/);
+      expect(renderPrompt(standard)).toMatch(/Read a file before editing it/);
+      expect(renderPrompt(standard)).toMatch(/prefer edit for targeted changes/);
+      expect(workbench.tools).toEqual(standard.tools);
+
+      preset = "rolebox-workbench";
+      suffix = persona.config.suffix;
+      expect(renderPrompt(await assemble())).toMatch(/Use the read tool/);
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  });
+
+  it("only advertises registered hashline tools", () => {
+    const persona = { name: "@deepseek-ai/dsh-persona", config: { suffix: "" } };
+    const suffix = (tools: { read?: string; edit?: string }) =>
+      (buildWorkbenchPreset([persona], tools).plugins[0].config as typeof persona.config).suffix;
+    expect(suffix({ read: "hashline_read" })).toContain("use hashline_read");
+    expect(suffix({ read: "hashline_read" })).not.toContain("hashline_edit");
+    expect(suffix({ edit: "hashline_edit" })).not.toContain("hashline_");
   });
 });

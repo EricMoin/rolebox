@@ -20,7 +20,16 @@ async function createHost(profile: string) {
   mkdirSync(scope, { recursive: true });
   symlinkSync(presetRoot, join(scope, "dsh-agent-preset"), process.platform === "win32" ? "junction" : "dir");
   ctx.baseUrl = pathToFileURL(profile).href + "/";
-  for (const name of ["cordis-plugin-loader", "dsh-session", "dsh-session-projection", "dsh-agent"]) {
+  await ctx.plugin((await host("cordis-plugin-loader")).default);
+  const session = await host("dsh-session");
+  if (session.default) {
+    await ctx.plugin(session.default);
+  } else {
+    // Newer DSH checkouts supply the store and its data service separately.
+    await ctx.plugin((await host("dsh-session-store")).default);
+    await ctx.plugin((await host("dsh-session-data-persisted")).default);
+  }
+  for (const name of ["dsh-session-projection", "dsh-agent"]) {
     await ctx.plugin((await host(name)).default);
   }
   await ctx.plugin((await host("dsh-agent-preset-registry")).default, { default: "standard" });

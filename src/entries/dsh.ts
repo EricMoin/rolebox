@@ -830,11 +830,6 @@ export async function apply(
     const recorded = session && presets.presetForSession?.(session);
     return isDshDiscoveryPreset(recorded);
   };
-  const agentToolDiscovery = (sessionId: string): "native" | "discover" | "absent" => {
-    const agent = currentAgentRegistry()?.get(sessionId);
-    if (!agent) return "absent";
-    return usesDshRoleToolDiscovery({ agent }) ? "discover" : "native";
-  };
   const workerTaskToolName = (sessionId: string | undefined, workerRoleId: string): string[] => {
     const parent = sessionId === undefined ? undefined : currentAgentRegistry()?.get(sessionId);
     const workerRole = findGraphWorkerRole(resolvedRoles, workerRoleId);
@@ -870,7 +865,6 @@ export async function apply(
     readExecutionEvents: (id) => readDshExecutionEvents(ctx.sessions, sessionPersistence, id),
     subagents: ctx.subagents,
     parentResolver: (sessionId) => currentAgentRegistry()?.get(sessionId),
-    agentToolDiscovery,
     sessionUsesDiscoveryPreset,
     isGraphWorkerSession,
     workerTaskToolName,
@@ -903,7 +897,7 @@ export async function apply(
     canonicalName: name => canonicalToolNames.get(name) ?? name,
     roleOf: agent => {
       const { requestedRoleId, role } = resolveDshSessionContext(contextOptions, agent);
-      return { id: requestedRoleId ?? undefined, preload: roleToolPreload(role?.config, publishedToolNames) };
+      return { id: requestedRoleId ?? undefined, preload: roleToolPreload(role?.config, publishedToolNames, dshAgentPreset({ agent })) };
     },
     allowed: (roleId, name) => {
       const role = roleId ? findGraphWorkerRole(resolvedRoles, roleId) : undefined;
@@ -1337,7 +1331,10 @@ export async function apply(
   disposer.getLoopPhases = () => [...loopCoordinator.getAllLoopStates().values()].map(loop => loop.phase);
   disposer.whenDisposed = () => teamShutdown;
   teamWiring.markReady();
-  ctx.plugin?.(workbenchPresetPlugin);
+  ctx.plugin?.(workbenchPresetPlugin, {
+    read: publishedToolNames.get("hashline_read"),
+    edit: publishedToolNames.get("hashline_edit"),
+  });
   return disposer;
 }
 

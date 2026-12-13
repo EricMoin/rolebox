@@ -16,7 +16,7 @@ import type { DshOutcomeSubagentRuntime } from "../execution/outcome-dispatch.ts
 import type { DshSessionStoreLike } from "../session/session.ts";
 import type { DshRoleSwitcher } from "../roles/role-switcher.ts";
 import type { DshToolDefinition } from "../tools/tool-factory.ts";
-import type { workbenchPresetPlugin } from "../workbench-preset.ts";
+import type { WorkbenchFileTools, workbenchPresetPlugin } from "../workbench-preset.ts";
 
 /** The dsh tool registry seam this plugin consumes (contract §3.1). */
 export interface DshToolsRegistry extends DshGraphWorkerRegistry {
@@ -127,7 +127,7 @@ export interface DshPluginContext {
    */
   get(name: string): unknown;
   inject?: DshWorkerExecutorContext["inject"];
-  plugin?(plugin: typeof workbenchPresetPlugin): unknown;
+  plugin?(plugin: typeof workbenchPresetPlugin, fileTools: WorkbenchFileTools): unknown;
   /** Subscribe to a cordis/dsh event (contract §2.5). */
   on(event: string, listener: (...args: unknown[]) => unknown, options?: boolean | { prepend?: boolean }): (() => void) | void;
   /** Emit a cordis/dsh event. */

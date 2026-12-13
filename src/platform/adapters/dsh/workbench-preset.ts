@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { createSubLogger } from "../../../logger.ts";
-import { workbenchPresetId as presetId } from "./preset-discovery.ts";
+import { dshAgentPreset, workbenchPresetId as presetId } from "./preset-discovery.ts";
+import { filterNativeFileGuidance, type DshAssembledSection } from "./context/native-file-guidance.ts";
 
 const presetModule = "@deepseek-ai/dsh-agent-preset";
 const guidance = [
@@ -10,9 +11,23 @@ const guidance = [
   "In the coordinating session, use graph_declare with available role IDs for bounded work with dependencies, review gates or explicit outcomes.",
   "When coordinating ongoing collaboration between top-level roles, use team_list_roles to discover peers. With an active top-level role, use team_create and team_add to form a team. " +
     "If you are already a team member, publish your results to that team with team_send_event.",
-  "For a targeted edit to existing text in a local workspace where direct file access is permitted, use hashline_read on the relevant lines. Pass its version and LINE#HASH anchors to hashline_edit. On a version conflict, read again.",
-  "Use the host file tools for images and workspaces that require the host filesystem backend or its observation policy.",
 ].join("\n");
+
+export interface WorkbenchFileTools {
+  read?: string;
+  edit?: string;
+}
+
+function fileGuidance({ read, edit }: WorkbenchFileTools): string {
+  if (!read) return "";
+  return [
+    `When your role permits direct access to local text files, use ${read} to inspect them. Use offset and limit for large files.`,
+    edit && `For targeted changes, use ${edit} when available. Pass the version and LINE#HASH anchors from ${read}. Read again after a version conflict.`,
+    "Use the available DSH file tools when hashline is unavailable, for images, or when the workspace requires DSH's filesystem backend, sandbox or file observation. Use DSH read when a native mutation needs a prior read.",
+  ].filter(Boolean).join("\n");
+}
+
+const canonicalFileTools = { read: "hashline_read", edit: "hashline_edit" };
 
 export interface WorkbenchRow {
   id?: string;
@@ -33,7 +48,7 @@ function keepDelegationRow(row: WorkbenchRow): boolean {
   return subagent ? name !== "subagent" && name !== "subagent_fork" : name !== "workflow";
 }
 
-export function buildWorkbenchPreset(source: readonly WorkbenchRow[]) {
+export function buildWorkbenchPreset(source: readonly WorkbenchRow[], fileTools: WorkbenchFileTools = canonicalFileTools) {
   // The host may assign row IDs. Give its registry an independent tree, with
   // Cordis expression objects still intact for evaluation in the new scope.
   const plugins = structuredClone(source);
@@ -45,7 +60,7 @@ export function buildWorkbenchPreset(source: readonly WorkbenchRow[]) {
     if (row.name === "@deepseek-ai/dsh-persona" && row.config && typeof row.config === "object") {
       const persona = row.config as { complete?: unknown; suffix?: unknown };
       if (!persona.complete && (persona.suffix == null || typeof persona.suffix === "string")) {
-        persona.suffix = [persona.suffix, guidance].filter(Boolean).join("\n\n");
+        persona.suffix = [persona.suffix, guidance, fileGuidance(fileTools)].filter(Boolean).join("\n\n");
       }
     }
   }
@@ -79,13 +94,20 @@ interface PresetContext {
     consumer: { fiber: { entry?: PresetEntry } }, name: string, error: Error, next: () => unknown,
   ) => unknown): unknown;
   on(event: "internal/status", handler: (fiber: { entry?: PresetEntry }) => void): unknown;
+  on(event: "system-prompt/assemble", handler: (
+    presentation: PromptPresentation, context: { agent?: unknown; scope?: unknown }, next: () => Promise<PromptPresentation>,
+  ) => Promise<PromptPresentation>): unknown;
+}
+
+interface PromptPresentation {
+  sections: DshAssembledSection[];
 }
 
 /** A child of the rolebox plugin. Cordis runs it only on preset-capable hosts. */
 export const workbenchPresetPlugin = {
   name: "rolebox-workbench-preset",
   inject: ["loader", "agentPresets"],
-  async apply(ctx: PresetContext) {
+  async apply(ctx: PresetContext, fileTools: WorkbenchFileTools = canonicalFileTools) {
     const log = createSubLogger("dsh-workbench");
     let installed: { baseUrl?: string; plugins: readonly WorkbenchRow[]; unregister: Unregister } | undefined;
     let stopped = false;
@@ -108,7 +130,7 @@ export const workbenchPresetPlugin = {
       await withdraw();
       if (!Array.isArray(source) || stopped) return;
       const snapshot = structuredClone(source);
-      const preset = buildWorkbenchPreset(snapshot);
+      const preset = buildWorkbenchPreset(snapshot, fileTools);
       const owner = baseUrl === undefined ? ctx : ctx.extend({ baseUrl });
       const unregister = await owner.agentPresets.register(preset);
       installed = { baseUrl, plugins: snapshot, unregister };
@@ -120,6 +142,20 @@ export const workbenchPresetPlugin = {
         log.warn("DSH Workbench preset update failed", { error: String(error) });
       });
       return result;
+    }
+
+    const replacement = fileGuidance(fileTools);
+    if (replacement) {
+      ctx.on("system-prompt/assemble", async (_presentation, context, next) => {
+        const assembled = await next();
+        if (dshAgentPreset({ agent: context.agent ?? context.scope }) !== presetId) return assembled;
+        // The effective persona can belong to a profile override or a retained
+        // preset revision. Only withdraw guidance when its replacement is present.
+        if (!assembled.sections.some(section => section.name === "deployment:persona-suffix" &&
+            !section.retire && section.text.includes(replacement))) return assembled;
+        const keep = { read: false, edit: !fileTools.edit, write: true };
+        return { ...assembled, sections: assembled.sections.map(section => filterNativeFileGuidance(section, keep)) };
+      });
     }
 
     // DSH reserves the ID at the start of register(), but returns its disposer

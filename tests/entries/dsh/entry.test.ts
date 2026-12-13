@@ -1035,8 +1035,8 @@ async function bootActiveRoleSidecarFixture() {
 }
 
 /** Boot the child-identity fixture with a web route and systemPrompt seams. */
-async function bootChildIdentityFixture(preset: string) {
-  writeRoleYaml("tester", SIMPLE_ROLE + "\ntool_preload: [read]\ntools: { write: false }");
+async function bootChildIdentityFixture(preset: string, settings = "tool_preload: [read]\ntools: { write: false }") {
+  writeRoleYaml("tester", SIMPLE_ROLE + "\n" + settings);
   const registrar = createRouteRegistrar();
   const routes = registrar.registered;
   const agents = new Map<string, FakeAgentLike>();
@@ -1113,7 +1113,7 @@ async function bootChildIdentityFixture(preset: string) {
     }
   };
   try {
-    new ActiveRoleStore(tmpDir).saveSync(new Map(["spawn", "fork"].map(id =>
+    new ActiveRoleStore(tmpDir).saveSync(new Map(["main", "spawn", "fork"].map(id =>
       [id, { sessionId: id, roleId: "tester", updatedAt: Date.now() }])));
     installed = await applyTracked(ctx, { roleboxDir: tmpDir, activeRole: "tester" });
     ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "reviewer" });
@@ -1128,7 +1128,7 @@ async function bootChildIdentityFixture(preset: string) {
 async function bootGraphWorkerFixture(preset: string, catalog: "getAll" | "schemas") {
   writeRoleYaml("tester", SIMPLE_ROLE + "\ntools: { web_search: false }");
   writeRoleYaml("tester/subagents/shooter", "name: Shooter\ndescription: Runs searches\nprompt: Search\ntools: { WebSearch: true, missing_tool: true }");
-  writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review");
+  writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review\ntool_preload: []");
 
   const INVOKING_SESSION = "declared-tools-session";
   const presetService = { get: () => ({ composedPreset: () => preset }) };
@@ -1449,7 +1449,7 @@ describe("dsh plugin apply()", () => {
     const stats: DshPluginStats = disposer.stats;
     expect(mountPlugin).toHaveBeenCalledWith(expect.objectContaining({
       name: "rolebox-workbench-preset", inject: ["loader", "agentPresets"], apply: expect.any(Function),
-    }));
+    }), { read: "hashline_read", edit: "hashline_edit" });
 
     // Role discovery/resolution against the temp dir.
     expect(stats.discovered).toBeGreaterThanOrEqual(1);
@@ -1636,6 +1636,25 @@ describe("dsh plugin apply()", () => {
     }
   });
 
+  it.each([
+    { preset: "standard", settings: "", files: ["read"] },
+    { preset: "rolebox-workbench", settings: "", files: ["hashline_read", "hashline_edit"] },
+    { preset: "rolebox-workbench", settings: "tools: { hashline_edit: false }", files: ["hashline_read"] },
+    { preset: "rolebox-workbench", settings: "tool_preload: [read]", files: ["read"] },
+    { preset: "rolebox-workbench", settings: "tool_preload: []", files: [] },
+  ])("exposes the first file schemas in $preset with role settings '$settings'", async ({ preset, settings, files }) => {
+    const f = await bootChildIdentityFixture(preset, settings);
+    try {
+      const catalog = ["read", "hashline_read", "hashline_edit"];
+      const unassigned = f.child("unassigned", undefined, catalog);
+      expect(unassigned.visible()).toEqual(preset === "standard" ? ["read", "role_tools"] : ["hashline_read", "hashline_edit", "role_tools"]);
+      const session = f.child("main", undefined, catalog);
+      expect(session.visible()).toEqual([...files, "role_tools"]);
+    } finally {
+      await f.dispose();
+    }
+  });
+
   it.each(["standard", "rolebox-workbench"])("distinguishes owned and external worker children by provider identity in %s", async preset => {
     const f = await bootChildIdentityFixture(preset);
     try {
@@ -1721,6 +1740,13 @@ describe("dsh plugin apply()", () => {
       for (const worker of f.workers) {
         expect(guard({ name: "hashline_read", agent: worker })).toBeUndefined();
         expect(guard({ name: "hashline_edit", agent: worker })).toBeUndefined();
+      }
+      if (preset !== "custom") {
+        const [assemble] = f.fixture.listeners.get("system-prompt/assemble")!;
+        const surface = { tools: [{ name: "hashline_read" }, { name: "hashline_edit" }] };
+        const visible = (scope: object) => assemble(surface, { scope }, async () => surface) as unknown as Promise<typeof surface>;
+        expect((await visible(f.workers[shooterIndex])).tools).toEqual(preset === "rolebox-workbench" ? surface.tools : []);
+        expect((await visible(f.workers[plainIndex])).tools).toEqual([]);
       }
       expect(guard({ name: "graph_control", agent: f.workers[shooterIndex] })).toContain("Graph workers may only");
     } finally {

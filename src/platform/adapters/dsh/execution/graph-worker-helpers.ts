@@ -6,6 +6,7 @@ import {
 import { workerPresentationTools } from "../../../../graph/domain/worker-tools.ts";
 import type { DshContentBlock } from "../roles/agent-registrar.ts";
 import { usesDshRoleToolDiscovery } from "../preset-discovery.ts";
+import { filterNativeFileGuidance } from "../context/native-file-guidance.ts";
 import type {
   DshWorkerAgent,
   DshWorkerStartupTools,
@@ -38,32 +39,12 @@ export function message(error: unknown): string {
 // untouched. Prefer section metadata or the tool catalog once the host exposes
 // section ownership, and extend these variants together with host upgrades.
 const bashGuidance = "Check the [exit code: N] marker on every bash result; investigate failures before moving on.";
-const editGuidance = [
-  "Read a file before editing it unless you just created or edited it in this session.",
-  "Read a file before editing it (the default fs-observation-policy requires it), unless you just created or edited it in this session.",
-];
-const writeGuidance = [
-  "Read an existing file before overwriting it with write",
-  "Read an existing file before overwriting it with write (the default fs-observation-policy requires it)",
-];
-const preferEdit = " and prefer edit for targeted changes";
 
 export function workerGuidance(section: WorkerPromptSection, grant: DshWorkerStartupTools): WorkerPromptSection {
   if (section.complete || section.retire || section.replacement !== undefined) return section;
   const allowed = (name: string) => dshWorkerTaskToolAllowed(name, grant.inheritedTools);
-  let text = section.text;
-  if (section.name === "tool:bash" && text === bashGuidance && !allowed("bash")) text = "";
-  if (section.name === "tool:edit" && editGuidance.includes(text) && !allowed("edit")) text = "";
-  if (section.name === "tool:write") {
-    const base = writeGuidance.find(prefix => text === prefix + "." || text === prefix + preferEdit + ".");
-    if (base !== undefined) {
-      if (!allowed("write")) text = "";
-      else if (!allowed("edit")) text = base + ".";
-    }
-  }
-  // Empty text withdraws a previously admitted instruction on incremental
-  // hosts; omitting the section would leave that instruction in force.
-  return text === section.text ? section : { ...section, text };
+  if (section.name === "tool:bash" && section.text === bashGuidance && !allowed("bash")) return { ...section, text: "" };
+  return filterNativeFileGuidance(section, { read: true, edit: allowed("edit"), write: allowed("write") });
 }
 
 export interface WorkerGrantPredicates {

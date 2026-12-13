@@ -11,9 +11,18 @@ export function isDshDiscoveryPreset(id: string | null | undefined): boolean {
 }
 
 /** Resolve the role's startup hints against names published by this DSH profile. */
-export function roleToolPreload(role: SubAgentConfig | undefined, registeredNames: ReadonlyMap<string, string>): string[] {
-  const hints = role?.tool_preload ?? (role ? ["load_role_skill", "load_reference", "read"] : ["read"]);
-  return hints.map(name => registeredNames.get(name) ?? name);
+export function roleToolPreload(
+  role: SubAgentConfig | undefined, registeredNames: ReadonlyMap<string, string>, preset: string | undefined,
+): string[] {
+  const publishedName = (name: string) => registeredNames.get(name) ?? name;
+  if (role?.tool_preload !== undefined) return role.tool_preload.map(publishedName);
+
+  // Only preload rolebox's own hashline registrations. A profile can disable
+  // them or another plugin can already own their canonical names.
+  const files = preset === workbenchPresetId
+    ? ["hashline_read", "hashline_edit"].flatMap(name => registeredNames.get(name) ?? [])
+    : [publishedName("read")];
+  return role ? [publishedName("load_role_skill"), publishedName("load_reference"), ...files] : files;
 }
 
 /** Graph workers inherit a live preset binding even when their session records no selection. */

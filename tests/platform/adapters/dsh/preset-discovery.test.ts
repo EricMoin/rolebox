@@ -8,13 +8,20 @@ function role(id: string): ResolvedRole {
 }
 
 describe("DSH preset discovery", () => {
-  it("uses the role's own preload list and registered aliases, including an empty list", () => {
+  it.each(["standard", "rolebox-workbench"])("uses preset defaults only when the role omits tool_preload in %s", preset => {
     const config = role("designer").config;
-    const aliases = new Map([["load_reference", "rb_load_reference"]]);
-    expect(roleToolPreload(undefined, aliases)).toEqual(["read"]);
-    expect(roleToolPreload(config, aliases)).toEqual(["load_role_skill", "rb_load_reference", "read"]);
-    expect(roleToolPreload({ ...config, tool_preload: [] }, aliases)).toEqual([]);
-    expect(roleToolPreload({ ...config, tool_preload: ["write", "load_reference"] }, aliases)).toEqual(["write", "rb_load_reference"]);
+    const aliases = new Map([["load_reference", "rb_load_reference"], ["hashline_read", "rb_hashline_read"], ["hashline_edit", "hashline_edit"]]);
+    const files = preset === "standard" ? ["read"] : ["rb_hashline_read", "hashline_edit"];
+    expect(roleToolPreload(undefined, aliases, preset)).toEqual(files);
+    expect(roleToolPreload(config, aliases, preset)).toEqual(["load_role_skill", "rb_load_reference", ...files]);
+    expect(roleToolPreload({ ...config, tool_preload: [] }, aliases, preset)).toEqual([]);
+    expect(roleToolPreload({ ...config, tool_preload: ["read", "load_reference"] }, aliases, preset)).toEqual(["read", "rb_load_reference"]);
+  });
+
+  it("skips unregistered hashline defaults even if another provider owns their names", () => {
+    const names = new Map([["hashline_read", "hashline_read"]]);
+    expect(roleToolPreload(undefined, names, "rolebox-workbench")).toEqual(["hashline_read"]);
+    expect(roleToolPreload(undefined, new Map(), "rolebox-workbench")).toEqual([]);
   });
 
   it("uses each live agent's binding, including recomposition", () => {

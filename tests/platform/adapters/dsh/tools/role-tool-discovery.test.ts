@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { installDshRoleToolDiscovery } from "../../../../../src/platform/adapters/dsh/tools/role-tool-discovery.ts";
+import { dshAgentPreset, roleToolPreload } from "../../../../../src/platform/adapters/dsh/preset-discovery.ts";
 import type { DshWorkerAgent, DshGraphWorkerRegistry } from "../../../../../src/platform/adapters/dsh/execution/graph-worker.ts";
 import { loadDshWorkerExecutorFactory, type DshWorkerExecutorFactory, type DshWorkerToolExecutor } from "../../../../../src/platform/adapters/dsh/execution/worker-executor.ts";
 import type { DshToolDefinition } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
@@ -413,7 +414,12 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
     try {
       ctx.baseUrl = new URL(".", pathToFileURL(anchor)).href;
       await ctx.plugin(host("cordis-plugin-loader").default);
-      for (const name of ["dsh-session-projection", "dsh-system-prompt", "dsh-tools"]) {
+      const projection = (await ctx.loader.import("@deepseek-ai/dsh-session-projection")).default;
+      if (projection.inject?.includes("sessionData")) {
+        await ctx.plugin((await ctx.loader.import("@deepseek-ai/dsh-session-data-persisted")).default);
+      }
+      await ctx.plugin(projection);
+      for (const name of ["dsh-system-prompt", "dsh-tools"]) {
         await ctx.plugin((await ctx.loader.import(`@deepseek-ai/${name}`)).default);
       }
       const { NativeToolRegistry, ToolStep } = await ctx.loader.import("@deepseek-ai/dsh-tools/pipeline");
@@ -423,11 +429,13 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
       native.register(tool("root_extra"));
       ctx.tools.setRoot(native);
       await ctx.plugin({ inject: ["tools", "agentPresets"], apply(owner: unknown) { agent.ctx = createScope(owner, agent).ctx; } });
-      for (const name of ["read", "edit", "write", "graph_submit_outcome"]) ctx.tools.register(tool(name));
+      const published = new Map([["hashline_read", "hashline_read"], ["hashline_edit", "hashline_edit"]]);
+      for (const name of ["read", "edit", "write", "graph_submit_outcome", ...published.values()]) ctx.tools.register(tool(name));
       const createExecutor = await loadDshWorkerExecutorFactory(ctx, "registry");
       const install = () => installDshRoleToolDiscovery({
         tools: ctx.tools, subscribe: (event, fn, opts) => ctx.on(event, fn, opts), agentOf: () => agent,
-        skipAgent: () => false, roleOf: () => ({ id: "director", preload: ["read"] }), allowed: (_id, name) => name !== "write",
+        skipAgent: () => false, roleOf: agent => ({ preload: roleToolPreload(undefined, published, dshAgentPreset({ agent })) }),
+        allowed: (_id, name) => name !== "write",
         canonicalName: name => name, createExecutor,
       });
       const discovery = install();
@@ -444,14 +452,14 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
         return batch.results[0].result;
       }
       const first = await capture();
-      expect(first.names).toEqual(["read", "role_tools"]);
+      expect(first.names).toEqual(["hashline_edit", "hashline_read", "role_tools"]);
       expect(discovery.catalogOf(agent)?.map(tool => tool.name)).toContain("write");
       expect(discovery.catalogOf(agent)?.map(tool => tool.name)).toContain("root_extra");
       expect((await call("edit", {}, first.step)).isError).toBe(true);
       expect((await call("role_tools", { action: "describe", name: "edit" }, first.step)).value).toMatchObject({ name: "edit" });
       expect((await call("edit", {}, first.step)).isError).toBe(true);
       const second = await capture();
-      expect(second.names).toEqual(["edit", "read", "role_tools"]);
+      expect(second.names).toEqual(["edit", "hashline_edit", "hashline_read", "role_tools"]);
       expect((await call("edit", {}, second.step)).value).toBe("edit");
 
       // A foreign catalog can change between plugin generations. DSH keeps
@@ -465,7 +473,7 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
       stop = reloaded.dispose;
       reloaded.prepare(agent);
       const fresh = await capture();
-      expect(fresh.names).toEqual(["rb_role_tools", "read"]);
+      expect(fresh.names).toEqual(["hashline_edit", "hashline_read", "rb_role_tools"]);
       expect(reloaded.catalogOf(agent)?.map(tool => tool.name)).toContain("role_tools");
       expect((await call("rb_role_tools", { action: "describe", name: "role_tools" }, fresh.step)).value).toMatchObject({ name: "role_tools" });
 

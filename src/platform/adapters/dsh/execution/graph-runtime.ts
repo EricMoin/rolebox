@@ -24,7 +24,7 @@ import { roleboxDataDir } from "../../../paths.ts";
 import { createGraphNotificationSender } from "../../../graph-notifications.ts";
 import { DshOutcomeDelivery } from "../execution/outcome-dispatch.ts";
 import { prepareDshGraphWorkerExecutionPrompt } from "../execution/worker-prompt.ts";
-import { roleToolPreload } from "../preset-discovery.ts";
+import { dshAgentPreset, isDshDiscoveryPreset, roleToolPreload } from "../preset-discovery.ts";
 import type { installDshGraphWorkerBoundary } from "../execution/graph-worker.ts";
 import type { DshAgentRegistrar } from "../roles/agent-registrar.ts";
 import type { DshSessionAdapter } from "../session/session.ts";
@@ -49,7 +49,6 @@ export interface DshGraphRuntimeDeps {
   readonly readExecutionEvents: NonNullable<DeliveryOptions["readExecutionEvents"]>;
   readonly subagents: DeliveryOptions["subagents"];
   readonly parentResolver: (sessionId: string) => unknown;
-  readonly agentToolDiscovery: (sessionId: string) => "native" | "discover" | "absent";
   readonly sessionUsesDiscoveryPreset: (sessionId: string | undefined) => boolean;
   readonly isGraphWorkerSession: (sessionId: string | undefined) => boolean;
   readonly workerTaskToolName: (sessionId: string | undefined, workerRoleId: string) => string[];
@@ -72,7 +71,6 @@ export function openDshGraphRuntime(
     browseContext,
     workerBoundary,
     sessionAdapter,
-    agentToolDiscovery,
     sessionUsesDiscoveryPreset,
     workerTaskToolName,
     effectiveGraphAgent,
@@ -212,24 +210,15 @@ export function openDshGraphRuntime(
     workerDelegationToolsOf: (_invocation, workerRoleId) =>
       workerDelegationToolsForRole(resolvedRoles, workerRoleId, publishedToolNames),
     workerToolPresentationOf: (invocation, workerRoleId, authorized) => {
-      if (invocation.sessionId !== undefined) {
-        const discovery = agentToolDiscovery(invocation.sessionId);
-        if (discovery === "native") return undefined;
-        if (discovery === "absent") {
-          // During recovery the declaring agent may not have resumed yet. Its
-          // recorded preset, when known, is authoritative over the host default.
-          return sessionUsesDiscoveryPreset(invocation.sessionId)
-            ? { mode: "discover", preload: [] }
-            : undefined;
-        }
-      } else {
-        // No declaring session: only a recorded discovery preset can decide.
-        return sessionUsesDiscoveryPreset(undefined)
-          ? { mode: "discover", preload: [] }
-          : undefined;
+      const parent = invocation.sessionId === undefined ? undefined : deps.parentResolver(invocation.sessionId);
+      if (!parent) {
+        // Recovery can identify the preset before the declaring agent's tool catalog is live.
+        return sessionUsesDiscoveryPreset(invocation.sessionId) ? { mode: "discover", preload: [] } : undefined;
       }
+      const preset = dshAgentPreset({ agent: parent });
+      if (!isDshDiscoveryPreset(preset)) return undefined;
       const role = findGraphWorkerRole(resolvedRoles, workerRoleId);
-      const preload = roleToolPreload(role?.config, publishedToolNames).filter(name => authorized?.includes(name));
+      const preload = roleToolPreload(role?.config, publishedToolNames, preset).filter(name => authorized?.includes(name));
       return { mode: "discover", preload };
     },
     workerTaskToolsOf: (invocation, workerRoleId) =>

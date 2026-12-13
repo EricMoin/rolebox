@@ -813,11 +813,22 @@ with Workbench even if Standard is the host default. The team saves the preset
 ID at creation, so a peer added or woken later uses the same selection. Reload
 DSH with the updated build and create a team to use this behavior.
 
-For a targeted edit to local text, use `hashline_read` and pass its version and
-`LINE#HASH` anchors to `hashline_edit`. Read again after a version conflict.
+The derived Workbench persona recommends `hashline_read` for local text and
+replaces DSH's stock read instructions when rolebox registers that tool. If
+`hashline_edit` is also registered, Workbench suppresses the stock edit
+instructions and the recommendation to use native `edit` in the write guide.
+Pass the version and `LINE#HASH` anchors from the read to `hashline_edit`.
+Read again after a version conflict. These prompt changes follow the published
+tool names, including collision prefixes. Standard and custom personas without
+the Workbench file guidance retain their instructions. Native file tools remain
+available through the role's normal discovery and permission rules. Workbench
+preloads the available, permitted `hashline_read` and `hashline_edit` by default
+in main sessions and graph workers. An explicit role `tool_preload` replaces
+the defaults, including when the list is empty.
 Hashline accesses files directly on the host. Use DSH's native file tools for
 images, remote filesystems and workspaces that require its sandbox or file
-observation policy. Writes through `hashline_edit` (and the shared LSP edit
+observation policy. Use native `read` before a native mutation that requires a
+recorded read. Writes through `hashline_edit` (and the shared LSP edit
 atomic writer) preserve the target file's existing permission bits (for example
 `0600` privacy and `0755` execute bits) by applying the target mode to the sibling
 temp file before the atomic rename; newly created files receive the process's
