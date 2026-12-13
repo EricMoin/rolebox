@@ -71,7 +71,7 @@ describe("HotReloadService cascade", () => {
       const agent = expectPrimaryAgent(afterCfg, MINIMAL_PRIMARY_ID);
       expect(agent.description).toBe("Primary test role for integration tests");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -103,7 +103,7 @@ describe("HotReloadService cascade", () => {
         return cfg.agent?.[MINIMAL_PRIMARY_ID]?.description;
       }, { timeout: 5_000, interval: 20 }).toBe("RELOADED-DESC");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 });

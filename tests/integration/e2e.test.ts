@@ -12,13 +12,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, mkdirSync, cpSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import path from "node:path";
 import { tmpdir as osTmpdir } from "node:os";
 import type { Hooks, PluginInput } from "@opencode-ai/plugin";
 import type { Config } from "@opencode-ai/sdk";
 
-import { removeTempTree } from "../graph/helpers/temp-dirs.ts";
+import { removeTempTree } from "../helpers/temp-dirs.ts";
 import { discoverRoles } from "../../src/loader/role-loader.js";
 import { resolveSkills } from "../../src/resolver/skill-resolver.js";
 import { buildAgentPrompt } from "../../src/prompt/builder.js";
@@ -284,11 +284,13 @@ describe("End-to-end", () => {
       // LOG-FILE REDIRECT: the boot's file logger is a process-wide stream that
       // `configureLogDirectory` points at the workspace — a handle inside the
       // tree the finally below removes, which fails on Windows (EBUSY). Nothing
-      // here asserts on the log file, so it goes to the OS temp root instead.
-      process.env.ROLEBOX_LOG_FILE = path.join(
+      // here asserts on the log file, so it goes to the OS temp root instead and
+      // is removed in the finally below.
+      const logFile = path.join(
         osTmpdir(),
         "rolebox-e2e-logs-" + process.pid + ".log",
       );
+      process.env.ROLEBOX_LOG_FILE = logFile;
 
       let hooks: Hooks | undefined;
       try {
@@ -342,6 +344,7 @@ describe("End-to-end", () => {
         if (originalLogFile === undefined) delete process.env.ROLEBOX_LOG_FILE;
         else process.env.ROLEBOX_LOG_FILE = originalLogFile;
         removeTempTree(tmpDir);
+        rmSync(logFile, { force: true });
       }
     });
 
@@ -358,11 +361,13 @@ describe("End-to-end", () => {
       // LOG-FILE REDIRECT: the boot's file logger is a process-wide stream that
       // `configureLogDirectory` points at the workspace — a handle inside the
       // tree the finally below removes, which fails on Windows (EBUSY). Nothing
-      // here asserts on the log file, so it goes to the OS temp root instead.
-      process.env.ROLEBOX_LOG_FILE = path.join(
+      // here asserts on the log file, so it goes to the OS temp root instead and
+      // is removed in the finally below.
+      const logFile = path.join(
         osTmpdir(),
         "rolebox-e2e-logs-" + process.pid + ".log",
       );
+      process.env.ROLEBOX_LOG_FILE = logFile;
 
       let hooks: Hooks | undefined;
       try {
@@ -421,6 +426,7 @@ describe("End-to-end", () => {
         if (originalLogFile === undefined) delete process.env.ROLEBOX_LOG_FILE;
         else process.env.ROLEBOX_LOG_FILE = originalLogFile;
         removeTempTree(tmpDir);
+        rmSync(logFile, { force: true });
       }
     });
   });

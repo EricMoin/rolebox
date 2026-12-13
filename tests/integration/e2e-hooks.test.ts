@@ -75,9 +75,13 @@ function makeFn(overrides: {
 describe("E2E hook pipeline (mock client)", () => {
   beforeEach(() => {
     cleanupTestState();
+    functionRuntime.resetAll();
+    functionSessionState.resetAll();
   });
 
   afterEach(() => {
+    functionRuntime.resetAll();
+    functionSessionState.resetAll();
     vi.restoreAllMocks();
   });
 
@@ -146,7 +150,7 @@ describe("E2E hook pipeline (mock client)", () => {
       expect(fnState).toBeDefined();
       expect(fnState!.phase).toBe("active");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -227,7 +231,7 @@ describe("E2E hook pipeline (mock client)", () => {
       expect(planState2!.phase).toBe("gated");
       expect(planState2!.gateSatisfied).toBe(false);
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -272,12 +276,12 @@ describe("E2E hook pipeline (mock client)", () => {
         { title: "Read result", output: "file content", metadata: {} } as any,
       );
 
-      // The observe machinery fires on tool_after and interacts with functionRuntime.
-      // If the observe's set_evidence was processed, it should be recorded.
       const st = functionRuntime.get(sessionID, "test-observe");
       expect(st).toBeDefined();
+      expect(st!.toolsObserved).toContain("read");
+      expect(st!.evidenceObserved.file_read).toBe(true);
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -311,7 +315,7 @@ describe("E2E hook pipeline (mock client)", () => {
       const ctxStr = compactOutput.context.join("\n");
       expect(ctxStr).toContain("Rolebox Runtime State");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 });
@@ -432,9 +436,8 @@ describe.skipIf(!hasOpencode())("E2E hook pipeline (real server)", () => {
       });
 
       // Poll until the assistant responds with a "stop" finish
-      const deadline = Date.now() + 60_000;
       let assistantText = "";
-      while (Date.now() < deadline) {
+      await expect.poll(async () => {
         const msgResult = await realClient.session.messages({
           path: { id: platformSessionId },
         });
@@ -442,21 +445,21 @@ describe.skipIf(!hasOpencode())("E2E hook pipeline (real server)", () => {
         const assistantMsgs = msgs.filter(
           (m: any) => m.info?.role === "assistant" && m.info?.finish === "stop",
         );
-        if (assistantMsgs.length > 0) {
-          const last = assistantMsgs[assistantMsgs.length - 1];
-          assistantText = (last.parts ?? [])
-            .filter((p: any) => p.type === "text")
-            .map((p: any) => p.text)
-            .join(" ");
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 500));
-      }
+        if (assistantMsgs.length === 0) return false;
+        const last = assistantMsgs[assistantMsgs.length - 1];
+        assistantText = (last.parts ?? [])
+          .filter((p: any) => p.type === "text")
+          .map((p: any) => p.text)
+          .join(" ");
+        return assistantText.toLowerCase().includes("hello");
+      }, { timeout: 60_000, interval: 250 }).toBe(true);
 
       // Verify we got a meaningful response from the real platform
       expect(assistantText.length).toBeGreaterThan(0);
       expect(assistantText.toLowerCase()).toContain("hello");
     } finally {
+      functionRuntime.resetAll();
+      functionSessionState.clear("e2e-real-1");
       // Cleanup: clear singleton state after test
       cleanupTestState();
     }

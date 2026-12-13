@@ -11,6 +11,7 @@
  */
 
 import { describe, it, expect } from "vitest";
+
 import { mkdtempSync, rmSync, readdirSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { tmpdir } from "node:os";
@@ -105,10 +106,7 @@ describe("dispatch-service restart (integration)", () => {
       m1.flushPersistSync();
       expect(svc.health().status).toBe("unhealthy");
 
-      const deadline = Date.now() + 1000;
-      while (svc.getDispatchManager() === m1 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
+      await expect.poll(() => svc.getDispatchManager() !== m1, { timeout: 2_000, interval: 25 }).toBe(true);
 
       const m2 = svc.getDispatchManager();
       expect(m2).not.toBe(m1);

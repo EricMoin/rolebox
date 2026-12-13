@@ -1,13 +1,9 @@
 /**
- * Tests for the integration test harness (helpers.ts).
+ * Regression tests for the integration test harness (helpers.ts).
  *
- * Verifies:
- *   1. createTestContext() initializes without throwing
- *   2. The returned hooks object has expected hook methods
- *   3. Temporary directories are cleaned up after ctx.cleanup()
- *   4. cleanupTestState() resets module-level state
- *   5. The harness can be exercised end-to-end through tool hooks
- *   6. Concurrent createTestContext() calls use separate directories
+ * Covers the harness guarantees product tests rely on: plugin hooks are wired,
+ * fixture files exist, temp directories are removed by cleanup(), and
+ * cleanupTestState() resets the shared module-level state.
  */
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -15,13 +11,11 @@ import { existsSync } from "node:fs";
 import {
   createTestContext,
   cleanupTestState,
-  createMockClient,
-  makeMinimalRole,
-  makeMinimalSubagent,
   MINIMAL_PRIMARY_ID,
-  MINIMAL_SUBAGENT_ID,
   type TestContext,
 } from "./helpers.ts";
+import { managerMap, pendingCorrections } from "../../src/core/composition.ts";
+import { roleFunctionsMap } from "../../src/resolver/registry.ts";
 
 // ── State cleanup ───────────────────────────────────────────────────────────
 
@@ -30,73 +24,14 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  mockRestoreAll();
-});
-
-function mockRestoreAll(): void {
   vi.restoreAllMocks();
-}
+});
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
-describe("createMockClient", () => {
-  it("returns an object with session methods", () => {
-    const client = createMockClient();
-    expect(client.session).toBeDefined();
-    expect(client.session.create).toBeDefined();
-    expect(client.session.prompt).toBeDefined();
-    expect(client.session.messages).toBeDefined();
-    expect(client.session.status).toBeDefined();
-    expect(client.session.abort).toBeDefined();
-    expect(client.session.get).toBeDefined();
-  });
-
-  it("session.create resolves to a predictable shape", async () => {
-    const client = createMockClient();
-    const result = await client.session.create();
-    expect(result.data).toBeDefined();
-    expect(result.data!.id).toBe("test-session-1");
-  });
-});
-
-describe("makeMinimalRole", () => {
-  it("returns a primary role with expected defaults", () => {
-    const role = makeMinimalRole();
-    expect(role.id).toBe(MINIMAL_PRIMARY_ID);
-    expect(role.config.name).toBe("Test Primary");
-    expect(role.config.mode).toBe("primary");
-    expect(role.subagents).toHaveLength(1);
-  });
-
-  it("allows overrides", () => {
-    const role = makeMinimalRole({ id: "custom-primary" });
-    expect(role.id).toBe("custom-primary");
-    // Functions, skills, refs should still be empty arrays
-    expect(role.skills).toEqual([]);
-  });
-});
-
-describe("makeMinimalSubagent", () => {
-  it("returns a subagent linked to the primary role", () => {
-    const sub = makeMinimalSubagent();
-    expect(sub.id).toBe(MINIMAL_SUBAGENT_ID);
-    expect(sub.parentId).toBe(MINIMAL_PRIMARY_ID);
-  });
-});
-
 describe("createTestContext", () => {
-  it("initializes without throwing", async () => {
-    const ctx = await createTestContext();
-    expect(ctx).toBeDefined();
-    expect(ctx.tmpDir).toBeDefined();
-    expect(ctx.hooks).toBeDefined();
-    expect(ctx.role).toBeDefined();
-    expect(ctx.roleId).toBe(MINIMAL_PRIMARY_ID);
-    ctx.cleanup();
-  });
-
   it("returns a hooks object with expected plugin hook methods", async () => {
-    const ctx = await createTestContext();
+    const ctx: TestContext = await createTestContext();
     try {
       const hooks = ctx.hooks;
       // Core hooks that the rolebox composition populates
@@ -109,7 +44,7 @@ describe("createTestContext", () => {
       expect(typeof hooks.config).toBe("function");
       expect(typeof hooks.dispose).toBe("function");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -121,7 +56,7 @@ describe("createTestContext", () => {
       expect(existsSync(primaryYaml)).toBe(true);
       expect(existsSync(subagentYaml)).toBe(true);
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 
@@ -132,17 +67,20 @@ describe("createTestContext", () => {
     // Temp dir should exist before cleanup
     expect(existsSync(tmpDir)).toBe(true);
 
-    ctx.cleanup();
+    await ctx.cleanup();
 
     // Temp dir should be removed after cleanup
     expect(existsSync(tmpDir)).toBe(false);
   });
 
-  it("idempotent cleanup — calling cleanup() twice does not throw", async () => {
+  it("makes cleanup() idempotent after removing the temp directory", async () => {
     const ctx = await createTestContext();
-    ctx.cleanup();
-    // Second call must not throw
-    expect(() => ctx.cleanup()).not.toThrow();
+    const tmpDir = ctx.tmpDir;
+    await ctx.cleanup();
+    expect(existsSync(tmpDir)).toBe(false);
+
+    await expect(ctx.cleanup()).resolves.toBeUndefined();
+    expect(existsSync(tmpDir)).toBe(false);
   });
 
   it("supports hooks.tool.execute.before — can intercept tool calls", async () => {
@@ -156,30 +94,36 @@ describe("createTestContext", () => {
       // The hook should not alter the args (no transform in play)
       expect(output.args.command).toBe("echo hello");
     } finally {
-      ctx.cleanup();
+      await ctx.cleanup();
     }
   });
 });
 
 describe("cleanupTestState", () => {
-  it("does not throw when called on fresh state", () => {
-    expect(() => cleanupTestState()).not.toThrow();
-  });
+  it("clears shared maps and pending corrections between tests", () => {
+    managerMap.set("workspace", {} as never);
+    pendingCorrections.set("session", "stale correction");
+    roleFunctionsMap.set("role", []);
 
-  it("clears state between createTestContext calls", async () => {
-    const ctx1 = await createTestContext();
-    ctx1.cleanup();
-
-    // Cleanup between tests
     cleanupTestState();
 
-    // Second context should initialize cleanly
+    expect(managerMap.size).toBe(0);
+    expect(pendingCorrections.size).toBe(0);
+    expect(roleFunctionsMap.size).toBe(0);
+  });
+
+  it("creates a fresh context directory after cleanupTestState()", async () => {
+    const ctx1 = await createTestContext();
+    const firstDir = ctx1.tmpDir;
+    await ctx1.cleanup();
+    cleanupTestState();
+
     const ctx2 = await createTestContext();
     try {
-      expect(ctx2.hooks).toBeDefined();
-      expect(ctx2.tmpDir).not.toBe(ctx1.tmpDir);
+      expect(ctx2.tmpDir).not.toBe(firstDir);
+      expect(existsSync(ctx2.tmpDir)).toBe(true);
     } finally {
-      ctx2.cleanup();
+      await ctx2.cleanup();
     }
   });
 });
@@ -190,11 +134,10 @@ describe("concurrent contexts", () => {
     const ctx2 = await createTestContext();
     try {
       expect(ctx1.tmpDir).not.toBe(ctx2.tmpDir);
-      expect(ctx1.hooks).toBeDefined();
-      expect(ctx2.hooks).toBeDefined();
+      expect(existsSync(ctx1.tmpDir)).toBe(true);
+      expect(existsSync(ctx2.tmpDir)).toBe(true);
     } finally {
-      ctx1.cleanup();
-      ctx2.cleanup();
+      await Promise.all([ctx1.cleanup(), ctx2.cleanup()]);
     }
   });
 });

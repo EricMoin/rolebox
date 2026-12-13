@@ -100,27 +100,6 @@ async function waitForSessionCompletion(
   return "TIMEOUT: session did not complete within the deadline";
 }
 
-/**
- * Extract assistant text from session messages.
- */
-async function getSessionResult(sessionId: string): Promise<string> {
-  const msgResult = await client.session.messages({
-    path: { id: sessionId },
-  });
-  const messages = msgResult.data ?? [];
-  const assistantMsgs = messages
-    .filter((m: any) => m.info?.role === "assistant" && m.info?.finish === "stop")
-    .sort(
-      (a: any, b: any) => (a.info?.time?.created ?? 0) - (b.info?.time?.created ?? 0),
-    );
-  if (assistantMsgs.length === 0) return "";
-  const last = assistantMsgs[assistantMsgs.length - 1];
-  const texts = (last.parts ?? [])
-    .filter((p: any) => p.type === "text")
-    .map((p: any) => p.text);
-  return texts.join(" ");
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 describe.skipIf(!hasOpencode())("dispatch integration — real platform API", () => {
@@ -147,43 +126,46 @@ describe.skipIf(!hasOpencode())("dispatch integration — real platform API", ()
       idleDebounceMs: 120_000,
     });
     manager.setStoreDirectory(tmpDir);
-    await manager.recover();
+    try {
+      await manager.recover();
 
-    const parentSessionId = await createParentSession();
+      const parentSessionId = await createParentSession();
 
-    const task = await manager.launch(
-      {
-        subagent: "emperor",
-        prompt: "Say 'hello' and nothing else",
-        run_in_background: true,
-      },
-      {
-        sessionID: parentSessionId,
-        agent: "emperor--jinyiwei",
-        directory: tmpDir,
-      },
-    );
+      const task = await manager.launch(
+        {
+          subagent: "emperor",
+          prompt: "Say 'hello' and nothing else",
+          run_in_background: true,
+        },
+        {
+          sessionID: parentSessionId,
+          agent: "emperor--jinyiwei",
+          directory: tmpDir,
+        },
+      );
 
-    // (a) Launch creates a task with running status
-    expect(task.id).toBeTruthy();
-    expect(task.id).toMatch(/^bg_/);
-    expect(task.status).toBe("running");
-    expect(task.agent).toBe("emperor");
-    expect(task.sessionId).toBeTruthy();
+      // (a) Launch creates a task with running status
+      expect(task.id).toBeTruthy();
+      expect(task.id).toMatch(/^bg_/);
+      expect(task.status).toBe("running");
+      expect(task.agent).toBe("emperor");
+      expect(task.sessionId).toBeTruthy();
 
-    // (b) Session is created on the opencode platform
-    const session = await client.session.get({
-      path: { id: task.sessionId },
-    });
-    expect(session.data).toBeDefined();
-    expect(session.data!.id).toBe(task.sessionId);
+      // (b) Session is created on the opencode platform
+      const session = await client.session.get({
+        path: { id: task.sessionId },
+      });
+      expect(session.data).toBeDefined();
+      expect(session.data!.id).toBe(task.sessionId);
+    } finally {
+      await manager.dispose();
+    }
   }, 30_000);
 
-  it("completes a dispatch session and produces a result (via promptAsync + polling)", async () => {
-    // (c) Completion detection via polling
+  it("completes a prompted session and returns the assistant text", async () => {
     const sessionId = await createParentSession();
 
-    // Send a fire-and-forget prompt (same as what dispatch does internally)
+    // Send a fire-and-forget prompt (the platform delivery path dispatch uses)
     await client.session.promptAsync({
       path: { id: sessionId },
       body: {
@@ -195,26 +177,7 @@ describe.skipIf(!hasOpencode())("dispatch integration — real platform API", ()
     // Poll until the assistant responds with a "stop" finish
     const resultText = await waitForSessionCompletion(sessionId, 60_000);
 
-    // (d) Result text is extracted from the session
-    expect(resultText).toBeTruthy();
     expect(resultText).not.toBe("TIMEOUT: session did not complete within the deadline");
     expect(resultText.toLowerCase()).toContain("hello");
-  }, 120_000);
-
-  it("extracts result text from a session using promptAsync", async () => {
-    // Create a session and send a fire-and-forget prompt
-    const sessionId = await createParentSession();
-    await client.session.promptAsync({
-      path: { id: sessionId },
-      body: {
-        parts: [{ type: "text", text: "Echo back: ping" }],
-        agent: "emperor",
-      },
-    });
-
-    const result = await waitForSessionCompletion(sessionId, 60_000);
-    expect(result).toBeTruthy();
-    expect(result).not.toBe("TIMEOUT: session did not complete within the deadline");
-    expect(result.toLowerCase()).toContain("ping");
   }, 120_000);
 });

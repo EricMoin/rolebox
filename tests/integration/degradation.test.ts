@@ -122,11 +122,12 @@ describe("degradation integration", () => {
   describe("(a) dispatch degradation — session.create errors", () => {
     it("returns graceful error task when session.create throws", async () => {
       const tmpDir = mkdtempSync(path.join(tmpdir(), "degradation-dispatch-"));
+      let core: PluginCore | undefined;
       try {
         const dispatchService = new DispatchService({
           sessionClient: new FailingSessionClient(),
         });
-        const core = new PluginCore();
+        core = new PluginCore();
         core.registerService(dispatchService);
         await core.init(makeContext(core, tmpDir));
 
@@ -150,17 +151,19 @@ describe("degradation integration", () => {
         expect(task.status).toBe("error");
         expect(task.error).toContain("session.create: simulated failure for degradation test");
       } finally {
+        await core?.dispose();
         rmSync(tmpDir, { recursive: true, force: true });
       }
     });
 
     it("service remains healthy after individual session.create failures", async () => {
       const tmpDir = mkdtempSync(path.join(tmpdir(), "degradation-dispatch2-"));
+      let core: PluginCore | undefined;
       try {
         const dispatchService = new DispatchService({
           sessionClient: new FailingSessionClient(),
         });
-        const core = new PluginCore();
+        core = new PluginCore();
         core.registerService(dispatchService);
         await core.init(makeContext(core, tmpDir));
 
@@ -188,6 +191,7 @@ describe("degradation integration", () => {
         const health = dispatchService.health();
         expect(health.status).toBe("healthy");
       } finally {
+        await core?.dispose();
         rmSync(tmpDir, { recursive: true, force: true });
       }
     });
@@ -203,6 +207,7 @@ describe("degradation integration", () => {
   describe("(b) RecoveryService quarantine", () => {
     it("quarantines corrupt state files and reports degraded health", async () => {
       const tmpDir = mkdtempSync(path.join(tmpdir(), "degradation-recovery-"));
+      let core: PluginCore | undefined;
       try {
         const stateDir = path.join(tmpDir, ".rolebox", "state");
         mkdirSync(stateDir, { recursive: true });
@@ -229,7 +234,7 @@ describe("degradation integration", () => {
         );
 
         // Initialize PluginCore with RecoveryService
-        const core = new PluginCore();
+        core = new PluginCore();
         const recoveryService = new RecoveryService();
         core.registerService(recoveryService);
         await core.init(makeContext(core, tmpDir));
@@ -267,6 +272,7 @@ describe("degradation integration", () => {
         expect(health.status).toBe("degraded");
         expect(health.detail).toContain("quarantined");
       } finally {
+        await core?.dispose();
         rmSync(tmpDir, { recursive: true, force: true });
       }
     });
@@ -284,8 +290,9 @@ describe("degradation integration", () => {
   describe("(c) ServiceSupervisor backoff+retry", () => {
     it("cycles through backoff to permanent degradation with a failing service", async () => {
       const tmpDir = mkdtempSync(path.join(tmpdir(), "degradation-supervisor-"));
+      let core: PluginCore | undefined;
       try {
-        const core = new PluginCore();
+        core = new PluginCore();
         const failingService = new AlwaysFailingService();
         core.registerService(failingService);
         await core.init(makeContext(core, tmpDir));
@@ -325,6 +332,7 @@ describe("degradation integration", () => {
         expect(status.status).toBe("permanently_degraded");
         expect(status.attempts).toBe(3); // unchanged
       } finally {
+        await core?.dispose();
         rmSync(tmpDir, { recursive: true, force: true });
       }
     });

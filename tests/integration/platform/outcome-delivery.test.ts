@@ -258,7 +258,7 @@ function makePiPort(): {
 
 /** Let the adapters' promise tails run. */
 async function flush(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 // ── dsh delivery ────────────────────────────────────────────────────────────
@@ -665,112 +665,130 @@ describe("the input view reaches the worker each adapter starts (D7)", () => {
 // forever. The invocation therefore travels with every delivery — recorded by
 // the host per graph, not held by the adapter between calls.
 
+function openTwoNodeRun(dir: string) {
+  const graph = buildDeclaredOutcomeGraph({
+    declaration: naturalDeclaration(),
+    completionPolicies: AUTHORIZED,
+  });
+  const storeRoot = join(dir, "host-store");
+  persistDeclaredGraph(graph, storeRoot);
+
+  const { port, launches, contexts, terminate } = makePiPort();
+  let host: OutcomeHost | undefined;
+  const completions: Array<Promise<unknown>> = [];
+  const delivery = new PiOutcomeDelivery({
+    manager: port,
+    directory: dir,
+    onSettled: (settlement) => {
+      if (host === undefined || settlement.kind !== "completed") return;
+      const settling = host;
+      completions.push(
+        settling.complete(settlement.request.graphId, settlement.request.attemptId),
+      );
+    },
+    onStartFailed: () => {},
+  });
+  // The dispatch requests are the ONE channel an attempt credential travels
+  // over; recording them here is what lets the assertions below say it reached
+  // the worker prompts and nothing the operator can read.
+  const attempts: OutcomeDispatchRequest[] = [];
+  const recordingDelivery = (
+    dispatched: OutcomeDispatchRequest,
+    key: OutcomeDispatchEffectKey,
+    invocation?: HostDispatchInvocation,
+  ): void => {
+    attempts.push(dispatched);
+    delivery.deliver(dispatched, key, invocation);
+  };
+  const opened = OutcomeHost.open({
+    workspaceDir: dir,
+    storeRoot,
+    deliver: recordingDelivery,
+    validators: EMPTY_VALIDATORS,
+    completionPolicies: AUTHORIZED,
+    durability: "memory",
+  });
+  host = opened;
+  const settleCompletions = async (): Promise<void> => {
+    const pending = completions.splice(0);
+    await Promise.all(pending);
+  };
+  return { host: opened, launches, contexts, terminate, attempts, storeRoot, settleCompletions };
+}
+
+async function driveTwoNodeGraph(dir: string) {
+  const run = openTwoNodeRun(dir);
+  try {
+    const started = await run.host.startDeclaredGraph(GRAPH_ID, INVOCATION);
+    const launchesAfterStart = run.launches.map((input) => input.description);
+    await flush();
+
+    // The platform observes the FIRST attempt finishing; the host settles it
+    // and the settlement arms the successor.
+    run.terminate("task-1", "completed");
+    await run.settleCompletions();
+    const launchesAfterFirst = run.launches.map((input) => input.description);
+
+    await flush();
+    run.terminate("task-2", "completed");
+    await run.settleCompletions();
+
+    const state = queryGraphs(run.storeRoot).graphs.find(
+      (candidate) => candidate.graphId === GRAPH_ID,
+    );
+    return { ...run, started, launchesAfterStart, launchesAfterFirst, state };
+  } finally {
+    run.host.close();
+  }
+}
+
 describe("a declared graph runs to completion through the real Pi delivery", () => {
   it("arms the successor under the declaring invocation and reaches complete", async () => {
     const dir = makeTmpDir("pi-outcome-e2e-");
-    const graph = buildDeclaredOutcomeGraph({
-      declaration: naturalDeclaration(),
-      completionPolicies: AUTHORIZED,
-    });
-    const storeRoot = join(dir, "host-store");
-    persistDeclaredGraph(graph, storeRoot);
+    const completed = await driveTwoNodeGraph(dir);
+    expect(completed.started.kind).toBe("started");
+    // THE CREATE CARRIES THE STABLE IDEMPOTENCY KEY (P2 item 5): the task's
+    // description IS `dispatchIdempotencyKeyOf` for the effect, which is the
+    // exact string the execution query matches on after a restart.
+    expect(completed.launchesAfterStart).toEqual([
+      GRAPH_ID + "/dispatch:work#1",
+    ]);
+    expect(completed.launchesAfterFirst).toEqual([
+      GRAPH_ID + "/dispatch:work#1",
+      GRAPH_ID + "/dispatch:ship#2",
+    ]);
+    // The successor's parent is the DECLARING invocation the host recorded,
+    // even though this delivery happened with no declaring call in effect.
+    expect(completed.contexts.map((context) => context.sessionID)).toEqual([
+      INVOCATION.sessionId,
+      INVOCATION.sessionId,
+    ]);
+    const state = completed.state;
+    expect(state?.phase).toBe("complete");
+    expect(state?.nodes.find(node => node.nodeId === "work")?.status).toBe("settled");
+    expect(state?.nodes.find(node => node.nodeId === "ship")?.status).toBe("settled");
+  });
 
-    const { port, launches, contexts, terminate } = makePiPort();
-    let host: OutcomeHost | undefined;
-    const completions: Array<Promise<unknown>> = [];
-    const delivery = new PiOutcomeDelivery({
-      manager: port,
-      directory: dir,
-      onSettled: (settlement) => {
-        if (host === undefined || settlement.kind !== "completed") return;
-        const settling = host;
-        completions.push(
-          settling.complete(settlement.request.graphId, settlement.request.attemptId),
-        );
-      },
-      onStartFailed: () => {},
-    });
-    // The dispatch requests are the ONE channel an attempt credential travels
-    // over; recording them here is what lets the assertions below say it reached
-    // the worker prompts and nothing the operator can read.
-    const attempts: OutcomeDispatchRequest[] = [];
-    const recordingDelivery = (
-      dispatched: OutcomeDispatchRequest,
-      key: OutcomeDispatchEffectKey,
-      invocation?: HostDispatchInvocation,
-    ): void => {
-      attempts.push(dispatched);
-      delivery.deliver(dispatched, key, invocation);
-    };
-    host = OutcomeHost.open({
-      workspaceDir: dir,
-      storeRoot,
-      deliver: recordingDelivery,
-      validators: EMPTY_VALIDATORS,
-      completionPolicies: AUTHORIZED,
-      durability: "memory",
-    });
-    const settleCompletions = async (): Promise<void> => {
-      const pending = completions.splice(0);
-      await Promise.all(pending);
-    };
-    try {
-      const started = await host.startDeclaredGraph(GRAPH_ID, INVOCATION);
-      expect(started.kind).toBe("started");
-      // THE CREATE CARRIES THE STABLE IDEMPOTENCY KEY (P2 item 5): the task's
-      // description IS `dispatchIdempotencyKeyOf` for the effect, which is the
-      // exact string the execution query matches on after a restart.
-      expect(launches.map((input) => input.description)).toEqual([
-        GRAPH_ID + "/dispatch:work#1",
-      ]);
-      await flush();
-
-      // The platform observes the FIRST attempt finishing; the host settles it
-      // and the settlement arms the successor.
-      terminate("task-1", "completed");
-      await settleCompletions();
-      expect(launches.map((input) => input.description)).toEqual([
-        GRAPH_ID + "/dispatch:work#1",
-        GRAPH_ID + "/dispatch:ship#2",
-      ]);
-      // The successor's parent is the DECLARING invocation the host recorded,
-      // even though this delivery happened with no declaring call in effect.
-      expect(contexts.map((context) => context.sessionID)).toEqual([
-        INVOCATION.sessionId,
-        INVOCATION.sessionId,
-      ]);
-
-      await flush();
-      terminate("task-2", "completed");
-      await settleCompletions();
-
-      const state = queryGraphs(storeRoot).graphs.find(
-        (candidate) => candidate.graphId === GRAPH_ID,
-      );
-      expect(state?.phase).toBe("complete");
-      expect(state?.nodes.find(node => node.nodeId === "work")?.status).toBe("settled");
-      expect(state?.nodes.find(node => node.nodeId === "ship")?.status).toBe("settled");
-
-      // THE CREDENTIAL CROSSED THE DELIVERY CHANNEL ONLY. Each attempt was
-      // issued its own credential, both reached their worker prompt, and
-      // neither appears in the record the operator (or a worker with file
-      // tools) can read.
-      expect(attempts.map((attempt) => attempt.attemptId)).toEqual(["work#1", "ship#2"]);
-      const credentials = attempts.map((attempt) => attempt.credential);
-      expect(credentials[0]?.length ?? 0).toBeGreaterThan(0);
-      expect(credentials[1]?.length ?? 0).toBeGreaterThan(0);
-      expect(credentials[0]).not.toBe(credentials[1]);
-      expect(launches[0]?.prompt ?? "").toContain(credentials[0] ?? "");
-      expect(launches[1]?.prompt ?? "").toContain(credentials[1] ?? "");
-      // THE STORE IS THE RECORD, and it carries no credential value either:
-      // every durable byte of the workspace plus the host's store root is
-      // searched for the delivered values.
-      for (const credential of credentials) {
-        expect(JSON.stringify(state)).not.toContain(credential);
-        expect(readTextUnder(storeRoot)).not.toContain(credential);
-      }
-    } finally {
-      host.close();
+  it("carries each attempt credential only on the delivery prompt and never stores it", async () => {
+    const dir = makeTmpDir("pi-outcome-e2e-credentials-");
+    const completed = await driveTwoNodeGraph(dir);
+    // THE CREDENTIAL CROSSED THE DELIVERY CHANNEL ONLY. Each attempt was
+    // issued its own credential, both reached their worker prompt, and
+    // neither appears in the record the operator (or a worker with file
+    // tools) can read.
+    expect(completed.attempts.map((attempt) => attempt.attemptId)).toEqual(["work#1", "ship#2"]);
+    const credentials = completed.attempts.map((attempt) => attempt.credential);
+    expect(credentials[0]?.length ?? 0).toBeGreaterThan(0);
+    expect(credentials[1]?.length ?? 0).toBeGreaterThan(0);
+    expect(credentials[0]).not.toBe(credentials[1]);
+    expect(completed.launches[0]?.prompt ?? "").toContain(credentials[0] ?? "");
+    expect(completed.launches[1]?.prompt ?? "").toContain(credentials[1] ?? "");
+    // THE STORE IS THE RECORD, and it carries no credential value either:
+    // every durable byte of the workspace plus the host's store root is
+    // searched for the delivered values.
+    for (const credential of credentials) {
+      expect(JSON.stringify(completed.state)).not.toContain(credential);
+      expect(readTextUnder(completed.storeRoot)).not.toContain(credential);
     }
   });
 });
@@ -963,15 +981,14 @@ describe("the dsh delivery's last-turn reading port (DEFECT 2)", () => {
     });
   });
 
-  it("contains an unreadable announced end inside the watch callback and keeps the subscription armed", () => {
+  function watchedDelivery() {
     let listener: ((events: readonly DshSessionEventLike[]) => void) | undefined;
-    let stops = 0;
-    let ended = 0;
+    const stats = { stops: 0, ended: 0 };
     const delivery = deliveryOver({
       subscribe: (_id, next) => {
         listener = next;
         return () => {
-          stops += 1;
+          stats.stops += 1;
         };
       },
     });
@@ -983,15 +1000,23 @@ describe("the dsh delivery's last-turn reading port (DEFECT 2)", () => {
       status: "running" as const,
       reason: "the platform reports this execution still running",
     };
-    expect(
-      delivery.watchCompletion(entry, () => {
-        ended += 1;
-      }),
-    ).toBe("watching");
+    const status = delivery.watchCompletion(entry, () => {
+      stats.ended += 1;
+    });
+    return {
+      delivery,
+      status,
+      stats,
+      notify(events: readonly DshSessionEventLike[]) {
+        listener?.(events);
+      },
+    };
+  }
 
-    // THE ANNOUNCED END WHOSE EVENTS CANNOT BE READ. The subscription callback
-    // is called BY THE PLATFORM, so an exception escaping it has no catcher on
-    // this path: the prime path wraps its read in try/catch, the watch did not.
+  function hostileAnnouncedEnds(): {
+    readonly throwingIndexes: readonly DshSessionEventLike[];
+    readonly throwingGet: readonly DshSessionEventLike[];
+  } {
     // Case 1: a READABLE descriptor followed by throwing index accessors — the
     // ownership is proven, so the owned window's own `slice` re-reads them.
     const throwingIndexes = new Array<unknown>(4);
@@ -1011,28 +1036,46 @@ describe("the dsh delivery's last-turn reading port (DEFECT 2)", () => {
         throw new Error("hostile get trap");
       },
     });
-    expect(() =>
-      listener?.(throwingIndexes as unknown as readonly DshSessionEventLike[]),
-    ).not.toThrow();
-    expect(() =>
-      listener?.(throwingGet as unknown as readonly DshSessionEventLike[]),
-    ).not.toThrow();
+    return {
+      throwingIndexes: throwingIndexes as unknown as readonly DshSessionEventLike[],
+      throwingGet: throwingGet as unknown as readonly DshSessionEventLike[],
+    };
+  }
+
+  it("contains an unreadable announced end inside the watch callback without throwing or recording", () => {
+    const watched = watchedDelivery();
+    expect(watched.status).toBe("watching");
+
+    // THE ANNOUNCED END WHOSE EVENTS CANNOT BE READ. The subscription callback
+    // is called BY THE PLATFORM, so an exception escaping it has no catcher on
+    // this path: the prime path wraps its read in try/catch, the watch did not.
+    const { throwingIndexes, throwingGet } = hostileAnnouncedEnds();
+    expect(() => watched.notify(throwingIndexes)).not.toThrow();
+    expect(() => watched.notify(throwingGet)).not.toThrow();
 
     // DEGRADED TO THE NOT-A-COMPLETION READING, NEVER A HALF-RECORDED END: no
     // terminal observation, no last-turn reading and no `onEnded`, so the host
     // keeps reporting this execution unsettled instead of settling on garbage.
-    expect(ended).toBe(0);
-    expect(stops).toBe(0);
-    expect(delivery.observeExecution({ executionId: "run-1" }).kind).toBe("unknown");
-    expect(delivery.derivedOutcomeOf({ executionId: "run-1" }).kind).toBe("unavailable");
+    expect(watched.stats.ended).toBe(0);
+    expect(watched.stats.stops).toBe(0);
+    expect(watched.delivery.observeExecution({ executionId: "run-1" }).kind).toBe("unknown");
+    expect(watched.delivery.derivedOutcomeOf({ executionId: "run-1" }).kind).toBe("unavailable");
+  });
+
+  it("keeps the subscription armed after an unreadable announced end", () => {
+    const watched = watchedDelivery();
+    expect(watched.status).toBe("watching");
+    const { throwingIndexes, throwingGet } = hostileAnnouncedEnds();
+    watched.notify(throwingIndexes);
+    watched.notify(throwingGet);
 
     // THE SUBSCRIPTION SURVIVED: the NEXT announcement — a readable completed
     // end — is still observed, settles the run and records the reading.
-    listener?.(finalTurn(['{"outcome_id": "done"}']));
-    expect(ended).toBe(1);
-    expect(stops).toBe(1);
-    expect(delivery.observeExecution({ executionId: "run-1" })).toEqual({ kind: "completed" });
-    expect(delivery.derivedOutcomeOf({ executionId: "run-1" })).toEqual({
+    watched.notify(finalTurn(['{"outcome_id": "done"}']));
+    expect(watched.stats.ended).toBe(1);
+    expect(watched.stats.stops).toBe(1);
+    expect(watched.delivery.observeExecution({ executionId: "run-1" })).toEqual({ kind: "completed" });
+    expect(watched.delivery.derivedOutcomeOf({ executionId: "run-1" })).toEqual({
       kind: "declared",
       outcomeId: "done",
       derivation: { eventIndex: 2, turnIndex: 3 },

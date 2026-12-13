@@ -33,7 +33,7 @@
  * @module
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { Context, Service } from "@deepseek-ai/cordis";
 import SystemPrompt, { renderPrompt } from "@deepseek-ai/dsh-system-prompt";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -455,6 +455,33 @@ function writeRoleYaml(roleId: string, body: string): void {
 }
 
 /**
+ * Wrap the plugin's async `apply` so the boot awaits its real completion
+ * signal instead of guessing with a wall-clock delay.
+ */
+function captureApply(): { wrapped: typeof roleboxPlugin; applied: Promise<DshPluginDisposer> } {
+  let resolveApplied!: (disposer: DshPluginDisposer) => void;
+  let rejectApplied!: (error: unknown) => void;
+  const applied = new Promise<DshPluginDisposer>((resolve, reject) => {
+    resolveApplied = resolve;
+    rejectApplied = reject;
+  });
+  const wrapped = {
+    ...roleboxPlugin,
+    apply: async (c: unknown, cfg: unknown) => {
+      try {
+        const d = await roleboxPlugin.apply(c as never, cfg as never);
+        resolveApplied(d);
+        return d;
+      } catch (error) {
+        rejectApplied(error);
+        throw error;
+      }
+    },
+  };
+  return { wrapped, applied };
+}
+
+/**
  * Boot the plugin on a real cordis Context: mount the three fake services,
  * then `ctx.plugin(roleboxPlugin, config)`. The default export is the cordis
  * Object plugin `{ name, inject, Config, apply }`; `apply` is wrapped to
@@ -475,19 +502,11 @@ async function bootPlugin(config: Record<string, unknown> = {}) {
   const spawn = new FakeSpawnProvider();
   subagents.registerHostProvider(spawn);
 
-  let disposer: DshPluginDisposer | undefined;
-  const wrapped = {
-    ...roleboxPlugin,
-    apply: async (c: unknown, cfg: unknown) => {
-      const d = await roleboxPlugin.apply(c as never, cfg as never);
-      disposer = d;
-      return d;
-    },
-  };
-
-  const fiber = await ctx.plugin(wrapped as never, config as never);
-  // Let the async apply + any microtask-settled wiring finish.
-  await new Promise((r) => setTimeout(r, 10));
+  const { wrapped, applied } = captureApply();
+  const [fiber, disposer] = await Promise.all([
+    ctx.plugin(wrapped as never, config as never),
+    applied,
+  ]);
 
   return { ctx, tools, subagents, sessions, agents, spawn, fiber, disposer };
 }
@@ -520,18 +539,11 @@ async function bootPromptFixture(config: Record<string, unknown> = {}) {
   await ctx.plugin(SystemPrompt as never, {} as never);
   const systemPrompt = ctx.systemPrompt;
 
-  let disposer: DshPluginDisposer | undefined;
-  const wrapped = {
-    ...roleboxPlugin,
-    apply: async (c: unknown, cfg: unknown) => {
-      const d = await roleboxPlugin.apply(c as never, cfg as never);
-      disposer = d;
-      return d;
-    },
-  };
-
-  const fiber = await ctx.plugin(wrapped as never, config as never);
-  await new Promise((r) => setTimeout(r, 10));
+  const { wrapped, applied } = captureApply();
+  const [fiber, disposer] = await Promise.all([
+    ctx.plugin(wrapped as never, config as never),
+    applied,
+  ]);
 
   return { ctx, tools, subagents, sessions, webServer, systemPrompt, spawn, fiber, disposer };
 }
@@ -602,8 +614,7 @@ describe("rolebox plugin on a real cordis Context", () => {
     expect(names.has("graph_create")).toBe(false);
     expect(names.has("graph_run")).toBe(false);
 
-    fiber.dispose();
-    await new Promise((r) => setTimeout(r, 10));
+    await fiber.dispose();
   });
 
   it("rejects an invalid config through cordis's ~standard validation", async () => {
@@ -631,13 +642,12 @@ describe("rolebox plugin on a real cordis Context", () => {
     expect(tools.tools.length).toBeGreaterThanOrEqual(1);
     expect(subagents.providers.size).toBeGreaterThanOrEqual(1);
 
-    fiber.dispose();
-    await new Promise((r) => setTimeout(r, 30));
+    await fiber.dispose();
 
-    // Tool disposers ran (synchronous) and the registrar's async unregister
-    // settled on the microtask loop.
+    // Tool disposers ran synchronously during unload; the registrar's
+    // fire-and-forget unregister settles asynchronously.
     expect(tools.tools).toHaveLength(0);
-    expect(subagents.providers.size).toBe(0);
+    await vi.waitFor(() => expect(subagents.providers.size).toBe(0));
   });
 
   /**
@@ -670,134 +680,154 @@ describe("rolebox plugin on a real cordis Context", () => {
         signal: new AbortController().signal,
       } as never,
     );
-    expect(String(reading)).not.toContain("without inject");
+    // The normal business answer: the tool wrapper reports the store query's
+    // "unknown graph" refusal (rather than an activation/confinement failure).
+    expect(reading).toBe("graph_status failed: Unknown graph in the selected scope");
 
-    fiber.dispose();
-    await new Promise((r) => setTimeout(r, 10));
+    await fiber.dispose();
   });
 });
 
-// ── Strict live-agent registry double ──────────────────────────────────────
-
-describe("strict agents double", () => {
-  it("resolves a live Agent only for registered session ids", () => {
-    const ctx = new Context();
-    const agents = new FakeAgentsService(ctx, ["known-session"]);
-    expect(agents.get("known-session")).toBeDefined();
-    // Unknown ids (a callId fallback, a graph-scoped budget key) resolve
-    // nothing — the exact live-registry behavior the permissive stub lacked.
-    expect(agents.get("unknown-session")).toBeUndefined();
-    expect(agents.requested).toEqual(["known-session", "unknown-session"]);
-  });
-});
-
+function writePrompterRoleFixture(): void {
+  writeRoleYaml("prompter", PROMPTER_ROLE);
+  mkdirSync(join(tmpDir, "prompter", "skills", "checklist"), { recursive: true });
+  writeFileSync(
+    join(tmpDir, "prompter", "skills", "checklist", "SKILL.md"),
+    CHECKLIST_SKILL,
+    "utf-8",
+  );
+  mkdirSync(join(tmpDir, "prompter", "references"), { recursive: true });
+  writeFileSync(
+    join(tmpDir, "prompter", "references", "guidelines.md"),
+    GUIDELINES_REFERENCE,
+    "utf-8",
+  );
+}
 
 describe("real @deepseek-ai/dsh-system-prompt registry on the cordis boot", () => {
   const SESSION_ID = "session-6";
 
-  it("injects the active role's prompt + skills/references into the assembled prompt, and drops them on clear", async () => {
-    // Temp rolebox dir: a primary role with one skill and one reference.
-    writeRoleYaml("prompter", PROMPTER_ROLE);
-    mkdirSync(join(tmpDir, "prompter", "skills", "checklist"), { recursive: true });
-    writeFileSync(
-      join(tmpDir, "prompter", "skills", "checklist", "SKILL.md"),
-      CHECKLIST_SKILL,
-      "utf-8",
-    );
-    mkdirSync(join(tmpDir, "prompter", "references"), { recursive: true });
-    writeFileSync(
-      join(tmpDir, "prompter", "references", "guidelines.md"),
-      GUIDELINES_REFERENCE,
-      "utf-8",
-    );
+  async function bootPrompterRole() {
+    writePrompterRoleFixture();
+    return bootPromptFixture({ roleboxDir: tmpDir });
+  }
 
-    const { webServer, systemPrompt, fiber, disposer } = await bootPromptFixture({
-      roleboxDir: tmpDir,
-    });
-
-    // The real registry is mounted and the plugin registered into it: the
-    // systemPrompt service resolved on the ctx, and the /rolebox routes were
-    // registered on the fake host web server (webRouteRegistered /
-    // monitorRouteRegistered / logsRouteRegistered prove the probe found the
-    // service). The role-switch surface and the monitor surface (/status,
-    // /metrics) are composed into ONE prefix route — the real host webserver
-    // rejects duplicate (kind, path) registrations — and the log view
-    // registers its OWN `/rolebox/logs` prefix route beside it.
-    expect(systemPrompt).toBeDefined();
-    expect(disposer!.stats.webRouteRegistered).toBe(true);
-    expect(disposer!.stats.monitorRouteRegistered).toBe(true);
-    expect(disposer!.stats.logsRouteRegistered).toBe(true);
-    expect(webServer.routes).toHaveLength(2);
-    const route = webServer.routes.find((r) => r.path === "/rolebox")!;
-    expect(route.kind).toBe("prefix");
-    expect(route.path).toBe("/rolebox");
-
-    // Assemble BEFORE any switch: no role active → the rolebox:role section
-    // renders '' and renderPrompt drops it — base-agent prompt only.
-    const before = renderPrompt(
-      await systemPrompt.assemble({
-        agent: { id: SESSION_ID },
-        scope: {},
-      } as never),
-    );
-    expect(before).not.toContain("You are the prompter for the real registry test.");
-    expect(before).not.toContain("## Available skills");
-    expect(before).not.toContain("## Available references");
-
-    // Activate the role for the session via the switcher's /rolebox surface
-    // (the route handler delegates to DshRoleSwitcher.activate; the session
-    // rides in the request body — the `?session=` query is only read by the
-    // GET/DELETE active handlers).
+  async function switchToPrompter(
+    route: DshWebRouteLike,
+    sessionId = SESSION_ID,
+  ): Promise<void> {
     const switched = await invoke(
       route.handler,
       "POST",
       "/rolebox/roles/switch",
-      JSON.stringify({ role: "prompter", session: SESSION_ID }),
+      JSON.stringify({ role: "prompter", session: sessionId }),
     );
     expect(switched.status).toBe(200);
+  }
 
-    // Assemble with the REAL harness context shape ({ agent, scope } — the
-    // adapter resolves the session from agent.id): the rendered prompt now
-    // carries the active role's systemPrompt — its own prompt text plus the
-    // `## Available skills` and `## Available references` sections the
-    // resolver baked in from the role's skill + references dir.
-    const assembly = await systemPrompt.assemble({
-      agent: { id: SESSION_ID },
-      scope: {},
-    } as never);
-    const rendered = renderPrompt(assembly);
-    expect(rendered).toContain("You are the prompter for the real registry test.");
-    expect(rendered).toContain("## Available skills");
-    expect(rendered).toContain("- `checklist` — ");
-    expect(rendered).toContain("## Available references");
-    expect(rendered).toContain("- `guidelines` — ");
+  it("mounts the real registry and registers the rolebox web routes", async () => {
+    const { webServer, systemPrompt, fiber, disposer } = await bootPrompterRole();
+    try {
+      // The real registry is mounted and the plugin registered into it: the
+      // systemPrompt service resolved on the ctx, and the /rolebox routes were
+      // registered on the fake host web server (webRouteRegistered /
+      // monitorRouteRegistered / logsRouteRegistered prove the probe found the
+      // service). The role-switch surface and the monitor surface (/status,
+      // /metrics) are composed into ONE prefix route — the real host webserver
+      // rejects duplicate (kind, path) registrations — and the log view
+      // registers its OWN `/rolebox/logs` prefix route beside it.
+      expect(systemPrompt).toBeDefined();
+      expect(disposer.stats.webRouteRegistered).toBe(true);
+      expect(disposer.stats.monitorRouteRegistered).toBe(true);
+      expect(disposer.stats.logsRouteRegistered).toBe(true);
+      expect(webServer.routes).toHaveLength(2);
+      const route = webServer.routes.find((r) => r.path === "/rolebox")!;
+      expect(route.kind).toBe("prefix");
+      expect(route.path).toBe("/rolebox");
+    } finally {
+      await fiber.dispose();
+    }
+  });
 
-    // The contribution is a named, ordered section of the real assembly.
-    const roleSection = assembly.sections.find((s) => s.name === "rolebox:role");
-    expect(roleSection).toBeDefined();
-    expect(roleSection!.text).toContain("You are the prompter for the real registry test.");
+  it("injects the switched role's prompt + skills/references into the assembled prompt", async () => {
+    const { webServer, systemPrompt, fiber } = await bootPrompterRole();
+    try {
+      const route = webServer.routes.find((r) => r.path === "/rolebox")!;
+      // Assemble BEFORE any switch: no role active → the rolebox:role section
+      // renders '' and renderPrompt drops it — base-agent prompt only.
+      const before = renderPrompt(
+        await systemPrompt.assemble({
+          agent: { id: SESSION_ID },
+          scope: {},
+        } as never),
+      );
+      expect(before).not.toContain("You are the prompter for the real registry test.");
+      expect(before).not.toContain("## Available skills");
+      expect(before).not.toContain("## Available references");
 
-    // Clear the active role for the session → the NEXT assembly drops the
-    // rolebox section (its provider re-evaluates live and returns '').
-    const cleared = await invoke(
-      route.handler,
-      "DELETE",
-      `/rolebox/roles/active?session=${SESSION_ID}`,
-    );
-    expect(cleared.status).toBe(200);
+      // Activate the role for the session via the switcher's /rolebox surface
+      // (the route handler delegates to DshRoleSwitcher.activate; the session
+      // rides in the request body — the `?session=` query is only read by the
+      // GET/DELETE active handlers).
+      await switchToPrompter(route);
 
-    const after = renderPrompt(
-      await systemPrompt.assemble({
+      // Assemble with the REAL harness context shape ({ agent, scope } — the
+      // adapter resolves the session from agent.id): the rendered prompt now
+      // carries the active role's systemPrompt — its own prompt text plus the
+      // `## Available skills` and `## Available references` sections the
+      // resolver baked in from the role's skill + references dir.
+      const assembly = await systemPrompt.assemble({
         agent: { id: SESSION_ID },
         scope: {},
-      } as never),
-    );
-    expect(after).not.toContain("You are the prompter for the real registry test.");
-    expect(after).not.toContain("## Available skills");
-    expect(after).not.toContain("## Available references");
+      } as never);
+      const rendered = renderPrompt(assembly);
+      expect(rendered).toContain("You are the prompter for the real registry test.");
+      expect(rendered).toContain("## Available skills");
+      expect(rendered).toContain("- `checklist` — ");
+      expect(rendered).toContain("## Available references");
+      expect(rendered).toContain("- `guidelines` — ");
 
-    fiber.dispose();
-    await new Promise((r) => setTimeout(r, 10));
+      // The contribution is a named, ordered section of the real assembly.
+      const roleSection = assembly.sections.find((s) => s.name === "rolebox:role");
+      expect(roleSection).toBeDefined();
+      expect(roleSection!.text).toContain("You are the prompter for the real registry test.");
+    } finally {
+      await fiber.dispose();
+    }
+  });
+
+  it("drops the active role's prompt from the assembly after clearing it", async () => {
+    const { webServer, systemPrompt, fiber } = await bootPrompterRole();
+    try {
+      const route = webServer.routes.find((r) => r.path === "/rolebox")!;
+      await switchToPrompter(route);
+      const active = await systemPrompt.assemble({
+        agent: { id: SESSION_ID },
+        scope: {},
+      } as never);
+      expect(renderPrompt(active)).toContain("You are the prompter for the real registry test.");
+
+      // Clear the active role for the session → the NEXT assembly drops the
+      // rolebox section (its provider re-evaluates live and returns '').
+      const cleared = await invoke(
+        route.handler,
+        "DELETE",
+        `/rolebox/roles/active?session=${SESSION_ID}`,
+      );
+      expect(cleared.status).toBe(200);
+
+      const after = renderPrompt(
+        await systemPrompt.assemble({
+          agent: { id: SESSION_ID },
+          scope: {},
+        } as never),
+      );
+      expect(after).not.toContain("You are the prompter for the real registry test.");
+      expect(after).not.toContain("## Available skills");
+      expect(after).not.toContain("## Available references");
+    } finally {
+      await fiber.dispose();
+    }
   });
 
   it("re-registering the same adapter into the real registry is idempotent (one entry per name)", async () => {
@@ -823,7 +853,6 @@ describe("real @deepseek-ai/dsh-system-prompt registry on the cordis boot", () =
       registrar,
       activeRole: createActiveRoleRef(),
       roleFunctionsMap: new Map(),
-      directory: process.cwd(),
     });
 
     // The real registry THROWS on a duplicate name in the same layer, so the

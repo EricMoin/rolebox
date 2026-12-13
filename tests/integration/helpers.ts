@@ -18,13 +18,12 @@ import { beforeEach as resetBeforeEach } from "vitest";
  *     const ctx = await createTestContext();
  *     try {
  *       // use ctx.hooks, ctx.client, ctx.roleId etc.
- *     } finally { ctx.cleanup(); }
+ *     } finally { await ctx.cleanup(); }
  *   });
  */
 
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { tmpdir as osTmpdir } from "node:os";
 import { vi } from "vitest";
 import type { OpencodeClient } from "@opencode-ai/sdk";
 import { createPluginHooks, managerMap, pendingCorrections } from "../../src/core/composition.ts";
@@ -35,6 +34,7 @@ import { OpencodeSessionAdapter } from "../../src/platform/adapters/opencode/ses
 import { normalizeOpencodeEvent } from "../../src/platform/adapters/opencode/event-bridge.ts";
 import { createOpencodeConfigHandler } from "../../src/platform/adapters/opencode/hook-config.ts";
 import type { Hooks } from "@opencode-ai/plugin";
+import { createTempWorkspace } from "../helpers/temp-workspace.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -267,8 +267,11 @@ export interface TestContext {
   role: ResolvedRole;
   /** The role ID for the primary test role. */
   roleId: string;
-  /** Cleanup function — removes tmpDir and resets state. Idempotent safe. */
-  cleanup: () => void;
+  /**
+   * Cleanup function — disposes the plugin hooks (closing core services and
+   * the hot-reload watcher), removes tmpDir and resets state. Idempotent safe.
+   */
+  cleanup: () => Promise<void>;
 }
 
 /**
@@ -289,88 +292,101 @@ export interface TestContext {
  *     try {
  *       expect(ctx.hooks).toBeDefined();
  *       expect(ctx.hooks["tool.execute.before"]).toBeDefined();
- *     } finally { ctx.cleanup(); }
+ *     } finally { await ctx.cleanup(); }
  *   });
  */
 export async function createTestContext(): Promise<TestContext> {
-  const tmpDir = mkdtempSync(path.join(osTmpdir(), TMPDIR_PREFIX));
+  const workspace = createTempWorkspace({ prefix: TMPDIR_PREFIX });
+  const tmpDir = workspace.dir;
 
-  // ── Write YAML fixture files ───────────────────────────────────────
-  const primaryDir = path.join(tmpDir, MINIMAL_PRIMARY_ID);
-  const subagentDir = path.join(tmpDir, `${MINIMAL_PRIMARY_ID}--helper`);
+  try {
+    // ── Write YAML fixture files ───────────────────────────────────────
+    const primaryDir = path.join(tmpDir, MINIMAL_PRIMARY_ID);
+    const subagentDir = path.join(tmpDir, `${MINIMAL_PRIMARY_ID}--helper`);
 
-  mkdirSync(primaryDir, { recursive: true });
-  mkdirSync(subagentDir, { recursive: true });
+    mkdirSync(primaryDir, { recursive: true });
+    mkdirSync(subagentDir, { recursive: true });
 
-  // ── Create resolver context dirs (required by HotReloadService guard) ──
-  const globalSkillsDir = path.join(tmpDir, "skills");
-  const configDir = path.join(tmpDir, "config");
-  const builtinDir = path.join(tmpDir, "builtin");
-  mkdirSync(globalSkillsDir, { recursive: true });
-  mkdirSync(configDir, { recursive: true });
-  mkdirSync(builtinDir, { recursive: true });
+    // ── Create resolver context dirs (required by HotReloadService guard) ──
+    const globalSkillsDir = path.join(tmpDir, "skills");
+    const configDir = path.join(tmpDir, "config");
+    const builtinDir = path.join(tmpDir, "builtin");
+    mkdirSync(globalSkillsDir, { recursive: true });
+    mkdirSync(configDir, { recursive: true });
+    mkdirSync(builtinDir, { recursive: true });
 
-  writeFileSync(path.join(primaryDir, "role.yaml"), MINIMAL_PRIMARY_YAML, "utf-8");
-  writeFileSync(path.join(subagentDir, "role.yaml"), MINIMAL_SUBAGENT_YAML, "utf-8");
+    writeFileSync(path.join(primaryDir, "role.yaml"), MINIMAL_PRIMARY_YAML, "utf-8");
+    writeFileSync(path.join(subagentDir, "role.yaml"), MINIMAL_SUBAGENT_YAML, "utf-8");
 
-  // ── Prepare pre-resolved roles ─────────────────────────────────────
-  const role = makeMinimalRole();
-  const subagent = makeMinimalSubagent();
+    // ── Prepare pre-resolved roles ─────────────────────────────────────
+    const role = makeMinimalRole();
+    const subagent = makeMinimalSubagent();
 
-  // role.subagents is already populated by makeMinimalRole(), but write
-  // it through the ResolvedRole for clarity:
-  role.subagents = [subagent];
+    // role.subagents is already populated by makeMinimalRole(), but write
+    // it through the ResolvedRole for clarity:
+    role.subagents = [subagent];
 
-  // ── Clear any leftover state ───────────────────────────────────────
-  // Do NOT call cleanupTestState() here since that clears roleFunctionsMap
-  // which is needed across the test lifecycle. The caller owns cleanup.
-  roleFunctionsMap.clear();
+    // ── Clear any leftover state ───────────────────────────────────────
+    // Do NOT call cleanupTestState() here since that clears roleFunctionsMap
+    // which is needed across the test lifecycle. The caller owns cleanup.
+    roleFunctionsMap.clear();
 
-  // ── Create hooks via production composition ─────────────────────────
-  const client = createMockClient();
-  // The SAME array instance reaches the composition and the host-owned config
-  // handler, so a hot reload that mutates it in place is visible to both — the
-  // behaviour the config contribution had when it lived in the core.
-  const resolvedRoles = [role];
-  const hooks = await createPluginHooks({ platformId: "opencode",
-    resolvedRoles,
-    session: new OpencodeSessionAdapter(client),
-    roleFunctionsMap,
-    directory: tmpDir,
-    roleboxDir: tmpDir,
-    globalSkillsDir,
-    configDir,
-    builtinDir,
-    normalizeEvent: normalizeOpencodeEvent,
-    extraHandlers: { config: createOpencodeConfigHandler(resolvedRoles) },
-  }) as unknown as Hooks;
+    // ── Create hooks via production composition ─────────────────────────
+    const client = createMockClient();
+    // The SAME array instance reaches the composition and the host-owned config
+    // handler, so a hot reload that mutates it in place is visible to both — the
+    // behaviour the config contribution had when it lived in the core.
+    const resolvedRoles = [role];
+    const hooks = await createPluginHooks({ platformId: "opencode",
+      resolvedRoles,
+      session: new OpencodeSessionAdapter(client),
+      roleFunctionsMap,
+      directory: tmpDir,
+      roleboxDir: tmpDir,
+      globalSkillsDir,
+      configDir,
+      builtinDir,
+      normalizeEvent: normalizeOpencodeEvent,
+      extraHandlers: { config: createOpencodeConfigHandler(resolvedRoles) },
+    }) as unknown as Hooks;
 
-  // ── Build cleanup ──────────────────────────────────────────────────
-  let cleaned = false;
+    // Teardown order is LIFO: disposers registered later run first. Register
+    // the singleton reset first so disposing the hooks/core (and its hot-reload
+    // watcher) always runs BEFORE the temp tree is removed.
+    workspace.onDispose(() => {
+      managerMap.delete(tmpDir);
+    }, "reset integration singleton state");
+    workspace.trackDisposable(
+      {
+        dispose: async () => {
+          await hooks.dispose?.();
+        },
+      },
+      "plugin hooks",
+    );
 
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = (): Promise<void> => {
+      cleanupPromise ??= workspace.dispose().then(
+        () => undefined,
+        () => undefined,
+      );
+      return cleanupPromise;
+    };
 
-    // Remove temp directory
-    try {
-      rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup
-    }
-
-    // Reset singleton state
-    managerMap.delete(tmpDir);
-  };
-
-  return {
-    tmpDir,
-    hooks,
-    client,
-    role,
-    roleId: role.id,
-    cleanup,
-  };
+    return {
+      tmpDir,
+      hooks,
+      client,
+      role,
+      roleId: role.id,
+      cleanup,
+    };
+  } catch (error) {
+    // A failed setup still owns its temp tree; release it best-effort.
+    await workspace.dispose().catch(() => undefined);
+    throw error;
+  }
 }
 
 resetBeforeEach(() => vi.resetModules());

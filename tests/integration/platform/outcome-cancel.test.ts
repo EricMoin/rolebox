@@ -42,9 +42,9 @@ import {
 import type { OutcomeExecutionCancelProbe } from "../../../src/graph/outcome/cancel.ts";
 import type { OutcomeDispatchRequest } from "../../../src/graph/outcome/dispatch-effects.ts";
 
-/** One microtask-drain, so a delivery's asynchronous tail has run. */
+/** One event-loop turn, so a delivery's asynchronous tail has run. */
 function tick(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 function dispatchRequest(attemptId: string): OutcomeDispatchRequest {

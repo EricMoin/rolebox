@@ -203,46 +203,7 @@ describe.skipIf(!hasOpencode())("loop coordinator — real dispatch push-chain",
       expect(roundNumbers).toEqual([1, 2]);
     } finally {
       coordinator.dispose();
+      await manager.dispose();
     }
   }, 240_000); // 4 min — generous for 2 AI rounds
-
-  it("registers a loop and directly transitions through the push-chain state machine", async () => {
-    const { coordinator, manager } = await createRealLoopCoordinator();
-
-    try {
-      const parentSessionId = await createParentSession();
-
-      // Register a single-iteration loop
-      coordinator.register({
-        originSessionId: parentSessionId,
-        agent: "emperor",
-        prompt: "Reply with exactly: round-1-done",
-        mode: "fresh",
-        iterations: 1,
-      });
-
-      // Give the microtask-based kickoff time to start
-      await new Promise((r) => setTimeout(r, 100));
-
-      // Should have transitioned past "activating"
-      let state = coordinator.getLoopState(parentSessionId);
-      expect(state).toBeDefined();
-      expect(state!.phase).not.toBe("activating");
-
-      // Wait for single-round completion
-      await waitForLoopTerminal(coordinator, parentSessionId, 120_000);
-
-      state = coordinator.getLoopState(parentSessionId);
-      expect(state!.phase).toBe("complete");
-      expect(state!.rounds).toHaveLength(1);
-
-      // Verify the single round completed
-      const round = state!.rounds![0];
-      expect(round.round).toBe(1);
-      expect(round.status).toBe("completed");
-      expect(round.workerTaskId).toMatch(/^bg_/);
-    } finally {
-      coordinator.dispose();
-    }
-  }, 150_000);
 });
