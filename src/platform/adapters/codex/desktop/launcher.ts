@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Readable } from "node:stream";
 
@@ -29,7 +29,19 @@ export type DesktopLauncherErrorCode = "invalid_config" | "invalid_prepared_conf
 
 export class DesktopLauncherError extends Error {
   readonly code: DesktopLauncherErrorCode;
-  constructor(code: DesktopLauncherErrorCode) { super(code); this.code = code; }
+  constructor(code: DesktopLauncherErrorCode, cause?: unknown) {
+    super(code, cause === undefined ? undefined : { cause });
+    this.code = code;
+  }
+}
+
+function isEexist(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST";
+}
+
+function canonicalDestination(destination: string): string {
+  try { return join(realpathSync(dirname(destination)), basename(destination)); }
+  catch { return destination; }
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -59,7 +71,8 @@ export function readPreparedCodexDesktopLauncher(path: string): PreparedCodexDes
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) throw new Error();
     const data = record(JSON.parse(readFileSync(path, "utf8")));
     const config = parseCodexDesktopLauncherConfig(data);
-    if (data?.kind !== DESKTOP_LAUNCHER_KIND || typeof data.relayEntry !== "string" || !isAbsolute(data.relayEntry)) throw new Error();
+    if (data?.kind !== DESKTOP_LAUNCHER_KIND || typeof data.relayEntry !== "string" ||
+      !isAbsolute(data.relayEntry) || data.relayEntry.includes("\0")) throw new Error();
     return { ...config, kind: DESKTOP_LAUNCHER_KIND, relayEntry: data.relayEntry };
   } catch { throw new DesktopLauncherError("invalid_prepared_config"); }
 }
@@ -87,22 +100,33 @@ export function prepareCodexDesktopLauncher(config: CodexDesktopLauncherConfig, 
     relayEntry: fileURLToPath(new URL("./relay-process.js", import.meta.url)),
   }): void {
   if (process.platform === "win32" || !isAbsolute(output)) throw new DesktopLauncherError("unsupported_launcher_path");
+  if (output.includes("\0")) throw new DesktopLauncherError("invalid_output");
   for (const path of [config.codexPath, config.nodePath, config.desktopExecutable]) requireFile(path, "runtime_unavailable", true);
   for (const entry of Object.values(entries)) requireFile(entry, "build_required");
   const destination = resolve(output);
   const configPath = `${destination}.json`;
   if ([destination, configPath].some(existsSync)) throw new DesktopLauncherError("output_exists");
-  if ([config.codexPath, config.nodePath, config.desktopExecutable].some(path => realpathSync(path) === destination)) {
+  const canonical = canonicalDestination(destination);
+  if ([config.codexPath, config.nodePath, config.desktopExecutable].some(path => realpathSync(path) === canonical)) {
     throw new DesktopLauncherError("invalid_output");
   }
   privateDirectory(dirname(destination), "output_directory_not_private");
   const prepared: PreparedCodexDesktopLauncher = { ...config, kind: DESKTOP_LAUNCHER_KIND, relayEntry: entries.relayEntry };
-  writeFileSync(configPath, `${JSON.stringify(prepared, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  try {
+    writeFileSync(configPath, `${JSON.stringify(prepared, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if (isEexist(error)) throw new DesktopLauncherError("output_exists", error);
+    throw error;
+  }
   try {
     writeFileSync(destination, ["#!/bin/sh", "# rolebox Codex desktop launcher",
       `export ${DESKTOP_LAUNCHER_CONFIG_ENV}=${shellQuote(configPath)}`,
       `exec ${shellQuote(config.nodePath)} ${shellQuote(entries.launcherEntry)} "$@"`, ""].join("\n"), { mode: 0o700, flag: "wx" });
-  } catch (error) { unlinkSync(configPath); throw error; }
+  } catch (error) {
+    try { unlinkSync(configPath); } catch { /* Preserve the original write failure. */ }
+    if (isEexist(error)) throw new DesktopLauncherError("output_exists", error);
+    throw error;
+  }
 }
 
 export function desktopLauncherEvent(config: CodexDesktopLauncherConfig, event: string,

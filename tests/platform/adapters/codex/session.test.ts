@@ -9,7 +9,7 @@ import {
   type CodexRecord,
   type CodexRpc,
 } from "../../../../src/platform/adapters/codex/app-server/app-server.ts";
-import { CodexSessionAdapter } from "../../../../src/platform/adapters/codex/session.ts";
+import { CodexSessionAdapter, type CodexSessionOptions } from "../../../../src/platform/adapters/codex/session.ts";
 
 const WORKSPACE = resolve("/path/to/project");
 const OTHER_WORKSPACE = resolve("/path/to/other-project");
@@ -89,7 +89,13 @@ function metadata(threadId = "parent"): CodexRecord {
 function fixture(
   configuredRoles: ResolvedRole[] = roles(),
   workerMcpServers: CodexRecord[] = [],
-  options: { maxTrackedThreads?: number } = {},
+  options: {
+    maxTrackedThreads?: number;
+    maxConnections?: number;
+    connectionIdleMs?: number;
+    logger?: CodexSessionOptions["logger"];
+    configureConnection?: (rpc: MemoryRpc) => void;
+  } = {},
 ) {
   const threads = new Map<string, CodexRecord>([["parent", thread("parent", { agentRole: "rolebox--reviewer" })]]);
   const reader = new MemoryRpc();
@@ -128,6 +134,7 @@ function fixture(
       rpc.responses.set("turn/start", () => ({ turn: { id: `turn-${++turns}`, status: "inProgress" } }));
       rpc.responses.set("turn/interrupt", () => ({}));
       rpc.responses.set("thread/compact/start", () => ({}));
+      options.configureConnection?.(rpc);
       return rpc;
     },
   });
@@ -163,6 +170,19 @@ describe("Codex session discovery and history", () => {
   it("accepts empty tool catalogs only for explicitly disabled MCP servers", async () => {
     const { create } = fixture(roles(), [{ runtimeStatus: "disabled", tools: {}, resources: [], resourceTemplates: [] }]);
     expect((await create()).session.id).toBe("worker-1");
+  });
+
+  it("logs descriptor mapping warnings once per session instead of dropping them", async () => {
+    const warn = vi.fn();
+    const configured = roles();
+    configured[0]!.config.model = "other-provider/review-model";
+    const { create } = fixture(configured, [], {
+      logger: { warn, debug: vi.fn(), info: vi.fn(), error: vi.fn() } as unknown as CodexSessionOptions["logger"],
+    });
+    await create("reviewer");
+    await create("reviewer");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("provider-qualified model");
   });
   it("resolves a native agentRole to the canonical role without treating an unknown native actor as a role", async () => {
     const { adapter, reader, threads } = fixture();
@@ -675,6 +695,148 @@ describe("Codex managed execution lifecycle", () => {
     rpc.responses.set("turn/start", () => { throw new Error("turn start refused"); });
     await expect(adapter.prompt(session.id, { parts: [{ type: "text", text: "Second turn." }] })).rejects.toThrow("turn start refused");
     expect(adapter.executionState(session.id)).toEqual({ kind: "completed" });
+  });
+});
+
+
+describe("Codex connection lifecycle hardening (P2-18)", () => {
+  it("releases an idle connection when the caller's launch authority is replaced", async () => {
+    const { adapter, connections, create } = fixture();
+    const first = await create();
+    expect(first.rpc.closeCount).toBe(0);
+    adapter.rememberInvocation("parent", undefined);
+    expect(first.rpc.closeCount).toBe(1);
+    adapter.rememberInvocation("parent", metadata());
+    const next = await adapter.inSession("parent", () => adapter.create({ directory: WORKSPACE, agent: "reviewer" }));
+    expect(next?.id).toBe("worker-2");
+    expect(connections).toHaveLength(2);
+  });
+
+  it("closes a terminal connection after the idle TTL and still reads history through the reader", async () => {
+    const { adapter, create, connections, threads } = fixture(roles(), [], { connectionIdleMs: 20 });
+    const { session, rpc } = await create();
+    threads.get(session.id)!.turns = [{ id: "turn-1", status: "completed", items: [
+      { id: "answer", type: "agentMessage", text: "Still readable." },
+    ] }];
+    await adapter.prompt(session.id, { parts: [{ type: "text", text: "Work." }] });
+    rpc.emit("turn/completed", { threadId: session.id, turn: { id: "turn-1", status: "completed" } });
+    await vi.waitFor(() => expect(connections[0].rpc.closeCount).toBe(1));
+    expect(adapter.executionState(session.id)).toEqual({ kind: "completed" });
+    const messages = await adapter.messages(session.id);
+    expect(messages.at(-1)?.parts).toMatchObject([{ type: "text", text: "Still readable." }]);
+  });
+
+  it("does not close an actively running connection at the idle TTL and bounds the connection count", async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, create, connections } = fixture(roles(), [], { maxConnections: 1, connectionIdleMs: 10 });
+      const first = await create();
+      await adapter.prompt(first.session.id, { parts: [{ type: "text", text: "Long work." }] });
+      await vi.advanceTimersByTimeAsync(40);
+      expect(first.rpc.closeCount).toBe(0);
+
+      const changed = metadata();
+      (changed["codex/sandbox-state"] as CodexRecord).futurePolicy = { enabled: true };
+      adapter.rememberInvocation("parent", changed);
+      await expect(adapter.inSession("parent", () => adapter.create({ directory: WORKSPACE, agent: "reviewer" })))
+        .rejects.toThrow("connection limit");
+      expect(connections).toHaveLength(1);
+
+      first.rpc.emit("turn/completed", { threadId: first.session.id, turn: { id: "turn-1", status: "completed" } });
+      expect(first.rpc.closeCount).toBe(1);
+      const second = await adapter.inSession("parent", () => adapter.create({ directory: WORKSPACE, agent: "reviewer" }));
+      expect(second?.id).toBe("worker-2");
+      expect(connections).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prunes never-started managed threads at the tracked-thread cap while preserving their empty state", async () => {
+    const { adapter } = fixture(roles(), [], { maxTrackedThreads: 1 });
+    adapter.rememberInvocation("parent", metadata());
+    const first = await adapter.inSession("parent", () => adapter.create({ directory: WORKSPACE, agent: "reviewer" }));
+    const second = await adapter.inSession("parent", () => adapter.create({ directory: WORKSPACE, agent: "reviewer" }));
+    expect(first?.id).toBe("worker-1");
+    expect(second?.id).toBe("worker-2");
+    expect((adapter as any).managed.size).toBe(1);
+    expect((adapter as any).managed.has("worker-1")).toBe(false);
+    expect(adapter.executionState("worker-1")).toMatchObject({ kind: "unknown", reason: expect.stringContaining("No Codex turn") });
+  });
+});
+
+describe("Codex protocol boundary hardening (P3-34/P3-35)", () => {
+  it("fails closed on malformed pagination cursors and excessive page chains", async () => {
+    const { adapter, reader } = fixture();
+    reader.responses.set("thread/list", () => ({ data: [], nextCursor: 42 }));
+    await expect(adapter.list()).rejects.toThrow("invalid pagination cursor");
+
+    let pages = 0;
+    reader.responses.set("thread/list", () => ({ data: [], nextCursor: `cursor-${++pages}` }));
+    await expect(adapter.list()).rejects.toThrow("exceeded 64 pages");
+  });
+
+  it("refuses a worker when its MCP inventory returns a malformed pagination cursor", async () => {
+    const { create, connections } = fixture(roles(), [], {
+      configureConnection: rpc => {
+        rpc.responses.set("mcpServerStatus/list", () => ({ data: [], nextCursor: { bad: true } }));
+      },
+    });
+    await expect(create()).rejects.toThrow("tool inventory could not be verified");
+    expect(connections[0].rpc.calls.some(call => call.method === "turn/start")).toBe(false);
+  });
+
+  it("projects the shell command while a command item is still running", async () => {
+    const { adapter, reader } = fixture();
+    reader.responses.set("thread/read", params => ({ thread: thread("parent", params.includeTurns ? { turns: [
+      { id: "running-turn", status: "inProgress", startedAt: 10, items: [
+        { id: "shell", type: "commandExecution", command: "echo running", status: "inProgress" },
+      ] },
+    ] } : {}) }));
+    const messages = await adapter.messages("parent");
+    expect(messages[0].parts[0]).toMatchObject({
+      type: "tool", tool: "shell", state: { status: "running", input: { command: "echo running" } },
+    });
+  });
+
+  it("rejects empty thread ids and non-absolute workspaces", async () => {
+    const { adapter, reader } = fixture();
+    reader.responses.set("thread/read", () => ({ thread: { id: "", cwd: WORKSPACE } }));
+    await expect(adapter.get("parent")).rejects.toThrow("invalid thread metadata");
+    reader.responses.set("thread/read", () => ({ thread: { id: "parent", cwd: "" } }));
+    await expect(adapter.get("parent")).rejects.toThrow("invalid thread metadata");
+    reader.responses.set("thread/read", () => ({ thread: { id: "parent", cwd: "relative/path" } }));
+    await expect(adapter.get("parent")).rejects.toThrow("invalid thread metadata");
+  });
+
+  it("surfaces a lost connection to promptSync and invokes abort only once during startup", async () => {
+    const { adapter, create } = fixture();
+    const lost = await create();
+    lost.rpc.responses.set("turn/start", () => {
+      lost.rpc.emit("turn/started", { threadId: lost.session.id, turn: { id: "turn-1", status: "inProgress" } });
+      return { turn: { id: "turn-1", status: "inProgress" } };
+    });
+    const sync = adapter.promptSync(lost.session.id, { parts: [{ type: "text", text: "Work." }] });
+    await vi.waitFor(() => expect(adapter.executionState(lost.session.id).kind).toBe("running"));
+    lost.rpc.emit("rolebox/connectionClosed", {});
+    await expect(sync).rejects.toThrow("connection lost");
+
+    const { adapter: abortAdapter, create: createAbort } = fixture();
+    const pending = await createAbort();
+    pending.rpc.responses.delete("turn/start");
+    const turnStart = Promise.withResolvers<CodexRecord>();
+    pending.rpc.responses.set("turn/start", () => turnStart.promise);
+    const abortSpy = vi.spyOn(abortAdapter, "abort");
+    const controller = new AbortController();
+    const pendingSync = abortAdapter.promptSync(pending.session.id, {
+      parts: [{ type: "text", text: "Cancel during launch." }], signal: controller.signal,
+    });
+    controller.abort();
+    turnStart.resolve({ turn: { id: "turn-abort", status: "inProgress" } });
+    await vi.waitFor(() => expect(pending.rpc.calls.some(call => call.method === "turn/interrupt")).toBe(true));
+    pending.rpc.emit("turn/completed", { threadId: pending.session.id, turn: { id: "turn-abort", status: "interrupted" } });
+    await expect(pendingSync).rejects.toThrow("interrupted");
+    expect(abortSpy).toHaveBeenCalledOnce();
   });
 });
 

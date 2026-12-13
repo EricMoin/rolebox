@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { CodexExecutor } from "./executor.ts";
+import { JsonLineBuffer, JsonLineLimitError } from "../desktop/jsonl-buffer.ts";
 
 export type CodexRecord = Record<string, unknown>;
 
@@ -49,9 +50,14 @@ export interface CodexAppServerOptions {
 }
 
 const ISOLATION_ARGS = ["-c", "features.plugins=false"];
+const MAX_TRANSPORT_BYTES = 16 * 1024 * 1024;
 
-export function codexAppServerOptions(cwd: string, authority?: CodexLaunchAuthority): CodexAppServerOptions {
-  const command = authority?.executable ?? (process.env.ROLEBOX_CODEX_COMMAND?.trim() || "codex");
+export function codexAppServerOptions(
+  cwd: string,
+  authority?: CodexLaunchAuthority,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): CodexAppServerOptions {
+  const command = authority?.executable ?? (env.ROLEBOX_CODEX_COMMAND?.trim() || "codex");
   const appServer = ["app-server", "--listen", "stdio://", ...ISOLATION_ARGS];
   return {
     cwd, command,
@@ -72,7 +78,7 @@ export class CodexAppServerClient implements CodexRpc {
   private ready?: Promise<void>;
   private failure?: Error;
   private nextId = 0;
-  private buffer = "";
+  private readonly lines = new JsonLineBuffer(MAX_TRANSPORT_BYTES);
   private readonly pending = new Map<number, PendingRequest>();
   private readonly listeners = new Set<(method: string, params: CodexRecord) => void>();
   private handler?: (method: string, params: CodexRecord) => Promise<unknown>;
@@ -88,14 +94,18 @@ export class CodexAppServerClient implements CodexRpc {
       ...params, environments: [{ environmentId: this.executor!.id, cwd: this.options.cwd }],
       ...(method === "turn/start" ? { sandboxPolicy: { type: "externalSandbox", networkAccess: "restricted" } } : {}),
     } : method === "thread/fork" && this.executor ? { ...params, deferGoalContinuation: true } : params);
-    if (method === "thread/start" && this.executor) {
-      const environments = codexRecord(result.thread)?.environments;
-      if (!Array.isArray(environments) || environments.length !== 1 || codexRecord(environments[0])?.environmentId !== this.executor.id) {
-        this.fail(new Error("Codex did not bind the worker to its sandboxed executor"));
-        throw this.failure;
-      }
-    }
+    this.verifyExecutorBinding(method, result);
     return result;
+  }
+
+  /** Post-condition for both creation paths: the returned thread must stay in our executor. */
+  private verifyExecutorBinding(method: string, result: CodexRecord): void {
+    if (!this.executor || (method !== "thread/start" && method !== "thread/fork")) return;
+    const environments = codexRecord(result.thread)?.environments;
+    if (!Array.isArray(environments) || environments.length !== 1 || codexRecord(environments[0])?.environmentId !== this.executor.id) {
+      this.fail(new Error("Codex did not bind the worker to its sandboxed executor"));
+      throw this.failure;
+    }
   }
 
   onNotification(listener: (method: string, params: CodexRecord) => void): () => void {
@@ -119,24 +129,26 @@ export class CodexAppServerClient implements CodexRpc {
     if (this.stopping) return;
     this.stopping = true;
     const child = this.process;
-    if (child && child.exitCode === null) {
-      this.signalChild(child, "SIGTERM");
-      const timer = setTimeout(() => { this.signalChild(child, "SIGKILL"); }, 1000);
-      timer.unref();
-      if (process.platform === "win32" || this.options.spawnProcess) child.once("exit", () => clearTimeout(timer));
-    }
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    this.signalChild(child, "SIGTERM");
+    const timer = setTimeout(() => { this.signalChild(child, "SIGKILL"); }, 1000);
+    timer.unref();
+    const clear = () => { clearTimeout(timer); };
+    child.once("exit", clear);
+    child.once("close", clear);
   }
 
   private signalChild(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+    if (child.exitCode !== null || child.signalCode !== null) return;
     if (process.platform === "win32" && !this.options.spawnProcess && child.pid) {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      killer.on("error", () => { if (child.exitCode === null) child.kill(signal); });
+      killer.on("error", () => { if (child.exitCode === null && child.signalCode === null) child.kill(signal); });
       return;
     }
     if (process.platform !== "win32" && !this.options.spawnProcess && child.pid) {
       try { process.kill(-child.pid, signal); return; } catch { /* The process group may already have exited. */ }
     }
-    if (child.exitCode === null) child.kill(signal);
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal);
   }
 
   private async start(): Promise<void> {
@@ -146,8 +158,7 @@ export class CodexAppServerClient implements CodexRpc {
     const child = this.options.spawnProcess?.(command, args, { cwd: this.options.cwd }) ??
       spawn(command, [...args], { cwd: this.options.cwd, stdio: "pipe", windowsHide: true, detached: process.platform !== "win32" });
     this.process = child;
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => this.receive(chunk));
+    child.stdout.on("data", (chunk: Buffer) => this.receive(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
     child.stderr.resume();
     child.stdin.on("error", () => this.fail(new Error("Codex app-server input closed")));
     child.on("error", () => this.fail(new Error("Could not start Codex app-server. Install a current Codex CLI or set ROLEBOX_CODEX_COMMAND.")));
@@ -163,14 +174,24 @@ export class CodexAppServerClient implements CodexRpc {
       throw this.failure;
     }
     if (this.options.launchAuthority) {
-      this.executor = new CodexExecutor({ cwd: this.options.cwd, authority: this.options.launchAuthority,
-        onFailure: () => this.fail(new Error("Codex sandboxed executor connection lost")),
+      let ready = false;
+      let executorFailed = false;
+      const executor = new CodexExecutor({ cwd: this.options.cwd, authority: this.options.launchAuthority,
+        onFailure: () => {
+          executorFailed = true;
+          if (ready) this.fail(new Error("Codex sandboxed executor connection lost"));
+        },
       });
+      this.executor = executor;
       try {
-        const url = await this.executor.listen();
-        await this.send("environment/add", { environmentId: this.executor.id, execServerUrl: url, authBearerToken: this.executor.token });
-      } catch {
-        this.fail(new Error("Could not initialize Codex's sandboxed executor. Update Codex; local execution fallback is disabled."));
+        const url = await executor.listen();
+        await this.send("environment/add", { environmentId: executor.id, execServerUrl: url, authBearerToken: executor.token });
+        if (executorFailed) throw new Error("Codex sandboxed executor disconnected during initialization");
+        ready = true;
+      } catch (error) {
+        const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
+        this.fail(new Error(`Could not initialize Codex's sandboxed executor${detail}. Update Codex; local execution fallback is disabled.`));
+        executor.close();
         throw this.failure;
       }
     }
@@ -197,42 +218,49 @@ export class CodexAppServerClient implements CodexRpc {
     this.process.stdin.write(JSON.stringify(message) + "\n");
   }
 
-  private receive(chunk: string): void {
+  private receive(chunk: Buffer): void {
     if (this.failure) return;
-    this.buffer += chunk;
-    if (this.buffer.length > 16 * 1024 * 1024) {
-      this.fail(new Error("Codex app-server message exceeded the transport limit"));
-      this.process?.kill();
-      return;
-    }
-    let end: number;
-    while ((end = this.buffer.indexOf("\n")) >= 0) {
-      const line = this.buffer.slice(0, end);
-      this.buffer = this.buffer.slice(end + 1);
-      if (!line.trim()) continue;
-      let message: CodexRecord | undefined;
-      try { message = codexRecord(JSON.parse(line)); }
-      catch { this.fail(new Error("Codex app-server returned invalid JSON")); return; }
-      if (!message) { this.fail(new Error("Codex app-server returned an invalid message")); return; }
-      if (typeof message.method === "string") {
-        const params = codexRecord(message.params) ?? {};
-        if (message.id !== undefined) void this.answer(message.id, message.method, params);
-        else for (const listener of this.listeners) {
-          try { listener(message.method, params); } catch { /* An observer cannot break the transport. */ }
-        }
-      } else if (typeof message.id === "number") {
-        const pending = this.pending.get(message.id);
-        if (!pending) continue;
-        clearTimeout(pending.timer);
-        this.pending.delete(message.id);
-        const error = codexRecord(message.error);
-        const result = codexRecord(message.result);
-        if (("error" in message) === ("result" in message) || (!error && !result)) {
-          pending.reject(new Error("Codex app-server returned an invalid response envelope"));
-        } else if (error) pending.reject(new Error(`Codex app-server rejected the request (${String(error.code ?? "unknown")}): ${String(error.message ?? "request failed")}`));
-        else pending.resolve(result!);
+    try {
+      this.lines.write(chunk, bytes => {
+        if (this.failure) return false;
+        this.handleLine(bytes.toString("utf8"));
+        return !this.failure;
+      });
+    } catch (error) {
+      if (error instanceof JsonLineLimitError) {
+        this.fail(new Error("Codex app-server message exceeded the transport limit"));
+        this.process?.kill();
+      } else {
+        this.fail(error instanceof Error ? error : new Error("Codex app-server transport failed"));
       }
     }
+  }
+
+  private handleLine(line: string): void {
+    if (!line.trim()) return;
+    let message: CodexRecord | undefined;
+    try { message = codexRecord(JSON.parse(line)); }
+    catch { this.fail(new Error("Codex app-server returned invalid JSON")); return; }
+    if (!message) { this.fail(new Error("Codex app-server returned an invalid message")); return; }
+    if (typeof message.method === "string") {
+      const params = codexRecord(message.params) ?? {};
+      if (message.id !== undefined) void this.answer(message.id, message.method, params);
+      else for (const listener of this.listeners) {
+        try { listener(message.method, params); } catch { /* An observer cannot break the transport. */ }
+      }
+      return;
+    }
+    if (typeof message.id !== "number") return;
+    const pending = this.pending.get(message.id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pending.delete(message.id);
+    const error = codexRecord(message.error);
+    const result = codexRecord(message.result);
+    if (("error" in message) === ("result" in message) || (!error && !result)) {
+      pending.reject(new Error("Codex app-server returned an invalid response envelope"));
+    } else if (error) pending.reject(new Error(`Codex app-server rejected the request (${String(error.code ?? "unknown")}): ${String(error.message ?? "request failed")}`));
+    else pending.resolve(result!);
   }
 
   private async answer(id: unknown, method: string, params: CodexRecord): Promise<void> {
@@ -255,6 +283,7 @@ export class CodexAppServerClient implements CodexRpc {
   private fail(error: Error): void {
     const firstFailure = this.failure === undefined;
     this.failure ??= error;
+    this.lines.clear();
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(this.failure);

@@ -154,6 +154,16 @@ describe("Codex MCP runtime integration", () => {
     expect(harness.closed()).toBe(true);
   });
 
+  it("executes the Codex session_diff override through the compiled tool", async () => {
+    installRole();
+    const harness = await boot();
+    const result = await harness.request("tools/call", {
+      name: "session_diff", arguments: { session_id: "thread-1" }, _meta: { threadId: "thread-1" },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toContain("No recorded file changes in this Codex session.");
+  });
+
   it("uses per-call threadId ahead of legacy environment and shared session IDs", () => {
     process.env.ROLEBOX_SESSION_ID = "legacy-session";
     expect(resolveCodexSessionId({ sessionId: "handshake-session" }, { threadId: "actual-thread", sessionId: "shared-root" })).toBe("actual-thread");

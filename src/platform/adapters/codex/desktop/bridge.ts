@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { codexRecord, type CodexRecord } from "../app-server/app-server.ts";
 import { MCP_LATEST_PROTOCOL_VERSION, MCP_PROTOCOL_VERSIONS } from "../mcp/mcp-protocol.ts";
 import type { CodexParentNotificationStatus } from "../graph/parent-notifications.ts";
+import { createCodexPagination, readCodexNextCursor } from "../pagination.ts";
 import { JsonLineBuffer, JsonLineLimitError } from "./jsonl-buffer.ts";
 
 export const DEFAULT_DESKTOP_BRIDGE_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -55,6 +56,26 @@ class BridgeError extends Error {
   constructor(readonly code: CodexDesktopBridgeCode, readonly rpcCode?: number) { super(code); }
 }
 
+function withinDeadline<T>(work: Promise<T>, deadline: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new BridgeError("cancelled"));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new BridgeError("timeout"));
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => finish(() => reject(new BridgeError("cancelled")));
+    const timer = setTimeout(() => finish(() => reject(new BridgeError("timeout"))), remaining);
+    const finish = (action: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      action();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    work.then(value => finish(() => resolve(value)), error => finish(() => reject(error instanceof Error ? error : new BridgeError("probe_failed"))));
+  });
+}
+
 function stringMap(value: unknown): Record<string, string> {
   const result = codexRecord(value);
   if (!result || Object.values(result).some(item => typeof item !== "string")) throw new BridgeError("invalid_binding");
@@ -103,13 +124,14 @@ class DesktopMcpClient {
   private readonly pending = new Map<number, { resolve(value: CodexRecord): void; reject(error: BridgeError): void; timer: ReturnType<typeof setTimeout> }>();
   private readonly abort = () => this.fail(new BridgeError("cancelled"));
 
-  constructor(private readonly launch: CodexDesktopLaunch, timeoutMs: number, maxResponseBytes: number, private readonly signal?: AbortSignal) {
-    this.deadline = Date.now() + timeoutMs;
+  constructor(private readonly launch: CodexDesktopLaunch, deadline: number, maxResponseBytes: number, private readonly signal?: AbortSignal) {
+    this.deadline = deadline;
     this.buffer = new JsonLineBuffer(maxResponseBytes);
   }
 
   async initialize(): Promise<void> {
     if (this.signal?.aborted) throw new BridgeError("cancelled");
+    if (Date.now() >= this.deadline) throw new BridgeError("timeout");
     this.child = spawn(this.launch.command, [...this.launch.args], { cwd: this.launch.cwd, env: { ...this.launch.env }, stdio: "pipe" });
     this.child.on("error", () => this.fail(new BridgeError("process_unavailable")));
     this.child.on("exit", () => this.fail(new BridgeError("transport_closed")));
@@ -125,6 +147,7 @@ class DesktopMcpClient {
 
   request(method: string, params: CodexRecord): Promise<CodexRecord> {
     if (this.failure) return Promise.reject(this.failure);
+    if (Date.now() >= this.deadline) return Promise.reject(new BridgeError("timeout"));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => this.fail(new BridgeError("timeout")), Math.max(1, this.deadline - Date.now()));
@@ -245,22 +268,29 @@ export async function probeCodexDesktopBridge(options: CodexDesktopBridgeOptions
   let client: DesktopMcpClient | undefined;
   let result: CodexDesktopBridgeResult;
   let audit: ReturnType<typeof peerAudit> | undefined;
+  let deadline = 0;
   try {
-    if (!options.threadId || !(await options.parent.inspect(options.threadId)).available) throw new BridgeError("parent_unavailable");
-    if (options.signal?.aborted) throw new BridgeError("cancelled");
-    stage = "binding";
     const timeoutMs = options.timeoutMs ?? 10_000;
-    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw new BridgeError("invalid_timeout");
     const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_DESKTOP_BRIDGE_RESPONSE_BYTES;
+    stage = "binding";
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) throw new BridgeError("invalid_timeout");
     if (!Number.isInteger(maxResponseBytes) || maxResponseBytes < 1024 || maxResponseBytes > 100 * 1024 * 1024) {
       throw new BridgeError("invalid_response_limit");
     }
-    client = new DesktopMcpClient(codexDesktopLaunch(options.binding, options.env), timeoutMs, maxResponseBytes, options.signal);
+    deadline = Date.now() + timeoutMs;
+    stage = "parent";
+    if (!options.threadId) throw new BridgeError("parent_unavailable");
+    const inspection = await withinDeadline(options.parent.inspect(options.threadId), deadline, options.signal);
+    if (!inspection.available) throw new BridgeError("parent_unavailable");
+    if (options.signal?.aborted) throw new BridgeError("cancelled");
+    if (Date.now() >= deadline) throw new BridgeError("timeout");
+    stage = "binding";
+    client = new DesktopMcpClient(codexDesktopLaunch(options.binding, options.env), deadline, maxResponseBytes, options.signal);
     stage = "initialize";
     audit = peerAudit(options.peerLogPath);
     await client.initialize();
     stage = "tools/list";
-    const cursors = new Set<string>();
+    const pagination = createCodexPagination("tools/list");
     let cursor: string | undefined;
     let readTool: CodexRecord | undefined;
     do {
@@ -268,10 +298,11 @@ export async function probeCodexDesktopBridge(options: CodexDesktopBridgeOptions
       if (!Array.isArray(page.tools) || page.tools.some(tool => typeof codexRecord(tool)?.name !== "string")) throw new BridgeError("invalid_protocol");
       toolCount += page.tools.length;
       readTool ??= page.tools.map(codexRecord).find(tool => tool?.name === "read_thread");
-      if (page.nextCursor != null && typeof page.nextCursor !== "string") throw new BridgeError("invalid_protocol");
-      cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
-      if (cursor && (cursors.has(cursor) || cursors.size >= 64)) throw new BridgeError("invalid_protocol");
-      if (cursor) cursors.add(cursor);
+      try {
+        cursor = readCodexNextCursor(page, pagination);
+      } catch {
+        throw new BridgeError("invalid_protocol");
+      }
     } while (cursor);
     if (!readTool) throw new BridgeError("read_tool_unavailable");
     stage = "tools/call";
@@ -291,13 +322,15 @@ export async function probeCodexDesktopBridge(options: CodexDesktopBridgeOptions
   try {
     if (audit && result.status === "blocked" && ["initialize", "tools/list"].includes(stage) &&
       ["ipc_closed", "transport_closed", "mcp_refused"].includes(result.code)) {
-      const deadline = Date.now() + 500;
-      do {
+      const auditDeadline = Math.min(deadline, Date.now() + 500);
+      while (Date.now() < auditDeadline) {
         const peerRejection = audit.read();
         if (peerRejection) return { ...result, code: "peer_rejected", peerRejection };
         if (options.signal?.aborted) break;
-        await new Promise(resolve => setTimeout(resolve, 20));
-      } while (Date.now() < deadline);
+        await new Promise(resolve => setTimeout(resolve, Math.min(20, Math.max(0, auditDeadline - Date.now()))));
+      }
+      const peerRejection = audit.read();
+      if (peerRejection) return { ...result, code: "peer_rejected", peerRejection };
     }
     return result;
   } finally { audit?.close(); }

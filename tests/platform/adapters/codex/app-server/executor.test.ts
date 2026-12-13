@@ -136,4 +136,28 @@ describe("Codex sandboxed execution transport", () => {
     await vi.waitFor(() => expect(spawned[0].child.exitCode !== null || spawned[0].child.signalCode !== null).toBe(true));
     expect(failure).not.toHaveBeenCalled();
   });
+
+  it("clears its SIGKILL escalation timer when the owned process exits", async () => {
+    const { executor } = fixture();
+    await connect(await executor.listen(), executor.token);
+    const originalSetTimeout = globalThis.setTimeout;
+    const escalationTimers: Array<ReturnType<typeof setTimeout>> = [];
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      callback: (...args: any[]) => void, delay?: number, ...args: any[]
+    ) => {
+      const timer = originalSetTimeout(callback, delay, ...args);
+      if (delay === 1000) escalationTimers.push(timer);
+      return timer;
+    }) as typeof setTimeout);
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      executor.close();
+      expect(escalationTimers.length).toBeGreaterThan(0);
+      const timer = escalationTimers[0]!;
+      await vi.waitFor(() => expect(clearSpy.mock.calls.some(call => call[0] === timer)).toBe(true));
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  });
 });

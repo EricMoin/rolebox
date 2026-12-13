@@ -5,6 +5,7 @@ import { createConnection } from "node:net";
 import { WebSocket } from "ws";
 import { graphNotificationText, type GraphNotification } from "../../../../graph/application/graph-notifications.ts";
 import { codexRecord, type CodexRecord } from "../app-server/app-server.ts";
+import { createCodexPagination, readCodexNextCursor } from "../pagination.ts";
 
 export interface CodexParentNotificationStatus {
   readonly available: boolean;
@@ -45,26 +46,38 @@ export class CodexParentNotifications {
   get configured(): boolean { return this.socketPath !== undefined; }
 
   async inspect(sessionId: string): Promise<CodexParentNotificationStatus> {
-    if (this.closed || !this.socketPath || !sessionId) {
+    if (this.closed) {
+      return { available: false, reason: "The shared parent app-server connection is closed; use graph_wait." };
+    }
+    if (!this.socketPath) {
       return { available: false, reason: "No shared parent app-server connection is configured; use graph_wait." };
+    }
+    if (!sessionId) {
+      return { available: false, reason: "A non-empty parent session ID is required; use graph_wait." };
     }
     try {
       const client = this.client ??= this.options.rpcFactory?.(this.socketPath) ?? new CodexParentSocketClient(this.socketPath);
-      const cursors = new Set<string>();
+      const pagination = createCodexPagination("thread/loaded/list");
       let cursor: string | undefined;
       do {
         const result = await client.request("thread/loaded/list", { limit: 100, ...(cursor ? { cursor } : {}) });
         if (!Array.isArray(result.data) || result.data.some(id => typeof id !== "string")) throw new Error("Invalid loaded thread inventory");
         if (result.data.includes(sessionId)) return { available: true, reason: "The parent is loaded in the shared app-server; graph notifications can start a new turn." };
-        cursor = typeof result.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
-        if (cursor && cursors.has(cursor)) throw new Error("Repeated loaded thread cursor");
-        if (cursor) cursors.add(cursor);
+        cursor = readCodexNextCursor(result, pagination);
       } while (cursor);
       return { available: false, reason: "The shared app-server does not own this loaded parent thread; use graph_wait." };
-    } catch {
+    } catch (error) {
       this.client?.close();
       this.client = undefined;
-      return { available: false, reason: "The shared parent app-server is unavailable; use graph_wait." };
+      const message = error instanceof Error ? error.message : "";
+      const reason = /invalid|repeated|pagination|cursor/i.test(message)
+        ? "The shared parent app-server returned an invalid loaded-thread inventory; use graph_wait."
+        : /initializ/i.test(message)
+          ? "The shared parent app-server connection could not be initialized; use graph_wait."
+          : /timed out/i.test(message)
+            ? "The shared parent app-server request timed out; use graph_wait."
+            : "The shared parent app-server is unavailable; use graph_wait.";
+      return { available: false, reason };
     }
   }
 
@@ -100,6 +113,9 @@ export class CodexParentSocketClient implements CodexParentNotificationRpc {
     reject(error: Error): void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  private readonly onMessage = (data: WebSocket.RawData) => { this.receive(data.toString()); };
+  private readonly onError = () => { this.fail(new Error("Parent app-server connection failed")); };
+  private readonly onClose = () => { this.fail(new Error("Parent app-server connection closed")); };
 
   constructor(private readonly socketPath: string, private readonly timeoutMs = 5_000) {}
 
@@ -116,9 +132,9 @@ export class CodexParentSocketClient implements CodexParentNotificationRpc {
       createConnection: () => createConnection({ path: this.socketPath }),
       handshakeTimeout: this.timeoutMs, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false,
     });
-    socket.on("message", data => this.receive(data.toString()));
-    socket.on("error", () => this.fail(new Error("Parent app-server connection failed")));
-    socket.on("close", () => this.fail(new Error("Parent app-server connection closed")));
+    socket.on("message", this.onMessage);
+    socket.on("error", this.onError);
+    socket.on("close", this.onClose);
     try {
       await new Promise<void>((resolve, reject) => {
         socket.once("open", resolve);
@@ -128,14 +144,24 @@ export class CodexParentSocketClient implements CodexParentNotificationRpc {
       await this.send("initialize", { clientInfo: { name: "rolebox_notifications", version: "1.0.0" }, capabilities: { experimentalApi: true } });
       socket.send(JSON.stringify({ method: "initialized" }));
     } catch {
-      this.fail(new Error("Parent app-server initialization failed"));
-      throw this.failure;
+      const failure = new Error("Parent app-server initialization failed");
+      this.failure = failure;
+      this.fail(failure);
+      throw failure;
     }
   }
 
   private send(method: string, params: CodexRecord): Promise<CodexRecord> {
     if (this.failure) return Promise.reject(this.failure);
-    const id = ++this.nextId;
+    const id = this.nextId + 1;
+    let payload: string;
+    try {
+      payload = JSON.stringify({ id, method, params });
+    } catch {
+      // Serialization failure is a caller-input error; keep the shared connection alive.
+      return Promise.reject(new Error("Parent app-server request could not be serialized"));
+    }
+    this.nextId = id;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -143,7 +169,7 @@ export class CodexParentSocketClient implements CodexParentNotificationRpc {
       }, this.timeoutMs);
       timer.unref();
       this.pending.set(id, { method, resolve, reject, timer });
-      try { this.socket!.send(JSON.stringify({ id, method, params })); }
+      try { this.socket!.send(payload); }
       catch { this.fail(new Error("Parent app-server input unavailable")); }
     });
   }
@@ -172,6 +198,13 @@ export class CodexParentSocketClient implements CodexParentNotificationRpc {
     this.failure ??= error;
     for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(this.failure); }
     this.pending.clear();
-    this.socket?.terminate();
+    const socket = this.socket;
+    this.socket = undefined;
+    if (!socket) return;
+    socket.removeListener("message", this.onMessage);
+    socket.removeListener("error", this.onError);
+    socket.removeListener("close", this.onClose);
+    socket.on("error", () => {});
+    socket.terminate();
   }
 }

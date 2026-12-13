@@ -35,15 +35,14 @@
  * @module
  */
 
-import { StringDecoder } from "node:string_decoder";
 import {
   JsonRpcErrorCode,
-  JSONRPC_VERSION,
   negotiateProtocolVersion,
   parseMessageLine,
-  serializeMessage,
 } from "./mcp-protocol.ts";
-import type { JsonRpcId, JsonRpcMessage } from "./mcp-protocol.ts";
+import type { JsonRpcId, ParseResult } from "./mcp-protocol.ts";
+import { CodexMcpInputLoop } from "./server-input.ts";
+import { CodexMcpOutputChannel } from "./server-output.ts";
 import { CodexMcpToolFactory } from "./tool-factory.ts";
 import type { McpToolCallResult, McpToolDescriptor } from "./tool-factory.ts";
 import type { CanonicalToolContext, CanonicalToolDef } from "../../../types.ts";
@@ -67,6 +66,8 @@ export interface CodexMcpServerOptions {
   sandboxState?: boolean;
   onClose?: () => void | Promise<void>;
 
+  /** Maximum bytes in one newline-framed input line (default 16 MiB). */
+  maxMessageBytes?: number;
   /** Protocol input stream; defaults to process.stdin. */
   input?: NodeJS.ReadableStream;
   /** Protocol output stream; defaults to process.stdout. */
@@ -93,15 +94,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
-/**
- * Whether a raw line is a well-formed notification (a message without an id).
- * An unparsable line is NOT one: it produces an error response, so it stays in
- * the ordered request chain.
- */
-function isNotificationLine(line: string): boolean {
-  const parsed = parseMessageLine(line);
-  return parsed.ok && parsed.value.kind === "notification";
-}
+const DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 /** Fallback context when no contextFactory was supplied. */
 function createDefaultContext(signal: AbortSignal): CanonicalToolContext {
@@ -146,35 +139,34 @@ export class CodexMcpServer {
   #waitControllers = new Set<AbortController>();
   #waitRequests = new Set<Promise<void>>();
   #inputEnded = false;
-  /** Set once the output stream has failed; later writes are skipped. */
-  #outputBroken = false;
+  #maxMessageBytes: number;
+  #outputChannel: CodexMcpOutputChannel;
   /** Ordinary requests remain ordered; graph waits do not extend this chain. */
   #chain: Promise<void> = Promise.resolve();
   #servePromise: Promise<void> | undefined;
   #closePromise: Promise<void> | undefined;
+  /** The active serve() input loop; closed by close(). */
+  #inputLoop?: CodexMcpInputLoop;
 
   constructor(opts: CodexMcpServerOptions) {
     this.#sandboxState = opts.sandboxState === true;
     this.#onClose = opts.onClose;
     this.#input = opts.input ?? process.stdin;
     this.#output = opts.output ?? process.stdout;
+    const requestedLimit = opts.maxMessageBytes;
+    this.#maxMessageBytes = typeof requestedLimit === "number" && Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.floor(requestedLimit) : DEFAULT_MAX_MESSAGE_BYTES;
     this.#onError =
       opts.onError ??
       ((message: string): void => {
         process.stderr.write("[rolebox-mcp] " + message + "\n");
       });
 
-    // An EPIPE arrives asynchronously: without this listener it would become an
-    // uncaught exception, and every later write would throw again.
-    const outputEvents = this.#output as {
-      on?: (event: "error", listener: (err: unknown) => void) => unknown;
-    };
-    if (typeof outputEvents.on === "function") {
-      outputEvents.on("error", (err: unknown) => {
-        this.#outputBroken = true;
-        this.#report("output stream error: " + formatError(err).message);
-      });
-    }
+    this.#outputChannel = new CodexMcpOutputChannel(
+      this.#output,
+      this.#maxMessageBytes,
+      message => this.#report(message),
+    );
 
     // Compile once: the factory records the definitions for call() and returns
     // the descriptors in the same pass.
@@ -202,20 +194,21 @@ export class CodexMcpServer {
    * isError tool result) — this method never rejects.
    */
   async handleLine(line: string): Promise<void> {
+    if (this.#closed) return;
     if (line.trim().length === 0) return;
+    await this.#handleParsedMessage(parseMessageLine(line));
+  }
 
-    const parsed = parseMessageLine(line);
+  async #handleParsedMessage(parsed: ParseResult): Promise<void> {
     if (!parsed.ok) {
       this.#writeError(null, parsed.error.code, parsed.error.message);
       return;
     }
-
     const message = parsed.value;
     if (message.kind === "notification") {
       this.#handleNotification(message.method, message.params);
       return;
     }
-
     await this.#handleRequest(message.id, message.method, message.params);
   }
 
@@ -234,6 +227,8 @@ export class CodexMcpServer {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
     for (const controller of this.#inflight.values()) controller.abort(new Error("MCP server closed"));
+    this.#inputLoop?.stop();
+    this.#outputChannel.detach();
     this.#closePromise = (async () => {
       try {
         await disposeTerminalSessions();
@@ -250,69 +245,55 @@ export class CodexMcpServer {
   }
 
   async #run(): Promise<void> {
-    const input = this.#input;
-    // One decoder for the whole run: a multi-byte character split across two
-    // chunks must be held until its remaining bytes arrive rather than decoded
-    // in isolation as U+FFFD.
-    const decoder = new StringDecoder("utf8");
-    let buffer = "";
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
+    const loop = new CodexMcpInputLoop({
+      input: this.#input,
+      maxMessageBytes: this.#maxMessageBytes,
+      isClosed: () => this.#closed,
+      onLine: line => this.#enqueue(line),
+      onLineLimit: limit => {
+        this.#report(`input line exceeded the ${limit}-byte limit`);
+        this.#writeError(null, JsonRpcErrorCode.InvalidRequest, `Input line exceeds the ${limit}-byte MCP limit`);
+      },
+      onInputError: message => this.#report(message),
+      onFinish: () => {
         this.#inputEnded = true;
         for (const controller of this.#waitControllers) controller.abort(new Error("MCP input closed"));
-        resolve();
-      };
-
-      input.on("data", (chunk: Buffer | string) => {
-        buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
-        let index = buffer.indexOf("\n");
-        while (index !== -1) {
-          const line = buffer.slice(0, index);
-          buffer = buffer.slice(index + 1);
-          this.#enqueue(line);
-          index = buffer.indexOf("\n");
-        }
-      });
-      input.on("end", finish);
-      input.on("close", finish);
-      input.on("error", (err: unknown) => {
-        this.#report("input stream error: " + formatError(err).message);
-        finish();
-      });
-
-      // An input that already ended or was already destroyed before serve()
-      // was called never emits "end"/"close" again — resolve immediately
-      // rather than hanging.
-      if ((input as { readableEnded?: boolean }).readableEnded === true) finish();
-      if ((input as { destroyed?: boolean }).destroyed === true) finish();
+      },
     });
-
-    await this.#chain;
-    await Promise.all(this.#waitRequests);
+    this.#inputLoop = loop;
+    try {
+      await loop.run();
+      await this.#chain;
+      await Promise.all(this.#waitRequests);
+      await this.#outputChannel.waitIdle();
+    } finally {
+      if (this.#inputLoop === loop) this.#inputLoop = undefined;
+      loop.detach();
+    }
     // Any bytes left in the buffer had no newline terminator: they were never
     // a complete frame, so they are intentionally dropped.
   }
 
   #enqueue(line: string): void {
-    if (isNotificationLine(line)) {
+    if (this.#closed) return;
+    if (line.trim().length === 0) return;
+    const parsed = parseMessageLine(line);
+    if (parsed.ok && parsed.value.kind === "notification") {
       // Out of band: a notification must never wait behind the in-flight
       // request, or a cancel could only be seen after the call it cancels had
       // finished (see the module docstring on ordering).
-      void this.handleLine(line).catch((err: unknown) => {
+      try {
+        this.#handleNotification(parsed.value.method, parsed.value.params);
+      } catch (err) {
         this.#report("unhandled notification error: " + formatError(err).message);
-      });
+      }
       return;
     }
 
-    const parsed = parseMessageLine(line);
     if (parsed.ok && parsed.value.kind === "request" && parsed.value.method === "tools/call" &&
       asRecord(parsed.value.params)?.name === "graph_wait" &&
       this.#descriptors.some(tool => tool.name === "graph_wait")) {
-      const waiting = this.#chain.then(() => this.handleLine(line)).catch((err: unknown) => {
+      const waiting = this.#chain.then(() => this.#handleParsedMessage(parsed)).catch((err: unknown) => {
         this.#report("unhandled graph wait error: " + formatError(err).message);
       });
       this.#waitRequests.add(waiting);
@@ -321,7 +302,7 @@ export class CodexMcpServer {
     }
 
     this.#chain = this.#chain
-      .then(() => this.handleLine(line))
+      .then(() => this.#handleParsedMessage(parsed))
       .catch((err: unknown) => {
         this.#report("unhandled message error: " + formatError(err).message);
       });
@@ -389,7 +370,7 @@ export class CodexMcpServer {
     // An unknown tool name, a non-object arguments value, and every zod
     // validation failure all become an isError tool RESULT (the model
     // self-corrects); only a malformed tools/call envelope is a protocol error.
-    const args = record?.arguments ?? {};
+    const args = record?.arguments === undefined ? {} : record.arguments;
 
     // One controller per in-flight request: #handleNotification looks the id
     // up here and aborts the signal the tool context carries.
@@ -455,24 +436,11 @@ export class CodexMcpServer {
   }
 
   #writeResult(id: JsonRpcId, result: unknown): void {
-    this.#write({ jsonrpc: JSONRPC_VERSION, id, result });
+    this.#outputChannel.writeResult(id, result);
   }
 
   #writeError(id: JsonRpcId | null, code: number, message: string): void {
-    this.#write({ jsonrpc: JSONRPC_VERSION, id, error: { code, message } });
-  }
-
-  #write(message: JsonRpcMessage): void {
-    // Once the output has failed — synchronously below, or asynchronously via
-    // the error listener — later writes are skipped instead of throwing once
-    // per message.
-    if (this.#outputBroken) return;
-    try {
-      this.#output.write(serializeMessage(message));
-    } catch (err) {
-      this.#outputBroken = true;
-      this.#report("failed to write response: " + formatError(err).message);
-    }
+    this.#outputChannel.writeError(id, code, message);
   }
 
   #report(message: string): void {

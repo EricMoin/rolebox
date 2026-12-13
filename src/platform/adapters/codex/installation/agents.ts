@@ -1,5 +1,4 @@
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -8,8 +7,8 @@ import {
 import { join } from "node:path";
 import type { ResolvedRole, ResolvedSubAgent } from "../../../../types.ts";
 import { escapeTomlString } from "./plugin-bundle.ts";
+import { codexToolMatchesPattern } from "../tool-policy.ts";
 import {
-  pathExists,
   readAgentManifest,
   sameManagedFile,
   sha256Digest,
@@ -82,17 +81,17 @@ function mapFeatures(
   warnings: string[],
 ): Record<string, false> | undefined {
   const tools = config.tools ?? {};
-  const denied = new Set(config.permission?.deny ?? []);
+  const denied = config.permission?.deny ?? [];
   const features: Record<string, false> = {};
   for (const [feature, aliases] of Object.entries(FEATURE_TOOLS)) {
-    if (aliases.some(name => tools[name] === false || [...denied].some(pattern => pattern === name ||
-      (pattern.endsWith("*") && name.startsWith(pattern.slice(0, -1))))) ||
+    if (aliases.some(name => tools[name] === false ||
+      denied.some(pattern => codexToolMatchesPattern(pattern, name))) ||
       (tools["*"] === false && !aliases.some(name => tools[name] === true))) {
       features[feature] = false;
     }
   }
   if (Object.keys(tools).some(name => tools[name] === false && name !== "*" && !NATIVE_TOOL_NAMES.has(name)) ||
-    [...denied].some(name => name !== "*" && !NATIVE_TOOL_NAMES.has(name))) {
+    denied.some(name => name !== "*" && !NATIVE_TOOL_NAMES.has(name))) {
     warnings.push(`Role '${roleId}': Codex native agents support feature-level restrictions, not arbitrary per-tool permissions. Individual rolebox MCP tool restrictions require the role-aware runtime.`);
   }
   return Object.keys(features).length > 0 ? features : undefined;
@@ -171,6 +170,27 @@ export function renderCodexAgent(descriptor: CodexAgentDescriptor): string {
   return `${lines.join("\n")}\n`;
 }
 
+
+function isNotFound(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function statOptional(path: string): ReturnType<typeof lstatSync> | undefined {
+  try { return lstatSync(path); }
+  catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
+}
+
+function readOptional(path: string): string | null {
+  try { return readFileSync(path, "utf-8"); }
+  catch (error) {
+    if (isNotFound(error)) return null;
+    throw error;
+  }
+}
+
 function readManifest(path: string): ManagedAgentFile[] {
   return readAgentManifest(path, {
     hostLabel: "Codex",
@@ -204,7 +224,16 @@ export function syncCodexAgents(
   const desired = mapping.agents.filter(agent => agent.parentId === undefined);
   const result: SyncCodexAgentsResult = { ...mapping, agentDir, manifestPath, written: 0, removed: 0 };
   if (desired.length === 0 && previous.length === 0) return result;
-  if (pathExists(agentDir) && (!lstatSync(agentDir).isDirectory() || lstatSync(agentDir).isSymbolicLink())) {
+  let agentDirStat: ReturnType<typeof lstatSync> | undefined;
+  try {
+    agentDirStat = lstatSync(agentDir);
+  } catch (error) {
+    if (!isNotFound(error)) {
+      result.warnings.push("Codex agents directory could not be inspected; native agent files were preserved.");
+      return result;
+    }
+  }
+  if (agentDirStat && (!agentDirStat.isDirectory() || agentDirStat.isSymbolicLink())) {
     result.warnings.push("Codex agents directory is not a regular directory; native agent files were preserved.");
     return result;
   }
@@ -216,30 +245,42 @@ export function syncCodexAgents(
     const path = join(agentDir, name);
     const prior = previous.find(file => file.name === name);
     const content = renderCodexAgent(descriptor);
-    if (pathExists(path) && !sameManagedFile(path, prior)) {
-      result.warnings.push(`Native Codex agent '${descriptor.nativeName}' has an unmanaged or edited file; it was preserved.`);
+    try {
+      const stat = statOptional(path);
+      if (stat && !sameManagedFile(path, prior)) {
+        result.warnings.push(`Native Codex agent '${descriptor.nativeName}' has an unmanaged or edited file; it was preserved.`);
+        if (prior !== undefined) next.set(name, prior);
+        continue;
+      }
+      if (!stat || readFileSync(path, "utf-8") !== content) {
+        writeFileAtomic(path, content);
+        result.written++;
+      }
+      next.set(name, { name, sha256: sha256Digest(content) });
+    } catch {
+      result.warnings.push(`Native Codex agent '${descriptor.nativeName}' could not be updated safely; it was preserved.`);
       if (prior !== undefined) next.set(name, prior);
-      continue;
     }
-    if (!pathExists(path) || readFileSync(path, "utf-8") !== content) {
-      writeFileAtomic(path, content);
-      result.written++;
-    }
-    next.set(name, { name, sha256: sha256Digest(content) });
   }
   for (const prior of previous) {
     if (desiredNames.has(prior.name)) continue;
     const path = join(agentDir, prior.name);
-    if (!pathExists(path)) continue;
-    if (sameManagedFile(path, prior)) {
-      unlinkSync(path);
-      result.removed++;
-    } else {
+    try {
+      const stat = statOptional(path);
+      if (!stat) continue;
+      if (sameManagedFile(path, prior)) {
+        unlinkSync(path);
+        result.removed++;
+      } else {
+        next.set(prior.name, prior);
+        result.warnings.push(`Stale native Codex agent '${prior.name}' has local changes; it was preserved.`);
+      }
+    } catch {
       next.set(prior.name, prior);
-      result.warnings.push(`Stale native Codex agent '${prior.name}' has local changes; it was preserved.`);
+      result.warnings.push(`Stale native Codex agent '${prior.name}' could not be removed safely; it was preserved.`);
     }
   }
   const manifest = `${JSON.stringify({ version: 1, files: [...next.values()].sort((a, b) => a.name.localeCompare(b.name)) }, null, 2)}\n`;
-  if (!existsSync(manifestPath) || readFileSync(manifestPath, "utf-8") !== manifest) writeFileAtomic(manifestPath, manifest);
+  if (readOptional(manifestPath) !== manifest) writeFileAtomic(manifestPath, manifest);
   return result;
 }

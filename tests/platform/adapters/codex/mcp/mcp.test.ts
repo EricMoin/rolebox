@@ -41,8 +41,8 @@ import {
 
 // Every server in this file runs in-process over PassThrough streams: no
 // subprocess, no real stdin/stdout, nothing written outside the harness. The
-// entry-point test at the bottom dynamically imports src/entries/codex.ts and
-// asserts that importing it starts nothing.
+// entry-point test runs a fresh child process so it observes the module's first
+// import independent of Vitest module cache and describe ordering.
 
 type AnyMessage = Record<string, any>;
 
@@ -123,6 +123,7 @@ function createHarness(
       args: Record<string, unknown>;
     }) => CanonicalToolContext | Promise<CanonicalToolContext>;
     instructions?: string;
+    maxMessageBytes?: number;
   } = {},
 ): Harness {
   const input = new PassThrough();
@@ -473,6 +474,39 @@ describe("CodexMcpToolFactory", () => {
     });
   });
 
+  it("call() preserves shared text-first image order together with structured failure state", async () => {
+    const png = Buffer.from("fake-png-bytes").toString("base64");
+    const tools: Record<string, CanonicalToolDef> = {
+      failedShot: defineTool({
+        description: "Returns images on a structured failure.",
+        args: {},
+        async execute() {
+          return {
+            output: "Error: image capture failed validation.",
+            metadata: { error: true, internal: "never model-visible" },
+            attachments: [
+              { type: "file", mime: "application/pdf", url: "data:application/pdf;base64,AAAA" },
+              { type: "file", mime: "image/png", url: `data:image/jpeg;base64,${png}` },
+              { type: "file", mime: "image/png", url: "https://example.test/x.png" },
+              { type: "file", mime: "image/png", url: "data:image/png;base64,AA A" },
+            ],
+          };
+        },
+      }),
+    };
+    const factory = new CodexMcpToolFactory(tools);
+
+    const result = await factory.call("failedShot", {}, context);
+    expect(result).toEqual({
+      content: [
+        { type: "text", text: "Error: image capture failed validation." },
+        { type: "image", data: png, mimeType: "image/jpeg" },
+      ],
+      isError: true,
+    });
+    expect(JSON.stringify(result)).not.toContain("never model-visible");
+  });
+
   it("call() returns an isError result for an unknown tool", async () => {
     const factory = new CodexMcpToolFactory(makeTools());
     const result = await factory.call("nope", {}, context);
@@ -486,6 +520,27 @@ describe("CodexMcpToolFactory", () => {
     const result = await factory.call("exploding", {}, context);
     expect(result.isError).toBe(true);
     expect(firstTextBlock(result)).toContain("kaboom");
+  });
+
+  it("compileAll() replaces the registered catalog instead of retaining stale tools", async () => {
+    const factory = new CodexMcpToolFactory(makeTools());
+    factory.compileAll({ echo: makeTools().echo });
+    const result = await factory.call("counted", { count: 1 }, context);
+    expect(result.isError).toBe(true);
+    expect(firstTextBlock(result)).toContain("unknown tool");
+  });
+
+  it("call() rejects null arguments instead of treating them as an empty object", async () => {
+    const execute = vi.fn(async () => "ran");
+    const factory = new CodexMcpToolFactory({ optional: defineTool({
+      description: "All arguments optional.",
+      args: { value: z.string().optional() },
+      execute,
+    }) });
+    const result = await factory.call("optional", null, context);
+    expect(result.isError).toBe(true);
+    expect(firstTextBlock(result)).toContain("must be an object");
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 
@@ -723,6 +778,16 @@ describe("CodexMcpServer", () => {
     const [message] = await waitForMessages(harness, 1);
     expect(message.result.isError).toBe(true);
     expect(message.result.content[0].text).toContain("invalid arguments");
+  });
+
+  it("returns an isError result for null arguments", async () => {
+    const harness = createHarness();
+    await harness.server.handleLine(
+      request(11, "tools/call", { name: "echo", arguments: null }),
+    );
+    const [message] = await waitForMessages(harness, 1);
+    expect(message.result.isError).toBe(true);
+    expect(message.result.content[0].text).toContain("must be an object");
   });
 
   it("returns an isError result when the tool body throws", async () => {
@@ -1089,6 +1154,75 @@ describe("CodexMcpServer", () => {
     expect(errors.some((message) => message.includes("stream destroyed"))).toBe(true);
   });
 
+  it("rejects an overlong input line, reports an error, and stops accepting further lines", async () => {
+    const harness = createHarness(makeTools(), { maxMessageBytes: 128 });
+    const serving = harness.server.serve();
+    harness.input.write("x".repeat(512));
+    await serving;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(harness.errors.some((message) => message.includes("exceeded the 128-byte limit"))).toBe(true);
+    const messages = harness.messages();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].id).toBeNull();
+    expect(messages[0].error.code).toBe(JsonRpcErrorCode.InvalidRequest);
+    harness.input.write(request(2, "ping") + "\n");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(harness.messages()).toHaveLength(1);
+    harness.input.end();
+  });
+
+  it("stops accepting new lines after close and releases the output listener", async () => {
+    const harness = createHarness();
+    expect(harness.output.listenerCount("error")).toBe(1);
+    await harness.server.close();
+    expect(harness.output.listenerCount("error")).toBe(0);
+    await harness.server.handleLine(request(1, "ping"));
+    expect(harness.messages()).toEqual([]);
+    harness.input.end();
+  });
+
+  it("detaches the active input listeners and resolves serve when closed early", async () => {
+    const harness = createHarness();
+    const serving = harness.server.serve();
+    expect(harness.input.listenerCount("data")).toBe(1);
+    await harness.server.close();
+    await serving;
+    expect(harness.input.listenerCount("data")).toBe(0);
+    harness.input.end();
+  });
+
+  it("queues responses under output backpressure and resumes when the stream drains", async () => {
+    const output = new EventEmitter() as EventEmitter & {
+      writes: string[];
+      allow: boolean;
+      write(chunk: string): boolean;
+    };
+    output.writes = [];
+    output.allow = false;
+    output.write = function (chunk: string): boolean {
+      this.writes.push(chunk);
+      return this.allow;
+    };
+    const server = createCodexMcpServer({
+      tools: makeTools(),
+      serverVersion: "9.9.9-test",
+      input: new PassThrough(),
+      output: output as unknown as NodeJS.WritableStream,
+    });
+    try {
+      await server.handleLine(request(1, "ping"));
+      expect(output.writes).toHaveLength(1);
+      await server.handleLine(request(2, "ping"));
+      expect(output.writes).toHaveLength(1);
+      output.allow = true;
+      output.emit("drain");
+      expect(output.writes).toHaveLength(2);
+      expect(JSON.parse(output.writes[1]!).id).toBe(2);
+    } finally {
+      await server.close();
+    }
+  });
+
   it("serve() resolves for an input destroyed before serve()", async () => {
     const harness = createHarness();
     harness.input.destroy();
@@ -1217,13 +1351,18 @@ describe("installProtocolStdoutGuard", () => {
 
   it("keeps an early stdout error handled before a server is attached", () => {
     recordingStdout();
+    const baselineListeners = process.stdout.listenerCount("error");
     const guard = installProtocolStdoutGuard();
     activeGuard = guard;
 
-    // Installing owns the listener: with no consumer attached yet, the event
-    // must still be handled instead of becoming an uncaught exception during
-    // boot.
+    // Installing owns the error listener: with no consumer attached yet, the
+    // event must still be handled instead of becoming an uncaught exception
+    // during boot, and restore() must detach it.
+    expect(process.stdout.listenerCount("error")).toBe(baselineListeners + 1);
     expect(() => process.stdout.emit("error", new Error("early EPIPE"))).not.toThrow();
+    guard.restore();
+    activeGuard = undefined;
+    expect(process.stdout.listenerCount("error")).toBe(baselineListeners);
   });
 
   it("surfaces an async stdout error to the server attached through the guard", async () => {
@@ -1290,34 +1429,39 @@ describe("installProtocolStdoutGuard", () => {
 
 describe("entries/codex", () => {
   it("importing the module is side-effect free", async () => {
-    const writes: string[] = [];
-    const stdinListenersBefore = process.stdin.listenerCount("data");
-    const spy = vi.spyOn(process.stdout, "write").mockImplementation(((
-      chunk: unknown,
-    ) => {
-      writes.push(String(chunk));
-      return true;
-    }) as never);
-
-    let mod: { main?: unknown; startCodexMcpServer?: unknown; default?: unknown } = {};
-    try {
-      mod = await import("../../../../../src/entries/codex.ts");
-    } finally {
-      spy.mockRestore();
-    }
-
-    expect(typeof mod.main).toBe("function");
-    expect(typeof mod.startCodexMcpServer).toBe("function");
-    expect(mod.default).toBeDefined();
-    expect(writes).toEqual([]);
-    expect(process.stdin.listenerCount("data")).toBe(stdinListenersBefore);
+    const entryUrl = new URL("../../../../../src/entries/codex.ts", import.meta.url).href;
+    const child = spawnProcess([process.execPath, "--input-type=module", "-e", `
+      const stdinBefore = process.stdin.listenerCount("data");
+      const writes = [];
+      const originalWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+      const mod = await import(${JSON.stringify(entryUrl)});
+      process.stdout.write = originalWrite;
+      console.log(JSON.stringify({
+        main: typeof mod.main,
+        startCodexMcpServer: typeof mod.startCodexMcpServer,
+        hasDefault: mod.default !== undefined,
+        writes,
+        stdinDataListeners: process.stdin.listenerCount("data") - stdinBefore,
+      }));
+    `]);
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(code, stderr).toBe(0);
+    expect(JSON.parse(stdout.trim())).toEqual({
+      main: "function",
+      startCodexMcpServer: "function",
+      hasDefault: true,
+      writes: [],
+      stdinDataListeners: 0,
+    });
   });
 });
 
 // ── MCP instructions ─────────────────────────────────────────────────────────
-
-// Registered after the entry-point test above (same reason as the session-id
-// suite): the module's first evaluation is observed there.
 
 describe("buildCodexInstructions", () => {
   it("directs graph callers to wait, including bounded wait renewal and attention handling", async () => {
@@ -1353,9 +1497,6 @@ describe("buildCodexInstructions", () => {
 });
 
 // ── Session id resolution ────────────────────────────────────────────────────
-
-// Registered after the entry-point test above so that test still observes the
-// module's FIRST evaluation (every dynamic import below is a cache hit).
 
 describe("resolveCodexSessionId", () => {
   const envKey = "ROLEBOX_SESSION_ID";

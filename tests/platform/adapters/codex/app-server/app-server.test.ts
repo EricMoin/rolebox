@@ -68,6 +68,10 @@ input.on("line", line => {
       } } });
       break;
     case "thread/fork":
+      send({ id: message.id, result: { ...params, thread: { id: "fork-worker", cwd: "/path/to/project",
+        environments: params.invalidForkEnvironment ? [{ environmentId: "local" }] : executor?.environmentId ? [{ environmentId: executor.environmentId, cwd: "/path/to/project" }] : [],
+      } } });
+      break;
     case "turn/start":
       send({ id: message.id, result: params });
       break;
@@ -206,6 +210,15 @@ describe("CodexAppServerClient stdio", () => {
     expect(turn.sandboxPolicy).toEqual({ type: "externalSandbox", networkAccess: "restricted" });
     const fork = await client.request("thread/fork", { threadId: "parent", deferGoalContinuation: false });
     expect(fork.deferGoalContinuation).toBe(true);
+    expect(fork.thread).toMatchObject({ environments: [{ environmentId: (selected[0] as CodexRecord).environmentId }] });
+  });
+
+  it("refuses a fork whose returned thread is not bound to the sandboxed executor", async () => {
+    const authority = codexLaunchAuthority({ threadId: "parent", "codex/sandbox-launcher": { codexExecutable: process.execPath },
+      "codex/sandbox-state": { original: true } })!;
+    const { client } = fixture({ launchAuthority: authority });
+    await expect(client.request("thread/fork", { threadId: "parent", invalidForkEnvironment: true })).rejects.toThrow("did not bind");
+    await expect(client.request("fixture/echo")).rejects.toThrow("did not bind");
   });
 
   it("closes the runtime if Codex does not acknowledge its selected executor", async () => {
@@ -452,10 +465,7 @@ describe("CodexAppServerClient stdio", () => {
     };
     try {
       await expect(client.request("fixture/invalid", { line: "{broken" })).rejects.toThrow("invalid JSON");
-      for (let attempt = 0; attempt < 300 && pids.some(alive); attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      expect(pids.some(alive)).toBe(false);
+      await expect.poll(() => pids.some(alive), { timeout: 3000, interval: 10 }).toBe(false);
     } finally {
       client.close();
       for (const pid of pids) {
@@ -523,6 +533,11 @@ describe("Codex launch authority", () => {
     ].map(meta => codexLaunchAuthority(meta)!.key);
     expect(new Set(keys).size).toBe(4);
     expect(codexLaunchAuthority(metadata())!.key).toBe(keys[0]);
+  });
+
+  it("resolves the app-server command from the supplied environment", () => {
+    const options = codexAppServerOptions("/path/to/project", undefined, { ROLEBOX_CODEX_COMMAND: " /custom/codex " });
+    expect(options.command).toBe("/custom/codex");
   });
 
   it("retains opaque launch authority while keeping model transport outside the executor sandbox", () => {

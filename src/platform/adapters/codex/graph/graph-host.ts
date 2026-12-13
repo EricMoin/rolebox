@@ -62,6 +62,8 @@ export class CodexGraphHost {
       }
       void this.start(request, effect, invocation?.sessionId, inputView, () => expired).finally(() => {
         if (timer) { clearTimeout(timer); this.deadlines.delete(timer); }
+      }).catch(error => {
+        this.log.warn(`Codex graph delivery task failed: ${error instanceof Error ? error.message : String(error)}`);
       });
     };
     this.application = GraphApplication.open({
@@ -137,6 +139,9 @@ export class CodexGraphHost {
 
   private observe(id: string): HostExecutionObservation {
     const reading = this.options.sessions.executionState(id);
+    if (reading.kind === "unknown" && this.options.sessions.wasConnectionLost(id)) {
+      return { kind: "failed", reason: reading.reason ?? "Codex connection lost before a terminal turn event" };
+    }
     return reading.kind === "failed" || reading.kind === "unknown"
       ? { kind: reading.kind, reason: reading.reason ?? "Codex execution state unavailable" }
       : { kind: reading.kind };
@@ -217,14 +222,29 @@ export class CodexGraphHost {
       }] });
       await this.options.sessions.wait(session.id);
       if (this.closed) return;
+      if (expired() || this.stopped(request)) return;
       const observation = this.host.recordExecutionObservation(request.graphId, request.attemptId);
       if (observation.kind === "failed") {
         await this.host.failObservedExecution(request.graphId, request.nodeId, request.attemptId);
       } else if (observation.kind === "completed") {
         await this.host.complete(request.graphId, request.attemptId);
+      } else if (observation.kind === "unknown") {
+        this.log.warn("Codex worker ended without a terminal execution observation", {
+          graphId: request.graphId, attemptId: request.attemptId, reason: observation.reason,
+        });
+        if (!this.closed) {
+          this.host.reportDeliveryFailure(effect, `Codex worker ended without a terminal observation: ${observation.reason}; retry explicitly.`);
+        }
       }
-    } catch {
-      if (!this.closed) this.host.reportDeliveryFailure(effect, "Codex worker delivery failed; the execution claim is retained. Inspect the app-server connection and retry explicitly.");
+    } catch (error) {
+      this.log.warn(`Codex worker delivery failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.closed) {
+        try {
+          this.host.reportDeliveryFailure(effect, "Codex worker delivery failed; the execution claim is retained. Inspect the app-server connection and retry explicitly.");
+        } catch (reportError) {
+          this.log.warn(`Codex worker delivery failure could not be reported: ${reportError instanceof Error ? reportError.message : String(reportError)}`);
+        }
+      }
     }
   }
 }

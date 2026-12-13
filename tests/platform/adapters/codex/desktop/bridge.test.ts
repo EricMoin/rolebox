@@ -40,6 +40,7 @@ createInterface({input:process.stdin}).on('line',line=>{
  }
  if(m.method==='tools/list'){
   if(mode==='cycle'){send({jsonrpc:'2.0',id:m.id,result:{tools:[],nextCursor:'repeat'}});return;}
+  if(mode==='bad-cursor'){send({jsonrpc:'2.0',id:m.id,result:{tools:[],nextCursor:42}});return;}
   if(mode==='pages'&&!m.params.cursor){send({jsonrpc:'2.0',id:m.id,result:{tools:[{name:'delete_thread'}],nextCursor:'page2'}});return;}
   send({jsonrpc:'2.0',id:m.id,result:{tools:mode==='no-read'?[]:[{name:'read_thread',inputSchema:{type:'object',properties:{threadId:{type:'string'},turnLimit:{type:'number'},includeOutputs:{type:'boolean'}}}}]}});return;
  }
@@ -180,7 +181,7 @@ describe.skipIf(process.platform === "win32")("Codex desktop bridge", () => {
     expect(await f.probe({ peerLogPath: f.peerLogPath })).toMatchObject({ code: "ipc_closed" });
   });
 
-  it.each(["invalid", "cycle"])("releases a malformed %s peer", async mode => {
+  it.each(["invalid", "cycle", "bad-cursor"])("releases a malformed %s peer", async mode => {
     const f = await fixture(mode);
     expect(await f.probe()).toMatchObject({ status: "blocked", code: "invalid_protocol" });
     expect(() => process.kill(f.trace()[0].pid, 0)).toThrow();
@@ -213,13 +214,41 @@ describe.skipIf(process.platform === "win32")("Codex desktop bridge", () => {
   });
 
   it("waits for a delayed log flush and the final newline before accepting evidence", async () => {
-    const f = await fixture("reject"); let finished = false;
-    const pending = f.probe({ peerLogPath: f.peerLogPath }); void pending.then(() => { finished = true; });
-    await vi.waitFor(() => expect(f.trace()[0].pid).toBeTypeOf("number"), { timeout: 5000 });
-    appendFileSync(f.peerLogPath, '2026-01-01T00:00:00.000Z warning dynamic_app_tools_peer_rejected reason=delayed');
-    await new Promise(resolve => setTimeout(resolve, 180)); expect(finished).toBe(false);
-    appendFileSync(f.peerLogPath, "\n");
-    expect(await pending).toMatchObject({ code: "peer_rejected", peerRejection: { reason: "delayed" } });
+    const f = await fixture("reject");
+    let settled = false;
+    let notifyAuditPoll: (() => void) | undefined;
+    const originalSetTimeout = globalThis.setTimeout;
+    const timerSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      callback: (...args: any[]) => void,
+      delay?: number,
+      ...args: any[]
+    ) => {
+      if (delay === 20 && notifyAuditPoll) notifyAuditPoll();
+      return originalSetTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+    try {
+      const pending = f.probe({ peerLogPath: f.peerLogPath });
+      pending.then(() => { settled = true; }, () => { settled = true; });
+      await vi.waitFor(() => expect(f.trace()[0].pid).toBeTypeOf("number"), { timeout: 5000 });
+      appendFileSync(f.peerLogPath, '2026-01-01T00:00:00.000Z warning dynamic_app_tools_peer_rejected reason=delayed');
+
+      // The peer-audit loop reads the appended bytes first, keeps them buffered
+      // without a newline, and schedules its next poll. Until that poll the
+      // probe must still be pending.
+      const nextPoll = new Promise<void>((resolve) => { notifyAuditPoll = resolve; });
+      const outcome = await Promise.race([
+        nextPoll.then(() => "poll"),
+        pending.then(() => "settled", () => "settled"),
+      ]);
+      notifyAuditPoll = undefined;
+      expect(outcome).toBe("poll");
+      expect(settled).toBe(false);
+
+      appendFileSync(f.peerLogPath, "\n");
+      expect(await pending).toMatchObject({ code: "peer_rejected", peerRejection: { reason: "delayed" } });
+    } finally {
+      timerSpy.mockRestore();
+    }
   });
 
   it("denies interactive server requests", async () => {
@@ -237,6 +266,37 @@ describe.skipIf(process.platform === "win32")("Codex desktop bridge", () => {
     const f = await fixture("no-read");
     expect(await f.probe()).toMatchObject({ code: "read_tool_unavailable" });
     expect(f.trace().some(item => item.method === "tools/call")).toBe(false);
+  });
+
+  it("applies the overall timeout while waiting for the parent inspection", async () => {
+    const f = await fixture();
+    f.parent.inspect.mockReturnValue(new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const pending = f.probe({ timeoutMs: 100 }).then((result) => {
+        settled = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(99);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ status: "blocked", stage: "parent", code: "timeout" });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() => f.trace()).toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending parent inspection without starting a child", async () => {
+    const f = await fixture();
+    f.parent.inspect.mockReturnValue(new Promise(() => {}));
+    const abort = new AbortController();
+    const pending = f.probe({ signal: abort.signal });
+    abort.abort();
+    expect(await pending).toMatchObject({ status: "blocked", stage: "parent", code: "cancelled" });
+    expect(() => f.trace()).toThrow();
   });
 
   it("times out and reaps a child that never completes initialization", async () => {

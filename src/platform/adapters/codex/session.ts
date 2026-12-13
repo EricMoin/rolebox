@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from "node:path";
 import type { ISessionClient } from "../../ports/session-client.ts";
 import type { FileDiff, Message, SessionInfo, SessionStatus, Todo, CanonicalToolDef } from "../../types.ts";
 import type { ResolvedRole } from "../../../types.ts";
+import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
 import { collectCodexAgentDescriptors, type CodexAgentDescriptor } from "./installation/agents.ts";
 import {
   CodexAppServerClient, codexAppServerOptions, codexLaunchAuthority, codexRecord,
@@ -11,13 +12,33 @@ import {
 import { CodexMcpToolFactory } from "./mcp/tool-factory.ts";
 import { codexRoleToolAllowed } from "./tool-policy.ts";
 import { addBoundedSet, setBoundedMap } from "../../collections.ts";
-
-const DEFAULT_MAX_TRACKED_THREADS = 500;
-
-const RESOURCE_TOOLS = new Set([
-  "load_role_skill", "load_reference", "reference_search", "asset_search", "asset_inspect", "asset_validate",
-]);
-const WORKER_TOOLS = new Set(["graph_submit_outcome", ...RESOURCE_TOOLS]);
+import { createCodexPagination, readCodexNextCursor } from "./pagination.ts";
+import { CodexConnectionPool } from "./session/connections.ts";
+import {
+  projectFilePatches,
+  projectMessage as projectMessageRecord,
+  projectThread as projectThreadRecord,
+  projectThreadStatus,
+  selectPatchTurns,
+} from "./session/projection.ts";
+import {
+  DEFAULT_CONNECTION_IDLE_MS,
+  DEFAULT_MAX_CONNECTIONS,
+  DEFAULT_MAX_TRACKED_THREADS,
+  RESOURCE_TOOLS,
+  WORKER_TOOLS,
+  positiveInteger,
+  records,
+  text,
+  type ClosedThreadState,
+  type ManagedThread,
+} from "./session/types.ts";
+import {
+  buildWorkerConfig,
+  buildWorkerDescriptors,
+  projectDynamicToolResult,
+  verifyWorkerToolInventory,
+} from "./session/worker.ts";
 
 export interface CodexSessionOptions {
   directory: string;
@@ -25,35 +46,20 @@ export interface CodexSessionOptions {
   rpcFactory?: (authority?: CodexLaunchAuthority) => CodexRpc;
   /** Cap on remembered thread-scoped maps/sets (default 500). */
   maxTrackedThreads?: number;
+  /** Cap on live execution app-server connections (default 16). */
+  maxConnections?: number;
+  /** Close an execution connection after this many idle milliseconds (default 60000). */
+  connectionIdleMs?: number;
+  /** Environment used to resolve the Codex executable command (default process.env). */
+  env?: Readonly<Record<string, string | undefined>>;
+  /** Optional injected logger (warnings from Codex agent descriptor mapping). */
+  logger?: Logger<ILogObj>;
 }
-
-interface ManagedThread {
-  rpc: CodexRpc;
-  role: string;
-  parentID?: string;
-  thread: CodexRecord;
-  turnId?: string;
-  starting?: boolean;
-  interruptRequested?: boolean;
-  interrupts?: Map<string, Promise<void>>;
-  connectionLost?: boolean;
-  outcome?: "completed" | "failed" | "interrupted";
-  failureReason?: string;
-  abort: AbortController;
-  waiters: Set<() => void>;
-}
-
-function records(value: unknown): CodexRecord[] {
-  return Array.isArray(value) ? value.map(codexRecord).filter((entry): entry is CodexRecord => entry !== undefined) : [];
-}
-
-function text(value: unknown): string { return typeof value === "string" ? value : ""; }
-function seconds(value: unknown): number { return typeof value === "number" ? value * 1000 : 0; }
 
 export class CodexSessionAdapter implements ISessionClient {
   private reader?: CodexRpc;
   private readerExecutable?: string;
-  private readonly connections = new Map<string, CodexRpc>();
+  private readonly connectionPool: CodexConnectionPool;
   private readonly managed = new Map<string, ManagedThread>();
   private readonly authorities = new Map<string, CodexLaunchAuthority>();
   private readonly actors = new Map<string, string>();
@@ -64,26 +70,70 @@ export class CodexSessionAdapter implements ISessionClient {
   private descriptors: ReturnType<CodexMcpToolFactory["compileAll"]> = {};
   private closed = false;
   private readonly maxTrackedThreads: number;
+  private readonly maxConnections: number;
+  private readonly connectionIdleMs: number;
+  private readonly descriptorMaps = new Map<string | undefined, Map<string, CodexAgentDescriptor>>();
+  private readonly loggedDescriptorWarnings = new Set<string>();
+  private readonly log: Logger<ILogObj>;
   /** Lightweight terminal/connection state retained after close (bounded). */
-  private readonly closedThreadStates = new Map<string, {
-    outcome?: "completed" | "failed" | "interrupted";
-    failureReason?: string;
-    connectionLost?: boolean;
-    turnId?: string;
-  }>();
+  private readonly closedThreadStates = new Map<string, ClosedThreadState>();
 
   constructor(private readonly options: CodexSessionOptions) {
-    this.maxTrackedThreads = options.maxTrackedThreads ?? DEFAULT_MAX_TRACKED_THREADS;
+    this.log = options.logger ?? createSubLogger("codex-session");
+    this.maxTrackedThreads = positiveInteger(options.maxTrackedThreads, DEFAULT_MAX_TRACKED_THREADS);
+    this.maxConnections = positiveInteger(options.maxConnections, DEFAULT_MAX_CONNECTIONS);
+    this.connectionIdleMs = positiveInteger(options.connectionIdleMs, DEFAULT_CONNECTION_IDLE_MS);
+    this.connectionPool = new CodexConnectionPool({
+      maxConnections: this.maxConnections,
+      connectionIdleMs: this.connectionIdleMs,
+      isClosed: () => this.closed,
+      isAuthorityCurrent: key => this.authorityKeyCurrent(key),
+      hasActiveTurn: rpc => this.connectionHasActiveTurn(rpc),
+      createRpc: authority => this.options.rpcFactory?.(authority) ??
+        new CodexAppServerClient(codexAppServerOptions(this.options.directory, authority, this.options.env)),
+      attachRpc: rpc => {
+        rpc.onNotification((method, params) => this.notification(method, params, rpc));
+        rpc.setRequestHandler((_method, params) => this.dynamicCall(params, rpc));
+      },
+      onRelease: rpc => {
+        for (const managed of this.managed.values()) {
+          if (managed.rpc === rpc) managed.rpcClosed = true;
+        }
+      },
+    });
   }
 
-  /** Bound terminal managed-thread records, preserving live/active threads. */
+  /** Bound managed-thread records, preserving only live/active threads and retaining summaries. */
   private pruneManagedThreads(): void {
     if (this.managed.size <= this.maxTrackedThreads) return;
+    const touched = new Set<CodexRpc>();
     for (const [id, managed] of this.managed) {
       if (this.managed.size <= this.maxTrackedThreads) break;
-      if (managed.starting === true || managed.outcome === undefined && !managed.connectionLost) continue;
+      if (managed.starting === true) continue;
+      if (managed.turnId !== undefined && managed.outcome === undefined && !managed.connectionLost) continue;
       this.managed.delete(id);
+      setBoundedMap(this.closedThreadStates, id, {
+        ...(managed.outcome === undefined ? {} : { outcome: managed.outcome }),
+        ...(managed.failureReason === undefined ? {} : { failureReason: managed.failureReason }),
+        ...(managed.connectionLost ? { connectionLost: true } : {}),
+        ...(managed.turnId === undefined ? {} : { turnId: managed.turnId }),
+      }, this.maxTrackedThreads);
+      touched.add(managed.rpc);
     }
+    for (const rpc of touched) this.connectionPool.refresh(rpc);
+  }
+
+  private connectionHasActiveTurn(rpc: CodexRpc): boolean {
+    for (const managed of this.managed.values()) {
+      if (managed.rpc !== rpc || managed.connectionLost) continue;
+      if (managed.starting === true || (managed.turnId !== undefined && managed.outcome === undefined)) return true;
+    }
+    return false;
+  }
+
+  private authorityKeyCurrent(key: string): boolean {
+    for (const authority of this.authorities.values()) if (authority.key === key) return true;
+    return false;
   }
 
   rememberInvocation(threadId: string, meta: CodexRecord | undefined): void {
@@ -93,6 +143,7 @@ export class CodexSessionAdapter implements ISessionClient {
     const authority = codexLaunchAuthority(meta);
     if (authority && authority.threadId === threadId) setBoundedMap(this.authorities, threadId, authority, this.maxTrackedThreads);
     else this.authorities.delete(threadId);
+    if (!this.closed) this.connectionPool.retireObsolete();
   }
 
   inSession<T>(threadId: string, operation: () => Promise<T>): Promise<T> {
@@ -113,7 +164,7 @@ export class CodexSessionAdapter implements ISessionClient {
     const known = this.actors.get(threadId);
     if (known !== undefined) return known;
     const thread = await this.readThread(threadId);
-    const role = collectCodexAgentDescriptors(this.options.roles).agents.find(
+    const role = [...this.descriptorMap().values()].find(
       agent => agent.parentId === undefined && agent.nativeName === thread.agentRole,
     )?.roleId ?? "";
     if (!role && typeof thread.agentRole === "string" && thread.agentRole.startsWith("rolebox--")) {
@@ -141,6 +192,12 @@ export class CodexSessionAdapter implements ISessionClient {
 
   wasInterrupted(id: string): boolean {
     return (this.managed.get(id) ?? this.closedThreadStates.get(id))?.outcome === "interrupted";
+  }
+
+  /** Whether an execution lost its owning connection before reporting a terminal turn outcome. */
+  wasConnectionLost(id: string): boolean {
+    const state = this.managed.get(id) ?? this.closedThreadStates.get(id);
+    return state?.connectionLost === true && !state.outcome;
   }
 
   async wait(id: string): Promise<void> {
@@ -191,24 +248,8 @@ export class CodexSessionAdapter implements ISessionClient {
   async patches(id: string, options?: { directory?: string; messageID?: string }): Promise<Array<FileDiff & { patch: string }>> {
     const thread = await this.readThread(id);
     if (!this.matchesDirectory(thread, options?.directory)) return [];
-    const turns = await this.turns(id, thread);
-    let selected = turns;
-    if (options?.messageID) {
-      const index = turns.findIndex(turn => turn.id === options.messageID || records(turn.items).some(item => item.id === options.messageID));
-      if (index < 0) throw new Error("The Codex message or turn ID was not found");
-      selected = turns.slice(0, index + 1);
-    }
-    return selected.flatMap(turn => records(turn.items).filter(item => item.type === "fileChange").flatMap(item =>
-      records(item.changes).map(change => {
-        const patch = text(change.diff);
-        const lines = patch.split("\n");
-        return {
-          file: text(change.path), before: "", after: "", patch,
-          additions: lines.filter(line => line.startsWith("+") && !line.startsWith("+++")).length,
-          deletions: lines.filter(line => line.startsWith("-") && !line.startsWith("---")).length,
-        };
-      }),
-    ));
+    const turns = selectPatchTurns(await this.turns(id, thread), options?.messageID);
+    return projectFilePatches(turns);
   }
 
   async diff(id: string, options?: { directory?: string; messageID?: string }): Promise<FileDiff[]> {
@@ -249,43 +290,56 @@ export class CodexSessionAdapter implements ISessionClient {
   async status(id: string, directory?: string): Promise<SessionStatus | null> {
     const thread = await this.readThread(id);
     if (!this.matchesDirectory(thread, directory)) return null;
-    const state = codexRecord(thread.status)?.type;
-    if (state === "active") return { type: "busy" };
-    if (state === "idle") return { type: "idle" };
-    return null;
+    return projectThreadStatus(thread);
   }
 
   async prompt(id: string, options: Parameters<ISessionClient["prompt"]>[1]): Promise<{ id: string } | null> {
     const managed = this.managed.get(id);
     if (!managed) throw new Error("rolebox only prompts Codex threads it created; an external UI thread cannot be resumed through a separate app-server");
     if (managed.connectionLost) throw new Error("The owning Codex app-server connection was lost");
+    if (managed.rpcClosed) throw new Error("The owning Codex app-server connection was closed");
     if (options.noReply) throw new Error("Codex has no silent prompt equivalent in this adapter");
     if (managed.starting) throw new Error("The Codex thread is already starting a turn");
     if (managed.turnId && !managed.outcome) throw new Error("The Codex thread already has a running turn");
     managed.starting = true;
     managed.interruptRequested = false;
+    this.connectionPool.pause(managed.rpc);
     let result: CodexRecord;
     try {
       result = await managed.rpc.request("turn/start", {
         threadId: id,
         input: options.parts.map(part => ({ type: "text", text: part.text, text_elements: [] })),
       });
-    } finally { managed.starting = false; }
+    } catch (error) {
+      managed.starting = false;
+      this.connectionPool.refresh(managed.rpc);
+      throw error;
+    }
+    managed.starting = false;
     const turnId = codexRecord(result.turn)?.id;
-    if (typeof turnId !== "string") throw new Error("Codex did not acknowledge a turn ID");
+    if (typeof turnId !== "string") {
+      this.connectionPool.refresh(managed.rpc);
+      throw new Error("Codex did not acknowledge a turn ID");
+    }
     if (managed.turnId !== turnId) {
       managed.turnId = turnId;
       managed.outcome = undefined;
       managed.failureReason = undefined;
       managed.abort = new AbortController();
     }
+    this.connectionPool.refresh(managed.rpc);
     if (managed.interruptRequested && !managed.outcome) await this.deliverInterrupt(id, managed);
     return { id: turnId };
   }
 
   async promptSync(id: string, options: Parameters<ISessionClient["promptSync"]>[1]): Promise<{ parts: Array<{ type: string; text?: string }> } | null> {
     if (options.signal?.aborted) throw options.signal.reason;
-    const onAbort = () => { void this.abort(id).catch(() => {}); };
+    let abortRequested = false;
+    const onAbort = () => {
+      if (abortRequested) return;
+      abortRequested = true;
+      void this.abort(id).catch(() => {});
+    };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       await this.prompt(id, options);
@@ -293,6 +347,7 @@ export class CodexSessionAdapter implements ISessionClient {
       await this.wait(id);
       const state = this.executionState(id);
       if (state.kind === "failed") throw new Error(state.reason);
+      if (state.kind === "unknown") throw new Error(state.reason ?? "Codex execution state is unknown");
       const messages = await this.messages(id);
       return { parts: messages.filter(message => message.info.role === "assistant").at(-1)?.parts.map(part =>
         ({ type: part.type, ...("text" in part && typeof part.text === "string" ? { text: part.text } : {}) }),
@@ -347,7 +402,7 @@ export class CodexSessionAdapter implements ISessionClient {
 
   async compact(id: string): Promise<boolean> {
     const managed = this.managed.get(id);
-    if (!managed) return false;
+    if (!managed || managed.rpcClosed) return false;
     await managed.rpc.request("thread/compact/start", { threadId: id });
     return true;
   }
@@ -356,7 +411,8 @@ export class CodexSessionAdapter implements ISessionClient {
     if (this.closed) return;
     this.closed = true;
     this.reader?.close();
-    for (const rpc of this.connections.values()) rpc.close();
+    this.reader = undefined;
+    this.connectionPool.closeAll();
     for (const [id, managed] of this.managed) {
       managed.connectionLost = true;
       managed.abort.abort(new Error("Codex session runtime closed"));
@@ -368,19 +424,21 @@ export class CodexSessionAdapter implements ISessionClient {
         ...(managed.turnId === undefined ? {} : { turnId: managed.turnId }),
       }, this.maxTrackedThreads);
     }
-    this.connections.clear();
     this.authorities.clear();
     this.managed.clear();
     this.actors.clear();
     this.trustedThreads.clear();
     this.plans.clear();
+    this.descriptorMaps.clear();
+    this.loggedDescriptorWarnings.clear();
   }
 
   private readRpc(): CodexRpc {
     if (this.closed) throw new Error("Codex session runtime closed");
     if (!this.reader) {
-      const options = codexAppServerOptions(this.options.directory);
-      if (!process.env.ROLEBOX_CODEX_COMMAND?.trim() && this.readerExecutable) options.command = this.readerExecutable;
+      const env = this.options.env ?? process.env;
+      const options = codexAppServerOptions(this.options.directory, undefined, env);
+      if (!env.ROLEBOX_CODEX_COMMAND?.trim() && this.readerExecutable) options.command = this.readerExecutable;
       this.reader = this.options.rpcFactory?.() ?? new CodexAppServerClient(options);
     }
     return this.reader;
@@ -389,18 +447,13 @@ export class CodexSessionAdapter implements ISessionClient {
   private executionRpc(origin?: string): CodexRpc {
     if (this.closed) throw new Error("Codex session runtime closed");
     const authority = this.assertLaunchable(origin);
-    let rpc = this.connections.get(authority.key);
-    if (!rpc) {
-      rpc = this.options.rpcFactory?.(authority) ?? new CodexAppServerClient(codexAppServerOptions(this.options.directory, authority));
-      rpc.onNotification((method, params) => this.notification(method, params, rpc));
-      rpc.setRequestHandler((_method, params) => this.dynamicCall(params, rpc));
-      this.connections.set(authority.key, rpc);
-    }
-    return rpc;
+    return this.connectionPool.open(authority);
   }
 
   private async readThread(id: string): Promise<CodexRecord> {
-    const result = await (this.managed.get(id)?.rpc ?? this.readRpc()).request("thread/read", { threadId: id, includeTurns: false });
+    const managed = this.managed.get(id);
+    const rpc = managed && !managed.rpcClosed && !managed.connectionLost ? managed.rpc : this.readRpc();
+    const result = await rpc.request("thread/read", { threadId: id, includeTurns: false });
     const thread = this.requireThread(result);
     if (thread.id !== id) throw new Error("Codex returned a different thread identity");
     return thread;
@@ -408,7 +461,10 @@ export class CodexSessionAdapter implements ISessionClient {
 
   private requireThread(result: CodexRecord): CodexRecord {
     const thread = codexRecord(result.thread);
-    if (!thread || typeof thread.id !== "string" || typeof thread.cwd !== "string") throw new Error("Codex returned invalid thread metadata");
+    if (!thread || typeof thread.id !== "string" || thread.id.length === 0 ||
+      typeof thread.cwd !== "string" || thread.cwd.length === 0 || !isAbsolute(thread.cwd)) {
+      throw new Error("Codex returned invalid thread metadata");
+    }
     return thread;
   }
 
@@ -417,32 +473,25 @@ export class CodexSessionAdapter implements ISessionClient {
   }
 
   private projectThread(thread: CodexRecord): SessionInfo {
-    const parentID = this.managed.get(text(thread.id))?.parentID ?? thread.parentThreadId ?? thread.forkedFromId;
-    return {
-      id: text(thread.id), directory: text(thread.cwd), projectID: text(thread.projectId) || text(thread.cwd),
-      title: text(thread.name) || text(thread.preview) || "Codex thread", version: text(thread.cliVersion),
-      ...(typeof parentID === "string" ? { parentID } : {}),
-      time: { created: seconds(thread.createdAt), updated: seconds(thread.updatedAt) },
-    };
+    return projectThreadRecord(thread, this.managed.get(text(thread.id))?.parentID);
   }
 
   private async pages(rpc: CodexRpc, method: string, params: CodexRecord): Promise<CodexRecord[]> {
     const result: CodexRecord[] = [];
-    const seen = new Set<string>();
+    const pagination = createCodexPagination(method);
     let cursor: string | undefined;
     do {
       const page = await rpc.request(method, { ...params, ...(cursor ? { cursor } : {}) });
       if (!Array.isArray(page.data)) throw new Error(`Codex returned invalid pagination data for ${method}`);
       result.push(...records(page.data));
-      cursor = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
-      if (cursor && seen.has(cursor)) throw new Error("Codex returned a repeated pagination cursor");
-      if (cursor) seen.add(cursor);
+      cursor = readCodexNextCursor(page, pagination);
     } while (cursor);
     return result;
   }
 
   private async turns(id: string, thread: CodexRecord): Promise<CodexRecord[]> {
-    const rpc = this.managed.get(id)?.rpc ?? this.readRpc();
+    const managed = this.managed.get(id);
+    const rpc = managed && !managed.rpcClosed && !managed.connectionLost ? managed.rpc : this.readRpc();
     if (thread.historyMode === "paginated") {
       const turns = await this.pages(rpc, "thread/turns/list", { threadId: id, limit: 100, sortDirection: "asc", itemsView: "full" });
       for (const turn of turns) {
@@ -457,82 +506,43 @@ export class CodexSessionAdapter implements ISessionClient {
   }
 
   private projectMessage(thread: CodexRecord, turn: CodexRecord, item: CodexRecord): Message | undefined {
-    const sessionID = text(thread.id);
-    const id = text(item.id);
-    const created = typeof item.startedAtMs === "number" ? item.startedAtMs : seconds(turn.startedAt ?? thread.createdAt);
-    const completed = typeof item.completedAtMs === "number" ? item.completedAtMs : seconds(turn.completedAt);
-    const common = { id: `${id}:part`, sessionID, messageID: id };
-    const role = item.type === "userMessage" ? "user" : "assistant";
-    const message: Message = { info: { id, sessionID, role, time: { created, ...(completed ? { completed } : {}) },
-      ...(this.agentOf(sessionID) ? { agent: this.agentOf(sessionID) } : {}),
-      ...(typeof thread.model === "string" ? { model: { modelID: thread.model, providerID: text(thread.modelProvider) } } : {}),
-    }, parts: [] };
-    if (item.type === "userMessage") {
-      message.parts = records(item.content).filter(part => part.type === "text").map((part, index) =>
-        ({ ...common, id: `${id}:${index}`, type: "text", text: text(part.text) }));
-    } else if (item.type === "agentMessage" || item.type === "plan") {
-      message.parts = [{ ...common, type: "text", text: text(item.text) }];
-    } else if (item.type === "reasoning") {
-      message.parts = [{ ...common, type: "reasoning", text: [...(Array.isArray(item.summary) ? item.summary : []), ...(Array.isArray(item.content) ? item.content : [])].join("\n"), time: { start: created, ...(completed ? { end: completed } : {}) } }];
-    } else if (["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall"].includes(text(item.type))) {
-      const output = item.type === "commandExecution" ? text(item.aggregatedOutput) :
-        item.type === "fileChange" ? records(item.changes).map(change => text(change.diff)).join("\n") :
-          records(item.contentItems ?? codexRecord(item.result)?.content).map(part => text(part.text)).join("\n");
-      const tool = item.type === "commandExecution" ? "shell" : item.type === "fileChange" ? "apply_patch" : text(item.tool);
-      const status = item.status === "inProgress" ? "running" : item.status === "failed" ? "error" : "completed";
-      message.parts = [{ ...common, type: "tool", callID: id, tool, state:
-        status === "running" ? { status, input: codexRecord(item.arguments) ?? {} } :
-        status === "error" ? { status, error: text(codexRecord(item.error)?.message) || output, time: { start: created, end: completed || created } } :
-        { status, input: codexRecord(item.arguments) ?? (item.command ? { command: item.command } : {}), output, title: tool, metadata: {}, time: { start: created, end: completed || created } },
-      }];
-    } else return undefined;
-    return message;
+    return projectMessageRecord(thread, turn, item, id => this.agentOf(id));
+  }
+
+  private descriptorMap(modelProvider?: string): Map<string, CodexAgentDescriptor> {
+    let map = this.descriptorMaps.get(modelProvider);
+    if (!map) {
+      const options = modelProvider === undefined ? {} : { modelProvider };
+      const collected = collectCodexAgentDescriptors(this.options.roles, options);
+      for (const warning of collected.warnings) {
+        if (this.loggedDescriptorWarnings.has(warning)) continue;
+        this.loggedDescriptorWarnings.add(warning);
+        this.log.warn(warning);
+      }
+      map = new Map(collected.agents.map(agent => [agent.roleId, agent]));
+      this.descriptorMaps.set(modelProvider, map);
+    }
+    return map;
   }
 
   private descriptor(id?: string, modelProvider?: string): CodexAgentDescriptor | undefined {
     if (!id) return undefined;
-    const descriptor = collectCodexAgentDescriptors(this.options.roles, { modelProvider }).agents.find(agent => agent.roleId === id);
+    const descriptor = this.descriptorMap(modelProvider).get(id);
     if (!descriptor) throw new Error("The requested Codex rolebox agent is not installed");
     return descriptor;
   }
 
   private async workerConfig(descriptor?: CodexAgentDescriptor, parentReasoningEffort?: string): Promise<CodexRecord> {
-    const effective = codexRecord((await this.readRpc().request("config/read", { includeLayers: false, cwd: this.options.directory })).config) ?? {};
-    const servers = codexRecord(effective.mcp_servers) ?? {};
-    return {
-      "features.plugins": false, "agents.enabled": false, "features.multi_agent": false,
-      "features.multi_agent_v2": false, "features.request_permissions_tool": false,
-      "features.apps": false, "features.hooks": false, "features.image_generation": false,
-      "features.memories": false,
-      "features.shell_snapshot": false, "features.shell_snapshot_v2": false,
-      "features.goals": false, "web_search": "disabled", notify: [],
-      mcp_servers: Object.fromEntries(Object.keys(servers).map(name => [name, { enabled: false }])),
-      ...(descriptor?.reasoningEffort ?? parentReasoningEffort
-        ? { model_reasoning_effort: descriptor?.reasoningEffort ?? parentReasoningEffort } : {}),
-      ...Object.fromEntries(Object.keys(descriptor?.features ?? {}).map(feature => [`features.${feature}`, false])),
-    };
+    const result = await this.readRpc().request("config/read", { includeLayers: false, cwd: this.options.directory });
+    return buildWorkerConfig(codexRecord(result.config) ?? {}, descriptor, parentReasoningEffort);
   }
 
   private async verifyWorkerTools(rpc: CodexRpc, threadId: string): Promise<void> {
-    let cursor: string | undefined;
-    const seen = new Set<string>();
-    do {
-      const inventory = await rpc.request("mcpServerStatus/list", { threadId, detail: "toolsAndAuthOnly", ...(cursor ? { cursor } : {}) });
-      if (!Array.isArray(inventory.data) || inventory.data.some(value => {
-        const server = codexRecord(value);
-        return server?.runtimeStatus !== "disabled" || !codexRecord(server.tools) || Object.keys(server.tools as CodexRecord).length > 0 ||
-          !Array.isArray(server.resources) || server.resources.length > 0 || !Array.isArray(server.resourceTemplates) || server.resourceTemplates.length > 0;
-      })) throw new Error("Codex worker MCP tools could not be disabled; execution was refused before starting the model");
-      cursor = typeof inventory.nextCursor === "string" && inventory.nextCursor ? inventory.nextCursor : undefined;
-      if (cursor && seen.has(cursor)) throw new Error("Codex returned repeated worker tool inventory pages");
-      if (cursor) seen.add(cursor);
-    } while (cursor);
+    await verifyWorkerToolInventory(rpc, threadId);
   }
 
   private workerDescriptors(roleId?: string): CodexRecord[] {
-    return Object.entries(this.descriptors).filter(([name]) => WORKER_TOOLS.has(name) && this.toolAllowed(roleId, name)).map(
-      ([name, descriptor]) => ({ type: "function", name, description: descriptor.description, inputSchema: descriptor.inputSchema }),
-    );
+    return buildWorkerDescriptors(this.descriptors, name => this.toolAllowed(roleId, name));
   }
 
   private toolAllowed(roleId: string | undefined, name: string): boolean {
@@ -546,6 +556,7 @@ export class CodexSessionAdapter implements ISessionClient {
     this.managed.set(id, { rpc, role, parentID, thread, abort: new AbortController(), waiters: new Set() });
     this.pruneManagedThreads();
     setBoundedMap(this.actors, id, role, this.maxTrackedThreads);
+    this.connectionPool.refresh(rpc);
   }
 
   private async dynamicCall(params: CodexRecord, rpc?: CodexRpc): Promise<unknown> {
@@ -562,8 +573,7 @@ export class CodexSessionAdapter implements ISessionClient {
       directory: text(managed.thread.cwd), worktree: text(managed.thread.cwd), abort: managed.abort.signal,
       metadata() {}, async ask() { throw new Error("Interactive approval is unavailable for Codex graph workers"); },
     }));
-    return { success: !result.isError, contentItems: result.content.map(block => block.type === "text"
-      ? { type: "inputText", text: block.text } : { type: "inputImage", imageUrl: `data:${block.mimeType};base64,${block.data}` }) };
+    return projectDynamicToolResult(result);
   }
 
   private notification(method: string, params: CodexRecord, rpc?: CodexRpc): void {
@@ -575,6 +585,7 @@ export class CodexSessionAdapter implements ISessionClient {
         for (const waiter of entry.waiters) waiter();
         entry.waiters.clear();
       }
+      if (rpc) this.connectionPool.releaseByRpc(rpc);
       return;
     }
     const managed = this.managed.get(text(params.threadId));
@@ -586,6 +597,7 @@ export class CodexSessionAdapter implements ISessionClient {
         managed.outcome = undefined;
         managed.failureReason = undefined;
         managed.abort = new AbortController();
+        this.connectionPool.pause(managed.rpc);
         if (managed.interruptRequested) void this.deliverInterrupt(text(params.threadId), managed).catch(() => {});
       }
     } else if (method === "turn/completed") {
@@ -598,6 +610,7 @@ export class CodexSessionAdapter implements ISessionClient {
       managed.abort.abort(new Error(`Codex turn ${managed.outcome}`));
       for (const waiter of managed.waiters) waiter();
       managed.waiters.clear();
+      this.connectionPool.refresh(managed.rpc);
     } else if (method === "turn/plan/updated") {
       setBoundedMap(this.plans, text(params.threadId), records(params.plan).map((step, index) => ({
         id: String(index), content: text(step.step), status: text(step.status), priority: "medium",

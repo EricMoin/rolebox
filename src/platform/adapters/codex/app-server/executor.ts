@@ -44,7 +44,7 @@ export class CodexExecutor {
   async listen(): Promise<string> {
     if (this.closed) throw new Error("Codex executor closed");
     await new Promise<void>((resolveListen, reject) => {
-      const onError = () => reject(new Error("Could not start the Codex executor relay"));
+      const onError = (error: Error) => reject(new Error(`Could not start the Codex executor relay: ${error.message}`));
       this.server.once("error", onError);
       this.server.listen(0, "127.0.0.1", () => { this.server.removeListener("error", onError); resolveListen(); });
     });
@@ -62,17 +62,23 @@ export class CodexExecutor {
     const child = this.child;
     if (!child) return;
     child.stdin.end();
+    if (child.exitCode !== null || child.signalCode !== null) return;
     const signal = (value: NodeJS.Signals) => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
       if (process.platform !== "win32" && !this.options.spawnProcess && child.pid) {
         try { process.kill(-child.pid, value); return; } catch { /* The process group already exited. */ }
       }
       if (process.platform === "win32" && !this.options.spawnProcess && child.pid) {
-        spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => child.kill(value));
-      } else if (child.exitCode === null) child.kill(value);
+        spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true })
+          .on("error", () => { if (child.exitCode === null && child.signalCode === null) child.kill(value); });
+      } else if (child.exitCode === null && child.signalCode === null) child.kill(value);
     };
     signal("SIGTERM");
-    const timer = setTimeout(() => signal("SIGKILL"), 1000);
-    if (process.platform === "win32" || this.options.spawnProcess) child.once("exit", () => clearTimeout(timer));
+    const timer = setTimeout(() => { signal("SIGKILL"); }, 1000);
+    timer.unref();
+    const clear = () => { clearTimeout(timer); };
+    child.once("exit", clear);
+    child.once("close", clear);
   }
 
   private connect(socket: WebSocket): void {

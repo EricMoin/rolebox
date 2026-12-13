@@ -39,6 +39,17 @@ describe.skipIf(process.platform === "win32")("desktop launcher private configur
     const f = fixture(); const directory = join(f.root, "public"); mkdirSync(directory, { mode: 0o755 });
     expect(() => prepareCodexDesktopLauncher(f.config, join(directory, "codex"), f.entries)).toThrow("output_directory_not_private");
   });
+  it("rejects a NUL byte in a prepared relay entry as invalid_prepared_config", () => {
+    const f = fixture();
+    const value = JSON.parse(readFileSync(f.prepared, "utf8"));
+    value.relayEntry = `${value.relayEntry}\0suffix`;
+    writeFileSync(f.prepared, JSON.stringify(value));
+    expect(() => readPreparedCodexDesktopLauncher(f.prepared)).toThrow("invalid_prepared_config");
+  });
+  it("rejects a NUL byte in the output path as invalid_output", () => {
+    const f = fixture();
+    expect(() => prepareCodexDesktopLauncher(f.config, join(f.root, "bad\0name"), f.entries)).toThrow("invalid_output");
+  });
   it("normalizes missing runtime and entry errors", () => {
     const f = fixture(); const output = join(f.root, "new");
     expect(() => prepareCodexDesktopLauncher({ ...f.config, codexPath: join(f.root, "missing") }, output, f.entries)).toThrow("runtime_unavailable");

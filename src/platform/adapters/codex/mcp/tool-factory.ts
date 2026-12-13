@@ -17,10 +17,13 @@ import { z } from "zod";
 import type { IToolFactory } from "../../../ports/tool-factory.ts";
 import {
   formatArgCorrection,
-  parseImageDataUri,
   withDeprecation,
   zodShapeToJsonSchema,
 } from "../../../tool-factory-helpers.ts";
+import {
+  structuredToolResultBlocks,
+  type ToolResultContentBlock,
+} from "../../shared/tool-result-content.ts";
 import type { CanonicalToolDef, CanonicalToolContext, ToolResult } from "../../../types.ts";
 import { formatError } from "../../../../logger.ts";
 
@@ -34,9 +37,7 @@ export interface McpToolDescriptor {
 }
 
 /** One MCP content block: model-visible text or an inline base64 image. */
-export type McpContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string };
+export type McpContentBlock = ToolResultContentBlock;
 
 /** One MCP `tools/call` result — content blocks plus an optional isError flag. */
 export interface McpToolCallResult {
@@ -55,14 +56,10 @@ function toMcpResult(result: ToolResult): McpToolCallResult {
   if (typeof result === "string") {
     return { content: [{ type: "text", text: result }] };
   }
-  const content: McpContentBlock[] = [{ type: "text", text: result.output }];
-  for (const attachment of result.attachments ?? []) {
-    if (attachment.type !== "file" || !attachment.mime.startsWith("image/")) continue;
-    const image = parseImageDataUri(attachment.url);
-    if (!image) continue;
-    content.push({ type: "image", data: image.data, mimeType: image.mimeType });
-  }
-  return { content, ...(result.metadata?.error === true ? { isError: true } : {}) };
+  return {
+    content: structuredToolResultBlocks(result),
+    ...(result.metadata?.error === true ? { isError: true } : {}),
+  };
 }
 
 /** An `isError` result carrying one text block. */
@@ -98,6 +95,7 @@ export class CodexMcpToolFactory implements IToolFactory {
    * server-visible tool name.
    */
   compileAll(defs: Record<string, CanonicalToolDef>): Record<string, McpToolDescriptor> {
+    this.#defs = new Map<string, CanonicalToolDef>();
     const descriptors: Record<string, McpToolDescriptor> = {};
     for (const [name, def] of Object.entries(defs)) {
       this.#defs.set(name, def);
@@ -126,7 +124,8 @@ export class CodexMcpToolFactory implements IToolFactory {
       );
     }
 
-    const rawArgs = args ?? {};
+    // Omitted arguments behave as an empty object; an explicit null is not an object.
+    const rawArgs = args === undefined ? {} : args;
     // NON-strict parse: unknown top-level keys are stripped, NOT rejected —
     // mirroring the dsh adapter (src/platform/adapters/dsh/tools/tool-factory.ts),
     // which documents the same deliberate divergence from the Pi path:
@@ -139,7 +138,7 @@ export class CodexMcpToolFactory implements IToolFactory {
     }
 
     try {
-      const result = await def.execute(parsed.data as never, context);
+      const result = await def.execute(parsed.data, context);
       return toMcpResult(result);
     } catch (err) {
       return errorResult(`tool "${name}" failed: ${formatError(err).message}`);

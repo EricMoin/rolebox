@@ -11,12 +11,14 @@
  * neutral CLI never imports a Codex module or names Codex itself.
  */
 
+import { join } from "node:path";
 import {
+  codexSkillsLinkWarning,
   registerCodexPlugin,
   resolveRoleboxPackageRoot,
   writeCodexPluginBundle,
 } from "./plugin-bundle.ts";
-import { readPackageVersion } from "../../shared/installation-files.ts";
+import { ensureSkillsLink, readPackageVersion } from "../../shared/installation-files.ts";
 import { syncCodexAgents } from "./agents.ts";
 import { codexPlatformPaths } from "../../../paths.ts";
 import { initializeRoleboxRuntime, resolveRoleboxDirectories } from "../../../factory.ts";
@@ -55,11 +57,17 @@ export interface SyncCodexTargetOptions {
  */
 export async function syncCodexTarget(options: SyncCodexTargetOptions): Promise<void> {
   const packageRoot = resolveRoleboxPackageRoot(import.meta.url);
+  const codexHome = codexPlatformPaths().configDir;
   const bundle = writeCodexPluginBundle({
-    codexHome: codexPlatformPaths().configDir,
+    codexHome,
     packageRoot,
     version: readPackageVersion(packageRoot),
   });
+  // The bundle paths are a stable return shape; re-check the link status here
+  // so a preserved real directory/file is surfaced as a warning during sync.
+  const skillsStatus = ensureSkillsLink(bundle.skillsLinkPath, join(codexHome, "skills"));
+  const skillsWarning = codexSkillsLinkWarning(bundle.skillsLinkPath, skillsStatus);
+  if (skillsWarning !== undefined) options.report(skillsWarning, "warn");
   const entryWarning = codexServerEntryWarning(bundle);
   if (entryWarning !== undefined) options.report(entryWarning, "warn");
   try {

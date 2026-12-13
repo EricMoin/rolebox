@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -250,6 +251,43 @@ describe("syncCodexAgents", () => {
     expect(lstatSync(manifest).isSymbolicLink()).toBe(true);
     expect(existsSync(join(codexHome, "agents"))).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "converts a failed agent write into a warning instead of aborting the whole sync",
+    () => {
+      const codexHome = temporaryDirectory();
+      const agentsDir = join(codexHome, "agents");
+      mkdirSync(agentsDir);
+      chmodSync(agentsDir, 0o500);
+      try {
+        const result = syncCodexAgents([role()], { codexHome });
+        expect(result.written).toBe(0);
+        expect(result.warnings.join(" ")).toContain("could not be updated safely");
+        expect(existsSync(join(agentsDir, "rolebox--reviewer.toml"))).toBe(false);
+      } finally {
+        chmodSync(agentsDir, 0o700);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "converts a failed stale-agent removal into a warning and preserves its manifest entry",
+    () => {
+      const codexHome = temporaryDirectory();
+      const first = syncCodexAgents([role("one")], { codexHome });
+      chmodSync(first.agentDir, 0o500);
+      try {
+        const result = syncCodexAgents([], { codexHome });
+        expect(result.removed).toBe(0);
+        expect(result.warnings.join(" ")).toContain("could not be removed safely");
+        expect(existsSync(join(first.agentDir, "rolebox--one.toml"))).toBe(true);
+        const manifest = JSON.parse(readFileSync(first.manifestPath, "utf-8")) as { files: Array<{ name: string }> };
+        expect(manifest.files.map(file => file.name)).toEqual(["rolebox--one.toml"]);
+      } finally {
+        chmodSync(first.agentDir, 0o700);
+      }
+    },
+  );
 
   it("refuses a manifest with path traversal entries before mutating agent files", () => {
     const codexHome = temporaryDirectory();

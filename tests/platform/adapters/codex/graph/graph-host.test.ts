@@ -119,15 +119,25 @@ function declaration(name = "codex.graph.single"): GraphDeclarationV3 {
 }
 
 async function eventually<T>(read: () => T | Promise<T>, predicate: (value: T) => boolean, label: string): Promise<T> {
-  for (let attempt = 0; attempt < 200; attempt++) {
-    const value = await read();
-    if (predicate(value)) return value;
-    if (vi.isFakeTimers()) {
+  if (vi.isFakeTimers()) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const value = await read();
+      if (predicate(value)) return value;
       await vi.advanceTimersByTimeAsync(0);
       await new Promise(resolve => setImmediate(resolve));
-    } else await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
   }
-  throw new Error(`Timed out waiting for ${label}`);
+  let last!: T;
+  try {
+    await expect.poll(async () => {
+      last = await read();
+      return predicate(last);
+    }, { timeout: 2000, interval: 5 }).toBe(true);
+  } catch (error) {
+    throw new Error(`Timed out waiting for ${label}`, { cause: error });
+  }
+  return last;
 }
 
 function context(sessionID: string, agent: string, directory: string): CanonicalToolContext {
@@ -619,6 +629,25 @@ describe("Codex graph host integration", () => {
       "timeout resource release",
     );
     finish(delivery, "interrupted");
+    await new Promise(resolve => setImmediate(resolve));
+    const after = await runtime.status();
+    expect(after.decisions.filter(decision => decision.command === "failure")).toEqual([]);
+  });
+
+  it("settles a failure when the owning app-server connection is lost during a worker turn", async () => {
+    const runtime = await fixture();
+    await runtime.declare();
+    const delivery = await runtime.delivered();
+    delivery.rpc.emit("rolebox/connectionClosed", {});
+    const status = await eventually(
+      () => runtime.status(),
+      value => value.decisions.some(decision => decision.command === "failure"),
+      "a durable failure decision after connection loss",
+    );
+    expect(status.decisions.find(decision => decision.command === "failure")?.reason).toContain("connection lost");
+    expect(runtime.sessions.executionState(delivery.threadId)).toMatchObject({
+      kind: "unknown", reason: expect.stringContaining("connection lost"),
+    });
   });
 
   it("records a deadline during pending creation and never prompts the late-created thread", async () => {

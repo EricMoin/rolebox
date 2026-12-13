@@ -69,6 +69,10 @@ describe("Codex parent notifications", () => {
     expect(() => new CodexParentNotifications({ env: { ROLEBOX_CODEX_PARENT_SOCKET: "host.sock" } })).toThrow("absolute socket path");
   });
 
+  // These cases drive the shared fixture's Unix-domain socket at a filesystem
+  // path (`server.listen(<tmp>/s)`). Windows cannot bind a Node server to a
+  // filesystem socket path (it uses named pipes instead), so the UDS transport
+  // fixture — and the production socket path it mirrors — is POSIX-only.
   it.skipIf(process.platform === "win32")("delivers graph completion as tool output to the existing parent host", async () => {
     const f = await fixture();
     expect((await f.channel.inspect("parent")).available).toBe(true);
@@ -115,5 +119,59 @@ describe("Codex parent notifications", () => {
     expect(await f.channel.send(notice)).toBe(false);
     const other = new CodexParentSocketClient(f.socketPath); closers.push(() => other.close());
     expect(await other.request("thread/loaded/list", {})).toMatchObject({ data: ["parent"] });
+  });
+
+  it.skipIf(process.platform === "win32")("rejects an unserializable request without tearing down the shared connection", async () => {
+    const f = await fixture();
+    const client = new CodexParentSocketClient(f.socketPath); closers.push(() => client.close());
+    const cyclic: Record<string, unknown> = {}; cyclic.self = cyclic;
+    await expect(client.request("thread/loaded/list", cyclic)).rejects.toThrow("could not be serialized");
+    expect(await client.request("thread/loaded/list", {})).toMatchObject({ data: ["parent"] });
+    expect(f.calls.filter(call => call.method === "thread/loaded/list")).toHaveLength(1);
+  });
+
+  it("distinguishes closed and unconfigured channels and fails closed on malformed pagination", async () => {
+    const closed = new CodexParentNotifications({ env: { ROLEBOX_CODEX_PARENT_SOCKET: "off" } });
+    closed.close();
+    expect((await closed.inspect("parent")).reason).toContain("closed");
+
+    const unconfigured = new CodexParentNotifications({ codexHome: "/path/to/absent/codex", env: {} });
+    expect((await unconfigured.inspect("parent")).reason).toContain("configured");
+
+    let closedClients = 0;
+    let calls = 0;
+    const malformed = new CodexParentNotifications({
+      env: { ROLEBOX_CODEX_PARENT_SOCKET: "/path/to/host.sock" },
+      rpcFactory: () => ({
+        async request() { calls += 1; return { data: [], nextCursor: 7 }; },
+        close() { closedClients += 1; },
+      }),
+    });
+    const status = await malformed.inspect("parent");
+    expect(status.available).toBe(false);
+    expect(status.reason).toContain("invalid loaded-thread inventory");
+    expect(calls).toBe(1);
+    expect(closedClients).toBe(1);
+    malformed.close();
+  });
+
+  it("bounds loaded thread pagination instead of looping forever", async () => {
+    let calls = 0;
+    let closedClients = 0;
+    const channel = new CodexParentNotifications({
+      env: { ROLEBOX_CODEX_PARENT_SOCKET: "/path/to/host.sock" },
+      rpcFactory: () => ({
+        async request() {
+          calls += 1;
+          return { data: [], nextCursor: `page-${calls}` };
+        },
+        close() { closedClients += 1; },
+      }),
+    });
+    const status = await channel.inspect("parent");
+    expect(status.available).toBe(false);
+    expect(calls).toBe(64);
+    expect(closedClients).toBe(1);
+    channel.close();
   });
 });
