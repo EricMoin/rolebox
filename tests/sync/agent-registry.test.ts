@@ -191,8 +191,14 @@ describe("OpencodeAgentRegistrar", () => {
 
   it("unregister() removes only rolebox-managed files", async () => {
     await registrar.register(makeAgentDefs(1));
-    await registrar.unregister(["test-agent-0"]);
+    const unmanagedPath = join(tempDir, "user-agent.md");
+    writeFileSync(unmanagedPath, "---\nname: User Agent\n---\nUser-owned agent\n", "utf-8");
+
+    await registrar.unregister(["test-agent-0", "user-agent"]);
+
     expect(existsSync(join(tempDir, "test-agent-0.md"))).toBe(false);
+    expect(existsSync(unmanagedPath)).toBe(true);
+    expect(readFileSync(unmanagedPath, "utf-8")).toContain("User-owned agent");
   });
 
   it("sync() adds new agents and reports added IDs", async () => {

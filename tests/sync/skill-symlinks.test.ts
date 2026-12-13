@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { syncSkillSymlinks } from "../../src/sync/skill-symlinks.ts";
@@ -44,6 +44,27 @@ describe("syncSkillSymlinks validation", () => {
     expect(readdirSync(global)).toContain("rolebox--good-skill");
   });
 
+  it("syncs a valid subagent skill under its subagent-prefixed entry name", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const role = makeRole(root, []);
+    role.subagents = [{
+      id: "sub-agent",
+      config: { name: "Sub", description: "", prompt: "" },
+      prompt: "",
+      skills: [makeSkill(root, "sub-skill")],
+      functions: [],
+      references: [],
+      subagents: [],
+      parentId: "role",
+      inheritedFrom: {},
+    }];
+
+    syncSkillSymlinks([role], global);
+
+    expect(readdirSync(global)).toContain("rolebox--sub-agent~sub-skill");
+  });
+
   it("never writes outside the global skills dir for unsafe names or ids", () => {
     const root = tmpDir();
     const global = join(root, "global-skills");
@@ -66,5 +87,69 @@ describe("syncSkillSymlinks validation", () => {
     expect(existsSync(join(root, "escaped"))).toBe(false);
     expect(existsSync(join(global, "..", "sub-escape~ok-sub"))).toBe(false);
     expect(readdirSync(global)).toContain("rolebox--valid");
+  });
+});
+
+describe("syncSkillSymlinks cleanup safety", () => {
+  it("preserves unmanaged files in a conflicting rolebox-prefixed directory", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const skill = makeSkill(root, "guarded");
+    const existing = join(global, "rolebox--guarded");
+    mkdirSync(existing, { recursive: true });
+    writeFileSync(join(existing, "SKILL.md"), "user-managed", "utf-8");
+    writeFileSync(join(existing, "notes.txt"), "keep me", "utf-8");
+
+    syncSkillSymlinks([makeRole(root, [skill])], global);
+
+    expect(readFileSync(join(existing, "notes.txt"), "utf-8")).toBe("keep me");
+    expect(readFileSync(join(existing, "SKILL.md"), "utf-8")).toBe("user-managed");
+    expect(lstatSync(existing).isDirectory()).toBe(true);
+  });
+
+  it("refuses to inject a SKILL.md link into a wrapper directory with unmanaged files", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const singleFile = join(root, "single.md");
+    writeFileSync(singleFile, "# Single", "utf-8");
+    const skill: ResolvedSkill = {
+      name: "single",
+      description: "",
+      scope: SkillScope.Rolebox,
+      filePath: singleFile,
+      references: [],
+    };
+    const existing = join(global, "rolebox--single");
+    mkdirSync(existing, { recursive: true });
+    writeFileSync(join(existing, "notes.txt"), "keep me", "utf-8");
+
+    syncSkillSymlinks([makeRole(root, [skill])], global);
+
+    expect(readFileSync(join(existing, "notes.txt"), "utf-8")).toBe("keep me");
+    expect(existsSync(join(existing, "SKILL.md"))).toBe(false);
+  });
+
+  it("replaces a managed wrapper directory with a directory symlink when safe", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const skill = makeSkill(root, "replaceable");
+    const existing = join(global, "rolebox--replaceable");
+    mkdirSync(existing, { recursive: true });
+    writeFileSync(join(existing, "SKILL.md"), "stale wrapper", "utf-8");
+
+    syncSkillSymlinks([makeRole(root, [skill])], global);
+
+    expect(lstatSync(existing).isSymbolicLink()).toBe(true);
+  });
+
+  it("cleans stale rolebox-prefixed files", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    mkdirSync(global, { recursive: true });
+    writeFileSync(join(global, "rolebox--stale"), "stale", "utf-8");
+
+    syncSkillSymlinks([makeRole(root, [makeSkill(root, "fresh")])], global);
+
+    expect(existsSync(join(global, "rolebox--stale"))).toBe(false);
   });
 });

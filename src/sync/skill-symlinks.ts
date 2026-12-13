@@ -1,6 +1,6 @@
 import path from "node:path";
-import { mkdirSync, rmdirSync, readdirSync, unlinkSync, lstatSync, existsSync, readlinkSync, rmSync } from "node:fs";
-import type { ResolvedRole } from "../types.ts";
+import { mkdirSync, rmdirSync, readdirSync, unlinkSync, lstatSync, existsSync, readlinkSync } from "node:fs";
+import type { ResolvedRole, ResolvedSkill } from "../types.ts";
 import { SkillScope, ROLEBOX_SKILL_PREFIX, SKILL_MD } from "../constants.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import { createDirSymlink, createFileSymlink } from "../utils/symlink.ts";
@@ -8,38 +8,134 @@ import { isValidSkillName } from "../utils/skill-name.ts";
 
 const log = createSubLogger("sync");
 
-function ensureSymlinkTarget(symlinkPath: string, targetPath: string): void {
+function isEnoent(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null | undefined)?.code === "ENOENT";
+}
+
+/**
+ * Remove a rolebox-managed entry without ever deleting an unmanaged directory
+ * tree recursively. A directory is only removed when it is empty or contains
+ * exactly the managed wrapper `SKILL.md`; anything else is refused and left
+ * untouched.
+ */
+function removeManagedEntry(entryPath: string, context: Record<string, unknown>): boolean {
+  let stat;
   try {
-    const stat = lstatSync(symlinkPath);
-    if (stat.isSymbolicLink()) {
-      const existing = readlinkSync(symlinkPath);
-      if (existing === targetPath) return; // already points to correct target, skip
-      unlinkSync(symlinkPath);
-    } else if (stat.isDirectory()) {
-      rmSync(symlinkPath, { recursive: true, force: true });
-    } else {
-      unlinkSync(symlinkPath);
-    }
-  } catch {
-    // ENOENT — clear to proceed
+    stat = lstatSync(entryPath);
+  } catch (error) {
+    if (isEnoent(error)) return true;
+    log.warn("Failed to inspect skill entry", { ...context, path: entryPath, error: formatError(error) });
+    return false;
   }
+  try {
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      unlinkSync(entryPath);
+      return true;
+    }
+    const names = readdirSync(entryPath);
+    const unexpected = names.filter(name => name !== SKILL_MD);
+    if (unexpected.length > 0) {
+      log.warn("Refusing to remove skill directory containing unmanaged files", {
+        ...context,
+        path: entryPath,
+        unexpected,
+      });
+      return false;
+    }
+    if (names.includes(SKILL_MD)) {
+      const inner = path.join(entryPath, SKILL_MD);
+      if (lstatSync(inner).isDirectory()) {
+        log.warn("Refusing to remove nested skill directory", { ...context, path: inner });
+        return false;
+      }
+      unlinkSync(inner);
+    }
+    rmdirSync(entryPath);
+    return true;
+  } catch (error) {
+    if (isEnoent(error)) return true;
+    log.warn("Failed to remove skill entry", { ...context, path: entryPath, error: formatError(error) });
+    return false;
+  }
+}
+
+/**
+ * Prepare a symlink target path. Returns "unchanged" when the path already is
+ * a symlink to `targetPath` (nothing to create), "ready" when the path may be
+ * created, and throws when the existing entry cannot safely be replaced.
+ */
+function ensureSymlinkTarget(symlinkPath: string, targetPath: string): "ready" | "unchanged" {
+  let stat;
+  try {
+    stat = lstatSync(symlinkPath);
+  } catch (error) {
+    if (isEnoent(error)) return "ready";
+    throw error;
+  }
+  if (stat.isSymbolicLink() && readlinkSync(symlinkPath) === targetPath) return "unchanged";
+  if (!removeManagedEntry(symlinkPath, { target: targetPath })) {
+    throw new Error(`Refusing to replace unsafe skill entry: ${symlinkPath}`);
+  }
+  return "ready";
+}
+
+/** Ensure a single-file skill wrapper directory is absent or a managed shell. */
+function prepareWrapperDirectory(entryPath: string): boolean {
+  let stat;
+  try {
+    stat = lstatSync(entryPath);
+  } catch (error) {
+    if (isEnoent(error)) {
+      mkdirSync(entryPath, { recursive: true });
+      return true;
+    }
+    log.warn("Failed to inspect skill entry", { path: entryPath, error: formatError(error) });
+    return false;
+  }
+  if (stat.isDirectory()) {
+    const unexpected = readdirSync(entryPath).filter(name => name !== SKILL_MD);
+    if (unexpected.length > 0) {
+      log.warn("Refusing to write into skill directory containing unmanaged files", {
+        path: entryPath,
+        unexpected,
+      });
+      return false;
+    }
+    return true;
+  }
+  if (!removeManagedEntry(entryPath, { path: entryPath })) return false;
+  mkdirSync(entryPath, { recursive: true });
+  return true;
 }
 
 function createSkillEntry(entryPath: string, filePath: string): void {
   const isDirectorySkill = path.basename(filePath).toLowerCase() === SKILL_MD.toLowerCase();
   try {
     if (isDirectorySkill) {
-      ensureSymlinkTarget(entryPath, path.dirname(filePath));
-      createDirSymlink(path.dirname(filePath), entryPath);
+      if (ensureSymlinkTarget(entryPath, path.dirname(filePath)) === "ready") {
+        createDirSymlink(path.dirname(filePath), entryPath);
+      }
     } else {
-      mkdirSync(entryPath, { recursive: true });
+      if (!prepareWrapperDirectory(entryPath)) return;
       const innerPath = path.join(entryPath, SKILL_MD);
-      ensureSymlinkTarget(innerPath, filePath);
-      createFileSymlink(filePath, innerPath);
+      if (ensureSymlinkTarget(innerPath, filePath) === "ready") {
+        createFileSymlink(filePath, innerPath);
+      }
     }
   } catch (err) {
     log.warn("Failed to create skill symlink", { entryPath, filePath, error: formatError(err) });
   }
+}
+
+/** Validate a rolebox-scoped skill and return its existing file path. */
+function eligibleSkillFile(skill: ResolvedSkill): string | undefined {
+  if (skill.scope !== SkillScope.Rolebox) return undefined;
+  if (!isValidSkillName(skill.name)) {
+    log.warn("Skipping skill symlink with invalid name", { name: skill.name });
+    return undefined;
+  }
+  if (!existsSync(skill.filePath)) return undefined;
+  return skill.filePath;
 }
 
 /**
@@ -51,40 +147,33 @@ function createSkillEntry(entryPath: string, filePath: string): void {
  * - Single-file skills (.md): create a wrapper directory with SKILL.md symlink inside
  */
 export function syncSkillSymlinks(resolvedRoles: ResolvedRole[], globalSkillsDir: string): void {
-  const entries: { entryName: string; filePath: string }[] = [];
+  const entries = new Map<string, string>();
+  const root = path.resolve(globalSkillsDir);
   for (const role of resolvedRoles) {
     for (const skill of role.skills) {
-      if (skill.scope !== SkillScope.Rolebox) continue;
-      if (!isValidSkillName(skill.name)) {
-        log.warn("Skipping skill symlink with invalid name", { name: skill.name });
-        continue;
+      const filePath = eligibleSkillFile(skill);
+      if (filePath !== undefined) {
+        entries.set(`${ROLEBOX_SKILL_PREFIX}${skill.name}`, filePath);
       }
-      if (!existsSync(skill.filePath)) continue;
-      entries.push({ entryName: `${ROLEBOX_SKILL_PREFIX}${skill.name}`, filePath: skill.filePath });
     }
     for (const sub of role.subagents) {
       for (const skill of sub.skills) {
-        if (skill.scope !== SkillScope.Rolebox) continue;
-        if (!isValidSkillName(skill.name)) {
-          log.warn("Skipping skill symlink with invalid name", { name: skill.name });
-          continue;
-        }
-        if (!existsSync(skill.filePath)) continue;
+        const filePath = eligibleSkillFile(skill);
+        if (filePath === undefined) continue;
         const entryName = `${ROLEBOX_SKILL_PREFIX}${sub.id}~${skill.name}`;
-        const root = path.resolve(globalSkillsDir);
         const resolvedEntry = path.resolve(globalSkillsDir, entryName);
         if (path.dirname(resolvedEntry) !== root) {
           log.warn("Skipping skill symlink with unsafe subagent id", { subagentId: sub.id });
           continue;
         }
-        entries.push({ entryName, filePath: skill.filePath });
+        entries.set(entryName, filePath);
       }
     }
   }
 
   // Don't materialize a global skills/ directory when there is nothing to sync
   // and none exists yet — that empty folder is the "mystery" folder users see.
-  if (entries.length === 0 && !existsSync(globalSkillsDir)) return;
+  if (entries.size === 0 && !existsSync(globalSkillsDir)) return;
 
   try {
     mkdirSync(globalSkillsDir, { recursive: true });
@@ -97,27 +186,13 @@ export function syncSkillSymlinks(resolvedRoles: ResolvedRole[], globalSkillsDir
     const existing = readdirSync(globalSkillsDir);
     for (const entry of existing) {
       if (!entry.startsWith(ROLEBOX_SKILL_PREFIX)) continue;
-      const entryPath = path.join(globalSkillsDir, entry);
-      try {
-        const stat = lstatSync(entryPath);
-        if (stat.isSymbolicLink()) {
-          unlinkSync(entryPath);
-        } else if (stat.isDirectory()) {
-          const inner = path.join(entryPath, SKILL_MD);
-          try { unlinkSync(inner); } catch (err) { log.debug("Cleanup failed", { path: inner, error: formatError(err) }); }
-          try { rmdirSync(entryPath); } catch (err) { log.debug("Cleanup failed", { path: entryPath, error: formatError(err) }); }
-        }
-      } catch (err) {
-        log.debug("Failed to check entry", { path: entryPath, error: formatError(err) });
-        continue;
-      }
+      removeManagedEntry(path.join(globalSkillsDir, entry), { entry });
     }
   } catch (err) {
     log.warn("Failed to read skills directory", { dir: globalSkillsDir, error: formatError(err) });
   }
 
-  const root = path.resolve(globalSkillsDir);
-  for (const { entryName, filePath } of entries) {
+  for (const [entryName, filePath] of entries) {
     const entryPath = path.resolve(globalSkillsDir, entryName);
     if (path.dirname(entryPath) !== root) {
       log.warn("Skipping skill symlink outside the global skills directory", { entryName });
