@@ -1,20 +1,80 @@
+/**
+ * Shared memory-context renderer used by the system-transform hook, prompt
+ * assembly, and host adapters.
+ *
+ * The structured section API (`buildMemoryContextSections` /
+ * `joinMemoryContextSections`) is the long-term public seam on this
+ * platform-neutral memory module for adapters that remap workflow tool names.
+ * The workflow block and the automatic memory summaries stay separate so
+ * stored memory rows (user data) are never rewritten by their host adapter.
+ * `buildMemoryContext` remains the canonical joined rendering.
+ *
+ * @module
+ */
+
 import { logEvent, withLogScope } from "../log/index.ts";
 import { renderInjectBlock } from "../prompt/blocks.ts";
 import { WORKER_TOOL_DISCOVERY_GUIDANCE } from "../prompt/worker-tool-discovery.ts";
-import type { MemoryStore } from "./store.ts";
+import type { MemorySummaryStore } from "./store.ts";
 import type { MemoryConfig } from "./types.ts";
+import { MEMORY_TOOL_NAMES } from "./tool-policy.ts";
 
+/** Options shared by {@link buildMemoryContext} and {@link buildMemoryContextSections}. */
 export interface MemoryContextOptions {
   roleId: string;
   config?: MemoryConfig;
   tools: readonly string[];
-  store?: Pick<MemoryStore, "list">;
+  store?: MemorySummaryStore;
   presentation?: "native" | "discover" | "code";
   overview?: string;
   discoveryTool?: string;
 }
 
-const MEMORY_TOOLS = ["memory_recall", "memory_read", "memory_list", "memory_write", "memory_update"] as const;
+/**
+ * Structured memory-context output: the workflow block and the optional
+ * automatic summary block are kept separate so host adapters can rewrite
+ * workflow tool names without touching stored memory rows.
+ *
+ * Long-term public contract of this module (not a DSH-only seam): any harness
+ * adapter that aliases tool names may consume it, but must join the sections
+ * through {@link joinMemoryContextSections} so the joined output stays
+ * byte-equivalent to {@link buildMemoryContext}.
+ */
+export interface MemoryContextSections {
+  /** Rendered "Memory workflow" block; empty when no memory tool is authorized. */
+  workflow: string;
+  /** Rendered "Available memory" block; absent when no summary is shown. */
+  summaries?: string;
+}
+
+/**
+ * Join structured sections into the canonical rendered context string.
+ *
+ * The workflow block comes first; a present, non-empty `summaries` block
+ * follows after one blank line. This is the single composition rule behind
+ * {@link buildMemoryContext}; callers that rewrite a section must rejoin
+ * through this function.
+ */
+export function joinMemoryContextSections(sections: MemoryContextSections): string {
+  return sections.summaries ? `${sections.workflow}\n\n${sections.summaries}` : sections.workflow;
+}
+
+/**
+ * Whether automatic memory summaries should be queried/injected for this
+ * config and authorized tool set. Shared with hook callers so they can skip
+ * opening a store when no summary will be injected.
+ */
+export function wantsMemorySummaries(
+  config: MemoryConfig | undefined,
+  tools: Iterable<string>,
+): boolean {
+  const limit = config?.max_inject ?? 10;
+  if (config?.inject === false || !(limit > 0)) return false;
+  for (const tool of tools) {
+    if (tool === "memory_recall" || tool === "memory_read" || tool === "memory_list") return true;
+  }
+  return false;
+}
 
 /** Which memory capabilities the current tool set grants. */
 interface MemoryCapabilities {
@@ -65,7 +125,7 @@ function readGuidance(caps: MemoryCapabilities): string[] {
   return instructions;
 }
 
-function writeGuidance(caps: MemoryCapabilities, roleId: string): string[] {
+function writeGuidance(caps: MemoryCapabilities): string[] {
   if (!caps.write && !caps.update) return [];
   const instructions = [
     "Persist only verified, reusable decisions, preferences, facts, or lessons. Do not save transient progress, raw transcripts, credentials, or secrets.",
@@ -111,11 +171,10 @@ function consolidationGuidance(caps: MemoryCapabilities, tools: ReadonlySet<stri
 
 function summaryGuidance(
   options: MemoryContextOptions,
-  caps: MemoryCapabilities,
 ): string | undefined {
   const config = options.config ?? {};
   const limit = config.max_inject ?? 10;
-  if (!caps.canRead || !options.store || config.inject === false || limit <= 0) return undefined;
+  if (!options.store || !wantsMemorySummaries(config, options.tools)) return undefined;
   try {
     const memories = options.store.list({
       roleId: options.roleId,
@@ -138,19 +197,32 @@ function summaryGuidance(
   }
 }
 
-export function buildMemoryContext(options: MemoryContextOptions): string {
+/**
+ * Build the structured memory-context sections for `options`.
+ *
+ * Returns `{ workflow: "" }` when no memory capability is authorized, and
+ * omits `summaries` when no automatic summary block is rendered.
+ * `buildMemoryContext(options)` is exactly
+ * `joinMemoryContextSections(buildMemoryContextSections(options))`.
+ */
+export function buildMemoryContextSections(options: MemoryContextOptions): MemoryContextSections {
   const tools = new Set(options.tools);
-  if (!MEMORY_TOOLS.some((tool) => tools.has(tool))) return "";
+  if (!MEMORY_TOOL_NAMES.some((tool) => tools.has(tool))) return { workflow: "" };
 
   const caps = capabilitiesOf(tools);
   const instructions: string[] = [];
   const presentation = presentationGuidance(options);
   if (presentation !== undefined) instructions.push(presentation);
-  instructions.push(...readGuidance(caps), ...writeGuidance(caps, options.roleId), scopeGuidance(caps, options.roleId));
+  instructions.push(...readGuidance(caps), ...writeGuidance(caps), scopeGuidance(caps, options.roleId));
   const consolidation = consolidationGuidance(caps, tools);
   if (consolidation !== undefined) instructions.push(consolidation);
 
-  const guidance = renderInjectBlock({ title: "Memory workflow", instruction: options.overview ?? instructions });
-  const summaries = summaryGuidance(options, caps);
-  return summaries ? `${guidance}\n\n${summaries}` : guidance;
+  const workflow = renderInjectBlock({ title: "Memory workflow", instruction: options.overview ?? instructions });
+  const summaries = summaryGuidance(options);
+  return summaries ? { workflow, summaries } : { workflow };
+}
+
+/** Render the canonical joined memory-context string (empty without memory tools). */
+export function buildMemoryContext(options: MemoryContextOptions): string {
+  return joinMemoryContextSections(buildMemoryContextSections(options));
 }

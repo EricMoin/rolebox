@@ -42,7 +42,27 @@ interface NodeSqliteDatabase {
   close(): unknown;
 }
 
-/** Opens a private connection; the parent directory must already exist. */
+interface NodeSqliteModule {
+  DatabaseSync: new (
+    path: string,
+    options?: { readOnly?: boolean },
+  ) => NodeSqliteDatabase;
+}
+
+let nodeSqlite: NodeSqliteModule | undefined;
+
+function loadNodeSqlite(): NodeSqliteModule {
+  nodeSqlite ??= createRequire(import.meta.url)("node:sqlite") as NodeSqliteModule;
+  return nodeSqlite;
+}
+
+/** Maximum prepared statements retained per connection before oldest-first eviction. */
+const MAX_PREPARED_STATEMENTS = 256;
+
+/**
+ * Async compatibility wrapper over {@link createDatabaseSync} for callers that
+ * await connection setup; opening itself is synchronous.
+ */
 export async function createDatabase(
   path: string,
   options: DatabaseOpenOptions = {},
@@ -55,12 +75,7 @@ export function createDatabaseSync(
   path: string,
   options: DatabaseOpenOptions = {},
 ): DatabaseDriver {
-  const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-    DatabaseSync: new (
-      path: string,
-      options?: { readOnly?: boolean },
-    ) => NodeSqliteDatabase;
-  };
+  const { DatabaseSync } = loadNodeSqlite();
   const db =
     options.readonly === true
       ? new DatabaseSync(path, { readOnly: true })
@@ -70,6 +85,12 @@ export function createDatabaseSync(
     let prepared = statements.get(sql);
     if (prepared === undefined) {
       prepared = db.prepare(sql);
+      // Bound the cache for long-lived connections that generate dynamic SQL
+      // (for example varying IN-list placeholder counts).
+      if (statements.size >= MAX_PREPARED_STATEMENTS) {
+        const oldest = statements.keys().next().value;
+        if (oldest !== undefined) statements.delete(oldest);
+      }
       statements.set(sql, prepared);
     }
     return prepared;
@@ -94,14 +115,29 @@ export function createDatabaseSync(
     transaction<R>(fn: () => R, mode?: "immediate"): () => R {
       return () => {
         db.exec(mode === "immediate" ? "BEGIN IMMEDIATE" : "BEGIN");
+        let result: R;
         try {
-          const result = fn();
-          db.exec("COMMIT");
-          return result;
-        } catch (e) {
-          db.exec("ROLLBACK");
-          throw e;
+          result = fn();
+        } catch (error) {
+          // A failing ROLLBACK must not mask the original failure that caused it.
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Preserve the original error below.
+          }
+          throw error;
         }
+        try {
+          db.exec("COMMIT");
+        } catch (error) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Preserve the commit failure below.
+          }
+          throw error;
+        }
+        return result;
       };
     },
     close(): void {

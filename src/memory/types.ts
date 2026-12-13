@@ -7,6 +7,12 @@ export const MEMORY_SCOPES = ["workspace", "workspace_role", "role"] as const;
 export const MEMORY_SCOPE_FILTERS = [...MEMORY_SCOPES, "both"] as const;
 export type MemoryScope = typeof MEMORY_SCOPES[number];
 
+export const MEMORY_CATEGORIES = ["decision", "preference", "fact", "lesson", "note"] as const;
+export type MemoryCategory = typeof MEMORY_CATEGORIES[number];
+
+export const MEMORY_RELEVANCE_LEVELS = ["high", "medium", "low"] as const;
+export type MemoryRelevance = typeof MEMORY_RELEVANCE_LEVELS[number];
+
 /**
  * Memory configuration in role.yaml.
  * Controls how memories are injected into the system prompt.
@@ -17,7 +23,7 @@ export interface MemoryConfig {
   /** Max memory summaries to inject into system prompt, from 0 to 100 (default: 10) */
   max_inject?: number;
   /** Minimum relevance level to inject: "high" | "medium" | "low" (default: "medium") */
-  min_relevance?: "high" | "medium" | "low";
+  min_relevance?: MemoryRelevance;
   /** Limit injected summaries to a scope. "both" includes all visible scopes. */
   scope?: MemoryScope | "both";
   /** Keep and inject a session-focus memory entry across dsh compaction (DSH only; default: true) */

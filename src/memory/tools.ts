@@ -1,10 +1,29 @@
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import { MemoryStore } from "./store.ts";
-import { MEMORY_SCOPES, MEMORY_SCOPE_FILTERS, type MemoryEntry } from "./types.ts";
+import {
+  MEMORY_CATEGORIES,
+  MEMORY_RELEVANCE_LEVELS,
+  MEMORY_SCOPES,
+  MEMORY_SCOPE_FILTERS,
+  type MemoryEntry,
+} from "./types.ts";
 
 function sourceSessions(sessions: string[] | undefined, currentSession: string): string[] {
   return [...new Set([...(sessions ?? []), currentSession].filter(Boolean))];
+}
+
+/** Open a per-call store and always close it when the operation settles. */
+async function withMemoryStore<T>(
+  directory: string,
+  operation: (store: MemoryStore) => T,
+): Promise<T> {
+  const store = await MemoryStore.create(directory);
+  try {
+    return operation(store);
+  } finally {
+    store.close();
+  }
 }
 
 // ── memory_write ─────────────────────────────────────────────────────────
@@ -24,7 +43,7 @@ export function createMemoryWriteTool() {
         .describe("Short title for this memory"),
       content: z.string().min(1).describe("Memory content in Markdown"),
       category: z
-        .enum(["decision", "preference", "fact", "lesson", "note"])
+        .enum(MEMORY_CATEGORIES)
         .optional()
         .default("note"),
       scope: z
@@ -37,7 +56,7 @@ export function createMemoryWriteTool() {
         .optional()
         .describe("Tags for categorization"),
       relevance: z
-        .enum(["high", "medium", "low"])
+        .enum(MEMORY_RELEVANCE_LEVELS)
         .optional()
         .default("medium"),
       source_sessions: z.array(z.string().min(1)).optional()
@@ -45,27 +64,24 @@ export function createMemoryWriteTool() {
     },
     async execute(input, context) {
       const scope = input.scope ?? "workspace_role";
-      if (scope !== "workspace" && !context.agent) {
+      const roleId = context.agent;
+      if (scope !== "workspace" && !roleId) {
         return "Cannot write role-scoped memory without an active role. Select a role or use scope=workspace for shared knowledge.";
       }
-      const store = await MemoryStore.create(context.directory);
-      try {
+      return withMemoryStore(context.directory, (store) => {
         const id = store.write({
           title: input.title,
           content: input.content,
           category: input.category,
           scope,
-          role_id:
-            scope === "workspace" ? "shared" : context.agent!,
+          role_id: scope === "workspace" ? "shared" : roleId,
           tags: input.tags ?? [],
           relevance: input.relevance,
           session_id: context.sessionID,
           source_sessions: sourceSessions(input.source_sessions, context.sessionID),
         });
         return `Memory written. ID: ${id}`;
-      } finally {
-        store.close();
-      }
+      });
     },
   });
 }
@@ -99,8 +115,7 @@ export function createMemoryRecallTool() {
         .describe("Max results"),
     },
     async execute(input, context) {
-      const store = await MemoryStore.create(context.directory);
-      try {
+      return withMemoryStore(context.directory, (store) => {
         const results = store.search({
           query: input.query,
           roleId: context.agent ?? "",
@@ -122,9 +137,7 @@ export function createMemoryRecallTool() {
               `ID: ${r.id}\nTitle: ${r.title}\nScope: ${r.scope} | Category: ${r.category} | Relevance: ${r.relevance}\n${r.content.slice(0, 200)}${r.content.length > 200 ? "...\nFor full content use format=json, or memory_read with this ID when available and authorized." : ""}`,
           )
           .join("\n---\n");
-      } finally {
-        store.close();
-      }
+      });
     },
   });
 }
@@ -140,16 +153,13 @@ export function createMemoryReadTool() {
       format: z.enum(["markdown", "json"]).optional().describe("Output format; defaults to markdown"),
     },
     async execute(input, context) {
-      const store = await MemoryStore.create(context.directory);
-      try {
+      return withMemoryStore(context.directory, (store) => {
         const entry = store.read(input.id, context.agent ?? "");
         if (!entry) return input.format === "json" ? "null" : `Memory ID ${input.id} not found.`;
         store.touch(entry.id, context.agent ?? "");
         if (input.format === "json") return JSON.stringify(entry, null, 2);
         return `ID: ${entry.id}\nTitle: ${entry.title}\nScope: ${entry.scope} | Category: ${entry.category} | Relevance: ${entry.relevance}\nSource sessions: ${entry.source_sessions.join(", ")}\n\n${entry.content}`;
-      } finally {
-        store.close();
-      }
+      });
     },
   });
 }
@@ -177,8 +187,7 @@ export function createMemoryListTool() {
         .default("recent"),
     },
     async execute(input, context) {
-      const store = await MemoryStore.create(context.directory);
-      try {
+      return withMemoryStore(context.directory, (store) => {
         const summaries = store.list({
           roleId: context.agent ?? "",
           scope: input.scope,
@@ -197,9 +206,7 @@ export function createMemoryListTool() {
               `- ${s.title} [${s.category}] (${s.relevance}) — ${s.updated_at} | ID: ${s.id} | Scope: ${s.scope} | Source sessions: ${s.source_sessions.join(", ")}`,
           )
           .join("\n");
-      } finally {
-        store.close();
-      }
+      });
     },
   });
 }
@@ -218,18 +225,17 @@ export function createMemoryUpdateTool() {
       title: z.string().min(1).max(200).optional(),
       content: z.string().min(1).optional(),
       category: z
-        .enum(["decision", "preference", "fact", "lesson", "note"])
+        .enum(MEMORY_CATEGORIES)
         .optional(),
       tags: z.array(z.string()).optional(),
       relevance: z
-        .enum(["high", "medium", "low"])
+        .enum(MEMORY_RELEVANCE_LEVELS)
         .optional(),
       source_sessions: z.array(z.string().min(1)).optional()
         .describe("Additional supporting sessions; merged with existing sources and the current session"),
     },
     async execute(input, context) {
-      const store = await MemoryStore.create(context.directory);
-      try {
+      return withMemoryStore(context.directory, (store) => {
         const updates: Partial<MemoryEntry> = {
           source_sessions: sourceSessions(input.source_sessions, context.sessionID),
         };
@@ -242,9 +248,7 @@ export function createMemoryUpdateTool() {
           return `Memory ID ${input.id} not found — nothing updated`;
         }
         return `Memory ${input.id} updated.`;
-      } finally {
-        store.close();
-      }
+      });
     },
   });
 }

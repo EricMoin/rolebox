@@ -1,10 +1,11 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { MemoryStore } from "../../src/memory/store.ts";
-import { createDatabaseSync } from "../../src/memory/db-driver.ts";
+import { createDatabaseSync, type DatabaseDriver } from "../../src/memory/db-driver.ts";
+import { MemoryStoreError } from "../../src/memory/errors.ts";
+import { searchMemories } from "../../src/memory/search.ts";
 import { memoryDbPath, roleMemoryDbPath } from "../../src/utils/state-paths.ts";
 import type { MemoryEntry } from "../../src/types.ts";
 
@@ -171,44 +172,39 @@ describe("MemoryStore", () => {
     expect(entry!.session_id).toBe("test-session");
     expect(entry!.source_sessions).toEqual([]);
 
-    // Auto-generated timestamps
-    expect(entry!.created_at).toBeDefined();
-    expect(entry!.updated_at).toBeDefined();
-    expect(() => new Date(entry!.created_at)).not.toThrow();
-    expect(() => new Date(entry!.updated_at)).not.toThrow();
+    // Auto-generated timestamps are valid ISO-8601 strings
+    expect(Number.isFinite(Date.parse(entry!.created_at))).toBe(true);
+    expect(Number.isFinite(Date.parse(entry!.updated_at))).toBe(true);
+    expect(new Date(entry!.created_at).toISOString()).toBe(entry!.created_at);
+    expect(new Date(entry!.updated_at).toISOString()).toBe(entry!.updated_at);
     expect(entry!.accessed_at).toBeNull();
     expect(entry!.access_count).toBe(0);
   });
 
   // ── update modifies entry fields ──────────────────────────────────────
 
-  it("update modifies entry fields and changes updated_at", () => {
-    const id = store.write(makeEntry({ title: "Original title", content: "Original content" }));
+  it("update modifies entry fields and advances updated_at", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      const id = store.write(makeEntry({ title: "Original title", content: "Original content" }));
+      const before = store.read(id)!;
 
-    const before = store.read(id)!;
-    const createdBefore = before.created_at;
-    const updatedBefore = before.updated_at;
+      vi.setSystemTime(new Date("2026-01-01T00:00:05.000Z"));
+      expect(store.update(id, { title: "Updated title", content: "Updated content" })).toBe(true);
 
-    // Small delay so updated_at is distinguishable
-    store.update(id, { title: "Updated title", content: "Updated content" });
-
-    const after = store.read(id)!;
-
-    expect(after.title).toBe("Updated title");
-    expect(after.content).toBe("Updated content");
-
-    // created_at must not change
-    expect(after.created_at).toBe(createdBefore);
-
-    // updated_at must advance
-    expect(new Date(after.updated_at).getTime()).toBeGreaterThanOrEqual(
-      new Date(updatedBefore).getTime(),
-    );
-
-    // Other fields must remain intact
-    expect(after.scope).toBe("role");
-    expect(after.role_id).toBe("test-role");
-    expect(after.category).toBe("note");
+      const after = store.read(id)!;
+      expect(after.title).toBe("Updated title");
+      expect(after.content).toBe("Updated content");
+      expect(after.created_at).toBe("2026-01-01T00:00:00.000Z");
+      expect(after.updated_at).toBe("2026-01-01T00:00:05.000Z");
+      expect(Date.parse(after.updated_at)).toBeGreaterThan(Date.parse(before.updated_at));
+      expect(after.scope).toBe("role");
+      expect(after.role_id).toBe("test-role");
+      expect(after.category).toBe("note");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // ── delete removes entry ──────────────────────────────────────────────
@@ -274,13 +270,20 @@ describe("MemoryStore", () => {
 
   // ── list sort by recent ────────────────────────────────────────────────
 
-  it("list sort by recent returns entries in descending updated_at order", async () => {
-    // Write three entries with small delays to ensure distinct timestamps
-    store.write(makeEntry({ title: "First" }));
-    await sleep(2);
-    store.write(makeEntry({ title: "Second" }));
-    await sleep(2);
-    store.write(makeEntry({ title: "Third" }));
+  it("list sort by recent returns entries in descending updated_at order", () => {
+    vi.useFakeTimers();
+    try {
+      for (const [title, iso] of [
+        ["First", "2026-01-01T00:00:00.000Z"],
+        ["Second", "2026-01-01T00:00:01.000Z"],
+        ["Third", "2026-01-01T00:00:02.000Z"],
+      ] as const) {
+        vi.setSystemTime(new Date(iso));
+        store.write(makeEntry({ title }));
+      }
+    } finally {
+      vi.useRealTimers();
+    }
 
     const results = store.list();
 
@@ -337,7 +340,8 @@ describe("MemoryStore", () => {
     const afterFirst = store.read(id)!;
     expect(afterFirst.access_count).toBe(1);
     expect(afterFirst.accessed_at).not.toBeNull();
-    expect(() => new Date(afterFirst.accessed_at!)).not.toThrow();
+    expect(Number.isFinite(Date.parse(afterFirst.accessed_at!))).toBe(true);
+    expect(new Date(afterFirst.accessed_at!).toISOString()).toBe(afterFirst.accessed_at);
 
     // Touch again
     store.touch(id);
@@ -375,12 +379,10 @@ describe("MemoryStore", () => {
 
   // ── duplicate write generates distinct IDs ────────────────────────────
 
-  it("duplicate write generates distinct IDs", async () => {
+  it("duplicate write generates distinct IDs", () => {
     const entry = makeEntry({ title: "Duplicate test" });
 
     const id1 = store.write(entry);
-    // Small delay so Date.now() produces a different hash seed
-    await sleep(1);
     const id2 = store.write(entry);
 
     expect(id1).not.toBe(id2);
@@ -400,20 +402,13 @@ describe("MemoryStore", () => {
     expect(store.read("nonexistent-id-12345")).toBeNull();
   });
 
-  // ── update of non-existent ID does not throw ──────────────────────────
+  // ── update/delete of non-existent IDs are no-ops ──────────────────────
 
-  it("update of non-existent ID does not throw", () => {
-    expect(() => {
-      store.update("nonexistent-id-12345", { title: "Nope" });
-    }).not.toThrow();
-  });
-
-  // ── delete of non-existent ID does not throw ──────────────────────────
-
-  it("delete of non-existent ID does not throw", () => {
-    expect(() => {
-      store.delete("nonexistent-id-12345");
-    }).not.toThrow();
+  it("update and delete of non-existent IDs are no-ops", () => {
+    expect(store.update("nonexistent-id-12345", { title: "Nope" })).toBe(false);
+    expect(() => store.delete("nonexistent-id-12345")).not.toThrow();
+    expect(store.read("nonexistent-id-12345")).toBeNull();
+    expect(store.list()).toEqual([]);
   });
 
   // ─── additional: list default sort (recent) does not crash on empty store ─
@@ -436,18 +431,24 @@ describe("MemoryStore", () => {
 
   // ─── additional: list with sort=accessed ────────────────────────────────
 
-  it("list with sort=accessed returns entries ordered by accessed_at", async () => {
-    const id1 = store.write(makeEntry({ title: "First" }));
-    await sleep(2);
-    const id2 = store.write(makeEntry({ title: "Second" }));
-    await sleep(2);
-    const id3 = store.write(makeEntry({ title: "Third" }));
-    await sleep(2);
-
-    // Touch some entries in a specific order with delays
-    store.touch(id3);
-    await sleep(2);
-    store.touch(id1);
+  it("list with sort=accessed returns entries ordered by accessed_at", () => {
+    vi.useFakeTimers();
+    let id1: string;
+    let id3: string;
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+      id1 = store.write(makeEntry({ title: "First" }));
+      vi.setSystemTime(new Date("2026-01-01T00:00:01.000Z"));
+      store.write(makeEntry({ title: "Second" }));
+      vi.setSystemTime(new Date("2026-01-01T00:00:02.000Z"));
+      id3 = store.write(makeEntry({ title: "Third" }));
+      vi.setSystemTime(new Date("2026-01-01T00:00:03.000Z"));
+      store.touch(id3);
+      vi.setSystemTime(new Date("2026-01-01T00:00:04.000Z"));
+      store.touch(id1);
+    } finally {
+      vi.useRealTimers();
+    }
 
     const results = store.list({ sort: "accessed" });
     expect(results.length).toBe(3);
@@ -473,4 +474,209 @@ describe("MemoryStore", () => {
     expect(entry.tags).toEqual(["updated", "tags"]);
     expect(entry.source_sessions).toEqual(["ses-1", "ses-2"]);
   });
+});
+
+// ── Failure semantics and read-only checkouts ────────────────────────────────
+
+describe("MemoryStore failure semantics", () => {
+  it("throws structured closed errors from read/list/search/stats instead of empty results", async () => {
+    const dir = makeTempDir();
+    const store = await MemoryStore.create(dir);
+    try {
+      store.close();
+      const operations: Array<() => unknown> = [
+        () => store.read("missing"),
+        () => store.list(),
+        () => store.search({ query: "missing" }),
+        () => store.stats(),
+        () => store.touch("missing"),
+        () => store.update("missing", { title: "changed" }),
+        () => store.delete("missing"),
+      ];
+      for (const operation of operations) {
+        let caught: unknown;
+        try {
+          operation();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(MemoryStoreError);
+        expect((caught as MemoryStoreError).code).toBe("closed");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps independent store connections isolated and close idempotent", async () => {
+    const dir = makeTempDir();
+    const first = MemoryStore.open(dir);
+    const second = MemoryStore.open(dir);
+    try {
+      const id = first.write(makeEntry({ scope: "workspace", role_id: "shared", title: "Shared record" }));
+      expect(second.read(id, "")?.title).toBe("Shared record");
+      first.write(makeEntry({ scope: "workspace", role_id: "shared", title: "Second record" }));
+      expect(second.list({ roleId: "" })).toHaveLength(2);
+
+      first.close();
+      expect(() => first.close()).not.toThrow();
+      let caught: unknown;
+      try {
+        first.list();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(MemoryStoreError);
+      expect((caught as MemoryStoreError).code).toBe("closed");
+
+      expect(second.list({ roleId: "" })).toHaveLength(2);
+      second.close();
+      expect(() => second.close()).not.toThrow();
+    } finally {
+      first.close();
+      second.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid list and search arguments instead of swallowing query failures", async () => {
+    const dir = makeTempDir();
+    const store = await MemoryStore.create(dir);
+    try {
+      for (const operation of [
+        () => store.list({ minRelevance: "urgent" }),
+        () => store.list({ limit: -1 }),
+        () => store.list({ offset: -1 }),
+        () => store.search({ query: "term", limit: -1 }),
+      ]) {
+        let caught: unknown;
+        try {
+          operation();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(MemoryStoreError);
+        expect((caught as MemoryStoreError).code).toBe("invalid-argument");
+      }
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates list arguments before touching a closed connection", async () => {
+    const dir = makeTempDir();
+    const store = MemoryStore.open(dir);
+    try {
+      store.close();
+      let invalidArg: unknown;
+      try {
+        // @ts-expect-error — invalid sort value must still be rejected at runtime.
+        store.list({ sort: "unknown" });
+      } catch (error) {
+        invalidArg = error;
+      }
+      expect(invalidArg).toBeInstanceOf(MemoryStoreError);
+      expect((invalidArg as MemoryStoreError).code).toBe("invalid-argument");
+
+      let closed: unknown;
+      try {
+        store.list({ sort: "recent" });
+      } catch (error) {
+        closed = error;
+      }
+      expect(closed).toBeInstanceOf(MemoryStoreError);
+      expect((closed as MemoryStoreError).code).toBe("closed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wraps non-syntax search failures as query-failed instead of returning no matches", () => {
+    const failingDriver: DatabaseDriver = {
+      exec() {},
+      run() {},
+      query() {
+        return {
+          get() {
+            return undefined;
+          },
+          all() {
+            throw new Error("disk I/O error");
+          },
+          run() {},
+        };
+      },
+      transaction(fn) {
+        return fn;
+      },
+      close() {},
+    };
+    let caught: unknown;
+    try {
+      searchMemories(
+        failingDriver,
+        [{ schema: "project", scopes: "('workspace','workspace_role')" }],
+        { query: "term" },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(MemoryStoreError);
+    expect((caught as MemoryStoreError).code).toBe("query-failed");
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "reads from a read-only checkout without attempting schema or WAL writes",
+    async () => {
+      const dir = makeTempDir();
+      const dbPath = memoryDbPath(dir);
+      const dbDir = dirname(dbPath);
+      let changedFile = false;
+      let changedDir = false;
+      try {
+        const writer = await MemoryStore.create(dir);
+        let id: string;
+        try {
+          id = writer.write(makeEntry({
+            scope: "workspace",
+            role_id: "shared",
+            title: "Readonly contract",
+            content: "Preserve on read",
+          }));
+        } finally {
+          writer.close();
+        }
+
+        chmodSync(dbPath, 0o444);
+        changedFile = true;
+        chmodSync(dbDir, 0o555);
+        changedDir = true;
+
+        const reader = MemoryStore.open(dir);
+        try {
+          expect(reader.list({ roleId: "" }).map(row => row.id)).toContain(id);
+          expect(reader.read(id, "")?.content).toBe("Preserve on read");
+          expect(reader.search({ query: "Readonly", roleId: "" }).map(row => row.id)).toContain(id);
+          reader.touch(id, "");
+          expect(reader.read(id, "")?.access_count).toBe(0);
+
+          let caught: unknown;
+          try {
+            reader.write(makeEntry({ scope: "workspace", role_id: "shared", title: "Nope" }));
+          } catch (error) {
+            caught = error;
+          }
+          expect(caught).toBeInstanceOf(MemoryStoreError);
+          expect((caught as MemoryStoreError).code).toBe("readonly");
+        } finally {
+          reader.close();
+        }
+      } finally {
+        if (changedDir) chmodSync(dbDir, 0o700);
+        if (changedFile) chmodSync(dbPath, 0o644);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

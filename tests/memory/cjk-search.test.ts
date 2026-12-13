@@ -192,6 +192,7 @@ describe("CJK memory search", () => {
     const [found] = store.search({ query: "记忆" });
     expect(found).toBeDefined();
     expect("search_text" in (found ?? {})).toBe(false);
+    expect("search_rank" in (found ?? {})).toBe(false);
     expect(JSON.stringify(found)).not.toContain("search_text");
   });
 

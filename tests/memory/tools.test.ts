@@ -1,11 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { MemoryStore } from "../../src/memory/store.ts";
+import { MemoryStoreError } from "../../src/memory/errors.ts";
 import {
   createMemoryWriteTool,
   createMemoryRecallTool,
+  createMemoryReadTool,
   createMemoryListTool,
   createMemoryUpdateTool,
 } from "../../src/memory/tools.ts";
@@ -68,18 +70,41 @@ describe("memory tools", () => {
   // ── memory_write ──────────────────────────────────────────────────────
 
   describe("createMemoryWriteTool", () => {
+    it("closes the store even when the tool operation fails", async () => {
+      const notADirectory = join(tempDir, "not-a-directory");
+      writeFileSync(notADirectory, "file");
+      const closeSpy = vi.spyOn(MemoryStore.prototype, "close");
+      try {
+        const tool = createMemoryWriteTool();
+        const args = z.object(tool.args).parse({ title: "Fail", content: "Body" });
+        await expect(tool.execute(args, makeContext(notADirectory))).rejects.toBeInstanceOf(MemoryStoreError);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        closeSpy.mockRestore();
+      }
+    });
+
     it("T12.1: writes a memory with minimal fields and returns an ID", async () => {
       const tool = createMemoryWriteTool();
-      const result = await tool.execute(
-        // category/relevance carry their schema defaults: the host parses raw
-        // args before execute() sees them (src/memory/tools.ts:19-37).
-        { title: "Test Memory", content: "Hello world", category: "note", relevance: "medium", scope: "role" },
-        makeContext(tempDir),
-      );
+      // The host parses raw args through the tool schema before execute() sees
+      // them, applying the category/relevance/scope defaults.
+      const args = z.object(tool.args).parse({ title: "Test Memory", content: "Hello world" });
+      const result = await tool.execute(args, makeContext(tempDir));
 
       expect(result).toContain("Memory written");
       expect(result).toContain("ID:");
-      expect(extractId(result).length).toBeGreaterThan(0);
+      const id = extractId(result);
+      const store = await MemoryStore.create(tempDir);
+      try {
+        const entry = store.read(id);
+        expect(entry).not.toBeNull();
+        expect(entry!.category).toBe("note");
+        expect(entry!.relevance).toBe("medium");
+        expect(entry!.scope).toBe("workspace_role");
+        expect(entry!.role_id).toBe("test-agent");
+      } finally {
+        store.close();
+      }
     });
 
     it("T12.2: writes with all fields and persists them correctly", async () => {
@@ -248,42 +273,85 @@ describe("memory tools", () => {
       expect(result).not.toContain("updated.");
     });
 
-    it("T12.9: rejects an invalid category value", async () => {
-      const ctx = makeContext(tempDir);
-      const writeTool = createMemoryWriteTool();
-      const writeResult = await writeTool.execute(
-        { title: "Valid", content: "Must exist to reach the update path", category: "note", relevance: "medium", scope: "role" },
-        ctx,
-      );
-      const id = extractId(writeResult);
-
-      // execute() is typed with z.infer<...>, i.e. the PARSED argument shape, and
-      // the host rejects out-of-enum values before it calls execute()
-      // (src/platform/adapters/codex/mcp/tool-factory.ts:227 safeParse -> parsed.data).
-      // Assert the rejection at the boundary that performs it.
-      const updateTool = createMemoryUpdateTool();
-      const updateSchema = z.object(updateTool.args);
-      expect(updateSchema.safeParse({ id, category: "invalid-category" }).success).toBe(false);
+    it.each([
+      { field: "category", invalid: "invalid-category", valid: "lesson" },
+      { field: "relevance", invalid: "urgent", valid: "high" },
+    ])("T12.9/T12.10: update schema accepts only valid $field enum values", ({ field, invalid, valid }) => {
+      // execute() receives the parsed shape; the host rejects out-of-enum
+      // values at the tool schema boundary before calling execute().
+      const updateSchema = z.object(createMemoryUpdateTool().args);
+      expect(updateSchema.safeParse({ id: "mem-1", [field]: invalid }).success).toBe(false);
       // Positive control: the enum still admits its real members.
-      expect(updateSchema.safeParse({ id, category: "lesson" }).success).toBe(true);
-    });
-
-    it("T12.10: rejects an invalid relevance value", async () => {
-      const ctx = makeContext(tempDir);
-      const writeTool = createMemoryWriteTool();
-      const writeResult = await writeTool.execute(
-        { title: "Valid", content: "Must exist to reach the update path", category: "note", relevance: "medium", scope: "role" },
-        ctx,
-      );
-      const id = extractId(writeResult);
-
-      // Same boundary as T12.9: relevance is a closed enum in the tool schema,
-      // so an out-of-enum value never reaches execute().
-      const updateTool = createMemoryUpdateTool();
-      const updateSchema = z.object(updateTool.args);
-      expect(updateSchema.safeParse({ id, relevance: "urgent" }).success).toBe(false);
-      // Positive control: the enum still admits its real members.
-      expect(updateSchema.safeParse({ id, relevance: "high" }).success).toBe(true);
+      expect(updateSchema.safeParse({ id: "mem-1", [field]: valid }).success).toBe(true);
     });
   });
+});
+
+describe("memory tools failure and read-only behavior", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "rolebox-memory-tools-failure-"));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("surfaces a database failure as an error instead of a not-found result", async () => {
+    mkdirSync(join(tempDir, ".rolebox"), { recursive: true });
+    writeFileSync(join(tempDir, ".rolebox", "memory.db"), "not a sqlite database");
+    const read = createMemoryReadTool();
+    await expect(read.execute({ id: "missing" }, makeContext(tempDir)))
+      .rejects.toBeInstanceOf(MemoryStoreError);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "serves read, recall and list from a read-only workspace without write failures",
+    async () => {
+      const writer = await MemoryStore.create(tempDir);
+      let id: string;
+      try {
+        id = writer.write({
+          title: "Readonly tool memory",
+          content: "Reads must still work in a read-only checkout.",
+          category: "note",
+          scope: "workspace",
+          role_id: "shared",
+          tags: [],
+          relevance: "medium",
+          session_id: "sess-readonly",
+          source_sessions: ["sess-readonly"],
+        });
+      } finally {
+        writer.close();
+      }
+      const dbPath = join(tempDir, ".rolebox", "memory.db");
+      const dbDir = dirname(dbPath);
+      chmodSync(dbPath, 0o444);
+      chmodSync(dbDir, 0o555);
+      try {
+        const ctx = makeContext(tempDir);
+        const readResult = await createMemoryReadTool().execute({ id }, ctx);
+        expect(resultText(readResult)).toContain("Readonly tool memory");
+
+        const recallResult = await createMemoryRecallTool().execute(
+          { query: "Readonly", format: "json", scope: "both", limit: 10 },
+          ctx,
+        );
+        const recalled = JSON.parse(resultText(recallResult)) as Array<{ id: string; access_count: number }>;
+        expect(recalled).toHaveLength(1);
+        expect(recalled[0]).toMatchObject({ id, access_count: 0 });
+
+        const listResult = await createMemoryListTool().execute(
+          { scope: "both", limit: 20, sort: "recent" },
+          ctx,
+        );
+        expect(resultText(listResult)).toContain(id);
+      } finally {
+        chmodSync(dbDir, 0o700);
+        chmodSync(dbPath, 0o644);
+      }
+    },
+  );
 });

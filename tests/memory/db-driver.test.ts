@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -136,11 +136,14 @@ describe.each([
 
   it("releases file handles and prepared statements when closed", async () => {
     const path = join(directory, "closed.db");
-    await withDatabase(path, db => {
-      db.exec("CREATE TABLE entries (id INTEGER)");
-      db.query("SELECT id FROM entries").all();
-    });
-    expect(() => rmSync(path)).not.toThrow();
+    const db = await open(path);
+    db.exec("CREATE TABLE entries (id INTEGER)");
+    db.query("SELECT id FROM entries").all();
+    db.close();
+    expect(() => db.query("SELECT id FROM entries").all()).toThrow();
+    expect(() => db.run("INSERT INTO entries VALUES (?)", 1)).toThrow();
+    rmSync(path);
+    expect(existsSync(path)).toBe(false);
   });
 
   it("rejects opening a missing read-only database", async () => {

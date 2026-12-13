@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configureLogging, createMemorySink } from "../../src/log/index.ts";
-import { buildMemoryContext } from "../../src/memory/context.ts";
+import {
+  buildMemoryContext,
+  buildMemoryContextSections,
+  joinMemoryContextSections,
+  wantsMemorySummaries,
+} from "../../src/memory/context.ts";
 import { MemoryStore, type MemoryListSummary } from "../../src/memory/store.ts";
 import type { MemoryConfig } from "../../src/memory/types.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
@@ -130,13 +135,15 @@ describe("buildMemoryContext", () => {
 
   it("honors configured scope, limit, and relevance without changing workflow", () => {
     const list = vi.fn(() => [summary]);
-    buildMemoryContext({
+    const context = buildMemoryContext({
       roleId: "author",
       tools: ["memory_recall"],
       store: { list },
       config: { scope: "role", max_inject: 3, min_relevance: "high" },
     });
     expect(list).toHaveBeenCalledWith({ roleId: "author", scope: "role", limit: 3, minRelevance: "high" });
+    expect(context).toContain("## Memory workflow");
+    expect(context).toContain("Before planning");
   });
 
   it("turns off only automatic summaries for inject=false or max_inject=0", () => {
@@ -231,6 +238,82 @@ describe("buildMemoryContext", () => {
       store?.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("buildMemoryContextSections", () => {
+  it("returns the workflow and summaries separately and joins to the rendered context", () => {
+    const cases = [
+      { roleId: "reviewer", tools: [] as string[] },
+      { roleId: "reviewer", tools: allTools },
+      { roleId: "reviewer", tools: ["memory_read"], store: { list: () => [summary] } },
+      { roleId: "reviewer", tools: ["memory_read"], store: { list: () => [] } },
+      { roleId: "reviewer", tools: ["memory_read"], overview: "CUSTOM OVERVIEW", store: { list: () => [summary] } },
+      { roleId: "reviewer", tools: ["memory_recall"], presentation: "discover" as const },
+    ];
+    for (const options of cases) {
+      const sections = buildMemoryContextSections(options);
+      expect(joinMemoryContextSections(sections)).toBe(buildMemoryContext(options));
+    }
+    expect(buildMemoryContextSections({
+      roleId: "reviewer",
+      tools: ["memory_read"],
+      store: { list: () => [] },
+    }).summaries).toBeUndefined();
+  });
+
+  it("keeps summaries in their own section so workflow-only rewriting cannot alter memory rows", () => {
+    const titled = { ...summary, title: "memory_write naming decision" };
+    const sections = buildMemoryContextSections({
+      roleId: "reviewer",
+      tools: ["memory_read"],
+      store: { list: () => [titled] },
+    });
+    expect(sections.workflow).toContain("memory_read");
+    expect(sections.summaries).toContain("## Available memory");
+    expect(sections.summaries).toContain("memory_write naming decision");
+    const rewritten = joinMemoryContextSections({
+      ...sections,
+      workflow: sections.workflow.replace(/\bmemory_read\b/g, "rolebox_memory_read"),
+    });
+    expect(rewritten).toContain("rolebox_memory_read");
+    expect(rewritten).toContain("memory_write naming decision");
+    expect(rewritten).not.toContain("rolebox_memory_write");
+  });
+
+  it("omits both sections when no memory capability is authorized", () => {
+    expect(buildMemoryContextSections({ roleId: "reviewer", tools: ["web_search"] })).toEqual({ workflow: "" });
+  });
+
+  it("defines the canonical join rule for structured sections", () => {
+    expect(joinMemoryContextSections({ workflow: "wf", summaries: "sum" })).toBe("wf\n\nsum");
+    expect(joinMemoryContextSections({ workflow: "wf", summaries: "" })).toBe("wf");
+    expect(joinMemoryContextSections({ workflow: "wf" })).toBe("wf");
+    expect(joinMemoryContextSections({ workflow: "" })).toBe("");
+  });
+
+  it("exposes the structured sections API beside the canonical renderer", async () => {
+    const module = await import("../../src/memory/context.ts");
+    expect(Object.keys(module).sort()).toEqual([
+      "buildMemoryContext",
+      "buildMemoryContextSections",
+      "joinMemoryContextSections",
+      "wantsMemorySummaries",
+    ]);
+  });
+});
+
+describe("wantsMemorySummaries", () => {
+  const cases: Array<{ label: string; tools: string[]; config?: MemoryConfig; expected: boolean }> = [
+    { label: "default with a read-capable tool", tools: ["memory_read"], expected: true },
+    { label: "write/update only", tools: ["memory_write", "memory_update"], expected: false },
+    { label: "inject=false", tools: ["memory_read"], config: { inject: false }, expected: false },
+    { label: "max_inject=0", tools: ["memory_read"], config: { max_inject: 0 }, expected: false },
+    { label: "negative max_inject", tools: ["memory_read"], config: { max_inject: -1 }, expected: false },
+    { label: "positive max_inject", tools: ["memory_recall"], config: { max_inject: 1 }, expected: true },
+  ];
+  it.each(cases)("$label -> $expected", ({ tools, config, expected }) => {
+    expect(wantsMemorySummaries(config, tools)).toBe(expected);
   });
 });
 

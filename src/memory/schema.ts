@@ -1,16 +1,92 @@
 import type { DatabaseDriver } from "./db-driver.ts";
 import { memorySearchText } from "./normalize.ts";
+import { parseJsonArray } from "./rows.ts";
+
+/** SQLite namespaces this module may inspect (never caller-controlled). */
+type SchemaNamespace = "main" | "project" | "roles";
 
 /** Column/full-text definition markers used to detect the pre-bigram schema. */
 const CURRENT_FTS_MARKER = "search_text";
-const CURRENT_TRIGGER_MARKER = "new.search_text";
+const TRIGGER_MARKERS: Readonly<Record<string, string>> = {
+  memories_ai: "new.search_text",
+  memories_ad: "old.search_text",
+  memories_au: "new.search_text",
+};
+const REQUIRED_INDEXES = ["idx_scope_role", "idx_category", "idx_accessed", "idx_relevance"] as const;
+
+type Row = Record<string, unknown>;
+
+function asRow(value: unknown): Row | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Row
+    : undefined;
+}
+
+function rowsOf(value: unknown): Row[] {
+  return Array.isArray(value) ? value.map(asRow).filter((row): row is Row => row !== undefined) : [];
+}
+
+function tableColumnNames(db: DatabaseDriver, namespace: SchemaNamespace): string[] {
+  return rowsOf(db.query(`PRAGMA ${namespace}.table_info(memories)`).all())
+    .flatMap(row => typeof row.name === "string" ? [row.name] : []);
+}
+
+function ftsDefinition(db: DatabaseDriver, namespace: SchemaNamespace): string | undefined {
+  const row = asRow(db
+    .query(`SELECT sql FROM ${namespace}.sqlite_master WHERE type = 'table' AND name = 'memories_fts'`)
+    .get());
+  return typeof row?.sql === "string" ? row.sql : undefined;
+}
+
+function triggerDefinitions(db: DatabaseDriver, namespace: SchemaNamespace): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const row of rowsOf(db
+    .query(`SELECT name, sql FROM ${namespace}.sqlite_master WHERE type = 'trigger' AND name IN ('memories_ai', 'memories_ad', 'memories_au')`)
+    .all())) {
+    if (typeof row.name !== "string") continue;
+    map.set(row.name, typeof row.sql === "string" ? row.sql : "");
+  }
+  return map;
+}
+
+/**
+ * True when the namespace already contains the complete current schema
+ * (memories columns, FTS table, sync triggers and indexes). Every query here is
+ * read-only, so an attached read-only database can be verified without taking a
+ * write transaction.
+ */
+export function hasCurrentMemorySchema(
+  db: DatabaseDriver,
+  namespace: SchemaNamespace = "main",
+): boolean {
+  if (!tableColumnNames(db, namespace).includes("search_text")) return false;
+
+  const ftsSql = ftsDefinition(db, namespace);
+  if (ftsSql === undefined || !ftsSql.includes(CURRENT_FTS_MARKER)) return false;
+
+  const triggersByName = triggerDefinitions(db, namespace);
+  for (const [name, marker] of Object.entries(TRIGGER_MARKERS)) {
+    const sql = triggersByName.get(name);
+    if (sql === undefined || !sql.includes(marker)) return false;
+  }
+
+  const indexNames = new Set(
+    rowsOf(db
+      .query(`SELECT name FROM ${namespace}.sqlite_master WHERE type = 'index' AND name IN ('idx_scope_role', 'idx_category', 'idx_accessed', 'idx_relevance')`)
+      .all())
+      .flatMap(row => typeof row.name === "string" ? [row.name] : []),
+  );
+  return REQUIRED_INDEXES.every(name => indexNames.has(name));
+}
 
 /**
  * Ensure the memory database schema exists.
  * Creates tables, FTS virtual table, triggers, and indexes for the memory store,
- * and migrates a pre-bigram database in place. All creation is idempotent.
+ * and migrates a pre-bigram database in place. A database that already has the
+ * complete schema returns without taking a write lock. All creation is idempotent.
  */
 export function ensureMemorySchema(db: DatabaseDriver): void {
+  if (hasCurrentMemorySchema(db)) return;
   // Concurrent workspaces can open the same, still-empty role database.
   // Acquire the writer lock before deciding whether its FTS index needs repair.
   db.transaction(() => initializeSchema(db), "immediate")();
@@ -43,6 +119,9 @@ function initializeSchema(db: DatabaseDriver): void {
   if (needsMigration(db)) {
     migrate(db);
   } else {
+    const ftsExisted = db
+      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'")
+      .get() !== undefined;
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
         search_text,
@@ -51,6 +130,9 @@ function initializeSchema(db: DatabaseDriver): void {
       )
     `);
     createTriggers(db);
+    if (!ftsExisted) {
+      db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
+    }
   }
 
   db.exec(`
@@ -69,23 +151,17 @@ function initializeSchema(db: DatabaseDriver): void {
 
 /** True when the table, the FTS index or its triggers predate the bigram index. */
 function needsMigration(db: DatabaseDriver): boolean {
-  const columns = db.query("PRAGMA table_info(memories)").all() as Array<{ name?: unknown }>;
-  if (!columns.some(column => column.name === "search_text")) return true;
+  if (!tableColumnNames(db, "main").includes("search_text")) return true;
 
-  const fts = db
-    .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'")
-    .get() as { sql?: unknown } | undefined;
-  if (typeof fts?.sql !== "string" || !fts.sql.includes(CURRENT_FTS_MARKER)) return true;
+  const ftsSql = ftsDefinition(db, "main");
+  if (ftsSql !== undefined && !ftsSql.includes(CURRENT_FTS_MARKER)) return true;
 
-  const triggers = db
-    .query("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('memories_ai', 'memories_ad', 'memories_au')")
-    .all() as Array<{ name?: unknown; sql?: unknown }>;
-  const current = new Set(
-    triggers
-      .filter(trigger => typeof trigger.sql === "string" && trigger.sql.includes(CURRENT_TRIGGER_MARKER))
-      .map(trigger => trigger.name),
-  );
-  return !["memories_ai", "memories_ad", "memories_au"].every(name => current.has(name));
+  const triggerSql = triggerDefinitions(db, "main");
+  for (const [name, marker] of Object.entries(TRIGGER_MARKERS)) {
+    const sql = triggerSql.get(name);
+    if (sql !== undefined && !sql.includes(marker)) return true;
+  }
+  return false;
 }
 
 /**
@@ -98,23 +174,22 @@ function migrate(db: DatabaseDriver): void {
   dropTriggers(db);
   db.exec("DROP TABLE IF EXISTS memories_fts");
 
-  const columns = db.query("PRAGMA table_info(memories)").all() as Array<{ name?: unknown }>;
-  if (!columns.some(column => column.name === "search_text")) {
+  if (!tableColumnNames(db, "main").includes("search_text")) {
     db.exec("ALTER TABLE memories ADD COLUMN search_text TEXT");
   }
 
-  const rows = db
-    .query("SELECT rowid, title, content, tags FROM memories")
-    .all() as Array<{ rowid: number; title: unknown; content: unknown; tags: unknown }>;
+  const rows = rowsOf(db.query("SELECT rowid, title, content, tags FROM memories").all());
   for (const row of rows) {
+    const rowid = row.rowid;
+    if (typeof rowid !== "number" && typeof rowid !== "bigint") continue;
     db.run(
       "UPDATE memories SET search_text = ? WHERE rowid = ?",
       memorySearchText({
         title: String(row.title ?? ""),
         content: String(row.content ?? ""),
-        tags: parseTags(row.tags),
+        tags: parseJsonArray(row.tags, { stringsOnly: true }),
       }),
-      row.rowid,
+      rowid,
     );
   }
 
@@ -163,15 +238,4 @@ function createTriggers(db: DatabaseDriver): void {
       VALUES (new.rowid, new.search_text);
     END
   `);
-}
-
-/** Parse the stored tags JSON into a string array, tolerating bad values. */
-function parseTags(value: unknown): string[] {
-  if (typeof value !== "string") return [];
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.filter(tag => typeof tag === "string") : [];
-  } catch {
-    return [];
-  }
 }
