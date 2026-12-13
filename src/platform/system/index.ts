@@ -14,21 +14,13 @@
 
 import { posixDescriptor, SYSTEM_REGISTRY } from "./descriptors.ts";
 import type { DisposablePaths, SystemDescriptor } from "./types.ts";
+import { currentPlatform, setPlatformForTest } from "../../utils/platform-detect.ts";
 
 export type { DisposablePaths, SystemDescriptor, SystemId } from "./types.ts";
 export { SYSTEM_REGISTRY } from "./descriptors.ts";
-
-let platformOverride: string | undefined;
-
-/** Resolve the current platform. Defaults to `process.platform`. */
-export function currentPlatform(): string {
-  return platformOverride ?? process.platform;
-}
-
-/** Test-only seam. Pass `undefined` to restore the real platform. */
-export function setPlatformForTest(platform: string | undefined): void {
-  platformOverride = platform;
-}
+// The detection seam implementation lives in utils/platform-detect.ts so utils
+// consumers can read it without depending on the platform or CLI layers.
+export { currentPlatform, setPlatformForTest };
 
 /**
  * Resolve the descriptor for a platform id (a `process.platform` value).
@@ -45,16 +37,20 @@ export function getSystem(): SystemDescriptor {
   return detectSystem(currentPlatform());
 }
 
-// Placeholder paths for the one introspection below: only the KEY SET of a
-// descriptor's environment matters here, never a value.
+// Placeholder paths for the introspection below: only the base KEY SET of a
+// descriptor's environment matters here, never a value. The probe passes an
+// empty ambient env, so conditional passthrough variables that depend on the
+// ambient environment (e.g. DEVELOPER_DIR on darwin when set) are not listed.
 const NAME_PROBE: DisposablePaths = { home: "~", config: "~/.config", cache: "~/.cache", temp: "~", env: {} };
 
 /**
- * The disposable variables a system really sets, as model-facing text.
+ * The base disposable variables a system sets for an empty probe environment,
+ * as model-facing text.
  *
  * Derived from the descriptor's own {@link SystemDescriptor.disposableEnvironment}
- * output rather than written out by hand, so the promise made to a worker cannot
- * drift from the environment the runner applies.
+ * output rather than written out by hand, so the base promise made to a worker
+ * cannot drift from the environment the runner applies. Conditional
+ * passthrough variables are not included (the probe env is empty).
  */
 export function disposableEnvironmentHint(system: SystemDescriptor = getSystem()): string {
   const names = Object.keys(system.disposableEnvironment(NAME_PROBE));

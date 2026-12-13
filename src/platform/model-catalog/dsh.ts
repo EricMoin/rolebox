@@ -29,6 +29,7 @@ import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { load as parseYaml, DEFAULT_SCHEMA, Type } from "js-yaml";
 import { dshPlatformPaths } from "../paths.ts";
+import { asRecord, nonEmptyString, providerModelOption, sortModelOptions } from "./helpers.ts";
 import type { ModelOption, ModelReadOptions } from "./types.ts";
 
 // ── dsh Model Source ──────────────────────────────────────────────
@@ -100,26 +101,6 @@ export function getDshCatalogPaths(configDir?: string): string[] {
   return paths;
 }
 
-// ── Value narrowing ───────────────────────────────────────────────
-
-/**
- * Narrow an unknown value to a plain object record.
- *
- * Arrays are rejected along with `null` and primitives, so an array-valued
- * `providers` node is skipped instead of being read as an index-keyed map.
- */
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
-
-/** Read a non-empty string, or null for anything else. */
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
 // ── Model entries ─────────────────────────────────────────────────
 
 /**
@@ -136,19 +117,14 @@ function modelEntryId(value: unknown): string | null {
 /** The entry's non-empty string `name`, falling back to the model id. */
 function modelEntryName(value: unknown, id: string): string {
   const entry = asRecord(value);
-  const name = entry === null ? null : nonEmptyString(entry.name);
-  return name ?? id;
+  return nonEmptyString(entry?.name) ?? id;
 }
 
 /** One `providers.<route>.models[]` entry, identified as `<route>/<model id>`. */
 function dshRouteModelOption(route: string, modelValue: unknown): ModelOption | null {
   const modelId = modelEntryId(modelValue);
   if (modelId === null) return null;
-  return {
-    id: `${route}/${modelId}`,
-    name: modelEntryName(modelValue, modelId),
-    provider: route,
-  };
+  return providerModelOption(route, modelId, asRecord(modelValue)?.name);
 }
 
 /**
@@ -159,11 +135,10 @@ function dshRouteModelOption(route: string, modelValue: unknown): ModelOption | 
 function dshFlatModelOption(defaultProvider: string, modelValue: unknown): ModelOption | null {
   const modelId = modelEntryId(modelValue);
   if (modelId === null) return null;
-  const name = modelEntryName(modelValue, modelId);
   if (defaultProvider.length === 0) {
-    return { id: modelId, name, provider: "" };
+    return { id: modelId, name: modelEntryName(modelValue, modelId), provider: "" };
   }
-  return { id: `${defaultProvider}/${modelId}`, name, provider: defaultProvider };
+  return providerModelOption(defaultProvider, modelId, asRecord(modelValue)?.name);
 }
 
 // ── Structural walk ───────────────────────────────────────────────
@@ -177,9 +152,20 @@ function dshFlatModelOption(defaultProvider: string, modelValue: unknown): Model
  * this node's flat list. Every other member is recursed into, so a nested
  * config object declaring models is still found.
  */
-function collectModels(node: unknown, defaultProvider: string, out: ModelOption[]): void {
+const MAX_DOCUMENT_DEPTH = 64;
+
+function collectModels(
+  node: unknown,
+  defaultProvider: string,
+  out: ModelOption[],
+  seen: WeakSet<object> = new WeakSet(),
+  depth = 0,
+): void {
+  if (depth > MAX_DOCUMENT_DEPTH) return;
   const record = asRecord(node);
   if (record === null) return;
+  if (seen.has(record)) return;
+  seen.add(record);
 
   const providers = asRecord(record.providers);
   if (providers !== null) {
@@ -206,9 +192,9 @@ function collectModels(node: unknown, defaultProvider: string, out: ModelOption[
   for (const [key, value] of Object.entries(record)) {
     if (key === "providers" || key === "models") continue;
     if (Array.isArray(value)) {
-      for (const item of value) collectModels(item, defaultProvider, out);
+      for (const item of value) collectModels(item, defaultProvider, out, seen, depth + 1);
     } else {
-      collectModels(value, defaultProvider, out);
+      collectModels(value, defaultProvider, out, seen, depth + 1);
     }
   }
 }
@@ -219,15 +205,24 @@ function collectModels(node: unknown, defaultProvider: string, out: ModelOption[
  * First non-empty `agent-default-model` `config.provider` declared by a patch
  * layer (searching `insert:` lists too), or "" when the layer declares none.
  */
-function patchDefaultProvider(entries: unknown[]): string {
+function patchDefaultProvider(
+  entries: unknown[],
+  seen: WeakSet<object> = new WeakSet(),
+  depth = 0,
+): string {
+  if (depth > MAX_DOCUMENT_DEPTH) return "";
+  if (seen.has(entries)) return "";
+  seen.add(entries);
   for (const element of entries) {
     const entry = asRecord(element);
     if (entry === null) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
 
     if ("insert" in entry) {
       const inserted = entry.insert;
       if (Array.isArray(inserted)) {
-        const nested = patchDefaultProvider(inserted);
+        const nested = patchDefaultProvider(inserted, seen, depth + 1);
         if (nested.length > 0) return nested;
       }
       continue;
@@ -249,14 +244,21 @@ function collectPatchLayer(
   entries: unknown[],
   defaultProvider: string,
   out: ModelOption[],
+  seen: WeakSet<object> = new WeakSet(),
+  depth = 0,
 ): void {
+  if (depth > MAX_DOCUMENT_DEPTH) return;
+  if (seen.has(entries)) return;
+  seen.add(entries);
   for (const element of entries) {
     const entry = asRecord(element);
     if (entry === null) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
 
     if ("insert" in entry) {
       const inserted = entry.insert;
-      if (Array.isArray(inserted)) collectPatchLayer(inserted, defaultProvider, out);
+      if (Array.isArray(inserted)) collectPatchLayer(inserted, defaultProvider, out, seen, depth + 1);
       continue;
     }
 
@@ -297,10 +299,14 @@ function readDshDocument(documentPath: string): ModelOption[] {
     return [];
   }
 
-  if (Array.isArray(document)) return readPatchDocument(document);
-  const root = asRecord(document);
-  if (root === null) return [];
-  return readSettingsDocument(root);
+  try {
+    if (Array.isArray(document)) return readPatchDocument(document);
+    const root = asRecord(document);
+    if (root === null) return [];
+    return readSettingsDocument(root);
+  } catch {
+    return [];
+  }
 }
 
 // ── Public API ────────────────────────────────────────────────────
@@ -335,6 +341,5 @@ export function readDshCatalog(opts: ModelReadOptions = {}): ModelOption[] {
     }
   }
 
-  results.sort((a, b) => a.id.localeCompare(b.id));
-  return results;
+  return sortModelOptions(results);
 }

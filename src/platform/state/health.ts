@@ -30,10 +30,9 @@ export function computeSnapshotHealth(
 ): SnapshotHealth {
   const tasks = snapshot.tasks.filter(task => inScope(task.sessionId, scope));
   const activeFunctions = snapshot.activeFunctions.filter(fn =>
-    scope.sessionScope === undefined || scope.sessionScope.has(fn.sessionId));
+    inScope(fn.sessionId, scope));
   const loops = snapshot.loops.filter(loop => inScope(loop.originSessionId, scope));
-  const graphs = snapshot.graphSessions.filter(graph =>
-    scope.sessionScope === undefined || scope.sessionScope.has(graph.sessionId));
+  const graphs = snapshot.graphSessions.filter(graph => inScope(graph.sessionId, scope));
 
   if (
     tasks.some(task =>

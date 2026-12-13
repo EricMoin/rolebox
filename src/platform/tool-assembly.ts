@@ -12,7 +12,8 @@ import type { CanonicalToolDef } from "./ports/tool-factory.ts";
 import type { ISessionClient } from "./ports/session-client.ts";
 import type { PlatformCapabilities } from "./capabilities.ts";
 import type { DispatchManager } from "../dispatch/core/manager.ts";
-import type { ResolvedRole } from "../types.ts";
+import type { ResolvedFunction, ResolvedRole } from "../types.ts";
+import { roleFunctionsMap as sharedRoleFunctionsMap } from "../resolver/registry.ts";
 
 import { createHashlineReadTool } from "../hashline/hashline-read.ts";
 import { createHashlineEditTool } from "../hashline/hashline-edit.ts";
@@ -59,6 +60,13 @@ export interface BuildToolsOptions {
   resolvedSubagents?: Map<string, { parentFullId: string }>;
   subagentModelKey?: Map<string, string>;
   resolvedRoles: ResolvedRole[];
+  /**
+   * Role/subagent id → resolved functions used by leaf tools (the signal
+   * tool's artifact capture). Hosts that bootstrap into the shared resolver
+   * registry may omit this; callers with a context-scoped map should pass it
+   * explicitly.
+   */
+  roleFunctionsMap?: ReadonlyMap<string, ResolvedFunction[]>;
   getEffectiveAgent?: RoleForSession;
   isWorkerSession?: WorkerSessionCheck;
   directory: string;
@@ -166,7 +174,7 @@ export function buildCanonicalTools(
   tools.web_search = createWebSearchTool();
   tools.web_read = createPageReadTool();
   tools.web_fetch = createWebFetchTool();
-  tools.signal = createSignalTool();
+  tools.signal = createSignalTool(opts.roleFunctionsMap ?? sharedRoleFunctionsMap);
   tools.interactive_terminal = createInteractiveTerminalTool();
 
   Object.assign(tools, buildRoleSnapshotTools(opts.resolvedRoles));

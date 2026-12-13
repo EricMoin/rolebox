@@ -90,4 +90,48 @@ describe("computeSnapshotHealth", () => {
       concurrency: { active: 3, limit: 10, queued: 1 },
     }))).toBe("IDLE");
   });
+
+  it("applies currentSessionId scope consistently to functions and graphs", () => {
+    const scope = { sessionScope: new Set(["sess-1"]), currentSessionId: "sess-current" };
+    expect(computeSnapshotHealth(snapshot({
+      activeFunctions: [{
+        sessionId: "sess-current",
+        agentId: null,
+        name: "fn",
+        phase: "active",
+        continuationCount: 0,
+      }],
+    }), scope)).toBe("ACTIVE");
+    expect(computeSnapshotHealth(snapshot({
+      graphSessions: [{
+        sessionId: "sess-current",
+        agentId: "reviewer",
+        status: "active",
+        frontier: [],
+        completed: [],
+        iterationCount: 1,
+      }],
+    }), scope)).toBe("ACTIVE");
+  });
+
+  it("excludes empty session ids from functions and graphs when scoped", () => {
+    const scope = { sessionScope: new Set(["sess-1"]) };
+    expect(computeSnapshotHealth(snapshot({
+      activeFunctions: [{
+        sessionId: "",
+        agentId: null,
+        name: "fn",
+        phase: "active",
+        continuationCount: 0,
+      }],
+      graphSessions: [{
+        sessionId: "",
+        agentId: "reviewer",
+        status: "active",
+        frontier: [],
+        completed: [],
+        iterationCount: 1,
+      }],
+    }), scope)).toBe("IDLE");
+  });
 });

@@ -1,14 +1,15 @@
 import { spawn } from "node:child_process";
 import { WORKER_CODE_BOOTSTRAP } from "./code-worker.ts";
+import { boundedInteger } from "./catalog.ts";
 import type { WorkerToolSession } from "./session.ts";
 import type { WorkerCodeOptions, WorkerCodeResult, WorkerToolQuery } from "./types.ts";
 
-const MAX_SOURCE_BYTES = 65_536;
-const MAX_RESULT_BYTES = 1_048_576;
+export const MAX_SOURCE_BYTES = 65_536;
+export const MAX_RESULT_BYTES = 1_048_576;
 const MAX_TRANSPORT_BYTES = 8_388_608;
 const MAX_ARGUMENT_BYTES = 262_144;
-const MAX_CALLS = 100;
-const MAX_TIMEOUT_MS = 120_000;
+export const MAX_CALLS = 100;
+export const MAX_TIMEOUT_MS = 120_000;
 const CANCELLATION_GRACE_MS = 1_000;
 
 export class WorkerCodeError extends Error {
@@ -20,9 +21,9 @@ export class WorkerCodeError extends Error {
 
 /** The script process has a hard deadline; host calls receive cancellation and a bounded grace period. */
 export async function executeWorkerCode(session: WorkerToolSession, source: string, options: WorkerCodeOptions): Promise<WorkerCodeResult> {
-  const timeoutMs = integerLimit(options.timeoutMs ?? 30_000, MAX_TIMEOUT_MS, "timeoutMs");
-  const maxResultBytes = integerLimit(options.maxResultBytes ?? MAX_RESULT_BYTES, MAX_RESULT_BYTES, "maxResultBytes");
-  const maxCalls = integerLimit(options.maxCalls ?? MAX_CALLS, MAX_CALLS, "maxCalls");
+  const timeoutMs = boundedInteger(options.timeoutMs ?? 30_000, 1, MAX_TIMEOUT_MS, "timeoutMs");
+  const maxResultBytes = boundedInteger(options.maxResultBytes ?? MAX_RESULT_BYTES, 1, MAX_RESULT_BYTES, "maxResultBytes");
+  const maxCalls = boundedInteger(options.maxCalls ?? MAX_CALLS, 1, MAX_CALLS, "maxCalls");
   if (typeof source !== "string") throw new TypeError("Code source must be a string");
   if (Buffer.byteLength(source) > MAX_SOURCE_BYTES) throw new WorkerCodeError("budget", "Code source exceeds 65536 bytes");
   if (options.signal?.aborted) throw new WorkerCodeError("cancelled", "Code execution was cancelled");
@@ -166,9 +167,4 @@ function jsonBytes(value: unknown): number {
 function record(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Worker request must be an object");
   return value as Record<string, unknown>;
-}
-
-function integerLimit(value: number, maximum: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < 1 || value > maximum) throw new RangeError(`${name} must be an integer between 1 and ${maximum}`);
-  return value;
 }

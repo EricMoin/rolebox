@@ -691,6 +691,36 @@ llm-pi-ai:
     ]);
   });
 
+  it("skips cyclic YAML aliases without throwing or hanging", () => {
+    const settingsHome = writeConfigHome(
+      "settings.yaml",
+      `llm-pi-ai: &loop
+  providers:
+    openrouter:
+      models:
+        - id: alpha
+  self: *loop
+`,
+    );
+    expect(readDshCatalog({ configDir: settingsHome })).toEqual([
+      { id: "openrouter/alpha", name: "alpha", provider: "openrouter" },
+    ]);
+
+    const patchHome = writeDshHome({
+      "cordis.patch.yml": `- &entry
+  id: llm
+  config:
+    models:
+      - id: beta
+    recursive:
+      parent: *entry
+`,
+    });
+    expect(readDshCatalog({ configDir: patchHome })).toEqual([
+      { id: "beta", name: "beta", provider: "" },
+    ]);
+  });
+
   it("returns [] without throwing for empty, scalar, null and malformed documents", () => {
     expect(
       readDshCatalog({ configDir: writeDshHome({ "cordis.patch.yml": "[]\n" }) }),

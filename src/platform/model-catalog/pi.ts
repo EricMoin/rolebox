@@ -19,23 +19,8 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { piPlatformPaths } from "../paths.ts";
 import { parseJsonc } from "../../utils/jsonc.ts";
+import { asRecord, nonEmptyString, providerModelOption, sortModelOptions } from "./helpers.ts";
 import type { ModelOption, ModelReadOptions } from "./types.ts";
-
-// ── Helpers ───────────────────────────────────────────────────────
-
-/**
- * Narrow an unknown value to a plain object record.
- *
- * Arrays are rejected along with `null` and primitives, so an array-valued
- * `providers` or provider `models` node is skipped instead of being read as
- * an index-keyed map.
- */
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
 
 // ── Public API ────────────────────────────────────────────────────
 
@@ -100,21 +85,11 @@ export function readPiCatalog(opts: ModelReadOptions = {}): ModelOption[] {
     for (const modelValue of models) {
       const entry = asRecord(modelValue);
       if (entry === null) continue;
-      if (typeof entry.id !== "string" || entry.id.length === 0) continue;
-
-      const name =
-        typeof entry.name === "string" && entry.name.length > 0
-          ? entry.name
-          : entry.id;
-
-      results.push({
-        id: `${providerId}/${entry.id}`,
-        name,
-        provider: providerId,
-      });
+      const modelId = nonEmptyString(entry.id);
+      if (modelId === null) continue;
+      results.push(providerModelOption(providerId, modelId, entry.name));
     }
   }
 
-  results.sort((a, b) => a.id.localeCompare(b.id));
-  return results;
+  return sortModelOptions(results);
 }

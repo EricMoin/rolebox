@@ -2,7 +2,12 @@
  * Barrel export for all port interfaces.
  */
 
-export type { ISessionClient } from "./session-client.ts";
+export type {
+  ISessionClient,
+  SessionActivity,
+  SessionPromptPart,
+  SessionPromptResultPart,
+} from "./session-client.ts";
 export type { IToolFactory, CanonicalToolContext, ToolResult } from "./tool-factory.ts";
 export { defineTool } from "./tool-factory.ts";
 export type { CanonicalToolDef } from "./tool-factory.ts";

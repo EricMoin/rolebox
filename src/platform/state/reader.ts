@@ -23,12 +23,16 @@ import type {
 import { readMetricsSnapshot, readMetricsRecentEvents } from "./metrics.ts";
 import { readLoopSnapshots, readGraphEvents } from "./graph.ts";
 import { readEngineGraphs } from "./engine.ts";
-import { tryReadJson, listStateFiles } from "./reader-utils.ts";
+import { tryReadJson, listStateFiles, errorMessage } from "./reader-utils.ts";
 import { readNotificationState, readRecoveryMetrics } from "./state.ts";
 import { computeDurationMs, computeDispatchSummary, computeConcurrencyStatus } from "./compute.ts";
 import {
+  epochMsToIso,
+  parseCheckpointFile,
   parseDispatchFile,
   parseFunctionStateFile,
+  parseProgressFile,
+  type DispatchFileRecord,
   type TaskEventStateRecord,
 } from "./validation.ts";
 
@@ -58,23 +62,26 @@ export { readEngineGraphs } from "./engine.ts";
 export { readNotificationState, readRecoveryMetrics } from "./state.ts";
 export { computeDurationMs, computeDispatchSummary, computeConcurrencyStatus } from "./compute.ts";
 
-// ── Raw progress / checkpoint types ─────────────────────────────
+// ── Progress / checkpoint sidecar parsing ────────────────────────
+//
+// Pure record validation lives in `validation.ts`; the progress/checkpoint
+// helpers are imported there and only file discovery/read is handled here.
 
-interface RawProgressEvent {
-  task_id: string;
-  percentage?: number;
-  stage: string;
-  message: string;
-  timestamp: string;
-}
-
-interface RawCheckpointEntry {
-  task_id: string;
-  checkpoint_id: string;
-  phase: string;
-  completed_items: string[];
-  remaining_items: string[];
-  created_at: string;
+/**
+ * Read a result sidecar for a read-only monitor surface.
+ *
+ * `readResultSidecar` returns null for ENOENT and throws every other I/O error
+ * (EACCES/EISDIR/...). A missing/unreadable result must not break the whole
+ * monitor snapshot or task detail, so log the non-ENOENT error and degrade it
+ * to "missing" without throwing.
+ */
+function readSidecarForDisplay(sidecarPath: string): string | null {
+  try {
+    return readResultSidecar(sidecarPath);
+  } catch (err) {
+    log.warn(`Failed to read result sidecar ${sidecarPath}: ${errorMessage(err)}`);
+    return null;
+  }
 }
 
 // ── Task detail reader ────────────────────────────────────────────
@@ -86,7 +93,11 @@ interface RawCheckpointEntry {
  * module. Returns a TaskDetail with the task snapshot, full text (or windowed
  * via offset/limit), total character count, and truncation info.
  *
- * Returns null when the sidecar file does not exist.
+ * `offset` and `limit` are normalized to non-negative integers; an invalid or
+ * non-positive limit yields an empty window rather than a reversed slice.
+ *
+ * Returns null when the sidecar file does not exist or cannot be read; a
+ * non-ENOENT read error is logged and degraded to null.
  */
 export function readTaskDetail(
   projectDir: string,
@@ -95,22 +106,27 @@ export function readTaskDetail(
   limit?: number,
 ): TaskDetail | null {
   const sidecarPath = resultSidecarPath(taskId, projectDir);
-  const fullText = readResultSidecar(sidecarPath);
+  const fullText = readSidecarForDisplay(sidecarPath);
   if (fullText === null) return null;
 
   const totalChars = fullText.length;
-  const effectiveLimit = limit ?? totalChars;
+  const safeOffset = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
+  const effectiveLimit = limit === undefined
+    ? totalChars
+    : Number.isFinite(limit)
+      ? Math.max(0, Math.floor(limit))
+      : 0;
 
   // Apply offset/limit window
   let windowText: string;
   let truncated: boolean;
 
-  if (offset >= totalChars) {
+  if (safeOffset >= totalChars) {
     windowText = "";
     truncated = false;
   } else {
-    windowText = fullText.slice(offset, offset + effectiveLimit);
-    truncated = windowText.length < totalChars - offset;
+    windowText = fullText.slice(safeOffset, safeOffset + effectiveLimit);
+    truncated = windowText.length < totalChars - safeOffset;
   }
 
   // Build a minimal TaskSnapshot for the detail
@@ -130,7 +146,7 @@ export function readTaskDetail(
     task,
     fullText: windowText,
     totalChars,
-    offset,
+    offset: safeOffset,
     limit: effectiveLimit,
     truncated,
   };
@@ -154,6 +170,12 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
   const sessionAgentMap = new Map<string, string>();
   const liveSessions = new Set<string>();
   const eventStateById = new Map<string, TaskEventStateRecord>();
+  // First pass: parse every dispatch file and collect all eventState rows before
+  // projecting any task. A task's eventState may live in a different file (hash/
+  // legacy/worktree changes), so reading both in one file-local pass would drop
+  // the cross-file liveness fields. Sorted file-name order is preserved: later
+  // files still win for duplicate task ids and eventState keys.
+  const dispatchFiles: DispatchFileRecord[] = [];
   for (const dispatchPath of listStateFiles(stateDir, "dispatch-")) {
     const dispatchRaw = tryReadJson(dispatchPath);
     if (dispatchRaw === null) continue;
@@ -168,12 +190,19 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
         `${file.rejectedEventStates} invalid event-state row(s)`,
       );
     }
+    if (file.malformedEventState) {
+      log.warn(`${dispatchPath}: eventState is not a plain object; skipped`);
+    }
+    dispatchFiles.push(file);
 
     // Collect eventState if present
     for (const [taskId, es] of Object.entries(file.eventState)) {
       eventStateById.set(taskId, es);
     }
+  }
 
+  // Second pass: project tasks now that every file's eventState is available.
+  for (const file of dispatchFiles) {
     for (const st of file.tasks) {
       if (st.sessionId && st.agent) sessionAgentMap.set(st.sessionId, st.agent);
       if (st.sessionId && (st.status === "running" || st.status === "pending")) {
@@ -189,11 +218,11 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
         let full: string | null = null;
         if (st.result?.sidecarPath) {
           resultTotalChars = st.result.totalChars;
-          full = readResultSidecar(st.result.sidecarPath);
+          full = readSidecarForDisplay(st.result.sidecarPath);
         }
         if (full === null) {
           const rebuiltPath = resultSidecarPath(st.id, projectDir);
-          full = readResultSidecar(rebuiltPath);
+          full = readSidecarForDisplay(rebuiltPath);
         }
         if (full !== null) {
           resultPreview = full.length > tailChars
@@ -211,11 +240,13 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
       // signal of life (progress update, event timestamp, or creation time).
       let lastActivityAgoMs: number | undefined;
       if (es) {
-        const progressTime = es.lastProgressUpdate;
-        const eventTime = es.lastEventAt;
-        const createTime = new Date(st.startedAt).getTime();
-        const latest = Math.max(progressTime, eventTime, createTime);
-        lastActivityAgoMs = Date.now() - latest;
+        const createTime = Date.parse(st.startedAt);
+        const times = [es.lastProgressUpdate, es.lastEventAt, createTime].filter(
+          (time): time is number => Number.isFinite(time),
+        );
+        if (times.length > 0) {
+          lastActivityAgoMs = Date.now() - Math.max(...times);
+        }
       }
 
       taskById.set(st.id, {
@@ -234,10 +265,10 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
         resultTotalChars,
 
         // Liveness / event-tracking fields
-        lastEventAt: es ? new Date(es.lastEventAt).toISOString() : undefined,
-        lastProgressUpdate: es ? new Date(es.lastProgressUpdate).toISOString() : undefined,
+        lastEventAt: es ? epochMsToIso(es.lastEventAt) : undefined,
+        lastProgressUpdate: es ? epochMsToIso(es.lastProgressUpdate) : undefined,
         hasProducedOutput: es ? es.hasProducedOutput : undefined,
-        toolCalls: es ? es.lastMessageCount : undefined,
+        toolCalls: st.toolCalls,
         consecutiveFetchFailures: es ? es.consecutiveFetchFailures : undefined,
         staleTimeoutMs: undefined, // computed below in a second pass
         lastActivityAgoMs,
@@ -245,7 +276,7 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
     }
   }
 
-  // Second pass: populate staleTimeoutMs for running/pending tasks.
+  // Populate staleTimeoutMs for running/pending tasks.
   // All tasks share the same configured background default since per-task
   // overrides are not persisted in the dispatch file.
   for (const task of taskById.values()) {
@@ -293,12 +324,12 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
     }
   }
 
-  const graphAgentMap = new Map<string, string>();
   for (const af of activeFunctions) {
     af.agentId = sessionAgentMap.get(af.sessionId) ?? null;
   }
 
-  // Filter activeFunctions, loops, and graphSessions to only those with live dispatch tasks
+  // Keep only active functions whose dispatch session is live. Loops are
+  // cross-filtered separately below; legacy graphSessions no longer has rows.
   activeFunctions = activeFunctions.filter((af) => liveSessions.has(af.sessionId));
 
   // Read optional metrics, notifications, and recovery state
@@ -315,7 +346,16 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
   // `dispatchSessionId`, not the graphId. The graph's own `phase` already
   // conveys liveness, so a persisted engine graph is surfaced even when no
   // running dispatch task sessionId equals its graphId.
-  const engineGraphs = readEngineGraphs(stateDir);
+  //
+  // The authoritative graph store is read-only here and may be corrupt or
+  // unreadable; degrade that region to empty rather than failing the whole
+  // monitor snapshot (readEngineGraphs itself stays strict for direct callers).
+  let engineGraphs: EngineGraphSnapshot[] = [];
+  try {
+    engineGraphs = readEngineGraphs(stateDir);
+  } catch (err) {
+    log.warn(`engine graph snapshot unavailable: ${errorMessage(err)}`);
+  }
   const graphEvents = readGraphEvents(stateDir);
   // Cross-filter loops by live sessions
   const filteredLoops = loops.filter(
@@ -335,55 +375,54 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
   const progressDir = join(stateDir, "progress");
   let progress: MonitorSnapshot["progress"];
   try {
-    const files = readdirSync(progressDir).filter((f) => f.endsWith(".json"));
+    const files = readdirSync(progressDir)
+      .filter((f) => f.endsWith(".json"))
+      .sort();
     if (files.length > 0) {
       progress = {};
       for (const file of files) {
         const taskId = file.replace(/\.json$/, "");
-        const raw = tryReadJson(join(progressDir, file));
-        if (!Array.isArray(raw) || raw.length === 0) continue;
-        const events = raw as RawProgressEvent[];
-        const latest = events[events.length - 1];
-        progress[taskId] = {
-          latest_stage: latest.stage,
-          percentage: latest.percentage,
-          message: latest.message,
-          event_count: events.length,
-        };
+        try {
+          const raw = tryReadJson(join(progressDir, file));
+          const parsed = parseProgressFile(raw);
+          if (parsed !== null) progress[taskId] = parsed;
+        } catch (err) {
+          log.warn(`Failed to read progress file ${file}: ${errorMessage(err)}`);
+        }
       }
       if (Object.keys(progress).length === 0) progress = undefined;
     }
-  } catch {
-    // progress dir does not exist or is unreadable — skip
+  } catch (err) {
+    if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+      log.warn(`Failed to read progress directory ${progressDir}: ${errorMessage(err)}`);
+    }
   }
 
   // ── Read checkpoint data ──────────────────────────────────────
   const checkpointDir = join(stateDir, "checkpoints");
   let checkpoints: MonitorSnapshot["checkpoints"];
   try {
-    const files = readdirSync(checkpointDir).filter((f) => f.endsWith(".json"));
+    const files = readdirSync(checkpointDir)
+      .filter((f) => f.endsWith(".json"))
+      .sort();
     if (files.length > 0) {
       checkpoints = {};
       for (const file of files) {
         const taskId = file.replace(/\.json$/, "");
-        const raw = tryReadJson(join(checkpointDir, file));
-        if (!Array.isArray(raw) || raw.length === 0) continue;
-        const entries = raw as RawCheckpointEntry[];
-        // Sort by created_at descending, take latest
-        entries.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-        const latest = entries[0];
-        checkpoints[taskId] = {
-          checkpoint_id: latest.checkpoint_id,
-          phase: latest.phase,
-          completed_count: latest.completed_items.length,
-          remaining_count: latest.remaining_items.length,
-          created_at: latest.created_at,
-        };
+        try {
+          const raw = tryReadJson(join(checkpointDir, file));
+          const parsed = parseCheckpointFile(raw);
+          if (parsed !== null) checkpoints[taskId] = parsed;
+        } catch (err) {
+          log.warn(`Failed to read checkpoint file ${file}: ${errorMessage(err)}`);
+        }
       }
       if (Object.keys(checkpoints).length === 0) checkpoints = undefined;
     }
-  } catch {
-    // checkpoint dir does not exist or is unreadable — skip
+  } catch (err) {
+    if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) {
+      log.warn(`Failed to read checkpoint directory ${checkpointDir}: ${errorMessage(err)}`);
+    }
   }
 
   return {
@@ -392,6 +431,8 @@ export function readMonitorSnapshot(projectDir: string, tailChars = 0): MonitorS
     tasks,
     activeFunctions,
     loops: filteredLoops,
+    // Legacy surface: v2 engine graphs are surfaced via `engineGraphs`; the
+    // field is kept as an empty array for existing snapshot consumers.
     graphSessions: [],
     engineGraphs,
     graphEvents,

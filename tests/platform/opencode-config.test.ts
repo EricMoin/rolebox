@@ -77,6 +77,26 @@ function writeDocument(name: "opencode.json" | "opencode.jsonc", content: string
   writeFileSync(join(configHome, name), content, "utf-8");
 }
 
+/** Write one opencode document into an arbitrary directory, creating it. */
+function writeIn(
+  dir: string,
+  name: "opencode.json" | "opencode.jsonc",
+  content: string,
+): string {
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, name);
+  writeFileSync(path, content, "utf-8");
+  return path;
+}
+
+/** The merged provider map, or {} when the merge produced none. */
+function providers(config: Record<string, unknown> | null): Record<string, unknown> {
+  const provider = config?.provider;
+  return typeof provider === "object" && provider !== null
+    ? (provider as Record<string, unknown>)
+    : {};
+}
+
 /** Whether a usable `git` binary is on PATH, detected once. */
 function detectGit(): boolean {
   const result = spawnSync("git", ["--version"], { stdio: "ignore" });
@@ -253,31 +273,11 @@ describe("loadOpencodeConfig", () => {
 // ── Project-level documents ───────────────────────────────────────
 
 describe("opencode project-level documents", () => {
-  /** Write one opencode document into an arbitrary directory, creating it. */
-  function writeIn(
-    dir: string,
-    name: "opencode.json" | "opencode.jsonc",
-    content: string,
-  ): string {
-    mkdirSync(dir, { recursive: true });
-    const path = join(dir, name);
-    writeFileSync(path, content, "utf-8");
-    return path;
-  }
-
   /** A document declaring one model under one provider. */
   function providerDocument(provider: string, model: string, display: string): string {
     return JSON.stringify({
       provider: { [provider]: { models: { [model]: { name: display } } } },
     });
-  }
-
-  /** The merged provider map, or {} when the merge produced none. */
-  function providers(config: Record<string, unknown> | null): Record<string, unknown> {
-    const provider = config?.provider;
-    return typeof provider === "object" && provider !== null
-      ? (provider as Record<string, unknown>)
-      : {};
   }
 
   it("orders the global pair, then the plain kind outer→inner and the dot kind inner→outer", () => {
@@ -652,26 +652,6 @@ describe("opencode home-dot and OPENCODE_CONFIG_DIR layers", () => {
     return JSON.stringify({
       provider: { [provider]: { models: { m: { name: display } } } },
     });
-  }
-
-  /** Write one opencode document into `dir`, creating it. */
-  function writeIn(
-    dir: string,
-    name: "opencode.json" | "opencode.jsonc",
-    content: string,
-  ): string {
-    mkdirSync(dir, { recursive: true });
-    const path = join(dir, name);
-    writeFileSync(path, content, "utf-8");
-    return path;
-  }
-
-  /** The merged provider map, or {} when the merge produced none. */
-  function providers(config: Record<string, unknown> | null): Record<string, unknown> {
-    const provider = config?.provider;
-    return typeof provider === "object" && provider !== null
-      ? (provider as Record<string, unknown>)
-      : {};
   }
 
   it("orders all eight layers: global pair, project walk, home-dot pair, override pair", () => {

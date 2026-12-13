@@ -7,8 +7,12 @@
  * @module
  */
 
+import { createSubLogger } from "../../logger.ts";
 import type { NotificationState, RecoveryMetrics } from "./types.ts";
 import { tryReadJson, listStateFiles } from "./reader-utils.ts";
+import { isRecord, parseNotificationState, parseRecoveryMetrics } from "./validation.ts";
+
+const log = createSubLogger("monitor-reader");
 
 /**
  * Scan the state directory for notification sidecar files (notifications-*.json)
@@ -24,53 +28,12 @@ export function readNotificationState(stateDir: string): NotificationState | nul
 
   for (const filePath of notifFiles) {
     const raw = tryReadJson(filePath);
-    if (!raw || typeof raw !== "object") continue;
-    const obj = raw as Record<string, unknown>;
-
-    const enabled = typeof obj.enabled === "boolean" ? obj.enabled : true;
-    let quietHoursActive = false;
-
-    // Compute quietHoursActive from quietHours config if present
-    if (typeof obj.quietHours === "object" && obj.quietHours !== null) {
-      const qh = obj.quietHours as Record<string, unknown>;
-      if (qh.enabled === true) {
-        // Best-effort: if quiet hours are configured as enabled, report active
-        // A full evaluation would require time-of-day checking
-        quietHoursActive = true;
-      }
+    if (!isRecord(raw)) {
+      if (raw !== null) log.warn(`${filePath}: malformed notification state; skipped`);
+      continue;
     }
-
-    // Throttle stats if available
-    let throttleStats: { recentCount: number; windowMs: number } | undefined;
-    if (typeof obj.throttle === "object" && obj.throttle !== null) {
-      const th = obj.throttle as Record<string, unknown>;
-      if (typeof th.windowMs === "number" && typeof th.maxPerWindow === "number") {
-        throttleStats = {
-          recentCount: th.maxPerWindow as number,
-          windowMs: th.windowMs as number,
-        };
-      }
-    }
-
-    // Recent notification events if stored
-    const recentEvents: Array<{ ts: string; type: string }> = [];
-    if (Array.isArray(obj.recentEvents)) {
-      for (const evt of obj.recentEvents) {
-        if (
-          evt &&
-          typeof evt === "object" &&
-          typeof (evt as Record<string, unknown>).ts === "string" &&
-          typeof (evt as Record<string, unknown>).type === "string"
-        ) {
-          recentEvents.push({
-            ts: (evt as Record<string, unknown>).ts as string,
-            type: (evt as Record<string, unknown>).type as string,
-          });
-        }
-      }
-    }
-
-    return { enabled, quietHoursActive, recentEvents, throttleStats };
+    const parsed = parseNotificationState(raw);
+    if (parsed !== null) return parsed;
   }
 
   return null;
@@ -78,8 +41,8 @@ export function readNotificationState(stateDir: string): NotificationState | nul
 
 /**
  * Parse the `recovery` key from the metrics-*.json sidecar file.
- * Returns a RecoveryMetrics object when the key is present and valid,
- * or null when absent, malformed, or the metrics file doesn't exist.
+ * Returns a validated RecoveryMetrics object when the key is present and
+ * complete, or null when absent, malformed, or the metrics file doesn't exist.
  *
  * The `recovery` key is optional in the persisted file — absent when no
  * recovery engine is wired or when ROLEBOX_METRICS is disabled.
@@ -90,19 +53,18 @@ export function readRecoveryMetrics(stateDir: string): RecoveryMetrics | null {
 
   for (const filePath of metricsFiles) {
     const raw = tryReadJson(filePath);
-    if (!raw || typeof raw !== "object") continue;
-    const obj = raw as Record<string, unknown>;
-    const recovery = obj.recovery;
-    if (!recovery || typeof recovery !== "object") continue;
-    const r = recovery as Record<string, unknown>;
-    if (
-      typeof r.totalAttempts === "number" &&
-      typeof r.successfulRecoveries === "number" &&
-      typeof r.abortedChains === "number" &&
-      typeof r.exhaustedChains === "number"
-    ) {
-      return r as unknown as RecoveryMetrics;
+    if (!isRecord(raw) || raw.recovery === undefined) continue;
+    if (!isRecord(raw.recovery)) {
+      log.warn(`${filePath}: malformed recovery metrics; skipped`);
+      continue;
     }
+    const { metrics, warnings } = parseRecoveryMetrics(raw.recovery, filePath);
+    for (const warning of warnings) log.warn(warning);
+    if (metrics === null) {
+      log.warn(`${filePath}: incomplete recovery metrics; skipped`);
+      continue;
+    }
+    return metrics;
   }
 
   return null;

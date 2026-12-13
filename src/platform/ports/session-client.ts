@@ -18,6 +18,31 @@ import type {
 
 export type SessionActivity = "running" | "idle" | "interrupted" | "unknown";
 
+/**
+ * One content part accepted by {@link ISessionClient.prompt} and
+ * {@link ISessionClient.promptSync}.
+ *
+ * Shared structure rather than a closed discriminated union: adapters keep
+ * their existing acceptance of host-specific part types (coercing or joining
+ * them as each host requires), while callers and adapters now name the same
+ * shape instead of repeating `{ type: string; text: string }` inline.
+ */
+export interface SessionPromptPart {
+  type: string;
+  text: string;
+}
+
+/**
+ * One content part returned by {@link ISessionClient.promptSync}.
+ *
+ * `text` is optional because a host response can carry parts whose payload is
+ * not text (tool calls, reasoning markers, file references).
+ */
+export interface SessionPromptResultPart {
+  type: string;
+  text?: string;
+}
+
 export interface ISessionClient {
   /** List sessions, optionally filtered by directory. */
   list(directory?: string): Promise<SessionInfo[]>;
@@ -74,7 +99,7 @@ export interface ISessionClient {
   prompt(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       noReply?: boolean;
       system?: string;
       agent?: string;
@@ -99,11 +124,11 @@ export interface ISessionClient {
   promptSync(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       agent?: string;
       signal?: AbortSignal;
     },
-  ): Promise<{ parts: Array<{ type: string; text?: string }> } | null>;
+  ): Promise<{ parts: Array<SessionPromptResultPart> } | null>;
 
   /**
    * Create a new session.

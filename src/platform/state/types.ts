@@ -37,7 +37,7 @@ export interface TaskSnapshot {
   lastProgressUpdate?: string;
   /** Whether the sub-agent has produced any output so far */
   hasProducedOutput?: boolean;
-  /** Total number of tool calls observed */
+  /** Tool calls observed in the task's current run (`progress.toolCalls`). */
   toolCalls?: number;
   /** Consecutive fetch failures since last successful progress update */
   consecutiveFetchFailures?: number;
@@ -80,7 +80,9 @@ export interface MonitorSnapshot {
   recovery?: RecoveryMetrics;
   /** Non-terminal loop execution snapshots */
   loops: LoopSnapshot[];
-  /** Full graph execution state snapshots (frontier, completed, status) */
+  /** Legacy graph-session snapshots retained for existing consumers. The
+   *  reader no longer sources legacy graph files (v2 engine graphs surface in
+   *  {@link engineGraphs}) and always emits an empty array here. */
   graphSessions: GraphSessionSnapshot[];
   /** Rich graph execution engine (v2) snapshots, read from engine-*.json files.
    *  Surfaced unfiltered: the engine is a multi-agent primitive with no
@@ -139,6 +141,8 @@ export interface LoopSnapshot {
   activeWorkerSessionId?: string;
 }
 
+/** Legacy single-graph session projection retained for snapshot consumers; the
+ *  current reader surfaces v2 engine graphs as {@link EngineGraphSnapshot}. */
 export interface GraphSessionSnapshot {
   /** Session ID of the graph session */
   sessionId: string;

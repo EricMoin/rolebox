@@ -2,9 +2,9 @@
  * Shared types for the per-harness model catalogs.
  *
  * Each sync target owns its catalog reader under this directory
- * (`opencode.ts`, `dsh.ts`, `pi.ts`), so harness-specific knowledge about
- * where a tool declares its models lives WITH that harness rather than in the
- * CLI dispatcher (src/platform/registry.ts:1-20).
+ * (`opencode.ts`, `dsh.ts`, `pi.ts`, `antigravity.ts`), so harness-specific
+ * knowledge about where a tool declares its models lives WITH that harness
+ * rather than in the CLI dispatcher (src/platform/registry.ts:1-20).
  *
  * @module
  */
@@ -38,8 +38,8 @@ export interface ModelReadOptions {
   configDir?: string;
   /**
    * Project directory whose project-level documents participate. Only the
-   * opencode reader consumes it; dsh and pi have no project-level config that
-   * has been measured.
+   * opencode reader consumes it; dsh, pi and antigravity have no project-level
+   * config that has been measured.
    */
   projectDir?: string;
 }

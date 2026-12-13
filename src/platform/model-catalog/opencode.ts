@@ -13,23 +13,8 @@
  */
 
 import { loadOpencodeConfig } from "../opencode-config.ts";
+import { asRecord, providerModelOption, sortModelOptions } from "./helpers.ts";
 import type { ModelOption, ModelReadOptions } from "./types.ts";
-
-// ── Helpers ───────────────────────────────────────────────────────
-
-/**
- * Narrow an unknown value to a plain object record.
- *
- * Arrays are rejected along with `null` and primitives, so an array-valued
- * `models` node is skipped instead of being read as an index-keyed map
- * (`provider/0`, `provider/1`, ...).
- */
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
 
 // ── Public API ────────────────────────────────────────────────────
 
@@ -71,30 +56,11 @@ export function readOpencodeCatalog(opts: ModelReadOptions = {}): ModelOption[] 
     if (models === null) continue;
 
     for (const [modelKey, modelValue] of Object.entries(models)) {
-      const entry = asRecord(modelValue);
-      if (entry === null) {
-        // If model entry is not an object, use the key as display name
-        results.push({
-          id: `${providerKey}/${modelKey}`,
-          name: modelKey,
-          provider: providerKey,
-        });
-        continue;
-      }
-
-      const displayName =
-        typeof entry.name === "string" && entry.name.length > 0
-          ? entry.name
-          : modelKey;
-
-      results.push({
-        id: `${providerKey}/${modelKey}`,
-        name: displayName,
-        provider: providerKey,
-      });
+      // A non-object model entry (or one without a usable name) falls back to
+      // the model key as the display name.
+      results.push(providerModelOption(providerKey, modelKey, asRecord(modelValue)?.name));
     }
   }
 
-  results.sort((a, b) => a.id.localeCompare(b.id));
-  return results;
+  return sortModelOptions(results);
 }

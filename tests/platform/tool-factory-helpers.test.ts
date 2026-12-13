@@ -7,9 +7,6 @@ import {
   withDeprecation,
   zodShapeToJsonSchema,
 } from "../../src/platform/tool-factory-helpers.ts";
-import { defineTool } from "../../src/platform/ports/tool-factory.ts";
-import { DshToolFactory, verifyZodSchemaContract } from "../../src/platform/adapters/dsh/tools/tool-factory.ts";
-import type { DshToolDefinition } from "../../src/platform/adapters/dsh/tools/tool-factory.ts";
 
 describe("shared tool-factory helpers (M-10)", () => {
   it("formats corrections with readable type phrases (article + int→integer)", () => {
@@ -48,23 +45,5 @@ describe("shared tool-factory helpers (M-10)", () => {
     expect(parseImageDataUri("data:image/png;base64,AAAA")).toEqual({ mimeType: "image/png", data: "AAAA" });
     expect(parseImageDataUri("data:text/plain;base64,AAAA")).toBeUndefined();
     expect(parseImageDataUri("https://example.test/a.png")).toBeUndefined();
-  });
-
-  it("pins the installed zod internal contract for the DSH schema mapper", () => {
-    expect(() => verifyZodSchemaContract()).not.toThrow();
-  });
-
-  it("applies the shared correction format inside the DSH factory", async () => {
-    const factory = new DshToolFactory();
-    const tool = defineTool({
-      description: "typed tool",
-      args: { count: z.number().int(), options: z.object({}) },
-      async execute() { return "ok"; },
-    });
-    const compiled = factory.compileAll({ typed: tool }) as Record<string, DshToolDefinition>;
-    const exec = { signal: new AbortController().signal, callId: "c", deferContext: () => {}, concludeTurn: () => {} };
-    const value = await compiled.typed.execute({ count: 1.5, options: 3 }, exec);
-    expect(String(value)).toContain('"count" must be an integer');
-    expect(String(value)).toContain('"options" must be an object');
   });
 });

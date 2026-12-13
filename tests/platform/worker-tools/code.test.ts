@@ -123,6 +123,19 @@ describe("worker code execution", () => {
     } finally { complete?.("eventually completed"); }
   });
 
+  test("validates execution limits with the shared bounded-integer errors", async () => {
+    const session = createWorkerToolSession({ registry: registry(async () => 1), allowedTools: ["service.*"], presentation: { mode: "code" } });
+    await expect(session.runCode("return 1", { timeoutMs: 0 })).rejects.toThrow(
+      "timeoutMs must be an integer between 1 and 120000",
+    );
+    await expect(session.runCode("return 1", { maxResultBytes: Number.NaN })).rejects.toThrow(
+      "maxResultBytes must be an integer between 1 and 1048576",
+    );
+    await expect(session.runCode("return 1", { maxCalls: 101 })).rejects.toThrow(
+      "maxCalls must be an integer between 1 and 100",
+    );
+  });
+
   test("enforces call, source, output and argument budgets", async () => {
     let invocations = 0;
     const session = createWorkerToolSession({ registry: registry(async () => { invocations++; return 1; }), allowedTools: ["service.*"], presentation: { mode: "code" } });

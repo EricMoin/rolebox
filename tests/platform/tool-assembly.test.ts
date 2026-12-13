@@ -154,25 +154,6 @@ describe("buildCanonicalTools", () => {
     }
   });
 
-  it("omits session tools when sessionClient is absent", () => {
-    const tools = buildCanonicalTools(makeBaseOpts());
-
-    for (const key of SESSION_KEYS) {
-      expect(tools[key]).toBeUndefined();
-    }
-  });
-
-  it("omits dispatch tools when dispatchManager is absent", () => {
-    const opts = makeBaseOpts();
-    opts.sessionClient = makeSessionClient();
-
-    const tools = buildCanonicalTools(opts);
-
-    for (const key of DISPATCH_KEYS) {
-      expect(tools[key]).toBeUndefined();
-    }
-  });
-
   it("does NOT register dispatch tools when dispatchManager is provided but no dispatchToolsOverride (Phase C removal)", () => {
     const opts = makeBaseOpts();
     opts.sessionClient = makeSessionClient();

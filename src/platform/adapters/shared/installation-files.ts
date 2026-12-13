@@ -33,18 +33,23 @@ export function normalizeLinkTarget(raw: string): string {
 /** Whether the existing symlink at `linkPath` already points at `targetDir`. */
 export function linkPointsAt(linkPath: string, targetDir: string): boolean {
   try {
-    return resolve(normalizeLinkTarget(readlinkSync(linkPath))) === resolve(targetDir);
+    // A relative symlink target is relative to the link's directory, not process.cwd().
+    const rawTarget = normalizeLinkTarget(readlinkSync(linkPath));
+    return resolve(dirname(linkPath), rawTarget) === resolve(targetDir);
   } catch {
     return false;
   }
 }
 
+/** Result of {@link ensureSkillsLink}: a non-symlink entry is preserved and reported. */
+export type SkillsLinkStatus = "linked" | "unchanged" | "preserved-non-symlink";
+
 /**
  * Expose a shared skills directory through a plugin-local symlink.
  * Only a symlink is ever created or replaced; a real directory/file is left
- * untouched.
+ * untouched and reported as `preserved-non-symlink` so callers can warn.
  */
-export function ensureSkillsLink(linkPath: string, targetDir: string): void {
+export function ensureSkillsLink(linkPath: string, targetDir: string): SkillsLinkStatus {
   let linkStat: ReturnType<typeof lstatSync> | null = null;
   try {
     linkStat = lstatSync(linkPath);
@@ -53,12 +58,13 @@ export function ensureSkillsLink(linkPath: string, targetDir: string): void {
   }
   if (linkStat === null) {
     createDirSymlink(targetDir, linkPath);
-    return;
+    return "linked";
   }
-  if (!linkStat.isSymbolicLink()) return;
-  if (linkPointsAt(linkPath, targetDir)) return;
+  if (!linkStat.isSymbolicLink()) return "preserved-non-symlink";
+  if (linkPointsAt(linkPath, targetDir)) return "unchanged";
   unlinkSync(linkPath);
   createDirSymlink(targetDir, linkPath);
+  return "linked";
 }
 
 /** Walk up from a module URL to the package root containing package.json. */
@@ -73,17 +79,31 @@ export function resolvePackageRoot(moduleUrl: string): string {
   throw new Error(`Could not resolve the rolebox package root from ${moduleUrl}`);
 }
 
-/** Read the `version` field of a package root's package.json. */
+/** Read and validate the `version` field of a package root's package.json. */
 export function readPackageVersion(packageRoot: string): string {
-  const pkg = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf-8")) as {
-    version: string;
-  };
-  return pkg.version;
+  const packagePath = join(packageRoot, "package.json");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(packagePath, "utf-8"));
+  } catch (error) {
+    throw new Error(`Could not read the rolebox package manifest at ${packagePath}`, { cause: error });
+  }
+  const version = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && "version" in parsed
+    ? parsed.version
+    : undefined;
+  if (typeof version !== "string" || version.length === 0) {
+    throw new Error(`Invalid package version in ${packagePath}`);
+  }
+  return version;
 }
 
 /** SHA-256 hex digest. */
 export function sha256Digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === code;
 }
 
 /** Whether a filesystem entry exists (lstat; throws non-ENOENT errors). */
@@ -92,9 +112,7 @@ export function pathExists(filePath: string): boolean {
     lstatSync(filePath);
     return true;
   } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") {
-      return false;
-    }
+    if (hasErrorCode(error, "ENOENT")) return false;
     throw error;
   }
 }
@@ -123,16 +141,19 @@ export function sameManagedFile(filePath: string, previous: ManagedAgentFile | u
  */
 export function writeFileAtomic(filePath: string, content: string): void {
   const temporary = `${filePath}.${randomUUID()}.tmp`;
+  let failed = false;
   try {
     writeFileSync(temporary, content, { encoding: "utf-8", flag: "wx", mode: 0o600 });
     renameSync(temporary, filePath);
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     try {
       unlinkSync(temporary);
     } catch (error) {
-      if (!(typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")) {
-        throw error;
-      }
+      // Preserve the original write/rename failure; cleanup is best-effort on that path.
+      if (!failed && !hasErrorCode(error, "ENOENT")) throw error;
     }
   }
 }

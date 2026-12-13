@@ -4,6 +4,9 @@
  */
 
 import type { z } from "zod";
+import type { ToolResult } from "../utils/tool-types.ts";
+
+export type { ToolAttachment, ToolResult } from "../utils/tool-types.ts";
 
 // ── Tool types ───────────────────────────────────────────────────────────────
 
@@ -31,22 +34,6 @@ export type CanonicalToolContext = {
     metadata: Record<string, unknown>;
   }): Promise<void>;
 };
-
-export type ToolAttachment = {
-  type: "file";
-  mime: string;
-  url: string;
-  filename?: string;
-};
-
-export type ToolResult =
-  | string
-  | {
-      title?: string;
-      output: string;
-      metadata?: Record<string, unknown>;
-      attachments?: ToolAttachment[];
-    };
 
 /**
  * Optional deprecation info for a tool definition.

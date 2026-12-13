@@ -30,6 +30,10 @@ import {
   antigravityPlatformPaths,
   type PlatformPaths,
 } from "./paths.ts";
+
+// Path resolution is defined alongside the pure path builders in utils and
+// re-exported here for existing callers.
+export { resolvePlatformPaths } from "../utils/platform-paths.ts";
 import { PLUGIN_ID } from "../constants.ts";
 import { getOpencodeConfigPaths, loadOpencodeConfig } from "./opencode-config.ts";
 import {
@@ -449,17 +453,6 @@ export function getPlatformDescriptor(id: string): PlatformDescriptor {
     );
   }
   return found;
-}
-
-/**
- * Resolve platform paths leniently: an unknown or omitted id falls back to
- * opencode. This is the contract runtime entry points (factory, agent-file
- * helpers) rely on, where a missing platformId means "the default host".
- */
-export function resolvePlatformPaths(id?: string): PlatformPaths {
-  if (!id) return defaultPlatformPaths();
-  const found = PLATFORM_REGISTRY.find((p) => p.id === id);
-  return found ? found.paths() : defaultPlatformPaths();
 }
 
 let warnedUndeclaredPlatform = false;

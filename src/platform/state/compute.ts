@@ -19,14 +19,19 @@ export const CONCURRENCY_GAUGE_LIMIT = "concurrency_limit";
 // ── Duration calculation ──────────────────────────────────────────
 
 export function computeDurationMs(startedAt: string | undefined, completedAt?: string): number {
-  try {
-    const start = startedAt ? new Date(startedAt).getTime() : NaN;
-    if (isNaN(start)) return 0;
-    const end = completedAt ? new Date(completedAt).getTime() : Date.now();
-    return Math.max(0, end - start);
-  } catch {
-    return 0;
+  if (!startedAt) return 0;
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return 0;
+  let end: number;
+  if (completedAt !== undefined && completedAt !== "") {
+    const parsedEnd = Date.parse(completedAt);
+    if (!Number.isFinite(parsedEnd)) return 0;
+    end = parsedEnd;
+  } else {
+    end = Date.now();
   }
+  if (!Number.isFinite(end)) return 0;
+  return Math.max(0, end - start);
 }
 
 // ── Dispatch summary ──────────────────────────────────────────────
@@ -87,15 +92,24 @@ export function computeConcurrencyStatus(
   const result: ConcurrencyStatus = { active: 0, limit: 0, queued: 0 };
 
   if (!metrics) return result;
+  // Guard the boundary even though callers should pass validated metrics: a
+  // malformed/null gauges record must not throw or inject NaN into totals.
+  const rawGauges: unknown = metrics.gauges;
+  if (typeof rawGauges !== "object" || rawGauges === null || Array.isArray(rawGauges)) {
+    return result;
+  }
 
   // Aggregate across all model keys by matching gauge name prefix
-  for (const [key, gs] of Object.entries(metrics.gauges)) {
+  for (const [key, rawGauge] of Object.entries(rawGauges)) {
+    if (typeof rawGauge !== "object" || rawGauge === null || Array.isArray(rawGauge)) continue;
+    const value = (rawGauge as { value?: unknown }).value;
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
     if (key.startsWith(CONCURRENCY_GAUGE_ACTIVE + "{") || key === CONCURRENCY_GAUGE_ACTIVE) {
-      result.active += gs.value;
+      result.active += value;
     } else if (key.startsWith(CONCURRENCY_GAUGE_QUEUED + "{") || key === CONCURRENCY_GAUGE_QUEUED) {
-      result.queued += gs.value;
+      result.queued += value;
     } else if (key.startsWith(CONCURRENCY_GAUGE_LIMIT + "{") || key === CONCURRENCY_GAUGE_LIMIT) {
-      result.limit += gs.value;
+      result.limit += value;
     }
   }
 

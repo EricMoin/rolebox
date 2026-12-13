@@ -1,6 +1,6 @@
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
@@ -9,6 +9,12 @@ import {
   piPlatformPaths,
 } from "../../src/platform/paths.ts";
 import { resolveRoleboxDirectories } from "../../src/platform/factory.ts";
+import {
+  forbiddenImports,
+  importReferences,
+  parseSourceText,
+  readSource,
+} from "../helpers/ast-inspect.ts";
 
 const ORIGINAL_HOME = process.env.HOME;
 const ORIGINAL_DSH_HOME = process.env.DSH_HOME;
@@ -180,25 +186,32 @@ describe("platform path modules stay free of platform SDK imports", () => {
     resolve(import.meta.dirname, "../../src/platform/paths.ts"),
     resolve(import.meta.dirname, "../../src/platform/factory.ts"),
   ];
-
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
-    }
-    return specifiers;
-  }
+  const importsPlatformSdk = (specifier: string) =>
+    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/");
 
   it("contains no @deepseek-ai/* or @opencode-ai/* imports", () => {
     for (const file of FILES) {
-      const specifiers = extractImportSpecifiers(readFileSync(file, "utf-8"));
-      const forbidden = specifiers.filter(
-        (s) => s.includes("@deepseek-ai/") || s.includes("@opencode-ai/"),
+      const source = readSource(file);
+      expect(importReferences(source).length, `${file} has imports to inspect`).toBeGreaterThan(0);
+      const forbidden = forbiddenImports(source, importsPlatformSdk).map(
+        (reference) => reference.specifier,
       );
       expect(forbidden, `${file} imports platform SDK packages`).toEqual([]);
     }
+  });
+
+  it("flags platform SDK imports in fixtures via AST and ignores comments and strings", () => {
+    const violating = parseSourceText([
+      'import type { Plugin } from "@deepseek-ai/dsh-plugin";',
+      'import { tool } from "@opencode-ai/plugin";',
+    ].join("\n"));
+    const benign = parseSourceText([
+      '// import { tool } from "@opencode-ai/plugin";',
+      'const note = "@deepseek-ai/dsh-plugin";',
+      'import { join } from "node:path";',
+    ].join("\n"));
+    expect(forbiddenImports(violating, importsPlatformSdk).map((reference) => reference.specifier))
+      .toEqual(["@deepseek-ai/dsh-plugin", "@opencode-ai/plugin"]);
+    expect(forbiddenImports(benign, importsPlatformSdk)).toEqual([]);
   });
 });

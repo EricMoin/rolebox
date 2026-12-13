@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { antigravityPlatformPaths } from "../paths.ts";
 import { parseJsonc } from "../../utils/jsonc.ts";
+import { asRecord, nonEmptyString, providerModelOption, sortModelOptions } from "./helpers.ts";
 import type { ModelOption, ModelReadOptions } from "./types.ts";
 
 /** Built-in Antigravity model tier aliases accepted by agents and ConversationService. */
@@ -22,13 +23,6 @@ export const ANTIGRAVITY_MODEL_TIERS: readonly ModelOption[] = [
   { id: "flash_lite", name: "Flash Lite (lightest tier)", provider: "antigravity" },
   { id: "pro", name: "Pro (deep reasoning tier)", provider: "antigravity" },
 ] as const;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
 
 /**
  * Resolve the optional Antigravity models document
@@ -61,19 +55,17 @@ export function readAntigravityCatalog(opts: ModelReadOptions = {}): ModelOption
           const provider = asRecord(providerValue);
           if (!provider || !Array.isArray(provider.models)) continue;
           for (const modelValue of provider.models) {
-            if (typeof modelValue === "string" && modelValue.length > 0) {
-              const id = `${providerId}/${modelValue}`;
-              byId.set(id, { id, name: modelValue, provider: providerId });
+            const directId = nonEmptyString(modelValue);
+            if (directId !== null) {
+              const option = providerModelOption(providerId, directId, directId);
+              byId.set(option.id, option);
               continue;
             }
             const entry = asRecord(modelValue);
-            if (!entry || typeof entry.id !== "string" || entry.id.length === 0) continue;
-            const id = `${providerId}/${entry.id}`;
-            const name =
-              typeof entry.name === "string" && entry.name.length > 0
-                ? entry.name
-                : entry.id;
-            byId.set(id, { id, name, provider: providerId });
+            const modelId = entry === null ? null : nonEmptyString(entry.id);
+            if (entry === null || modelId === null) continue;
+            const option = providerModelOption(providerId, modelId, entry.name);
+            byId.set(option.id, option);
           }
         }
       }
@@ -82,5 +74,5 @@ export function readAntigravityCatalog(opts: ModelReadOptions = {}): ModelOption
     }
   }
 
-  return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return sortModelOptions([...byId.values()]);
 }

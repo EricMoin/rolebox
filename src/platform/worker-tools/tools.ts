@@ -2,7 +2,7 @@ import { z } from "zod";
 import { defineTool } from "../ports/tool-factory.ts";
 import type { CanonicalToolContext, CanonicalToolDef, ToolAttachment, ToolResult } from "../types.ts";
 import { WorkerToolAccessError, type WorkerToolSession } from "./session.ts";
-import { WorkerCodeError } from "./code.ts";
+import { MAX_CALLS, MAX_RESULT_BYTES, MAX_SOURCE_BYTES, MAX_TIMEOUT_MS, WorkerCodeError } from "./code.ts";
 import type { Awaitable } from "./types.ts";
 
 export interface WorkerCapabilityToolOptions {
@@ -29,10 +29,10 @@ export function createWorkerCapabilityTools(options: WorkerCapabilityToolOptions
   });
   const directorySchema = options.discoveryOnly ? directory : invocationDirectory;
   const codeArgs = {
-    source: z.string().min(1).max(65_536).describe("Async JavaScript body. Use await tools.call(name, args), tools[name](args), tools.list(query), tools.describe(name), emit(value), and return. Imports and timers are unavailable. Execution uses a disposable process, not an OS sandbox."),
-    timeoutMs: z.number().int().min(1).max(120_000).optional(),
-    maxResultBytes: z.number().int().min(1).max(1_048_576).optional(),
-    maxCalls: z.number().int().min(1).max(100).optional(),
+    source: z.string().min(1).max(MAX_SOURCE_BYTES).describe("Async JavaScript body. Use await tools.call(name, args), tools[name](args), tools.list(query), tools.describe(name), emit(value), and return. Imports and timers are unavailable. Execution uses a disposable process, not an OS sandbox."),
+    timeoutMs: z.number().int().min(1).max(MAX_TIMEOUT_MS).optional(),
+    maxResultBytes: z.number().int().min(1).max(MAX_RESULT_BYTES).optional(),
+    maxCalls: z.number().int().min(1).max(MAX_CALLS).optional(),
   };
   return {
     graph_worker_tools: defineTool({
@@ -74,12 +74,23 @@ export function createWorkerCapabilityTools(options: WorkerCapabilityToolOptions
   };
 }
 
+/** Maximum recursion depth for attachment collection in nested payloads. */
+const MAX_ATTACHMENT_DEPTH = 16;
+
+function stringifyResult(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return "[unserializable result]";
+  }
+}
+
 /** Retain native payloads for adapters, alongside portable text and media attachments. */
 export function formatWorkerToolResult(value: unknown): ToolResult {
   const attachments: ToolAttachment[] = [];
-  collectAttachments(value, attachments);
+  collectAttachments(value, attachments, new WeakSet(), 0);
   return {
-    output: typeof value === "string" ? value : JSON.stringify(value) ?? "null",
+    output: typeof value === "string" ? value : stringifyResult(value),
     metadata: { nativeResult: value, ...(hasToolError(value) ? { error: true } : {}) },
     ...(attachments.length ? { attachments } : {}),
   };
@@ -93,8 +104,16 @@ function hasToolError(value: unknown): boolean {
   return false;
 }
 
-function collectAttachments(value: unknown, attachments: ToolAttachment[]): void {
+function collectAttachments(
+  value: unknown,
+  attachments: ToolAttachment[],
+  seen: WeakSet<object>,
+  depth: number,
+): void {
+  if (depth > MAX_ATTACHMENT_DEPTH) return;
   if (value === null || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
   const object = value as Record<string, unknown>;
   if (Array.isArray(object.attachments)) {
     for (const item of object.attachments) {
@@ -115,8 +134,8 @@ function collectAttachments(value: unknown, attachments: ToolAttachment[]): void
     }
   }
   if ("emitted" in object && Array.isArray(object.emitted)) {
-    for (const item of object.emitted) collectAttachments(item, attachments);
-    collectAttachments(object.value, attachments);
+    for (const item of object.emitted) collectAttachments(item, attachments, seen, depth + 1);
+    collectAttachments(object.value, attachments, seen, depth + 1);
   }
 }
 
