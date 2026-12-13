@@ -13,11 +13,9 @@
 
 import { describe, it, expect } from "vitest";
 import {
-  OPENCODE2_EVENT_TYPE_MAP,
   mapOpencode2EventType,
   normalizeOpencode2Event,
 } from "../../../../src/platform/adapters/opencode2/event-bridge.ts";
-import type { CanonicalEventType } from "../../../../src/platform/ports/event-bridge.ts";
 
 /** One v2 envelope with an explicit data payload. */
 function v2Event(type: string, data: unknown): unknown {
@@ -34,33 +32,6 @@ function v2Event(type: string, data: unknown): unknown {
 // ── The mapped vocabulary ──────────────────────────────────────────────────
 
 describe("opencode2 event map", () => {
-  it("maps only canonical types the platform layer declares", () => {
-    const canonical: CanonicalEventType[] = [
-      "session.idle",
-      "session.status",
-      "session.updated",
-      "session.error",
-      "session.created",
-      "session.deleted",
-      "message.created",
-      "message.updated",
-      "message.completed",
-      "part.created",
-      "part.updated",
-      "unknown",
-    ];
-
-    for (const mapped of Object.values(OPENCODE2_EVENT_TYPE_MAP)) {
-      expect(canonical).toContain(mapped);
-    }
-  });
-
-  it("resolves every table key through mapOpencode2EventType", () => {
-    for (const [rawType, expected] of Object.entries(OPENCODE2_EVENT_TYPE_MAP)) {
-      expect(mapOpencode2EventType(rawType)).toBe(expected);
-    }
-  });
-
   it("resolves a v2 event the table does not carry to unknown", () => {
     // The permission events have no canonical counterpart at all: the canonical
     // set (src/platform/types.ts:89-101) has no permission variant, and the v1
@@ -73,6 +44,15 @@ describe("opencode2 event map", () => {
     // canonical message.updated has no v2 source — see the module comment.
     expect(mapOpencode2EventType("session.message.content.updated")).toBe("unknown");
     expect(mapOpencode2EventType("")).toBe("unknown");
+  });
+
+  it("resolves inherited Object.prototype names to unknown", () => {
+    for (const name of ["toString", "constructor", "__proto__", "hasOwnProperty"]) {
+      expect(mapOpencode2EventType(name)).toBe("unknown");
+      const event = normalizeOpencode2Event(v2Event(name, { sessionID: "ses_1" }));
+      expect(event.type).toBe("unknown");
+      expect(event.rawType).toBe(name);
+    }
   });
 });
 

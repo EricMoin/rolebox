@@ -17,8 +17,8 @@ import {
   mkdirSync,
   readdirSync,
   unlinkSync,
-  existsSync,
 } from "node:fs";
+import { dump as dumpYaml } from "js-yaml";
 import type { IAgentRegistrar } from "../../ports/agent-registrar.ts";
 import type { AgentDefinition } from "../../types.ts";
 import { ROLEBOX_AGENT_MARKER } from "../../../constants.ts";
@@ -27,21 +27,105 @@ import { createSubLogger, formatError } from "../../../logger.ts";
 
 const log = createSubLogger("sync");
 
+/** A sync result: the IDs that were successfully added, removed and left unchanged. */
+export interface OpencodeAgentSyncResult {
+  added: string[];
+  removed: string[];
+  unchanged: string[];
+}
+
+export type OpencodeAgentRegistrarOperation =
+  | "prepare-directory"
+  | "read-directory"
+  | "read"
+  | "write"
+  | "remove";
+
+/** One filesystem operation the registrar could not complete. */
+export interface OpencodeAgentRegistrarFailure {
+  readonly operation: OpencodeAgentRegistrarOperation;
+  readonly agentId?: string;
+  readonly path: string;
+  readonly message: string;
+}
+
+/**
+ * Raised when one or more agent-file operations fail. `failures` carries every
+ * failed operation; a `sync()` failure also carries the partial `result` that
+ * contains ONLY the operations that actually succeeded.
+ */
+export class OpencodeAgentRegistrarError extends Error {
+  readonly failures: readonly OpencodeAgentRegistrarFailure[];
+  readonly result?: OpencodeAgentSyncResult;
+
+  constructor(
+    failures: readonly OpencodeAgentRegistrarFailure[],
+    result?: OpencodeAgentSyncResult,
+  ) {
+    super(describeFailures(failures));
+    this.name = "OpencodeAgentRegistrarError";
+    this.failures = failures;
+    if (result !== undefined) this.result = result;
+  }
+}
+
+function describeFailures(failures: readonly OpencodeAgentRegistrarFailure[]): string {
+  const details = failures
+    .map((failure) => {
+      const subject = failure.agentId === undefined ? failure.path : `${failure.agentId} (${failure.path})`;
+      return `${failure.operation} ${subject}: ${failure.message}`;
+    })
+    .join("; ");
+  return `opencode agent registrar failed for ${String(failures.length)} operation(s): ${details}`;
+}
+
+function failureOf(
+  operation: OpencodeAgentRegistrarOperation,
+  filePath: string,
+  error: unknown,
+  agentId?: string,
+): OpencodeAgentRegistrarFailure {
+  return {
+    operation,
+    ...(agentId === undefined ? {} : { agentId }),
+    path: filePath,
+    message: formatError(error).message,
+  };
+}
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
 /**
  * Serialize an AgentDefinition into the markdown file content expected by
  * opencode agent file discovery (oh-my-openagent reads `~/.claude/agents/*.md`).
+ *
+ * The frontmatter is generated through js-yaml so a name/description/model
+ * containing colons, newlines, quotes or `---` stays a scalar value instead of
+ * breaking or injecting into the YAML document. The frontmatter MUST start on
+ * line 1, so the rolebox marker lives in the markdown body right after it.
  */
 function serializeAgentFile(agent: AgentDefinition): string {
-  const lines = [
-    ROLEBOX_AGENT_MARKER,
-    "---",
-    `name: ${agent.name}`,
-    `description: ${agent.description}`,
-  ];
-  if (agent.mode) lines.push(`mode: ${agent.mode}`);
-  if (agent.model) lines.push(`model: ${agent.model}`);
-  lines.push("---", "", agent.systemPrompt);
-  return lines.join("\n");
+  const frontmatter: Record<string, string> = {
+    name: agent.name,
+    description: agent.description,
+  };
+  if (agent.mode) frontmatter.mode = agent.mode;
+  if (agent.model) frontmatter.model = agent.model;
+  const yaml = dumpYaml(frontmatter, { lineWidth: -1, noRefs: true }).trimEnd();
+  return `---\n${yaml}\n---\n\n${ROLEBOX_AGENT_MARKER}\n\n${agent.systemPrompt}`;
+}
+
+function sortResult(result: OpencodeAgentSyncResult): OpencodeAgentSyncResult {
+  result.added.sort();
+  result.removed.sort();
+  result.unchanged.sort();
+  return result;
 }
 
 /**
@@ -59,139 +143,166 @@ export class OpencodeAgentRegistrar implements IAgentRegistrar {
   }
 
   async register(agentDefs: AgentDefinition[]): Promise<void> {
-    this.ensureDirectory();
+    this.ensureDirectoryOrThrow();
+    const failures: OpencodeAgentRegistrarFailure[] = [];
     for (const agent of agentDefs) {
       const filePath = this.agentPath(agent.id);
       const content = serializeAgentFile(agent);
       try {
         writeFileSync(filePath, content, "utf-8");
       } catch (err) {
-        log.warn("Failed to write agent file", { file: filePath, error: formatError(err) });
+        failures.push(failureOf("write", filePath, err, agent.id));
       }
     }
+    if (failures.length > 0) throw new OpencodeAgentRegistrarError(failures);
   }
 
   async unregister(agentIds: string[]): Promise<void> {
+    const failures: OpencodeAgentRegistrarFailure[] = [];
     for (const id of agentIds) {
       const filePath = this.agentPath(id);
+      let text: string;
       try {
-        if (existsSync(filePath)) {
-          const text = readFileSync(filePath, "utf-8");
-          if (text.includes(ROLEBOX_AGENT_MARKER)) {
-            unlinkSync(filePath);
-          }
-        }
+        text = readFileSync(filePath, "utf-8");
       } catch (err) {
-        log.debug("Failed to unregister agent file", {
-          path: filePath,
-          error: formatError(err),
-        });
+        // A missing agent file is already unregistered; anything else is a real failure.
+        if (isErrnoCode(err, "ENOENT") || isErrnoCode(err, "ENOTDIR")) continue;
+        failures.push(failureOf("read", filePath, err, id));
+        continue;
+      }
+      if (!text.includes(ROLEBOX_AGENT_MARKER)) continue;
+      try {
+        unlinkSync(filePath);
+      } catch (err) {
+        if (isErrnoCode(err, "ENOENT")) continue;
+        failures.push(failureOf("remove", filePath, err, id));
       }
     }
+    if (failures.length > 0) throw new OpencodeAgentRegistrarError(failures);
   }
 
-  async sync(
-    agentDefs: AgentDefinition[],
-  ): Promise<{ added: string[]; removed: string[]; unchanged: string[] }> {
-    this.ensureDirectory();
+  async sync(agentDefs: AgentDefinition[]): Promise<OpencodeAgentSyncResult> {
+    this.ensureDirectoryOrThrow();
 
+    const failures: OpencodeAgentRegistrarFailure[] = [];
     const newDefs = new Map(agentDefs.map((def) => [def.id, def]));
-    const existingIds = new Set<string>();
     const added: string[] = [];
     const removed: string[] = [];
     const unchanged: string[] = [];
+    const existing = new Map<string, string>();
+    const unreadableIds = new Set<string>();
 
-    // Scan existing rolebox-managed files.
+    let entries: string[];
     try {
-      const entries = readdirSync(this.agentsDirPath);
-      for (const file of entries) {
-        if (!file.endsWith(".md")) continue;
-        const id = file.replace(/\.md$/, "");
-        const filePath = path.join(this.agentsDirPath, file);
-        try {
-          const text = readFileSync(filePath, "utf-8");
-          if (!text.includes(ROLEBOX_AGENT_MARKER)) continue;
-          existingIds.add(id);
-
-          const newDef = newDefs.get(id);
-          if (!newDef) {
-            unlinkSync(filePath);
-            removed.push(id);
-          } else {
-            const expected = serializeAgentFile(newDef);
-            if (text === expected) {
-              unchanged.push(id);
-            } else {
-              added.push(id);
-            }
-          }
-        } catch (err) {
-          log.debug("Failed to read agent file", {
-            path: filePath,
-            error: formatError(err),
-          });
-        }
-      }
+      entries = readdirSync(this.agentsDirPath);
     } catch (err) {
-      log.debug("Failed to read agents directory", {
+      throw new OpencodeAgentRegistrarError([
+        failureOf("read-directory", this.agentsDirPath, err),
+      ]);
+    }
+
+    // Scan existing rolebox-managed files deterministically.
+    for (const file of [...entries].sort()) {
+      if (!file.endsWith(".md")) continue;
+      const id = file.slice(0, -3);
+      const filePath = path.join(this.agentsDirPath, file);
+      let text: string;
+      try {
+        text = readFileSync(filePath, "utf-8");
+      } catch (err) {
+        if (isErrnoCode(err, "ENOENT")) continue;
+        unreadableIds.add(id);
+        failures.push(failureOf("read", filePath, err, id));
+        continue;
+      }
+      if (text.includes(ROLEBOX_AGENT_MARKER)) existing.set(id, text);
+    }
+
+    const pendingWrites: AgentDefinition[] = [];
+    for (const id of [...existing.keys()].sort()) {
+      const newDef = newDefs.get(id);
+      const filePath = this.agentPath(id);
+      if (!newDef) {
+        try {
+          unlinkSync(filePath);
+          removed.push(id);
+        } catch (err) {
+          if (isErrnoCode(err, "ENOENT")) continue;
+          failures.push(failureOf("remove", filePath, err, id));
+        }
+        continue;
+      }
+      if (existing.get(id) === serializeAgentFile(newDef)) {
+        unchanged.push(id);
+      } else {
+        pendingWrites.push(newDef);
+      }
+    }
+
+    const scheduled = new Set(pendingWrites.map((def) => def.id));
+    for (const def of agentDefs) {
+      if (existing.has(def.id) || unreadableIds.has(def.id) || scheduled.has(def.id)) continue;
+      scheduled.add(def.id);
+      pendingWrites.push(def);
+    }
+
+    for (const def of pendingWrites) {
+      const filePath = this.agentPath(def.id);
+      try {
+        writeFileSync(filePath, serializeAgentFile(def), "utf-8");
+        added.push(def.id);
+      } catch (err) {
+        failures.push(failureOf("write", filePath, err, def.id));
+      }
+    }
+
+    const result = sortResult({ added, removed, unchanged });
+    if (failures.length > 0) throw new OpencodeAgentRegistrarError(failures, result);
+    return result;
+  }
+
+  async list(): Promise<string[]> {
+    try {
+      mkdirSync(this.agentsDirPath, { recursive: true });
+    } catch (err) {
+      log.warn("Failed to create agent directory for listing", {
         dir: this.agentsDirPath,
         error: formatError(err),
       });
     }
-
-    // Identify new agents (not seen in existing files).
-    for (const def of agentDefs) {
-      if (!existingIds.has(def.id)) {
-        added.push(def.id);
-      }
-    }
-
-    // Write all new/changed files.
-    for (const id of added) {
-      const def = newDefs.get(id)!;
-      const filePath = this.agentPath(id);
-      const content = serializeAgentFile(def);
-      try {
-        writeFileSync(filePath, content, "utf-8");
-      } catch (err) {
-        log.warn("Failed to write agent file", { file: filePath, error: formatError(err) });
-      }
-    }
-
-    return { added, removed, unchanged };
-  }
-
-  async list(): Promise<string[]> {
-    this.ensureDirectory();
     const result: string[] = [];
     try {
       const entries = readdirSync(this.agentsDirPath);
-      for (const file of entries) {
+      for (const file of [...entries].sort()) {
         if (!file.endsWith(".md")) continue;
         const filePath = path.join(this.agentsDirPath, file);
         try {
           const text = readFileSync(filePath, "utf-8");
           if (text.includes(ROLEBOX_AGENT_MARKER)) {
-            result.push(file.replace(/\.md$/, ""));
+            result.push(file.slice(0, -3));
           }
         } catch {
           // Skip unreadable files.
         }
       }
-    } catch {
-      // Directory may not exist yet.
+    } catch (err) {
+      if (!isErrnoCode(err, "ENOENT")) {
+        log.warn("Failed to read agents directory", {
+          dir: this.agentsDirPath,
+          error: formatError(err),
+        });
+      }
     }
     return result.sort();
   }
 
-  private ensureDirectory(): void {
+  private ensureDirectoryOrThrow(): void {
     try {
       mkdirSync(this.agentsDirPath, { recursive: true });
     } catch (err) {
-      log.debug("Failed to create agent directory", {
-        dir: this.agentsDirPath,
-        error: formatError(err),
-      });
+      throw new OpencodeAgentRegistrarError([
+        failureOf("prepare-directory", this.agentsDirPath, err),
+      ]);
     }
   }
 

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, existsSync, readFileSync, lstatSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -8,9 +8,10 @@ import type { Config, Model } from "@opencode-ai/sdk";
 import RoleboxModule, { roleFunctionsMap } from "../../../src/entries/opencode.ts";
 import { getDataDir } from "../../../src/cli/paths.ts";
 import { graphStoreFilePath, graphStoreRoot } from "../../../src/graph/store/schema.ts";
-import { removeTempTree } from "../../graph/helpers/temp-dirs.ts";
+import { removeTempTree } from "../../helpers/temp-dirs.ts";
 import type { GraphDeclarationV3 } from "../../../src/graph/compiler/declaration-v3.ts";
 import type { CanonicalToolContext } from "../../../src/platform/types.ts";
+import { OpencodeWorkerTools } from "../../../src/platform/adapters/opencode/worker-tools.ts";
 const RoleboxPlugin = RoleboxModule.server;
 
 let tmpDir: string;
@@ -825,9 +826,7 @@ describe("RoleboxPlugin declared-graph tools", () => {
         .toBe("function");
     }
 
-    // The observation, printed — the five names as this case sees them.
     const observed = names.filter((name) => name.startsWith("graph_")).sort();
-    console.log("opencode v1 handler-map graph tools:", JSON.stringify(observed));
     expect(observed).toEqual([...GRAPH_TOOL_NAMES].sort());
   }, 30_000);
 
@@ -881,6 +880,31 @@ describe("RoleboxPlugin declared-graph tools", () => {
     expect(hooks.dispose).toBeDefined();
   }, 30_000);
   
+
+  it("releases a deleted session's worker-tool binding", async () => {
+    mkdirSync(roleboxPath(), { recursive: true });
+    const hooks = await bootPlugin(createPluginInput(tmpDir));
+    const release = vi.spyOn(OpencodeWorkerTools.prototype, "release");
+    try {
+      // The v1 SDK's EventSessionDeleted payload is `{ info: Session }`.
+      await (hooks.event as (input: { event: unknown }) => Promise<void>)({
+        event: { type: "session.deleted", properties: { info: { id: "ses_deleted_v1" } } },
+      });
+      expect(release).toHaveBeenCalledWith("ses_deleted_v1");
+
+      release.mockClear();
+      // An unrelated event, and a delete that names no session, release nothing.
+      await (hooks.event as (input: { event: unknown }) => Promise<void>)({
+        event: { type: "session.updated", properties: { info: { id: "ses_kept" } } },
+      });
+      await (hooks.event as (input: { event: unknown }) => Promise<void>)({
+        event: { type: "session.deleted", properties: { info: {} } },
+      });
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      release.mockRestore();
+    }
+  }, 30_000);
 
   it("returns a dispose that closes the declared-graph host", async () => {
     mkdirSync(roleboxPath(), { recursive: true });
@@ -1163,21 +1187,6 @@ describe("RoleboxPlugin declared-graph run notifications", () => {
       const solo = reading.nodes.find((node) => node.node_id === "solo");
       expect(solo?.status).toBe("settled");
       expect(solo?.outcomeId).toBe("done");
-
-      // THE OBSERVATION, printed: every promptAsync the entry produced (session
-      // ids only, in order) and the wake-up payload itself, truncated.
-      console.log(
-        "opencode v1 entry promptAsync sessions, in order:",
-        JSON.stringify(fake.prompts.map((call) => call.sessionID)),
-      );
-      console.log(
-        "opencode v1 entry wake-up promptAsync:",
-        JSON.stringify({
-          sessionID: push.sessionID,
-          noReply: push.body.noReply,
-          text: pushText.replace(/\n/g, " ⏎ ").slice(0, 500),
-        }),
-      );
     } finally {
       // Close the host the entry opened while the redirected data dir it lives
       // under is still present; the shared afterEach removes that dir.

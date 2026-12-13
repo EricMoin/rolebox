@@ -159,10 +159,21 @@ const RoleboxPlugin: Plugin = async (ctx: PluginInput) => {
   } = {};
   if (event !== undefined) {
     wrapped.event = async (input) => {
-      // The ORIGINAL handler runs first, with its OWN input object: the raw host
-      // event is handed over untouched (the handler normalizes it itself,
-      // src/core/services/hook-service.ts:186).
-      await event(input);
+      try {
+        // The ORIGINAL handler runs first, with its OWN input object: the raw host
+        // event is handed over untouched (the handler normalizes it itself,
+        // src/core/services/hook-service.ts:186).
+        await event(input);
+      } finally {
+        // Release the deleted session's worker-tool binding even if the
+        // original handler failed — the host will never address that session
+        // again, so holding its catalog/binding is a pure leak.
+        const deleted = sessionDeletedOf(input.event);
+        if (deleted !== undefined) {
+          if (graphHost !== undefined) graphHost.releaseWorkerSession(deleted);
+          else workerTools.release(deleted);
+        }
+      }
       const ended = sessionEndOf(input.event);
       if (ended !== undefined) graphHost?.noteSessionEnded(ended.sessionID, ended.kind);
       const state = sessionStatusOf(input.event);
@@ -213,6 +224,29 @@ function sessionEndOf(event: unknown): { sessionID: string; kind: "ended" | "err
   return typeof sessionID === "string" && sessionID.length > 0
     ? { sessionID, kind }
     : undefined;
+}
+
+/**
+ * The session id carried by a v1 `session.deleted` event, or `undefined` for
+ * anything else.
+ *
+ * The 1.x event payload is `{ info: Session }` (verified against
+ * node_modules/@opencode-ai/sdk/dist/gen/types.gen.d.ts, EventSessionDeleted),
+ * which is also the shape the shared handler reads (`properties.info.id`,
+ * src/hooks/event-handler.ts). A direct `properties.sessionID` is accepted as
+ * a defensive fallback for hosts that normalize the payload.
+ */
+function sessionDeletedOf(event: unknown): string | undefined {
+  const canonical = event as { type?: unknown; properties?: unknown } | null | undefined;
+  if (canonical?.type !== "session.deleted") return undefined;
+  const properties = canonical.properties;
+  if (typeof properties !== "object" || properties === null) return undefined;
+  const direct = (properties as { sessionID?: unknown }).sessionID;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  const info = (properties as { info?: unknown }).info;
+  if (typeof info !== "object" || info === null) return undefined;
+  const id = (info as { id?: unknown }).id;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
 /**

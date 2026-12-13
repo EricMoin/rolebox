@@ -6,7 +6,7 @@
  * where the invocation is `{ sessionID, prompt, delivery }`
  * (node_modules/@opencode/plugin/dist/promise/command.d.ts:6-15). The v1 path
  * instead put a command TEMPLATE into the opencode config
- * (src/core/services/hook-service.ts:229-234):
+ * (src/platform/adapters/opencode/hook-config.ts):
  *
  *   commands[STOP_LOOP_COMMAND] = { template: STOP_LOOP_SIGNAL,
  *                                   description: "Stop the active loop" }
@@ -25,11 +25,11 @@
  *    …/promise/session.d.ts:13-23).
  *  - `session.synthetic(...)` (…/api.d.ts:340-350) would inject the text as a
  *    synthetic message: `handleChatMessage` classifies synthetic injections
- *    separately (src/hooks/chat-message.ts:26-31) and the cancellation check
- *    runs only for a genuine user turn, so a synthetic delivery is the wrong
- *    class of message for a genuine user turn
- *    (`state.activeLoopManager.shouldCancelOnUserMessage`, src/hooks/chat-message.ts:66,
- *    which delegates to `shouldCancelLoop`, src/loop/cancellation.ts:41-46).
+ *    separately (src/hooks/chat-message.ts) and the cancellation check runs
+ *    only for a genuine user turn, so a synthetic delivery is the wrong class
+ *    of message for a genuine user turn
+ *    (`state.activeLoopManager.shouldCancelOnUserMessage`, src/hooks/chat-message.ts,
+ *    which delegates to `shouldCancelLoop`, src/loop/cancellation.ts).
  *  - `session.command({ name, ... })` (…/api.d.ts:322-331) re-dispatches a
  *    registered command by name — it would re-enter this very command instead
  *    of delivering the signal.
@@ -41,6 +41,9 @@
 
 import type { Plugin as Opencode2Plugin } from "@opencode/plugin";
 import { STOP_LOOP_COMMAND, STOP_LOOP_SIGNAL } from "../../../loop/constants.ts";
+import { STOP_LOOP_COMMAND_DESCRIPTION } from "../opencode/stop-loop-command.ts";
+
+export { STOP_LOOP_COMMAND_DESCRIPTION };
 
 /** `SessionInbox.Delivery` (…/schema/dist/session-inbox.d.ts:3). */
 export type Opencode2CommandDelivery = "steer" | "queue";
@@ -130,14 +133,13 @@ type _PromptInputSatisfiesHost = _IsTrue<
 
 // ── Command ────────────────────────────────────────────────────────────────
 
-/** The description the v1 config hook registers (src/core/services/hook-service.ts:233). */
-export const STOP_LOOP_COMMAND_DESCRIPTION = "Stop the active loop";
+/** The description the v1 config hook registers, shared with it via opencode/stop-loop-command.ts. */
 
 /**
  * The v2 loop-stop command: delivers `STOP_LOOP_SIGNAL` into the invoking
  * session as a user message, where rolebox's `chat.message` hook already
  * handles it (`shouldCancelOnUserMessage` → `cancelNow`,
- * src/loop/cancellation.ts:41-46).
+ * src/loop/cancellation.ts).
  *
  * A delivery failure is NOT swallowed: the host is the only layer that can
  * report a command whose side effect did not happen.

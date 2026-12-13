@@ -24,7 +24,11 @@
 
 import type { Plugin as Opencode2Plugin } from "@opencode/plugin";
 import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
-import type { ISessionClient } from "../../ports/session-client.ts";
+import type {
+  ISessionClient,
+  SessionPromptPart,
+  SessionPromptResultPart,
+} from "../../ports/session-client.ts";
 import type { Opencode2AgentModelRef } from "./agents.ts";
 import { SessionCreateRejectedError } from "../../types.ts";
 import type {
@@ -52,7 +56,7 @@ export interface Opencode2SessionInfo {
    * The session's acting agent (`SessionInfo.agent`,
    * …/generated/types.d.ts:2788-2814). The entry reads it through
    * `ctx.session.get` to resolve who is prompting, since v2's `SessionPrompt`
-   * carries no agent (src/entries/opencode2.ts:3c). Not projected onto
+   * carries no agent. Not projected onto
    * {@link SessionInfo}: it is the session's current agent, not a session
    * field, and `switchAgent` can change it between turns.
    */
@@ -214,7 +218,7 @@ type _Opencode2SessionDomainSatisfiesView = _IsTrue<
  * `Session.Info` carries no version field in v2 (…/generated/types.d.ts:2788),
  * so the canonical SessionInfo.version is a platform marker. Its only consumer
  * is the display-only "**Version:**" line of session_inspect
- * (src/session/session-inspect-tools.ts:95).
+ * (src/session/session-inspect-tools.ts).
  */
 const OPENCODE2_SESSION_VERSION = "2";
 
@@ -393,41 +397,70 @@ function toCanonicalMessage(sessionID: string, message: Opencode2HostMessage): M
 }
 
 /** The v2 prompt input takes a single text body: join the canonical parts. */
-function joinPromptParts(parts: ReadonlyArray<{ type: string; text: string }>): string {
+function joinPromptParts(parts: ReadonlyArray<SessionPromptPart>): string {
   return parts.map((part) => part.text).join("\n\n");
 }
 
 /**
- * The assistant message that answers a prompt: the last assistant message
- * created at or after the inbox entry's `time.created`. Falls back to the last
- * assistant message in the context when the host clock disagrees with ours.
+ * The assistant message that answers a prompt.
+ *
+ * Order is the primary anchor: when the prompt's inbox message id is visible in
+ * the session context, only an assistant message AFTER it belongs to this turn
+ * (even if the host clock places it before the inbox timestamp). When the id is
+ * not visible, only assistants created at or after the prompt timestamp are
+ * considered. A session with no reply for this prompt answers `undefined` —
+ * never an older turn's assistant reply.
  */
 function findAssistantReply(
   messages: readonly Opencode2HostMessage[],
-  promptedAt: number | undefined,
+  prompt: { readonly id?: string; readonly promptedAt?: number },
 ): Opencode2HostMessage | undefined {
-  const assistants = messages.filter((message) => message.type === "assistant");
-  if (promptedAt === undefined) return assistants.at(-1);
-  // Backwards scan instead of Array.findLast: the project targets ES2022.
-  for (let index = assistants.length - 1; index >= 0; index -= 1) {
-    const assistant = assistants[index];
-    if (assistant !== undefined && assistant.time.created >= promptedAt) return assistant;
+  const promptId = prompt.id;
+  if (promptId !== undefined && promptId !== "") {
+    let promptIndex = -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      if (messages[index]?.id === promptId) {
+        promptIndex = index;
+        break;
+      }
+    }
+    if (promptIndex >= 0) {
+      for (let index = messages.length - 1; index > promptIndex; index -= 1) {
+        const message = messages[index];
+        if (message !== undefined && message.type === "assistant") return message;
+      }
+      return undefined;
+    }
   }
-  return assistants.at(-1);
+  const promptedAt = prompt.promptedAt;
+  if (promptedAt === undefined || !Number.isFinite(promptedAt)) return undefined;
+  // Backwards scan instead of Array.findLast: the project targets ES2022.
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (
+      message !== undefined &&
+      message.type === "assistant" &&
+      Number.isFinite(message.time.created) &&
+      message.time.created >= promptedAt
+    ) {
+      return message;
+    }
+  }
+  return undefined;
 }
 
 /**
  * Classify a THROWN `session.create` failure from the v2 promise client.
  *
  *  - `ClientError` (…/promise/generated/client-error.d.ts:1-6) is what the client
- *    throws for a failed request. Its `reason` discriminates the cause
- *    (…/dist/chunks/contract-n8g24fq8.js:42-56):
- *      "Transport"  → the fetch itself failed → TRANSIENT (undefined here).
+ *    throws for a failed request. Its `reason` discriminates the cause:
  *      "UnexpectedStatus" → HTTP status outside the endpoint's declared set →
  *      a real server-side rejection.
+ *      "Transport", "UnsupportedContentType", "MalformedResponse",
+ *      "SseEventTooLarge" → transport/parse failures → TRANSIENT (undefined).
  *  - An HTTP error status the endpoint DOES declare is thrown by the client's
- *    `declared()` helper (…/contract-n8g24fq8.js:1409-1414) as a plain Error
- *    carrying the decoded protocol body: `name` is the body's `_tag` (e.g.
+ *    `declared()` helper (…/chunks/…js) as a plain Error carrying the decoded
+ *    protocol body: its `_tag` property names the protocol error (e.g.
  *    "InvalidRequestError", node_modules/@opencode/protocol/dist/errors.d.ts).
  *
  * Anything else stays transient, matching the v1 contract's
@@ -439,7 +472,7 @@ function classifyCreateFailure(error: unknown): { reason: string; code?: string 
   const detail = (error as { detail?: unknown }).detail;
   const reason = (error as { reason?: unknown }).reason;
   if (typeof reason === "string") {
-    if (reason === "Transport") return undefined;
+    if (reason !== "UnexpectedStatus") return undefined;
     const status = (error as { cause?: { status?: unknown } }).cause?.status;
     const text = typeof detail === "string" && detail !== "" ? detail : error.message;
     return {
@@ -626,7 +659,7 @@ export class Opencode2SessionAdapter implements ISessionClient {
   async prompt(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       noReply?: boolean;
       system?: string;
       agent?: string;
@@ -674,11 +707,11 @@ export class Opencode2SessionAdapter implements ISessionClient {
   async promptSync(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       agent?: string;
       signal?: AbortSignal;
     },
-  ): Promise<{ parts: Array<{ type: string; text?: string }> } | null> {
+  ): Promise<{ parts: Array<SessionPromptResultPart> } | null> {
     const request = options.signal !== undefined ? { signal: options.signal } : undefined;
     try {
       // v2 has no synchronous prompt: `prompt` only enqueues the message, and
@@ -694,10 +727,20 @@ export class Opencode2SessionAdapter implements ISessionClient {
       );
       await this.#session.wait({ sessionID: id }, request);
       const messages = await this.#session.context({ sessionID: id }, request);
-      const reply = findAssistantReply(messages, inbox.time?.created);
-      if (reply === undefined) return null;
+      const promptedAt = inbox.time?.created;
+      const reply = findAssistantReply(messages, {
+        id: inbox.id,
+        ...(promptedAt === undefined ? {} : { promptedAt }),
+      });
+      if (reply === undefined) {
+        this.#log.debug("opencode2 promptSync found no assistant reply for this prompt", {
+          id,
+          inboxID: inbox.id,
+        });
+        return null;
+      }
       return {
-        parts: (reply.content ?? []).map((content) => ({
+        parts: (reply.content ?? []).map((content): SessionPromptResultPart => ({
           type: content.type,
           // reasoning/tool blocks also carry `text`; blocks without text (a
           // v2 tool call) keep their type and stay text-less.

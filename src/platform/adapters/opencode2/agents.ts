@@ -24,10 +24,10 @@
  *     (…/schema/dist/permission.d.ts:306-310).
  *
  * The VALUES come from the same assembly the v1 path uses instead of being
- * re-derived: `buildAgentConfig` (src/prompt/agent-config.ts:68) supplies
+ * re-derived: `buildAgentConfig` (src/prompt/agent-config.ts) supplies
  * prompt/mode/model/description/color/variant/temperature/top_p/tools/permission,
- * `transformPermission` (src/prompt/agent-config.ts:39) normalizes rolebox's
- * `{allow, deny}` permission block, and `splitModel` (src/platform/model-ref.ts:32)
+ * `transformPermission` (src/prompt/agent-config.ts) normalizes rolebox's
+ * `{allow, deny}` permission block, and `splitModel` (src/platform/model-ref.ts)
  * splits the resolved `"<provider>/<model-id>"` string.
  *
  * No SDK value is imported at runtime: the editor/domain types below are the
@@ -48,6 +48,10 @@ import {
   transformPermission,
 } from "../../../prompt/agent-config.ts";
 import type { RoleboxAgentConfig } from "../../../prompt/agent-config.ts";
+import {
+  buildOpencodeSubAgentConfig,
+  forEachOpencodeSubAgent,
+} from "../opencode/subagent-config.ts";
 import { splitModel } from "../../model-ref.ts";
 import { createSubLogger } from "../../../logger.ts";
 
@@ -154,6 +158,17 @@ type _AgentFieldsExist = _IsTrue<
     : false
 >;
 
+/**
+ * The plain, non-branded fields written through the view must also keep their
+ * host-compatible value types — the key guard alone would miss a type drift.
+ */
+type _AgentFieldTypesCompatible = _IsTrue<
+  Pick<Opencode2MutableAgentInfo, "mode" | "hidden" | "description" | "color" | "system"> extends
+    Pick<Opencode2HostMutableAgentInfo, "mode" | "hidden" | "description" | "color" | "system">
+    ? true
+    : false
+>;
+
 /** The real editor satisfies the `update`-only view used here. */
 type _AgentEditorSatisfiesView = _IsTrue<
   Parameters<Parameters<Opencode2Plugin.Context["agent"]["transform"]>[0]>[0] extends Opencode2AgentEditor
@@ -184,7 +199,10 @@ export interface Opencode2AgentPatch {
   description?: string;
   color?: string;
   model?: Opencode2AgentModelRef;
-  /** Entries merged into `Agent.Info.request.body` (never replacing sibling keys). */
+  /**
+   * Entries rolebox owns in `Agent.Info.request.body`; sibling host keys
+   * survive and keys omitted on a later patch restore their pre-rolebox value.
+   */
   requestBody?: Record<string, unknown>;
   permissions?: readonly Opencode2PermissionRule[];
   hidden?: boolean;
@@ -196,6 +214,21 @@ export interface Opencode2AgentRegistration {
   patch: Opencode2AgentPatch;
 }
 
+function withConfigFields(
+  patch: Opencode2AgentPatch,
+  config: RoleboxAgentConfig,
+): Opencode2AgentPatch {
+  if (config.description !== undefined) patch.description = config.description;
+  if (config.color !== undefined) patch.color = config.color;
+  const model = resolveModel(config);
+  if (model !== undefined) patch.model = model;
+  const requestBody = resolveRequestBody(config);
+  if (requestBody !== undefined) patch.requestBody = requestBody;
+  const permissions = resolvePermissions(config);
+  if (permissions !== undefined) patch.permissions = permissions;
+  return patch;
+}
+
 function isPermissionEffect(value: string): value is Opencode2PermissionEffect {
   return value === "allow" || value === "deny" || value === "ask";
 }
@@ -203,7 +236,7 @@ function isPermissionEffect(value: string): value is Opencode2PermissionEffect {
 /**
  * Map rolebox's permission block onto a v2 `Permission.Ruleset`.
  *
- * `transformPermission` (src/prompt/agent-config.ts:39) already normalizes the
+ * `transformPermission` (src/prompt/agent-config.ts) already normalizes the
  * rolebox `{allow: [...], deny: [...]}` form into opencode's per-tool
  * `{ read: "allow", bash: "deny" }` record (and passes an already-per-tool
  * config through untouched), so the ruleset is derived from that record rather
@@ -255,7 +288,7 @@ export function mapToolRuleset(
 /**
  * `Agent.Info.request.body` entries for the generation options rolebox
  * resolves. `RoleConfig`/`SubAgentConfig` declare no provider-option bag
- * (src/types.core.ts:88-153), so temperature and top_p are the whole body.
+ * (src/types.core.ts), so temperature and top_p are the whole body.
  */
 function resolveRequestBody(
   config: RoleboxAgentConfig,
@@ -296,50 +329,23 @@ function resolvePermissions(
   return rules.length > 0 ? rules : undefined;
 }
 
-function assignDefined(
-  patch: Opencode2AgentPatch,
-  extra: {
-    description?: string;
-    color?: string;
-    model?: Opencode2AgentModelRef;
-    requestBody?: Record<string, unknown>;
-    permissions?: readonly Opencode2PermissionRule[];
-    hidden?: boolean;
-  },
-): Opencode2AgentPatch {
-  if (extra.description !== undefined) patch.description = extra.description;
-  if (extra.color !== undefined) patch.color = extra.color;
-  if (extra.model !== undefined) patch.model = extra.model;
-  if (extra.requestBody !== undefined) patch.requestBody = extra.requestBody;
-  if (extra.permissions !== undefined) patch.permissions = extra.permissions;
-  if (extra.hidden !== undefined) patch.hidden = extra.hidden;
-  return patch;
-}
-
 /**
  * Pure `ResolvedRole` → agent patch mapping.
  *
  * `name` follows the platform-neutral definition the existing registrars build
- * (src/sync/agent-files.ts:35-43: `id` = role id, `name` = `config.name`), and
+ * (src/sync/agent-files.ts: `id` = role id, `name` = `config.name`), and
  * `system` is the role's fully resolved prompt — the same value
- * `buildAgentConfig().prompt` hands the v1 config hook
- * (src/core/services/hook-service.ts:222-224).
+ * `buildAgentConfig().prompt` hands the v1 config hook.
  */
 export function mapResolvedRoleToAgent(role: ResolvedRole): Opencode2AgentRegistration {
   const config = buildAgentConfig(role);
-  const patch = assignDefined(
+  const patch = withConfigFields(
     {
       name: role.config.name !== "" ? role.config.name : role.id,
       mode: config.mode,
       system: config.prompt,
     },
-    {
-      description: config.description,
-      color: config.color,
-      model: resolveModel(config),
-      requestBody: resolveRequestBody(config),
-      permissions: resolvePermissions(config),
-    },
+    config,
   );
   return { id: role.id, patch };
 }
@@ -347,33 +353,25 @@ export function mapResolvedRoleToAgent(role: ResolvedRole): Opencode2AgentRegist
 /**
  * Pure `ResolvedSubAgent` → agent patch mapping.
  *
- * Mirrors the v1 sub-agent registration (src/core/services/hook-service.ts:199-216):
- * mode is always "subagent" and the agent is hidden, while the per-sub-agent
- * overrides ride the same `buildAgentConfig` assembly as a role — a
- * `ResolvedSubAgent` carries the same `prompt` + `config` pair, with the mode
- * forced to subagent.
+ * Uses the shared opencode sub-agent builder
+ * (src/platform/adapters/opencode/subagent-config.ts) in its `"config"` gate
+ * mode: mode is always "subagent" and the agent is hidden, while per-sub-agent
+ * overrides ride the same `buildAgentConfig` assembly as a role. The v1 hook
+ * uses the same builder in `"raw"` mode so the two paths cannot drift on the
+ * shared fields while preserving their distinct tool-gate behavior.
  */
 export function mapResolvedSubAgentToAgent(
   sub: ResolvedSubAgent,
 ): Opencode2AgentRegistration {
-  const config = buildAgentConfig({
-    ...sub,
-    config: { ...sub.config, mode: RoleMode.Subagent },
-  } as ResolvedRole);
-  const patch = assignDefined(
+  const { name, config } = buildOpencodeSubAgentConfig(sub, { toolGates: "config" });
+  const patch = withConfigFields(
     {
-      name: sub.config.name !== "" ? sub.config.name : sub.id,
+      name,
       mode: RoleMode.Subagent,
       system: sub.prompt,
       hidden: true,
     },
-    {
-      description: config.description,
-      color: config.color,
-      model: resolveModel(config),
-      requestBody: resolveRequestBody(config),
-      permissions: resolvePermissions(config),
-    },
+    config,
   );
   return { id: sub.id, patch };
 }
@@ -381,23 +379,18 @@ export function mapResolvedSubAgentToAgent(
 /**
  * Every role and every (recursively nested) sub-agent, in registration order.
  * Collection mirrors the platform-neutral registrar
- * (src/sync/agent-files.ts:13-53): roles first, then their sub-agents.
+ * (src/sync/agent-files.ts): roles first, then their sub-agents.
  */
 export function collectOpencode2AgentRegistrations(
   roles: readonly ResolvedRole[],
 ): Opencode2AgentRegistration[] {
   const registrations: Opencode2AgentRegistration[] = [];
 
-  function collectSubAgents(subagents: readonly ResolvedSubAgent[]): void {
-    for (const sub of subagents) {
-      registrations.push(mapResolvedSubAgentToAgent(sub));
-      collectSubAgents(sub.subagents);
-    }
-  }
-
   for (const role of roles) {
     registrations.push(mapResolvedRoleToAgent(role));
-    collectSubAgents(role.subagents);
+    forEachOpencodeSubAgent(role.subagents, (sub) => {
+      registrations.push(mapResolvedSubAgentToAgent(sub));
+    });
   }
   return registrations;
 }
@@ -433,32 +426,193 @@ export function collectOpencode2AgentModels(
 
 // ── Registration ───────────────────────────────────────────────────────────
 
+interface OwnedFieldSnapshot {
+  readonly present: boolean;
+  readonly value: unknown;
+}
+
+const ownedPatchState = new WeakMap<object, {
+  descriptions?: OwnedFieldSnapshot;
+  colors?: OwnedFieldSnapshot;
+  hiddens?: OwnedFieldSnapshot;
+  descriptionWritten: boolean;
+  colorWritten: boolean;
+  hiddenWritten: boolean;
+  model?: Opencode2AgentModelRef | undefined;
+  modelCaptured: boolean;
+  modelKeys: Set<string>;
+  requestKeys: Map<string, OwnedFieldSnapshot>;
+  permissions?: { readonly present: boolean; readonly value: unknown };
+  permissionsWritten: boolean;
+}>();
+
+function fieldSnapshot(record: Record<string, unknown>, key: string): OwnedFieldSnapshot {
+  return Object.hasOwn(record, key)
+    ? { present: true, value: record[key] }
+    : { present: false, value: undefined };
+}
+
+function restoreField(
+  record: Record<string, unknown>,
+  key: string,
+  snapshot: OwnedFieldSnapshot,
+): void {
+  if (snapshot.present) record[key] = snapshot.value;
+  else delete record[key];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Write one patch onto the host's mutable agent entry, in place.
  *
  * The host type's branded string fields are mapped into object types by
- * `DeepMutable` (see `_AgentFieldsExist`), so the update is written through
- * the plain field view. The brand is erased at runtime — the values written
- * are plain strings — and the view is proven to name only real host fields.
+ * `DeepMutable` (see `_AgentFieldsExist` and `_AgentFieldTypesCompatible`), so
+ * the update is written through the plain field view. The brand is erased at
+ * runtime — the values written are plain strings — and the view is proven to
+ * name real host fields with compatible value types.
+ *
+ * Fields rolebox set on an earlier application but omits now are restored to
+ * their pre-rolebox value (or removed): a removed permission, sampling option
+ * or model variant/model must not silently linger on a reused host object.
  */
 export function applyOpencode2AgentPatch(
   agent: Opencode2HostMutableAgentInfo,
   patch: Opencode2AgentPatch,
 ): void {
   const target = agent as unknown as Opencode2MutableAgentInfo;
+  const record = target as unknown as Record<string, unknown>;
+  let state = ownedPatchState.get(agent);
+  if (state === undefined) {
+    state = {
+      descriptionWritten: false,
+      colorWritten: false,
+      hiddenWritten: false,
+      modelCaptured: false,
+      modelKeys: new Set(),
+      requestKeys: new Map(),
+      permissionsWritten: false,
+    };
+    ownedPatchState.set(agent, state);
+  }
+
   target.name = patch.name;
   target.mode = patch.mode;
   target.system = patch.system;
-  if (patch.description !== undefined) target.description = patch.description;
-  if (patch.color !== undefined) target.color = patch.color;
-  if (patch.hidden !== undefined) target.hidden = patch.hidden;
-  if (patch.model !== undefined) target.model = { ...target.model, ...patch.model };
-  // Merge, never replace: the host's default body (or another plugin's
-  // entries) keeps every sibling key.
-  if (patch.requestBody !== undefined) {
-    Object.assign(target.request.body, patch.requestBody);
+
+  // Optional scalar fields: restore the host's original value when rolebox
+  // stops providing one it previously owned.
+  for (const key of ["description", "color", "hidden"] as const) {
+    const value = patch[key];
+    const writtenKey = `${key}Written` as const;
+    const snapshotKey = `${key === "description" ? "descriptions" : key === "color" ? "colors" : "hiddens"}` as
+      | "descriptions"
+      | "colors"
+      | "hiddens";
+    if (value !== undefined) {
+      if (!state[writtenKey]) {
+        state[snapshotKey] = fieldSnapshot(record, key);
+        state[writtenKey] = true;
+      }
+      record[key] = value;
+    } else if (state[writtenKey] && state[snapshotKey] !== undefined) {
+      restoreField(record, key, state[snapshotKey]);
+      delete state[snapshotKey];
+      state[writtenKey] = false;
+    }
   }
-  if (patch.permissions !== undefined) target.permissions = [...patch.permissions];
+
+  if (patch.model !== undefined) {
+    if (!state.modelCaptured) {
+      const current = target.model;
+      state.model = current === undefined ? undefined : { ...current };
+      state.modelCaptured = true;
+    }
+    const nextModel: Record<string, unknown> = { ...(target.model ?? {}) };
+    for (const key of state.modelKeys) {
+      const patchedValue = (patch.model as unknown as Record<string, unknown>)[key];
+      if (patchedValue !== undefined) continue;
+      const originalValue = state.model === undefined
+        ? undefined
+        : (state.model as unknown as Record<string, unknown>)[key];
+      if (state.model !== undefined && Object.hasOwn(state.model, key)) {
+        nextModel[key] = originalValue;
+      } else {
+        delete nextModel[key];
+      }
+      state.modelKeys.delete(key);
+    }
+    for (const [key, value] of Object.entries(patch.model)) {
+      if (value === undefined) continue;
+      nextModel[key] = value;
+      state.modelKeys.add(key);
+    }
+    target.model = nextModel as unknown as Opencode2AgentModelRef;
+  } else if (state.modelCaptured) {
+    if (state.model === undefined) {
+      delete (target as Partial<Opencode2MutableAgentInfo>).model;
+    } else {
+      target.model = { ...state.model };
+    }
+    state.model = undefined;
+    state.modelCaptured = false;
+    state.modelKeys.clear();
+  }
+
+  // Merge, never replace: the host's default body (or another plugin's
+  // entries) keeps every sibling key. Keys rolebox wrote earlier and no longer
+  // provides are restored to their original bodies value.
+  if (patch.requestBody !== undefined) {
+    const requestRecord = isRecord(target.request)
+      ? (target.request as unknown as Record<string, unknown>)
+      : undefined;
+    if (requestRecord === undefined) {
+      target.request = { body: {} };
+    } else if (!isRecord(requestRecord.body)) {
+      requestRecord.body = {};
+    }
+    const body = target.request.body;
+    for (const [key, snapshot] of state.requestKeys) {
+      if (Object.hasOwn(patch.requestBody, key)) continue;
+      restoreField(body, key, snapshot);
+      state.requestKeys.delete(key);
+    }
+    for (const [key, value] of Object.entries(patch.requestBody)) {
+      if (!state.requestKeys.has(key)) {
+        state.requestKeys.set(key, fieldSnapshot(body, key));
+      }
+      body[key] = value;
+    }
+  } else if (state.requestKeys.size > 0) {
+    if (isRecord(target.request) && isRecord(target.request.body)) {
+      const body = target.request.body;
+      for (const [key, snapshot] of state.requestKeys) {
+        restoreField(body, key, snapshot);
+      }
+    }
+    state.requestKeys.clear();
+  }
+
+  if (patch.permissions !== undefined) {
+    if (!state.permissionsWritten) {
+      state.permissions = {
+        present: Object.hasOwn(record, "permissions") && target.permissions !== undefined,
+        value: target.permissions === undefined ? undefined : [...target.permissions],
+      };
+      state.permissionsWritten = true;
+    }
+    target.permissions = [...patch.permissions];
+  } else if (state.permissionsWritten) {
+    if (state.permissions !== undefined && state.permissions.present) {
+      target.permissions = [...(state.permissions.value as Opencode2PermissionRule[])];
+    } else {
+      delete (target as Partial<Opencode2MutableAgentInfo>).permissions;
+    }
+    state.permissions = undefined;
+    state.permissionsWritten = false;
+  }
 }
 
 /**

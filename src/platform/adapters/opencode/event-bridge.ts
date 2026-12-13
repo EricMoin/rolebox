@@ -18,6 +18,10 @@ import type {
   CanonicalEvent,
   CanonicalEventType,
 } from "../../ports/event-bridge.ts";
+import {
+  lookupMappedEventType,
+  normalizeOpencodeEventEnvelope,
+} from "./event-type-map.ts";
 
 // ── Opencode-to-canonical event type mapping ────────────────────────────────
 
@@ -33,8 +37,6 @@ type OpencodeEventType = Parameters<NonNullable<Hooks["event"]>>[0]["event"]["ty
  * events. The `satisfies` guard makes a key the host does not declare — or a
  * typo — a compile error instead of a dead mapping. Unmapped host events
  * (e.g. `message.part.removed`) resolve to "unknown" by design.
- *
- * Exported for the liveness-linkage test (`tests/opencode-liveness-relay.test.ts`).
  */
 export const OPENCODE_EVENT_TYPE_MAP = {
   // Session lifecycle
@@ -55,27 +57,10 @@ export const OPENCODE_EVENT_TYPE_MAP = {
  * Unknown or unmapped types resolve to "unknown".
  */
 export function mapOpencodeEventType(rawType: string): CanonicalEventType {
-  // Invariant: rawType comes off the wire, so it is an arbitrary string rather
-  // than a narrowed host literal. Every key in the table is host-declared
-  // (enforced by the `satisfies` above); any non-key is "unknown", so widening
-  // the lookup key cannot smuggle in an unchecked mapping.
-  const map = OPENCODE_EVENT_TYPE_MAP as Partial<
-    Record<string, CanonicalEventType>
-  >;
-  return map[rawType] ?? "unknown";
+  return lookupMappedEventType(OPENCODE_EVENT_TYPE_MAP, rawType);
 }
 
 // ── Normalization ───────────────────────────────────────────────────────────
-
-/**
- * Raw structural shape of an opencode SDK event.
- * This matches every variant of the opencode `Event` discriminated union
- * without importing from @opencode-ai/sdk.
- */
-type RawOpencodeEvent = {
-  type: string;
-  properties?: Record<string, unknown>;
-};
 
 /**
  * Normalize a raw opencode SDK event into a CanonicalEvent.
@@ -87,22 +72,9 @@ type RawOpencodeEvent = {
  * @param rawEvent - The raw event from the opencode SDK.
  * @returns A normalized CanonicalEvent.
  */
-export function normalizeOpencodeEvent(
-  rawEvent: unknown,
-): CanonicalEvent {
-  const raw = rawEvent as Partial<RawOpencodeEvent>;
-
-  const rawType = typeof raw?.type === "string" ? raw.type : "unknown";
-  const canonicalType = mapOpencodeEventType(rawType);
-
-  const properties: Record<string, unknown> =
-    raw?.properties !== undefined && raw.properties !== null
-      ? { ...raw.properties }
-      : {};
-
-  return {
-    type: canonicalType,
-    rawType,
-    properties,
-  };
+export function normalizeOpencodeEvent(rawEvent: unknown): CanonicalEvent {
+  return normalizeOpencodeEventEnvelope(rawEvent, {
+    payloadField: "properties",
+    mapType: mapOpencodeEventType,
+  });
 }

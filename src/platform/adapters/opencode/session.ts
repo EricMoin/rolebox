@@ -8,7 +8,11 @@
 
 import type { PluginInput } from "@opencode-ai/plugin";
 import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
-import type { ISessionClient } from "../../ports/session-client.ts";
+import type {
+  ISessionClient,
+  SessionPromptPart,
+  SessionPromptResultPart,
+} from "../../ports/session-client.ts";
 import { SessionCreateRejectedError } from "../../types.ts";
 import type {
   SessionInfo,
@@ -36,32 +40,67 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-function extractListResponse<T>(result: unknown, log: Logger<ILogObj>, operation: string): T[] {
-  try {
-    const r = result as { data?: T[]; error?: unknown };
-    if (r.error) {
-      log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
-      return [];
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toTextParts(
+  parts: ReadonlyArray<SessionPromptPart>,
+  log: Logger<ILogObj>,
+  operation: string,
+): Array<{ type: "text"; text: string }> {
+  return parts.map((part) => {
+    if (part.type !== "text") {
+      log.debug(`opencode session ${operation} coerced a non-text part to a text part`, {
+        type: part.type,
+      });
     }
-    return r.data ?? [];
-  } catch (error) {
-    log.debug(`opencode session ${operation} response unreadable`, { error: errorText(error) });
+    return { type: "text", text: part.text };
+  });
+}
+
+function extractListResponse<T>(result: unknown, log: Logger<ILogObj>, operation: string): T[] {
+  const r: unknown = result;
+  if (!isPlainRecord(r)) {
+    log.debug(`opencode session ${operation} response unreadable`, {
+      error: "the SDK result was not a response object",
+    });
     return [];
   }
+  if (r.error) {
+    log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
+    return [];
+  }
+  if (r.data === undefined || r.data === null) return [];
+  if (!Array.isArray(r.data)) {
+    log.debug(`opencode session ${operation} response had non-array data`, {
+      error: "the SDK response data was not an array",
+    });
+    return [];
+  }
+  return r.data as T[];
 }
 
 function extractSingularResponse<T>(result: unknown, log: Logger<ILogObj>, operation: string): T | null {
-  try {
-    const r = result as { data?: T; error?: unknown };
-    if (r.error) {
-      log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
-      return null;
-    }
-    return r.data ?? null;
-  } catch (error) {
-    log.debug(`opencode session ${operation} response unreadable`, { error: errorText(error) });
+  const r: unknown = result;
+  if (!isPlainRecord(r)) {
+    log.debug(`opencode session ${operation} response unreadable`, {
+      error: "the SDK result was not a response object",
+    });
     return null;
   }
+  if (r.error) {
+    log.debug(`opencode session ${operation} failed`, { error: errorText(r.error) });
+    return null;
+  }
+  if (r.data === undefined || r.data === null) return null;
+  if (!isPlainRecord(r.data)) {
+    log.debug(`opencode session ${operation} response had a non-object payload`, {
+      error: "the SDK response data was not an object",
+    });
+    return null;
+  }
+  return r.data as T;
 }
 
 /**
@@ -230,19 +269,19 @@ export class OpencodeSessionAdapter implements ISessionClient {
 
   async status(id: string, directory?: string): Promise<SessionStatus | null> {
     try {
-      const result = await this.session.status({
+      const result: unknown = await this.session.status({
         query: directory ? { directory } : undefined,
       });
-      const r = result as {
-        data?: Record<string, SessionStatus>;
-        error?: unknown;
-      };
-      if (r.error) {
-        this.logFailure("status", r.error);
+      if (!isPlainRecord(result)) {
+        this.logFailure("status", "the SDK result was not a response object");
         return null;
       }
-      const statusMap = r.data;
-      if (!statusMap) return null;
+      if (result.error) {
+        this.logFailure("status", result.error);
+        return null;
+      }
+      if (!isPlainRecord(result.data)) return null;
+      const statusMap = result.data as Record<string, SessionStatus>;
       return statusMap[id] ?? null;
     } catch (error) {
       this.logFailure("status", error);
@@ -253,7 +292,7 @@ export class OpencodeSessionAdapter implements ISessionClient {
   async prompt(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       noReply?: boolean;
       system?: string;
       agent?: string;
@@ -264,13 +303,17 @@ export class OpencodeSessionAdapter implements ISessionClient {
       const result = await this.session.promptAsync({
         path: { id },
         body: {
-          parts: options.parts.map((p) => ({ type: p.type as "text", text: p.text })),
+          parts: toTextParts(options.parts, this._log, "prompt"),
           ...(options.noReply !== undefined ? { noReply: options.noReply } : {}),
           ...(options.system ? { system: options.system } : {}),
           ...(options.agent ? { agent: options.agent } : {}),
           ...(options.model ? { model: options.model } : {}),
         },
       });
+      if (!isPlainRecord(result)) {
+        this.logFailure("prompt", "the SDK result was not a response object", { id });
+        return null;
+      }
       const r = result as { data?: { id: string }; error?: unknown };
       if (r.error) {
         this.logFailure("prompt", r.error, { id });
@@ -293,26 +336,31 @@ export class OpencodeSessionAdapter implements ISessionClient {
   async promptSync(
     id: string,
     options: {
-      parts: Array<{ type: string; text: string }>;
+      parts: Array<SessionPromptPart>;
       agent?: string;
       signal?: AbortSignal;
     },
-  ): Promise<{ parts: Array<{ type: string; text?: string }> } | null> {
+  ): Promise<{ parts: Array<SessionPromptResultPart> } | null> {
     try {
       const result = await this.session.prompt({
         path: { id },
         body: {
-          parts: options.parts.map((p) => ({ type: p.type as "text", text: p.text })),
+          parts: toTextParts(options.parts, this._log, "promptSync"),
           ...(options.agent ? { agent: options.agent } : {}),
         },
         ...(options.signal ? { signal: options.signal } : {}),
       });
-      const r = result as { data?: { parts: Array<{ type: string; text?: string }> }; error?: unknown };
+      if (!isPlainRecord(result)) {
+        this.logFailure("promptSync", "the SDK result was not a response object", { id });
+        return null;
+      }
+      const r = result as { data?: { parts: Array<SessionPromptResultPart> }; error?: unknown };
       if (r.error) {
         this.logFailure("promptSync", r.error, { id });
         return null;
       }
-      return r.data ?? null;
+      if (!isPlainRecord(r.data) || !Array.isArray(r.data.parts)) return null;
+      return r.data as { parts: Array<SessionPromptResultPart> };
     } catch (error) {
       this.logFailure("promptSync", error, { id });
       return null;
@@ -331,7 +379,13 @@ export class OpencodeSessionAdapter implements ISessionClient {
         },
         query: { directory: options.directory },
       });
-      const r = result as { data?: SessionInfo; error?: unknown };
+      const r: unknown = result;
+      if (!isPlainRecord(r)) {
+        throw new SessionCreateRejectedError(
+          "opencode session create returned an unreadable response",
+          "InvalidResponse",
+        );
+      }
       if (r.error) {
         // Server-side rejection (result-tuple `error` field, e.g. HTTP 400
         // BadRequestError). This is a REAL, non-transient failure — surface the
@@ -339,36 +393,30 @@ export class OpencodeSessionAdapter implements ISessionClient {
         // dispatch launcher would only be able to report as "empty response",
         // hiding the real cause). The `SessionCreateRejectedError` tag is what
         // tells task-launcher's retry loop this is NOT transient, so it is
-        // never retried (mirrors the pre-change null-return semantics exactly).
+        // never retried.
         const { reason, code } = extractCreateErrorReason(r.error);
         throw new SessionCreateRejectedError(reason, code);
       }
-      // opencode's session.create may return HTTP 204 (void data) on success —
-      // an empty response means the session WAS created. Mirror the promptAsync
-      // contract: only an explicit `error` field or a thrown exception is a real
-      // failure. Prefer the authoritative Session object when present (it carries
-      // the real server id); otherwise synthesize a truthy SessionInfo sentinel so
-      // the dispatch launcher does not misread a successful create as an
-      // "empty response" spawn failure.
-      return r.data ?? {
-        id: crypto.randomUUID(),
-        projectID: options.directory,
-        directory: options.directory,
-        parentID: options.parentID,
-        summary: { additions: 0, deletions: 0, files: 0 },
-        title: `Session ${options.directory}`,
-        version: "1.0",
-        time: { created: Date.now(), updated: Date.now() },
-      };
+      // A usable Session object names the real server id. An empty/malformed
+      // success body carries no addressable session; fabricating an id would
+      // only produce a session handle every later prompt/get/abort 404s on.
+      if (!isPlainRecord(r.data) || typeof r.data.id !== "string" || r.data.id.length === 0) {
+        throw new SessionCreateRejectedError(
+          "opencode session create returned success without a session id — the created session cannot be addressed",
+          "MissingSessionId",
+        );
+      }
+      return r.data as unknown as SessionInfo;
     } catch (err) {
+      // A tagged SessionCreateRejectedError is a permanent rejection (server
+      // error or malformed success); do not log it as a transport failure.
+      if (err instanceof SessionCreateRejectedError) throw err;
       // Transport/network failure (e.g. the SDK's client.create threw — a
       // dropped connection, timeout, or 5xx). This is a TRANSIENT failure and
       // MUST remain observable to the caller so the dispatch launcher can
       // retry it with backoff. Deliberately re-throw instead of returning null
-      // (as promptAsync/messages do): a null return is reserved for the
-      // server-side rejection path above (`r.error`), which is a REAL,
-      // non-transient error and must NOT be retried. See task-launcher
-      // startBackgroundTask for the retry policy that keys off this distinction.
+      // (as promptAsync/messages do). See task-launcher startBackgroundTask for
+      // the retry policy that keys off this distinction.
       this.logFailure("create", err);
       throw err;
     }
@@ -376,7 +424,19 @@ export class OpencodeSessionAdapter implements ISessionClient {
 
   async abort(id: string): Promise<boolean> {
     try {
-      await this.session.abort({ path: { id } });
+      const result: unknown = await this.session.abort({ path: { id } });
+      if (isPlainRecord(result)) {
+        if (result.error) {
+          this.logFailure("abort", result.error, { id });
+          return false;
+        }
+        if (result.data === false) {
+          this._log.debug("opencode session abort reported the session was not stopped", { id });
+          return false;
+        }
+      } else if (result === false) {
+        return false;
+      }
       return true;
     } catch (error) {
       this.logFailure("abort", error, { id });
@@ -396,10 +456,10 @@ export class OpencodeSessionAdapter implements ISessionClient {
       return false;
     }
     try {
-      const result = await compact.call(this.session, {
+      const result: unknown = await compact.call(this.session, {
         path: { id },
       });
-      const r = result as { error?: unknown };
+      const r = isPlainRecord(result) ? result : {};
       if (r.error) {
         this.logFailure("compact", r.error, { id });
         return false;

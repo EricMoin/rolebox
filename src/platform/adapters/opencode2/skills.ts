@@ -9,13 +9,13 @@
  * the registration, not a path it reads later.
  *
  * The skills come from what rolebox already resolves (`ResolvedSkill`,
- * src/types.core.ts:157-169: name, description, scope, filePath, references),
+ * src/types.core.ts: name, description, scope, filePath, references),
  * except that the body is not part of a resolved skill, so it is read here
- * through `loadSkillContent` (src/resolver/skill-resolver.ts:140) — bounded,
+ * through `loadSkillContent` (src/resolver/skill-resolver.ts) — bounded,
  * and skipped with a debug log when unreadable.
  *
  * Two deliberate restrictions, both mirroring how rolebox surfaces skills today
- * (src/sync/skill-symlinks.ts:56-70):
+ * (src/sync/skill-symlinks.ts):
  *  - only `SkillScope.Rolebox` skills are registered; a `opencode_skills`
  *    (global) entry is the host's own, harness-resolved skill, and registering
  *    a second copy would shadow it;
@@ -47,7 +47,7 @@ export const MAX_OPENCODE2_SKILL_CONTENT_CHARS = 64 * 1024;
  * `Skill.Info` (…/schema/dist/skill.d.ts:21-28) — the eager registry entry.
  *
  * `autoinvoke` is part of the host shape but never set here: rolebox resolves
- * no such flag (`ResolvedSkill`, src/types.core.ts:157-169), so the host
+ * no such flag (`ResolvedSkill`, src/types.core.ts), so the host
  * default decides.
  */
 export interface Opencode2SkillInfo {
@@ -92,7 +92,7 @@ type _SkillFieldsExist = _IsTrue<
  * …/schema/dist/skill.d.ts:3-6) and a brand is not constructible from a plain
  * string (`Type 'string' is not assignable to type 'string & Brand<"Skill.ID">'`),
  * while the resolved skill carries plain strings (`ResolvedSkill.filePath`,
- * src/types.core.ts:167). The brand is erased at runtime and `Skill.Info`'s
+ * src/types.core.ts). The brand is erased at runtime and `Skill.Info`'s
  * brand only refines a string, so the registration writes plain values through
  * this module's own view — the same brand erasure the agent adapter documents.
  */
@@ -121,7 +121,7 @@ type _SkillDomainSatisfiesView = _IsTrue<
 
 export interface Opencode2SkillOptions {
   /**
-   * Body reader. Defaults to `loadSkillContent` (src/resolver/skill-resolver.ts:140);
+   * Body reader. Defaults to `loadSkillContent` (src/resolver/skill-resolver.ts);
    * injected by tests so no case touches the filesystem.
    */
   loadContent?: (skill: ResolvedSkill) => Promise<string>;

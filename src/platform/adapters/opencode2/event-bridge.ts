@@ -22,20 +22,19 @@
  * For v2 the payload is `data`, so `data`'s fields are lifted into
  * `properties` — that is the depth rolebox's consumers read. The single
  * consumer is `handleEvent` (src/hooks/event-handler.ts), which reads
- * `properties.sessionID` (:62, :161, :173), `properties.status` (:164-168),
- * `properties.error` (:175), `properties.info.id` for session.deleted (:188)
- * and `properties.info.sessionID` for message.updated (:197). Every mapped v2
- * event carries `sessionID` inside `data` (verified against the installed
- * 2.0.18 declarations), and `session.deleted` gets the v1-shaped
- * `info: { id }` alias it reads.
+ * `properties.sessionID`, `properties.status`, `properties.error`,
+ * `properties.info.id` for session.deleted and `properties.info.sessionID` for
+ * message.updated. Every mapped v2 event carries `sessionID` inside `data`
+ * (verified against the installed 2.0.18 declarations), and `session.deleted`
+ * gets the v1-shaped `info: { id }` alias it reads.
  *
  * The envelope (`id`, `created`, `location`, `metadata`) is NOT carried: the
- * canonical shape (src/platform/types.ts:107-113) has no envelope slot and no
+ * canonical shape (src/platform/types.ts) has no envelope slot and no
  * consumer reads one.
  *
  * KNOWN GAP — there is no v2 event for the canonical `message.updated`.
  * v1 mapped `message.updated` (the dispatch watchdog's progress heartbeat,
- * src/dispatch/completion/completion-evaluator.ts:674-689). v2's message-level
+ * src/dispatch/completion/completion-evaluator.ts). v2's message-level
  * event is `session.message.content.updated` (…/schema/dist/session-event.d.ts:777,
  * `MessageContentUpdated`), and the plugin's subscribe union does NOT carry it:
  * the event group the stream is built from
@@ -53,7 +52,7 @@
  *
  * The watchdog therefore loses that heartbeat on v2; `session.status`
  * (busy/idle/retry, still mapped, and itself a progress heartbeat in
- * src/dispatch/completion/completion-evaluator.ts:629-635) and the part streams
+ * src/dispatch/completion/completion-evaluator.ts) and the part streams
  * below remain.
  */
 
@@ -63,6 +62,10 @@ import type {
   CanonicalEvent,
   CanonicalEventType,
 } from "../../ports/event-bridge.ts";
+import {
+  lookupMappedEventType,
+  normalizeOpencodeEventEnvelope,
+} from "../opencode/event-type-map.ts";
 
 // ── Host vocabulary ────────────────────────────────────────────────────────
 
@@ -86,22 +89,22 @@ type Opencode2EventName = Opencode2EventNameOf<Opencode2Event>;
  * requests, compaction, inbox delivery changes, …) resolves to "unknown" and is
  * still delivered to the hook pipeline with its raw type and data.
  *
- * Exported for the vocabulary test.
+ * Exported through the adapter barrel for callers that inspect the mapped vocabulary.
  */
 export const OPENCODE2_EVENT_TYPE_MAP = {
   // Session lifecycle — the canonical types rolebox's event handler acts on.
-  /** dispatch idle handling + continuation + notification (src/hooks/event-handler.ts:61). */
+  /** dispatch idle handling + continuation + notification (src/hooks/event-handler.ts). */
   "session.idle": "session.idle",
-  /** dispatch status heartbeat, `status.type` ∈ busy|idle|retry (:160). */
+  /** dispatch status heartbeat, `status.type` ∈ busy|idle|retry. */
   "session.status": "session.status",
   /**
    * v2's error carrier: the vocabulary has no `session.error`, and
    * `session.execution.failed`'s data is `{ sessionID, error: { type, message,
    * status? } }` — the shape `extractSessionErrorMessage`
-   * (src/dispatch/core/error-utils.ts:7-25) already reads.
+   * (src/dispatch/core/error-utils.ts) already reads.
    */
   "session.execution.failed": "session.error",
-  /** dispatch delete handling (:187); the normalizer adds the v1 `info.id` alias. */
+  /** dispatch delete handling (src/hooks/event-handler.ts); the normalizer adds the v1 `info.id` alias. */
   "session.deleted": "session.deleted",
   /** v1 parity (its table maps `session.created`); no rolebox consumer. */
   "session.created": "session.created",
@@ -131,33 +134,10 @@ export const OPENCODE2_EVENT_TYPE_MAP = {
  * Unknown or unmapped types resolve to "unknown".
  */
 export function mapOpencode2EventType(rawType: string): CanonicalEventType {
-  // Invariant: rawType comes off the wire, so it is an arbitrary string rather
-  // than a narrowed host literal. Every key in the table is host-declared
-  // (enforced by the `satisfies` above); any non-key is "unknown", so widening
-  // the lookup key cannot smuggle in an unchecked mapping.
-  const map = OPENCODE2_EVENT_TYPE_MAP as Partial<
-    Record<string, CanonicalEventType>
-  >;
-  return map[rawType] ?? "unknown";
+  return lookupMappedEventType(OPENCODE2_EVENT_TYPE_MAP, rawType);
 }
 
 // ── Normalization ───────────────────────────────────────────────────────────
-
-/**
- * Raw structural shape of a v2 event: the `{ type, data }` contract every
- * variant of the v2 event union satisfies without importing the host's types.
- */
-type RawOpencode2Event = {
-  type?: unknown;
-  data?: unknown;
-};
-
-/** Shallow copy of a v2 payload; a non-record `data` contributes nothing. */
-function asProperties(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? { ...(value as Record<string, unknown>) }
-    : {};
-}
 
 /**
  * Normalize a raw v2 event into a CanonicalEvent.
@@ -170,24 +150,19 @@ function asProperties(value: unknown): Record<string, unknown> {
  * @returns A normalized CanonicalEvent.
  */
 export function normalizeOpencode2Event(rawEvent: unknown): CanonicalEvent {
-  const raw = rawEvent as RawOpencode2Event | null | undefined;
-
-  const rawType = typeof raw?.type === "string" ? raw.type : "unknown";
-  const properties = asProperties(raw?.data);
-
-  // v1-compat alias: v1's `session.deleted` payload was `{ info: Session }` and
-  // `handleEvent` reads `properties.info.id` (src/hooks/event-handler.ts:188).
-  // v2 carries only `{ sessionID }` (…/schema/dist/session-event.d.ts:1133-1180,
-  // `Deleted`), so the v1 shape is reconstructed from it —
-  // `sessionID` itself is kept at the top level, which is also what the
-  // custom/built-in hook phases read (:32, :50).
-  if (rawType === "session.deleted" && typeof properties["sessionID"] === "string") {
-    properties["info"] = { id: properties["sessionID"] };
-  }
-
-  return {
-    type: mapOpencode2EventType(rawType),
-    rawType,
-    properties,
-  };
+  return normalizeOpencodeEventEnvelope(rawEvent, {
+    payloadField: "data",
+    mapType: mapOpencode2EventType,
+    // v1-compat alias: v1's `session.deleted` payload was `{ info: Session }`
+    // and `handleEvent` reads `properties.info.id`
+    // (src/hooks/event-handler.ts). v2 carries only `{ sessionID }`
+    // (…/schema/dist/session-event.d.ts, `Deleted`), so the v1 shape is
+    // reconstructed from it — `sessionID` itself is kept at the top level,
+    // which is also what the custom/built-in hook phases read.
+    extendProperties: (rawType, properties) => {
+      if (rawType === "session.deleted" && typeof properties["sessionID"] === "string") {
+        properties["info"] = { id: properties["sessionID"] };
+      }
+    },
+  });
 }

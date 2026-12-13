@@ -431,6 +431,47 @@ function noteGraphSessionStatus(
 }
 
 /**
+ * Release the per-session worker-tool state when the event stream reports a
+ * session deletion.
+ *
+ * The normalized `session.deleted` event carries the v2 `sessionID` directly
+ * and the v1-shaped `info.id` alias (src/platform/adapters/opencode2/event-bridge.ts).
+ * Releasing here closes the lifecycle gap that would otherwise retain the
+ * deleted session's binding, active set and context catalog until plugin
+ * teardown (`OpencodeWorkerTools.release`). Anything other than
+ * `session.deleted`, or a payload naming no session id, is ignored.
+ */
+function releaseDeletedGraphWorkerSession(
+  workerTools: OpencodeWorkerTools,
+  graphHost: OpencodeGraphHost | undefined,
+  event: CanonicalEvent,
+  log: ReturnType<typeof createSubLogger>,
+): void {
+  if (event.type !== "session.deleted") return;
+  const properties = event.properties;
+  const direct = properties["sessionID"];
+  const info = properties["info"];
+  const infoId =
+    typeof info === "object" && info !== null
+      ? (info as { id?: unknown }).id
+      : undefined;
+  const sessionID =
+    typeof direct === "string" && direct.length > 0
+      ? direct
+      : typeof infoId === "string" && infoId.length > 0
+        ? infoId
+        : undefined;
+  if (sessionID === undefined) {
+    log.debug("opencode v2 session.deleted carried no session id", {
+      rawType: event.rawType,
+    });
+    return;
+  }
+  if (graphHost !== undefined) graphHost.releaseWorkerSession(sessionID);
+  else workerTools.release(sessionID);
+}
+
+/**
  * THE SESSION'S OWN READING, read from v2's raw session domain.
  *
  * `ctx.session.get` returns the platform's `Session.Info`
@@ -930,6 +971,7 @@ export function createOpencode2Plugin(
       const disposeSubscription = startEventRelay(ctx, handlers, log, abort, (event) => {
         noteGraphSessionEnd(graphHost, event, log);
         noteGraphSessionStatus(graphHost, event, log);
+        releaseDeletedGraphWorkerSession(workerTools, graphHost, event, log);
       });
 
       // 4. Cleanup.

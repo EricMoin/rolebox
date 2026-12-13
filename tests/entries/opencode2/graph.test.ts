@@ -534,17 +534,6 @@ describe("opencode v2 entry — the declared-graph face registers through the re
     // A tool name is registered once.
     expect(new Set(fake.tools).size).toBe(fake.tools.length);
 
-    // The observation, printed: this is what "the five tool names as observed by
-    // the editor probe" means, and it is what the next node reads.
-    console.log(
-      "opencode2 editor-registered graph tools:",
-      JSON.stringify(graphNames),
-      "non-graph:",
-      others.length,
-      "total:",
-      fake.tools.length,
-    );
-
     await cleanup?.();
   }, 60_000);
 
@@ -868,7 +857,6 @@ describe("opencode v2 entry — the session's own terminal outcome", () => {
     // from the entry's own function, which is what its notes report.
     const host = opened[0]!.host as { readonly platformNotes: readonly string[] };
     expect(host.platformNotes.join(" | ")).toContain("terminal outcome");
-    console.log("opencode2 platformNotes (observation): " + host.platformNotes[1]);
 
     await cleanup?.();
   }, 30_000);

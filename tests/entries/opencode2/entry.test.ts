@@ -47,6 +47,7 @@ import type {
   Opencode2CreateInput,
   Opencode2SessionAdapter,
 } from "../../../src/platform/adapters/opencode2/session.ts";
+import { OpencodeWorkerTools } from "../../../src/platform/adapters/opencode/worker-tools.ts";
 import { FunctionSource, PLUGIN_ID, SkillScope } from "../../../src/constants.ts";
 import { hookState, HookState } from "../../../src/hooks/state.ts";
 import { functionSessionState } from "../../../src/function/session-state.ts";
@@ -1262,6 +1263,35 @@ describe("opencode v2 entry — setup wiring", () => {
     expect(fake.calls).toContain("event.subscribe");
 
     await cleanup();
+  });
+
+  it("releases the deleted session's worker-tool binding from the event stream", async () => {
+    const { deps, calls } = makeDeps(role);
+    const { ctx, fake } = makeContextInTmp();
+    const release = vi.spyOn(OpencodeWorkerTools.prototype, "release");
+    let cleanup: (() => Promise<void>) | undefined;
+    try {
+      cleanup = await runSetup(createOpencode2Plugin(deps).setup, ctx);
+      fake.pushEvent({ type: "session.deleted", data: { sessionID: "ses_deleted_v2" } });
+      for (let i = 0; i < 200 && !release.mock.calls.some(([id]) => id === "ses_deleted_v2"); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(release).toHaveBeenCalledWith("ses_deleted_v2");
+      expect(calls).toContain("event:session.deleted");
+
+      release.mockClear();
+      const before = calls.filter((call) => call === "event:session.deleted").length;
+      // A malformed delete payload reaches the handler but releases nothing.
+      fake.pushEvent({ type: "session.deleted", data: {} });
+      for (let i = 0; i < 200 && calls.filter((call) => call === "event:session.deleted").length <= before; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(calls.filter((call) => call === "event:session.deleted").length).toBe(before + 1);
+      expect(release).not.toHaveBeenCalled();
+    } finally {
+      release.mockRestore();
+      await cleanup?.();
+    }
   });
 
   it("holds ONE abort listener on the relay signal however many events it relays", async () => {

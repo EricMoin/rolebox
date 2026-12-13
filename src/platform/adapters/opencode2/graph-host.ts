@@ -36,7 +36,7 @@
  *     not), so a main agent that declared a graph is
  *     woken with the shipped `[GRAPH COMPLETE] / [GRAPH BLOCKED]` push instead of
  *     polling `graph_status`. The v2 adapter's `prompt` maps `noReply: false`
- *     onto `resume: true` (src/platform/adapters/opencode2/session.ts:640-645),
+ *     onto `resume: true` (src/platform/adapters/opencode2/session.ts),
  *     which is what resumes the declaring agent's loop, and its `prompt`
  *     DEGRADES to `null` when the session domain cannot carry one — a rejected
  *     send leaves the notification pending and retried, never thrown. No second
@@ -67,7 +67,7 @@
  * `confirmed`, and the session's `time.idle` timestamp is not read for any state
  * decision — the typed event and the outcome enum are the platform's own words.
  *
- * THE STORE ROOT IS THE HOST'S OWN (src/graph/store/schema.ts:58-60):
+ * THE STORE ROOT IS THE HOST'S OWN (src/graph/store/schema.ts):
  * `graphStoreRoot(roleboxDataDir(), directory)` under the rolebox data directory,
  * deliberately OUTSIDE the workspace, because a dispatched worker runs with the
  * workspace as its root (the same choice the dsh and Pi entries make).
@@ -106,7 +106,7 @@ export function openOpencode2GraphHost(options: {
    * THE SESSION'S OWN TERMINAL OUTCOME, built by the entry over the RAW
    * `ctx.session.get` — v2's plugin domain is the only place that value is
    * readable, because the canonical `SessionInfo` this factory's `client`
-   * projects it onto drops it (src/platform/adapters/opencode2/session.ts:220-230).
+   * projects it onto drops it (src/platform/adapters/opencode2/session.ts).
    * Absent, the host reads the adapter's canonical status instead, which names
    * no outcome, and says so in its platformNotes.
    */
@@ -134,9 +134,9 @@ export function openOpencode2GraphHost(options: {
     // the channel, so a host is never opened without one by omission.
     notifyClient: options.notifyClient ?? options.client,
     sessionEndFeed: true,
-    // THE TERMINAL-OUTCOME READ IS THE ENTRY'S `observe` (fact 5): with it the
-    // host's notes say an outcome read is installed, and the end path asks for
-    // it before settling; without it the notes say it is not.
+    // THE TERMINAL-OUTCOME READ IS THE ENTRY'S `observe`: with it the host's
+    // notes say an outcome read is installed, and the end path asks for it
+    // before settling; without it the notes say it is not.
     ...(options.observe === undefined ? {} : { sessionOutcomeRead: true }),
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.getEffectiveAgent === undefined

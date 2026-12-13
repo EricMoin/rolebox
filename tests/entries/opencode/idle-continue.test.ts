@@ -598,7 +598,7 @@ describe("graph-continuation: structured { any: [...] } continue_until (subtask 
 
     // The model calls signal(type="answer") — real tool path. Records at both
     // the session level and on the active fn's FnState ledger.
-    const signalTool = createSignalTool();
+    const signalTool = createSignalTool(roleFunctionsMap);
     await signalTool.execute({ type: "answer" }, makeSignalContext(sessionID, tmpDir));
 
     // 2nd idle: signal_observed(answer) is now satisfied → phase completes.
@@ -700,7 +700,7 @@ describe("graph-continuation: session-ledger fallback (subtask 4)", () => {
     // Bare signal emitted with NO active function: the signal tool records
     // only at the session level in that branch (signal-tool.ts) — the FnState
     // ledger is never written.
-    const signalTool = createSignalTool();
+    const signalTool = createSignalTool(roleFunctionsMap);
     await signalTool.execute({ type: "answer" }, makeSignalContext(sessionID, tmpDir));
     expect(sessionSignalLedger.hasSignal(sessionID, "answer")).toBe(true);
 

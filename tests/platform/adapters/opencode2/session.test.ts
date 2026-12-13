@@ -544,6 +544,43 @@ describe("Opencode2SessionAdapter.promptSync", () => {
     });
   });
 
+  it("returns null instead of falling back to an older assistant reply (AO-P2-20)", async () => {
+    const older = assistantMessage([{ type: "text", text: "a stale answer" }], { created: 1 }, "msg_old");
+    const { host } = makeHost({
+      async context() {
+        return [older, userMessage("question")];
+      },
+    });
+    const adapter = new Opencode2SessionAdapter(host);
+
+    expect(await adapter.promptSync("ses_1", { parts: [{ type: "text", text: "q" }] })).toBeNull();
+  });
+
+  it("anchors on the inbox message id so a clock-skewed reply still belongs to this turn", async () => {
+    const older = assistantMessage([{ type: "text", text: "a stale answer" }], { created: 1 }, "msg_old");
+    const promptMessage: Opencode2HostMessage = {
+      id: "msg_inbox_1",
+      type: "user",
+      text: "question",
+      time: { created: PROMPTED_AT },
+    };
+    const fresh = assistantMessage(
+      [{ type: "text", text: "clock-skewed answer" }],
+      { created: PROMPTED_AT - 5_000 },
+      "msg_new",
+    );
+    const { host } = makeHost({
+      async context() {
+        return [older, promptMessage, fresh];
+      },
+    });
+    const adapter = new Opencode2SessionAdapter(host);
+
+    expect(await adapter.promptSync("ses_1", { parts: [{ type: "text", text: "q" }] })).toEqual({
+      parts: [{ type: "text", text: "clock-skewed answer" }],
+    });
+  });
+
   it("forwards the caller's abort signal to every v2 call", async () => {
     const signals: Array<AbortSignal | undefined> = [];
     const controller = new AbortController();
@@ -769,6 +806,21 @@ describe("Opencode2SessionAdapter.create", () => {
 
     expect(err).toBe(transport);
     expect(isSessionCreateRejected(err)).toBe(false);
+  });
+
+  it("keeps unrecognized ClientError reasons transient instead of rejecting them", async () => {
+    for (const reason of ["UnsupportedContentType", "MalformedResponse", "SseEventTooLarge"]) {
+      const failure = new FakeClientError(reason, { detail: "malformed body" });
+      const { host } = makeHost({
+        async create() {
+          throw failure;
+        },
+      });
+      const adapter = new Opencode2SessionAdapter(host);
+      const err = await thrownBy(() => adapter.create({ directory: "/tmp/other" }));
+      expect(err).toBe(failure);
+      expect(isSessionCreateRejected(err)).toBe(false);
+    }
   });
 
   it("treats an unrecognized failure as transient rather than a rejection", async () => {

@@ -10,10 +10,14 @@
  * @module
  */
 
-import { buildAgentConfig, transformPermission, type RoleboxAgentConfig } from "../../../prompt/agent-config.ts";
-import { RoleMode } from "../../../constants.ts";
-import { STOP_LOOP_COMMAND, STOP_LOOP_SIGNAL } from "../../../loop/constants.ts";
+import { buildAgentConfig } from "../../../prompt/agent-config.ts";
+import { STOP_LOOP_COMMAND } from "../../../loop/constants.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../../types.ts";
+import {
+  buildOpencodeSubAgentConfig,
+  forEachOpencodeSubAgent,
+} from "./subagent-config.ts";
+import { createStopLoopCommandTemplate } from "./stop-loop-command.ts";
 
 /**
  * Structural view of the opencode config document's fields this contribution
@@ -24,6 +28,22 @@ interface OpencodeConfigDocument {
   agent?: Record<string, unknown>;
   command?: Record<string, unknown>;
   [key: string]: unknown;
+}
+
+/**
+ * Register recursive sub-agent config entries.
+ *
+ * v1 keeps its historical raw-tools builder (`toolGates: "raw"`); aligning it
+ * with the v2 feature gates would change its generated config and is recorded
+ * as a behavior decision rather than folded in here.
+ */
+function registerSubAgentConfigs(
+  subagents: readonly ResolvedSubAgent[],
+  agents: Record<string, unknown>,
+): void {
+  forEachOpencodeSubAgent(subagents, (sub) => {
+    agents[sub.id] = buildOpencodeSubAgentConfig(sub, { toolGates: "raw" }).config;
+  });
 }
 
 /**
@@ -40,44 +60,17 @@ export function createOpencodeConfigHandler(
   return async (config) => {
     const document = config as OpencodeConfigDocument;
 
-    function registerSubAgentConfigs(subagents: ResolvedSubAgent[], cfg: OpencodeConfigDocument): void {
-      for (const sub of subagents) {
-        const subAgentCfg: Record<string, unknown> = {
-          prompt: sub.prompt,
-          mode: RoleMode.Subagent,
-          hidden: true,
-        };
-        if (sub.config.description) subAgentCfg.description = sub.config.description;
-        if (sub.config.model) subAgentCfg.model = sub.config.model;
-        if (sub.config.color) subAgentCfg.color = sub.config.color;
-        if (sub.config.variant) subAgentCfg.variant = sub.config.variant;
-        if (sub.config.temperature !== undefined) subAgentCfg.temperature = sub.config.temperature;
-        if (sub.config.top_p !== undefined) subAgentCfg.top_p = sub.config.top_p;
-        if (sub.config.tools) subAgentCfg.tools = sub.config.tools;
-        if (sub.config.permission) subAgentCfg.permission = transformPermission(sub.config.permission);
-
-        cfg.agent ??= {};
-        cfg.agent[sub.id] = subAgentCfg as RoleboxAgentConfig;
-        if (sub.subagents.length > 0) {
-          registerSubAgentConfigs(sub.subagents, cfg);
-        }
-      }
-    }
-
     for (const resolved of resolvedRoles) {
       const agentConfig = buildAgentConfig(resolved);
-      document.agent ??= {};
-      document.agent[resolved.id] = agentConfig;
-      registerSubAgentConfigs(resolved.subagents, document);
+      const agents = (document.agent ??= {});
+      agents[resolved.id] = agentConfig;
+      registerSubAgentConfigs(resolved.subagents, agents);
     }
 
     document.command ??= {};
     const commands = document.command;
     if (!commands[STOP_LOOP_COMMAND]) {
-      commands[STOP_LOOP_COMMAND] = {
-        template: STOP_LOOP_SIGNAL,
-        description: "Stop the active loop",
-      };
+      commands[STOP_LOOP_COMMAND] = createStopLoopCommandTemplate();
     }
   };
 }

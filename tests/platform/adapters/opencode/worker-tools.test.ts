@@ -132,5 +132,27 @@ describe("OpenCode graph tool presentation", () => {
     const result = await controller.createTools().graph_worker_tools!.execute({ action: "describe", name: "custom_lookup" }, context);
     expect(JSON.stringify(result)).toContain("unavailable or not authorized");
   });
+
+  it("releases per-session binding, active set and catalog on request", () => {
+    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: true,
+      catalog: async () => [] });
+    controller.bind("worker", request("native"));
+    controller.filterContext("worker", { custom_lookup: { description: "Lookup", input: {} } });
+    expect(controller.inheritedTools?.("worker")).toEqual(["custom_lookup"]);
+    expect(() => controller.assertAllowed("worker", "custom_lookup")).not.toThrow();
+    expect(() => controller.assertAllowed("worker", "unrelated")).toThrow("not granted");
+
+    controller.release("worker");
+    expect(controller.inheritedTools?.("worker")).toBeUndefined();
+    expect(() => controller.assertAllowed("worker", "unrelated")).not.toThrow();
+  });
+
+  it("reports the discover-without-native-activation limitation accurately", async () => {
+    const controller = new OpencodeWorkerTools({ host: () => undefined, nativeActivation: false,
+      catalog: async () => [{ name: "custom_lookup", description: "Lookup", inputSchema: {} }] });
+    await expect(controller.prepare(request("discover"))).rejects.toThrow(
+      "Use native presentation, or preload external tools in discover mode.",
+    );
+  });
 });
 

@@ -20,6 +20,7 @@
 import { z } from "zod";
 import type { IToolFactory } from "../../ports/tool-factory.ts";
 import type { CanonicalToolContext, CanonicalToolDef, ToolResult } from "../../types.ts";
+import { createSubLogger, type ILogObj, type Logger } from "../../../logger.ts";
 import type {
   Info as Opencode2ToolInfo,
   Result as Opencode2ToolResult,
@@ -41,6 +42,20 @@ export interface Opencode2ToolFactoryOptions {
    * the plugin's location, not from the tool call.
    */
   worktree?: string;
+  /** Optional logger for contained progress-reporter failures. */
+  logger?: Logger<ILogObj>;
+}
+
+function progressFailureText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    const serialized = JSON.stringify(error);
+    if (serialized !== undefined && serialized !== "{}") return serialized;
+  } catch {
+    /* non-serializable — fall through to String */
+  }
+  return String(error);
 }
 
 /**
@@ -53,12 +68,13 @@ export interface Opencode2ToolFactoryOptions {
  * "reply">` (node_modules/@opencode/plugin/dist/promise/permission.d.ts:19-21):
  * it can answer a permission request but cannot create one. `ask` therefore
  * resolves without prompting (DEGRADATION — same shape as the Pi adapter when
- * its host callback is absent, src/platform/adapters/pi/tools/tool-factory.ts:120-140).
+ * its host callback is absent, src/platform/adapters/pi/tools/tool-factory.ts).
  */
 function toCanonicalContext(
   context: Opencode2ToolContext,
   directory: string,
   worktree: string,
+  log: Logger<ILogObj>,
 ): CanonicalToolContext {
   return {
     sessionID: context.sessionID,
@@ -72,8 +88,23 @@ function toCanonicalContext(
       // progress() returns a promise, so the update is dispatched without
       // blocking the tool body. v2's Tool.Metadata is a flat record — the
       // canonical { title?, metadata? } object is passed through unchanged so
-      // no key is renamed or dropped.
-      void context.progress({ ...input });
+      // no key is renamed or dropped. A reporter failure is contained: a
+      // progress update must never become an unhandled rejection or fail the
+      // tool that emitted it.
+      try {
+        const pending = context.progress({ ...input });
+        void Promise.resolve(pending).catch((error: unknown) => {
+          log.debug("opencode2 tool progress update failed", {
+            sessionID: context.sessionID,
+            error: progressFailureText(error),
+          });
+        });
+      } catch (error) {
+        log.debug("opencode2 tool progress update threw", {
+          sessionID: context.sessionID,
+          error: progressFailureText(error),
+        });
+      }
     },
     async ask(_input) {
       // Documented no-op — see the function comment above.
@@ -124,10 +155,12 @@ function toToolResult(result: ToolResult): Opencode2ToolResult {
 export class Opencode2ToolFactory implements IToolFactory {
   readonly #directory: string;
   readonly #worktree: string;
+  readonly #log: Logger<ILogObj>;
 
   constructor(options: Opencode2ToolFactoryOptions) {
     this.#directory = options.directory;
     this.#worktree = options.worktree ?? options.directory;
+    this.#log = options.logger ?? createSubLogger("opencode2-tool-factory");
   }
 
   compile<Args extends z.ZodRawShape>(def: CanonicalToolDef<Args>): Opencode2CompiledTool {
@@ -153,6 +186,7 @@ export class Opencode2ToolFactory implements IToolFactory {
     const input = z.object(def.args);
     const directory = this.#directory;
     const worktree = this.#worktree;
+    const log = this.#log;
     return {
       name,
       description: def.description,
@@ -160,7 +194,7 @@ export class Opencode2ToolFactory implements IToolFactory {
       async execute(args, context): Promise<Opencode2ToolResult> {
         const result = await def.execute(
           args,
-          toCanonicalContext(context, directory, worktree),
+          toCanonicalContext(context, directory, worktree, log),
         );
         return toToolResult(result);
       },

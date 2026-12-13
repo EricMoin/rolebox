@@ -14,7 +14,7 @@
  * No test touches the filesystem, so the working tree stays clean.
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
 import {
   Opencode2ToolFactory,
@@ -80,7 +80,7 @@ interface CompiledEntry {
  */
 function compileOne(
   def: CanonicalToolDef,
-  options: { name?: string; directory?: string; worktree?: string } = {},
+  options: { name?: string; directory?: string; worktree?: string; logger?: unknown } = {},
 ): CompiledEntry {
   const entry: CompiledEntry = { tool: undefined as unknown as Opencode2CompiledTool, args: undefined, context: undefined, results: [] };
   const inner: CanonicalToolDef = {
@@ -97,6 +97,7 @@ function compileOne(
   const factory = new Opencode2ToolFactory({
     directory: options.directory ?? DIRECTORY,
     ...(options.worktree !== undefined ? { worktree: options.worktree } : {}),
+    ...(options.logger !== undefined ? { logger: options.logger as never } : {}),
   });
   const name = options.name ?? "test_tool";
   const compiled = factory.compileAll({ [name]: inner });
@@ -328,5 +329,60 @@ describe("Opencode2ToolFactory context mapping", () => {
     await expect(
       entry.context?.ask({ permission: "terminal", patterns: ["*"], always: [], metadata: {} }),
     ).resolves.toBeUndefined();
+  });
+
+  it("contains rejected and synchronously-throwing progress reports (AO-P2-19)", async () => {
+    const debug = vi.fn();
+    const logger = { debug, info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const rejected = compileOne(
+        { description: "noop", args: {}, async execute() { return "ok"; } },
+        { logger },
+      );
+      await rejected.tool.execute(
+        {},
+        makeToolContext({
+          progress: (async () => {
+            throw new Error("progress transport down");
+          }) as ToolContext["progress"],
+        }),
+      );
+      expect(rejected.context?.metadata({ title: "Working" })).toBeUndefined();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(debug).toHaveBeenCalledWith(
+        "opencode2 tool progress update failed",
+        expect.objectContaining({
+          sessionID: "ses_1",
+          error: expect.stringContaining("progress transport down"),
+        }),
+      );
+
+      const syncThrow = compileOne(
+        { description: "noop", args: {}, async execute() { return "ok"; } },
+        { logger },
+      );
+      await syncThrow.tool.execute(
+        {},
+        makeToolContext({
+          progress: (() => {
+            throw new Error("progress threw synchronously");
+          }) as unknown as ToolContext["progress"],
+        }),
+      );
+      expect(() => syncThrow.context?.metadata({ title: "Working" })).not.toThrow();
+      expect(debug).toHaveBeenCalledWith(
+        "opencode2 tool progress update threw",
+        expect.objectContaining({ error: "progress threw synchronously" }),
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

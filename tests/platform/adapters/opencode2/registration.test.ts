@@ -544,13 +544,14 @@ describe("opencode2 agent registration", () => {
   });
 
   it("returns the registration the host transform handed back", async () => {
-    const domain: { transform(callback: (editor: Opencode2AgentEditor) => void): Promise<{ dispose: () => Promise<void> }> } = {
-      transform: async () => ({ dispose: async () => undefined }),
+    const expected = { dispose: async () => undefined };
+    const domain: Opencode2AgentDomain = {
+      transform: async () => expected,
     };
 
-    const registration = await registerOpencode2Agents(domain as Opencode2AgentDomain, [roleFixture()]);
+    const registration = await registerOpencode2Agents(domain, [roleFixture()]);
 
-    expect(typeof registration.dispose).toBe("function");
+    expect(registration).toBe(expected);
   });
 
   it("applies one patch in place rather than replacing the agent object", () => {
@@ -570,6 +571,70 @@ describe("opencode2 agent registration", () => {
     expect(view(agent)?.system).toBe("prompt");
     expect(view(agent)?.request.body).toEqual({ top_p: 0.5 });
     expect(view(agent)?.permissions).toEqual([{ action: "read", resource: "*", effect: "allow" }]);
+  });
+
+  it("applies onto a minimal host agent without request or permissions fields", () => {
+    const agent = { id: "minimal" } as unknown as Opencode2HostMutableAgentInfo;
+    expect(() => applyOpencode2AgentPatch(agent, {
+      name: "Minimal",
+      mode: "primary",
+      system: "prompt",
+    })).not.toThrow();
+    applyOpencode2AgentPatch(agent, {
+      name: "Minimal",
+      mode: "primary",
+      system: "prompt",
+      requestBody: { temperature: 0.2 },
+    });
+    expect(view(agent)?.request.body).toEqual({ temperature: 0.2 });
+  });
+
+  it("restores removed rolebox-owned fields on a later patch", () => {
+    const agent = hostDefaultAgent("emperor", {
+      description: "host description",
+      color: "#123456",
+      model: { id: "host-model", providerID: "host-provider", variant: "host-variant" },
+      request: { settings: {}, headers: {}, body: { host_key: true } },
+    });
+    const hostPermissions = [...(agent as unknown as Opencode2MutableAgentInfo).permissions];
+
+    applyOpencode2AgentPatch(agent, {
+      name: "Emperor",
+      mode: "primary",
+      system: "first",
+      description: "role description",
+      color: "#ffffff",
+      model: { id: "role-model", providerID: "role-provider", variant: "fast" },
+      requestBody: { temperature: 0.4, top_p: 0.8 },
+      permissions: [{ action: "bash", resource: "*", effect: "deny" }],
+    });
+    expect(view(agent)?.model).toEqual({
+      id: "role-model",
+      providerID: "role-provider",
+      variant: "fast",
+    });
+    expect(view(agent)?.request.body).toEqual({
+      host_key: true,
+      temperature: 0.4,
+      top_p: 0.8,
+    });
+
+    applyOpencode2AgentPatch(agent, {
+      name: "Emperor",
+      mode: "primary",
+      system: "second",
+      requestBody: { temperature: 0.2 },
+    });
+    const restored = view(agent);
+    expect(restored?.description).toBe("host description");
+    expect(restored?.color).toBe("#123456");
+    expect(restored?.model).toEqual({
+      id: "host-model",
+      providerID: "host-provider",
+      variant: "host-variant",
+    });
+    expect(restored?.request.body).toEqual({ host_key: true, temperature: 0.2 });
+    expect(restored?.permissions).toEqual(hostPermissions);
   });
 });
 
