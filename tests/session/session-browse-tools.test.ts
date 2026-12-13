@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createSessionListTool, createSessionSearchTool } from "../../src/session/session-browse-tools.ts";
 import type { ISessionClient } from "../../src/platform/ports/session-client.ts";
 import { createMockClient } from "../dispatch/helpers.ts";
@@ -78,13 +78,30 @@ describe("createSessionListTool", () => {
     expect(result).not.toContain("New");
   });
 
-  it("ignores invalid date filters", async () => {
+  it("rejects invalid date filters instead of silently ignoring them", async () => {
+    const sessionMessages = vi.fn(() => Promise.resolve([]));
     const tool = createSessionListTool(mockClient({
       sessionList: () => Promise.resolve([makeSession({ id: "ses_1", title: "Session" })]),
+      sessionMessages,
+    }));
+    const fromResult = (await tool.execute({ limit: 20, from_date: "not-a-date" } as never, defaultCtx)) as string;
+    expect(fromResult).toContain("Invalid from_date");
+    const toResult = (await tool.execute({ limit: 20, to_date: "not-a-date" } as never, defaultCtx)) as string;
+    expect(toResult).toContain("Invalid to_date");
+    expect(sessionMessages).not.toHaveBeenCalled();
+  });
+
+  it("does not sort the array returned by the session client in place", async () => {
+    const sessions = [
+      makeSession({ id: "ses_old", title: "Old", updated: 1000 }),
+      makeSession({ id: "ses_new", title: "New", updated: 2000 }),
+    ];
+    const tool = createSessionListTool(mockClient({
+      sessionList: () => Promise.resolve(sessions),
       sessionMessages: () => Promise.resolve([]),
     }));
-    const result = (await tool.execute({ limit: 20, from_date: "not-a-date" } as never, defaultCtx)) as string;
-    expect(result).toContain("Session");
+    await tool.execute({ limit: 20 } as never, defaultCtx);
+    expect(sessions.map((session) => session.id)).toEqual(["ses_old", "ses_new"]);
   });
 
   it("respects limit parameter", async () => {
@@ -136,8 +153,8 @@ describe("createSessionListTool", () => {
       },
     }));
     const result = (await tool.execute({ limit: 20 } as never, defaultCtx)) as string;
-    expect(result).toContain("1");
-    expect(capturedCounts).toBeGreaterThan(0);
+    expect(result).toContain("| ses_1 | With Messages | 1 |");
+    expect(capturedCounts).toBe(1);
   });
 });
 
@@ -178,6 +195,23 @@ describe("createSessionSearchTool", () => {
     expect(result).toContain("Target Session");
   });
 
+  it("honors the requested limit in markdown search output", async () => {
+    const messages = Array.from({ length: 25 }, (_, i) => ({
+      info: { id: `msg_${i}`, sessionID: "ses_1", role: "user" as const, time: { created: 0 } },
+      parts: [{ id: `p${i}`, sessionID: "ses_1", messageID: `msg_${i}`, type: "text" as const, text: `needle ${i}` }],
+    }));
+    const tool = createSessionSearchTool(mockClient({
+      sessionList: () => Promise.resolve([makeSession({ id: "ses_1", title: "Many" })]),
+      sessionMessages: () => Promise.resolve(messages),
+    }));
+    const markdown = (await tool.execute(
+      { ...defaultSearchArgs, query: "needle", limit: 25 } as never,
+      defaultCtx,
+    )) as string;
+    expect(markdown).toContain("[25] Session: ses_1");
+    expect(markdown).not.toContain("more matches");
+  });
+
   it("searches within a specific session when session_id given", async () => {
     let getCalledWith = "";
     const tool = createSessionSearchTool(mockClient({
@@ -192,8 +226,14 @@ describe("createSessionSearchTool", () => {
         },
       ]),
     }));
-    await tool.execute({ ...defaultSearchArgs, query: "unique", session_id: "ses_specific" } as never, defaultCtx);
+    const result = (await tool.execute(
+      { ...defaultSearchArgs, query: "unique", session_id: "ses_specific" } as never,
+      defaultCtx,
+    )) as string;
     expect(getCalledWith).toBe("ses_specific");
+    expect(result).toContain("Session: ses_specific (Specific)");
+    expect(result).toContain("**unique**");
+    expect(result).not.toBe("No matches found.");
   });
 
   it('returns "No sessions found." when session not found', async () => {
@@ -232,7 +272,8 @@ describe("createSessionSearchTool", () => {
       ]),
     }));
     const result = (await tool.execute({ ...defaultSearchArgs, query: "toolOutputSecret", include_tool_output: true } as never, defaultCtx)) as string;
-    expect(result).toContain("Found");
+    expect(result).toContain("Session: ses_1 (Tool Session)");
+    expect(result).toContain("**toolOutputSecret**");
   });
 
   it("excludes tool output by default", async () => {
@@ -282,48 +323,82 @@ describe("bounded session fan-out", () => {
   });
 
   it("bounds concurrent message-count fetches in session_list", async () => {
+    const releases: Array<() => void> = [];
     let active = 0;
     let maxActive = 0;
+    let started = 0;
     const sessions = Array.from({ length: 12 }, (_, i) => session(`ses_${i}`));
     const tool = createSessionListTool(mockClient({
       sessionList: () => Promise.resolve(sessions),
-      sessionMessages: async (id: string) => {
+      sessionMessages: (id: string) => {
+        started += 1;
         active += 1;
         maxActive = Math.max(maxActive, active);
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        active -= 1;
-        return [message(id, `${id}_m`, "hello")];
+        return new Promise((resolve) => {
+          releases.push(() => {
+            active -= 1;
+            resolve([message(id, `${id}_m`, "hello")]);
+          });
+        });
       },
     }) as never);
-    const result = await tool.execute({ limit: 12 } as never, ctx) as string;
-    expect(maxActive).toBeGreaterThan(1);
-    expect(maxActive).toBeLessThanOrEqual(4);
+
+    const pending = tool.execute({ limit: 12 } as never, ctx) as Promise<string>;
+    await expect.poll(() => releases.length, { interval: 5 }).toBe(4);
+    expect(maxActive).toBe(4);
+
+    // Release one slot at a time; a fifth request must wait for a free slot.
+    for (let released = 4; released < 12; released++) {
+      const release = releases.shift();
+      expect(release).toBeDefined();
+      release!();
+      await expect.poll(() => releases.length, { interval: 5 }).toBe(4);
+    }
+    expect(started).toBe(12);
+    expect(maxActive).toBe(4);
+    while (releases.length > 0) releases.shift()!();
+
+    const result = await pending;
     expect(result).toContain("| ses_11 |");
+    expect(maxActive).toBe(4);
   });
 
   it("bounds concurrent transcript reads and caps matches inside one session", async () => {
+    const releases: Array<() => void> = [];
+    const requested: string[] = [];
     let active = 0;
     let maxActive = 0;
     const sessions = Array.from({ length: 10 }, (_, i) => session(`ses_${i}`));
     const many = Array.from({ length: 50 }, (_, i) => message("ses_0", `m${i}`, "needle"));
     const tool = createSessionSearchTool(mockClient({
       sessionList: () => Promise.resolve(sessions),
-      sessionMessages: async (id: string) => {
+      sessionMessages: (id: string) => {
+        requested.push(id);
         active += 1;
         maxActive = Math.max(maxActive, active);
-        await new Promise((resolve) => setTimeout(resolve, 3));
-        active -= 1;
-        return id === "ses_0" ? many : [message(id, `${id}_m`, "needle")];
+        return new Promise((resolve) => {
+          releases.push(() => {
+            active -= 1;
+            resolve(id === "ses_0" ? many : [message(id, `${id}_m`, "needle")]);
+          });
+        });
       },
     }) as never);
-    const result = await tool.execute({
+
+    const pending = tool.execute({
       query: "needle", case_sensitive: false, limit: 3, include_tool_output: false, format: "json",
-    } as never, ctx) as string;
+    } as never, ctx) as Promise<string>;
+    await expect.poll(() => releases.length, { interval: 5 }).toBe(4);
+    expect(maxActive).toBe(4);
+    expect(new Set(requested)).toEqual(new Set(["ses_0", "ses_1", "ses_2", "ses_3"]));
+
+    while (releases.length > 0) releases.shift()!();
+    const result = await pending;
     const matches = JSON.parse(result) as Array<{ sessionID: string; messageID: string }>;
     expect(matches).toHaveLength(3);
     expect(matches.every((match) => match.sessionID === "ses_0")).toBe(true);
     expect(matches.map((match) => match.messageID)).toEqual(["m0", "m1", "m2"]);
-    expect(maxActive).toBeGreaterThan(1);
-    expect(maxActive).toBeLessThanOrEqual(4);
+    // The first batch satisfied the cap, so the remaining six sessions were never read.
+    expect(requested).toHaveLength(4);
   });
 });

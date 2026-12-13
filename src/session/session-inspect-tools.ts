@@ -1,7 +1,6 @@
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
-import type { ToolContext } from "./types.ts";
 import { shortId, getDirectory, collectSessionAnalytics } from "./tool-helpers.ts";
 import {
   formatDate,
@@ -28,8 +27,7 @@ export function createSessionReadTool(client: ISessionClient) {
       tool_filter: z.string().optional().describe("Only show tool calls matching this tool name (substring match)"),
     },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = getDirectory(ctx);
+      const dir = getDirectory(context);
       const session = await client.get(input.session_id, dir);
 
       if (!session) return `Session not found: ${input.session_id}`;
@@ -43,12 +41,18 @@ export function createSessionReadTool(client: ISessionClient) {
       }
 
       const offset = input.offset ?? 0;
-      const messages = input.limit === undefined
-        ? transcript.slice(offset)
-        : transcript.slice(offset, offset + input.limit);
-      if (messages.length === 0) {
+      const indexed = transcript.map((message, index) => ({ message, index }));
+      const candidates = input.role_filter
+        ? indexed.filter(({ message }) => message.info.role === input.role_filter)
+        : indexed;
+      const page = input.limit === undefined
+        ? candidates.slice(offset)
+        : candidates.slice(offset, offset + input.limit);
+      if (page.length === 0) {
         return `Session "${session.title}" (${shortId(session.id)}) has no messages in the requested range.`;
       }
+      const messages = page.map(({ message }) => message);
+      const messageIndices = page.map(({ index }) => index);
 
       const header = [
         `Session: ${session.title}`,
@@ -64,7 +68,8 @@ export function createSessionReadTool(client: ISessionClient) {
         includeToolResults: input.include_tool_results,
         roleFilter: input.role_filter,
         toolFilter: input.tool_filter,
-        offset,
+        offset: 0,
+        messageIndices,
       });
 
       let todoSection = "";
@@ -84,8 +89,7 @@ export function createSessionInfoTool(client: ISessionClient) {
       "Get comprehensive session information including token usage breakdown, cost, tool call frequencies, model distribution, file modifications, and todo progress.",
     args: { session_id: z.string().describe("Session ID") },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = getDirectory(ctx);
+      const dir = getDirectory(context);
       const session = await client.get(input.session_id, dir);
 
       if (!session) return `Session not found: ${input.session_id}`;
@@ -102,7 +106,7 @@ export function createSessionInfoTool(client: ISessionClient) {
       lines.push(`**Duration:** ${formatDuration(session.time.updated - session.time.created)}`);
       lines.push(`**Version:** ${session.version}`);
       if (session.parentID) lines.push(`**Parent Session:** ${session.parentID}`);
-      if (session.summary?.diffs) {
+      if (session.summary) {
         const sum = session.summary;
         lines.push(`**Summary:** +${sum.additions} / -${sum.deletions} across ${sum.files} files`);
       }
@@ -117,8 +121,10 @@ export function createSessionInfoTool(client: ISessionClient) {
         lines.push("### Todo Progress");
         const completed = analytics.todos.filter((t) => t.status === "completed").length;
         const inProgress = analytics.todos.filter((t) => t.status === "in_progress").length;
-        const pending = analytics.todos.length - completed - inProgress;
-        lines.push(`  ${completed} completed, ${inProgress} in progress, ${pending} pending`);
+        const pending = analytics.todos.filter((t) => t.status === "pending").length;
+        const other = analytics.todos.length - completed - inProgress - pending;
+        const otherSuffix = other > 0 ? `, ${other} other` : "";
+        lines.push(`  ${completed} completed, ${inProgress} in progress, ${pending} pending${otherSuffix}`);
         lines.push("");
       }
 
@@ -136,8 +142,9 @@ export function createSessionDiffTool(client: ISessionClient) {
       message_id: z.string().optional().describe("Get diff up to a specific message"),
     },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = getDirectory(ctx);
+      const dir = getDirectory(context);
+      const session = await client.get(input.session_id, dir);
+      if (!session) return `Session not found: ${input.session_id}`;
       const diffs = await client.diff(input.session_id, {
         directory: dir,
         messageID: input.message_id,
@@ -156,8 +163,7 @@ export function createSessionForkTool(client: ISessionClient) {
       message_id: z.string().optional().describe("Fork at this message ID (if omitted, fork at latest)"),
     },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = getDirectory(ctx);
+      const dir = getDirectory(context);
       const session = await client.get(input.session_id, dir);
 
       if (!session) return `Session not found: ${input.session_id}`;

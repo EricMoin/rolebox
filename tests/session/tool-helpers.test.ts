@@ -32,16 +32,12 @@ describe("getDirectory", () => {
     expect(getDirectory({ directory: "/tmp/test" })).toBe("/tmp/test");
   });
 
-  it("returns undefined when directory is missing", () => {
-    expect(getDirectory({})).toBeUndefined();
-  });
-
-  it("returns undefined when directory is empty string", () => {
-    expect(getDirectory({ directory: "" })).toBeUndefined();
-  });
-
-  it("handles nullish directory gracefully", () => {
-    expect(getDirectory({ directory: undefined as unknown as string })).toBeUndefined();
+  it.each([
+    { label: "missing directory", input: {} },
+    { label: "empty directory", input: { directory: "" } },
+    { label: "undefined directory", input: { directory: undefined as unknown as string } },
+  ])("returns undefined for $label", ({ input }) => {
+    expect(getDirectory(input)).toBeUndefined();
   });
 });
 
@@ -117,6 +113,13 @@ describe("extractContext", () => {
     expect(result.match).toBe("Bar");
   });
 
+  it("maps case-insensitive matches correctly when lowercasing changes length", () => {
+    const result = extractContext("\u0130xhelloTARGETy", "target", false);
+    expect(result.match).toBe("TARGET");
+    expect(result.before).toContain("hello");
+    expect(result.after).toContain("y");
+  });
+
   it("handles short text where window exceeds boundaries", () => {
     const result = extractContext("a b c", "b", false, 80);
     expect(result.match).toBe("b");
@@ -185,20 +188,45 @@ describe("collectSessionAnalytics", () => {
   });
 
   it("aggregates diffs into stats", async () => {
+    const diffs = [
+      { file: "src/a.ts", before: "a", after: "b", additions: 4, deletions: 1 },
+      { file: "src/b.ts", before: "", after: "new", additions: 6, deletions: 0 },
+    ];
     const client = mockClientWrapper({
       sessionMessages: () => Promise.resolve([]),
       sessionChildren: () => Promise.resolve([]),
       sessionTodo: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve(null),
+      sessionDiff: () => Promise.resolve(diffs),
     });
 
-    const sessionWithDiffs: SessionInfo = {
-      ...sampleSession,
-      summary: { additions: 10, deletions: 5, files: 2 },
-    };
+    const analytics = await collectSessionAnalytics(client, sampleSession, "/tmp");
+    expect(analytics.stats.filesModified).toBe(2);
+    expect(analytics.stats.totalAdditions).toBe(10);
+    expect(analytics.stats.totalDeletions).toBe(1);
+    expect(analytics.stats.diffs).toEqual(diffs);
+  });
 
-    const analytics = await collectSessionAnalytics(client, sessionWithDiffs, "/tmp");
-    expect(analytics.stats.filesModified).toBe(0); // No diffs returned by mock
+  it("starts independent analytics RPCs concurrently", async () => {
+    const calls: Array<() => void> = [];
+    const deferred = <T,>(value: T) => new Promise<T>((resolve) => { calls.push(() => resolve(value)); });
+    const client = mockClientWrapper({
+      sessionMessages: () => deferred([]),
+      sessionChildren: () => deferred([]),
+      sessionTodo: () => deferred([]),
+      sessionDiff: () => deferred([]),
+      sessionStatus: () => deferred(null),
+    });
+    const pending = collectSessionAnalytics(client, sampleSession, "/tmp");
+    expect((client.messages as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((client.children as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((client.todo as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((client.diff as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    expect((client.status as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    for (const resolve of calls) resolve();
+    const analytics = await pending;
+    expect(analytics.messageCount).toBe(0);
+    expect(analytics.status).toBe("unknown");
   });
 
   it("counts children correctly", async () => {

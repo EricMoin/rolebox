@@ -4,7 +4,6 @@ import type {
   SessionStats,
   Todo,
   ToolPart,
-  ToolStateCompleted,
 } from "./types.ts";
 
 export function shortId(id: string): string {
@@ -22,21 +21,60 @@ export function searchTexts(texts: string[], query: string, caseSensitive: boole
   return texts.some((t) => t.toLowerCase().includes(lower));
 }
 
+/**
+ * Find a case-insensitive match while mapping lowercased UTF-16 indices back to
+ * the original text. `toLowerCase()` can change length (e.g. U+0130 becomes two
+ * code units), so indexing the original with a lowercased offset corrupts the
+ * match and its surrounding slice.
+ */
+function findCaseInsensitiveRange(
+  text: string,
+  query: string,
+): { start: number; end: number } | undefined {
+  const lowerQuery = query.toLowerCase();
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let lowered = "";
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    const width = code >= 0xd800 && code <= 0xdbff && index + 1 < text.length ? 2 : 1;
+    const original = text.slice(index, index + width);
+    const lower = original.toLowerCase();
+    lowered += lower;
+    for (let offset = 0; offset < lower.length; offset++) {
+      starts.push(index);
+      ends.push(index + width);
+    }
+    index += width - 1;
+  }
+  const found = lowered.indexOf(lowerQuery);
+  if (found === -1) return undefined;
+  const start = starts[found];
+  if (start === undefined) return undefined;
+  const loweredEnd = found + lowerQuery.length;
+  const end = ends[loweredEnd - 1] ?? start;
+  return { start, end: Math.max(start, end) };
+}
+
 export function extractContext(text: string, query: string, caseSensitive: boolean, window = 80): {
   before: string;
   match: string;
   after: string;
 } {
-  const idx = caseSensitive
-    ? text.indexOf(query)
-    : text.toLowerCase().indexOf(query.toLowerCase());
-  if (idx === -1) return { before: "", match: "", after: "" };
+  const range = caseSensitive
+    ? (() => {
+        const start = text.indexOf(query);
+        return start === -1 ? undefined : { start, end: start + query.length };
+      })()
+    : findCaseInsensitiveRange(text, query);
+  if (range === undefined) return { before: "", match: "", after: "" };
+  const { start: idx, end: matchEnd } = range;
 
-  const actual = text.slice(idx, idx + query.length);
+  const actual = text.slice(idx, matchEnd);
   const start = Math.max(0, idx - window);
-  const end = Math.min(text.length, idx + query.length + window);
+  const end = Math.min(text.length, matchEnd + window);
   const before = text.slice(start, idx);
-  const after = text.slice(idx + query.length, end);
+  const after = text.slice(matchEnd, end);
 
   const trimmedBefore =
     before.length > window / 2 ? "..." + before.slice(-(window / 2)) : before;
@@ -57,11 +95,13 @@ export async function collectSessionAnalytics(
   todos: Todo[];
   status: string;
 }> {
-  const messages = await client.messages(session.id, { directory });
-  const children = await client.children(session.id, directory);
-  const todos = await client.todo(session.id, directory);
-  const diffs = await client.diff(session.id, { directory });
-  const status = await client.status(session.id, directory);
+  const [messages, children, todos, diffs, status] = await Promise.all([
+    client.messages(session.id, { directory }),
+    client.children(session.id, directory),
+    client.todo(session.id, directory),
+    client.diff(session.id, { directory }),
+    client.status(session.id, directory),
+  ]);
 
   const stats: SessionStats = {
     totalInputTokens: 0,

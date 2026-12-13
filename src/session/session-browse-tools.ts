@@ -1,7 +1,7 @@
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { ISessionClient } from "../platform/ports/session-client.ts";
-import type { SearchMatch, ToolContext, TextPart, ToolPart, ToolStateCompleted } from "./types.ts";
+import type { SearchMatch, SessionInfo, TextPart, ToolPart } from "./types.ts";
 import { shortId, getDirectory, searchTexts, extractContext } from "./tool-helpers.ts";
 import { mapWithConcurrency } from "./async.ts";
 import {
@@ -24,20 +24,25 @@ export function createSessionListTool(client: ISessionClient) {
         .describe("Filter by project directory (default: current working directory)"),
     },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = input.project_path || getDirectory(ctx);
+      const dir = input.project_path || getDirectory(context);
       const sessions = await client.list(dir);
 
       if (sessions.length === 0) return "No sessions found.";
 
-      let filtered = sessions;
+      let filtered = [...sessions];
       if (input.from_date) {
         const fromMs = new Date(input.from_date).getTime();
-        if (!isNaN(fromMs)) filtered = filtered.filter((s) => s.time.created >= fromMs);
+        if (!Number.isFinite(fromMs)) {
+          return `Invalid from_date: "${input.from_date}" is not a valid ISO 8601 date/time.`;
+        }
+        filtered = filtered.filter((s) => s.time.created >= fromMs);
       }
       if (input.to_date) {
         const toMs = new Date(input.to_date).getTime();
-        if (!isNaN(toMs)) filtered = filtered.filter((s) => s.time.created <= toMs);
+        if (!Number.isFinite(toMs)) {
+          return `Invalid to_date: "${input.to_date}" is not a valid ISO 8601 date/time.`;
+        }
+        filtered = filtered.filter((s) => s.time.created <= toMs);
       }
 
       filtered.sort((a, b) => b.time.updated - a.time.updated);
@@ -58,7 +63,7 @@ export function createSessionListTool(client: ISessionClient) {
 export function createSessionSearchTool(client: ISessionClient) {
   return defineTool({
     description:
-      "Full-text search across all session messages. Returns ranked results with context excerpts and bold match highlights.",
+      "Full-text search across all session messages. Returns matching results in session/message order with context excerpts and bold match highlights.",
     args: {
       query: z.string().min(1).describe("Search text"),
       session_id: z.string().optional().describe("Search within a specific session only"),
@@ -74,13 +79,12 @@ export function createSessionSearchTool(client: ISessionClient) {
         .describe("Output format: 'markdown' for human-readable, 'json' for machine parsing"),
     },
     async execute(input, context) {
-      const ctx = context as ToolContext;
-      const dir = getDirectory(ctx);
+      const dir = getDirectory(context);
       const query = input.query;
       const caseSensitive = input.case_sensitive ?? false;
       const maxResults = input.limit ?? 20;
 
-      let sessions;
+      let sessions: SessionInfo[];
       if (input.session_id) {
         const session = await client.get(input.session_id, dir);
         sessions = session ? [session] : [];
@@ -97,7 +101,7 @@ export function createSessionSearchTool(client: ISessionClient) {
       }
 
       const matches: SearchMatch[] = [];
-      const matchesForSession = async (session: typeof sessions[number]): Promise<SearchMatch[]> => {
+      const matchesForSession = async (session: SessionInfo): Promise<SearchMatch[]> => {
         const remaining = maxResults - matches.length;
         if (remaining <= 0) return [];
         const messages = await client.messages(session.id, { directory: dir });
@@ -112,8 +116,7 @@ export function createSessionSearchTool(client: ISessionClient) {
             if (input.include_tool_output && part.type === "tool") {
               const tp = part as ToolPart;
               if (tp.state.status === "completed") {
-                const cs = tp.state as ToolStateCompleted;
-                textsToSearch.push(String(cs.output));
+                textsToSearch.push(String(tp.state.output));
               }
             }
           }
@@ -135,8 +138,8 @@ export function createSessionSearchTool(client: ISessionClient) {
       };
 
       // Fixed-size batches bound host RPC fan-out while keeping results in
-      // session/message order. Each session stops at its remaining budget, so
-      // one large transcript cannot inflate the match list before truncation.
+      // session/message order. Each session stops at the batch's remaining
+      // budget; the merge below enforces the final maxResults cap.
       const SCAN_CONCURRENCY = 4;
       for (let start = 0; start < sessions.length && matches.length < maxResults; start += SCAN_CONCURRENCY) {
         const batch = sessions.slice(start, start + SCAN_CONCURRENCY);

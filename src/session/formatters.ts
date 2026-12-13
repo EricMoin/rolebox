@@ -25,7 +25,6 @@ import type {
   TextPart,
   ReasoningPart,
   ToolPart,
-  ToolStateCompleted,
   SessionStats,
   SearchMatch,
 } from "./types.ts";
@@ -143,6 +142,8 @@ export function formatMessages(
     roleFilter?: "user" | "assistant";
     toolFilter?: string;
     offset?: number;
+    /** 0-based original transcript indices for the displayed message numbers. */
+    messageIndices?: readonly number[];
   } = {},
 ): string {
   const { includeThinking, includeToolResults, roleFilter, toolFilter, offset = 0 } = options;
@@ -150,7 +151,7 @@ export function formatMessages(
   const parts: string[] = [];
 
   for (let i = 0; i < messages.length; i++) {
-    const msgIdx = offset + i;
+    const msgIdx = options.messageIndices?.[i] ?? (offset + i);
     const { info, parts: msgParts } = messages[i];
 
     if (roleFilter && info.role !== roleFilter) continue;
@@ -188,10 +189,9 @@ export function formatMessages(
           if (state.status === "pending" || state.status === "running") {
             parts.push(`  [tool: ${tool.tool}] (${state.status})`);
           } else if (state.status === "completed") {
-            const cs = state as ToolStateCompleted;
-            parts.push(`  [tool: ${tool.tool}] ${cs.title || ""}`);
+            parts.push(`  [tool: ${tool.tool}] ${state.title || ""}`);
             if (includeToolResults) {
-              parts.push(`    output: ${truncate(String(cs.output))}`);
+              parts.push(`    output: ${truncate(String(state.output))}`);
             }
           } else if (state.status === "error") {
             parts.push(`  [tool: ${tool.tool}] ERROR: ${truncate(state.error)}`);
@@ -204,6 +204,9 @@ export function formatMessages(
     }
   }
 
+  if (parts.length === 0) {
+    return messages.length > 0 ? "No messages match the requested filters." : "";
+  }
   return parts.join("\n");
 }
 
@@ -468,9 +471,30 @@ function renderHunk(
 function renderFileBlock(diff: FileDiff): string | null {
   const beforeLines = splitDiffLines(diff.before);
   const afterLines = splitDiffLines(diff.after);
-  const ops = diffOps(beforeLines, afterLines);
-  const ranges = hunkRanges(ops);
-  if (ranges.length === 0) return null;
+  let ops = diffOps(beforeLines, afterLines);
+  let ranges = hunkRanges(ops);
+  if (ranges.length === 0) {
+    if (diff.before === diff.after) return null;
+    // Lines match but one side does not end in a newline: represent the change
+    // as removing/re-adding the last line so the no-newline marker is shown
+    // instead of reporting the file as unchanged.
+    if (
+      beforeLines.length === 0 ||
+      beforeLines.length !== afterLines.length ||
+      !beforeLines.every((line, index) => line === afterLines[index])
+    ) {
+      return null;
+    }
+    const synthetic: DiffOp[] = [];
+    for (let index = 0; index < beforeLines.length - 1; index++) {
+      synthetic.push({ kind: "context", text: beforeLines[index], beforeIndex: index, afterIndex: index });
+    }
+    const last = beforeLines.length - 1;
+    synthetic.push({ kind: "remove", text: beforeLines[last], beforeIndex: last, afterIndex: -1 });
+    synthetic.push({ kind: "add", text: afterLines[last], beforeIndex: -1, afterIndex: last });
+    ops = synthetic;
+    ranges = hunkRanges(ops);
+  }
 
   const beforePrefix = new Int32Array(ops.length + 1);
   const afterPrefix = new Int32Array(ops.length + 1);
@@ -524,6 +548,20 @@ export function formatDiff(diffs: FileDiff[]): string {
 
 // ── Search results and todos ────────────────────────────────────────────────
 
+/**
+ * Render one context excerpt without adding a second ellipsis or truncating an
+ * excerpt that already fits; `extractContext` owns the extraction window.
+ */
+function previewContext(text: string, side: "before" | "after", max = 80): string {
+  const collapsed = collapseLines(text);
+  if (collapsed.length <= max) return collapsed;
+  const clipped = side === "before" ? collapsed.slice(-max) : collapsed.slice(0, max);
+  const body = side === "before"
+    ? clipped.replace(/^\.{3}/, "")
+    : clipped.replace(/\.{3}$/, "");
+  return side === "before" ? `...${body}` : `${body}...`;
+}
+
 export function formatSearchResults(
   matches: SearchMatch[],
   totalMatches: number,
@@ -538,24 +576,26 @@ export function formatSearchResults(
     "",
   ].join("\n");
 
-  const perMatch = matches.slice(0, 20).map((match, i) => {
+  const perMatch = matches.map((match, i) => {
     const ctxBefore = match.contextBefore
-      ? `...${collapseLines(match.contextBefore).slice(-80)}`
+      ? previewContext(match.contextBefore, "before")
       : "";
     const ctxAfter = match.contextAfter
-      ? `${collapseLines(match.contextAfter).slice(0, 80)}...`
+      ? previewContext(match.contextAfter, "after")
       : "";
+    const matchText = truncate(collapseLines(match.text));
 
     return [
       `[${i + 1}] Session: ${match.sessionID} (${collapseLines(match.sessionTitle)})`,
       `    Message: ${match.messageID} | Role: ${match.role}`,
-      `    Context: ${ctxBefore}**${collapseLines(match.text)}**${ctxAfter}`,
+      `    Context: ${ctxBefore}**${matchText}**${ctxAfter}`,
     ].join("\n");
   });
 
+  const remaining = totalMatches - matches.length;
   const footer =
-    matches.length > 20
-      ? `\n... and ${totalMatches - 20} more matches. Use a more specific query.`
+    remaining > 0
+      ? `\n... and ${remaining} more match${remaining !== 1 ? "es" : ""}. Use a more specific query.`
       : "";
 
   return header + perMatch.join("\n\n") + footer;
