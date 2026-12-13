@@ -19,8 +19,8 @@ export interface PluginService {
   dependencies: readonly ServiceName[];
   /** Whether this service is critical for plugin operation.
    * When true and init() fails, PluginCore.init() rejects fatally.
-   * When false/undefined and init() fails, the service is marked
-   * permanently_degraded and its dependents are skipped.
+   * When false/undefined and init() fails, the service is marked degraded
+   * for this generation and its dependents are skipped.
    * Default: false (optional).
    */
   critical?: boolean;
@@ -38,8 +38,8 @@ export interface PluginService {
  */
 export interface PluginCoreLike {
   getService<T>(name: ServiceName): T | undefined;
-  getServices(): Map<ServiceName, PluginService>;
+  getServices(): ReadonlyMap<ServiceName, PluginService>;
   restartService(name: ServiceName): Promise<void>;
-  /** Whether a service has been permanently degraded after init failure. */
+  /** Whether a service is currently degraded (init failed or a dependency was skipped). */
   isDegraded(name: ServiceName): boolean;
 }

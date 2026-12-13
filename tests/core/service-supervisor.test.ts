@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { ServiceSupervisor, SUPERVISOR_DEFAULTS } from "../../src/core/service-supervisor.ts";
 import type { PluginCoreLike } from "../../src/core/service.ts";
 import { fakeServiceName, fakeServiceNames } from "../helpers/service-names.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
+import { configureLogging } from "../../src/log/index.ts";
+import { createMemorySink } from "../../src/log/sinks/memory.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
 
@@ -82,18 +85,28 @@ describe("ServiceSupervisor", () => {
       expect(status.status).toBe("backoff");
     });
 
-    it("computes exponential backoff correctly", async () => {
+    it("doubles backoff after each failed attempt", async () => {
       const { core, restartService } = makeMockCore();
       const supervisor = new ServiceSupervisor(core);
-      const before = Date.now();
+      const origDateNow = Date.now;
+      let now = 1_000_000;
+      Date.now = () => now;
+      try {
+        restartService.mockRejectedValueOnce(new Error("fail 1"));
+        await supervisor.tryRestart(fakeServiceName("svcBackoff"));
+        let status = supervisor.getStatus(fakeServiceName("svcBackoff"));
+        expect(status.attempts).toBe(1);
+        expect(status.backoffUntil).toBe(now + SUPERVISOR_DEFAULTS.baseBackoffMs * 2);
 
-      // First failure: backoff = 1000 * 2^1 = 2000ms
-      restartService.mockRejectedValueOnce(new Error("fail 1"));
-      await supervisor.tryRestart(fakeServiceName("svcBackoff"));
-      let status = supervisor.getStatus(fakeServiceName("svcBackoff"));
-      expect(status.attempts).toBe(1);
-      expect(status.backoffUntil).toBeGreaterThanOrEqual(before + SUPERVISOR_DEFAULTS.baseBackoffMs * 2);
-      expect(status.backoffUntil).toBeLessThanOrEqual(before + SUPERVISOR_DEFAULTS.baseBackoffMs * 2 + 100);
+        now = status.backoffUntil + 1;
+        restartService.mockRejectedValueOnce(new Error("fail 2"));
+        await supervisor.tryRestart(fakeServiceName("svcBackoff"));
+        status = supervisor.getStatus(fakeServiceName("svcBackoff"));
+        expect(status.attempts).toBe(2);
+        expect(status.backoffUntil).toBe(now + SUPERVISOR_DEFAULTS.baseBackoffMs * 4);
+      } finally {
+        Date.now = origDateNow;
+      }
     });
   });
 
@@ -246,37 +259,40 @@ describe("ServiceSupervisor", () => {
   });
 
   describe("tryRestart – internal error isolation", () => {
-    it("does not propagate if core.restartService throws unexpectedly", async () => {
+    it("swallows a rejected restart and records backoff", async () => {
       const { core, restartService } = makeMockCore();
       restartService.mockRejectedValue(new Error("unexpected crash"));
       const supervisor = new ServiceSupervisor(core);
 
-      // Even though restartService throws, tryRestart should not reject
       await expect(supervisor.tryRestart(fakeServiceName("svcSafe"))).resolves.toBeUndefined();
+
+      expect(restartService).toHaveBeenCalledWith("svcSafe");
+      expect(supervisor.getStatus(fakeServiceName("svcSafe"))).toMatchObject({ attempts: 1, status: "backoff" });
     });
 
-    it("does not propagate if a catastrophic error occurs inside supervisor logic", async () => {
-      const { core } = makeMockCore();
-      // The supervisor wraps everything in try/catch, so even broken
-      // core objects should not cause uncaught errors.
+    it("isolates a synchronous restartService throw and records backoff", async () => {
       const brokenCore = {
         getService: vi.fn(() => { throw new Error("boom"); }),
         getServices: vi.fn(() => { throw new Error("boom"); }),
         restartService: vi.fn(() => { throw new Error("boom"); }),
         isDegraded: vi.fn(() => { throw new Error("boom"); }),
       } satisfies PluginCoreLike as PluginCoreLike;
-
       const supervisor = new ServiceSupervisor(brokenCore);
 
       await expect(supervisor.tryRestart(fakeServiceName("anything"))).resolves.toBeUndefined();
+
+      expect(brokenCore.restartService).toHaveBeenCalledWith("anything");
+      expect(supervisor.getStatus(fakeServiceName("anything"))).toMatchObject({ attempts: 1, status: "backoff" });
     });
 
-    it("calling tryRestart for a non-existent service does not throw", async () => {
-      const { core } = makeMockCore();
+    it("delegates an untracked service name to restartService and records ok status", async () => {
+      const { core, restartService } = makeMockCore();
       const supervisor = new ServiceSupervisor(core);
 
-      // No service registered anywhere, but supervisor should still be safe
       await expect(supervisor.tryRestart(fakeServiceName("ghost"))).resolves.toBeUndefined();
+
+      expect(restartService).toHaveBeenCalledWith("ghost");
+      expect(supervisor.getStatus(fakeServiceName("ghost")).status).toBe("ok");
     });
   });
 
@@ -359,9 +375,86 @@ describe("ServiceSupervisor", () => {
     });
   });
 
-  // The "supervisor instantiation in PluginCore" test is intentionally omitted
-  // because importing plugin-core.ts transitively triggers a pre-existing crash
-  // in src/recovery/startup-check.ts ("Unexpected export"). The supervisor
-  // is instantiated as a private field in PluginCore's constructor, verified
-  // by clean lsp_diagnostics on both files.
+  describe("state accuracy and internal error visibility (P3-17)", () => {
+    it("updates lastAttemptTime on a successful retry and clears backoff state", async () => {
+      const { core, restartService } = makeMockCore();
+      const supervisor = new ServiceSupervisor(core);
+      const origDateNow = Date.now;
+      let fakeNow = 40_000_000;
+      Date.now = () => fakeNow;
+      try {
+        restartService.mockRejectedValueOnce(new Error("fail"));
+        await supervisor.tryRestart(fakeServiceName("svc-success-time"));
+        const afterFailure = supervisor.getStatus(fakeServiceName("svc-success-time"));
+        expect(afterFailure.status).toBe("backoff");
+
+        fakeNow = afterFailure.backoffUntil + 1;
+        await supervisor.tryRestart(fakeServiceName("svc-success-time"));
+        const afterSuccess = supervisor.getStatus(fakeServiceName("svc-success-time"));
+
+        expect(afterSuccess.status).toBe("ok");
+        expect(afterSuccess.lastAttemptTime).toBe(fakeNow);
+        expect(afterSuccess.backoffUntil).toBe(0);
+      } finally {
+        Date.now = origDateNow;
+      }
+    });
+
+    it("clears expired backoff status before attempting a restart in a new window", async () => {
+      const { core, restartService } = makeMockCore();
+      const supervisor = new ServiceSupervisor(core);
+      const origDateNow = Date.now;
+      let fakeNow = 50_000_000;
+      Date.now = () => fakeNow;
+      try {
+        restartService.mockRejectedValueOnce(new Error("fail"));
+        await supervisor.tryRestart(fakeServiceName("svc-window-state"));
+        const failed = supervisor.getStatus(fakeServiceName("svc-window-state"));
+        fakeNow = failed.firstAttemptTime + SUPERVISOR_DEFAULTS.windowMs + 100;
+
+        let observed: ReturnType<typeof supervisor.getStatus> | undefined;
+        restartService.mockImplementationOnce(async () => {
+          observed = supervisor.getStatus(fakeServiceName("svc-window-state"));
+        });
+        await supervisor.tryRestart(fakeServiceName("svc-window-state"));
+
+        expect(observed).toMatchObject({
+          status: "ok",
+          backoffUntil: 0,
+          lastAttemptTime: fakeNow,
+        });
+      } finally {
+        Date.now = origDateNow;
+      }
+    });
+
+    it("logs an internal supervisor error without throwing", async () => {
+      const logState = beginLogTest();
+      const memory = createMemorySink({ capacity: 16 });
+      configureLogging({ sinks: [memory], level: "debug" });
+      const dateSpy = vi.spyOn(Date, "now").mockImplementationOnce(() => {
+        throw new Error("clock broken");
+      });
+      try {
+        const { core } = makeMockCore();
+        const supervisor = new ServiceSupervisor(core);
+
+        await expect(supervisor.tryRestart(fakeServiceName("svc-internal"))).resolves.toBeUndefined();
+
+        const record = memory.records().find((item) =>
+          item.channel === "service-supervisor"
+          && item.message === "Service supervisor internal error",
+        );
+        expect(record).toBeDefined();
+        expect(record?.level).toBe("warn");
+        expect(record?.fields).toMatchObject({
+          service: fakeServiceName("svc-internal"),
+          error: "clock broken",
+        });
+      } finally {
+        dateSpy.mockRestore();
+        endLogTest(logState);
+      }
+    });
+  });
 });

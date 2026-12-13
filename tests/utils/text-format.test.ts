@@ -525,11 +525,12 @@ describe("truncateText", () => {
     expect(truncateText("你好", 4)).toBe("你好");
   });
 
-  it("preserves ANSI escapes in the kept prefix and costs them no columns", () => {
+  it("preserves ANSI escapes in the kept prefix and closes dangling styles with a reset", () => {
     const coloured = ESC + "[31mhello" + ESC + "[39m";
     expect(truncateText(coloured, 5)).toBe(coloured);
     const out = truncateText(coloured, 4);
-    expect(out).toBe(ESC + "[31mhel\u2026");
+    expect(out).toBe(ESC + "[31mhel\u2026" + ESC + "[0m");
+    expect(out.endsWith(ESC + "[0m")).toBe(true);
     expect(displayWidth(out)).toBe(4);
   });
 

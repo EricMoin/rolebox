@@ -20,9 +20,9 @@ export interface ProcessFatalEntry {
  * target to observe exactly which listeners are added and removed.
  */
 export interface ProcessListenerTarget {
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  off?(event: string, listener: (...args: any[]) => void): unknown;
-  removeListener?(event: string, listener: (...args: any[]) => void): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   /**
    * Live listener census for an event. `process` is an EventEmitter and
    * provides it; a structural target that cannot report a count is treated as
@@ -93,8 +93,10 @@ export class ProcessFatalReporter {
   private readonly exitOnUnhandledRejection: boolean;
   private listeners: Array<{ event: ProcessFatalEventType; listener: (arg: unknown) => void }> = [];
   private installed = false;
-  /** Latches on the first fatal event: every later event is a no-op. */
-  private handled = false;
+  /** Each fatal event type is handled and reported at most once. */
+  private readonly handledTypes = new Set<ProcessFatalEventType>();
+  /** State flush runs at most once across all fatal event types. */
+  private flushed = false;
 
   constructor(options: ProcessFatalReporterOptions = {}) {
     this.target = options.target ?? (process as unknown as ProcessListenerTarget);
@@ -145,20 +147,25 @@ export class ProcessFatalReporter {
   }
 
   /**
-   * Handle one fatal event: flush once, write one log entry, optionally one
-   * stderr line, then reproduce the host's default exit status when rolebox is
-   * the event's sole owner. Never throws, never re-throws. Once an event has
-   * been handled every later event is a no-op — state is already flushed, and
-   * a crash storm must not multiply the flush, the log or the exit.
+   * Handle one fatal event: flush once, write one log entry per event type,
+   * optionally one stderr line, then reproduce the host's default exit status
+   * when rolebox is the event's sole owner. Never throws, never re-throws.
+   * Duplicate events of the same type are no-ops (a crash storm must not
+   * multiply the log or the exit), while a later event of the other type is
+   * still handled — an observe-only `unhandledRejection` must never suppress a
+   * subsequent `uncaughtException` report or its sole-owner exit.
    */
   handle(type: ProcessFatalEventType, error: unknown): void {
-    if (this.handled) return;
-    this.handled = true;
+    if (this.handledTypes.has(type)) return;
+    this.handledTypes.add(type);
     try {
-      try {
-        this.flushFn?.();
-      } catch (err) {
-        this.safeDebug("flush failed", type, err);
+      if (!this.flushed) {
+        this.flushed = true;
+        try {
+          this.flushFn?.();
+        } catch (err) {
+          this.safeDebug("flush failed", type, err);
+        }
       }
 
       const info = formatError(error);

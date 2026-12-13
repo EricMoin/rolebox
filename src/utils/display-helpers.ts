@@ -37,34 +37,31 @@ export function compactDuration(ms: number): string {
 // ── Text helpers ─────────────────────────────────────────────────────────
 
 /**
- * Truncate a string with an ellipsis character ("…") if it exceeds maxLen.
+ * Truncate a string with an ellipsis character ("…") if it exceeds `maxLen`.
  *
- * One-line delegation to `truncateText` in `./text-format.ts`. CONTRACT
- * CHANGE: `maxLen` is a display-COLUMN budget that includes the ellipsis; at
- * HEAD it budgeted UTF-16 code units. The two agree for ASCII but not for wide
- * characters — CJK and emoji occupy two columns each, so
- * `truncate("你好世界", 3)` is `"你…"`. The column budget is the correct
- * semantic for a terminal width budget and is what makes composition with the
- * padding helpers meaningful.
+ * Delegates to `truncateText` in `./text-format.ts`: `maxLen` is a display-column
+ * budget that includes the ellipsis, so wide characters (CJK/emoji) consume two
+ * columns and `truncate("你好世界", 3)` is `"你…"`.
  */
 export function truncate(s: string, maxLen: number): string {
   return truncateText(s, maxLen);
 }
 
 /**
- * Shorten a session ID for display. For IDs of 15 characters or more, strips a
- * leading lowercase type prefix (`<type>_`, e.g. `ses_`) if present and shows
- * `first3…last5`. Falls back to the original ellipsis-prefixed-last-8 behavior
- * for shorter IDs.
+ * Shorten a session ID for display. IDs up to 12 characters are returned as-is;
+ * 13–14 character IDs show `…` plus the last 8 characters. For IDs of 15
+ * characters or more, strips a leading lowercase type prefix (`<type>_`, e.g.
+ * `ses_`) when present. A remainder of at most 8 characters is returned
+ * unchanged (so first3/last5 never overlap); longer remainders show
+ * `first3…last5`.
  */
 export function shortSessionId(id: string): string {
   if (id.length < 15) {
-    // Original fallback: return as-is if short enough, else …last8
     if (id.length <= 12) return id;
     return "\u2026" + id.slice(-8);
   }
-  // For longer IDs: strip a leading type prefix, then show first3…last5
   const stripped = id.replace(/^[a-z][a-z0-9]*_/, "");
+  if (stripped.length <= 8) return stripped;
   return stripped.slice(0, 3) + "\u2026" + stripped.slice(-5);
 }
 

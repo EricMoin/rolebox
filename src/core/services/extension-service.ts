@@ -5,7 +5,9 @@ import { ExtensionRegistry } from "../../extensions/index.ts";
 import { createSubLogger } from "../../logger.ts";
 import type { RecoveryStrategy } from "../../recovery/types.ts";
 import type { RecoveryEngine } from "../../recovery/engine.ts";
+import type { RecoveryService } from "./recovery-service.ts";
 import { adaptExtensionPattern } from "../../recovery/extension-pattern.ts";
+import { optionalDispatchManager } from "./dependency-access.ts";
 
 const log = createSubLogger(SERVICE_NAMES.extension);
 
@@ -20,7 +22,7 @@ export class ExtensionService implements PluginService {
   readonly name: ServiceName = SERVICE_NAMES.extension;
   readonly dependencies: readonly ServiceName[] = [SERVICE_NAMES.dispatch, SERVICE_NAMES.recovery];
 
-  private extensionRegistry!: ExtensionRegistry;
+  private extensionRegistry?: ExtensionRegistry;
   private extensionLoadFailures = 0;
   private bridgedEngine?: RecoveryEngine;
   private bridgedStrategies = new Set<string>();
@@ -29,9 +31,10 @@ export class ExtensionService implements PluginService {
   async init(ctx: PluginContext): Promise<void> {
     // Re-init without an explicit dispose must not leave the previous
     // generation's extension registrations behind.
-    if (this.extensionRegistry) await this.dispose();
+    await this.dispose();
     this.extensionLoadFailures = 0;
-    this.extensionRegistry = new ExtensionRegistry();
+    const registry = new ExtensionRegistry();
+    this.extensionRegistry = registry;
 
     const { resolvedRoles, directory } = ctx;
 
@@ -39,7 +42,7 @@ export class ExtensionService implements PluginService {
     for (const role of resolvedRoles) {
       if (role.config.extensions) {
         try {
-          await this.extensionRegistry.loadExtensions(role.config.extensions, directory);
+          await registry.loadExtensions(role.config.extensions, directory);
           log.debug("Loaded extensions for role", { role: role.id });
         } catch (err) {
           this.extensionLoadFailures++;
@@ -52,16 +55,23 @@ export class ExtensionService implements PluginService {
     }
 
     // Bridge loaded strategies/patterns into RecoveryEngine
-    const recoveryService = ctx.core.getService<import("./recovery-service.ts").RecoveryService>(SERVICE_NAMES.recovery);
+    const recoveryService = ctx.core.getService<RecoveryService>(SERVICE_NAMES.recovery);
     const recoveryEngine = recoveryService?.getRecoveryEngine();
 
     this.bridgedEngine = recoveryEngine;
     if (recoveryEngine) {
-      for (const [name, mod] of this.extensionRegistry.getLoadedStrategies()) {
-        recoveryEngine.registerStrategy({ name, execute: mod.execute } as RecoveryStrategy);
+      for (const [name, mod] of registry.getLoadedStrategies()) {
+        if (typeof mod.execute !== "function") {
+          log.warn("Skipping invalid extension recovery strategy", { name });
+          continue;
+        }
+        // The extension module contract leaves execute's result broad; the
+        // registry/typeof guard above establishes the runtime shape.
+        const strategy = { name, execute: mod.execute } as RecoveryStrategy;
+        recoveryEngine.registerStrategy(strategy);
         this.bridgedStrategies.add(name);
       }
-      for (const [name, mod] of this.extensionRegistry.getLoadedPatterns()) {
+      for (const [name, mod] of registry.getLoadedPatterns()) {
         const pattern = adaptExtensionPattern(name, mod);
         if (!pattern) {
           log.warn("Skipping invalid extension recovery pattern", { name });
@@ -72,9 +82,9 @@ export class ExtensionService implements PluginService {
       }
     }
 
-    // Bridge loaded strategies/patterns into RecoveryEngine
-    const dispatchService = ctx.core.getService<import("./dispatch-service.ts").DispatchService>(SERVICE_NAMES.dispatch);
-    const dispatchManager = dispatchService?.getDispatchManager();
+    // Bridge the recovery snapshot into dispatch when dispatch is available;
+    // a capability-degraded dispatch service has no manager to bridge into.
+    const dispatchManager = optionalDispatchManager(ctx.core);
 
     if (recoveryEngine && dispatchManager) {
       dispatchManager.setRecoverySnapshotProvider(() => recoveryEngine.getMetrics());
@@ -90,16 +100,21 @@ export class ExtensionService implements PluginService {
         this.bridgedEngine.getPatternRegistry().unregister(name);
       }
     }
+    this.bridgedEngine = undefined;
     this.bridgedStrategies.clear();
     this.bridgedPatterns.clear();
+    const registry = this.extensionRegistry;
+    this.extensionRegistry = undefined;
     try {
-      await this.extensionRegistry?.dispose();
-    } catch {
-      // best effort
+      await registry?.dispose();
+    } catch (err) {
+      log.warn("ExtensionRegistry dispose failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
-  getExtensionRegistry(): ExtensionRegistry {
+  getExtensionRegistry(): ExtensionRegistry | undefined {
     return this.extensionRegistry;
   }
 

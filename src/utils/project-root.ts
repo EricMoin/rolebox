@@ -18,18 +18,24 @@ import { normalizeWorkspaceDir, roleMemoryDbPath, ROLEBOX_DIR } from "./state-pa
  * treated as a project root; when the marker is found there the normalized
  * start is returned (and the walk stops instead of continuing above home).
  */
+/** Bound the ancestor walk so pathological path shapes terminate. */
+const MAX_ANCESTOR_DEPTH = 64;
+
 export function resolveProjectRoot(start: string): string {
   const normalizedStart = normalizeWorkspaceDir(start);
   const roleMemoryDir = normalizeWorkspaceDir(dirname(roleMemoryDbPath()));
   const userHome = normalizeWorkspaceDir(homedir());
   let dir = normalizedStart;
-  for (let i = 0; i < 64; i++) {
+  for (let i = 0; i < MAX_ANCESTOR_DEPTH; i++) {
     const marker = join(dir, ROLEBOX_DIR);
     if (existsSync(marker)) {
-      if (normalizeWorkspaceDir(dir) === userHome || normalizeWorkspaceDir(marker) === roleMemoryDir) {
+      // `dir` is already canonical (derived from the realpath start), so compare
+      // it directly; also refuse when the marker itself is the shared role
+      // memory directory.
+      if (dir === userHome || dir === roleMemoryDir || normalizeWorkspaceDir(marker) === roleMemoryDir) {
         return normalizedStart;
       }
-      return normalizeWorkspaceDir(dir);
+      return dir;
     }
     const parent = dirname(dir);
     if (parent === dir) break;

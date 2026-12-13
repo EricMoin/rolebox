@@ -37,13 +37,6 @@ function makeContext(core: PluginCore): PluginContext {
   };
 }
 
-// Mock LspClientManager with servers map
-function mockLspClientManager(serversEntries: Array<[string, { status: string }]>): any {
-  return {
-    servers: new Map(serversEntries),
-  };
-}
-
 // ── HealthMonitorService ───────────────────────────────────────────
 
 describe("HealthMonitorService", () => {
@@ -450,214 +443,108 @@ describe("HealthMonitorService", () => {
 
     await core.dispose();
   });
-});
 
-// ── Service health() implementations ──────────────────────────────
+  // ── P2-8: timer lifecycle, reentrancy, degraded-host monitoring ──
 
-describe("DispatchService health()", () => {
-  it("returns unhealthy when manager not initialized", async () => {
-    // Create a minimal DispatchService-like object
-    const svc = makeService("dispatch-service", [], () => ({
-      status: "unhealthy" as const,
-      detail: "DispatchManager not initialized",
-    }));
-    const h = svc.health!();
-    expect(h.status).toBe("unhealthy");
-    expect(h.detail).toContain("DispatchManager not initialized");
+  it("repeated init clears the previous interval instead of leaking timers", async () => {
+    vi.useFakeTimers();
+    process.env.ROLEBOX_HEALTH_CHECK_INTERVAL_MS = "100";
+    try {
+      const core = new PluginCore();
+      const monitor = new HealthMonitorService();
+      let healthCalls = 0;
+      const probe = makeService("probe", [], () => {
+        healthCalls++;
+        return { status: "healthy" as const };
+      });
+      core.registerService(probe);
+      core.registerService(monitor);
+      const ctx = makeContext(core);
+
+      await monitor.init(ctx);
+      await monitor.init(ctx);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(healthCalls).toBe(1);
+
+      await monitor.dispose();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(healthCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("returns healthy when manager exists", async () => {
-    const svc = makeService("dispatch-service", [], () => ({ status: "healthy" as const }));
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-  });
-});
+  it("serializes check passes so a slow restart is not entered concurrently", async () => {
+    vi.useFakeTimers();
+    process.env.ROLEBOX_HEALTH_CHECK_INTERVAL_MS = "100";
+    try {
+      const core = new PluginCore();
+      const monitor = new HealthMonitorService();
+      let releaseRestart!: () => void;
+      const restartGate = new Promise<void>((resolve) => { releaseRestart = resolve; });
+      const tryRestart = vi.fn(async () => {
+        await restartGate;
+      });
+      core.getSupervisor = vi.fn(() => ({
+        tryRestart,
+        getStatus: () => ({
+          attempts: 0,
+          status: "ok" as const,
+          firstAttemptTime: 0,
+          lastAttemptTime: 0,
+          backoffUntil: 0,
+        }),
+      }) as unknown as ServiceSupervisor);
 
-describe("LspService health()", () => {
-  it("returns degraded when client manager not initialized", () => {
-    const svc = makeService("lsp-service", [], () => ({
-      status: "degraded" as const,
-      detail: "LSP client manager not initialized",
-    }));
-    const h = svc.health!();
-    expect(h.status).toBe("degraded");
-  });
+      const unhealthy = makeService("unhealthy", [], () => ({ status: "unhealthy" as const, detail: "down" }));
+      core.registerService(unhealthy);
+      core.registerService(monitor);
+      const ctx = makeContext(core);
 
-  it("returns healthy when no servers configured", () => {
-    const svc = makeService("lsp-service", [], () => {
-      const manager = mockLspClientManager([]);
-      const size = manager.servers.size;
-      if (size === 0) {
-        return { status: "healthy" as const, detail: "no LSP servers configured" };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-    expect(h.detail).toBe("no LSP servers configured");
-  });
+      await monitor.init(ctx);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tryRestart).toHaveBeenCalledTimes(1);
 
-  it("returns unhealthy when all servers failed", () => {
-    const svc = makeService("lsp-service", [], () => {
-      const servers = new Map([
-        ["server1", { status: "failed" as const }],
-        ["server2", { status: "failed" as const }],
-      ]);
-      const size = servers.size;
-      if (size === 0) return { status: "healthy" as const };
-      let failedCount = 0;
-      for (const [, state] of servers) {
-        if (state.status === "failed") failedCount++;
-      }
-      if (failedCount > 0 && failedCount === size) {
-        return { status: "unhealthy" as const, detail: `all ${failedCount} LSP servers failed` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("unhealthy");
-    expect(h.detail).toBe("all 2 LSP servers failed");
+      // Several more intervals elapse while the first restart is still running.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(tryRestart).toHaveBeenCalledTimes(1);
+
+      releaseRestart();
+      await vi.advanceTimersByTimeAsync(0);
+      await monitor.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("returns degraded when some servers dead", () => {
-    const svc = makeService("lsp-service", [], () => {
-      const servers = new Map<string, { status: string }>([
-        ["server1", { status: "running" }],
-        ["server2", { status: "dead" }],
-        ["server3", { status: "dead" }],
-      ]);
-      let deadCount = 0;
-      for (const [, state] of servers) {
-        if (state.status === "dead") deadCount++;
-      }
-      if (deadCount > 0) {
-        return { status: "degraded" as const, detail: `${deadCount}/${servers.size} LSP servers dead` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("degraded");
-    expect(h.detail).toBe("2/3 LSP servers dead");
+  it("re-init resets a previously disabled generation", async () => {
+    const core = new PluginCore();
+    const monitor = new HealthMonitorService();
+    const ctx = makeContext(core);
+
+    process.env.ROLEBOX_HEALTH_CHECK = "false";
+    await monitor.init(ctx);
+    expect(monitor.health()).toEqual({ status: "healthy", detail: "disabled" });
+
+    delete process.env.ROLEBOX_HEALTH_CHECK;
+    await monitor.init(ctx);
+    expect(monitor.health()).toEqual({ status: "healthy" });
+    await monitor.dispose();
   });
 
-  it("returns healthy when all servers running", () => {
-    const svc = makeService("lsp-service", [], () => {
-      const servers = new Map<string, { status: string }>([
-        ["server1", { status: "running" }],
-        ["server2", { status: "running" }],
-      ]);
-      let deadCount = 0;
-      let failedCount = 0;
-      for (const [, state] of servers) {
-        if (state.status === "dead") deadCount++;
-        if (state.status === "failed") failedCount++;
-      }
-      if (failedCount > 0 && failedCount === servers.size) {
-        return { status: "unhealthy" as const, detail: `all ${failedCount} LSP servers failed` };
-      }
-      if (deadCount > 0) {
-        return { status: "degraded" as const, detail: `${deadCount}/${servers.size} LSP servers dead` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-  });
-});
+  it("starts monitoring even when hook-service failed to initialize", async () => {
+    const core = new PluginCore();
+    const hookSvc = makeService("hook-service");
+    hookSvc.init = vi.fn(() => Promise.reject(new Error("hook init failed")));
+    const monitor = new HealthMonitorService();
+    core.registerService(hookSvc);
+    core.registerService(monitor);
 
-describe("RecoveryService health()", () => {
-  it("returns healthy when engine not created (disabled)", () => {
-    const svc = makeService("recovery-service", [], () => ({
-      status: "healthy" as const,
-      detail: "recovery engine not created",
-    }));
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-    expect(h.detail).toBe("recovery engine not created");
-  });
+    await core.init(makeContext(core));
 
-  it("returns degraded when abort rate is high", () => {
-    const svc = makeService("recovery-service", [], () => {
-      const totalAttempts = 20;
-      const abortedChains = 15;
-      if (totalAttempts > 10 && abortedChains / totalAttempts > 0.5) {
-        return { status: "degraded" as const, detail: `high abort rate: ${abortedChains}/${totalAttempts}` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("degraded");
-    expect(h.detail).toBe("high abort rate: 15/20");
-  });
-
-  it("returns healthy when abort rate is acceptable", () => {
-    const svc = makeService("recovery-service", [], () => {
-      const totalAttempts = 20;
-      const abortedChains = 5;
-      if (totalAttempts > 10 && abortedChains / totalAttempts > 0.5) {
-        return { status: "degraded" as const, detail: `high abort rate: ${abortedChains}/${totalAttempts}` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-  });
-
-  it("returns healthy when few attempts (under threshold)", () => {
-    const svc = makeService("recovery-service", [], () => {
-      const totalAttempts = 5;
-      const abortedChains = 5;
-      // totalAttempts <= 10, so it passes
-      if (totalAttempts > 10 && abortedChains / totalAttempts > 0.5) {
-        return { status: "degraded" as const, detail: `high abort rate: ${abortedChains}/${totalAttempts}` };
-      }
-      return { status: "healthy" as const };
-    });
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-  });
-});
-
-describe("LoopService health()", () => {
-  it("returns unhealthy when coordinator not initialized", () => {
-    const svc = makeService("loop-service", [], () => ({
-      status: "unhealthy" as const,
-      detail: "LoopCoordinator not initialized",
-    }));
-    const h = svc.health!();
-    expect(h.status).toBe("unhealthy");
-    expect(h.detail).toContain("LoopCoordinator");
-  });
-
-  it("returns healthy when coordinator exists", () => {
-    const svc = makeService("loop-service", [], () => ({ status: "healthy" as const }));
-    const h = svc.health!();
-    expect(h.status).toBe("healthy");
-  });
-});
-
-// ── ServiceHealth type ────────────────────────────────────────────
-
-describe("ServiceHealth type", () => {
-  it("accepts healthy status with optional detail", () => {
-    const h: ServiceHealth = { status: "healthy" };
-    expect(h.status).toBe("healthy");
-    expect(h.detail).toBeUndefined();
-  });
-
-  it("accepts healthy status with detail", () => {
-    const h: ServiceHealth = { status: "healthy", detail: "all good" };
-    expect(h.detail).toBe("all good");
-  });
-
-  it("accepts degraded status", () => {
-    const h: ServiceHealth = { status: "degraded", detail: "high latency" };
-    expect(h.status).toBe("degraded");
-  });
-
-  it("accepts unhealthy status", () => {
-    const h: ServiceHealth = { status: "unhealthy", detail: "service crashed" };
-    expect(h.status).toBe("unhealthy");
+    expect(core.isDegraded(hookSvc.name)).toBe(true);
+    expect(monitor.health()).toEqual({ status: "healthy" });
+    await core.dispose();
   });
 });
 

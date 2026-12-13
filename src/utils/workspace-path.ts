@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { uniqueTmpPath } from "../function/fs-util.ts";
+import { uniqueTmpPath } from "./tmp-path.ts";
 
 /** Why a caller-supplied export path was refused. */
 export type WorkspacePathErrorCode =
@@ -23,7 +23,8 @@ export class WorkspacePathError extends Error {
  * Resolve one caller-supplied path against a workspace root.
  *
  * Relative paths resolve from the root and absolute paths are accepted only
- * when they already point inside it. A `..` segment that escapes the root —
+ * when they point strictly inside it (the root directory itself is refused as a
+ * file target). A `..` segment that escapes the root —
  * and a relative answer that is itself absolute, as Windows drive changes can
  * produce — is refused by name. The nearest existing ancestor's symlinks are
  * resolved as a second gate, so an in-tree symlink cannot redirect the path
@@ -44,7 +45,13 @@ export function resolveWithinRoot(root: string, candidate: string): string {
   const base = resolve(root);
   const full = resolve(base, candidate);
   const rel = relative(base, full);
-  if (rel.length === 0 || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (rel.length === 0) {
+    throw new WorkspacePathError(
+      "outside-workspace",
+      `"${candidate}" resolves to the workspace root itself, not a file path inside it`,
+    );
+  }
+  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new WorkspacePathError(
       "outside-workspace",
       `"${candidate}" resolves outside the workspace root`,
@@ -101,6 +108,7 @@ export function writeFileWithinRoot(
   const fullPath = resolveWithinRoot(root, candidate);
   mkdirSync(dirname(fullPath), { recursive: true, mode: 0o700 });
   const temporary = uniqueTmpPath(fullPath);
+  let failure: unknown;
   try {
     writeFileSync(temporary, content, {
       encoding: "utf-8",
@@ -108,8 +116,28 @@ export function writeFileWithinRoot(
       flag: "wx",
     });
     renameSync(temporary, fullPath);
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    rmSync(temporary, { force: true });
+    try {
+      rmSync(temporary, { force: true });
+    } catch (cleanupError) {
+      if (failure === undefined) throw cleanupError;
+      // Preserve the write/rename failure; attach the cleanup failure as its
+      // cause so diagnosis is not lost either.
+      if (failure instanceof Error && failure.cause === undefined) {
+        try {
+          Object.defineProperty(failure, "cause", {
+            value: cleanupError,
+            configurable: true,
+            writable: true,
+          });
+        } catch {
+          // Non-extensible thrown value: keep the original failure.
+        }
+      }
+    }
   }
   return fullPath;
 }

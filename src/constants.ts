@@ -1,3 +1,5 @@
+import type { RoleConfig, SubAgentConfig } from "./types.core.ts";
+
 // ── Role Mode ──────────────────────────────────────────────────────────
 
 export const RoleMode = {
@@ -57,32 +59,10 @@ export const GraphTemplate = {
 
 export type GraphTemplate = (typeof GraphTemplate)[keyof typeof GraphTemplate];
 
-/** All valid GraphTemplate values, for runtime validation. */
-export const GRAPH_TEMPLATE_VALUES: Set<string> = new Set(
+/** All built-in GraphTemplate values, for runtime validation. */
+export const GRAPH_TEMPLATE_VALUES: ReadonlySet<string> = new Set(
   Object.values(GraphTemplate),
 );
-
-/**
- * Register a custom graph template value at runtime.
- */
-export function addGraphTemplateValue(name: string): void {
-  GRAPH_TEMPLATE_VALUES.add(name);
-}
-
-/**
- * Whether a value is a currently-registered graph-template name: one of the
- * built-in {@link GraphTemplate} values or a name registered through
- * {@link addGraphTemplateValue}.
- *
- * The registry is the runtime vocabulary, so this predicate is the honest
- * narrowing for untrusted input (a parsed YAML `template:` field): it accepts
- * exactly the strings the process would resolve through
- * `expandTemplate`. A type predicate rather than a cast keeps the trust
- * boundary explicit at the parser.
- */
-export function isGraphTemplate(value: unknown): value is GraphTemplate {
-  return typeof value === "string" && GRAPH_TEMPLATE_VALUES.has(value);
-}
 
 // ── Graph Sentinel ─────────────────────────────────────────────────────
 
@@ -146,7 +126,7 @@ export const REGISTRY_CACHE_TTL_MS = 5 * 60 * 1000;
  *
  * Keep in sync with the "Config inheritance" table in README.md.
  */
-export const INHERITABLE_FIELDS: readonly string[] = [
+export const INHERITABLE_FIELDS = [
   "model",
   "color",
   "variant",
@@ -155,7 +135,7 @@ export const INHERITABLE_FIELDS: readonly string[] = [
   "permission",
   "tools",
   "memory",
-] as const;
+] as const satisfies readonly (keyof RoleConfig & keyof SubAgentConfig)[];
 
 // ── Notification defaults ──────────────────────────────────────────────
 export const DEFAULT_NOTIFICATION_IDLE_DELAY_MS = 1500;
@@ -205,10 +185,9 @@ export const ENGINE_PHASE_VALUES: readonly EnginePhase[] = Object.values(EngineP
  * The `blocked` state is the legacy human-in-the-loop approval pause: a node
  * entering it from `running` (via a `need_approval` / `blocked` /
  * `need_clarification` signal) halted downstream dispatch until the human
- * resolved the gate through the approval lifecycle (Phase 3 —
- * `engine-advance.ts` + `graph_approve` / `approval-handler.ts`). That
- * lifecycle, the tool and every module it named were deleted with the legacy
- * signal runtime; the outcome run path never enters this state.
+ * resolved the gate through the approval lifecycle. That lifecycle and its
+ * tools were removed with the legacy signal runtime; the outcome run path
+ * never enters this state.
  */
 export const NodeStatus = {
   Pending: "pending",

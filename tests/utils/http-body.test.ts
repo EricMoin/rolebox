@@ -128,7 +128,7 @@ describe("readBodyCapped streaming", () => {
     expect(calls).toEqual([[2, 9], [5, 9], [9, 9]]);
   });
 
-  it("does not emit onChunk for a chunk that is cut by the cap", async () => {
+  it("reports the final accepted count when a chunk is cut by the cap", async () => {
     const { response } = streamResponse([bytes(4, 1), bytes(100, 2)]);
     const calls: number[] = [];
     const result = await readBodyCapped(response, {
@@ -137,7 +137,36 @@ describe("readBodyCapped streaming", () => {
     });
     expect(result.truncated).toBe(true);
     expect(result.bytes).toHaveLength(10);
-    expect(calls).toEqual([4]);
+    expect(calls).toEqual([4, 10]);
+  });
+
+  it("does not mark truncated when a lying oversized Content-Length body ends exactly at the cap", async () => {
+    const { response } = streamResponse([bytes(100, 1)], {
+      headers: { "content-length": "5000" },
+    });
+    const result = await readBodyCapped(response, 100);
+    expect(result.truncated).toBe(false);
+    expect(result.received).toBe(100);
+    expect(result.bytes).toHaveLength(100);
+  });
+
+  it("cancels and releases the reader when the stream fails", async () => {
+    const cancel = vi.fn(async () => {});
+    const releaseLock = vi.fn();
+    const reader = {
+      read: vi.fn()
+        .mockResolvedValueOnce({ done: false, value: bytes(2, 1) })
+        .mockRejectedValueOnce(new Error("socket reset")),
+      cancel,
+      releaseLock,
+    };
+    const response = {
+      body: { getReader: () => reader },
+      headers: new Headers(),
+    } as unknown as Response;
+    await expect(readBodyCapped(response, 100)).rejects.toThrow("socket reset");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
   });
 
   it("surfaces a reader error instead of returning partial bytes", async () => {
@@ -170,13 +199,21 @@ describe("readBodyCapped streaming", () => {
   });
 
   it("treats invalid declared lengths as unknown", async () => {
-    for (const header of ["not-a-number", "-1", "0"]) {
+    for (const header of ["not-a-number", "-1", "0", "0x10", "1e3", "12abc", "+5", "5.0", ""]) {
       const { response } = streamResponse([bytes(2, 1)], {
         headers: { "content-length": header },
       });
       const result = await readBodyCapped(response, 10);
       expect(result.declaredLength).toBe(0);
     }
+  });
+
+  it("accepts surrounding whitespace around a decimal Content-Length", async () => {
+    const { response } = streamResponse([bytes(2, 1)], {
+      headers: { "content-length": " 2 " },
+    });
+    const result = await readBodyCapped(response, 10);
+    expect(result.declaredLength).toBe(2);
   });
 
   it("handles a stream that closes with no chunks", async () => {

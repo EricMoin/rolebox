@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import type { PluginService, ServiceHealth } from "../service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
@@ -9,6 +10,7 @@ import { cleanExpiredState } from "../../dispatch/persistence/state-gc.ts";
 import { stateDirFor } from "../../utils/state-paths.ts";
 import { hookState } from "../../hooks/state.ts";
 import { logEvent } from "../../log/index.ts";
+import { createSubLogger } from "../../logger.ts";
 import { createDispatchTools } from "../../dispatch/tools.ts";
 import type { CanonicalToolDef } from "../../platform/types.ts";
 import { defineTool } from "../../platform/ports/tool-factory.ts";
@@ -20,9 +22,30 @@ import {
 } from "../../dispatch/factory.ts";
 
 /**
+ * Whether a cached DispatchManager's recover() failed. Keyed by manager instance
+ * so a reused manager (including reuse by a new DispatchService generation)
+ * carries its recovery verdict instead of silently reporting healthy.
+ */
+const managerRecoverFailed = new WeakMap<DispatchManager, boolean>();
+const log = createSubLogger("dispatch-service");
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function errorDetail(error: unknown): string {
+  try {
+    if (error instanceof Error) return error.message || error.name || "Error";
+    return String(error);
+  } catch {
+    return "Unknown error";
+  }
+}
+
+/**
  * Creates a stub CanonicalToolDef that returns the supplied "not available"
- * message. Used when the service is permanently degraded because the host
- * cannot create sessions.
+ * message. Used when the service is degraded because the host cannot create
+ * sessions.
  */
 function stubTool(description: string, message: string): CanonicalToolDef {
   return defineTool({
@@ -37,12 +60,10 @@ function stubTool(description: string, message: string): CanonicalToolDef {
 }
 
 /**
- * Extracts the DispatchManager lifecycle from plugin-hooks.ts into its own
- * PluginService. Owns the resolvedSubagents and subagentModelKey maps that
- * were previously local to createPluginHooks.
+ * Owns the DispatchManager lifecycle as its own PluginService, plus the
+ * resolvedSubagents and subagentModelKey maps shared with tool assembly.
  *
  * Init order: no dependencies (empty dependencies list).
- * Tool registration is deferred to ToolService (S8).
  *
  * Graceful degradation: when capabilities indicate the platform does not
  * support session creation (hasSessionCreate=false), the service skips
@@ -54,12 +75,14 @@ export class DispatchService implements PluginService, ToolContributor {
   readonly dependencies: readonly ServiceName[] = [];
   readonly critical = true;
 
-  private dispatchManager!: DispatchManager;
+  private dispatchManager?: DispatchManager;
   private resolvedSubagents = new Map<string, { parentFullId: string }>();
   private subagentModelKey = new Map<string, string>();
   private recoverFailed = false;
   /** managerMap key published by the last init() — used to evict this core's manager on dispose(). */
   private managerMapKey?: string;
+  /** In-flight startup state-GC tasks, drained on dispose() before the workspace can disappear. */
+  private stateCleanupTasks = new Set<Promise<void>>();
 
   /** Optional session client override. When set, used in place of ctx.session. */
   private readonly sessionClient: ISessionClient | undefined;
@@ -68,17 +91,29 @@ export class DispatchService implements PluginService, ToolContributor {
     this.sessionClient = options?.sessionClient;
   }
 
-  /** True when the service is permanently degraded (no session creation). */
+  /** True when the service is degraded (no session creation). */
   private degraded = false;
   private degradedDetail = "";
   /** Platform id captured at init for degraded stub messages. */
   private platformId = "unknown";
 
   async init(ctx: PluginContext): Promise<void> {
+    // Each init starts a fresh service generation; never inherit a previous
+    // generation's degraded/recover verdict.
+    this.degraded = false;
+    this.degradedDetail = "";
+    this.recoverFailed = false;
+
     // Check for graceful degradation: platforms without session create
     // and no injected session client cannot run the dispatch system.
     const caps = ctx.capabilities;
     if (!this.sessionClient && caps && !caps.hasSessionCreate) {
+      // Switching to the degraded arm must not leak a manager from a previous
+      // healthy generation (or keep it cached for later reuse).
+      await this.drainStateCleanup();
+      await this.releaseManager("dispose");
+      this.resolvedSubagents.clear();
+      this.subagentModelKey.clear();
       this.degraded = true;
       this.platformId = caps.platformId ?? "unknown";
       this.degradedDetail = `session create not supported on ${this.platformId === "unknown" ? "this host" : this.platformId} and no session client provided`;
@@ -100,8 +135,8 @@ export class DispatchService implements PluginService, ToolContributor {
       this.subagentModelKey.set(k, v);
     }
 
-    // 2. Reuse or create DispatchManager (was lines 155-167 in plugin-hooks.ts)
-    // Use rawDirectory for map keys to match test expectations and legacy behavior
+    // 2. Reuse or create DispatchManager. Use rawDirectory for map keys to
+    // match test expectations and legacy behavior.
     const mapDir = ctx.rawDirectory;
     this.managerMapKey = mapDir;
     const storeDir = ctx.directory;
@@ -118,50 +153,104 @@ export class DispatchService implements PluginService, ToolContributor {
 
       dispatchManager = result.manager;
       hookState.managerMap.set(mapDir, dispatchManager);
+      managerRecoverFailed.set(dispatchManager, result.recoverError !== undefined);
 
       // Graceful degradation: recover() failure → log error + use empty state.
-      // Assign (do not latch): a fresh manager whose recover() succeeded clears a
-      // previous failure. A reused manager keeps its own verdict, because this
-      // branch is skipped on the cache-hit path above.
       if (result.recoverError) {
         logEvent("dispatch-service.recover-failed", {
           error: result.recoverError.message,
         });
       }
-      this.recoverFailed = result.recoverError !== undefined;
     }
 
+    this.recoverFailed = managerRecoverFailed.get(dispatchManager) ?? false;
     this.dispatchManager = dispatchManager;
 
     // Refresh per-role dispatch configs on EVERY init (hot-reload included).
     // The manager may be cached from a previous init (managerMap); rebuilding
     // role configs from the current resolvedRoles keeps per-role concurrency
     // limits and role-scoped configs in sync after a reload. subagentRoleKey
-    // comes from the lineage built above (~line 93).
+    // comes from the lineage built above.
     dispatchManager.updateDispatchConfigs(
       buildRoleConfigs(ctx.resolvedRoles),
       lineage.subagentRoleKey,
     );
 
-    // Fire-and-forget: clean expired state files from disk (7-day default retention)
-    cleanExpiredState(stateDirFor(storeDir)).catch(() => {});
+    // Fire-and-forget: clean expired state files from disk (7-day default
+    // retention). The task is tracked so dispose() can drain it before the
+    // state directory disappears, and a rejected cleanup is logged instead of
+    // being silently swallowed.
+    this.startStateCleanup(stateDirFor(storeDir));
   }
 
   async dispose(): Promise<void> {
-    if (this.degraded) return;
-    try {
-      await this.dispatchManager.dispose();
-    } catch (err) {
-      logEvent("dispatch-service.flush-failed", {
-        phase: "dispose",
-        error: err instanceof Error ? err.message : String(err),
-      });
+    // Dispose is resource-driven, never short-circuited by the degraded flag:
+    // a generation that published a manager must release it. Reset the
+    // generation's status so health() after dispose reports uninitialized
+    // instead of a stale degraded verdict.
+    // Drain the startup GC first: releasing the manager removes its state
+    // lock file, which a concurrent GC scan could otherwise observe as ENOENT.
+    await this.drainStateCleanup();
+    await this.releaseManager("dispose");
+    this.resolvedSubagents.clear();
+    this.subagentModelKey.clear();
+    this.degraded = false;
+    this.degradedDetail = "";
+    this.recoverFailed = false;
+  }
+
+  /**
+   * Start the best-effort startup state GC with a tracked, always-handled task.
+   * A missing state directory has nothing to clean and must not produce a
+   * misleading shutdown/first-run ENOENT warning.
+   */
+  private startStateCleanup(stateDir: string): void {
+    if (!existsSync(stateDir)) return;
+    const task = cleanExpiredState(stateDir).then(
+      () => undefined,
+      (err: unknown) => {
+        // The state directory disappearing between the check and the scan is a
+        // normal shutdown race, not a failure worth warning about.
+        if (isEnoent(err)) return;
+        log.warn("Startup dispatch state cleanup failed", {
+          error: errorDetail(err),
+        });
+      },
+    );
+    this.stateCleanupTasks.add(task);
+    void task.then(() => {
+      this.stateCleanupTasks.delete(task);
+    });
+  }
+
+  /** Wait for all tracked startup state-GC tasks to settle. */
+  private async drainStateCleanup(): Promise<void> {
+    while (this.stateCleanupTasks.size > 0) {
+      await Promise.all([...this.stateCleanupTasks]);
     }
-    // Evict the cached manager so the next init() rebuilds a fresh one with all
-    // periodic timers re-armed. Identity-guarded: an older core must never evict
-    // a newer manager another PluginCore published for the same rawDirectory.
+  }
+
+  /**
+   * Dispose the held manager (if any) and evict this service's cached entry.
+   * Identity-guarded: an older core must never evict a newer manager another
+   * PluginCore published for the same rawDirectory.
+   */
+  private async releaseManager(phase: "dispose"): Promise<void> {
+    const manager = this.dispatchManager;
     const key = this.managerMapKey;
-    if (key && hookState.managerMap.get(key) === this.dispatchManager) {
+    this.dispatchManager = undefined;
+    this.managerMapKey = undefined;
+    if (manager) {
+      try {
+        await manager.dispose();
+      } catch (err) {
+        logEvent("dispatch-service.flush-failed", {
+          phase,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (key && manager && hookState.managerMap.get(key) === manager) {
       hookState.managerMap.delete(key);
     }
   }
@@ -171,7 +260,7 @@ export class DispatchService implements PluginService, ToolContributor {
    * init or when degraded.
    */
   flushPersistSync(): void {
-    if (this.degraded || !this.dispatchManager) return;
+    if (this.dispatchManager === undefined) return;
     try {
       this.dispatchManager.flushPersistSync();
     } catch (err) {
@@ -185,10 +274,9 @@ export class DispatchService implements PluginService, ToolContributor {
    * Returns real compatibility `dispatch_*` tools (CanonicalToolDefs) when the
    * service is healthy, or unavailable stub tools when degraded.
    *
-   * These tools are the restored Phase-C compatibility shims backed by the
-   * DispatchManager (see src/dispatch/tools.ts). They are consumed on the
-   * opencode path via `dispatchToolsOverride` in buildCanonicalTools, which is
-   * how the five dispatch_* tools appear in ToolService.getTools() output.
+   * These compatibility shims are backed by the DispatchManager (see
+   * src/dispatch/tools.ts) and remain available to hosts and tests; ToolService
+   * intentionally does not wire them into its model-facing tool surface.
    */
   getTools(): Record<string, CanonicalToolDef> {
     if (this.degraded) {
@@ -217,6 +305,9 @@ export class DispatchService implements PluginService, ToolContributor {
     if (this.degraded) {
       throw new Error("DispatchService is permanently degraded — cannot access DispatchManager");
     }
+    if (!this.dispatchManager) {
+      throw new Error("DispatchService is not initialized — no DispatchManager");
+    }
     return this.dispatchManager;
   }
 
@@ -228,7 +319,7 @@ export class DispatchService implements PluginService, ToolContributor {
     return this.subagentModelKey;
   }
 
-  /** Whether the service is permanently degraded (no session creation). */
+  /** Whether the service is degraded (no session creation). */
   isDegraded(): boolean {
     return this.degraded;
   }

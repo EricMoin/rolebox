@@ -4,6 +4,7 @@ import type { PluginContext } from "../../src/core/context.ts";
 import { __resetForTest } from "../../src/logger.ts";
 import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
 
@@ -52,9 +53,30 @@ describe("LspService", () => {
       expect(docMgr).toBeDefined();
       expect(docMgr.constructor.name).toBe("LspDocumentManager");
     });
+
+    it("re-init shuts down the previous generation before replacing managers", async () => {
+      const svc = new LspService();
+      await svc.init(makeContext());
+      const oldClient = svc.getLspClientManager();
+      const oldDocs = svc.getLspDocumentManager();
+      const shutdownAll = vi.spyOn(oldClient, "shutdownAll").mockResolvedValue(undefined);
+      const closeAll = vi.spyOn(oldDocs, "closeAll").mockImplementation(() => {});
+
+      await svc.init(makeContext());
+
+      expect(closeAll).toHaveBeenCalledWith(oldClient);
+      expect(shutdownAll).toHaveBeenCalledTimes(1);
+      expect(svc.getLspClientManager()).not.toBe(oldClient);
+      expect(svc.getLspDocumentManager()).not.toBe(oldDocs);
+    });
   });
 
   describe("health()", () => {
+    it("returns degraded before init when the client manager is missing", () => {
+      const svc = new LspService();
+      expect(svc.health()).toEqual({ status: "degraded", detail: "LSP client manager not initialized" });
+    });
+
     it("returns healthy with detail when no LSP servers configured", async () => {
       const svc = new LspService();
       const ctx = makeContext();
@@ -172,13 +194,43 @@ describe("LspService", () => {
   });
 
   describe("dispose", () => {
-    it("disposes gracefully without throwing", async () => {
+    it("closes open documents and shuts down configured LSP clients", async () => {
       const svc = new LspService();
-      const ctx = makeContext();
-      await svc.init(ctx);
+      await svc.init(makeContext());
+      const clientManager = svc.getLspClientManager();
+      const documentManager = svc.getLspDocumentManager();
+      const shutdownAll = vi.spyOn(clientManager, "shutdownAll").mockResolvedValue(undefined);
+      const closeAll = vi.spyOn(documentManager, "closeAll").mockImplementation(() => {});
 
-      // Should not throw
       await expect(svc.dispose()).resolves.toBeUndefined();
+
+      expect(closeAll).toHaveBeenCalledWith(clientManager);
+      expect(shutdownAll).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears managers and keeps shutdown failures non-fatal", async () => {
+      const logState = beginLogTest();
+      try {
+        const svc = new LspService();
+        await svc.init(makeContext());
+        const clientManager = svc.getLspClientManager();
+        const documentManager = svc.getLspDocumentManager();
+        vi.spyOn(documentManager, "closeAll").mockImplementation(() => {
+          throw new Error("close failed");
+        });
+        vi.spyOn(clientManager, "shutdownAll").mockRejectedValue(new Error("shutdown failed"));
+
+        await expect(svc.dispose()).resolves.toBeUndefined();
+
+        expect(svc.health()).toEqual({
+          status: "degraded",
+          detail: "LSP client manager not initialized",
+        });
+        expect(() => svc.getLspClientManager()).toThrow("not initialized");
+        expect(() => svc.getLspDocumentManager()).toThrow("not initialized");
+      } finally {
+        endLogTest(logState);
+      }
     });
   });
 });

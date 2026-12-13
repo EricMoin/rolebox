@@ -285,6 +285,13 @@ describe("closed event vocabulary", () => {
     }
   });
 
+  it("describes store.read-failed as a thrown structured error, not an absent entry", () => {
+    const { message } = logEventDefinition("store.read-failed");
+    expect(message).toContain("throws");
+    expect(message).toContain("error");
+    expect(message).not.toContain("no entry");
+  });
+
   it("preserves the literal code type instead of widening it to string", () => {
     const code: LogEventCode = "log.sink.failed";
     expect(isLogEventCode(code)).toBe(true);

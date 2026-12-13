@@ -22,7 +22,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 
 import {
   __resetForTest,
@@ -310,6 +310,19 @@ describe("attachTransport", () => {
     expect(called).toBe(true);
   });
 
+  it("returns an unsubscribe function that stops delivery", () => {
+    const entries: Array<Record<string, unknown>> = [];
+    const unsubscribe = getRootLogger().attachTransport((entry) =>
+      entries.push(entry as Record<string, unknown>),
+    );
+
+    createSubLogger("transport:unsub").warn("before");
+    unsubscribe();
+    createSubLogger("transport:unsub").warn("after");
+
+    expect(entries.map((entry) => entry["0"])).toEqual(["before"]);
+  });
+
   it("stops delivering to a transport attached before __resetForTest", () => {
     // The reset clears the kernel's memory buffer, subscribers included. The
     // supported order is reset first, attach after — which is what the capture
@@ -447,9 +460,22 @@ describe("configureLogDirectory", () => {
     expect(getLogFilePath("dispatch")).toBe(join(already, "dispatch.log"));
   });
 
-  it("never throws on an unusable argument", () => {
-    expect(() => configureLogDirectory("")).not.toThrow();
-    expect(() => configureLogDirectory(undefined as unknown as string)).not.toThrow();
+  it("ignores unusable arguments without changing the configured path", () => {
+    const previous = getLogFilePath("dispatch");
+
+    configureLogDirectory("");
+    configureLogDirectory(undefined as unknown as string);
+
+    expect(getLogFilePath("dispatch")).toBe(previous);
+  });
+
+  it("preserves the filesystem root when the workspace directory is the root", () => {
+    const root = parse(process.cwd()).root;
+    configureLogDirectory(root);
+
+    expect(getLogFilePath("dispatch")).toBe(
+      join(root, ".rolebox", "logs", "dispatch.log"),
+    );
   });
 });
 
@@ -526,7 +552,7 @@ describe("__resetForTest", () => {
     __resetForTest();
     __resetForTest();
 
-    expect(() => createSubLogger("after-reset").warn("still works")).not.toThrow();
+    createSubLogger("after-reset").warn("still works");
     expect(lines(join(state.dir, "after-reset.log"))).toHaveLength(1);
   });
 });

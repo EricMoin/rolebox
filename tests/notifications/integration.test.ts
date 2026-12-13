@@ -389,6 +389,10 @@ describe("NotificationThrottle", () => {
     throttle = new NotificationThrottle({ windowMs: 5000, maxPerWindow: 3 });
   });
 
+  afterEach(() => {
+    throttle.dispose();
+  });
+
   it("allows first notification", () => {
     expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
   });
@@ -399,23 +403,37 @@ describe("NotificationThrottle", () => {
     expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(false);
   });
 
-  it("allows after window expires", async () => {
-    expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
-    // Wait for minimum interval to pass
-    await new Promise((r) => setTimeout(r, 1100));
-    expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
+  it("allows after window expires", () => {
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1_000_000);
+      expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
+      now.mockReturnValue(1_000_999);
+      expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(false);
+      // Minimum interval reached
+      now.mockReturnValue(1_001_000);
+      expect(throttle.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
+    } finally {
+      now.mockRestore();
+    }
   });
 
-  it("respects maxPerWindow limit", async () => {
+  it("respects maxPerWindow limit", () => {
     const config: ThrottleConfig = { windowMs: 500, maxPerWindow: 2 };
     const t = new NotificationThrottle(config);
-
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
-    await new Promise((r) => setTimeout(r, 1100));
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
-    await new Promise((r) => setTimeout(r, 1100));
-    // Third one should be allowed since old stamps aged out
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
+    const now = vi.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1_000_000);
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
+      now.mockReturnValue(1_001_100);
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
+      now.mockReturnValue(1_002_200);
+      // Third one should be allowed since old stamps aged out
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
+    } finally {
+      t.dispose();
+      now.mockRestore();
+    }
   });
 
   it("applies per-event-type override", () => {
@@ -426,11 +444,14 @@ describe("NotificationThrottle", () => {
         [NOTIFICATION_EVENT_TYPES.Error]: { windowMs: 5000, maxPerWindow: 1 },
       },
     });
-
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(false);
-    // Different event type uses global limit
-    expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
+    try {
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(true);
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Error)).toBe(false);
+      // Different event type uses global limit
+      expect(t.allow("ses_1", NOTIFICATION_EVENT_TYPES.Idle)).toBe(true);
+    } finally {
+      t.dispose();
+    }
   });
 
   it("reset() clears all state", () => {
@@ -579,6 +600,7 @@ describe("NotificationScheduler", () => {
   let fireCount: number;
 
   beforeEach(() => {
+    vi.useFakeTimers();
     scheduler = createScheduler({
       idleDelayMs: 50,
       activityGracePeriodMs: 0,
@@ -589,30 +611,34 @@ describe("NotificationScheduler", () => {
 
   afterEach(() => {
     scheduler.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
   });
 
   it("schedules idle notification after delay", async () => {
     scheduler.scheduleIdleNotification("ses_1", () => { fireCount++; });
     expect(fireCount).toBe(0);
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(49);
+    expect(fireCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
     expect(fireCount).toBe(1);
   });
 
   it("cancels timer on activity", async () => {
     scheduler.scheduleIdleNotification("ses_1", () => { fireCount++; });
     scheduler.markSessionActivity("ses_1");
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(120);
     expect(fireCount).toBe(0);
   });
 
   it("does not re-notify already-notified session", async () => {
     scheduler.scheduleIdleNotification("ses_1", () => { fireCount++; });
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(50);
     expect(fireCount).toBe(1);
 
     // Schedule again — should not fire since already notified
     scheduler.scheduleIdleNotification("ses_1", () => { fireCount++; });
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(120);
     expect(fireCount).toBe(1);
   });
 
@@ -623,7 +649,7 @@ describe("NotificationScheduler", () => {
     scheduler.markSessionActivity("ses_1");
     // Schedule a new one
     scheduler.scheduleIdleNotification("ses_1", () => { callVersion = 2; });
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(50);
     // Only the second call should have fired
     expect(callVersion).toBe(2);
   });
@@ -631,8 +657,9 @@ describe("NotificationScheduler", () => {
   it("dispose clears all timers", async () => {
     scheduler.scheduleIdleNotification("ses_1", () => { fireCount++; });
     scheduler.dispose();
-    await new Promise((r) => setTimeout(r, 120));
+    await vi.advanceTimersByTimeAsync(120);
     expect(fireCount).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("handles rapid schedule/cancel/evict interleaving without throwing or losing state", async () => {
@@ -646,51 +673,54 @@ describe("NotificationScheduler", () => {
 
     const fired = new Set<string>();
 
-    // Rapidly schedule many sessions — each triggers cleanupOldSessions,
-    // which must snapshot eviction candidates before mutating notifiedSessions.
-    // Interleave with activity so both eviction passes are exercised.
-    expect(() => {
-      for (let i = 0; i < 20; i++) {
-        s.scheduleIdleNotification("ses_evict_" + i, () => {
-          fired.add("ses_evict_" + i);
-        });
-        // Even indices get cancelled, mixing notified and activity-only state.
-        if (i % 2 === 0) {
-          s.markSessionActivity("ses_evict_" + i);
+    try {
+      // Rapidly schedule many sessions — each triggers cleanupOldSessions,
+      // which must snapshot eviction candidates before mutating notifiedSessions.
+      // Interleave with activity so both eviction passes are exercised.
+      expect(() => {
+        for (let i = 0; i < 20; i++) {
+          s.scheduleIdleNotification("ses_evict_" + i, () => {
+            fired.add("ses_evict_" + i);
+          });
+          // Even indices get cancelled, mixing notified and activity-only state.
+          if (i % 2 === 0) {
+            s.markSessionActivity("ses_evict_" + i);
+          }
         }
+      }).not.toThrow();
+
+      // Settle all pending timers.
+      await vi.advanceTimersByTimeAsync(600);
+
+      // State consistency: every pending timer must have a matching scheduledAt.
+      const state = s as any;
+      for (const id of state.pendingTimers.keys()) {
+        expect(state.scheduledAt.has(id)).toBe(true);
       }
-    }).not.toThrow();
 
-    // Wait for all timers to settle.
-    await new Promise((r) => setTimeout(r, 600));
+      // No leaked executing state.
+      for (const id of state.executingNotifications) {
+        expect(state.notifiedSessions.has(id)).toBe(true);
+      }
 
-    // State consistency: every pending timer must have a matching scheduledAt.
-    const state = s as any;
-    for (const id of state.pendingTimers.keys()) {
-      expect(state.scheduledAt.has(id)).toBe(true);
+      // Scheduler remains usable after the eviction storm.
+      expect(() => {
+        s.scheduleIdleNotification("ses_post_storm", () => {});
+      }).not.toThrow();
+
+      // Final smoke check: total tracked state stays bounded.
+      const totalEntries =
+        state.notifiedSessions.size +
+        state.pendingTimers.size +
+        state.sessionActivitySinceIdle.size +
+        state.executingNotifications.size +
+        state.scheduledAt.size;
+      // With maxTrackedSessions=3, at most ~15 entries across 5 data structures.
+      expect(totalEntries).toBeLessThanOrEqual(20);
+    } finally {
+      s.dispose();
     }
-
-    // No leaked executing state.
-    for (const id of state.executingNotifications) {
-      expect(state.notifiedSessions.has(id)).toBe(true);
-    }
-
-    // Scheduler remains usable after the eviction storm.
-    expect(() => {
-      s.scheduleIdleNotification("ses_post_storm", () => {});
-    }).not.toThrow();
-
-    // Final smoke check: total tracked state stays bounded.
-    const totalEntries =
-      state.notifiedSessions.size +
-      state.pendingTimers.size +
-      state.sessionActivitySinceIdle.size +
-      state.executingNotifications.size +
-      state.scheduledAt.size;
-    // With maxTrackedSessions=3, at most ~15 entries across 5 data structures.
-    expect(totalEntries).toBeLessThanOrEqual(20);
-
-    s.dispose();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
@@ -1033,25 +1063,17 @@ describe("NotificationManager", () => {
       eventType: NOTIFICATION_EVENT_TYPES.Idle,
     });
 
-    // Wait for throttle minimum interval
-    await new Promise((r) => setTimeout(r, 1100));
-
-    // Second should be throttled (maxPerWindow=1 and rapid duplicate)
-    const logFile2 = join(tmpDir, "log5.jsonl");
-    const mgr2 = createManager({
-      channels: [{ kind: NOTIFICATION_CHANNEL_KINDS.File, enabled: true, path: logFile2 }],
-      throttle: { windowMs: 5000, maxPerWindow: 1 },
-    });
-
-    await mgr2.notify({
+    // Second is throttled within the window (maxPerWindow=1).
+    await mgr.notify({
       sessionID: "ses_4",
       eventType: NOTIFICATION_EVENT_TYPES.Idle,
     });
 
-    // Should have written to first file
     await waitForNotificationLog(logFile);
+    const lines = readFileSync(logFile, "utf-8").trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!).eventType).toBe("idle");
     await mgr.dispose();
-    await mgr2.dispose();
   });
 
   it("builds content and sends to channels", async () => {
@@ -1122,18 +1144,20 @@ describe("NotificationManager", () => {
     await mgr.dispose();
   });
 
-  it("getConfigForSession returns global when agent has no role config", () => {
+  it("getConfigForSession returns global when agent has no role config", async () => {
     const mgr = createManager({ idleDelayMs: 2000 });
     const cfg = mgr.getConfigForSession("ses_any", "unknown_agent");
     expect(cfg.idleDelayMs).toBe(2000);
+    await mgr.dispose();
   });
 
-  it("handleSessionDeleted cleans up scheduler and throttle", () => {
+  it("handleSessionDeleted cleans up scheduler and throttle", async () => {
     const mgr = createManager();
     // Fire some notifications through the throttle first
-    mgr.notify({ sessionID: "ses_del", eventType: NOTIFICATION_EVENT_TYPES.Idle }).catch(() => {});
+    await mgr.notify({ sessionID: "ses_del", eventType: NOTIFICATION_EVENT_TYPES.Idle });
     // Should not throw
     expect(() => mgr.handleSessionDeleted("ses_del")).not.toThrow();
+    await mgr.dispose();
   });
 
   it("handleSessionError fires error notification", async () => {
@@ -1144,8 +1168,6 @@ describe("NotificationManager", () => {
 
     mgr.handleSessionError("ses_err", "helper");
 
-    // Give async notify a moment to complete
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const content = readFileSync(logFile, "utf-8").trim();
     const parsed = JSON.parse(content);
@@ -1162,7 +1184,6 @@ describe("NotificationManager", () => {
 
     mgr.handleDispatchComplete("ses_dc");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const content = readFileSync(logFile, "utf-8").trim();
     const parsed = JSON.parse(content);
@@ -1179,7 +1200,6 @@ describe("NotificationManager", () => {
 
     mgr.handleLoopComplete("ses_lc");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const content = readFileSync(logFile, "utf-8").trim();
     const parsed = JSON.parse(content);
@@ -1196,7 +1216,6 @@ describe("NotificationManager", () => {
 
     mgr.handleApprovalPending("ses_ap", "graph_1", "node_a");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const lines = readFileSync(logFile, "utf-8").trim().split("\n");
     expect(lines.length).toBe(1);
@@ -1214,7 +1233,6 @@ describe("NotificationManager", () => {
 
     mgr.handleApprovalPending("ses_ap2", "graph_2", "node_b");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const parsed = JSON.parse(readFileSync(logFile, "utf-8").trim());
     // Default event config title template: "Approval gate waiting: {graph_id}/{node_id}".
@@ -1239,7 +1257,6 @@ describe("NotificationManager", () => {
     mgr.handleApprovalPending("ses_ap_throttle", "graph_3", "node_c");
     mgr.handleApprovalPending("ses_ap_throttle", "graph_3", "node_c"); // throttled
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const lines = readFileSync(logFile, "utf-8").trim().split("\n");
     expect(lines.length).toBe(1);
@@ -1247,15 +1264,17 @@ describe("NotificationManager", () => {
     await mgr.dispose();
   });
 
-  it("handles chat message and marks activity", () => {
+  it("handles chat message and marks activity", async () => {
     const mgr = createManager();
     // Should not throw
     expect(() => mgr.handleChatMessage("ses_chat")).not.toThrow();
+    await mgr.dispose();
   });
 
-  it("handles message updated and marks activity", () => {
+  it("handles message updated and marks activity", async () => {
     const mgr = createManager();
     expect(() => mgr.handleMessageUpdated("ses_msg_upd")).not.toThrow();
+    await mgr.dispose();
   });
 
   it("scheduleIdle schedules and fires idle notification", async () => {
@@ -1268,7 +1287,6 @@ describe("NotificationManager", () => {
 
     mgr.scheduleIdle("ses_idle", "helper");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const content = readFileSync(logFile, "utf-8").trim();
     const parsed = JSON.parse(content);

@@ -31,8 +31,14 @@ function normalizeCap(maxBytes: unknown): number {
 }
 
 function declaredLengthOf(response: Response): number {
-  const parsed = Number(response.headers.get("content-length"));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const raw = response.headers.get("content-length");
+  if (raw === null) return 0;
+  const trimmed = raw.trim();
+  // Content-Length is a non-negative ASCII decimal integer; reject exponent,
+  // hex, sign and trailing-garbage spellings that Number() would accept.
+  if (!/^\d+$/.test(trimmed)) return 0;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /** Concatenate accepted chunks into one exact-length view. */
@@ -68,7 +74,6 @@ export async function readBodyCapped(
   const opts: ReadBodyCappedOptions = typeof options === "number" ? { maxBytes: options } : options ?? {};
   const cap = normalizeCap(opts.maxBytes ?? MAX_RESPONSE_BYTES);
   const declaredLength = declaredLengthOf(response);
-  const declaredOverCap = declaredLength > cap;
 
   const body = response.body;
   if (body === null || body === undefined) {
@@ -98,18 +103,14 @@ export async function readBodyCapped(
 
   try {
     for (;;) {
-      // A Content-Length above the cap already proves truncation; stop as soon
-      // as the cap is reached instead of reading one chunk more.
-      if (declaredOverCap && accepted >= cap) {
-        truncated = true;
-        break;
-      }
       const { done, value } = await reader.read();
       if (done) break;
       if (value === undefined || value.byteLength === 0) continue;
       received += value.byteLength;
       const remaining = cap - accepted;
       if (remaining <= 0) {
+        // One more chunk exists past the cap, so the body really is larger than
+        // the accepted prefix regardless of what Content-Length claimed.
         truncated = true;
         break;
       }
@@ -117,6 +118,7 @@ export async function readBodyCapped(
         chunks.push(value.subarray(0, remaining));
         accepted = cap;
         truncated = true;
+        opts.onChunk?.(accepted, declaredLength);
         break;
       }
       chunks.push(value);
@@ -124,6 +126,15 @@ export async function readBodyCapped(
       opts.onChunk?.(accepted, declaredLength);
     }
   } catch (error) {
+    // A failing stream must release the underlying connection too; otherwise an
+    // error path leaks the unread body while propagating the failure.
+    try {
+      await reader.cancel();
+    } catch (cancelError) {
+      log.debug("Response body cancel failed", {
+        error: cancelError instanceof Error ? cancelError.message : String(cancelError),
+      });
+    }
     throw error;
   } finally {
     if (truncated) {
@@ -144,13 +155,5 @@ export async function readBodyCapped(
     }
   }
 
-  if (truncated && accepted < cap) {
-    // The loop broke after a read that reached the cap? Keep the invariant: a
-    // truncated result carries exactly min(received, cap) bytes.
-    accepted = Math.min(accepted, cap);
-  }
-  if (!truncated && declaredOverCap && accepted >= cap) {
-    truncated = true;
-  }
   return { bytes: joinChunks(chunks, accepted), truncated, received, declaredLength };
 }

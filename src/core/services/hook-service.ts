@@ -2,7 +2,7 @@ import type { PluginService, ServiceHealth } from "../service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
 import type { EventBus } from "../event-bus.ts";
-import type { CanonicalEvent, CanonicalEventType } from "../../platform/types.ts";
+import type { CanonicalEvent, CanonicalToolDef } from "../../platform/types.ts";
 import { functionRuntime } from "../../function/runtime-state.ts";
 import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
 import { createSubLogger } from "../../logger.ts";
@@ -17,10 +17,10 @@ import { handleCompacting } from "../../hooks/compaction.ts";
 import { CustomHookRegistry } from "../../hooks/custom/registry.ts";
 import { MemoryStore } from "../../memory/store.ts";
 import type { DispatchService } from "./dispatch-service.ts";
-import type { LoopService } from "./loop-service.ts";
 import type { RecoveryService } from "./recovery-service.ts";
 import type { ExtensionService } from "./extension-service.ts";
 import type { ToolService } from "./tool-service.ts";
+import { optionalDispatchManager, optionalLoopManager } from "./dependency-access.ts";
 
 const log = createSubLogger(SERVICE_NAMES.hook);
 
@@ -37,17 +37,10 @@ export class HookService implements PluginService {
 
   private customHookRegistry?: CustomHookRegistry;
   private deps?: HookDeps;
-  private handlers?: Record<string, unknown>;
   /** The context of the last init(), read by the event handler (normalizer). */
   private ctx?: PluginContext;
   /** One-time warning flag for a host that supplied no event normalizer. */
   private warnedMissingNormalizer = false;
-  /**
-   * Per-session throttle stamps for the liveness relay
-   * (`sessionId → lastHeartbeatEmittedAt`). Bounded — entries older than the
-   * throttle interval are pruned lazily when the map grows, so completed
-   * sessions do not accumulate forever.
-   */
   /**
    * Stable reference wrapper returned to opencode. On hot-reload, init()
    * replaces the methods in-place so the external reference stays valid.
@@ -55,11 +48,25 @@ export class HookService implements PluginService {
   private handlersWrapper: Record<string, unknown> = {};
   /** Lazily opened memory summary connection; closed on dispose. */
   private memoryStore?: MemoryStore;
+  /** Non-empty when this generation initialized without dispatch/loop. */
+  private degradedDetail?: string;
+  /**
+   * roleAutoActivateMap / roleLockedMap entries owned by this service
+   * generation. Re-init/dispose remove only values this service wrote and
+   * still owns, so another PluginCore's entries for other roles survive.
+   */
+  private ownedAutoActivate = new Map<string, string[]>();
+  private ownedLocked = new Map<string, boolean>();
 
   async init(ctx: PluginContext): Promise<void> {
     const { resolvedRoles, roleFunctionsMap, directory } = ctx;
     const dir = directory;
+
+    // Start a fresh generation; never inherit the previous generation's
+    // registry, memory connection, handlers or degraded verdict.
+    await this.dispose();
     this.ctx = ctx;
+    this.degradedDetail = undefined;
 
     if (dir) {
       functionRuntime.setStoreDirectory(dir);
@@ -67,24 +74,32 @@ export class HookService implements PluginService {
     }
     functionRuntime.recover();
     sessionSignalLedger.recover();
-    // Refresh hookState auto-activate and locked maps (supports hot-reload)
-    hookState.roleAutoActivateMap.clear();
-    hookState.roleLockedMap.clear();
-    for (const resolved of resolvedRoles) {
-      if (resolved.config.auto_activate?.length) {
-        hookState.roleAutoActivateMap.set(resolved.id, resolved.config.auto_activate);
-      }
-      if (resolved.locked !== undefined) {
-        hookState.roleLockedMap.set(resolved.id, resolved.locked);
-      }
+    this.syncRoleMaps(resolvedRoles);
+
+    const dispatchService = ctx.core.getService<DispatchService>(SERVICE_NAMES.dispatch);
+    const recoveryService = ctx.core.getService<RecoveryService>(SERVICE_NAMES.recovery);
+    const extensionService = ctx.core.getService<ExtensionService>(SERVICE_NAMES.extension);
+    const toolService = ctx.core.getService<ToolService>(SERVICE_NAMES.tool);
+    const tools = toolService?.getTools() ?? {};
+
+    const dispatchManager = optionalDispatchManager(ctx.core);
+    const loopManager = optionalLoopManager(ctx.core);
+
+    if (!dispatchManager || !loopManager) {
+      // Degraded host: dispatch/loop internals are unavailable. Assemble the
+      // reduced hook surface that does not require them (tool schema
+      // validation, event bus forwarding, compaction) instead of throwing and
+      // taking the whole hook registration down.
+      this.degradedDetail = !dispatchManager
+        ? "dispatch service unavailable — hook event/chat pipeline reduced"
+        : "loop service unavailable — hook event/chat pipeline reduced";
+      log.warn("HookService running with reduced hook surface", { detail: this.degradedDetail });
+      this.installHandlers(this.buildDegradedHandlers(tools, ctx.bus));
+      return;
     }
 
     // --- Custom Hook Registry ---
     this.customHookRegistry = new CustomHookRegistry();
-
-    const dispatchService = ctx.core.getService<DispatchService>(SERVICE_NAMES.dispatch)!;
-    const dispatchManager = dispatchService.getDispatchManager();
-
     this.customHookRegistry.setDeps({
       pendingCorrections: hookState.pendingCorrections,
       functionRuntime,
@@ -101,28 +116,23 @@ export class HookService implements PluginService {
       }
     }
 
-    // --- Assemble HookDeps (original lines 415-428) ---
-    const loopService = ctx.core.getService<LoopService>(SERVICE_NAMES.loop)!;
-    const recoveryService = ctx.core.getService<RecoveryService>(SERVICE_NAMES.recovery);
-    const extensionService = ctx.core.getService<ExtensionService>(SERVICE_NAMES.extension);
-    const toolService = ctx.core.getService<ToolService>(SERVICE_NAMES.tool)!;
-
+    // --- Assemble HookDeps ---
     const roleMap = new Map(resolvedRoles.map((r) => [r.id, r]));
 
-    this.deps = {
+    const deps: HookDeps = {
       session: ctx.session,
       roleFunctionsMap,
       roleMap,
       isGraphWorker: ctx.isGraphWorker,
       dir,
       dispatchManager,
-      loopManager: loopService.getLoopManager(),
+      loopManager,
       customHooks: this.customHookRegistry,
       recoveryEngine: recoveryService?.getRecoveryEngine(),
       builtInHooks: recoveryService?.getBuiltInHookRegistry(),
       // Notifications are delivered exactly once through the EventBus
       // subscriptions in NotificationService. Direct-mode hosts without a bus
-      // (Pi) inject their manager themselves.
+      // (Pi) inject their own manager themselves.
       extensionRegistry: extensionService?.getExtensionRegistry(),
       builtinConfig: recoveryService?.getBuiltinConfig(),
       memoryStoreProvider: () => {
@@ -133,27 +143,29 @@ export class HookService implements PluginService {
       },
       // Resolved subagent registry retained for host adapters that assemble
       // it; the turn-end pipeline no longer consumes it.
-      resolvedSubagents: dispatchService.getResolvedSubagents?.() ?? undefined,
+      resolvedSubagents: dispatchService?.getResolvedSubagents?.() ?? undefined,
     };
-    log.debug("HookDeps assembled", { tools: Object.keys(toolService.getTools()).length });
+    this.deps = deps;
+    log.debug("HookDeps assembled", { tools: Object.keys(tools).length });
 
     // --- Build handlers ---
-    const newHandlers = this.buildHandlers(toolService.getTools(), ctx.bus);
-
-    // Update the stable wrapper in-place so opencode's reference stays valid
-    for (const key of Object.keys(this.handlersWrapper)) {
-      delete this.handlersWrapper[key];
-    }
-    for (const [key, value] of Object.entries(newHandlers)) {
-      this.handlersWrapper[key] = value;
-    }
-    this.handlers = newHandlers;
+    this.installHandlers(this.buildHandlers(tools, ctx.bus, deps));
   }
 
   async dispose(): Promise<void> {
-    try { await this.customHookRegistry?.dispose(); } catch { /* best effort */ }
-    try { this.memoryStore?.close(); } catch { /* best effort */ }
+    const registry = this.customHookRegistry;
+    this.customHookRegistry = undefined;
+    try { await registry?.dispose(); } catch { /* best effort */ }
+    const store = this.memoryStore;
     this.memoryStore = undefined;
+    try { store?.close(); } catch { /* best effort */ }
+    this.deps = undefined;
+    this.ctx = undefined;
+    this.degradedDetail = undefined;
+    this.clearOwnedRoleMaps();
+    for (const key of Object.keys(this.handlersWrapper)) {
+      delete this.handlersWrapper[key];
+    }
   }
 
   getHandlers(): Record<string, unknown> {
@@ -177,32 +189,115 @@ export class HookService implements PluginService {
     return undefined;
   }
 
-  private buildHandlers(tools: Record<string, any>, bus: EventBus) {
-    const deps = this.deps!;
+  private syncRoleMaps(resolvedRoles: PluginContext["resolvedRoles"]): void {
+    this.clearOwnedRoleMaps();
+    for (const resolved of resolvedRoles) {
+      if (resolved.config.auto_activate?.length) {
+        const autoActivate = resolved.config.auto_activate;
+        hookState.roleAutoActivateMap.set(resolved.id, autoActivate);
+        this.ownedAutoActivate.set(resolved.id, autoActivate);
+      }
+      if (resolved.locked !== undefined) {
+        hookState.roleLockedMap.set(resolved.id, resolved.locked);
+        this.ownedLocked.set(resolved.id, resolved.locked);
+      }
+    }
+  }
+
+  private clearOwnedRoleMaps(): void {
+    for (const [id, previous] of this.ownedAutoActivate) {
+      if (hookState.roleAutoActivateMap.get(id) === previous) {
+        hookState.roleAutoActivateMap.delete(id);
+      }
+    }
+    for (const [id, previous] of this.ownedLocked) {
+      if (hookState.roleLockedMap.get(id) === previous) {
+        hookState.roleLockedMap.delete(id);
+      }
+    }
+    this.ownedAutoActivate.clear();
+    this.ownedLocked.clear();
+  }
+
+  private installHandlers(handlers: Record<string, unknown>): void {
+    for (const key of Object.keys(this.handlersWrapper)) {
+      delete this.handlersWrapper[key];
+    }
+    for (const [key, value] of Object.entries(handlers)) {
+      this.handlersWrapper[key] = value;
+    }
+  }
+
+  private normalizeEventInput(raw: unknown): CanonicalEvent | undefined {
+    // The host owns the native→canonical event vocabulary and supplies it
+    // through the context. Without it there is no truthful translation, so
+    // skip the event instead of inventing one; one warning is enough for the
+    // whole stream.
+    const normalize = this.ctx?.normalizeEvent;
+    if (!normalize) {
+      if (!this.warnedMissingNormalizer) {
+        this.warnedMissingNormalizer = true;
+        log.warn("Host supplied no event normalizer — skipping hook event handling");
+      }
+      return undefined;
+    }
+    return normalize(raw);
+  }
+
+  private static async emitCanonicalEvent(bus: EventBus, canonical: CanonicalEvent): Promise<void> {
+    const props = canonical.properties as Record<string, unknown> | undefined;
+    const sessionID = HookService.extractEventSessionId(props);
+    const agent = typeof props?.agent === "string" ? props.agent : undefined;
+    if (sessionID) {
+      await bus.emit(`event:${canonical.type}`, { sessionID, agent, properties: props });
+    }
+  }
+
+  private buildDegradedHandlers(tools: Record<string, CanonicalToolDef>, bus: EventBus): Record<string, unknown> {
+    return {
+      tool: tools,
+      event: async (input: { event: unknown }) => {
+        const canonical = this.normalizeEventInput(input.event);
+        if (!canonical) return;
+        await HookService.emitCanonicalEvent(bus, canonical);
+      },
+      "chat.message": async (input: { agent?: string; sessionID: string }) => {
+        await bus.emit("hook:chat.message", { sessionID: input.sessionID, agent: input.agent });
+      },
+      "tool.execute.after": async () => {},
+      "tool.execute.before": async (
+        input: { tool: string; sessionID: string; callID: string },
+        output: { args: unknown },
+      ) => {
+        await handleToolBefore(input, output, hookState, undefined);
+        await bus.emit("hook:tool.execute.before", {
+          tool: input.tool,
+          sessionID: input.sessionID,
+          callID: input.callID,
+          args: output.args,
+        });
+      },
+      "experimental.chat.system.transform": async () => {},
+      "experimental.session.compacting": async (
+        input: { sessionID: string },
+        output: { context: string[]; prompt?: string },
+      ) => {
+        await handleCompacting(input, output, this.ctx?.directory ?? "");
+      },
+      dispose: async () => {
+        await this.dispose();
+      },
+    };
+  }
+
+  private buildHandlers(tools: Record<string, CanonicalToolDef>, bus: EventBus, deps: HookDeps) {
     const handlers = {
       tool: tools,
       event: async (input: { event: unknown }) => {
-        // The host owns the native→canonical event vocabulary and supplies it
-        // through the context. Without it there is no truthful translation, so
-        // skip the event instead of inventing one; one warning is enough for
-        // the whole stream.
-        const normalize = this.ctx?.normalizeEvent;
-        if (!normalize) {
-          if (!this.warnedMissingNormalizer) {
-            this.warnedMissingNormalizer = true;
-            log.warn("Host supplied no event normalizer — skipping hook event handling");
-          }
-          return;
-        }
-        const canonical = normalize(input.event);
+        const canonical = this.normalizeEventInput(input.event);
+        if (!canonical) return;
         await handleEvent(canonical, hookState, deps);
-        // Emit to bus for notification and other subscribers
-        const props = canonical.properties;
-        const sessionID = HookService.extractEventSessionId(props);
-        const agent = typeof props?.agent === "string" ? props.agent : undefined;
-        if (sessionID) {
-          await bus.emit(`event:${canonical.type}`, { sessionID, agent, properties: props });
-        }
+        await HookService.emitCanonicalEvent(bus, canonical);
       },
       "chat.message": async (
         input: { agent?: string; sessionID: string },
@@ -219,18 +314,16 @@ export class HookService implements PluginService {
       },
       "tool.execute.before": async (
         input: { tool: string; sessionID: string; callID: string },
-        output: { args: any },
+        output: { args: unknown },
       ) => {
         await handleToolBefore(input, output, hookState, deps);
         await bus.emit("hook:tool.execute.before", { tool: input.tool, sessionID: input.sessionID, callID: input.callID, args: output.args });
       },
       "experimental.chat.system.transform": async (
-        input: { sessionID?: string },
+        input: { sessionID?: string; agent?: string },
         output: { system: string[] },
       ) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const agent = (input as any).agent as string | undefined;
-        await handleSystemTransform({ sessionID: input.sessionID, agent }, output, hookState, deps);
+        await handleSystemTransform({ sessionID: input.sessionID, agent: input.agent }, output, hookState, deps);
       },
       "experimental.session.compacting": async (
         input: { sessionID: string },
@@ -239,7 +332,7 @@ export class HookService implements PluginService {
         await handleCompacting(input, output, deps.dir);
       },
       dispose: async () => {
-        try { await this.customHookRegistry?.dispose(); } catch { /* best effort */ }
+        await this.dispose();
       },
     };
     return handlers;
@@ -248,8 +341,11 @@ export class HookService implements PluginService {
   health(): ServiceHealth {
     // opencode drives this service only through the stable handlers wrapper
     // (getHandlers()), so an empty wrapper means the whole hook surface is inert.
-    if (!this.deps || Object.keys(this.handlersWrapper).length === 0) {
+    if (Object.keys(this.handlersWrapper).length === 0) {
       return { status: "unhealthy", detail: "hook handlers not assembled" };
+    }
+    if (this.degradedDetail) {
+      return { status: "degraded", detail: this.degradedDetail };
     }
     return { status: "healthy" };
   }

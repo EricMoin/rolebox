@@ -27,7 +27,6 @@ describe("SERVICE_NAMES", () => {
   it("rejects a misspelled service name at compile time", () => {
     // @ts-expect-error — "dispatch-servcie" is not a member of ServiceName
     const typo: ServiceName = "dispatch-servcie";
-    // Runtime pin so the type probe above is not a dead case.
-    expect(String(typo)).toBe("dispatch-servcie");
+    void typo;
   });
 });

@@ -1,4 +1,4 @@
-import type { PluginService, PluginCoreLike, ServiceHealth } from "../service.ts";
+import type { PluginService, ServiceHealth } from "../service.ts";
 import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
 import type { DispatchService } from "./dispatch-service.ts";
@@ -10,10 +10,13 @@ import type { LoopState } from "../../loop/types.ts";
 import { INTER_ROUND_DELAY_MS } from "../../loop/constants.ts";
 import { hookState } from "../../hooks/state.ts";
 import { logEvent } from "../../log/index.ts";
+import { createSubLogger } from "../../logger.ts";
 import { createLoopTools } from "../../loop/loop-tools.ts";
 import { defineTool } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { CanonicalToolDef } from "../../platform/types.ts";
+
+const log = createSubLogger(SERVICE_NAMES.loop);
 
 /** Message shown by stub loop tools when the service is degraded. */
 const LOOP_UNAVAILABLE_MSG =
@@ -21,7 +24,7 @@ const LOOP_UNAVAILABLE_MSG =
 
 /**
  * Creates a stub CanonicalToolDef that returns a fixed "not available" message.
- * Used when the service is permanently degraded because dispatch is degraded.
+ * Used when the service is degraded because dispatch is degraded.
  * Mirrors the dispatch-service stubTool pattern.
  */
 function stubTool(description: string): CanonicalToolDef {
@@ -41,14 +44,18 @@ export class LoopService implements PluginService {
   readonly dependencies: readonly ServiceName[] = [SERVICE_NAMES.dispatch];
   readonly critical = true;
 
-  private loopManager!: LoopCoordinator;
-  private loopStore!: LoopStore;
+  private loopManager?: LoopCoordinator;
+  private loopStore?: LoopStore;
   private stateDegraded = false;
   private degradedDetail = "";
   private rawDirectory?: string;
   private sessionClient?: ISessionClient;
 
   async init(ctx: PluginContext): Promise<void> {
+    // Re-init starts a fresh state machine instead of inheriting a previous
+    // generation's degraded verdict.
+    this.stateDegraded = false;
+    this.degradedDetail = "";
     // Check if DispatchService is degraded. If so, skip init gracefully.
     const dispatchService = ctx.core.getService<DispatchService>(SERVICE_NAMES.dispatch);
     if (!dispatchService) {
@@ -80,14 +87,39 @@ export class LoopService implements PluginService {
     this.rawDirectory = ctx.rawDirectory;
     this.sessionClient = ctx.session as ISessionClient;
 
-    // Reuse existing if available (keyed by raw directory for cross-call consistency)
+    // Reuse existing if available (keyed by raw directory for cross-call consistency).
+    // The manager and store are a pair: a partial cache entry (one without the
+    // other) is stale and must be released before creating a fresh pair, never
+    // silently joined with a brand-new counterpart.
     const mapDir = ctx.rawDirectory;
     const existing = hookState.loopManagerMap.get(mapDir);
-    if (existing) {
+    const existingStore = hookState.loopStoreMap.get(mapDir);
+    if (existing && existingStore) {
       this.loopManager = existing;
-      this.loopStore = hookState.loopStoreMap.get(mapDir)!;
-      hookState.activeLoopManager = this.loopManager;
+      this.loopStore = existingStore;
+      hookState.activeLoopManager = existing;
       return;
+    }
+    if (existing || existingStore) {
+      log.warn("Discarding inconsistent loop cache entry", {
+        hasManager: existing !== undefined,
+        hasStore: existingStore !== undefined,
+      });
+      if (existing) {
+        try { existing.dispose(); } catch { /* best effort */ }
+        if (hookState.loopManagerMap.get(mapDir) === existing) {
+          hookState.loopManagerMap.delete(mapDir);
+        }
+      }
+      if (existingStore) {
+        try { existingStore.dispose(); } catch { /* best effort */ }
+        if (hookState.loopStoreMap.get(mapDir) === existingStore) {
+          hookState.loopStoreMap.delete(mapDir);
+        }
+      }
+      if (existing && hookState.activeLoopManager === existing) {
+        hookState.activeLoopManager = undefined;
+      }
     }
 
     const adapter = new DispatchAdapter(dispatchManager, ctx.session);
@@ -99,20 +131,23 @@ export class LoopService implements PluginService {
       },
     });
 
-    // Recovery: reconcile persisted loops with dispatch state
+    // Recovery: load and reconcile persisted loops with dispatch state. A
+    // failure here degrades the service without publishing the freshly created
+    // pair into the process-wide caches; the pair is released immediately so a
+    // later dispose/re-init starts clean.
     let loaded: Map<string, LoopState> | null = null;
     try {
       loaded = store.load();
     } catch (err) {
-      this.stateDegraded = true;
-      this.degradedDetail = "LoopStore.load() failed — starting with empty coordinator";
-      logEvent("loop-service.state-load-failed", {
-        error: err instanceof Error ? err.message : String(err),
-      });
+      const error = err instanceof Error ? err.message : String(err);
+      logEvent("loop-service.state-load-failed", { error });
+      this.releaseFailedInit(coordinator, store, `LoopStore.load() failed: ${error}`);
+      return;
     }
     if (loaded) {
+      let reconciled: Map<string, LoopState>;
       try {
-        const reconciled = await store.reconcile(loaded, async (taskId) => {
+        reconciled = await store.reconcile(loaded, async (taskId) => {
           try {
             const task = dispatchManager.getTask(taskId);
             if (task) return { status: task.status, exists: true };
@@ -121,17 +156,23 @@ export class LoopService implements PluginService {
           }
           return { status: "unknown", exists: false };
         });
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        logEvent("loop-service.state-reconcile-failed", { error });
+        this.releaseFailedInit(coordinator, store, `LoopStore.reconcile() failed: ${error}`);
+        return;
+      }
+      try {
         for (const [, state] of reconciled) {
           coordinator.restoreState(state);
         }
         // Re-subscribe terminated listeners for active loops after restart
         await coordinator.reSubscribeListeners();
       } catch (err) {
-        this.stateDegraded = true;
-        this.degradedDetail = "LoopStore.reconcile() failed — using empty coordinator";
-        logEvent("loop-service.state-reconcile-failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
+        const error = err instanceof Error ? err.message : String(err);
+        logEvent("loop-service.state-reconcile-failed", { error: `restore: ${error}` });
+        this.releaseFailedInit(coordinator, store, `Loop restoration failed: ${error}`);
+        return;
       }
     }
 
@@ -142,38 +183,64 @@ export class LoopService implements PluginService {
     hookState.activeLoopManager = coordinator;
   }
 
+  /** Release a pair created during a failed init and leave the service degraded. */
+  private releaseFailedInit(coordinator: LoopCoordinator, store: LoopStore, detail: string): void {
+    this.loopManager = undefined;
+    this.loopStore = undefined;
+    this.rawDirectory = undefined;
+    this.sessionClient = undefined;
+    this.stateDegraded = true;
+    this.degradedDetail = detail;
+    try { coordinator.dispose(); } catch { /* best effort */ }
+    try { store.dispose(); } catch { /* best effort */ }
+  }
+
   async dispose(): Promise<void> {
-    if (this.stateDegraded) return;
+    const manager = this.loopManager;
+    const store = this.loopStore;
     try {
-      if (this.loopStore) {
-        this.loopStore.saveSync(this.loopManager.getAllLoopStates());
+      if (manager && store) {
+        store.saveSync(manager.getAllLoopStates());
       }
     } catch {
       // Best-effort save during dispose
     }
     try {
-      this.loopManager?.dispose();
+      manager?.dispose();
     } catch {
       // Best-effort dispose
     }
     try {
-      this.loopStore?.dispose();
+      store?.dispose();
     } catch {
       // Best-effort dispose
     }
-    // Clean up hookState caches so next init() does not hit the stale fast-path
+    // Clean up hookState caches so next init() does not hit the stale fast-path.
+    // Runs even for a degraded service that published resources before failing,
+    // and never removes another core's entries for the same directory.
     if (this.rawDirectory) {
-      hookState.loopManagerMap.delete(this.rawDirectory);
-      hookState.loopStoreMap.delete(this.rawDirectory);
-      if (hookState.activeLoopManager === this.loopManager) {
+      if (manager && hookState.loopManagerMap.get(this.rawDirectory) === manager) {
+        hookState.loopManagerMap.delete(this.rawDirectory);
+      }
+      if (store && hookState.loopStoreMap.get(this.rawDirectory) === store) {
+        hookState.loopStoreMap.delete(this.rawDirectory);
+      }
+      if (manager && hookState.activeLoopManager === manager) {
         hookState.activeLoopManager = undefined;
       }
     }
+    this.loopManager = undefined;
+    this.loopStore = undefined;
+    this.rawDirectory = undefined;
+    this.sessionClient = undefined;
   }
 
   getLoopManager(): LoopCoordinator {
     if (this.stateDegraded) {
       throw new Error("LoopService is degraded — cannot access LoopCoordinator");
+    }
+    if (!this.loopManager) {
+      throw new Error("LoopService is not initialized — no LoopCoordinator");
     }
     return this.loopManager;
   }
@@ -181,6 +248,9 @@ export class LoopService implements PluginService {
   getLoopStore(): LoopStore {
     if (this.stateDegraded) {
       throw new Error("LoopService is degraded — cannot access LoopStore");
+    }
+    if (!this.loopStore) {
+      throw new Error("LoopService is not initialized — no LoopStore");
     }
     return this.loopStore;
   }
@@ -191,10 +261,9 @@ export class LoopService implements PluginService {
    * Returns real compatibility `loop_*` tools (CanonicalToolDefs) when the
    * service is healthy, or unavailable stub tools when degraded.
    *
-   * These tools are the restored Phase-C compatibility shims backed by the
-   * LoopCoordinator (see src/loop/loop-tools.ts). They are consumed on the
-   * opencode path via `loopToolsOverride` in buildCanonicalTools, which is
-   * how the six loop_* tools appear in ToolService.getTools() output.
+   * These compatibility shims are backed by the LoopCoordinator (see
+   * src/loop/loop-tools.ts) and remain available to hosts and tests; ToolService
+   * intentionally withholds loop_* from its model-facing tool surface.
    */
   getLoopTools(): Record<string, CanonicalToolDef> {
     if (this.stateDegraded) {

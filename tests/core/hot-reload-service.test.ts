@@ -1,21 +1,73 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { HotReloadService } from "../../src/core/services/hot-reload-service.ts";
-import { clearExtensionModuleCache } from "../../src/extensions/loader.ts";
 import { opencodeCapabilities, opencodeV2Capabilities } from "../../src/platform/capabilities.ts";
 import type { IAgentRegistrar } from "../../src/platform/ports/agent-registrar.ts";
 import { configureLogging } from "../../src/log/index.ts";
 import { createMemorySink } from "../../src/log/sinks/memory.ts";
 import { beginLogTest, endLogTest } from "../helpers/log.ts";
-import { HookService } from "../../src/core/services/hook-service.ts";
 import { EventBus } from "../../src/core/event-bus.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import type { PluginCoreLike } from "../../src/core/service.ts";
+import type { ResolvedRole } from "../../src/types.ts";
 import { makeSessionClient } from "./helpers.ts";
 import { hookState } from "../../src/hooks/state.ts";
 import { roleOpenRegistry } from "../../src/resolver/registry.ts";
-import { writeFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+
+const clearExtensionModuleCacheMock = vi.hoisted(() => vi.fn());
+vi.mock("../../src/extensions/loader.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/extensions/loader.ts")>();
+  return { ...actual, clearExtensionModuleCache: clearExtensionModuleCacheMock };
+});
+
+/**
+ * Controllable `node:fs.watch` so watcher registration and callback filtering
+ * are deterministic: tests drive synthetic filesystem events instead of racing
+ * real FSEvents delivery and platform timeout windows.
+ */
+const fakeFsWatch = vi.hoisted(() => {
+  type Listener = (eventType: string, filename: string | null) => void;
+  type Entry = {
+    path: string;
+    options: unknown;
+    closed: boolean;
+    errorHandlers: Array<(error: Error) => void>;
+    emit(eventType: string, filename: string | null): void;
+    on(event: string, handler: (error: Error) => void): Entry;
+    close(): void;
+  };
+  const created: Entry[] = [];
+  const failPaths = new Set<string>();
+  const watch = (path: string, options: unknown, listener: Listener): Entry => {
+    if (failPaths.has(path)) throw new Error(`Unable to watch ${path}`);
+    const entry: Entry = {
+      path,
+      options,
+      closed: false,
+      errorHandlers: [],
+      emit(eventType, filename) { listener(eventType, filename); },
+      on(event, handler) {
+        if (event === "error") entry.errorHandlers.push(handler);
+        return entry;
+      },
+      close() { entry.closed = true; },
+    };
+    created.push(entry);
+    return entry;
+  };
+  return { created, failPaths, watch };
+});
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, watch: fakeFsWatch.watch };
+});
+
+beforeEach(() => {
+  fakeFsWatch.created.length = 0;
+  fakeFsWatch.failPaths.clear();
+});
 
 // ── helpers ────────────────────────────────────────────────────────
 
@@ -73,14 +125,6 @@ function makeFakeRegistrar(): {
     },
     sync,
   };
-}
-
-async function waitForRestart(core: any, expectedCalls = 1, timeoutMs = 3000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (core.restartService.mock.calls.length >= expectedCalls) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
 }
 
 describe("HotReloadService", () => {
@@ -146,99 +190,189 @@ describe("HotReloadService", () => {
     await svc.dispose();
   });
 
-  it("calls restartService on file change after debounce", async () => {
+  it("re-init resets a previously disabled generation and closes old watchers", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const original = process.env.ROLEBOX_HOT_RELOAD;
+    process.env.ROLEBOX_HOT_RELOAD = "false";
+    const svc = new HotReloadService();
+    try {
+      await svc.init(makeCtx(tempDir));
+      expect(svc.health().detail).toContain("disabled");
+
+      delete process.env.ROLEBOX_HOT_RELOAD;
+      await svc.init(makeCtx(tempDir));
+      expect(svc.health()).toEqual({ status: "healthy" });
+      await vi.advanceTimersByTimeAsync(0);
+      const firstWatcher = fakeFsWatch.created.find((entry) => entry.path === tempDir);
+      expect(firstWatcher).toBeDefined();
+      expect((svc as any).watchers).toHaveLength(1);
+
+      await svc.init(makeCtx(tempDir));
+      expect(firstWatcher!.closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakeFsWatch.created.filter((entry) => entry.path === tempDir)).toHaveLength(2);
+      expect((svc as any).watchers).toHaveLength(1);
+    } finally {
+      if (original === undefined) delete process.env.ROLEBOX_HOT_RELOAD;
+      else process.env.ROLEBOX_HOT_RELOAD = original;
+      await svc.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-init cancels a pending watcher start timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const svc = new HotReloadService();
+    try {
+      await svc.init(makeCtx(tempDir));
+      await svc.init(makeCtx(tempDir));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakeFsWatch.created.filter((entry) => entry.path === tempDir)).toHaveLength(1);
+    } finally {
+      await svc.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports degraded health when a directory watcher cannot start", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const svc = new HotReloadService();
+    fakeFsWatch.failPaths.add(tempDir);
+    try {
+      await svc.init(makeCtx(tempDir));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(svc.health().status).toBe("degraded");
+      expect(svc.health().detail).toContain("watcher");
+
+      fakeFsWatch.failPaths.delete(tempDir);
+      await svc.init(makeCtx(tempDir));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(svc.health()).toEqual({ status: "healthy" });
+    } finally {
+      fakeFsWatch.failPaths.clear();
+      await svc.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("triggerReload forces a full reload and restarts dispatch-service", async () => {
     const svc = new HotReloadService();
     const core = makeMockCore();
     await svc.init(makeCtx(tempDir, core));
 
     const result = await svc.triggerReload();
 
-    // restartService should have been called with "dispatch-service"
+    expect(result).toEqual({
+      kind: "reloaded",
+      scope: "full",
+      discovered: 0,
+      resolved: 0,
+      skipped: 0,
+    });
     expect(core.restartService).toHaveBeenCalledTimes(1);
     expect(core.restartService).toHaveBeenCalledWith("dispatch-service");
 
     await svc.dispose();
   });
 
-  it("debounce prevents multiple reload calls for rapid changes", async () => {
-    const svc = new HotReloadService();
+  it("debounces rapid file changes into a single reload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let resolveRestart!: () => void;
+    const restarted = new Promise<void>((resolve) => { resolveRestart = resolve; });
     const core = makeMockCore();
-    await svc.init(makeCtx(tempDir, core));
+    const restartService = vi.fn(async () => { resolveRestart(); });
+    core.restartService = restartService;
+    const svc = new HotReloadService();
+    try {
+      await svc.init(makeCtx(tempDir, core));
+      await vi.advanceTimersByTimeAsync(0);
+      const onFileChange = (svc as any).onFileChange.bind(svc);
 
-    // scheduleReload is called internally by the file watcher callback.
-    // Repeated triggers within the debounce window coalesce to one reload.
-    // We test this by calling scheduleReload rapidly via triggerReload.
-    // However, triggerReload calls performReload directly (not scheduleReload),
-    // so for debounce testing we verify that the scheduleReload path coalesces.
-    // Since we cannot access private scheduleReload, we verify that triggerReload
-    // (which bypasses debounce) works and produces exactly one restartService call
-    // per invocation.
-    const result = await svc.triggerReload();
+      onFileChange(tempDir, "role/role.yaml");
+      onFileChange(tempDir, "role/role.yaml");
+      onFileChange(tempDir, "role/role.yaml");
 
-    // Should have been called exactly once
-    expect(core.restartService).toHaveBeenCalledTimes(1);
-
-    await svc.dispose();
+      expect(restartService).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(499);
+      expect(restartService).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await restarted;
+      expect(restartService).toHaveBeenCalledTimes(1);
+    } finally {
+      await svc.dispose();
+      vi.useRealTimers();
+    }
   });
 
-  it("ignores non-watched file extensions", async () => {
+  it("watches supported extensions and ignores non-watched files", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const svc = new HotReloadService();
     const core = makeMockCore();
-    await svc.init(makeCtx(tempDir, core));
+    try {
+      await svc.init(makeCtx(tempDir, core));
+      await vi.advanceTimersByTimeAsync(0);
+      expect((svc as any).watchers.length).toBeGreaterThan(0);
+      const watcher = fakeFsWatch.created.find((entry) => entry.path === tempDir);
+      expect(watcher).toBeDefined();
+      expect(watcher!.options).toEqual({ recursive: true });
 
-    // No trigger — restart should not fire
-    expect(core.restartService).not.toHaveBeenCalled();
+      watcher!.emit("change", "notes.txt");
+      expect((svc as any).pendingChanges).toEqual([]);
+      expect((svc as any).debounceTimer).toBeUndefined();
 
-    await svc.dispose();
+      mkdirSync(join(tempDir, "role"), { recursive: true });
+      writeFileSync(join(tempDir, "role", "role.yaml"), "name: Role\nprompt: Hello\n", "utf-8");
+      watcher!.emit("change", "role/role.yaml");
+      expect((svc as any).pendingChanges.some((c: { filename: string }) => c.filename.endsWith("role.yaml"))).toBe(true);
+      expect((svc as any).debounceTimer).toBeDefined();
+    } finally {
+      await svc.dispose();
+      vi.useRealTimers();
+    }
   });
 
-  it("calls clearExtensionModuleCache before restart", async () => {
+  it("clears the extension module cache before restarting dispatch-service", async () => {
     const svc = new HotReloadService();
     const core = makeMockCore();
     await svc.init(makeCtx(tempDir, core));
-
-    // Clear the cache to a known state
-    clearExtensionModuleCache();
+    clearExtensionModuleCacheMock.mockClear();
 
     await svc.triggerReload();
 
-    // restartService should have been called (which is the proxy for
-    // the reload happening — clearExtensionModuleCache is called before it)
-    expect(core.restartService).toHaveBeenCalledWith("dispatch-service");
+    const restart = core.restartService as ReturnType<typeof vi.fn>;
+    expect(clearExtensionModuleCacheMock).toHaveBeenCalledTimes(1);
+    expect(restart).toHaveBeenCalledWith("dispatch-service");
+    expect(clearExtensionModuleCacheMock.mock.invocationCallOrder[0])
+      .toBeLessThan(restart.mock.invocationCallOrder[0]);
 
     await svc.dispose();
   });
 
-  it("dispose clears watchers and timer", async () => {
-    const svc = new HotReloadService();
-    await svc.init(makeCtx(tempDir));
-
-    // Spy on the internal state by calling dispose
-    await svc.dispose();
-
-    // After dispose, health still works
-    expect(svc.health().status).toBe("healthy");
-
-    // triggerReload should be a no-op (watchers closed, but triggerReload
-    // calls performReload directly — so it should still work)
-    // Verify the watchers are closed by checking dispose is idempotent
-    await svc.dispose();
-  });
-
-  it("uses correct watch extensions", async () => {
+  it("dispose clears watchers and cancels a pending debounced reload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const svc = new HotReloadService();
     const core = makeMockCore();
-    await svc.init(makeCtx(tempDir, core));
+    try {
+      await svc.init(makeCtx(tempDir, core));
+      await vi.advanceTimersByTimeAsync(0);
+      expect((svc as any).watchers.length).toBeGreaterThan(0);
 
-    // triggerReload initiates performReload which has its own guard:
-    // if ctx.builtinDir is falsy, it returns early without calling restartService
-    // The test ctx sets builtinDir = tempDir, so it should proceed
-    await svc.triggerReload();
+      (svc as any).onFileChange(tempDir, "role/role.yaml");
+      expect((svc as any).debounceTimer).toBeDefined();
 
-    // Should have been called exactly once
-    expect(core.restartService).toHaveBeenCalledTimes(1);
+      await svc.dispose();
+      expect((svc as any).watchers).toEqual([]);
+      expect((svc as any).debounceTimer).toBeUndefined();
 
-    await svc.dispose();
+      (svc as any).onFileChange(tempDir, "role/role.yaml");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(core.restartService).not.toHaveBeenCalled();
+
+      await expect(svc.dispose()).resolves.toBeUndefined();
+      expect(svc.health().status).toBe("healthy");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // ── Subtask 6: Regression tests for 5 hot_reload defects ──────────
@@ -287,26 +421,39 @@ describe("HotReloadService", () => {
     await svc.dispose();
   });
 
-  it("configDir watcher triggers reload", async () => {
+  it("reloads after a change in configDir", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "hot-reload-config-"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let resolveRestart!: () => void;
+    const restarted = new Promise<void>((resolve) => { resolveRestart = resolve; });
+    const core = makeMockCore();
+    const restartService = vi.fn(async () => { resolveRestart(); });
+    core.restartService = restartService;
+    const svc = new HotReloadService();
     try {
-      const svc = new HotReloadService();
-      const core = makeMockCore();
       const ctx = makeCtx(tempDir, core);
       ctx.configDir = configDir;
       await svc.init(ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect((svc as any).watchers.length).toBeGreaterThan(0);
+      const configWatcher = fakeFsWatch.created.find((entry) => entry.path === configDir);
+      expect(configWatcher).toBeDefined();
 
-      await svc.triggerReload();
+      writeFileSync(join(configDir, "config-0.yaml"), "computerUse: true\n", "utf-8");
+      configWatcher!.emit("change", "config-0.yaml");
+      expect((svc as any).pendingChanges.some((c: { filename: string }) => c.filename.includes("config-0.yaml"))).toBe(true);
 
-      expect(core.restartService).toHaveBeenCalledWith("dispatch-service");
-
-      await svc.dispose();
+      await vi.advanceTimersByTimeAsync(500);
+      await restarted;
+      expect(restartService).toHaveBeenCalledWith("dispatch-service");
     } finally {
+      await svc.dispose();
+      vi.useRealTimers();
       rmSync(configDir, { recursive: true, force: true });
     }
   });
 
-  it("partial failure preserves previous state", async () => {
+  it("resolver context guard preserves previous state and skips restart", async () => {
     const svc = new HotReloadService();
     const core = makeMockCore();
     const ctx = makeCtx(tempDir, core);
@@ -363,74 +510,6 @@ describe("HotReloadService", () => {
     expect(core.restartService).toHaveBeenCalledTimes(1);
 
     await svc.dispose();
-  });
-
-  it("HookService init refreshes roleAutoActivateMap and roleLockedMap", async () => {
-    // Clear any residual state from previous tests
-    hookState.roleAutoActivateMap.clear();
-    hookState.roleLockedMap.clear();
-
-    const hookTempDir = mkdtempSync(join(tmpdir(), "hook-service-test-"));
-    try {
-      // Build comprehensive service mocks for HookService.init()
-      const mockDispatchService = { getDispatchManager: vi.fn(() => ({})) };
-      const mockLoopService = { getLoopManager: vi.fn(() => ({})) };
-      const mockRecoveryService = {
-        getRecoveryEngine: vi.fn(() => ({})),
-        getBuiltInHookRegistry: vi.fn(() => ({})),
-        getBuiltinConfig: vi.fn(() => ({})),
-      };
-      const mockExtensionService = { getExtensionRegistry: vi.fn(() => ({})) };
-      const mockNotificationService = { getNotificationManager: vi.fn(() => ({})) };
-      const mockToolService = { getTools: vi.fn(() => ({})), getGraphToolSet: vi.fn(() => undefined) };
-
-      const core = {
-        getService: vi.fn((name: string) => {
-          const map: Record<string, any> = {
-            "dispatch-service": mockDispatchService,
-            "loop-service": mockLoopService,
-            "recovery-service": mockRecoveryService,
-            "extension-service": mockExtensionService,
-            "notification-service": mockNotificationService,
-            "tool-service": mockToolService,
-          };
-          return map[name];
-        }),
-        getServices: vi.fn(() => new Map()),
-        restartService: vi.fn(() => Promise.resolve()),
-        isDegraded: vi.fn(() => false),
-      };
-
-      const ctx = makeCtx(hookTempDir, core);
-      ctx.resolvedRoles = [
-        { id: "role-auto", config: { auto_activate: ["session:start", "config:change"] }, locked: false },
-        { id: "role-locked", config: { auto_activate: [] }, locked: true },
-        { id: "role-plain", config: {} },
-      ] as any;
-
-      const svc = new HookService();
-      await svc.init(ctx as any);
-      expect(svc.health().status).toBe("healthy");
-
-      // role-auto has auto_activate
-      expect(hookState.roleAutoActivateMap.has("role-auto")).toBe(true);
-      expect(hookState.roleAutoActivateMap.get("role-auto")).toEqual(["session:start", "config:change"]);
-      // role-auto has locked:false
-      expect(hookState.roleLockedMap.has("role-auto")).toBe(true);
-      expect(hookState.roleLockedMap.get("role-auto")).toBe(false);
-
-      // role-locked has locked:true but no auto_activate
-      expect(hookState.roleLockedMap.get("role-locked")).toBe(true);
-      expect(hookState.roleAutoActivateMap.has("role-locked")).toBe(false);
-
-      // role-plain has neither — should not appear in either map
-      expect(hookState.roleAutoActivateMap.has("role-plain")).toBe(false);
-      expect(hookState.roleLockedMap.has("role-plain")).toBe(false);
-
-      await svc.dispose();
-    } finally {
-      rmSync(hookTempDir, { recursive: true, force: true });
-    }
   });
 
   // ── PL-03: the host owns agent registration ───────────────────────
@@ -554,7 +633,6 @@ describe("HotReloadService — transactional reload and watcher recovery", () =>
     expect(result.kind).toBe("failed");
     expect(result.kind === "failed" ? result.reason : "").toContain("restart boom");
     expect(ctx.resolvedRoles.map((r) => r.id)).toEqual(["old-role"]);
-    expect(ctx.resolvedRoles[0]).toBe(ctx.resolvedRoles[0]);
     expect(ctx.roleFunctionsMap.has("old-role")).toBe(true);
     expect(ctx.roleFunctionsMap.has("new-role")).toBe(false);
     expect(roleOpenRegistry.has("old-role")).toBe(true);
@@ -597,20 +675,175 @@ describe("HotReloadService — transactional reload and watcher recovery", () =>
     await svc.dispose();
   });
 
-  it("reactivates scheduled reloads after the settle window", async () => {
+  it("schedules a debounced follow-up reload for a file change after a reload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const core = makeMockCore();
     const ctx = makeCtx(dir, core);
     const svc = new HotReloadService();
-    await svc.init(ctx);
+    let resolveSecond!: () => void;
+    const secondReload = new Promise<void>((resolve) => { resolveSecond = resolve; });
     try {
-      await svc.triggerReload();
+      await svc.init(ctx);
+      expect(await svc.triggerReload()).toMatchObject({ kind: "reloaded", scope: "full" });
       expect(core.restartService).toHaveBeenCalledTimes(1);
-      await new Promise((resolve) => setTimeout(resolve, 250));
+
+      const secondRestart = vi.fn(async () => { resolveSecond(); });
+      core.restartService = secondRestart;
       (svc as any).onFileChange(dir, "role/role.yaml");
-      await waitForRestart(core, 2, 2500);
+      expect(secondRestart).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(500);
+      await secondReload;
+      expect(secondRestart).toHaveBeenCalledTimes(1);
+    } finally {
+      await svc.dispose();
+      vi.useRealTimers();
+    }
+  });
+});
+
+
+describe("HotReloadService fast reload references and deferred changes (P2-12/P2-13)", () => {
+  let dir: string;
+  let globalSkillsDir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "hot-reload-p2-"));
+    globalSkillsDir = join(dir, "global-skills");
+    roleOpenRegistry.clear();
+    hookState.roleAutoActivateMap.clear();
+    hookState.roleLockedMap.clear();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    roleOpenRegistry.clear();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeSkillFixture(): void {
+    const skillDir = join(dir, "consumer", "skills", "demo");
+    mkdirSync(join(skillDir, "references"), { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\nUse this skill.\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(skillDir, "references", "skill-ref.md"),
+      "---\ndescription: Skill Reference Desc\n---\nSkill reference body.\n",
+      "utf-8",
+    );
+    mkdirSync(join(dir, "consumer", "references"), { recursive: true });
+    writeFileSync(
+      join(dir, "consumer", "references", "role-ref.md"),
+      "---\ndescription: Role Reference Desc\n---\nRole reference body.\n",
+      "utf-8",
+    );
+  }
+
+  function makeRole(): ResolvedRole {
+    return {
+      id: "consumer",
+      config: { name: "Consumer", description: "Consumer role", prompt: "Prompt", skills: ["demo"] },
+      prompt: "old prompt",
+      skills: [],
+      functions: [],
+      references: [{
+        name: "stale",
+        filePath: "/stale.md",
+        description: "stale",
+        scope: "role",
+        relativePath: "references/stale.md",
+      }],
+      subagents: [],
+    } as unknown as ResolvedRole;
+  }
+
+  function makeReloadCtx(role: ResolvedRole, core: PluginCoreLike): PluginContext {
+    const ctx = makeCtx(dir, core);
+    ctx.globalSkillsDir = globalSkillsDir;
+    ctx.resolvedRoles = [role];
+    return ctx;
+  }
+
+  it("fast reload re-aggregates role and skill references", async () => {
+    writeSkillFixture();
+    const core = makeMockCore();
+    const role = makeRole();
+    const ctx = makeReloadCtx(role, core);
+    const svc = new HotReloadService();
+    await svc.init(ctx);
+
+    const result = await (svc as any).performFastReload("consumer");
+    expect(result).toMatchObject({ kind: "reloaded", scope: "fast", roleId: "consumer", skills: 1 });
+
+    expect(role.skills.map((s) => s.name)).toEqual(["demo"]);
+    expect(role.references.map((r) => r.name).sort()).toEqual(["role-ref", "skill-ref"]);
+    expect(role.references.some((r) => r.name === "stale")).toBe(false);
+    expect(role.references.find((r) => r.name === "skill-ref")?.description).toBe("Skill Reference Desc");
+    expect(role.prompt).toContain("Skill Reference Desc");
+    await svc.dispose();
+  });
+
+  it("fast reload restores disk preview when sync fails before full fallback", async () => {
+    writeSkillFixture();
+    const core = makeMockCore();
+    const role = makeRole();
+    const ctx = makeReloadCtx(role, core);
+    const { registrar, sync } = makeFakeRegistrar();
+    sync.mockRejectedValueOnce(new Error("agent sync boom"));
+    ctx.agentRegistrar = registrar;
+    const svc = new HotReloadService();
+    await svc.init(ctx);
+    const fullFallback = vi.spyOn(svc as any, "performFullReload").mockResolvedValue({
+      kind: "failed",
+      reason: "full fallback failed",
+    });
+
+    const result = await (svc as any).performFastReload("consumer");
+
+    expect(result).toEqual({ kind: "failed", reason: "full fallback failed" });
+    expect(fullFallback).toHaveBeenCalledTimes(1);
+    expect(sync).toHaveBeenCalledTimes(2);
+    // The preview had materialized the skill symlink; the rollback removed it.
+    expect(existsSync(join(globalSkillsDir, "rolebox--demo"))).toBe(false);
+    expect(role.skills).toEqual([]);
+    expect(role.references.map((r) => r.name)).toEqual(["stale"]);
+    await svc.dispose();
+  });
+
+  it("keeps changes arriving during a reload and schedules a follow-up reload", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const core = makeMockCore();
+    const ctx = makeReloadCtx(makeRole(), core);
+    ctx.resolvedRoles = [];
+    const svc = new HotReloadService();
+    let injected = false;
+    let resolveSecond!: () => void;
+    const secondReload = new Promise<void>((resolve) => { resolveSecond = resolve; });
+    (core.restartService as any) = vi.fn(async () => {
+      if (!injected) {
+        injected = true;
+        (svc as any).onFileChange(dir, "another/role.yaml");
+      } else {
+        resolveSecond();
+      }
+    });
+    try {
+      await svc.init(ctx);
+      const first = await svc.triggerReload();
+      expect(first).toMatchObject({ kind: "reloaded", scope: "full" });
+      expect(core.restartService).toHaveBeenCalledTimes(1);
+      expect((svc as any).debounceTimer).toBeDefined();
+
+      // The change arriving mid-reload survives and fires after the debounce.
+      await vi.advanceTimersByTimeAsync(499);
+      expect(core.restartService).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await secondReload;
       expect(core.restartService).toHaveBeenCalledTimes(2);
     } finally {
       await svc.dispose();
+      vi.useRealTimers();
     }
   });
 });

@@ -25,7 +25,14 @@ export class ReloadableModuleCache<T extends object> {
       try {
         return (await import(url.href)) as T;
       } catch (err) {
-        onError(err);
+        // The callback is observational: a throwing onError must not turn the
+        // documented `T | null` contract into a rejected, permanently cached
+        // promise.
+        try {
+          onError(err);
+        } catch {
+          // Ignore reporter failure and keep the load contract.
+        }
         return null;
       }
     })();

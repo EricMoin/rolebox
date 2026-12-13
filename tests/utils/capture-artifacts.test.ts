@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, linkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, linkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   CAPTURE_ATTACHMENT_LIMIT_BYTES,
@@ -48,6 +48,20 @@ describe("shared capture artifacts", () => {
     }
   });
 
+  it.skipIf(!POSIX)("surfaces POSIX chmod failures instead of silently keeping wide permissions", () => {
+    const root = mkdtempSync(join(tmpdir(), "rolebox-artifact-chmod-"));
+    try {
+      const directory = join(root, "vanishing");
+      expect(() => ensurePrivateDirectory(directory, {
+        validate: () => {
+          if (existsSync(directory)) rmSync(directory, { recursive: true, force: true });
+        },
+      })).toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(!POSIX)("writes owner-only regular files and truncates previous bytes", () => {
     const root = mkdtempSync(join(tmpdir(), "rolebox-artifact-file-"));
     try {
@@ -80,17 +94,38 @@ describe("shared capture artifacts", () => {
     }
   });
 
-  it("validates paths at every file-write boundary", () => {
+  it("validates at write boundaries and blocks filesystem changes when validation rejects", () => {
     const root = mkdtempSync(join(tmpdir(), "rolebox-artifact-validate-"));
     try {
-      const validations: string[] = [];
-      const path = join(root, "capture.png");
+      const path = join(root, "nested", "capture.png");
+      const observed: Array<{ dirExists: boolean; fileExists: boolean }> = [];
       writePrivateFile(path, new Uint8Array([1]), {
         createParent: true,
-        validate: () => { validations.push("validate"); },
+        validate: () => {
+          observed.push({ dirExists: existsSync(dirname(path)), fileExists: existsSync(path) });
+        },
       });
-      expect(validations.length).toBeGreaterThanOrEqual(3);
+      expect(observed[0]).toEqual({ dirExists: false, fileExists: false });
+      expect(observed.some(({ dirExists, fileExists }) => dirExists && !fileExists)).toBe(true);
       expect(readFileSync(path)[0]).toBe(1);
+
+      const blockedDir = join(root, "blocked");
+      expect(() => writePrivateFile(join(blockedDir, "capture.png"), new Uint8Array([2]), {
+        createParent: true,
+        validate: () => { throw new Error("rejected before create"); },
+      })).toThrow("rejected before create");
+      expect(existsSync(blockedDir)).toBe(false);
+
+      const afterMkdir = join(root, "after-mkdir");
+      const afterMkdirFile = join(afterMkdir, "capture.png");
+      expect(() => writePrivateFile(afterMkdirFile, new Uint8Array([3]), {
+        createParent: true,
+        validate: () => {
+          if (existsSync(afterMkdir)) throw new Error("rejected after mkdir");
+        },
+      })).toThrow("rejected after mkdir");
+      expect(existsSync(afterMkdir)).toBe(true);
+      expect(existsSync(afterMkdirFile)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

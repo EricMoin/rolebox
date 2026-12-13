@@ -11,9 +11,7 @@ import type { CopilotConfig } from "./copilot/types.ts";
 import type { ExtensionConfig } from "./extensions/types.ts";
 import type {
   GraphRoleConfig,
-  Condition,
-  ObserveSpec,
-  TransitionSpec,
+  FunctionSpecFields,
 } from "./types.graph.ts";
 import type { DispatchRoleConfig } from "./types.dispatch.ts";
 
@@ -177,7 +175,7 @@ export interface ResolvedSkill {
  * A resolved function reference after locating the corresponding function file
  * in either the role's local functions directory or a global functions directory.
  */
-export interface ResolvedFunction {
+export interface ResolvedFunction extends FunctionSpecFields {
   /** Function name */
   name: string;
   /** Human-readable description */
@@ -188,21 +186,6 @@ export interface ResolvedFunction {
   filePath: string;
   /** Source indicating where the function was found */
   source: FunctionSource;
-  /** Parameter declarations from frontmatter (name → default value) */
-  params?: Record<string, string>;
-  phase?: string;
-  priority?: number;
-  requires?: string[];
-  produces?: string;
-  consumes?: string;
-  gate?: Condition;
-  continue_until?: Condition;
-  requires_evidence?: string[];
-  observe?: ObserveSpec[];
-  transitions?: TransitionSpec[];
-  state_schema_version?: number;
-  continue_max?: number;
-  handlers?: string;
 }
 
 /**

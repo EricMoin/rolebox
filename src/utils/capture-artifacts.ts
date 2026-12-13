@@ -1,15 +1,16 @@
 /**
- * Shared capture-artifact infrastructure for screenshot families.
+ * Shared capture-artifact primitives for screenshot families (browse and
+ * computer-use): attachment limit constants, canonical `data:` attachments,
+ * UTC stamps/sequences and owner-only file helpers.
  *
- * Both computer-use and browse write private screenshot files, return a
- * canonical `data:` attachment, format UTC sequence stamps and enforce the same
- * 32 MiB attachment limit. Keeping that security-sensitive plumbing here makes
- * the two families impossible to drift apart.
+ * Callers enforce the attachment size limit before building an attachment; this
+ * module exports the shared limit constants so both families use the same 32
+ * MiB value, and owns the private-directory/private-file write helpers.
  */
 
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, ftruncateSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { ToolAttachment } from "../platform/types.ts";
+import type { ToolAttachment } from "./tool-types.ts";
 
 export const CAPTURE_DIRECTORY_MODE = 0o700;
 export const CAPTURE_FILE_MODE = 0o600;
@@ -54,8 +55,12 @@ export function ensurePrivateDirectory(directory: string, options: PrivateDirect
   if (options.tightenExisting === false) return;
   try {
     chmodSync(directory, CAPTURE_DIRECTORY_MODE);
-  } catch {
-    // Windows has no POSIX mode bits; the inherited ACL still applies.
+  } catch (error) {
+    // Windows has no POSIX mode bits; the inherited ACL still applies. On
+    // POSIX a chmod failure would leave the capture directory non-private, so
+    // surface it instead of silently keeping wide permissions.
+    if (process.platform === "win32") return;
+    throw error;
   }
 }
 

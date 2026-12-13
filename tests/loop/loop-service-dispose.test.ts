@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoopService } from "../../src/core/services/loop-service.ts";
 import { LoopStore } from "../../src/loop/loop-store.ts";
+import { LoopCoordinator } from "../../src/loop/coordinator.ts";
 import { hookState } from "../../src/hooks/state.ts";
 
 /**
@@ -161,4 +162,63 @@ describe("LoopService dispose → init recovery", () => {
     expect(loaded!.has("dispose-origin")).toBe(true);
   });
 
+  // ── P2-15: degraded state/recovery failures must not publish resources ──
+
+  it("load failure degrades without publishing coordinator/store to hookState", async () => {
+    vi.spyOn(LoopStore.prototype, "load").mockImplementation(() => {
+      throw new Error("load boom");
+    });
+    const ctx = createMockContext(tmpDir);
+    await svc.init(ctx);
+
+    expect(svc.isDegraded()).toBe(true);
+    expect(svc.getDegradedDetail()).toContain("load");
+    expect(hookState.loopManagerMap.has(tmpDir)).toBe(false);
+    expect(hookState.loopStoreMap.has(tmpDir)).toBe(false);
+    expect(hookState.activeLoopManager).toBeUndefined();
+
+    await svc.dispose();
+    expect(hookState.loopManagerMap.has(tmpDir)).toBe(false);
+  });
+
+  it("reconcile failure releases the pair and reports the reconcile error", async () => {
+    vi.spyOn(LoopStore.prototype, "load").mockReturnValue(new Map([["loop-1", {} as any]]));
+    vi.spyOn(LoopStore.prototype, "reconcile").mockRejectedValue(new Error("reconcile boom"));
+    const ctx = createMockContext(tmpDir);
+    await svc.init(ctx);
+
+    expect(svc.isDegraded()).toBe(true);
+    expect(svc.getDegradedDetail()).toContain("reconcile");
+    expect(hookState.loopManagerMap.has(tmpDir)).toBe(false);
+    expect(hookState.loopStoreMap.has(tmpDir)).toBe(false);
+    expect(hookState.activeLoopManager).toBeUndefined();
+  });
+
+  it("restore failure is reported distinctly and releases the pair", async () => {
+    vi.spyOn(LoopStore.prototype, "load").mockReturnValue(new Map([["loop-1", {} as any]]));
+    vi.spyOn(LoopStore.prototype, "reconcile").mockImplementation(async (loaded) => loaded);
+    vi.spyOn(LoopCoordinator.prototype, "restoreState").mockImplementation(() => {
+      throw new Error("restore boom");
+    });
+    const ctx = createMockContext(tmpDir);
+    await svc.init(ctx);
+
+    expect(svc.isDegraded()).toBe(true);
+    expect(svc.getDegradedDetail()).toContain("restoration");
+    expect(hookState.loopManagerMap.has(tmpDir)).toBe(false);
+    expect(hookState.loopStoreMap.has(tmpDir)).toBe(false);
+  });
+
+  it("releases an inconsistent partial cache entry before creating a fresh pair", async () => {
+    const orphanManager = { dispose: vi.fn() };
+    hookState.loopManagerMap.set(tmpDir, orphanManager as any);
+    const ctx = createMockContext(tmpDir);
+    await svc.init(ctx);
+
+    expect(orphanManager.dispose).toHaveBeenCalledTimes(1);
+    expect(hookState.loopManagerMap.get(tmpDir)).not.toBe(orphanManager);
+    expect(hookState.loopStoreMap.has(tmpDir)).toBe(true);
+    expect(svc.health().status).toBe("healthy");
+    await svc.dispose();
+  });
 });

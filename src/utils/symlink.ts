@@ -1,13 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createSubLogger, formatError } from "../logger.ts";
-import { getPlatform } from "../cli/paths.ts";
+import { currentPlatform } from "./platform-detect.ts";
 
 const log = createSubLogger("symlink");
 
 /** Resolve the platform through the shared seam (testable via setPlatformForTest). */
 function isWindows(): boolean {
-  return getPlatform() === "win32";
+  return currentPlatform() === "win32";
 }
 
 /**

@@ -12,19 +12,24 @@
  * malformed config file, returns `{ ok: false, error }` instead of silently
  * falling back to `"foreground"` and moving the host mouse.
  *
- * File parses are cached by `(path, mtimeMs, size)` so repeated input gestures
- * do not re-parse JSON/YAML on every call.
+ * File parsing and the `(path, mtimeMs, size)` document cache live in the
+ * shared config-file layer; this module keeps its own precedence, fail-closed
+ * error formatting and cache instance.
  */
 
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { load as parseYaml } from "js-yaml";
 import { roleboxConfigPath } from "../platform/paths.ts";
+import {
+  configErrorCode,
+  createConfigDocumentCache,
+  isConfigRecord,
+  projectConfigPath,
+  readCachedConfigFile,
+  type ConfigFormat,
+} from "../loader/config-file.ts";
 import type { ComputerDeliveryMode } from "../platform/system/types.ts";
 
 export const COMPUTER_DELIVERY_CONFIG_KEY = "computerDelivery";
 export const COMPUTER_DELIVERY_ENV_KEY = "ROLEBOX_COMPUTER_DELIVERY";
-const PROJECT_CONFIG_RELATIVE_PATH = join(".rolebox", "config.json");
 
 export type ComputerDeliverySource = "override" | "env" | "project" | "global" | "default";
 
@@ -45,13 +50,7 @@ type FileReadResult =
   | { readonly kind: "value"; readonly mode: ComputerDeliveryMode }
   | { readonly kind: "invalid"; readonly error: string };
 
-interface CachedConfigEntry {
-  readonly mtimeMs: number;
-  readonly size: number;
-  readonly result: FileReadResult;
-}
-
-const configCache = new Map<string, CachedConfigEntry>();
+const configCache = createConfigDocumentCache();
 
 /** Clear the mtime-indexed config cache (primarily for tests). */
 export function clearComputerDeliveryCache(): void {
@@ -67,62 +66,47 @@ export function parseComputerDeliveryMode(value: unknown): ComputerDeliveryMode 
 
 function readConfigDelivery(
   path: string,
-  parse: (source: string) => unknown,
+  format: ConfigFormat,
   allowInaccessibleDefault: boolean,
 ): FileReadResult {
-  let stat;
-  try {
-    stat = statSync(path);
-  } catch (error) {
-    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      configCache.delete(path);
-      return { kind: "absent" };
-    }
-    if (allowInaccessibleDefault && (code === "EPERM" || code === "EACCES")) {
-      configCache.delete(path);
-      return { kind: "absent" };
-    }
-    return { kind: "invalid", error: `could not read ${COMPUTER_DELIVERY_CONFIG_KEY} from ${path}: ${code || "stat failed"}` };
-  }
+  const read = readCachedConfigFile(path, format, configCache, { allowInaccessibleDefault });
 
-  const cached = configCache.get(path);
-  if (cached !== undefined && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
+  if (read.kind === "absent") return { kind: "absent" };
+  if (read.kind === "stat-error") {
+    const code = configErrorCode(read.error);
+    return {
+      kind: "invalid",
+      error: `could not read ${COMPUTER_DELIVERY_CONFIG_KEY} from ${path}: ${code || "stat failed"}`,
+    };
   }
-
-  let result: FileReadResult;
-  try {
-    const parsed = parse(readFileSync(path, "utf-8"));
-    if (parsed === undefined || parsed === null) {
-      result = { kind: "absent" };
-    } else if (typeof parsed !== "object" || Array.isArray(parsed)) {
-      result = {
-        kind: "invalid",
-        error: `${path} is not a valid config object; refusing to default ${COMPUTER_DELIVERY_CONFIG_KEY} to foreground.`,
-      };
-    } else if (!Object.hasOwn(parsed, COMPUTER_DELIVERY_CONFIG_KEY)) {
-      result = { kind: "absent" };
-    } else {
-      const raw = (parsed as Record<string, unknown>)[COMPUTER_DELIVERY_CONFIG_KEY];
-      const mode = parseComputerDeliveryMode(raw);
-      result = mode !== undefined
-        ? { kind: "value", mode }
-        : {
-            kind: "invalid",
-            error: `invalid ${COMPUTER_DELIVERY_CONFIG_KEY} value ${JSON.stringify(raw)} in ${path}; expected "foreground", "background", or "auto" (refusing to silently default to foreground).`,
-          };
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    result = {
+  if (read.kind === "invalid") {
+    const detail = read.error instanceof Error ? read.error.message : String(read.error);
+    return {
       kind: "invalid",
       error: `could not parse ${path} while checking ${COMPUTER_DELIVERY_CONFIG_KEY} (${detail}); refusing to silently default to foreground.`,
     };
   }
 
-  configCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, result });
-  return result;
+  const parsed = read.value;
+  if (parsed === undefined || parsed === null) {
+    return { kind: "absent" };
+  }
+  if (!isConfigRecord(parsed)) {
+    return {
+      kind: "invalid",
+      error: `${path} is not a valid config object; refusing to default ${COMPUTER_DELIVERY_CONFIG_KEY} to foreground.`,
+    };
+  }
+  if (!Object.hasOwn(parsed, COMPUTER_DELIVERY_CONFIG_KEY)) {
+    return { kind: "absent" };
+  }
+  const raw = parsed[COMPUTER_DELIVERY_CONFIG_KEY];
+  const mode = parseComputerDeliveryMode(raw);
+  if (mode !== undefined) return { kind: "value", mode };
+  return {
+    kind: "invalid",
+    error: `invalid ${COMPUTER_DELIVERY_CONFIG_KEY} value ${JSON.stringify(raw)} in ${path}; expected "foreground", "background", or "auto" (refusing to silently default to foreground).`,
+  };
 }
 
 export function resolveComputerDelivery(sources: ComputerDeliverySources = {}): ComputerDeliveryResolution {
@@ -144,13 +128,17 @@ export function resolveComputerDelivery(sources: ComputerDeliverySources = {}): 
   }
 
   const workspaceDir = sources.workspaceDir ?? process.cwd();
-  const projectConfigPath = sources.projectConfigPath ?? join(workspaceDir, PROJECT_CONFIG_RELATIVE_PATH);
-  const project = readConfigDelivery(projectConfigPath, JSON.parse, false);
+  const projectConfigFile = sources.projectConfigPath ?? projectConfigPath(workspaceDir);
+  const project = readConfigDelivery(projectConfigFile, "json", false);
   if (project.kind === "invalid") return { ok: false, error: project.error };
   if (project.kind === "value") return { ok: true, mode: project.mode, source: "project" };
 
-  const globalConfigPath = sources.globalConfigPath ?? roleboxConfigPath();
-  const global = readConfigDelivery(globalConfigPath, parseYaml, sources.globalConfigPath === undefined);
+  const globalConfigFile = sources.globalConfigPath ?? roleboxConfigPath();
+  const global = readConfigDelivery(
+    globalConfigFile,
+    "yaml",
+    sources.globalConfigPath === undefined,
+  );
   if (global.kind === "invalid") return { ok: false, error: global.error };
   if (global.kind === "value") return { ok: true, mode: global.mode, source: "global" };
 

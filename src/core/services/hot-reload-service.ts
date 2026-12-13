@@ -6,20 +6,19 @@ import { clearExtensionModuleCache } from "../../extensions/loader.ts";
 import { clearHookModuleCache } from "../../hooks/custom/loader.ts";
 import { clearHandlersCache } from "../../function/handlers-loader.ts";
 import { realpathSync, watch, type FSWatcher } from "node:fs";
-import { join, dirname, basename } from "node:path";
-import { createHash } from "node:crypto";
-import { readTextFile } from "../../utils/fs.ts";
+import { join } from "node:path";
 import { discoverRoles } from "../../loader/role-loader.ts";
 import { resolveAllRoles, resolvePublicAgents, type ResolveContext } from "../../resolver/orchestrator.ts";
 import { collectOpenRoles } from "../../resolver/open-roles.ts";
 import { roleOpenRegistry } from "../../resolver/registry.ts";
 import { initModelResolver, restoreModelResolverSnapshot, snapshotModelResolver } from "../../resolver/model-resolver.ts";
 import { resolveSkills } from "../../resolver/skill-resolver.ts";
+import { resolveAllReferences } from "../../resolver/reference-resolver.ts";
 import { buildAgentPrompt } from "../../prompt/builder.ts";
 import { syncAllAgents } from "../../sync/agent-files.ts";
 import { syncSkillSymlinks } from "../../sync/skill-symlinks.ts";
-import type { ResolvedFunction, ResolvedRole, RoleConfig } from "../../types.ts";
-import { ROLE_YAML } from "../../constants.ts";
+import type { ResolvedFunction, ResolvedRole } from "../../types.ts";
+import { ROLE_YAML, ROLEBOX_SKILL_PREFIX, ReferenceScope } from "../../constants.ts";
 import { invalidateAssetIndex } from "../../asset/asset-search.ts";
 import { toPosixPath } from "../../utils/paths.ts";
 
@@ -73,16 +72,23 @@ export class HotReloadService implements PluginService {
   private reloadSuppressUntil: number = 0;
   private initTimer: ReturnType<typeof setTimeout> | undefined;
   private isReloading = false;
+  private disposed = false;
+  /** Directories that could not be watched in this generation. */
+  private watcherFailures = 0;
 
   /** Tracks the list of file changes since last reload for incremental path selection. */
   private pendingChanges: Array<{ watchedDir: string; filename: string }> = [];
-  /** Cache of role.yaml content hashes for detecting which roles actually changed. */
-  private roleHashCache = new Map<string, string>();
   /** Latches the "declared file sync but injected no registrar" warning to one line. */
   private agentSyncWarned = false;
 
   async init(ctx: PluginContext): Promise<void> {
+    // Start a fresh generation: close any previous watchers, cancel pending
+    // timers/changes and clear the previous disabled/watcher-health verdict.
+    this.stopWatching();
     this.ctx = ctx;
+    this.disposed = false;
+    this.disabled = false;
+    this.reloadSuppressUntil = 0;
 
     // Check env var: ROLEBOX_HOT_RELOAD=false disables hot reload
     if (process.env.ROLEBOX_HOT_RELOAD === "false" || process.env.ROLEBOX_HOT_RELOAD === "0") {
@@ -134,7 +140,7 @@ export class HotReloadService implements PluginService {
       try {
         // Windows notifications resolve 8.3 aliases, so the watcher must use their canonical path.
         const watchDirectory = process.platform === "win32" ? realpathSync.native(dir) : dir;
-        const watcher = watch(watchDirectory, { recursive: true }, (eventType, filename) => {
+        const watcher = watch(watchDirectory, { recursive: true }, (_eventType, filename) => {
           if (!filename) return;
           const ext = filename.slice(filename.lastIndexOf("."));
           if (!WATCH_EXTENSIONS.has(ext)) return;
@@ -149,6 +155,7 @@ export class HotReloadService implements PluginService {
         this.watchers.push(watcher);
         log.debug("Watching directory for hot reload", { dir });
       } catch (err) {
+        this.watcherFailures++;
         log.warn("Failed to watch directory", {
           dir,
           error: err instanceof Error ? err.message : String(err),
@@ -162,18 +169,24 @@ export class HotReloadService implements PluginService {
 
   }
   private scheduleReload(): void {
-    if (this.disabled || this.isReloading) return;
-    if (Date.now() < this.reloadSuppressUntil) return;
+    if (this.disabled || this.disposed || this.isReloading) return;
+    const now = Date.now();
+    const suppressRemaining = Math.max(0, this.reloadSuppressUntil - now);
 
-    // Debounce: reset timer on each change
+    // Debounce: reset timer on each change. Events arriving during the settle
+    // window are delayed past it instead of being dropped.
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      if (this.isReloading || Date.now() < this.reloadSuppressUntil) return;
+      if (this.disabled || this.disposed || this.isReloading) return;
+      if (Date.now() < this.reloadSuppressUntil) {
+        this.scheduleReload();
+        return;
+      }
       void this.performReload();
-    }, DEBOUNCE_MS);
+    }, Math.max(DEBOUNCE_MS, suppressRemaining + 1));
   }
 
   /**
@@ -201,14 +214,21 @@ export class HotReloadService implements PluginService {
       return { kind: "busy" };
     }
     this.isReloading = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
 
-    // Suppress watcher-triggered reloads during our own symlink writes
-    this.reloadSuppressUntil = Number.MAX_SAFE_INTEGER;
+    // Consume only the changes accumulated before this reload. Edits arriving
+    // while the reload runs stay in pendingChanges and trigger one follow-up.
+    const changes = this.pendingChanges;
+    this.pendingChanges = [];
+    this.reloadSuppressUntil = 0;
 
     try {
       // Classify accumulated changes to select the appropriate reload path
-      const classification = this.classifyChanges();
-      log.info("Hot reload triggered", { changes: this.pendingChanges.length, path: classification.type, roleIds: classification.roleIds });
+      const classification = this.classifyChanges(changes);
+      log.info("Hot reload triggered", { changes: changes.length, path: classification.type, roleIds: classification.roleIds });
 
       if (classification.type === "fast" && classification.roleIds.length === 1) {
         return await this.performFastReload(classification.roleIds[0]);
@@ -221,11 +241,13 @@ export class HotReloadService implements PluginService {
       log.error("Hot reload failed", { error: errorMsg });
       return { kind: "failed", reason: errorMsg };
     } finally {
-      this.pendingChanges = [];
       this.isReloading = false;
-      // Absorb only the late file events caused by our own writes; the
-      // watcher must become active again after this bounded settle window.
+      // Absorb late self-generated watcher events; genuine events recorded
+      // during the reload are scheduled after this window.
       this.reloadSuppressUntil = Date.now() + SETTLE_MS;
+      if (!this.disposed && this.pendingChanges.length > 0) {
+        this.scheduleReload();
+      }
     }
   }
 
@@ -268,12 +290,23 @@ export class HotReloadService implements PluginService {
       ...(existingRole.config.skills ?? []),
       ...(existingRole.config.opencode_skills ?? []),
     ];
+    let diskSyncAttempted = false;
 
     try {
       // 1. Re-resolve skills for this role
       const newSkills = await resolveSkills(allSkillNames, roleDir, this.ctx.globalSkillsDir!);
+      // Skills may add/remove/change reference files; re-aggregate the role's
+      // own references together with every skill's references so fast reload
+      // does not leave role.references and the prompt stale.
+      const ownRoleReferences = await resolveAllReferences(
+        roleDir,
+        ReferenceScope.Role,
+        existingRole.config.references,
+      );
+      const newSkillReferences = newSkills.flatMap((skill) => skill.references);
+      const newReferences = [...ownRoleReferences, ...newSkillReferences];
 
-      // 2. Rebuild agent prompt with new skills
+      // 2. Rebuild agent prompt with new skills and references
       const subagentMetadata = existingRole.subagents.map((sa) => ({
         id: sa.id,
         name: sa.config.name,
@@ -286,7 +319,7 @@ export class HotReloadService implements PluginService {
 
       const newPrompt = buildAgentPrompt(existingRole.config, newSkills, {
         subagents: subagentMetadata,
-        references: existingRole.references,
+        references: newReferences,
         canDelegate: existingRole.config.tools?.graph_declare !== false,
         canTeam: true,
         ...(publicAgents.length > 0 ? { publicAgents } : {}),
@@ -295,30 +328,62 @@ export class HotReloadService implements PluginService {
       // 3-5. Sync against a preview role without touching shared state until
       // the disk sync succeeds (a failed fast reload falls back to full reload
       // with the old role still intact).
-      const previewRole: ResolvedRole = { ...existingRole, skills: newSkills, prompt: newPrompt };
+      const previewRole: ResolvedRole = {
+        ...existingRole,
+        skills: newSkills,
+        references: newReferences,
+        prompt: newPrompt,
+      };
       const previewRoles = this.ctx.resolvedRoles.map((role) =>
         role === existingRole ? previewRole : role,
       );
+      diskSyncAttempted = true;
       syncSkillSymlinks(previewRoles, this.ctx.globalSkillsDir!);
       await this.syncAgents(previewRoles, { strict: true });
       this.clearModuleCaches();
 
       existingRole.skills = newSkills;
+      existingRole.references = newReferences;
       existingRole.prompt = newPrompt;
 
       log.info("Fast reload complete", { roleId, skills: newSkills.length });
       return { kind: "reloaded", scope: "fast", roleId, skills: newSkills.length };
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      log.error("Fast reload failed, falling back to full reload", { roleId, error: errorMsg });
+      log.error("Fast reload failed, restoring disk and falling back to full reload", { roleId, error: errorMsg });
+      // The preview sync may have already rewritten skill symlinks and agent
+      // files. Restore the previous in-memory role set on disk before the full
+      // fallback so a full reload that fails before its own disk-sync step
+      // still leaves disk and memory consistent.
+      const rollbackErrors: string[] = [];
+      if (diskSyncAttempted) {
+        try {
+          syncSkillSymlinks(this.ctx.resolvedRoles, this.ctx.globalSkillsDir!);
+        } catch (rollbackErr) {
+          rollbackErrors.push(rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
+        }
+        try {
+          await this.syncAgents(this.ctx.resolvedRoles, { strict: true });
+        } catch (rollbackErr) {
+          rollbackErrors.push(rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
+        }
+      }
+      if (rollbackErrors.length > 0) {
+        log.error("Fast reload disk rollback incomplete", {
+          roleId,
+          error: errorMsg,
+          rollbackErrors,
+        });
+        return {
+          kind: "failed",
+          reason: `${errorMsg} (rollback incomplete: ${rollbackErrors.join("; ")})`,
+        };
+      }
       return this.performFullReload();
     }
   }
 
-  /**
-   * Full/medium path: Re-discovers and re-resolves all roles.
-   * This is the existing full reload behavior with added hash cache refresh.
-   */
+  /** Full/medium path: re-discover and re-resolve all roles. */
   private async performFullReload(): Promise<HotReloadResult> {
     log.info("Hot reload — full re-discovery and re-resolution");
 
@@ -394,8 +459,6 @@ export class HotReloadService implements PluginService {
 
       // Only publish side caches after the restart committed.
       invalidateAssetIndex();
-      this.roleHashCache.clear();
-      await this.refreshRoleHashCache(newRoles);
 
       log.info("Hot reload complete", {
         discovered: newRoles.size,
@@ -414,8 +477,14 @@ export class HotReloadService implements PluginService {
       const rollbackErrors: string[] = [];
       restoreSharedState();
       if (diskSyncAttempted) {
+        // Restore each disk surface independently so one failed rollback does
+        // not leave the other surface on the rejected snapshot.
         try {
           await this.syncAgents(previousRoles, { strict: true });
+        } catch (rollbackErr) {
+          rollbackErrors.push(rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
+        }
+        try {
           syncSkillSymlinks(previousRoles, this.ctx.globalSkillsDir!);
         } catch (rollbackErr) {
           rollbackErrors.push(rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
@@ -444,7 +513,7 @@ export class HotReloadService implements PluginService {
       const reason = rollbackErrors.length > 0
         ? `${originalMsg} (rollback incomplete: ${rollbackErrors.join("; ")})`
         : originalMsg;
-      throw new Error(reason);
+      throw new Error(reason, { cause: err });
     }
   }
 
@@ -474,12 +543,25 @@ export class HotReloadService implements PluginService {
     await syncAllAgents(resolvedRoles, registrar, options);
   }
 
-  // ── Incremental diff helpers ────────────────────────────────────────
+  // ── Change tracking and classification ───────────────────────────────
 
   /** Record a file change and schedule a reload. */
   private onFileChange(watchedDir: string, filename: string): void {
+    if (this.isSelfSyncedSkillEvent(watchedDir, filename)) return;
     this.recordChange(watchedDir, filename);
     this.scheduleReload();
+  }
+
+  /**
+   * True for watcher events caused by our own skill symlink materialization
+   * under globalSkillsDir. Ignoring those prevents a reload's generated files
+   * from scheduling another reload, while genuine source edits still count.
+   */
+  private isSelfSyncedSkillEvent(watchedDir: string, filename: string): boolean {
+    if (!this.ctx.globalSkillsDir || watchedDir !== this.ctx.globalSkillsDir) return false;
+    const rel = toPosixPath(filename);
+    const firstSegment = rel.split("/")[0] ?? "";
+    return firstSegment.startsWith(ROLEBOX_SKILL_PREFIX);
   }
 
   private recordChange(watchedDir: string, filename: string): void {
@@ -497,11 +579,13 @@ export class HotReloadService implements PluginService {
    *   { type: "medium", roleIds: [...] } — role.yaml changed
    *   { type: "fast", roleIds: [...] } — only skill files changed
    */
-  private classifyChanges(): { type: "full" | "medium" | "fast"; roleIds: string[] } {
+  private classifyChanges(
+    changes: ReadonlyArray<{ watchedDir: string; filename: string }>,
+  ): { type: "full" | "medium" | "fast"; roleIds: string[] } {
     const mediumRoles = new Set<string>();
     const fastRoles = new Set<string>();
 
-    for (const { watchedDir, filename } of this.pendingChanges) {
+    for (const { watchedDir, filename } of changes) {
       // Check if this is a global skills or config dir change
       if (this.ctx.globalSkillsDir && watchedDir === this.ctx.globalSkillsDir) {
         return { type: "full", roleIds: [] };
@@ -533,7 +617,7 @@ export class HotReloadService implements PluginService {
       const subPath = rel.slice(slashIdx + 1);
 
       // role.yaml changed → medium path
-      if (subPath === ROLE_YAML || subPath === "role.yaml") {
+      if (subPath === ROLE_YAML) {
         mediumRoles.add(potentialRoleId);
         continue;
       }
@@ -564,29 +648,7 @@ export class HotReloadService implements PluginService {
     return { type: "full", roleIds: [] };
   }
 
-  /** Compute a content-addressable hash string from role.yaml content.
-   *  Only compared in-process (roleHashCache) — NOT persisted.
-   */
-  private hashContent(content: string): string {
-    return createHash("sha1").update(content).digest("hex");
-  }
-
-  /** Read each role.yaml and update the hash cache for incremental detection. */
-  private async refreshRoleHashCache(roles: Map<string, RoleConfig>): Promise<void> {
-    if (!this.ctx.roleboxDir) return;
-    for (const [roleId] of roles) {
-      const yamlPath = join(this.ctx.roleboxDir, roleId, ROLE_YAML);
-      try {
-        const content = await readTextFile(yamlPath);
-        this.roleHashCache.set(roleId, this.hashContent(content));
-      } catch {
-        // Role may no longer exist — remove from cache
-        this.roleHashCache.delete(roleId);
-      }
-    }
-  }
-
-  async dispose(): Promise<void> {
+  private stopWatching(): void {
     if (this.initTimer) {
       clearTimeout(this.initTimer);
       this.initTimer = undefined;
@@ -595,6 +657,8 @@ export class HotReloadService implements PluginService {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
     }
+    this.pendingChanges = [];
+    this.watcherFailures = 0;
     for (const w of this.watchers) {
       try {
         w.close();
@@ -605,8 +669,19 @@ export class HotReloadService implements PluginService {
     this.watchers = [];
   }
 
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.stopWatching();
+  }
+
   health(): { status: "healthy" | "degraded" | "unhealthy"; detail?: string } {
     if (this.disabled) return { status: "healthy", detail: "disabled by env" };
+    if (this.watcherFailures > 0) {
+      return {
+        status: "degraded",
+        detail: `${this.watcherFailures} directory watcher(s) failed to start`,
+      };
+    }
     return { status: "healthy" };
   }
 }

@@ -144,12 +144,19 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
     });
 
     it("resolves env vars inside YAML config values", async () => {
-      process.env.TEST_NOTIF_CHANNEL = "test-channel-value";
+      process.env.TEST_NOTIF_URL = "https://hooks.example.com/notify";
       const tmpFile = join(tmpdir(), `notif-test-${Math.random().toString(36).slice(2)}.yaml`);
       try {
         writeFileSync(
           tmpFile,
-          "enabled: true\nchannels:\n  - kind: log\n    level: info\n",
+          [
+            "enabled: true",
+            "channels:",
+            "  - kind: webhook",
+            "    enabled: true",
+            "    url: \"{env:TEST_NOTIF_URL}\"",
+            "",
+          ].join("\n"),
           "utf-8",
         );
         process.env.ROLEBOX_NOTIFICATIONS_CONFIG = tmpFile;
@@ -162,17 +169,22 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
         const mgr = svc.getNotificationManager();
         expect(mgr).toBeDefined();
         const config = getGlobalConfig(mgr);
-        expect(config.enabled).toBe(true);
+        expect(config.channels).toHaveLength(1);
+        expect(config.channels[0]).toMatchObject({
+          kind: "webhook",
+          enabled: true,
+          url: "https://hooks.example.com/notify",
+        });
       } finally {
         try { unlinkSync(tmpFile); } catch { /* ignore */ }
-        delete process.env.TEST_NOTIF_CHANNEL;
+        delete process.env.TEST_NOTIF_URL;
       }
     });
   });
 
   describe("ROLEBOX_NOTIFICATIONS_CONFIG (missing file)", () => {
     it("gracefully falls back when config file does not exist", async () => {
-      process.env.ROLEBOX_NOTIFICATIONS_CONFIG = "/tmp/nonexistent-notif-config.yaml";
+      process.env.ROLEBOX_NOTIFICATIONS_CONFIG = join(tmpdir(), "nonexistent-notif-config.yaml");
       delete process.env.ROLEBOX_NOTIFICATIONS_ENABLED;
 
       const svc = makeService();
@@ -222,21 +234,35 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       expect(unsubSpy).toHaveBeenCalledTimes(subCount);
     });
 
-    it("is safe to call twice (idempotent)", async () => {
+    it("is idempotent — a second dispose unsubscribes nothing twice", async () => {
       const svc = makeService();
       const bus = new EventBus();
       const ctx = makeContext({ bus });
+      const unsubSpy = vi.fn(() => {});
+      const originalOn = bus.on.bind(bus);
+      bus.on = vi.fn((event: string, handler: any) => {
+        const unsub = originalOn(event, handler);
+        return () => {
+          unsubSpy();
+          unsub();
+        };
+      }) as typeof bus.on;
 
       await svc.init(ctx);
+      const subCount = (bus.on as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls.length;
       await svc.dispose();
+      expect(unsubSpy).toHaveBeenCalledTimes(subCount);
 
-      // Second dispose should not throw
       await expect(svc.dispose()).resolves.toBeUndefined();
+      expect(unsubSpy).toHaveBeenCalledTimes(subCount);
+      expect(svc.health()).toEqual({ status: "degraded", detail: "bus subscriptions not established" });
     });
 
-    it("is safe to call without init (no crash)", async () => {
+    it("leaves an uninitialized service unhealthy when disposed", async () => {
       const svc = makeService();
       await expect(svc.dispose()).resolves.toBeUndefined();
+      expect(svc.getNotificationManager()).toBeUndefined();
+      expect(svc.health()).toEqual({ status: "unhealthy", detail: "NotificationManager not initialized" });
     });
   });
 
@@ -260,6 +286,27 @@ describe("ROLEBOX_NOTIFICATIONS_ENABLED", () => {
       await svc.dispose();
 
       expect(svc.health()).toEqual({ status: "degraded", detail: "bus subscriptions not established" });
+    });
+  });
+
+  describe("re-init", () => {
+    it("disposes the previous manager and unsubscribes its handlers before initializing", async () => {
+      const svc = makeService();
+      const bus = new EventBus();
+      const ctx = makeContext({ bus });
+      await svc.init(ctx);
+      const oldManager = svc.getNotificationManager()!;
+      const oldHandle = vi.spyOn(oldManager, "handleChatMessage");
+      const oldDispose = vi.spyOn(oldManager, "dispose");
+
+      await svc.init(ctx);
+
+      expect(oldDispose).toHaveBeenCalledTimes(1);
+      expect(svc.getNotificationManager()).toBeDefined();
+      expect(svc.getNotificationManager()).not.toBe(oldManager);
+      await bus.emit("hook:chat.message", { sessionID: "session-1" });
+      expect(oldHandle).not.toHaveBeenCalled();
+      expect(svc.health()).toEqual({ status: "healthy" });
     });
   });
 });

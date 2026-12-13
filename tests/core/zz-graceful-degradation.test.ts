@@ -32,11 +32,6 @@ function makeContext(core: PluginCore, dir?: string): PluginContext {
 // ── DispatchService tests ───────────────────────────────────────────
 
 describe("DispatchService graceful degradation", () => {
-  it("has critical = true", () => {
-    const svc = new DispatchService();
-    expect(svc.critical).toBe(true);
-  });
-
   it("health() returns degraded before init", () => {
     const svc = new DispatchService();
     const health = svc.health();
@@ -45,12 +40,15 @@ describe("DispatchService graceful degradation", () => {
   });
 });
 
-// ── LoopService tests ──────────────────────────────────────────────
+// ── Critical service flags ─────────────────────────────────────────
 
-describe("LoopService graceful degradation", () => {
-  it("has critical = true", () => {
-    const svc = new LoopService();
-    expect(svc.critical).toBe(true);
+describe("critical services", () => {
+  it.each([
+    ["DispatchService", () => new DispatchService()],
+    ["LoopService", () => new LoopService()],
+    ["RecoveryService", () => new RecoveryService()],
+  ])("%s has critical = true", (_name, makeService) => {
+    expect(makeService().critical).toBe(true);
   });
 });
 
@@ -59,11 +57,6 @@ describe("LoopService graceful degradation", () => {
 describe("RecoveryService graceful degradation", () => {
   afterAll(() => {
     RecoveryService.__resetNotifiedQuarantine();
-  });
-
-  it("has critical = true", () => {
-    const svc = new RecoveryService();
-    expect(svc.critical).toBe(true);
   });
 
   it("handles a clean startup successfully", async () => {

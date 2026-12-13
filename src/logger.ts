@@ -19,7 +19,8 @@
 //   log.silly / log.trace             → "debug", with the alias recorded in the
 //                                       record's fields (see below).
 //   logger.attachTransport(fn)        → subscribeLogRecords, adapted to the
-//                                       tslog-shaped entry (see below).
+//                                       tslog-shaped entry (see below) and
+//                                       returns its unsubscribe function.
 //   logger.getSubLogger({name,…})     → createSubLogger(name, minLevel), so the
 //                                       object a caller already holds keeps
 //                                       working.
@@ -55,7 +56,8 @@
 //     throttled `log.field.narrowed` event (see NARROWING IS REPORTED below).
 //   • a further argument that is a SCALAR cannot become a field bag, so it lands
 //     under the positional key `arg1`, `arg2`, … (`log.warn("save failed", dir, err)`
-//     records `arg1` and `error`). Stage 4 rewrites those few call sites.
+//     records `arg1` and `error`). Call sites that still pass positional scalars
+//     therefore surface them under those keys.
 //   • an Error passed on its own — `log.warn("save failed", err)` — becomes
 //     `{ error: <message> }`, which is what the call site meant and what the old
 //     numbered slots never actually preserved in JSON.
@@ -107,7 +109,7 @@
 // the files land where they always landed. A path that already ends in
 // `.rolebox/logs` is forwarded as it is.
 //
-// WHAT CHANGED FOR THE CALLER (Stage 2, deliberate):
+// WHAT CHANGED FOR THE CALLER (deliberate):
 //   • a warn (or error/fatal) record is now VISIBLE on the console, which used
 //     to be silent by construction ("type: hidden");
 //   • the file record is flat — `{"time":…,"level":"warn","channel":…,"message":…,
@@ -116,7 +118,7 @@
 //   • a custom transport is a SUBSCRIBER: it sees records produced after it was
 //     attached (the old per-sub-logger transport inheritance is gone).
 
-import { join } from "node:path";
+import { join, parse } from "node:path";
 
 import {
   __resetLoggingForTest,
@@ -139,12 +141,26 @@ export const ROOT_CHANNEL = "rolebox";
  */
 export type ILogObj = Record<string, unknown>;
 
+/**
+ * A legacy tslog level name accepted by `minLevel`, in addition to the
+ * kernel's canonical {@link LogLevel} names.
+ */
+export type LegacyLogLevelName =
+  | "silly"
+  | "trace"
+  | "verbose"
+  | "log"
+  | "warning";
+
+/** A legacy minLevel value: a numeric rank or a canonical/legacy level name. */
+export type MinLogLevel = number | LogLevel | LegacyLogLevelName;
+
 /** What `getSubLogger` accepts: tslog's settings object, minus `parentNames`. */
 export interface LoggerSettings {
   /** The channel of the sub-logger; omitted means "the parent's channel". */
   readonly name?: string;
-  /** A numeric tslog rank (0–6) or a level name; omitted means "inherit". */
-  readonly minLevel?: number | LogLevel;
+  /** A numeric tslog rank or a level name (including legacy aliases); omitted means "inherit". */
+  readonly minLevel?: MinLogLevel;
 }
 
 /**
@@ -168,8 +184,11 @@ export interface Logger<T = unknown> {
   trace(message: unknown, ...args: unknown[]): void;
   /** A sub-logger on `settings.name` (default: this logger's channel). */
   getSubLogger(settings?: LoggerSettings): Logger<T>;
-  /** Receive every record this process produces from now on, in tslog's shape. */
-  attachTransport(transport: (entry: ILogObj) => void): void;
+  /**
+   * Receive every record this process produces from now on, in tslog's shape.
+   * Returns an unsubscribe function; legacy callers may ignore it.
+   */
+  attachTransport(transport: (entry: ILogObj) => void): () => void;
 }
 
 /** The level each legacy minLevel/alias name maps to. */
@@ -188,11 +207,12 @@ const LEGACY_LEVELS: Readonly<Record<string, LogLevel>> = {
 
 /**
  * Translate a legacy `minLevel` into a kernel level: a name is looked up in
- * {@link LEGACY_LEVELS}, a number is tslog's rank ladder (debug and below → 2,
- * info → 3, warn → 4, error → 5, fatal → 6). Anything unrecognized means "no
- * level of its own" and the kernel's own gate decides.
+ * {@link LEGACY_LEVELS}, a number is floored and mapped on tslog's rank ladder
+ * (<=2 → debug, 3 → info, 4 → warn, 5 → error, >=6 → fatal). A non-string,
+ * non-number or non-finite value means "no level of its own" and the kernel's
+ * own gate decides.
  */
-function levelFromMinLevel(minLevel: number | LogLevel | undefined): LogLevel | undefined {
+function levelFromMinLevel(minLevel: MinLogLevel | undefined): LogLevel | undefined {
   if (typeof minLevel === "string") return LEGACY_LEVELS[minLevel.trim().toLowerCase()];
   if (typeof minLevel !== "number" || !Number.isFinite(minLevel)) return undefined;
   const rank = Math.floor(minLevel);
@@ -317,7 +337,7 @@ function reportNarrowedFields(channel: string, narrowed: readonly string[]): voi
  * Build one compatibility logger over the kernel. `channel` is used verbatim;
  * `minLevel` adds a gate in front of the kernel's own.
  */
-function createCompatLogger(channel: string, minLevel?: number | LogLevel): Logger {
+function createCompatLogger(channel: string, minLevel?: MinLogLevel): Logger {
   const name = typeof channel === "string" && channel.trim().length > 0 ? channel : ROOT_CHANNEL;
   const gate = levelFromMinLevel(minLevel);
   const kernel = createLogger(name);
@@ -345,10 +365,10 @@ function createCompatLogger(channel: string, minLevel?: number | LogLevel): Logg
       const childName = typeof settings?.name === "string" && settings.name.trim().length > 0 ? settings.name : name;
       return createCompatLogger(childName, settings?.minLevel ?? gate);
     },
-    attachTransport: (transport: (entry: ILogObj) => void): void => {
-      if (typeof transport !== "function") return;
+    attachTransport: (transport: (entry: ILogObj) => void): (() => void) => {
+      if (typeof transport !== "function") return () => {};
       try {
-        subscribeLogRecords((record) => {
+        return subscribeLogRecords((record) => {
           try {
             transport({ "0": record.message, "1": record.fields, level: record.level, channel: record.channel });
           } catch {
@@ -357,6 +377,7 @@ function createCompatLogger(channel: string, minLevel?: number | LogLevel): Logg
         });
       } catch {
         // Subscribing must never throw either.
+        return () => {};
       }
     },
   };
@@ -381,11 +402,12 @@ export const rootLogger: Logger = ROOT_LOGGER;
  * and the file it writes (`"graph:host"` → `<logDir>/graph-host.log`, unless
  * ROLEBOX_LOG_FILE asks for a single file).
  *
- * `minLevel` is the legacy per-logger gate: a numeric tslog rank (0–6) or a
- * level name. It filters THIS logger's records before the kernel's own gate
- * sees them; omitted, the kernel's configured level decides alone.
+ * `minLevel` is the legacy per-logger gate: a numeric tslog rank or a level
+ * name (including legacy aliases such as `"warning"` or `"verbose"`). It
+ * filters THIS logger's records before the kernel's own gate sees them;
+ * omitted, the kernel's configured level decides alone.
  */
-export function createSubLogger(name: string, minLevel?: number | LogLevel): Logger {
+export function createSubLogger(name: string, minLevel?: MinLogLevel): Logger {
   return createCompatLogger(name, minLevel);
 }
 
@@ -418,6 +440,12 @@ export function formatError(err: unknown): { message: string; stack?: string; na
 function workspaceLogDir(directory: string): string {
   const trimmed = directory.trim().replace(/[\\/]+$/, "");
   if (/[\\/]\.rolebox[\\/]logs$/i.test(trimmed)) return trimmed;
+  // Stripping trailing separators turns a filesystem root ("/" or "C:\\")
+  // into an empty/drive-relative string; preserve the root before joining.
+  const root = parse(directory.trim()).root;
+  if (root !== "" && trimmed === root.replace(/[\\/]+$/, "")) {
+    return join(root, ".rolebox", "logs");
+  }
   return join(trimmed, ".rolebox", "logs");
 }
 

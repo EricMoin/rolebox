@@ -1,5 +1,8 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { configureLogging } from "../../src/log/index.ts";
+import { createMemorySink } from "../../src/log/sinks/memory.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { RecoveryService } from "../../src/core/services/recovery-service.ts";
@@ -49,6 +52,32 @@ function makeContext(core: PluginCore, dir: string): PluginContext {
 }
 
 describe("RecoveryService configuration and startup", () => {
+  describe("health()", () => {
+    it("reports degraded only for a high abort rate over enough attempts", async () => {
+      const dir = tmpDir();
+      const svc = new RecoveryService();
+      const core = new PluginCore();
+      await svc.init(makeContext(core, dir));
+      try {
+        const engine = svc.getRecoveryEngine();
+        expect(engine).toBeDefined();
+        const base = engine!.getMetrics();
+        const metrics = vi.spyOn(engine!, "getMetrics");
+
+        metrics.mockReturnValue({ ...base, totalAttempts: 20, abortedChains: 5 });
+        expect(svc.health()).toEqual({ status: "healthy" });
+
+        metrics.mockReturnValue({ ...base, totalAttempts: 10, abortedChains: 10 });
+        expect(svc.health()).toEqual({ status: "healthy" });
+
+        metrics.mockReturnValue({ ...base, totalAttempts: 20, abortedChains: 15 });
+        expect(svc.health()).toEqual({ status: "degraded", detail: "high abort rate: 15/20" });
+      } finally {
+        await svc.dispose();
+      }
+    });
+  });
+
   it("merges raw recovery configs from every role in stable role-id order", () => {
     expect(mergeRecoveryConfigs([
       { enabled: true, edit_error: { chain: [{ strategy: "abort" }] } },
@@ -98,5 +127,83 @@ describe("RecoveryService configuration and startup", () => {
     expect(svc.getStartupHealth()?.quarantined).toContain("loops-bad.json");
     expect(svc.health().status).toBe("degraded");
     await core.dispose();
+  });
+});
+
+
+describe("RecoveryService lifecycle (P2-17)", () => {
+  function roleWithBuiltinFlags(id: string, builtin: Record<string, boolean>) {
+    return {
+      id,
+      config: { name: id, description: id, prompt: id, hooks: { builtin } },
+      prompt: id,
+      skills: [],
+      functions: [],
+      references: [],
+      subagents: [],
+    };
+  }
+
+  it("tears down the previous engine on re-init and clears it when recovery is disabled", async () => {
+    const dir = tmpDir();
+    const svc = new RecoveryService();
+    const core = new PluginCore();
+    const ctx = makeContext(core, dir);
+
+    await svc.init(ctx);
+    const engine = svc.getRecoveryEngine();
+    expect(engine).toBeDefined();
+    expect(svc.getBuiltInHookRegistry()).toBeDefined();
+    const disposeSpy = vi.spyOn(engine!, "dispose");
+
+    const disabledCtx = makeContext(core, dir);
+    disabledCtx.resolvedRoles = [roleWithBuiltinFlags("r", { recovery: false })] as never[];
+    await svc.init(disabledCtx);
+
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(svc.getRecoveryEngine()).toBeUndefined();
+    expect(svc.getBuiltInHookRegistry()).toBeUndefined();
+    expect(svc.health()).toEqual({ status: "healthy", detail: "recovery engine not created" });
+  });
+
+  it("logs dispose failures without throwing and clears exposed fields", async () => {
+    const dir = tmpDir();
+    const svc = new RecoveryService();
+    const core = new PluginCore();
+    await svc.init(makeContext(core, dir));
+
+    const engine = svc.getRecoveryEngine()!;
+    vi.spyOn(engine, "dispose").mockRejectedValue(new Error("engine close failed"));
+
+    await expect(svc.dispose()).resolves.toBeUndefined();
+    expect(svc.getRecoveryEngine()).toBeUndefined();
+    expect(svc.getBuiltInHookRegistry()).toBeUndefined();
+  });
+
+  it("warns for quarantined state independently in each workspace", async () => {
+    RecoveryService.__resetNotifiedQuarantine();
+    const logState = beginLogTest();
+    const memory = createMemorySink({ capacity: 64 });
+    configureLogging({ sinks: [memory], level: "debug" });
+    try {
+      const dirs = [tmpDir(), tmpDir()];
+      for (const dir of dirs) {
+        const stateDir = join(dir, ".rolebox", "state");
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(join(stateDir, "loops-bad.json"), "not-json{{{", "utf-8");
+      }
+      const core = new PluginCore();
+      for (const dir of dirs) {
+        const svc = new RecoveryService();
+        await svc.init(makeContext(core, dir));
+        await svc.dispose();
+      }
+      const warnings = memory.records().filter(
+        (record) => record.level === "warn" && record.message.includes("State files quarantined during startup"),
+      );
+      expect(warnings).toHaveLength(2);
+    } finally {
+      endLogTest(logState);
+    }
   });
 });

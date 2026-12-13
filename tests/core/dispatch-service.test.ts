@@ -12,7 +12,7 @@ import { minimalCapabilities, opencodeCapabilities, piCapabilities } from "../..
 import { makeSessionClient } from "./helpers.ts";
 // CanonicalToolContext fixture, shared with the tests/asset tool call sites
 // (same convention as the ../dispatch/helpers.ts import above).
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
 
@@ -209,19 +209,42 @@ describe("DispatchService", () => {
   });
 
   describe("flushPersistSync (exit path)", () => {
-    it("is a no-op before init", () => {
+    it("does nothing before init even if a manager is cached", () => {
+      const dir = mkdtempSync(join(tmpdir(), "dsp-flush-preinit-"));
+      const cached = { flushPersistSync: vi.fn() };
+      hookState.managerMap.set(dir, cached as any);
       const svc = new DispatchService();
-      expect(() => svc.flushPersistSync()).not.toThrow();
+      try {
+        svc.flushPersistSync();
+        expect(cached.flushPersistSync).not.toHaveBeenCalled();
+        expect(svc.health()).toEqual({ status: "unhealthy", detail: "DispatchManager not initialized" });
+      } finally {
+        hookState.managerMap.delete(dir);
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
-    it("is a no-op when degraded", async () => {
+    it("does nothing when degraded even if a manager is cached", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "dsp-flush-degraded-"));
       const svc = new DispatchService();
-      const ctx = makeContext({
-        capabilities: { hasSessionCreate: false, platformId: "pi" } as any,
-      });
-      await svc.init(ctx);
+      try {
+        await svc.init(makeContext({
+          rawDirectory: dir,
+          directory: dir,
+          capabilities: { hasSessionCreate: false, platformId: "pi" } as any,
+        }));
+        expect(svc.isDegraded()).toBe(true);
+        const cached = { flushPersistSync: vi.fn() };
+        hookState.managerMap.set(dir, cached as any);
 
-      expect(() => svc.flushPersistSync()).not.toThrow();
+        svc.flushPersistSync();
+
+        expect(cached.flushPersistSync).not.toHaveBeenCalled();
+      } finally {
+        await svc.dispose();
+        hookState.managerMap.delete(dir);
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it("delegates to the manager exactly once when healthy", async () => {
@@ -339,9 +362,10 @@ describe("DispatchService", () => {
         expect(svc.health().status).toBe("healthy");
 
         // Disarm ONLY the budget sampler — the outbox sweeper keeps running.
-        const deps = (manager as any).orchestrator.d;
-        clearInterval(deps._budgetSamplerTimer);
-        deps._budgetSamplerTimer = undefined;
+        expect(manager.isBudgetSamplerArmed()).toBe(true);
+        manager.stopBudgetSampler();
+        expect(manager.isBudgetSamplerArmed()).toBe(false);
+        expect(manager.sweeperTimer).toBeDefined();
 
         const h = svc.health();
         expect(h.status).toBe("unhealthy");
@@ -360,7 +384,9 @@ describe("DispatchService", () => {
 
       try {
         await svc.init(ctx);
-        expect((svc.getDispatchManager() as any).orchestrator.d._budgetSamplerTimer).toBeUndefined();
+        const manager = svc.getDispatchManager();
+        expect(manager.isBudgetSamplerArmed()).toBe(false);
+        expect(manager.isOperational()).toBe(true);
         expect(svc.health().status).toBe("healthy");
       } finally {
         await svc.dispose();
@@ -395,5 +421,106 @@ describe("DispatchService", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+  });
+});
+
+
+describe("DispatchService lifecycle transitions (P2-14)", () => {
+  it("healthy -> degraded re-init releases the old manager and resets state", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsp-transition-"));
+    const healthyCtx = makeContext({ rawDirectory: dir, directory: dir });
+    const degradedCtx = makeContext({
+      rawDirectory: dir,
+      directory: dir,
+      capabilities: { hasSessionCreate: false, platformId: "pi" } as any,
+    });
+    const svc = new DispatchService();
+    try {
+      await svc.init(healthyCtx);
+      const first = svc.getDispatchManager();
+      const disposeSpy = vi.spyOn(first, "dispose");
+      expect(hookState.managerMap.get(dir)).toBe(first);
+
+      await svc.init(degradedCtx);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+      expect(hookState.managerMap.has(dir)).toBe(false);
+      expect(svc.isDegraded()).toBe(true);
+      expect(svc.health().status).toBe("degraded");
+      expect(svc.getResolvedSubagents().size).toBe(0);
+
+      await svc.init(healthyCtx);
+      expect(svc.isDegraded()).toBe(false);
+      expect(svc.health().status).toBe("healthy");
+      expect(svc.getDispatchManager()).not.toBe(first);
+    } finally {
+      await svc.dispose();
+      hookState.managerMap.delete(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("degrades -> healthy re-init clears the previous degraded verdict", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsp-recovery-"));
+    const degradedCtx = makeContext({
+      rawDirectory: dir,
+      directory: dir,
+      capabilities: { hasSessionCreate: false, platformId: "pi" } as any,
+    });
+    const healthyCtx = makeContext({ rawDirectory: dir, directory: dir });
+    const svc = new DispatchService();
+    try {
+      await svc.init(degradedCtx);
+      expect(svc.isDegraded()).toBe(true);
+
+      await svc.init(healthyCtx);
+      expect(svc.isDegraded()).toBe(false);
+      expect(svc.health().status).toBe("healthy");
+      expect(svc.getDispatchManager()).toBeDefined();
+    } finally {
+      await svc.dispose();
+      hookState.managerMap.delete(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores the cached manager's recover-failed verdict on cache reuse", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsp-recover-reuse-"));
+    // A regular file where the state directory belongs makes recover() fail.
+    writeFileSync(join(dir, ".rolebox"), "not a directory", "utf-8");
+    const ctx = makeContext({ rawDirectory: dir, directory: dir });
+    const svc1 = new DispatchService();
+    const svc2 = new DispatchService();
+    try {
+      await svc1.init(ctx);
+      expect(svc1.health().status).toBe("degraded");
+      expect(hookState.managerMap.has(dir)).toBe(true);
+
+      await svc2.init(ctx);
+      expect(svc2.health().status).toBe("degraded");
+      expect(svc2.health().detail).toContain("recover() failed");
+    } finally {
+      await svc2.dispose();
+      hookState.managerMap.delete(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("dispose resets the degraded flag so health reports uninitialized", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsp-dispose-degraded-"));
+    const svc = new DispatchService();
+    try {
+      await svc.init(makeContext({
+        rawDirectory: dir,
+        directory: dir,
+        capabilities: { hasSessionCreate: false, platformId: "pi" } as any,
+      }));
+      expect(svc.isDegraded()).toBe(true);
+      await svc.dispose();
+      expect(svc.isDegraded()).toBe(false);
+      expect(svc.health()).toEqual({ status: "unhealthy", detail: "DispatchManager not initialized" });
+      expect(svc.getTools()).toEqual({});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

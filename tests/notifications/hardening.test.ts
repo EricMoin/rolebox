@@ -79,6 +79,7 @@ describe("notification channel cache and lifecycle", () => {
   it("disposes cached channels and clears old scheduler timers on reload", async () => {
     const disposed = channel("reload-kind");
     const unregister = registerChannelFactory("reload-kind", async () => disposed);
+    vi.useFakeTimers();
     const mgr = new NotificationManager({
       globalConfig: config({
         idleDelayMs: 20,
@@ -94,11 +95,14 @@ describe("notification channel cache and lifecycle", () => {
       mgr.scheduleIdle("s1");
       await mgr.reloadConfig(config({ idleDelayMs: 10_000 }), new Map());
       expect(disposed.dispose).toHaveBeenCalledTimes(1);
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await vi.advanceTimersByTimeAsync(60);
       expect(notify).toHaveBeenCalledTimes(1); // only the explicit notify above
+      await mgr.dispose();
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       await mgr.dispose();
       unregister();
+      vi.useRealTimers();
     }
   });
 

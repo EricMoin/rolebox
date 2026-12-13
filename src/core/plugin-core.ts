@@ -23,10 +23,13 @@ const log = createSubLogger("plugin-core");
 
 export class PluginCore implements PluginCoreLike {
   private services = new Map<ServiceName, PluginService>();
-  private ctx!: PluginContext;
+  private ctx?: PluginContext;
   private disposed = false;
+  private disposePromise?: Promise<void>;
   private bus = new EventBus();
-  private degraded = new Set<string>();
+  private degraded = new Set<ServiceName>();
+  /** Serializes init-adjacent mutations (restart/dispose) within this core. */
+  private lifecycleLock: Promise<void> = Promise.resolve();
 
   private supervisor: ServiceSupervisor;
 
@@ -45,7 +48,7 @@ export class PluginCore implements PluginCoreLike {
     return this.services.get(name) as T | undefined;
   }
 
-  getServices(): Map<ServiceName, PluginService> {
+  getServices(): ReadonlyMap<ServiceName, PluginService> {
     return this.services;
   }
 
@@ -61,8 +64,12 @@ export class PluginCore implements PluginCoreLike {
     return this.supervisor;
   }
 
-
   async init(ctx: PluginContext): Promise<void> {
+    // A fresh init starts a fresh generation.
+    this.degraded.clear();
+    this.disposed = false;
+    this.disposePromise = undefined;
+
     // Run startup consistency check once before initializing services; the
     // service layer reads this result instead of scanning/quarantining again.
     const health = runStartupCheck(ctx.directory, stateDirFor(ctx.directory));
@@ -77,6 +84,7 @@ export class PluginCore implements PluginCoreLike {
 
     // Topological sort by dependencies
     const ordered = this.topoSort();
+    const initialized: PluginService[] = [];
     for (const svc of ordered) {
       // If any dependency is degraded, skip this service entirely
       const degradedDeps = svc.dependencies.filter(d => this.degraded.has(d));
@@ -92,10 +100,24 @@ export class PluginCore implements PluginCoreLike {
       log.debug("Initializing service", { name: svc.name, deps: svc.dependencies });
       try {
         await svc.init(this.ctx);
+        initialized.push(svc);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        // A failed init may have allocated partial resources; dispose is
+        // required to be safe even when init failed.
+        await this.disposeServiceBestEffort(svc);
         if (svc.critical) {
           log.fatal("Critical service init failed, aborting", { name: svc.name, error: errMsg });
+          // Release every service that already initialized, newest first.
+          for (let i = initialized.length - 1; i >= 0; i--) {
+            await this.disposeServiceBestEffort(initialized[i]);
+          }
+          this.ctx = undefined;
+          this.degraded.clear();
+          this.disposed = true;
+          // The failure cleanup already ran; a follow-up dispose() is a no-op
+          // instead of disposing the same services a second time.
+          this.disposePromise = Promise.resolve();
           throw err;
         }
         logEvent("plugin-core.init-failed", {
@@ -107,82 +129,139 @@ export class PluginCore implements PluginCoreLike {
     }
   }
 
-
   async dispose(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposePromise) return this.disposePromise;
     this.disposed = true;
-    // Dispose in reverse order
-    const ordered = this.topoSort();
-    for (const svc of ordered.reverse()) {
-      try {
-        await svc.dispose();
-      } catch (err) {
-        logEvent("plugin-core.dispose-failed", { service: svc.name, error: err instanceof Error ? err.message : String(err) });
+    this.disposePromise = this.withLifecycleLock(async () => {
+      // Dispose in reverse order
+      const ordered = this.topoSort();
+      for (const svc of ordered.reverse()) {
+        await this.disposeServiceBestEffort(svc);
       }
-    }
+      this.degraded.clear();
+      this.ctx = undefined;
+    });
+    return this.disposePromise;
   }
 
   /**
    * Restart a single service and all its transitive dependents.
-   * Disposes the target service, re-initializes it, then disposes and
-   * re-initializes every service that depends on it (transitively).
-   * Errors during dispose are caught and logged; re-init errors propagate.
+   *
+   * Two-phase and serialized: every affected service is disposed in reverse
+   * topological order before any is re-initialized in forward order, so no
+   * service is re-initialized while its dependents still hold its old
+   * instance. Init failures mark the service degraded, skip its dependents and
+   * propagate the first error; successful restarts clear the degraded flag.
    */
   async restartService(name: ServiceName): Promise<void> {
-    const svc = this.services.get(name);
-    if (!svc) {
-      logEvent("plugin-core.restart-unknown-service", { service: name });
-      return;
-    }
-    if (!this.ctx) {
-      logEvent("plugin-core.restart-no-context", { service: name });
-      return;
-    }
+    return this.withLifecycleLock(async () => {
+      if (this.disposed) {
+        log.warn("restartService ignored after dispose", { service: name });
+        return;
+      }
+      const svc = this.services.get(name);
+      if (!svc) {
+        logEvent("plugin-core.restart-unknown-service", { service: name });
+        return;
+      }
+      const ctx = this.ctx;
+      if (!ctx) {
+        logEvent("plugin-core.restart-no-context", { service: name });
+        return;
+      }
 
-    // Build reverse dependency map to compute transitive dependents
-    const revDeps = new Map<ServiceName, ServiceName[]>();
-    for (const [, s] of this.services) {
-      for (const dep of s.dependencies) {
-        const list = revDeps.get(dep);
-        if (list) {
-          list.push(s.name);
-        } else {
-          revDeps.set(dep, [s.name]);
+      // Build reverse dependency map to compute transitive dependents
+      const revDeps = new Map<ServiceName, ServiceName[]>();
+      for (const [, s] of this.services) {
+        for (const dep of s.dependencies) {
+          const list = revDeps.get(dep);
+          if (list) {
+            list.push(s.name);
+          } else {
+            revDeps.set(dep, [s.name]);
+          }
         }
       }
-    }
 
-    // BFS to find the target + all transitive dependents
-    const affected = new Set<ServiceName>([name]);
-    const queue: ServiceName[] = [name];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      for (const dependent of revDeps.get(current) ?? []) {
-        if (!affected.has(dependent)) {
-          affected.add(dependent);
-          queue.push(dependent);
+      // BFS to find the target + all transitive dependents
+      const affected = new Set<ServiceName>([name]);
+      const queue: ServiceName[] = [name];
+      for (let index = 0; index < queue.length; index++) {
+        for (const dependent of revDeps.get(queue[index]) ?? []) {
+          if (!affected.has(dependent)) {
+            affected.add(dependent);
+            queue.push(dependent);
+          }
         }
       }
-    }
 
-    // Reorder affected services by the topological sort order
-    const ordered = this.topoSort();
-    const toRestart = ordered.filter(s => affected.has(s.name));
+      // Reorder affected services by the topological sort order
+      const ordered = this.topoSort();
+      const toRestart = ordered.filter(s => affected.has(s.name));
 
-    for (const s of toRestart) {
-      log.debug("Restarting service", { name: s.name });
-      try {
-        await s.dispose();
-      } catch (err) {
-        logEvent("plugin-core.restart-dispose-failed", {
-          service: s.name,
-          error: err instanceof Error ? err.message : String(err),
-        });
+      // Phase 1: dispose dependents before the services they depend on.
+      for (const s of [...toRestart].reverse()) {
+        log.debug("Restarting service (dispose)", { name: s.name });
+        try {
+          await s.dispose();
+        } catch (err) {
+          logEvent("plugin-core.restart-dispose-failed", {
+            service: s.name,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      await s.init(this.ctx);
-    }
 
-    log.info("Service restart complete", { target: name, restarted: toRestart.map(s => s.name) });
+      // Phase 2: re-initialize in forward topological order.
+      let firstError: unknown;
+      for (const s of toRestart) {
+        const degradedDeps = s.dependencies.filter(d => this.degraded.has(d));
+        if (degradedDeps.length > 0) {
+          logEvent("plugin-core.init-skipped", {
+            service: s.name,
+            degradedDeps,
+          });
+          this.degraded.add(s.name);
+          continue;
+        }
+        log.debug("Restarting service (init)", { name: s.name });
+        try {
+          await s.init(ctx);
+          this.degraded.delete(s.name);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          await this.disposeServiceBestEffort(s);
+          logEvent("plugin-core.init-failed", {
+            service: s.name,
+            error: errMsg,
+          });
+          this.degraded.add(s.name);
+          if (firstError === undefined) firstError = err;
+        }
+      }
+
+      if (firstError !== undefined) {
+        throw firstError;
+      }
+      log.info("Service restart complete", { target: name, restarted: toRestart.map(s => s.name) });
+    });
+  }
+
+  private withLifecycleLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleLock.then(task, task);
+    this.lifecycleLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async disposeServiceBestEffort(svc: PluginService): Promise<void> {
+    try {
+      await svc.dispose();
+    } catch (err) {
+      logEvent("plugin-core.dispose-failed", {
+        service: svc.name,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private topoSort(): PluginService[] {

@@ -124,6 +124,14 @@ describe("shortSessionId", () => {
     // stripped = "abcdefghijk123", first3 = "abc", last5 = "jk123"
     expect(result).toBe("abc\u2026jk123");
   });
+
+  it("returns a short remainder unchanged after stripping so characters never overlap", () => {
+    // length ≥ 15, stripped = "id12" (< 8 characters)
+    expect(shortSessionId("longprefix_id12")).toBe("id12");
+    expect(shortSessionId("sesprefix_12345678")).toBe("12345678");
+    // 9-character remainder: first3 and last5 no longer overlap
+    expect(shortSessionId("sesprefix_123456789")).toBe("123\u202656789");
+  });
 });
 
 // ── barSegments ────────────────────────────────────────────────────────────

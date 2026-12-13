@@ -14,8 +14,9 @@ import { ExtensionService } from "../../src/core/services/extension-service.ts";
 import { ToolService } from "../../src/core/services/tool-service.ts";
 import { HookService } from "../../src/core/services/hook-service.ts";
 import { HealthMonitorService } from "../../src/core/services/health-monitor-service.ts";
-import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
+import { minimalCapabilities, opencodeCapabilities } from "../../src/platform/capabilities.ts";
 import { makeSessionClient } from "./helpers.ts";
+import { createCompositionFixture } from "./composition-fixture.ts";
 import { __resetForTest } from "../../src/logger.ts";
 
 // ── helpers ────────────────────────────────────────────────────────
@@ -50,11 +51,17 @@ const REGISTERED_SERVICES: Record<ServiceName, new () => PluginService> = {
  * failing branch: their init() needs a fully assembled core.
  */
 const PRE_INIT_HEALTH: Array<{ name: ServiceName; ctor: new () => PluginService; expected: ServiceHealth }> = [
+  { name: SERVICE_NAMES.hotReload, ctor: HotReloadService, expected: { status: "healthy" } },
+  { name: SERVICE_NAMES.dispatch, ctor: DispatchService, expected: { status: "unhealthy", detail: "DispatchManager not initialized" } },
+  { name: SERVICE_NAMES.loop, ctor: LoopService, expected: { status: "unhealthy", detail: "LoopCoordinator not initialized" } },
+  { name: SERVICE_NAMES.lsp, ctor: LspService, expected: { status: "degraded", detail: "LSP client manager not initialized" } },
   { name: SERVICE_NAMES.session, ctor: SessionService, expected: { status: "unhealthy", detail: "ISessionClient not initialized" } },
-  { name: SERVICE_NAMES.tool, ctor: ToolService, expected: { status: "unhealthy", detail: "tool surface not assembled" } },
   { name: SERVICE_NAMES.notification, ctor: NotificationService, expected: { status: "unhealthy", detail: "NotificationManager not initialized" } },
+  { name: SERVICE_NAMES.recovery, ctor: RecoveryService, expected: { status: "healthy", detail: "recovery engine not created" } },
   { name: SERVICE_NAMES.extension, ctor: ExtensionService, expected: { status: "unhealthy", detail: "ExtensionRegistry not initialized" } },
+  { name: SERVICE_NAMES.tool, ctor: ToolService, expected: { status: "unhealthy", detail: "tool surface not assembled" } },
   { name: SERVICE_NAMES.hook, ctor: HookService, expected: { status: "unhealthy", detail: "hook handlers not assembled" } },
+  { name: SERVICE_NAMES.healthMonitor, ctor: HealthMonitorService, expected: { status: "degraded", detail: "timer not running" } },
 ];
 
 /** A core with no registered services — the bridges in ExtensionService are optional. */
@@ -91,8 +98,22 @@ describe("service health coverage", () => {
     __resetForTest();
   });
 
-  it("maps every SERVICE_NAMES entry to the class composition registers", () => {
-    expect(Object.keys(REGISTERED_SERVICES).sort()).toEqual(Object.values(SERVICE_NAMES).sort());
+  it("registers every SERVICE_NAMES entry in the real composition", async () => {
+    const fixture = await createCompositionFixture({
+      prefix: "service-health-composition-",
+      config: {
+        capabilities: minimalCapabilities("minimal-host"),
+      },
+    });
+    try {
+      const registered = fixture.registeredServices;
+      expect(registered.map((svc) => svc.name).sort()).toEqual(Object.values(SERVICE_NAMES).sort());
+      for (const svc of registered) {
+        expect(typeof svc.health).toBe("function");
+      }
+    } finally {
+      await fixture.dispose();
+    }
   });
 
   it("every registered service exposes a callable health() probe", () => {

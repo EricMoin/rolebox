@@ -1,7 +1,6 @@
 import { join, sep } from "node:path";
 import { SKILL_MD } from "../constants.ts";
-import { defaultPlatformPaths } from "../platform/paths.ts";
-import { resolvePlatformPaths } from "../platform/registry.ts";
+import { defaultPlatformPaths, resolvePlatformPaths } from "./platform-paths.ts";
 
 // ── Path normalization ───────────────────────────────────────────
 
@@ -36,11 +35,9 @@ export function toNativePath(p: string): string {
  *
  * This is a pure string → boolean function with **no platform branch**: it does
  * not consult `path.sep` or `process.platform`, so win32 semantics are fully
- * exercisable on POSIX (see tests/utils/paths.test.ts). Both operands are
- * normalized with `toPosixPath` and compared. Rationale for normalizing before
- * comparison matches src/resolver/skill-resolver.ts:57-63 — backslash-built
- * (win32 `join`) and forward-slash (fast-glob) paths must agree, and on POSIX
- * `toPosixPath` is a no-op so behavior is unchanged there.
+ * exercisable on POSIX. Both operands are normalized with `toPosixPath` before
+ * comparison so backslash-built (win32 `join`) and forward-slash (fast-glob)
+ * paths agree; on POSIX `toPosixPath` is a no-op.
  */
 export function samePath(a: string, b: string): boolean {
   return toPosixPath(a) === toPosixPath(b);
@@ -78,8 +75,7 @@ export function globalFunctionsPath(configDir: string): string {
 /**
  * `{defaultPlatformPaths().agentsDir}/{agentId}.md`
  *
- * Delegates to the PlatformPaths registry; no longer hardcodes
- * `~/.claude/agents` directly.
+ * Delegates to the PlatformPaths registry.
  */
 export function agentFilePath(agentId: string): string {
   return join(defaultPlatformPaths().agentsDir, `${agentId}.md`);

@@ -1,56 +1,58 @@
 import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
-import { functionRuntime } from "../function/runtime-state.ts";
-import { functionSessionState } from "../function/session-state.ts";
 import { ArtifactStore } from "../function/artifact-store.ts";
-import { recordSignal, hasSignal, getSignalPayload } from "./signal-ledger.ts";
-import { sessionSignalLedger } from "./session-signal-ledger.ts";
+import { recordSignal } from "./signal-ledger.ts";
 import { createSubLogger } from "../logger.ts";
-import { roleFunctionsMap } from "../resolver/registry.ts";
+import { stateRegistry } from "../core/state-registry.ts";
+import { SIGNAL_TYPES, TERMINATING_SIGNALS, PAUSING_SIGNALS, HANDOFF_SIGNALS, INFO_SIGNALS, ALL_SIGNAL_TYPES } from "./signal-constants.ts";
 import type { ResolvedFunction } from "../types.ts";
 
 const log = createSubLogger("signal-tool");
 
 /**
- * Cached name → function-spec index. Rebuilt only when the resolved function
- * map changes (role reload swaps arrays / keys).
+ * Build the out-of-band signal tool bound to one explicit role→functions map.
+ *
+ * The map is injected by the caller instead of importing a module-level
+ * registry, so each runtime (Pi included) hands the tool its canonical map.
+ * The name→spec index is cached per tool instance and rebuilt only when the
+ * bound map changes (role reload swaps keys or function arrays).
  */
-const specIndexCache: {
-  keys: string[];
-  arrays: ResolvedFunction[][];
-  byName: Map<string, ResolvedFunction[]>;
-} = { keys: [], arrays: [], byName: new Map() };
+export function createSignalTool(
+  functionsByRole: ReadonlyMap<string, ResolvedFunction[]>,
+) {
+  const specIndexCache: {
+    keys: string[];
+    arrays: ResolvedFunction[][];
+    byName: Map<string, ResolvedFunction[]>;
+  } = { keys: [], arrays: [], byName: new Map() };
 
-function functionSpecsFor(activeFns: ReadonlySet<string>): ResolvedFunction[] {
-  const keys = [...roleFunctionsMap.keys()];
-  const arrays = [...roleFunctionsMap.values()];
-  const stale = keys.length !== specIndexCache.keys.length
-    || keys.some((key, i) => key !== specIndexCache.keys[i])
-    || arrays.some((arr, i) => arr !== specIndexCache.arrays[i]);
-  if (stale) {
-    const byName = new Map<string, ResolvedFunction[]>();
-    for (const fns of arrays) {
-      for (const fn of fns) {
-        const list = byName.get(fn.name) ?? [];
-        list.push(fn);
-        byName.set(fn.name, list);
+  function functionSpecsFor(activeFns: ReadonlySet<string>): ResolvedFunction[] {
+    const keys = [...functionsByRole.keys()];
+    const arrays = [...functionsByRole.values()];
+    const stale = keys.length !== specIndexCache.keys.length
+      || keys.some((key, i) => key !== specIndexCache.keys[i])
+      || arrays.some((arr, i) => arr !== specIndexCache.arrays[i]);
+    if (stale) {
+      const byName = new Map<string, ResolvedFunction[]>();
+      for (const fns of arrays) {
+        for (const fn of fns) {
+          const list = byName.get(fn.name) ?? [];
+          list.push(fn);
+          byName.set(fn.name, list);
+        }
       }
+      specIndexCache.keys = keys;
+      specIndexCache.arrays = arrays;
+      specIndexCache.byName = byName;
     }
-    specIndexCache.keys = keys;
-    specIndexCache.arrays = arrays;
-    specIndexCache.byName = byName;
+    const result: ResolvedFunction[] = [];
+    for (const name of activeFns) {
+      const specs = specIndexCache.byName.get(name);
+      if (specs) result.push(...specs);
+    }
+    return result;
   }
-  const result: ResolvedFunction[] = [];
-  for (const name of activeFns) {
-    const specs = specIndexCache.byName.get(name);
-    if (specs) result.push(...specs);
-  }
-  return result;
-}
 
-import { SIGNAL_TYPES, TERMINATING_SIGNALS, PAUSING_SIGNALS, HANDOFF_SIGNALS, INFO_SIGNALS, ALL_SIGNAL_TYPES } from "./signal-constants.ts";
-
-export function createSignalTool() {
   return defineTool({
     description:
       "Emit an out-of-band control signal. Use this to indicate state transitions " +
@@ -72,16 +74,16 @@ export function createSignalTool() {
       }
 
       // ── Record signal at session level (before any function-state iteration) ──
-      sessionSignalLedger.record(sessionID, type, payload);
+      stateRegistry.sessionSignals.record(sessionID, type, payload);
       log.debug("session signal recorded", { sessionID, type });
 
       // ── Record the signal on every active function ───────────────────────
-      const activeFns = functionSessionState.getActive(sessionID);
+      const activeFns = stateRegistry.functions.getActive(sessionID);
       const artifacts = new ArtifactStore(context.directory);
       let recordedOnCount = 0;
 
       for (const fnName of activeFns) {
-        const st = functionRuntime.get(sessionID, fnName);
+        const st = stateRegistry.functionRuntime.get(sessionID, fnName);
         if (!st) continue;
 
         // 1. Write the signal and its payload to the ledger
@@ -98,7 +100,7 @@ export function createSignalTool() {
           }
         }
 
-        functionRuntime.markDirty();
+        stateRegistry.functionRuntime.markDirty();
         recordedOnCount++;
 
         log.debug("signal recorded", { fnName, type, phase: st.phase });

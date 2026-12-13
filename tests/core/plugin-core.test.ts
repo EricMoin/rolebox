@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { PluginCore, DescriptiveCycleError } from "../../src/core/plugin-core.ts";
+import { ServiceSupervisor } from "../../src/core/service-supervisor.ts";
 import type { PluginService } from "../../src/core/service.ts";
 import type { PluginContext } from "../../src/core/context.ts";
 import { opencodeCapabilities } from "../../src/platform/capabilities.ts";
@@ -37,6 +38,11 @@ function makeContext(core: PluginCore): PluginContext {
 // ── tests ──────────────────────────────────────────────────────────
 
 describe("PluginCore", () => {
+  it("owns a ServiceSupervisor for supervised service restarts", () => {
+    const core = new PluginCore();
+    expect(core.getSupervisor()).toBeInstanceOf(ServiceSupervisor);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -83,10 +89,15 @@ describe("PluginCore", () => {
       expect(svcB.dispose).toHaveBeenCalledTimes(1);
       expect(svcB.init).toHaveBeenCalledTimes(1);
 
-      // Order: A first, then B (topo-sorted: A before B)
+      // Two-phase restart: dependents dispose before their dependency, then
+      // init runs in forward topological order.
       const aDisposeOrder = (svcA.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.invocationCallOrder[0];
       const bDisposeOrder = (svcB.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.invocationCallOrder[0];
-      expect(aDisposeOrder).toBeLessThan(bDisposeOrder);
+      const aInitOrder = (svcA.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.invocationCallOrder[0];
+      const bInitOrder = (svcB.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.invocationCallOrder[0];
+      expect(bDisposeOrder).toBeLessThan(aDisposeOrder);
+      expect(aDisposeOrder).toBeLessThan(aInitOrder);
+      expect(aInitOrder).toBeLessThan(bInitOrder);
     });
 
     it("does not restart services that do not depend on the target", async () => {
@@ -169,8 +180,96 @@ describe("PluginCore", () => {
 
       (svcA.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
 
-      // The re-init error should propagate
-      expect(core.restartService(svcA.name)).rejects.toThrow("init boom");
+      // The re-init error should propagate and mark the service degraded.
+      await expect(core.restartService(svcA.name)).rejects.toThrow("init boom");
+      expect(core.isDegraded(svcA.name)).toBe(true);
+    });
+
+    it("clears a service's degraded flag after a successful restart", async () => {
+      const core = new PluginCore();
+      let attempts = 0;
+      const svc = makeService("flaky");
+      svc.init = vi.fn(async () => {
+        attempts++;
+        if (attempts === 1) throw new Error("first init fails");
+      });
+      core.registerService(svc);
+
+      await core.init(makeContext(core));
+      expect(core.isDegraded(svc.name)).toBe(true);
+
+      await core.restartService(svc.name);
+      expect(core.isDegraded(svc.name)).toBe(false);
+      expect(svc.health).toBeUndefined();
+    });
+
+    it("refuses restartService after dispose", async () => {
+      const core = new PluginCore();
+      const svc = makeService("alpha");
+      core.registerService(svc);
+      await core.init(makeContext(core));
+      await core.dispose();
+
+      (svc.init as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+      (svc.dispose as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mockClear();
+
+      await core.restartService(svc.name);
+      expect(svc.init).not.toHaveBeenCalled();
+      expect(svc.dispose).not.toHaveBeenCalled();
+    });
+
+    it("serializes concurrent restart requests without interleaving phases", async () => {
+      const core = new PluginCore();
+      const events: string[] = [];
+      const svc = makeService("alpha");
+      svc.init = vi.fn(async () => {
+        events.push("init");
+      });
+      svc.dispose = vi.fn(async () => {
+        events.push("dispose");
+      });
+      core.registerService(svc);
+      await core.init(makeContext(core));
+      events.length = 0;
+
+      await Promise.all([core.restartService(svc.name), core.restartService(svc.name)]);
+
+      expect(events).toEqual(["dispose", "init", "dispose", "init"]);
+    });
+
+    it("waits for an in-flight restart before disposing", async () => {
+      const core = new PluginCore();
+      const events: string[] = [];
+      let releaseInit!: () => void;
+      const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+      let initCalls = 0;
+      const svc = makeService("alpha");
+      svc.init = vi.fn(async () => {
+        initCalls++;
+        events.push(`init:${initCalls}`);
+        if (initCalls === 2) await initGate;
+      });
+      svc.dispose = vi.fn(async () => {
+        events.push("dispose");
+      });
+      core.registerService(svc);
+      await core.init(makeContext(core));
+      events.length = 0;
+
+      const restart = core.restartService(svc.name);
+      // Let the restart run its dispose await and enter the gated init.
+      for (let i = 0; i < 10 && events.length < 2; i++) {
+        await Promise.resolve();
+      }
+      expect(events).toEqual(["dispose", "init:2"]);
+
+      const dispose = core.dispose();
+      await Promise.resolve();
+      // The restart is blocked in its init phase; dispose must not run yet.
+      expect(events).toEqual(["dispose", "init:2"]);
+      releaseInit();
+      await Promise.all([restart, dispose]);
+      expect(events).toEqual(["dispose", "init:2", "dispose"]);
     });
   });
 
@@ -183,6 +282,28 @@ describe("PluginCore", () => {
       core.registerService(svcA);
 
       await expect(core.init(makeContext(core))).rejects.toThrow("critical boom");
+    });
+
+    it("disposes already initialized services in reverse order when a critical init fails", async () => {
+      const core = new PluginCore();
+      const disposed: string[] = [];
+      const svcA = makeService("a");
+      svcA.dispose = vi.fn(async () => { disposed.push("a"); });
+      const svcB = makeService("b");
+      svcB.dispose = vi.fn(async () => { disposed.push("b"); });
+      const svcCritical = makeService("critical");
+      svcCritical.critical = true;
+      svcCritical.init = vi.fn(async () => { throw new Error("critical boom"); });
+      core.registerService(svcA);
+      core.registerService(svcB);
+      core.registerService(svcCritical);
+
+      await expect(core.init(makeContext(core))).rejects.toThrow("critical boom");
+      expect(disposed).toEqual(["b", "a"]);
+
+      // Follow-up dispose is a no-op instead of double-disposing.
+      await core.dispose();
+      expect(disposed).toEqual(["b", "a"]);
     });
 
     it("resolves when an optional (non-critical) service fails to init, marking it degraded", async () => {
@@ -227,21 +348,20 @@ describe("PluginCore", () => {
       expect(cInit).toHaveBeenCalledTimes(1);
     });
 
-    it("rejects critical service even when optional services also degrade", async () => {
+    it("rejects a critical service even when an optional service degraded earlier", async () => {
       const core = new PluginCore();
-      const svcA = makeService("a");
-      svcA.critical = true;
-      svcA.init = vi.fn(() => Promise.reject(new Error("critical boom")));
-      const svcB = makeService("b"); // optional, will never init
-      const bInit = vi.fn(() => Promise.resolve());
-      svcB.init = bInit;
-      core.registerService(svcB);
-      core.registerService(svcA);
+      const svcOptional = makeService("optional");
+      svcOptional.init = vi.fn(() => Promise.reject(new Error("optional boom")));
+      const svcCritical = makeService("critical");
+      svcCritical.critical = true;
+      svcCritical.init = vi.fn(() => Promise.reject(new Error("critical boom")));
+      core.registerService(svcOptional);
+      core.registerService(svcCritical);
 
       await expect(core.init(makeContext(core))).rejects.toThrow("critical boom");
-      // B's init was never called because topoSort might order A first
-      // (no dependency between A and B, order depends on insertion order)
-      // Just verify the rejection propagates
+      expect(svcOptional.init).toHaveBeenCalledTimes(1);
+      expect(svcOptional.dispose).toHaveBeenCalledTimes(1);
+      expect(svcCritical.init).toHaveBeenCalledTimes(1);
     });
   });
 

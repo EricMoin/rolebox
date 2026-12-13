@@ -390,7 +390,6 @@ describe("stale-timeout safety in evaluateAndComplete", () => {
       cleanupTask: vi.fn(() => {}),
       sessionMonitor: { verifyExistence: vi.fn(() => Promise.resolve("exists" as const)) },
       progressStore: { addProgressEvent: vi.fn(() => {}), clearProgress: vi.fn(() => {}) },
-      clearEmittedThresholds: vi.fn(() => {}),
       deleteTaskCheckpoint: vi.fn(() => Promise.resolve()),
       taskTerminatedListeners: new Map(),
       sidecarGCTimers: new Map(),

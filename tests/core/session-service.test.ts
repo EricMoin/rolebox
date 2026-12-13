@@ -53,13 +53,6 @@ describe("SessionService", () => {
   });
 
   describe("init", () => {
-    it("initializes from ctx.session and completes successfully", async () => {
-      const svc = new SessionService();
-      const ctx = makeMinimalContext();
-
-      await expect(svc.init(ctx)).resolves.toBeUndefined();
-    });
-
     it("initializes sessionClient accessible via getSessionClient", async () => {
       const svc = new SessionService();
       const ctx = makeMinimalContext();
@@ -83,12 +76,8 @@ describe("SessionService", () => {
       expect(a).toBe(b);
     });
 
-    it("throws if called before init", () => {
+    it("returns undefined before init", () => {
       const svc = new SessionService();
-      // sessionClient is declared with `!` — calling before init accesses
-      // the uninitialized property (undefined). The method returns undefined
-      // since there is no guard; we just verify it does not crash internally.
-      // An undefined return is acceptable pre-init.
       const sc = svc.getSessionClient();
       expect(sc).toBeUndefined();
     });
@@ -101,40 +90,23 @@ describe("SessionService", () => {
       await svc.init(ctx);
 
       const tools = svc.getTools();
-      expect(tools).toBeDefined();
-      expect(Object.keys(tools).length).toBe(6);
-
-      expect(tools.session_list).toBeDefined();
-      expect(tools.session_read).toBeDefined();
-      expect(tools.session_search).toBeDefined();
-      expect(tools.session_info).toBeDefined();
-      expect(tools.session_diff).toBeDefined();
-      expect(tools.session_fork).toBeDefined();
-    });
-
-    it("each tool entry is an object (tool definition)", async () => {
-      const svc = new SessionService();
-      const ctx = makeMinimalContext();
-      await svc.init(ctx);
-
-      const tools = svc.getTools();
-      for (const [key, tool] of Object.entries(tools)) {
-        expect(typeof tool).toBe("object");
-        expect(tool).not.toBeNull();
+      expect(Object.keys(tools).sort()).toEqual([
+        "session_diff",
+        "session_fork",
+        "session_info",
+        "session_list",
+        "session_read",
+        "session_search",
+      ]);
+      for (const tool of Object.values(tools)) {
+        expect(tool).toBeDefined();
+        expect(typeof tool.execute).toBe("function");
       }
     });
   });
 
   describe("dispose", () => {
-    it("resolves to undefined (no-op)", async () => {
-      const svc = new SessionService();
-      const ctx = makeMinimalContext();
-      await svc.init(ctx);
-
-      await expect(svc.dispose()).resolves.toBeUndefined();
-    });
-
-    it("does not throw even when called multiple times", async () => {
+    it("is idempotent and leaves the wired session and health intact", async () => {
       const svc = new SessionService();
       const ctx = makeMinimalContext();
       await svc.init(ctx);
@@ -142,6 +114,9 @@ describe("SessionService", () => {
       await expect(svc.dispose()).resolves.toBeUndefined();
       await expect(svc.dispose()).resolves.toBeUndefined();
       await expect(svc.dispose()).resolves.toBeUndefined();
+
+      expect(svc.getSessionClient()).toBe(ctx.session);
+      expect(svc.health()).toEqual({ status: "healthy" });
     });
   });
 

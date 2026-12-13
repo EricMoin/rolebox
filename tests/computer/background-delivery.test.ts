@@ -255,6 +255,65 @@ describe("delivery config fail-closed behavior and unified state machine", () =>
     clearComputerDeliveryCache();
     const malformed = resolveComputerDelivery({ globalConfigPath: globalPath, projectConfigPath: projectPath, env: {} });
     expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.error).toContain("could not parse");
+      expect(malformed.error).toContain("refusing to silently default to foreground");
+    }
+  });
+
+  it("uses the shared workspace project path and invalidates the cached parse on file change", () => {
+    const worktree = makeWorktree();
+    const projectDir = join(worktree, ".rolebox");
+    const projectPath = join(projectDir, "config.json");
+    const globalPath = join(worktree, "global.yaml");
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(globalPath, "computerDelivery: background\n");
+    writeFileSync(projectPath, JSON.stringify({ computerDelivery: "auto" }));
+
+    const sources = { workspaceDir: worktree, globalConfigPath: globalPath, env: {} };
+    expect(resolveComputerDelivery(sources)).toEqual({ ok: true, mode: "auto", source: "project" });
+    // Cached result stays stable while the file is unchanged.
+    expect(resolveComputerDelivery(sources)).toEqual({ ok: true, mode: "auto", source: "project" });
+
+    // Changing the file invalidates the mtime/size cache entry (no clear()).
+    writeFileSync(projectPath, JSON.stringify({ computerDelivery: "foreground" }));
+    expect(resolveComputerDelivery(sources)).toEqual(
+      { ok: true, mode: "foreground", source: "project" },
+    );
+
+    // Invalid value fails closed and does not fall through to the global file.
+    writeFileSync(projectPath, JSON.stringify({ computerDelivery: "bogus" }));
+    const invalid = resolveComputerDelivery(sources);
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.error).toContain("invalid computerDelivery value");
+      expect(invalid.error).toContain(projectPath);
+    }
+
+    // Non-object documents are rejected rather than treated as absent.
+    writeFileSync(projectPath, JSON.stringify(["background"]));
+    const nonObject = resolveComputerDelivery(sources);
+    expect(nonObject.ok).toBe(false);
+    if (!nonObject.ok) {
+      expect(nonObject.error).toContain("not a valid config object");
+    }
+  });
+
+  it("reports unreadable config files with the existing parse failure contract", () => {
+    const worktree = makeWorktree();
+    const projectAsDir = join(worktree, "project-config-dir");
+    mkdirSync(projectAsDir);
+    const result = resolveComputerDelivery({
+      workspaceDir: worktree,
+      projectConfigPath: projectAsDir,
+      globalConfigPath: join(worktree, "missing.yaml"),
+      env: {},
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toContain(`could not parse ${projectAsDir}`);
+      expect(result.error).toContain("while checking computerDelivery");
+    }
   });
 
   it("refuses computer_screenshot(delivery=background) without window_id and keeps identical dry_run schema for auto across screenshot and input", async () => {

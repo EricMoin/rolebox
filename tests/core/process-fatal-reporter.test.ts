@@ -169,21 +169,44 @@ describe("ProcessFatalReporter", () => {
     expect(entries[0].message).toBe("first");
   });
 
-  it("never throws when the flush or the report sink throws", () => {
+  it("isolates flush and report failures and still deduplicates per event type", () => {
     const target = makeTarget();
+    const flush = vi.fn(() => {
+      throw new Error("flush exploded");
+    });
+    const report = vi.fn(() => {
+      throw new Error("report exploded");
+    });
     const reporter = new ProcessFatalReporter({
       target: target as any,
-      flush: () => {
-        throw new Error("flush exploded");
-      },
-      report: () => {
-        throw new Error("report exploded");
-      },
+      flush,
+      report,
     });
     reporter.install();
 
-    const handler = target.listeners.get("unhandledRejection")!;
-    expect(() => handler(new Error("boom"))).not.toThrow();
+    const rejection = target.listeners.get("unhandledRejection")!;
+    expect(() => rejection(new Error("boom"))).not.toThrow();
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      type: "unhandledRejection",
+      message: "boom",
+    }));
+
+    // Duplicate events of the same type stay no-ops even though both sinks threw.
+    expect(() => rejection(new Error("again"))).not.toThrow();
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    // The other event type is still reported; the flush stays single-shot.
+    const uncaught = target.listeners.get("uncaughtException")!;
+    expect(() => uncaught(new Error("crash"))).not.toThrow();
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(2);
+    expect(report).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "uncaughtException",
+      message: "crash",
+    }));
   });
 
   it("writes nothing to stderr by default", () => {
@@ -384,6 +407,101 @@ describe("ProcessFatalReporter", () => {
       target.listeners.get("unhandledRejection")![0]("rejected");
 
       expect(entries).toHaveLength(1);
+      expect(exitSpy).toHaveBeenCalledTimes(1);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      (process as any).exit = originalExit;
+    }
+  });
+
+  it("an unhandledRejection does not suppress a later sole-owner uncaughtException", () => {
+    const target = makeCountingTarget();
+    const entries: ProcessFatalEntry[] = [];
+    const flush = vi.fn(() => {});
+    const exitSpy = vi.fn(() => {});
+    const originalExit = (process as any).exit;
+    (process as any).exit = exitSpy;
+
+    try {
+      const reporter = new ProcessFatalReporter({
+        target: target as any,
+        flush,
+        report: (entry) => entries.push(entry),
+      });
+      reporter.install();
+
+      target.listeners.get("unhandledRejection")![0]("background rejection");
+      target.listeners.get("uncaughtException")![0](new Error("real crash"));
+
+      expect(entries.map((entry) => entry.type)).toEqual([
+        "unhandledRejection",
+        "uncaughtException",
+      ]);
+      expect(entries[1].message).toBe("real crash");
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(exitSpy).toHaveBeenCalledTimes(1);
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      (process as any).exit = originalExit;
+    }
+  });
+
+  it("deduplicates repeated events per event type while keeping each type once", () => {
+    const target = makeCountingTarget();
+    const entries: ProcessFatalEntry[] = [];
+    const flush = vi.fn(() => {});
+    const exitSpy = vi.fn(() => {});
+    const originalExit = (process as any).exit;
+    (process as any).exit = exitSpy;
+
+    try {
+      const reporter = new ProcessFatalReporter({
+        target: target as any,
+        flush,
+        report: (entry) => entries.push(entry),
+      });
+      reporter.install();
+
+      target.listeners.get("unhandledRejection")![0]("first rejection");
+      target.listeners.get("unhandledRejection")![0]("second rejection");
+      target.listeners.get("uncaughtException")![0](new Error("first crash"));
+      target.listeners.get("uncaughtException")![0](new Error("second crash"));
+
+      expect(entries.map((entry) => [entry.type, entry.message])).toEqual([
+        ["unhandledRejection", "first rejection"],
+        ["uncaughtException", "first crash"],
+      ]);
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(exitSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (process as any).exit = originalExit;
+    }
+  });
+
+  it("reports both types even when uncaughtException arrives first", () => {
+    const target = makeCountingTarget();
+    const entries: ProcessFatalEntry[] = [];
+    const flush = vi.fn(() => {});
+    const exitSpy = vi.fn(() => {});
+    const originalExit = (process as any).exit;
+    (process as any).exit = exitSpy;
+
+    try {
+      const reporter = new ProcessFatalReporter({
+        target: target as any,
+        flush,
+        report: (entry) => entries.push(entry),
+      });
+      reporter.install();
+
+      target.listeners.get("uncaughtException")![0](new Error("crash first"));
+      target.listeners.get("unhandledRejection")![0]("later rejection");
+
+      expect(entries.map((entry) => entry.type)).toEqual([
+        "uncaughtException",
+        "unhandledRejection",
+      ]);
+      expect(flush).toHaveBeenCalledTimes(1);
       expect(exitSpy).toHaveBeenCalledTimes(1);
       expect(exitSpy).toHaveBeenCalledWith(1);
     } finally {

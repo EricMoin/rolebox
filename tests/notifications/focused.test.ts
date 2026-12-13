@@ -132,7 +132,6 @@ describe("NotificationManager – focused", () => {
 
     mgr.handleToolBefore("ses_q", "askUser", { questions: [{ question: "What color?" }] }, "helper");
 
-    await new Promise((r) => setTimeout(r, 200));
     await waitForNotificationLog(logFile);
     const parsed = JSON.parse(readFileSync(logFile, "utf-8").trim());
     expect(parsed.eventType).toBe("question");
@@ -147,9 +146,12 @@ describe("NotificationManager – focused", () => {
       channels: [{ kind: NOTIFICATION_CHANNEL_KINDS.File, enabled: true, path: logFile }],
     });
 
+    const notify = vi.spyOn(mgr, "notify");
+
     mgr.handleToolBefore("ses_q2", "someOtherTool", {}, "helper");
 
-    await new Promise((r) => setTimeout(r, 200));
+    await Promise.resolve();
+    expect(notify).not.toHaveBeenCalled();
     expect(existsSync(logFile)).toBe(false);
     await mgr.dispose();
   });
@@ -204,7 +206,6 @@ describe("NotificationManager – focused", () => {
       questionText: "Proceed?",
     });
 
-    await new Promise((r) => setTimeout(r, 100));
     await waitForNotificationLog(logFile);
     const parsed = JSON.parse(readFileSync(logFile, "utf-8").trim());
     expect(parsed.body).toContain("Proceed?");
@@ -229,7 +230,6 @@ describe("NotificationManager – focused", () => {
 
     mgr.scheduleIdle("ses_idle_c", "customAgent");
 
-    await new Promise((r) => setTimeout(r, 150));
     await waitForNotificationLog(logFile);
     const parsed = JSON.parse(readFileSync(logFile, "utf-8").trim());
     expect(parsed.eventType).toBe("idle");
@@ -238,13 +238,19 @@ describe("NotificationManager – focused", () => {
   });
 
   it("dispose is safe after scheduler fires", async () => {
+    vi.useFakeTimers();
     const mgr = createManager({ idleDelayMs: 10 });
+    try {
+      mgr.scheduleIdle("ses_disp", "agent");
+      await vi.advanceTimersByTimeAsync(10);
 
-    mgr.scheduleIdle("ses_disp", "agent");
-    await new Promise((r) => setTimeout(r, 50));
-
-    // Should not throw
-    await expect(mgr.dispose()).resolves.toBeUndefined();
+      // Should not throw
+      await expect(mgr.dispose()).resolves.toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await mgr.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("dispose with channel cache populated is safe", async () => {
@@ -264,14 +270,20 @@ describe("NotificationManager – focused", () => {
 
   it("handleDispatchComplete and handleLoopComplete are idempotent", async () => {
     const mgr = createManager();
+    const notify = vi.spyOn(mgr, "notify").mockResolvedValue(undefined);
 
-    // These fire async, but should never throw
     mgr.handleDispatchComplete("ses_dc1");
     mgr.handleDispatchComplete("ses_dc1"); // second call
     mgr.handleLoopComplete("ses_lc1");
     mgr.handleLoopComplete("ses_lc1"); // second call
 
-    await new Promise((r) => setTimeout(r, 100));
+    await Promise.resolve();
+    expect(notify.mock.calls.map(([options]) => options.eventType)).toEqual([
+      NOTIFICATION_EVENT_TYPES.DispatchComplete,
+      NOTIFICATION_EVENT_TYPES.DispatchComplete,
+      NOTIFICATION_EVENT_TYPES.LoopComplete,
+      NOTIFICATION_EVENT_TYPES.LoopComplete,
+    ]);
     await mgr.dispose();
   });
 
@@ -344,6 +356,7 @@ describe("NotificationScheduler – focused", () => {
   let fireCount: number;
 
   beforeEach(() => {
+    vi.useFakeTimers();
     scheduler = createScheduler({
       idleDelayMs: 50,
       activityGracePeriodMs: 0,
@@ -354,6 +367,8 @@ describe("NotificationScheduler – focused", () => {
 
   afterEach(() => {
     scheduler.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
   });
 
   it("activity during grace period does NOT cancel timer", async () => {
@@ -362,15 +377,20 @@ describe("NotificationScheduler – focused", () => {
       activityGracePeriodMs: 200, // 200ms grace
       maxTrackedSessions: 10,
     });
+    try {
+      s.scheduleIdleNotification("ses_grace", () => { fireCount++; });
+      // Activity immediately — within grace period
+      s.markSessionActivity("ses_grace");
 
-    s.scheduleIdleNotification("ses_grace", () => { fireCount++; });
-    // Activity immediately — within grace period
-    s.markSessionActivity("ses_grace");
-
-    await new Promise((r) => setTimeout(r, 120));
-    // Timer should still fire because grace period protected it
-    expect(fireCount).toBe(1);
-    s.dispose();
+      await vi.advanceTimersByTimeAsync(49);
+      expect(fireCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      // Timer should still fire because grace period protected it
+      expect(fireCount).toBe(1);
+    } finally {
+      s.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("activity AFTER grace period cancels timer", async () => {
@@ -379,17 +399,20 @@ describe("NotificationScheduler – focused", () => {
       activityGracePeriodMs: 30,
       maxTrackedSessions: 10,
     });
+    try {
+      s.scheduleIdleNotification("ses_grace2", () => { fireCount++; });
 
-    s.scheduleIdleNotification("ses_grace2", () => { fireCount++; });
+      // Advance to the end of the grace period, then mark activity
+      await vi.advanceTimersByTimeAsync(30);
+      s.markSessionActivity("ses_grace2");
 
-    // Wait past grace period, then mark activity
-    await new Promise((r) => setTimeout(r, 60));
-    s.markSessionActivity("ses_grace2");
-
-    await new Promise((r) => setTimeout(r, 100));
-    // Timer should have been cancelled
-    expect(fireCount).toBe(0);
-    s.dispose();
+      await vi.advanceTimersByTimeAsync(70);
+      // Timer should have been cancelled
+      expect(fireCount).toBe(0);
+    } finally {
+      s.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("cancelSession removes all state for session", () => {
@@ -452,7 +475,7 @@ describe("NotificationScheduler – focused", () => {
     expect(fireCount).toBe(0);
   });
 
-  it("executeNotification for already-notified session cleans up without firing", () => {
+  it("executeNotification for already-notified session cleans up without firing", async () => {
     scheduler.scheduleIdleNotification("ses_noted", () => { fireCount++; });
 
     // Manually set notified flag
@@ -464,6 +487,10 @@ describe("NotificationScheduler – focused", () => {
     expect(fireCount).toBe(0);
     // Timer reference should be cleaned up
     expect(state.pendingTimers.has("ses_noted")).toBe(false);
+    // The orphaned timer firing later still observes the notified flag and
+    // leaves the callback uncalled.
+    await vi.advanceTimersByTimeAsync(50);
+    expect(fireCount).toBe(0);
   });
 
   it("dispose resets all internal state", () => {
@@ -504,19 +531,28 @@ describe("NotificationThrottle – focused", () => {
     t2.dispose();
   });
 
-  it("prune() removes expired entries", async () => {
+  it("prune() removes expired entries", () => {
+    const now = vi.spyOn(Date, "now");
     const t = new NotificationThrottle({ windowMs: 50, maxPerWindow: 5 });
-    t.allow("ses_1", "idle");
-    t.allow("ses_1", "error");
+    try {
+      now.mockReturnValue(1_000_000);
+      t.allow("ses_1", "idle");
+      t.allow("ses_1", "error");
 
-    expect(t.stats().keys).toBe(2);
+      expect(t.stats().keys).toBe(2);
 
-    // Wait for window to expire
-    await new Promise((r) => setTimeout(r, 100));
-    t.prune();
+      now.mockReturnValue(1_000_049);
+      t.prune();
+      expect(t.stats().keys).toBe(2);
 
-    expect(t.stats().keys).toBe(0);
-    t.dispose();
+      // Past the window the entries are expired and pruned.
+      now.mockReturnValue(1_000_051);
+      t.prune();
+      expect(t.stats().keys).toBe(0);
+    } finally {
+      t.dispose();
+      now.mockRestore();
+    }
   });
 
   it("prune() is a no-op when windowMs is 0 (nothing tracked)", () => {
@@ -528,17 +564,21 @@ describe("NotificationThrottle – focused", () => {
     t.dispose();
   });
 
-  it("burst: rapid calls then wait — allows after window", async () => {
+  it("burst: rapid calls then wait — allows after window", () => {
+    const now = vi.spyOn(Date, "now");
     const t = new NotificationThrottle({ windowMs: 100, maxPerWindow: 2 });
-
-    // First two allowed
-    expect(t.allow("ses_burst", "idle")).toBe(true);
-    expect(t.allow("ses_burst", "idle")).toBe(false); // < 1000ms interval
-    await new Promise((r) => setTimeout(r, 1100));
-    expect(t.allow("ses_burst", "idle")).toBe(true);
-    expect(t.allow("ses_burst", "idle")).toBe(false); // < 1000ms again
-
-    t.dispose();
+    try {
+      now.mockReturnValue(1_000_000);
+      // First two allowed
+      expect(t.allow("ses_burst", "idle")).toBe(true);
+      expect(t.allow("ses_burst", "idle")).toBe(false); // < 1000ms interval
+      now.mockReturnValue(1_001_100);
+      expect(t.allow("ses_burst", "idle")).toBe(true);
+      expect(t.allow("ses_burst", "idle")).toBe(false); // < 1000ms again
+    } finally {
+      t.dispose();
+      now.mockRestore();
+    }
   });
 
   it("per-event-type with windowMs=0 removes per-type limit (hard 1s interval still applies)", () => {

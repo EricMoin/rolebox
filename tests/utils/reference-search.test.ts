@@ -56,11 +56,11 @@ async function execTool(
   return typeof result === "string" ? result : result.output;
 }
 
-describe("reference-search concurrency cap", () => {
-  it("handles 22 reference files without crashing and returns correct results", async () => {
-    // Create 22 reference files across 3 roles
-    const files: { relPath: string; name: string; roleId: string }[] = [];
+describe("reference-search across many files", () => {
+  let tool: ReturnType<typeof createReferenceSearchTool>;
 
+  beforeEach(async () => {
+    const files: { relPath: string; name: string; roleId: string }[] = [];
     for (let i = 0; i < 22; i++) {
       const roleId = i < 8 ? "role-a" : i < 16 ? "role-b" : "role-c";
       files.push({
@@ -69,96 +69,79 @@ describe("reference-search concurrency cap", () => {
         roleId,
       });
     }
-
     for (const f of files) {
-      const idx = parseInt(f.name.split("-")[1], 10);
+      const idx = parseInt(f.name.split("-")[1]!, 10);
       await writeRef(
         f.relPath,
         `# Document ${idx}\n\nThis is a common reference file.\n\nThe unique identifier is zebra-${idx}.\n\nAdditional line for context.\n`,
       );
     }
-
-    // Build ResolvedRole objects
-    const roleA = makeRole(
-      "role-a",
-      files
-        .filter((f) => f.roleId === "role-a")
-        .map((f) => ({
-          name: f.name,
-          filePath: path.join(tmpDir, f.relPath),
-          description: `Document ${f.name}`,
-        })),
+    const roles = ["role-a", "role-b", "role-c"].map((roleId) =>
+      makeRole(
+        roleId,
+        files
+          .filter((f) => f.roleId === roleId)
+          .map((f) => ({
+            name: f.name,
+            filePath: path.join(tmpDir, f.relPath),
+            description: `Document ${f.name}`,
+          })),
+      ),
     );
-    const roleB = makeRole(
-      "role-b",
-      files
-        .filter((f) => f.roleId === "role-b")
-        .map((f) => ({
-          name: f.name,
-          filePath: path.join(tmpDir, f.relPath),
-          description: `Document ${f.name}`,
-        })),
-    );
-    const roleC = makeRole(
-      "role-c",
-      files
-        .filter((f) => f.roleId === "role-c")
-        .map((f) => ({
-          name: f.name,
-          filePath: path.join(tmpDir, f.relPath),
-          description: `Document ${f.name}`,
-        })),
-    );
+    tool = createReferenceSearchTool(roles);
+  });
 
-    const tool = createReferenceSearchTool([roleA, roleB, roleC]);
-
-    // --- Test 1: search for "common" — matches in all 22 files ---
-    const result1 = await execTool(tool, {
+  it("returns matches from all 22 reference files", async () => {
+    const result = await execTool(tool, {
       query: "common",
       case_sensitive: false,
       limit: 50,
       context_lines: 1,
     });
-
-    expect(result1).toContain("Found");
-    expect(result1).toContain("match(es)");
-    expect(result1).toContain("22 file(s)");
+    expect(result).toContain("Found 22 match(es) across 22 file(s).");
     for (let i = 0; i < 22; i++) {
-      expect(result1).toContain(`doc-${i}`);
+      expect(result).toContain(`doc-${i}`);
     }
+  });
 
-    // --- Test 2: search for a unique zebra token — exactly one match ---
-    const result2 = await execTool(tool, {
+  it("finds a unique matching line", async () => {
+    const result = await execTool(tool, {
       query: "zebra-5",
       case_sensitive: false,
       limit: 10,
       context_lines: 1,
     });
-    expect(result2).toContain("Found 1 match(es)");
-    expect(result2).toContain("zebra-5");
+    expect(result).toContain("Found 1 match(es) across 1 file(s).");
+    expect(result).toContain("doc-5");
+    expect(result).toContain("zebra-5");
+  });
 
-    // --- Test 3: case-sensitive search ---
-    const result3 = await execTool(tool, {
+  it("respects case-sensitive search", async () => {
+    const result = await execTool(tool, {
       query: "COMMON",
       case_sensitive: true,
       limit: 10,
       context_lines: 1,
     });
-    expect(result3).toContain('No matches for "COMMON"');
+    expect(result).toContain('No matches for "COMMON"');
+  });
 
-    // --- Test 4: search with role_id filter ---
-    const result4 = await execTool(tool, {
+  it("filters matches by role_id", async () => {
+    const result = await execTool(tool, {
       query: "common",
       case_sensitive: false,
       limit: 50,
       context_lines: 0,
       role_id: "role-a",
     });
-    expect(result4).toContain("role-a");
-    expect(result4).not.toContain("role-b");
-    expect(result4).not.toContain("role-c");
+    expect(result).toContain("Found 8 match(es) across 8 file(s).");
+    expect(result).toContain("role-a");
+    expect(result).not.toContain("role-b");
+    expect(result).not.toContain("role-c");
   });
+});
 
+describe("reference-search edge cases", () => {
   it("handles 0 reference files gracefully", async () => {
     const tool = createReferenceSearchTool([]);
     const output = await execTool(tool, {
@@ -169,15 +152,46 @@ describe("reference-search concurrency cap", () => {
     expect(output).toContain("No reference documents found");
   });
 
-  it("preserves result ordering by filePath then lineNumber", async () => {
-    const fileB = await writeRef(
-      "file-b.md",
-      "alpha\nbeta\ncharlie\n",
+  it("counts every matched file in the header even when output is limited", async () => {
+    const fileA = await writeRef("file-a.md", "alpha\n");
+    const fileB = await writeRef("file-b.md", "alpha\n");
+    const role = makeRole("test-role", [
+      { name: "file-a", filePath: fileA, description: "File A" },
+      { name: "file-b", filePath: fileB, description: "File B" },
+    ]);
+    const tool = createReferenceSearchTool([role]);
+    const output = await execTool(tool, {
+      query: "alpha",
+      limit: 1,
+      context_lines: 0,
+    });
+    expect(output).toContain("Found 2 match(es) (showing first 1) across 2 file(s).");
+  });
+
+  it("normalizes CRLF, truncates long lines and escapes inline markdown in matched lines", async () => {
+    const longTail = "x".repeat(400);
+    const file = await writeRef(
+      "doc.md",
+      "first\r\n**bold** `code` target " + longTail + "\r\nlast\r\n",
     );
-    const fileA = await writeRef(
-      "file-a.md",
-      "alpha\nbeta\ncharlie\ndelta\n",
-    );
+    const role = makeRole("test-role", [{ name: "doc", filePath: file, description: "Doc" }]);
+    const tool = createReferenceSearchTool([role]);
+    const output = await execTool(tool, {
+      query: "target",
+      limit: 10,
+      context_lines: 1,
+    });
+    expect(output).not.toContain("\r");
+    expect(output).toContain("\\*\\*bold\\*\\* \\`code\\` target ");
+    expect(output).toContain("\u2026");
+    expect(output).not.toContain(longTail);
+    // line numbers follow the CRLF-split lines (still line 2)
+    expect(output).toContain("doc.md:2");
+  });
+
+  it("orders matches by filePath then lineNumber", async () => {
+    const fileB = await writeRef("file-b.md", "alpha\nbeta\nalpha\ngamma\n");
+    const fileA = await writeRef("file-a.md", "beta\nalpha\n");
 
     const role = makeRole("test-role", [
       { name: "file-b", filePath: fileB, description: "File B" },
@@ -192,11 +206,11 @@ describe("reference-search concurrency cap", () => {
       context_lines: 0,
     });
 
-    // file-a.md sorts before file-b.md lexicographically
-    const fileAIndex = output.indexOf("file-a.md");
-    const fileBIndex = output.indexOf("file-b.md");
+    const fileAIndex = output.indexOf("file-a.md:");
+    const fileBMatches = [...output.matchAll(/File: .*file-b\.md:(\d+)/g)].map((match) => Number(match[1]));
+    expect(output).toContain("Found 3 match(es) across 2 file(s).");
     expect(fileAIndex).toBeGreaterThan(0);
-    expect(fileBIndex).toBeGreaterThan(0);
-    expect(fileAIndex).toBeLessThan(fileBIndex);
+    expect(fileBMatches).toEqual([1, 3]);
+    expect(fileAIndex).toBeLessThan(output.indexOf("file-b.md:"));
   });
 });

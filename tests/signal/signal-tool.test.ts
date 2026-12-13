@@ -36,7 +36,7 @@ const makeContext = (sessionID = "test-session"): CanonicalToolContext => ({
 // ── Standalone tool tests (no FSM dependency) ────────────────────────
 
 describe("signal tool", () => {
-  const tool = createSignalTool();
+  const tool = createSignalTool(roleFunctionsMap);
   const ctx = makeContext();
 
   // standalone tests expect no active functions — ensure other test suites
@@ -132,7 +132,7 @@ describe("signal tool", () => {
 describe("signal tool FSM integration", () => {
   let tmpDir: string;
   let sessionID: string;
-  const tool = createSignalTool();
+  const tool = createSignalTool(roleFunctionsMap);
 
   beforeEach(() => {
     sessionID = "fsm-test-session";
@@ -369,7 +369,7 @@ describe("signal tool hardening", () => {
   it("rejects an invalid direct-call type before touching the session ledger", async () => {
     const sessionID = "signal-invalid-type";
     sessionSignalLedger.clearSession(sessionID);
-    const tool = createSignalTool();
+    const tool = createSignalTool(roleFunctionsMap);
     await expect(tool.execute({ type: "not_a_signal" as never }, makeContext(sessionID))).rejects.toThrow(
       /Unrecognized signal type/,
     );
@@ -393,7 +393,7 @@ describe("signal tool hardening", () => {
         observe: [{ on: "tool_after", tool: "signal", capture_payload_as: "capture-a" }],
       } as unknown as ResolvedFunction]);
 
-      const tool = createSignalTool();
+      const tool = createSignalTool(roleFunctionsMap);
       const context = { ...makeContext(sessionID), directory: tmpDir };
       await tool.execute({ type: "answer", payload: { first: true } }, context);
       const artifacts = new ArtifactStore(tmpDir);
@@ -415,6 +415,79 @@ describe("signal tool hardening", () => {
     } finally {
       roleFunctionsMap.clear();
       for (const [key, value] of previous) roleFunctionsMap.set(key, value);
+      functionRuntime.clearSession(sessionID);
+      functionSessionState.clear(sessionID);
+      sessionSignalLedger.clearSession(sessionID);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("captures payload artifacts from its explicitly injected map, not the shared registry", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "signal-injected-map-"));
+    const sessionID = "signal-injected-map-session";
+    const previous = new Map(roleFunctionsMap);
+    const markerFun = (artifact: string): ResolvedFunction => ({
+      name: "capture-fn",
+      description: "",
+      content: "",
+      filePath: "",
+      source: "builtin",
+      observe: [{ on: "tool_after", tool: "signal", capture_payload_as: artifact }],
+    } as unknown as ResolvedFunction);
+    const injected = new Map<string, ResolvedFunction[]>([
+      ["role-injected", [markerFun("capture-injected")]],
+    ]);
+    functionRuntime.init(sessionID, "capture-fn", 1);
+    functionSessionState.activate(sessionID, ["capture-fn"]);
+    try {
+      // Make the shared registry disagree with the injected map so the test
+      // fails if the tool falls back to any module-level map.
+      roleFunctionsMap.clear();
+      roleFunctionsMap.set("role-global", [markerFun("capture-global")]);
+      const tool = createSignalTool(injected);
+      const context = { ...makeContext(sessionID), directory: tmpDir };
+      await tool.execute({ type: "answer", payload: { via: "injected" } }, context);
+
+      const artifacts = new ArtifactStore(tmpDir);
+      expect(artifacts.exists(sessionID, "capture-injected")).toBe(true);
+      expect(artifacts.read(sessionID, "capture-injected")).toContain('"via":"injected"');
+      expect(artifacts.exists(sessionID, "capture-global")).toBe(false);
+    } finally {
+      roleFunctionsMap.clear();
+      for (const [key, value] of previous) roleFunctionsMap.set(key, value);
+      functionRuntime.clearSession(sessionID);
+      functionSessionState.clear(sessionID);
+      sessionSignalLedger.clearSession(sessionID);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps per-tool spec indexes isolated across tools bound to different maps", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "signal-multi-map-"));
+    const sessionID = "signal-multi-map-session";
+    const makeSpec = (artifact: string): ResolvedFunction => ({
+      name: "capture-fn",
+      description: "",
+      content: "",
+      filePath: "",
+      source: "builtin",
+      observe: [{ on: "tool_after", tool: "signal", capture_payload_as: artifact }],
+    } as unknown as ResolvedFunction);
+    const mapA = new Map<string, ResolvedFunction[]>([["role-a", [makeSpec("capture-a")]]]);
+    const mapB = new Map<string, ResolvedFunction[]>([["role-a", [makeSpec("capture-b")]]]);
+    functionRuntime.init(sessionID, "capture-fn", 1);
+    functionSessionState.activate(sessionID, ["capture-fn"]);
+    try {
+      const toolA = createSignalTool(mapA);
+      const toolB = createSignalTool(mapB);
+      const context = { ...makeContext(sessionID), directory: tmpDir };
+      await toolA.execute({ type: "answer", payload: { tool: "a" } }, context);
+      await toolB.execute({ type: "answer", payload: { tool: "b" } }, context);
+
+      const artifacts = new ArtifactStore(tmpDir);
+      expect(artifacts.read(sessionID, "capture-a")).toContain('"tool":"a"');
+      expect(artifacts.read(sessionID, "capture-b")).toContain('"tool":"b"');
+    } finally {
       functionRuntime.clearSession(sessionID);
       functionSessionState.clear(sessionID);
       sessionSignalLedger.clearSession(sessionID);

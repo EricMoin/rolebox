@@ -31,7 +31,7 @@ const log = createSubLogger("plugin-hooks");
 /**
  * List the names of every service PluginCore marked as degraded during init.
  * A service lands here when it declares a degraded dependency or its optional
- * init threw — see PluginCore.init (src/core/plugin-core.ts:78-105).
+ * init threw — see PluginCore.init.
  */
 function listDegradedServices(core: PluginCore): string[] {
   const degraded: string[] = [];
@@ -178,15 +178,6 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
   const capabilities =
     config.capabilities ?? resolvePlatformCapabilities(config.platformId);
 
-  for (const resolved of resolvedRoles) {
-    if (resolved.config.auto_activate?.length) {
-      hookState.roleAutoActivateMap.set(resolved.id, resolved.config.auto_activate);
-    }
-    if (resolved.locked !== undefined) {
-      hookState.roleLockedMap.set(resolved.id, resolved.locked);
-    }
-  }
-
   const core = new PluginCore();
   core.registerService(new HotReloadService());
   core.registerService(new DispatchService());
@@ -200,21 +191,22 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
   core.registerService(new HookService());
   core.registerService(new HealthMonitorService());
 
-  await core.init({ session, resolvedRoles, roleFunctionsMap, rawDirectory: rawDir, directory: dir, capabilities, normalizeEvent: config.normalizeEvent, outcomeGraphTools, isGraphWorker: config.isGraphWorker, agentRegistrar: config.agentRegistrar, core, bus: core.getBus(), roleboxDir, globalSkillsDir, configDir, builtinDir });
-
-  // Register this core with the process-wide shutdown coordinator. Every
-  // registered PluginCore is disposed and the shared state is flushed exactly
-  // once, instead of the first core's closure owning process shutdown.
-  const unregisterShutdown = processShutdown.register(() => core.dispose());
-  hookState.shutdownRegistered = true;
-  if (!fatalReporterInstalled) {
-    fatalReporterInstalled = true;
-    // Process-fatal reporter: on uncaughtException/unhandledRejection it runs
-    // the same shutdown path and writes ONE log entry. An `unhandledRejection`
-    // is observe-only by default; a SOLE-OWNER `uncaughtException` additionally
-    // exits 1 — the host default this listener would otherwise suppress.
-    new ProcessFatalReporter({ flush: () => processShutdown.shutdown() }).install();
+  try {
+    await core.init({ session, resolvedRoles, roleFunctionsMap, rawDirectory: rawDir, directory: dir, capabilities, normalizeEvent: config.normalizeEvent, outcomeGraphTools, isGraphWorker: config.isGraphWorker, agentRegistrar: config.agentRegistrar, core, bus: core.getBus(), roleboxDir, globalSkillsDir, configDir, builtinDir });
+  } catch (err) {
+    // A failed init may have left earlier services holding timers, watchers or
+    // connections; dispose best-effort before propagating the failure.
+    try {
+      await core.dispose();
+    } catch {
+      // Best-effort cleanup; the original init error wins.
+    }
+    throw err;
   }
+
+  let unregisterShutdown: () => void = () => {};
+  let installedFatalReporter: (() => void) | undefined;
+  const previousShutdownRegistered = hookState.shutdownRegistered;
 
   const finalizeHandlers = (handlers: Record<string, unknown>): Record<string, unknown> => {
     const providedDispose = handlers.dispose;
@@ -233,34 +225,75 @@ export async function createPluginHooks(config: CreatePluginHooksConfig) {
     };
   };
 
-  const loopService = core.getService<LoopService>(SERVICE_NAMES.loop);
-  if (loopService) {
-    hookState.activeLoopManager = loopService.getLoopManager();
-    activeLoopManager = loopService.getLoopManager();
-  }
+  try {
+    // Register this core with the process-wide shutdown coordinator. Every
+    // registered PluginCore is disposed and the shared state is flushed exactly
+    // once, instead of the first core's closure owning process shutdown.
+    unregisterShutdown = processShutdown.register(() => core.dispose());
+    hookState.shutdownRegistered = true;
+    if (!fatalReporterInstalled) {
+      fatalReporterInstalled = true;
+      // Process-fatal reporter: on uncaughtException/unhandledRejection it runs
+      // the same shutdown path and writes ONE log entry per event type. An
+      // `unhandledRejection` is observe-only by default; a SOLE-OWNER
+      // `uncaughtException` additionally exits 1 — the host default this
+      // listener would otherwise suppress.
+      installedFatalReporter = new ProcessFatalReporter({ flush: () => processShutdown.flushSync() }).install();
+    }
 
-  const hookService = core.getService<HookService>(SERVICE_NAMES.hook);
-  if (!hookService) {
-    // hook-service was never registered — unexpected in this composition (it is
-    // always registered), but never return undefined to opencode.
-    logEvent("plugin-hooks.hook-service-unavailable", {
-      degradedServices: listDegradedServices(core),
-    });
-    return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
-  }
+    const loopService = core.getService<LoopService>(SERVICE_NAMES.loop);
+    if (loopService && !loopService.isDegraded()) {
+      const loopManager = loopService.getLoopManager();
+      hookState.activeLoopManager = loopManager;
+      activeLoopManager = loopManager;
+    }
 
-  const handlers = hookService.getHandlers();
-  if (!handlers || Object.keys(handlers).length === 0) {
-    // hook-service was skipped or degraded (init never ran, so its handler
-    // wrapper is empty). Log the degraded service chain and fall back to no-op
-    // handlers — never return undefined, which would break opencode's hook
-    // registration. Host handlers still win over the no-ops.
-    logEvent("plugin-hooks.handlers-uninitialized", {
-      degradedServices: listDegradedServices(core),
-      failedServiceChain: [SERVICE_NAMES.hook, ...listDegradedServices(core)],
-    });
-    return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
-  }
+    const hookService = core.getService<HookService>(SERVICE_NAMES.hook);
+    if (!hookService) {
+      // hook-service was never registered — unexpected in this composition (it is
+      // always registered), but never return undefined to opencode.
+      logEvent("plugin-hooks.hook-service-unavailable", {
+        degradedServices: listDegradedServices(core),
+      });
+      return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
+    }
 
-  return finalizeHandlers({ ...handlers, ...config.extraHandlers });
+    const handlers = hookService.getHandlers();
+    if (!handlers || Object.keys(handlers).length === 0) {
+      // hook-service was skipped or degraded (init never ran, so its handler
+      // wrapper is empty). Log the degraded service chain and fall back to no-op
+      // handlers — never return undefined, which would break opencode's hook
+      // registration. Host handlers still win over the no-ops.
+      logEvent("plugin-hooks.handlers-uninitialized", {
+        degradedServices: listDegradedServices(core),
+        failedServiceChain: [SERVICE_NAMES.hook, ...listDegradedServices(core)],
+      });
+      return finalizeHandlers({ ...buildNoOpHandlers(), ...config.extraHandlers });
+    }
+
+    return finalizeHandlers({ ...handlers, ...config.extraHandlers });
+  } catch (err) {
+    // Registration succeeded but handler assembly failed: undo every process-
+    // level registration and dispose the core so nothing leaks.
+    try {
+      unregisterShutdown();
+    } catch {
+      // Best-effort cleanup.
+    }
+    if (installedFatalReporter) {
+      try {
+        installedFatalReporter();
+      } catch {
+        // Best-effort cleanup.
+      }
+      fatalReporterInstalled = false;
+    }
+    hookState.shutdownRegistered = previousShutdownRegistered;
+    try {
+      await core.dispose();
+    } catch {
+      // Best-effort cleanup; the original error wins.
+    }
+    throw err;
+  }
 }

@@ -3,9 +3,9 @@ export type ProcessShutdownSignal = "SIGINT" | "SIGTERM";
 
 /** Minimal process surface needed by the coordinator (testable). */
 export interface ProcessShutdownTarget {
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  off?(event: string, listener: (...args: any[]) => void): unknown;
-  removeListener?(event: string, listener: (...args: any[]) => void): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   listenerCount?(event: string): number;
   pid?: number;
   kill?(pid: number, signal: ProcessShutdownSignal): unknown;
@@ -18,9 +18,12 @@ export interface ProcessShutdownCoordinatorOptions {
   target?: ProcessShutdownTarget;
   /** Error sink for flush/dispose failures. */
   onError?: (message: string, error: unknown) => void;
+  /** Upper bound for awaiting participant disposal on a signal path. */
+  disposeTimeoutMs?: number;
 }
 
 const SIGNAL_NUMBERS: Record<ProcessShutdownSignal, number> = { SIGINT: 2, SIGTERM: 15 };
+const DEFAULT_DISPOSE_TIMEOUT_MS = 5_000;
 
 /**
  * Process-level shutdown coordination shared by every PluginCore in the
@@ -29,21 +32,31 @@ const SIGNAL_NUMBERS: Record<ProcessShutdownSignal, number> = { SIGINT: 2, SIGTE
  * signal paths. A signal is only translated into the host's default
  * termination when rolebox is the sole listener for it — otherwise the host
  * keeps ownership of termination.
+ *
+ * `exit` and fatal paths cannot await, so they call the synchronous
+ * `flushSync()` only. The signal path calls `shutdown()`, which awaits every
+ * registered disposer (bounded by `disposeTimeoutMs`) before removing the
+ * signal listener and re-raising the signal; a slow async cleanup is therefore
+ * not truncated by the re-raise.
  */
 export class ProcessShutdownCoordinator {
   private readonly target: ProcessShutdownTarget;
   private readonly flushFn: () => void;
   private readonly onError: (message: string, error: unknown) => void;
+  private readonly disposeTimeoutMs: number;
   private readonly participants = new Set<() => void | Promise<void>>();
-  private readonly listeners = new Map<string, (...args: any[]) => void>();
+  private readonly listeners = new Map<string, (...args: unknown[]) => void>();
   private installed = false;
   private flushed = false;
   private disposing = false;
+  private disposalPromise: Promise<void> | undefined;
+  private handlingSignal = false;
 
   constructor(options: ProcessShutdownCoordinatorOptions) {
     this.target = options.target ?? (process as unknown as ProcessShutdownTarget);
     this.flushFn = options.flush;
     this.onError = options.onError ?? (() => {});
+    this.disposeTimeoutMs = options.disposeTimeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS;
   }
 
   /** Register one core's disposer; returns an idempotent unregister hook. */
@@ -65,7 +78,9 @@ export class ProcessShutdownCoordinator {
     if (this.installed) return;
     this.installed = true;
 
-    const exitListener = () => this.shutdown();
+    // `exit` listeners can only run synchronously; async disposers cannot be
+    // awaited here, so this path performs the synchronous state flush only.
+    const exitListener = () => this.flushSync();
     this.addListener("exit", exitListener);
 
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -74,21 +89,53 @@ export class ProcessShutdownCoordinator {
     }
   }
 
-  /** Flush once and begin disposal once; safe to call from any shutdown path. */
-  shutdown(): void {
-    if (!this.flushed) {
-      this.flushed = true;
-      try {
-        this.flushFn();
-      } catch (err) {
-        this.onError("flush failed", err);
-      }
+  /** Flush shared state once, synchronously. Safe to call from exit/fatal paths. */
+  flushSync(): void {
+    if (this.flushed) return;
+    this.flushed = true;
+    try {
+      this.flushFn();
+    } catch (err) {
+      this.onError("flush failed", err);
     }
-    if (!this.disposing) {
-      this.disposing = true;
-      for (const participant of [...this.participants]) {
-        void this.invokeDispose(participant);
-      }
+  }
+
+  /**
+   * Flush once, then await every registered disposer (or the timeout,
+   * whichever comes first). Never rejects; failures and timeouts go through
+   * onError.
+   */
+  async shutdown(): Promise<void> {
+    this.flushSync();
+    const disposal = this.startDisposal();
+    await this.waitBounded(disposal);
+  }
+
+  private startDisposal(): Promise<void> {
+    if (this.disposalPromise) return this.disposalPromise;
+    this.disposing = true;
+    const snapshot = [...this.participants];
+    this.disposalPromise = Promise.all(
+      snapshot.map((participant) => this.invokeDispose(participant)),
+    ).then(() => {});
+    return this.disposalPromise;
+  }
+
+  private async waitBounded(disposal: Promise<void>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        disposal,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            this.onError("dispose timed out", new Error(`shutdown exceeded ${this.disposeTimeoutMs}ms`));
+            resolve();
+          }, this.disposeTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -100,7 +147,7 @@ export class ProcessShutdownCoordinator {
     }
   }
 
-  private addListener(event: string, listener: (...args: any[]) => void): void {
+  private addListener(event: string, listener: (...args: unknown[]) => void): void {
     try {
       this.target.on(event, listener);
       this.listeners.set(event, listener);
@@ -109,39 +156,48 @@ export class ProcessShutdownCoordinator {
     }
   }
 
-  private handleSignal(signal: ProcessShutdownSignal): void {
-    this.shutdown();
-
-    let count: number | undefined;
+  private async handleSignal(signal: ProcessShutdownSignal): Promise<void> {
+    if (this.handlingSignal) return;
+    this.handlingSignal = true;
     try {
-      count = this.target.listenerCount?.(signal);
-    } catch (err) {
-      this.onError("listenerCount failed", err);
-    }
-    // Unknown census or another host listener: the host owns termination.
-    if (count === undefined || count > 1) return;
+      await this.shutdown();
 
-    const listener = this.listeners.get(signal);
-    if (!listener) return;
-    const remove = this.target.off?.bind(this.target)
-      ?? this.target.removeListener?.bind(this.target);
-    try {
-      remove?.(signal, listener);
-      this.listeners.delete(signal);
-    } catch (err) {
-      this.onError(`remove ${signal} listener failed`, err);
-    }
+      const listener = this.listeners.get(signal);
+      if (!listener) return;
 
-    const pid = this.target.pid ?? process.pid;
-    try {
-      this.target.kill?.(pid, signal);
-    } catch (err) {
-      this.onError(`re-raise ${signal} failed`, err);
+      let count: number | undefined;
       try {
-        process.exitCode = 128 + SIGNAL_NUMBERS[signal];
-      } catch {
-        // Nothing else can be done without pre-empting host semantics.
+        count = this.target.listenerCount?.(signal);
+      } catch (err) {
+        this.onError("listenerCount failed", err);
       }
+      // Unknown census or another host listener: the host owns termination.
+      if (count === undefined || count > 1) return;
+
+      const remove = this.target.off?.bind(this.target)
+        ?? this.target.removeListener?.bind(this.target);
+      try {
+        remove?.(signal, listener);
+        this.listeners.delete(signal);
+      } catch (err) {
+        this.onError(`remove ${signal} listener failed`, err);
+      }
+
+      const pid = this.target.pid ?? process.pid;
+      try {
+        this.target.kill?.(pid, signal);
+      } catch (err) {
+        this.onError(`re-raise ${signal} failed`, err);
+        try {
+          process.exitCode = 128 + SIGNAL_NUMBERS[signal];
+        } catch {
+          // Nothing else can be done without pre-empting host semantics.
+        }
+      }
+    } catch (err) {
+      this.onError("signal handling failed", err);
+    } finally {
+      this.handlingSignal = false;
     }
   }
 }

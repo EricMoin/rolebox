@@ -22,13 +22,22 @@ export const DEFAULT_TIMEOUT_MS = (() => {
   return 30_000;
 })();
 
+/** Sentinel used to distinguish this wrapper's timeout from caller errors. */
+class TimeoutSignalError extends Error {
+  constructor(label: string) {
+    super(`Timed out waiting for ${label}`);
+    this.name = "TimeoutSignalError";
+  }
+}
+
 /**
  * Wraps a promise with a timeout guard.
  *
  * - If the promise settles within `ms`: returns the resolved value.
  * - If the timeout fires first: logs a warning with `label` and returns `null`.
  * - If the underlying promise rejects: re-throws the error (caller's
- *   existing try/catch handles it).
+ *   existing try/catch handles it). Only the wrapper's own sentinel timeout
+ *   produces `null`; an upstream error is never swallowed based on its message.
  *
  * @param promise - The promise to guard.
  * @param ms      - Timeout in milliseconds.
@@ -40,18 +49,18 @@ export async function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
   label: string,
-  log: Logger<any>,
+  log: Logger,
 ): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new TimeoutSignalError(label);
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`TIMEOUT:${label}`)), ms);
+    timer = setTimeout(() => reject(timeoutError), ms);
   });
 
   try {
     return await Promise.race([promise, timeoutPromise]);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.startsWith("TIMEOUT:")) {
+    if (err === timeoutError) {
       log.warn(`[timeout] ${label} timed out after ${ms}ms`);
       return null;
     }

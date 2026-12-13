@@ -78,10 +78,12 @@ export class ServiceSupervisor {
         return;
       }
 
-      // 3. Sliding window expired → reset attempt budget
+      // 3. Sliding window expired → reset attempt budget and prior backoff state
       if (state && now - state.firstAttemptTime > SUPERVISOR_DEFAULTS.windowMs) {
         state.attempts = 0;
         state.firstAttemptTime = now;
+        state.backoffUntil = 0;
+        state.status = "ok";
       }
 
       // Create tracking state on first encounter
@@ -108,14 +110,16 @@ export class ServiceSupervisor {
       }
 
       // 5. Attempt the restart
+      state.lastAttemptTime = now;
       try {
         await this.core.restartService(name);
-        // Success → reset tracking
+        // Success → reset tracking (including the new window/backoff)
         state.attempts = 0;
+        state.firstAttemptTime = now;
+        state.backoffUntil = 0;
         state.status = "ok";
       } catch (err) {
         state.attempts++;
-        state.lastAttemptTime = now;
 
         if (state.attempts >= SUPERVISOR_DEFAULTS.maxRestartsPerWindow) {
           state.status = "permanently_degraded";
@@ -135,8 +139,17 @@ export class ServiceSupervisor {
           );
         }
       }
-    } catch {
-      // 6. Supervisor internal errors NEVER propagate (always-bootable principle)
+    } catch (err) {
+      // 6. Supervisor internal errors NEVER propagate (always-bootable
+      //    principle), but they must stay observable for diagnosis.
+      try {
+        log.warn("Service supervisor internal error", {
+          service: name,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      } catch {
+        // Logging is best-effort; the supervisor must still never throw.
+      }
     }
   }
 

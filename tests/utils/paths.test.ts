@@ -49,10 +49,6 @@ describe("paths", () => {
     );
   });
 
-  it("skillDirPath uses the SKILL_MD constant", () => {
-    expect(skillDirPath("/a", "b")).toBe(join("/a", "b", "SKILL.md"));
-  });
-
   it("skillFilePath joins baseDir with name.md", () => {
     expect(skillFilePath("/roles", "my-skill")).toBe(
       join("/roles", "my-skill.md"),

@@ -1,7 +1,10 @@
 /**
  * Skill names are single path components: they are joined into role/global
- * skill directories and into generated symlink entry names. Reject anything
- * that could escape that component or collide with the generated namespace.
+ * skill directories and into generated symlink entry names. Restrict names to
+ * ASCII letters/digits/`.`/`_`/`-`, starting with a letter or digit, so path
+ * separators, leading dots and `~` (the separator used by generated subagent
+ * entry names) cannot appear in a skill name. Platform-specific reserved names
+ * and trailing dots are not rejected here.
  */
 const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MAX_SKILL_NAME_LENGTH = 200;

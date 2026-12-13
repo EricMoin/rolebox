@@ -1,9 +1,19 @@
-import { visibleRolesForAgent } from "../resolver/role-visibility.ts";
-import { defineTool } from "../platform/ports/tool-factory.ts";
+import { visibleRolesForAgent } from "./role-visibility.ts";
 import { z } from "zod";
-import type { ResolvedRole, ResolvedReference } from "../types.ts";
+import type { ResolvedRole } from "../types.ts";
+import type { ToolResult } from "./tool-types.ts";
 import { createSubLogger } from "../logger.ts";
 import { readTextFile } from "./fs.ts";
+import { truncateText } from "./text-format.ts";
+
+/** Display-column cap for one matched/context reference line. */
+const MAX_REFERENCE_LINE_WIDTH = 300;
+
+/** Render one reference line on a single safe markdown line. */
+function formatReferenceLine(line: string): string {
+  const clipped = truncateText(line, MAX_REFERENCE_LINE_WIDTH);
+  return clipped.replace(/\\/g, "\\\\").replace(/([*_`])/g, "\\$1");
+}
 
 const log = createSubLogger("search:reference");
 
@@ -88,7 +98,7 @@ async function searchInFile(
     return [];
   }
 
-  const lines = content.split("\n");
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
   const matches: SearchMatch[] = [];
   const searchQuery = caseSensitive ? query : query.toLowerCase();
 
@@ -112,48 +122,54 @@ async function searchInFile(
   return matches;
 }
 
-export function createReferenceSearchTool(roles: ResolvedRole[]) {
+function referenceSearchArgs() {
+  return {
+    query: z
+      .string()
+      .min(1)
+      .describe("Full-text search query (substring match)"),
+    case_sensitive: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("Case-sensitive search (default false)"),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .optional()
+      .default(10)
+      .describe("Max matches to return (default 10)"),
+    context_lines: z
+      .number()
+      .int()
+      .min(0)
+      .max(10)
+      .optional()
+      .default(2)
+      .describe("Lines of context before and after each match (default 2)"),
+    role_id: z
+      .string()
+      .optional()
+      .describe("Limit search to references of a specific role"),
+    format: z
+      .enum(["markdown", "json"])
+      .optional()
+      .default("markdown")
+      .describe("Output format: 'markdown' for human-readable, 'json' for machine parsing"),
+  };
+}
 
-  return defineTool({
+type ReferenceSearchArgs = ReturnType<typeof referenceSearchArgs>;
+type ReferenceSearchInput = z.infer<z.ZodObject<ReferenceSearchArgs>>;
+
+export function createReferenceSearchTool(roles: ResolvedRole[]) {
+  return {
     description:
       "Full-text search across references belonging to the current role and its own sub-agents. Returns matched lines with surrounding context. Other roles' workflow references are private.",
-    args: {
-      query: z
-        .string()
-        .min(1)
-        .describe("Full-text search query (substring match)"),
-      case_sensitive: z
-        .boolean()
-        .optional()
-        .default(false)
-        .describe("Case-sensitive search (default false)"),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(50)
-        .optional()
-        .default(10)
-        .describe("Max matches to return (default 10)"),
-      context_lines: z
-        .number()
-        .int()
-        .min(0)
-        .max(10)
-        .optional()
-        .default(2)
-        .describe("Lines of context before and after each match (default 2)"),
-      role_id: z
-        .string()
-        .optional()
-        .describe("Limit search to references of a specific role"),
-      format: z
-        .enum(["markdown", "json"])
-        .optional()
-        .default("markdown")
-        .describe("Output format: 'markdown' for human-readable, 'json' for machine parsing"),
-    },
-    async execute(input, context) {
+    args: referenceSearchArgs(),
+    async execute(input: ReferenceSearchInput, context?: { readonly agent?: string }): Promise<ToolResult> {
       const allRefs = collectReferences(visibleRolesForAgent(roles, context?.agent));
       if (allRefs.length === 0) {
         return "No reference documents found. Make sure roles have references loaded.";
@@ -195,9 +211,10 @@ export function createReferenceSearchTool(roles: ResolvedRole[]) {
         return `No matches for "${input.query}" in reference documents.`;
       }
 
-      // Sort by file, then by line number
+      // Sort deterministically by code unit order (locale-independent), then
+      // by line number.
       allMatches.sort((a, b) => {
-        if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath);
+        if (a.filePath !== b.filePath) return a.filePath < b.filePath ? -1 : 1;
         return a.lineNumber - b.lineNumber;
       });
 
@@ -215,21 +232,22 @@ export function createReferenceSearchTool(roles: ResolvedRole[]) {
         lines.push("");
         // Context before
         for (const line of m.contextBefore) {
-          lines.push(`  ${line}`);
+          lines.push(`  ${formatReferenceLine(line)}`);
         }
         // Matched line (bolded with **)
-        lines.push(`> **${m.matchedLine}**`);
+        lines.push(`> **${formatReferenceLine(m.matchedLine)}**`);
         // Context after
         for (const line of m.contextAfter) {
-          lines.push(`  ${line}`);
+          lines.push(`  ${formatReferenceLine(line)}`);
         }
         lines.push("");
         return lines.join("\n");
       });
 
-      const header = `## Reference Search Results: "${input.query}"\n\nFound ${allMatches.length} match(es)${allMatches.length > limited.length ? ` (showing first ${limited.length})` : ""} across ${new Set(limited.map((m) => m.filePath)).size} file(s).\n`;
+      const totalFiles = new Set(allMatches.map((m) => m.filePath)).size;
+      const header = `## Reference Search Results: "${input.query}"\n\nFound ${allMatches.length} match(es)${allMatches.length > limited.length ? ` (showing first ${limited.length})` : ""} across ${totalFiles} file(s).\n`;
 
       return header + sections.join("---\n");
     },
-  });
+  };
 }

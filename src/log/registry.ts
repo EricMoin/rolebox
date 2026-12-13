@@ -1375,11 +1375,13 @@ export const LOG_EVENTS = {
   // ── memory:store — the memory store ───────────────────────────────────────
 
   /**
-   * Reading one memory entry by id failed, so the caller is answered with no
-   * entry.
-   * WARNING because "absent" and "unreadable" look the same to the caller: the id
-   * is what makes the failed read distinguishable, and it is a FIELD because the
-   * scope vocabulary carries sessions, not memory entries.
+   * Reading one memory entry by id failed, so the read throws a structured
+   * MemoryStoreError instead of reporting the entry as absent.
+   * WARNING because the failed read is an infrastructure or connection failure,
+   * not a missing id: the id is what makes the failed read distinguishable, and
+   * it is a FIELD because the scope vocabulary carries sessions, not memory
+   * entries. The thrown error's code distinguishes closed/query failures from a
+   * genuine miss; callers must not map this event to "not found".
    * Scope: none. Fields: `id`, `error`.
    * Caller: src/memory/store.ts (read).
    */
@@ -1387,7 +1389,7 @@ export const LOG_EVENTS = {
     level: "warn",
     channel: "memory:store",
     message:
-      "reading a memory entry by id failed, so the caller is answered with no entry",
+      "reading a memory entry by id failed, so the read throws a structured store error instead of reporting the entry as absent",
   },
 
   // ── log:compat — the logging compatibility shell ──────────────────────────

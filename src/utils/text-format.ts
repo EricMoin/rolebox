@@ -4,37 +4,10 @@
  * ANSI stripping, display width, truncation/padding, markdown table cells and
  * progress bars.
  *
- * The session browser, CLI monitor, dispatch / graph / LSP duration display
- * paths, the checkpoint list, the download progress renderer and the
- * notification formatter delegate here. These are pure functions: no I/O, no
- * `process`, no imports and no ambient locale — the output is a deterministic
- * function of the arguments.
- *
- * Not every display path delegates here. These still implement their own
- * width, timestamp or duration logic:
- * - `src/terminal/screen-buffer.ts` `charWidth` — a second width table for
- *   screen-buffer cell accounting.
- * - `src/cli/commands/renderer/table-helpers.ts` and
- *   `src/cli/commands/renderer/layout.ts` — UTF-16 code-unit widths composed
- *   with the monitor helpers' column truncation.
- * - `src/platform/adapters/dsh/web/ui/rolebox-monitor-panel.tsx` — an
- *   ambient-locale `toLocaleTimeString` timestamp.
- * - `src/loop/loop-tools.ts`, `src/loop/worker-dispatch.ts` and
- *   `src/loop/coordinator.ts` — seconds-only `toFixed(1)s` duration
- *   renderings.
- *
- * Deliberately still local, because their contract differs from the inclusive
- * display-column budget here:
- * - `src/tui/helpers.ts` `formatTimeAgo` — scales an elapsed duration (`3s`)
- *   and only some callers append their own `" ago"` (`formatIsoAgo` in
- *   `src/tui/components/TaskDetail.tsx` does not); it is not a timestamp
- *   helper.
- * - `src/copilot/transcript.ts` `truncate` — appends the ellipsis *beyond*
- *   `max` (up to `max + 1` UTF-16 code units).
- * - `src/cli/commands/memory/memory-helpers.ts` `truncate` — a UTF-16
- *   code-unit budget whose callers `.padEnd()` afterwards.
- * - the deleted `src/graph/engine/approval-payload.ts` `truncateSummary` — a fixed
- *   `slice(0, 200)` with no ellipsis on a structured (non-display) payload.
+ * These are pure functions: no I/O, no `process`, no imports and no ambient
+ * locale — the output is a deterministic function of the arguments. Display
+ * paths that need a different contract (e.g. UTF-16 code-unit budgets or
+ * appending an ellipsis beyond the budget) keep their own local helpers.
  *
  * Hardening contract: display paths must never throw and must never render
  * `NaN` or `Infinity` text. Malformed input degrades to a documented fallback.
@@ -123,11 +96,16 @@ export function formatDuration(ms: number, style: DurationStyle = "clock"): stri
     return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
   }
 
-  if (!valid) return "0s";
-  if (ms < MS_IN_MINUTE) return `${Math.round(ms / MS_IN_SECOND)}s`;
-  if (ms < MS_IN_HOUR) return `${Math.round(ms / MS_IN_MINUTE)}m`;
-  if (ms < MS_IN_DAY) return `${Math.round(ms / MS_IN_HOUR)}h`;
-  return `${Math.round(ms / MS_IN_DAY)}d`;
+  if (style === "largest") {
+    if (!valid) return "0s";
+    if (ms < MS_IN_MINUTE) return `${Math.round(ms / MS_IN_SECOND)}s`;
+    if (ms < MS_IN_HOUR) return `${Math.round(ms / MS_IN_MINUTE)}m`;
+    if (ms < MS_IN_DAY) return `${Math.round(ms / MS_IN_HOUR)}h`;
+    return `${Math.round(ms / MS_IN_DAY)}d`;
+  }
+
+  // Unknown runtime style: degrade to the documented default style.
+  return formatDuration(ms, "clock");
 }
 
 // ── Timestamps ──────────────────────────────────────────────────────────────
@@ -169,8 +147,9 @@ export function formatRelativeTime(ms: number, now: number = Date.now()): string
 /**
  * Format a byte count with binary (`1024`) units by default, e.g. `1.2MB`.
  *
- * The suffix is attached without a space. Non-finite input yields `invalid`;
- * negative input is clamped to `0B`. Pass `binary: false` for decimal
+ * The suffix is attached without a space. Non-finite input yields the `invalid`
+ * option (default `"?"`); negative input is clamped to `0B`. Pass `binary: false`
+ * for decimal
  * (`1000`) scaling with the same unit labels.
  *
  * A value that rounds up to the next unit is promoted, so `1048575` renders
@@ -220,7 +199,7 @@ function renderScaledBytes(value: number): string {
  * emitted instead (`1e-7` → `0`, never `0e-7`).
  *
  * Deterministic and locale-independent — deliberately not `toLocaleString`.
- * Non-finite input yields `invalid`.
+ * Non-finite input yields the `invalid` option (default `"?"`).
  */
 export function formatCount(n: number, opts: { invalid?: string } = {}): string {
   const invalid = opts.invalid ?? "?";
@@ -260,9 +239,8 @@ export function formatCount(n: number, opts: { invalid?: string } = {}): string 
 const ANSI_OSC = "\\u001B\\][^\\u0007\\u001B\\u009C]*(?:\\u0007|\\u001B\\\\|\\u009C|$)";
 
 /**
- * The proven CSI + 2-character pattern from `src/terminal/session-registry.ts`.
- * Adopted verbatim; it covers `ESC [ … final`, `ESC ( B` and `ESC ] … BEL`
- * with an empty payload.
+ * CSI + two-character escape pattern; covers `ESC [ … final`, `ESC ( B` and
+ * `ESC ] … BEL` with an empty payload.
  */
 const ANSI_CSI = "[\\u001B\\u009B][[\\]()#;?]*(?:(?:(?:[a-zA-Z\\d]*(?:;[a-zA-Z\\d]*)*)?\\u0007)|(?:(?:\\d{1,4}(?:;\\d{0,4})*)?[\\dA-PR-TZcf-ntqry=><~]))";
 
@@ -393,13 +371,19 @@ export function truncateText(input: string, maxWidth: number, ellipsis = "\u2026
   if (displayWidth(input) <= maxWidth) return input;
 
   const ellipsisWidth = displayWidth(ellipsis);
-  if (ellipsisWidth >= maxWidth) return takeColumns(ellipsis, maxWidth).text;
+  if (ellipsisWidth >= maxWidth) {
+    const clipped = takeColumns(ellipsis, maxWidth).text;
+    return stripAnsi(clipped) !== clipped ? clipped + "\u001b[0m" : clipped;
+  }
 
   const taken = takeColumns(input, maxWidth - ellipsisWidth);
   let text = taken.text;
   if (!taken.hasBase) text = "";
   while (text.endsWith("\u200d")) text = text.slice(0, -1);
-  return text + ellipsis;
+  const result = text + ellipsis;
+  // A kept prefix can contain an opening SGR sequence whose reset was past the
+  // cut point; close it so the ellipsis and following output are not styled.
+  return stripAnsi(result) !== result ? result + "\u001b[0m" : result;
 }
 
 /**

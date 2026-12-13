@@ -17,7 +17,7 @@ export interface PluginContext {
   session: ISessionClient;
   /** All resolved roles. */
   resolvedRoles: ResolvedRole[];
-  /** Map of roleId → resolved functions (shared with index.ts). */
+  /** Map of roleId → resolved functions (shared with the resolver registry). */
   roleFunctionsMap: Map<string, ResolvedFunction[]>;
   /** The working directory as passed in (un-normalized), used for map keys. */
   rawDirectory: string;
@@ -38,7 +38,7 @@ export interface PluginContext {
   /**
    * The declared-graph tool face the owning host assembled from its own
    * outcome capability layer. Absent means the host has no such layer, so no
-   * `graph_*` tool is registered (src/platform/tool-assembly.ts:62-74).
+   * `graph_*` tool is registered (see `buildCanonicalTools` in platform/tool-assembly.ts).
    */
   outcomeGraphTools?: Record<string, CanonicalToolDef>;
   isGraphWorker?: (sessionID: string) => boolean;

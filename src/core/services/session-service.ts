@@ -3,6 +3,7 @@ import { SERVICE_NAMES, type ServiceName } from "../service-names.ts";
 import type { PluginContext } from "../context.ts";
 import type { ToolContributor } from "../tool-registry.ts";
 import type { ISessionClient } from "../../platform/ports/session-client.ts";
+import type { CanonicalToolDef } from "../../platform/types.ts";
 import {
   createSessionListTool,
   createSessionReadTool,
@@ -16,7 +17,7 @@ export class SessionService implements PluginService, ToolContributor {
   readonly name: ServiceName = SERVICE_NAMES.session;
   readonly dependencies: readonly ServiceName[] = [];
 
-  private sessionClient!: ISessionClient;
+  private sessionClient?: ISessionClient;
 
   async init(ctx: PluginContext): Promise<void> {
     this.sessionClient = ctx.session;
@@ -26,8 +27,13 @@ export class SessionService implements PluginService, ToolContributor {
     // no-op — ISessionClient has no disposable resources
   }
 
-  getTools(): Record<string, any> {
+  /**
+   * Direct tool-map accessor for callers/tests that assemble the session tool
+   * surface themselves; ToolService builds these from getSessionClient().
+   */
+  getTools(): Record<string, CanonicalToolDef> {
     const sc = this.sessionClient;
+    if (!sc) return {};
     return {
       session_list: createSessionListTool(sc),
       session_read: createSessionReadTool(sc),
@@ -38,7 +44,7 @@ export class SessionService implements PluginService, ToolContributor {
     };
   }
 
-  getSessionClient(): ISessionClient {
+  getSessionClient(): ISessionClient | undefined {
     return this.sessionClient;
   }
 

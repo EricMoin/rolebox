@@ -37,19 +37,24 @@ export function workspaceHash(dir: string): string {
   return shortHash(normalizeWorkspaceDir(dir));
 }
 
+/** `{dir}/.rolebox/state`; callers should pass an already normalized workspace dir. */
 export function stateDirFor(dir: string): string {
   return join(dir, ROLEBOX_DIR, STATE_SUBDIR);
 }
 
 /**
  * Return the path to the memory SQLite database file for the given
- * workspace directory. The file lives directly under `.rolebox/`.
+ * workspace directory. The file lives directly under `.rolebox/`; callers
+ * should pass an already normalized workspace dir (see {@link normalizeWorkspaceDir}).
  */
 export function memoryDbPath(dir: string): string {
   return join(dir, ROLEBOX_DIR, "memory.db");
 }
 
-/** Cross-project memories owned by individual roles. */
+/**
+ * Cross-project memories owned by individual roles. Reads
+ * `ROLEBOX_ROLE_MEMORY_DIR` on each call, defaulting to `~/.rolebox`.
+ */
 export function roleMemoryDbPath(): string {
   return join(process.env.ROLEBOX_ROLE_MEMORY_DIR || join(homedir(), ROLEBOX_DIR), "memory.db");
 }
