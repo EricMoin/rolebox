@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
+import { configureLogging, createMemorySink } from "../../src/log/index.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { readRuntimeState } from "../../src/hooks/state-reader.ts";
@@ -254,7 +256,201 @@ describe("readRuntimeState — loop state edges", () => {
 // ── Full read tests ──────────────────────────────────────────────────────────
 
 describe("readRuntimeState — full reads", () => {
-  it("reads all four state types from files", () => {
+  it("maps dispatch task fields including optional startedAt", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch", {
+        version: 5,
+        tasks: [
+          {
+            id: "bg_abc123",
+            agent: "emperor--jinyiwei",
+            status: "running",
+            startedAt: "2026-07-04T10:30:00Z",
+          },
+          {
+            id: "bg_def456",
+            agent: "emperor--validator",
+            status: "pending",
+          },
+        ],
+      });
+
+      const state = readRuntimeState(dir);
+      expect(state.dispatchTasks).toHaveLength(2);
+      expect(state.dispatchTasks[0]).toEqual({
+        id: "bg_abc123",
+        agent: "emperor--jinyiwei",
+        status: "running",
+        startedAt: "2026-07-04T10:30:00Z",
+      });
+      expect(state.dispatchTasks[1]).toEqual({
+        id: "bg_def456",
+        agent: "emperor--validator",
+        status: "pending",
+        startedAt: undefined,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps function session fields and phases", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "fnstate", {
+        version: 1,
+        sessions: [
+          {
+            sessionId: "sess_001",
+            fns: [
+              { name: "plan", state: { phase: "active" } },
+              { name: "execute", state: { phase: "complete" } },
+            ],
+          },
+        ],
+      });
+
+      const state = readRuntimeState(dir);
+      expect(state.functionSessions).toHaveLength(1);
+      expect(state.functionSessions[0].sessionId).toBe("sess_001");
+      expect(state.functionSessions[0].functions).toEqual([
+        { name: "plan", phase: "active" },
+        { name: "execute", phase: "complete" },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps loop state fields", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "loops", {
+        version: 1,
+        loops: [
+          {
+            id: "loop_001",
+            state: {
+              agent: "emperor--chancellor",
+              current: 2,
+              total: 5,
+              phase: "awaiting_worker",
+            },
+          },
+        ],
+      });
+
+      const state = readRuntimeState(dir);
+      expect(state.loops).toHaveLength(1);
+      expect(state.loops[0]).toEqual({
+        id: "loop_001",
+        agent: "emperor--chancellor",
+        current: 2,
+        total: 5,
+        phase: "awaiting_worker",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes malformed field types instead of leaking objects", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "dispatch", {
+        version: 5,
+        tasks: [
+          null,
+          42,
+          {
+            id: { bad: true },
+            agent: ["agent"],
+            status: 7,
+            startedAt: { when: 1 },
+          },
+          { id: "good", agent: "a", status: "running", startedAt: "2026-01-01T00:00:00Z" },
+        ],
+      });
+      writeStateFile(stateDir, "fnstate", {
+        version: 1,
+        sessions: [
+          null,
+          {
+            sessionId: "s-bad",
+            fns: [
+              null,
+              { name: { bad: true }, state: { phase: "active" } },
+              { name: "fn1", state: { phase: { bad: true } } },
+            ],
+          },
+        ],
+      });
+      writeStateFile(stateDir, "loops", {
+        version: 1,
+        loops: [
+          null,
+          { id: { bad: true }, state: { agent: ["a"], current: "x", total: null, phase: 5 } },
+        ],
+      });
+
+      const state = readRuntimeState(dir);
+      expect(state.dispatchTasks).toHaveLength(2);
+      expect(state.dispatchTasks[0]).toEqual({
+        id: "unknown",
+        agent: "unknown",
+        status: "unknown",
+        startedAt: undefined,
+      });
+      expect(state.dispatchTasks[1].id).toBe("good");
+      expect(state.functionSessions).toEqual([
+        { sessionId: "s-bad", functions: [{ name: "fn1", phase: "unknown" }] },
+      ]);
+      expect(state.loops).toEqual([
+        { id: "unknown", agent: "unknown", current: 0, total: 0, phase: "unknown" },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges function sessions with the same session id across files", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      writeStateFile(stateDir, "fnstate-a", {
+        version: 1,
+        sessions: [{
+          sessionId: "shared",
+          fns: [{ name: "fn-a", state: { phase: "active" } }, { name: "dup", state: { phase: "old" } }],
+        }],
+      });
+      writeStateFile(stateDir, "fnstate-b", {
+        version: 1,
+        sessions: [{
+          sessionId: "shared",
+          fns: [{ name: "fn-b", state: { phase: "complete" } }, { name: "dup", state: { phase: "new" } }],
+        }],
+      });
+      const state = readRuntimeState(dir);
+      expect(state.functionSessions).toEqual([{
+        sessionId: "shared",
+        functions: [
+          { name: "fn-a", phase: "active" },
+          { name: "dup", phase: "new" },
+          { name: "fn-b", phase: "complete" },
+        ],
+      }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads all three state types from files", () => {
     const dir = makeTempDir();
     try {
       const stateDir = join(dir, ".rolebox", "state");
@@ -266,6 +462,25 @@ describe("readRuntimeState — full reads", () => {
       expect(state.dispatchTasks).toHaveLength(1);
       expect(state.functionSessions).toHaveLength(1);
       expect(state.loops).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles corrupt JSON files without hiding other files", () => {
+    const dir = makeTempDir();
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, "dispatch-bad.json"), "this is not valid json", "utf-8");
+      writeFileSync(
+        join(stateDir, "dispatch-good.json"),
+        JSON.stringify({ version: 5, tasks: [{ id: "kept", agent: "a", status: "running" }] }),
+        "utf-8",
+      );
+
+      const state = readRuntimeState(dir);
+      expect(state.dispatchTasks.map((t) => t.id)).toEqual(["kept"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -285,6 +500,50 @@ describe("readRuntimeState — full reads", () => {
       expect(state.functionSessions).toEqual([]);
       expect(state.loops).toEqual([]);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readRuntimeState — warning paths", () => {
+  it("warns on a non-ENOENT state directory failure while returning empty state", () => {
+    const dir = makeTempDir();
+    const logState = beginLogTest();
+    const sink = createMemorySink({ capacity: 16 });
+    configureLogging({ sinks: [sink], level: "debug" });
+    try {
+      // `.rolebox/state` is a file, so readdirSync fails with ENOTDIR.
+      mkdirSync(join(dir, ".rolebox"), { recursive: true });
+      writeFileSync(join(dir, ".rolebox", "state"), "not a directory", "utf-8");
+      const state = readRuntimeState(dir);
+      expect(state).toEqual({ dispatchTasks: [], functionSessions: [], loops: [] });
+      expect(sink.records().some((record) =>
+        record.channel === "hook:state-reader" &&
+        record.level === "warn" &&
+        record.message.includes("directory"))).toBe(true);
+    } finally {
+      endLogTest(logState);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns when session scope could not read every dispatch source", () => {
+    const dir = makeTempDir();
+    const logState = beginLogTest();
+    const sink = createMemorySink({ capacity: 16 });
+    configureLogging({ sinks: [sink], level: "debug" });
+    try {
+      const stateDir = join(dir, ".rolebox", "state");
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(join(stateDir, "dispatch-broken.json"), "{not json", "utf-8");
+      const state = readRuntimeState(dir, { sessionID: "me" });
+      expect(state).toEqual({ dispatchTasks: [], functionSessions: [], loops: [] });
+      const record = sink.records().find((item) =>
+        item.channel === "hook:state-reader" && item.message.includes("scope is incomplete"));
+      expect(record).toBeDefined();
+      expect(record?.fields?.sessionID).toBe("me");
+    } finally {
+      endLogTest(logState);
       rmSync(dir, { recursive: true, force: true });
     }
   });

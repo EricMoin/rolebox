@@ -59,15 +59,46 @@ function minimalDeps(overrides?: Partial<HookDeps>): HookDeps {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("registerToolSchema", () => {
-  it("registers a schema for a tool name", () => {
+  it("registers a schema enforced by handleToolBefore", async () => {
     registerToolSchema("bash", { command: z.string() });
-    // Indirectly verify through handleToolBefore validation
+    const invalid: { args: unknown } = { args: { command: 42 } };
+    await expect(handleToolBefore(
+      { tool: "bash", sessionID: "sess-1", callID: "call-1" },
+      invalid,
+      new HookState(),
+      minimalDeps(),
+    )).rejects.toThrow("Parameter validation errors");
+
+    const valid: { args: unknown } = { args: { command: "ls" } };
+    await handleToolBefore(
+      { tool: "bash", sessionID: "sess-1", callID: "call-1" },
+      valid,
+      new HookState(),
+      minimalDeps(),
+    );
+    expect(valid.args).toEqual({ command: "ls" });
   });
 
-  it("overwrites an existing schema when re-registered", () => {
+  it("overwrites an existing schema when re-registered", async () => {
     registerToolSchema("bash", { command: z.string() });
     registerToolSchema("bash", { command: z.string(), timeout: z.number().optional() });
-    // Last registration wins
+
+    const accepted: { args: unknown } = { args: { command: "ls", timeout: 5 } };
+    await handleToolBefore(
+      { tool: "bash", sessionID: "sess-1", callID: "call-1" },
+      accepted,
+      new HookState(),
+      minimalDeps(),
+    );
+    expect(accepted.args).toEqual({ command: "ls", timeout: 5 });
+
+    const rejected: { args: unknown } = { args: { command: "ls", timeout: "5" } };
+    await expect(handleToolBefore(
+      { tool: "bash", sessionID: "sess-1", callID: "call-1" },
+      rejected,
+      new HookState(),
+      minimalDeps(),
+    )).rejects.toThrow("Parameter validation errors");
   });
 });
 
@@ -288,7 +319,7 @@ describe("handleToolBefore — dispatch_output guard", () => {
 });
 
 describe("handleToolBefore — hook lifecycle phases", () => {
-  it("calls built-in hooks in before phase", async () => {
+  it("calls built-in hooks in before and after phases", async () => {
     const builtInRunHooks = makeBuiltInRunHooks();
     const customRunHooks = makeCustomRunHooks();
 
@@ -305,10 +336,11 @@ describe("handleToolBefore — hook lifecycle phases", () => {
       }),
     );
 
-    // built-in hooks "before" should be called
-    expect(builtInRunHooks).toHaveBeenCalledTimes(2); // before + after
-    // Check the first call is "before" phase for built-in
-    expect(builtInRunHooks.mock.calls[0][1]).toBe("before");
+    expect(builtInRunHooks).toHaveBeenCalledTimes(2);
+    expect(builtInRunHooks.mock.calls.map((call) => [call[0], call[1]])).toEqual([
+      ["tool.execute.before", "before"],
+      ["tool.execute.before", "after"],
+    ]);
   });
 
   it("calls custom hooks in before and after phases", async () => {

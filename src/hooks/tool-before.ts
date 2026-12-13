@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createSubLogger } from "../logger.ts";
 import { logEvent, withLogScope } from "../log/index.ts";
-import { appendCorrection } from "./context.ts";
+import { createHookContext } from "./context.ts";
 import type { HookState } from "./state.ts";
 import type { HookDeps } from "./deps.ts";
 
@@ -56,44 +56,33 @@ export function clearToolSchemas(): void {
 /** Alias describing the combined schema + deprecation registry. */
 export const clearToolRegistrations = clearToolSchemas;
 
-import type { HookContext } from "./custom/types.ts";
-
-function hookContext(
-  input: { sessionID: string },
-  state: HookState,
-  name: string,
-  logName: string,
-): HookContext {
-  return {
-    hookName: name,
-    config: undefined,
-    sessionID: input.sessionID,
-    inject: (text: string) => appendCorrection(state.pendingCorrections, input.sessionID, text),
-    log: createSubLogger(logName),
-  };
-}
-
 async function runToolBeforeHooks(
   input: { tool: string; sessionID: string; callID: string },
-  output: { args: any },
+  output: { args: unknown },
   state: HookState | undefined,
   deps: HookDeps | undefined,
   phase: "before" | "after",
 ): Promise<void> {
   if (!deps || !state) return;
+  const contextFor = (hookName: string, logName: string) =>
+    createHookContext(state, {
+      hookName,
+      logName,
+      sessionID: input.sessionID,
+    });
   if (phase === "before") {
     // Built-in hooks: before phase (runs before custom hooks)
     await deps.builtInHooks?.runHooks(
       "tool.execute.before",
       "before",
-      () => hookContext(input, state, "[builtin.before]", "hook:builtin-before"),
+      () => contextFor("[builtin.before]", "hook:builtin-before"),
       { tool: input.tool, args: output.args },
       deps.builtinConfig ?? {},
     );
     await deps.customHooks.runHooks(
       "tool.execute.before",
       "before",
-      () => hookContext(input, state, "[custom.before]", "hook:custom-before"),
+      () => contextFor("[custom.before]", "hook:custom-before"),
       { tool: input.tool, args: output.args },
     );
     return;
@@ -102,14 +91,14 @@ async function runToolBeforeHooks(
   await deps.customHooks.runHooks(
     "tool.execute.before",
     "after",
-    () => hookContext(input, state, "[custom.after]", "hook:custom-after"),
+    () => contextFor("[custom.after]", "hook:custom-after"),
     { tool: input.tool, args: output.args },
   );
   // Built-in hooks: after phase (runs after custom hooks)
   await deps.builtInHooks?.runHooks(
     "tool.execute.before",
     "after",
-    () => hookContext(input, state, "[builtin.after]", "hook:builtin-after"),
+    () => contextFor("[builtin.after]", "hook:builtin-after"),
     { tool: input.tool, args: output.args },
     deps.builtinConfig ?? {},
   );
@@ -175,7 +164,7 @@ function formatValidationError(
 
 function validateToolArgs(
   input: { tool: string; sessionID: string },
-  output: { args: any },
+  output: { args: unknown },
   compiled: CompiledToolSchema,
 ): void {
   // .strict() rejects unknown keys instead of silently stripping them
@@ -192,14 +181,20 @@ function validateToolArgs(
   output.args = result.data;
 }
 
+function readTaskId(args: unknown): string | undefined {
+  if (typeof args !== "object" || args === null) return undefined;
+  const taskId = (args as { task_id?: unknown }).task_id;
+  return typeof taskId === "string" && taskId.length > 0 ? taskId : undefined;
+}
+
 function blockDispatchOutputIfRunning(
   input: { tool: string },
-  output: { args: any },
+  output: { args: unknown },
   deps: HookDeps | undefined,
 ): void {
   // Guard: block dispatch_output on running/pending tasks
   if (input.tool !== "dispatch_output" || !deps?.dispatchManager) return;
-  const taskId = (output.args as { task_id?: string }).task_id;
+  const taskId = readTaskId(output.args);
   if (!taskId) return;
   const task = deps.dispatchManager.getTask(taskId);
   if (!task || (task.status !== "running" && task.status !== "pending")) return;
@@ -222,7 +217,7 @@ function blockDispatchOutputIfRunning(
  */
 export async function handleToolBefore(
   input: { tool: string; sessionID: string; callID: string },
-  output: { args: any },
+  output: { args: unknown },
   state?: HookState,
   deps?: HookDeps,
 ): Promise<void> {

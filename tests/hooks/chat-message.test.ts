@@ -1,12 +1,17 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { handleChatMessage } from "../../src/hooks/chat-message.ts";
 import { HookState } from "../../src/hooks/state.ts";
 import type { HookDeps } from "../../src/hooks/deps.ts";
 import type { HookEvent, HookContext } from "../../src/hooks/custom/types.ts";
 import { functionSessionState } from "../../src/function/session-state.ts";
 import { functionRuntime } from "../../src/function/runtime-state.ts";
-import { GRAPH_COMPLETE_MARKER, GRAPH_BLOCKED_MARKER, isDispatchNotification } from "../../src/dispatch/notification.ts";
+import { GRAPH_COMPLETE_MARKER, GRAPH_BLOCKED_MARKER, HITL_APPROVAL_MARKER } from "../../src/dispatch/notification.ts";
 import { COPILOT_MARKER } from "../../src/copilot/constants.ts";
+import { LOOP_PROGRESS_MARKER } from "../../src/loop/constants.ts";
+import type { ResolvedFunction } from "../../src/types.ts";
 
 // ── Cleanup between tests ───────────────────────────────────────────────────
 
@@ -246,9 +251,8 @@ describe("handleChatMessage — session agent registration", () => {
     // A genuine user turn already bound this session to a real role.
     state.sessionAgentRegistry.set("sess-1", "emperor--jinyiwei");
 
-    // A graph-terminal <system-reminder> re-enters; before fix [2] the platform
-    // default agent (no forwarded role) overwrote the registry, so
-    // system.transform later resolved the wrong role.
+    // A graph-terminal <system-reminder> re-enters with the platform default
+    // agent; the synthetic turn must not overwrite the genuine role binding.
     await handleChatMessage(
       { agent: "default_agent", sessionID: "sess-1" },
       makeTextOutput(`${GRAPH_COMPLETE_MARKER} graph complete`),
@@ -263,7 +267,7 @@ describe("handleChatMessage — session agent registration", () => {
 });
 
 describe("handleChatMessage — auto-activation", () => {
-  it("auto-activates functions from roleAutoActivateMap", async () => {
+  it("auto-activates functions from roleAutoActivateMap and honors role locks", async () => {
     const state = makeState();
     state.roleAutoActivateMap.set("agent-alpha", ["fn1", "fn2"]);
     state.roleLockedMap.set("agent-alpha", true);
@@ -276,22 +280,38 @@ describe("handleChatMessage — auto-activation", () => {
     );
 
     expect(state.autoActivatedSessions.has("sess-1")).toBe(true);
+    expect(functionSessionState.isActive("sess-1", "fn1")).toBe(true);
+    expect(functionSessionState.isActive("sess-1", "fn2")).toBe(true);
+    // roleLockedMap protects auto-activated functions from deactivation.
+    functionSessionState.deactivate("sess-1", "fn1");
+    expect(functionSessionState.isActive("sess-1", "fn1")).toBe(true);
   });
 
   it("does not auto-activate twice for the same session", async () => {
     const state = makeState();
     state.roleAutoActivateMap.set("agent-alpha", ["fn1"]);
-    state.autoActivatedSessions.add("sess-1");
+    const deps = minimalDeps({
+      roleFunctionsMap: new Map([["agent-alpha", [{ name: "fn1" } as ResolvedFunction]]]),
+    });
 
     await handleChatMessage(
       { agent: "agent-alpha", sessionID: "sess-1" },
       makeTextOutput("hello"),
       state,
-      minimalDeps(),
+      deps,
     );
+    expect(functionSessionState.isActive("sess-1", "fn1")).toBe(true);
 
-    // Should not double-activate
-    expect(state.autoActivatedSessions.has("sess-1")).toBe(true);
+    // Clear the active set while the session remains marked auto-activated;
+    // a second message must not activate again.
+    functionSessionState.clear("sess-1");
+    await handleChatMessage(
+      { agent: "agent-alpha", sessionID: "sess-1" },
+      makeTextOutput("hello"),
+      state,
+      deps,
+    );
+    expect(functionSessionState.isActive("sess-1", "fn1")).toBe(false);
   });
 });
 
@@ -346,6 +366,36 @@ describe("handleChatMessage — function parsing and activation", () => {
 
     const active = functionSessionState.getActive("sess-1");
     expect(active.has("valid")).toBe(true);
+  });
+});
+
+describe("handleChatMessage — text part predicate", () => {
+  it("ignores a text part with non-string text and uses the next valid text part", async () => {
+    const state = makeState();
+    const output = {
+      parts: [
+        { type: "text", text: 42 },
+        { type: "text", text: "|bash|\nrun this" },
+      ],
+    } as any;
+    await handleChatMessage(
+      { agent: "agent-alpha", sessionID: "sess-1" },
+      output,
+      state,
+      minimalDeps({ roleFunctionsMap: new Map([["agent-alpha", [{ name: "bash" } as any]]]) }),
+    );
+    expect(functionSessionState.isActive("sess-1", "bash")).toBe(true);
+    expect(output.parts[1].text).not.toContain("|bash|");
+  });
+
+  it("does not throw when a text part has no text field", async () => {
+    const output = { parts: [{ type: "text" }] } as any;
+    await expect(handleChatMessage(
+      { sessionID: "sess-1" },
+      output,
+      makeState(),
+      minimalDeps(),
+    )).resolves.toBeUndefined();
   });
 });
 
@@ -459,9 +509,11 @@ describe("handleChatMessage — loop function activation", () => {
 });
 
 describe("handleChatMessage — text part extraction", () => {
-  it("handles output with no text parts gracefully", async () => {
+  it.each([
+    { label: "no text parts", output: { parts: [{ type: "tool_use", name: "bash" }] } },
+    { label: "an empty text part", output: makeTextOutput("") },
+  ])("handles $label without activating functions", async ({ output }) => {
     const state = makeState();
-    const output = { parts: [{ type: "tool_use", name: "bash" }] };
 
     await handleChatMessage(
       { sessionID: "sess-1" },
@@ -470,27 +522,21 @@ describe("handleChatMessage — text part extraction", () => {
       minimalDeps(),
     );
 
-    // Should not crash and firstText should be empty string
     expect(state.userMessagedSessions.has("sess-1")).toBe(true);
-  });
-
-  it("handles empty text part", async () => {
-    const state = makeState();
-
-    await handleChatMessage(
-      { sessionID: "sess-1", agent: "test-agent" },
-      makeTextOutput(""),
-      state,
-      minimalDeps(),
-    );
-
-    // Empty text should still be registered as user message
-    expect(state.userMessagedSessions.has("sess-1")).toBe(true);
+    expect(state.pendingCorrections.size).toBe(0);
+    expect(functionSessionState.getActive("sess-1").size).toBe(0);
   });
 });
 
 describe("handleChatMessage — wake-event clear for gated functions", () => {
-  it("resets gated functions to active when a [GRAPH COMPLETE] message arrives", async () => {
+  it.each([
+    { label: "GRAPH COMPLETE", marker: GRAPH_COMPLETE_MARKER },
+    { label: "GRAPH BLOCKED", marker: GRAPH_BLOCKED_MARKER },
+    {
+      label: "HITL APPROVAL REQUIRED",
+      marker: `<system-reminder>\n${HITL_APPROVAL_MARKER}\n**Task ID:** t1\n</system-reminder>`,
+    },
+  ])("resets gated functions to active on $label", async ({ marker }) => {
     const state = makeState();
     functionSessionState.activate("sess-1", ["plan"]);
     const st = functionRuntime.init("sess-1", "plan", 1);
@@ -499,38 +545,15 @@ describe("handleChatMessage — wake-event clear for gated functions", () => {
 
     await handleChatMessage(
       { agent: "test-agent", sessionID: "sess-1" },
-      makeTextOutput(GRAPH_COMPLETE_MARKER),
+      makeTextOutput(marker),
       state,
       minimalDeps(),
     );
 
     // Read the phase back through the runtime: after `st.phase = "gated"` above,
-    // TS keeps the property narrowed to that literal across the call, so a direct
-    // `st.phase` read cannot be compared against "active".
-    const afterHitl = functionRuntime.get("sess-1", "plan");
-    expect(afterHitl?.phase).toBe("active");
-    expect(st.evidenceObserved["paused"]).toBe(false);
-  });
-
-  it("resets gated functions to active when a [HITL APPROVAL REQUIRED] message arrives", async () => {
-    const state = makeState();
-    functionSessionState.activate("sess-1", ["plan"]);
-    const st = functionRuntime.init("sess-1", "plan", 1);
-    st.phase = "gated";
-    st.evidenceObserved["paused"] = true;
-
-    await handleChatMessage(
-      { agent: "test-agent", sessionID: "sess-1" },
-      makeTextOutput("<system-reminder>\n[HITL APPROVAL REQUIRED]\n**Task ID:** t1\n</system-reminder>"),
-      state,
-      minimalDeps(),
-    );
-
-    // Read the phase back through the runtime: after `st.phase = "gated"` above,
-    // TS keeps the property narrowed to that literal across the call, so a direct
-    // `st.phase` read cannot be compared against "active".
-    const afterGraphComplete = functionRuntime.get("sess-1", "plan");
-    expect(afterGraphComplete?.phase).toBe("active");
+    // TS keeps the property narrowed to that literal across the call.
+    const after = functionRuntime.get("sess-1", "plan");
+    expect(after?.phase).toBe("active");
     expect(st.evidenceObserved["paused"]).toBe(false);
   });
 
@@ -550,68 +573,6 @@ describe("handleChatMessage — wake-event clear for gated functions", () => {
 
     expect(st.phase).toBe("gated");
     expect(st.evidenceObserved["paused"]).toBe(true);
-  });
-
-  it("dispatch-notification markers reset blocked state; auto-continue markers do NOT", async () => {
-    // GRAPH_COMPLETE resets
-    functionSessionState.activate("sess-1", ["plan"]);
-    const st1 = functionRuntime.init("sess-1", "plan", 1);
-    st1.phase = "gated";
-    st1.evidenceObserved["paused"] = true;
-
-    await handleChatMessage(
-      { agent: "test-agent", sessionID: "sess-1" },
-      makeTextOutput(GRAPH_COMPLETE_MARKER),
-      makeState(),
-      minimalDeps(),
-    );
-
-    // Read the phase back through the runtime: after `st.phase = "gated"` above,
-    // TS keeps the property narrowed to that literal across the call, so a direct
-    // `st.phase` read cannot be compared against "active".
-    const afterGraphComplete = functionRuntime.get("sess-1", "plan");
-    expect(afterGraphComplete?.phase).toBe("active");
-    expect(st1.evidenceObserved["paused"]).toBe(false);
-
-    // Clean up and test GRAPH_BLOCKED resets
-    functionSessionState.clear("sess-2");
-    functionRuntime.clearSession("sess-2");
-    functionSessionState.activate("sess-2", ["execute"]);
-    const st2 = functionRuntime.init("sess-2", "execute", 1);
-    st2.phase = "gated";
-    st2.evidenceObserved["paused"] = true;
-
-    await handleChatMessage(
-      { agent: "other-agent", sessionID: "sess-2" },
-      makeTextOutput(GRAPH_BLOCKED_MARKER),
-      makeState(),
-      minimalDeps(),
-    );
-
-    // Read the phase back through the runtime: after `st.phase = "gated"` above,
-    // TS keeps the property narrowed to that literal across the call, so a direct
-    // `st.phase` read cannot be compared against "active".
-    const afterGraphBlocked = functionRuntime.get("sess-2", "execute");
-    expect(afterGraphBlocked?.phase).toBe("active");
-    expect(st2.evidenceObserved["paused"]).toBe(false);
-
-    // Clean up and verify auto-continue does NOT reset
-    functionSessionState.clear("sess-1");
-    functionRuntime.clearSession("sess-1");
-    functionSessionState.activate("sess-1", ["report"]);
-    const st3 = functionRuntime.init("sess-1", "report", 1);
-    st3.phase = "gated";
-    st3.evidenceObserved["paused"] = true;
-
-    await handleChatMessage(
-      { agent: "test-agent", sessionID: "sess-1" },
-      makeTextOutput("[auto-continue] reminder (2/5)"),
-      makeState(),
-      minimalDeps(),
-    );
-
-    expect(st3.phase).toBe("gated");
-    expect(st3.evidenceObserved["paused"]).toBe(true);
   });
 });
 
@@ -635,5 +596,158 @@ describe("handleChatMessage — interrupted loop recovery", () => {
     expect(loopState.phase).toBe("cancelled");
     expect(state.pendingCorrections.get("sess-1")).toContain("loop interrupted by restart at round 2/5]");
     expect(activeLoopManager.getLoopState).toHaveBeenCalledWith("sess-1");
+  });
+});
+
+// ── Phase 2A: activation turn tracking, observe wiring and role scoping ──────
+
+describe("handleChatMessage — activation turn tracking", () => {
+  it("keeps activatedAtTurn for functions that were already active", async () => {
+    const sid = "sess-1";
+    functionSessionState.clear(sid);
+    functionRuntime.clearSession(sid);
+    try {
+      functionSessionState.activate(sid, ["plan"]);
+      const st = functionRuntime.init(sid, "plan", 1);
+      st.currentTurn = 4;
+      st.activatedAtTurn = 1;
+
+      await handleChatMessage(
+        { agent: "agent-alpha", sessionID: sid },
+        makeTextOutput("hello"),
+        makeState(),
+        minimalDeps({ roleFunctionsMap: new Map([["agent-alpha", [{ name: "plan" } as ResolvedFunction]]]) }),
+      );
+
+      expect(functionRuntime.get(sid, "plan")?.activatedAtTurn).toBe(1);
+      expect(functionRuntime.get(sid, "plan")?.currentTurn).toBe(4);
+    } finally {
+      functionRuntime.clearSession(sid);
+      functionSessionState.clear(sid);
+    }
+  });
+
+  it("starts activatedAtTurn at the current turn only for newly activated functions", async () => {
+    const sid = "sess-1";
+    functionSessionState.clear(sid);
+    functionRuntime.clearSession(sid);
+    try {
+      functionSessionState.activate(sid, ["plan"]);
+      const plan = functionRuntime.init(sid, "plan", 1);
+      plan.currentTurn = 4;
+      plan.activatedAtTurn = 1;
+      const execute = functionRuntime.init(sid, "execute", 1);
+      execute.currentTurn = 4;
+      execute.activatedAtTurn = 0;
+
+      await handleChatMessage(
+        { agent: "agent-alpha", sessionID: sid },
+        makeTextOutput("|execute|\n run the tests"),
+        makeState(),
+        minimalDeps({
+          roleFunctionsMap: new Map([["agent-alpha", [
+            { name: "plan" } as ResolvedFunction,
+            { name: "execute" } as ResolvedFunction,
+          ]]]),
+        }),
+      );
+
+      expect(functionRuntime.get(sid, "execute")?.activatedAtTurn).toBe(4);
+      expect(functionRuntime.get(sid, "plan")?.activatedAtTurn).toBe(1);
+    } finally {
+      functionRuntime.clearSession(sid);
+      functionSessionState.clear(sid);
+    }
+  });
+});
+
+describe("handleChatMessage — observe context wiring", () => {
+  it("evaluates activate observers with workspaceDir and user-turn context for the acting role only", async () => {
+    const sid = "sess-1";
+    const dir = mkdtempSync(join(tmpdir(), "rolebox-chat-activate-"));
+    functionSessionState.clear(sid);
+    functionRuntime.clearSession(sid);
+    try {
+      mkdirSync(join(dir, ".rolebox", "plans"), { recursive: true });
+      writeFileSync(join(dir, ".rolebox", "plans", "plan.md"), "- [ ] pending\n", "utf-8");
+      const makeActivateFn = (inject: string) => ({
+        name: "plan",
+        description: "plan",
+        content: inject,
+        filePath: join(dir, `${inject}.md`),
+        source: "role-local",
+        observe: [{
+          on: "activate",
+          inject,
+          when: { all: ["plan_incomplete()", "user_approval()"] },
+        }],
+      }) as unknown as ResolvedFunction;
+      const state = makeState();
+      state.roleAutoActivateMap.set("role-b", ["plan"]);
+      state.roleLockedMap.set("role-b", true);
+      const deps = minimalDeps({
+        dir,
+        roleFunctionsMap: new Map([
+          ["role-a", [makeActivateFn("activate-from-a")]],
+          ["role-b", [makeActivateFn("activate-from-b")]],
+        ]),
+      });
+
+      await handleChatMessage(
+        { agent: "role-b", sessionID: sid },
+        makeTextOutput("hello"),
+        state,
+        deps,
+      );
+
+      expect(state.pendingCorrections.get(sid)).toContain("activate-from-b");
+      expect(state.pendingCorrections.get(sid)).not.toContain("activate-from-a");
+    } finally {
+      functionRuntime.clearSession(sid);
+      functionSessionState.clear(sid);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates message observers with the user-turn context", async () => {
+    const sid = "sess-1";
+    functionSessionState.clear(sid);
+    functionRuntime.clearSession(sid);
+    try {
+      const fn = {
+        name: "plan",
+        description: "plan",
+        content: "",
+        filePath: "/tmp/plan.md",
+        source: "role-local",
+        observe: [{ on: "message", inject: "message-approval", when: "user_approval()" }],
+      } as unknown as ResolvedFunction;
+      const deps = minimalDeps({ roleFunctionsMap: new Map([["agent-alpha", [fn]]]) });
+
+      const genuineState = makeState();
+      await handleChatMessage(
+        { agent: "agent-alpha", sessionID: sid },
+        makeTextOutput("|plan|\n proceed"),
+        genuineState,
+        deps,
+      );
+      expect(genuineState.pendingCorrections.get(sid)).toContain("message-approval");
+      expect(genuineState.userMessagedSessions.has(sid)).toBe(true);
+      expect(genuineState.userMessagedThisTurn.has(sid)).toBe(true);
+
+      genuineState.pendingCorrections.delete(sid);
+      await handleChatMessage(
+        { agent: "agent-alpha", sessionID: sid },
+        makeTextOutput(`${LOOP_PROGRESS_MARKER}\nno user message`),
+        genuineState,
+        deps,
+      );
+      expect(genuineState.userMessagedSessions.has(sid)).toBe(false);
+      expect(genuineState.userMessagedThisTurn.has(sid)).toBe(false);
+      expect(genuineState.pendingCorrections.has(sid)).toBe(false);
+    } finally {
+      functionRuntime.clearSession(sid);
+      functionSessionState.clear(sid);
+    }
   });
 });

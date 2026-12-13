@@ -12,6 +12,7 @@ afterEach(() => {
   delete (globalThis as Record<string, unknown>).__disposeA;
   delete (globalThis as Record<string, unknown>).__disposeB;
   delete (globalThis as Record<string, unknown>).__hookCtxKeys;
+  delete (globalThis as Record<string, unknown>).__onLoadConfig;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 function tmpDir(): string {
@@ -73,6 +74,47 @@ describe("CustomHookRegistry lifecycle hardening", () => {
     expect(keys).toContain("getFunctionState");
     expect(keys).not.toContain("skip");
     expect(keys).not.toContain("retry");
+    await registry.dispose();
+  });
+
+  it("passes the hook config payload to onLoad and onDispose", async () => {
+    const dir = tmpDir();
+    writeModule(dir, "lifecycle.ts", [
+      "export function onLoad(ctx){ globalThis.__onLoadConfig = ctx.config }",
+      "export function onDispose(){}",
+    ].join("\n"));
+    const registry = new CustomHookRegistry();
+    await registry.register(
+      { name: "lifecycle", events: ["event"], module: join(dir, "lifecycle.ts"), config: { flag: true } },
+      dir,
+    );
+    expect((globalThis as Record<string, unknown>).__onLoadConfig).toEqual({ flag: true });
+    await registry.dispose();
+  });
+
+  it("does not register a hook whose module failed to load", async () => {
+    const dir = tmpDir();
+    const registry = new CustomHookRegistry();
+    await registry.register(
+      { name: "broken", events: ["event"], module: join(dir, "missing.ts") },
+      dir,
+    );
+    expect(registry.getHooks("event", "after")).toHaveLength(0);
+    const factory = vi.fn(ctxFactory);
+    await registry.runHooks("event", "after", factory, { type: "session.idle" });
+    expect(factory).not.toHaveBeenCalled();
+    await expect(registry.dispose()).resolves.toBeUndefined();
+  });
+
+  it("returns a copy of the cached hooks so callers cannot mutate the registry", async () => {
+    const dir = tmpDir();
+    const mod = writeModule(dir, "hooks.ts", "export function onEvent(){}");
+    const registry = new CustomHookRegistry();
+    await registry.register({ name: "copy", events: ["event"], module: mod }, dir);
+    const first = registry.getHooks("event", "after");
+    expect(first).toHaveLength(1);
+    (first as unknown as unknown[]).push({ config: { name: "injected", events: ["event"], module: mod } });
+    expect(registry.getHooks("event", "after")).toHaveLength(1);
     await registry.dispose();
   });
 

@@ -7,12 +7,12 @@ import type {
 import { loadHookModule } from "./loader.ts";
 import { createSubLogger } from "../../logger.ts";
 import { logEvent, withLogScope } from "../../log/index.ts";
+import type { DispatchTaskStatus } from "../../dispatch/types.ts";
 import { blockTag } from "../../prompt/builder.ts";
 import {
   HookEventIndex,
   dispatchHookHandler,
   hookFilterMatches,
-  type HookHandlerModule,
 } from "../hook-dispatch.ts";
 
 const log = createSubLogger("hook:custom-registry");
@@ -30,7 +30,7 @@ export class CustomHookRegistry {
   private deps?: {
     pendingCorrections: Map<string, string>;
     functionRuntime: { get: (sid: string, fn: string) => unknown };
-    dispatchManager: { getTasksByParent?: (sid: string) => Array<{ id: string; status: string; agent: string }> };
+    dispatchManager: { getTasksByParent?: (sid: string) => Array<{ id: string; status: DispatchTaskStatus; agent: string }> };
   };
 
   setDeps(deps: NonNullable<CustomHookRegistry["deps"]>): void {
@@ -38,11 +38,19 @@ export class CustomHookRegistry {
   }
 
   async register(hook: CustomHookConfig, roleDir: string): Promise<void> {
+    if (!Array.isArray(hook.events)) {
+      throw new Error(`Custom hook "${hook.name}" must declare an events array`);
+    }
     const mod = await loadHookModule(hook.module, roleDir);
+    if (mod === null) {
+      log.debug("Skipping custom hook that failed to load", { hook: hook.name, module: hook.module });
+      return;
+    }
 
     const entry: RegisteredHook = { config: hook, module: mod, roleDir };
 
-    // Fire onLoad lifecycle hook after successful registration
+    // Fire onLoad lifecycle hook after successful registration. Lifecycle
+    // contexts have no session, so inject is intentionally a no-op.
     if (mod?.onLoad) {
       const ctx: HookContext = {
         hookName: hook.name,
@@ -69,15 +77,15 @@ export class CustomHookRegistry {
     log.debug("Registered custom hook", { name: hook.name, events: hook.events });
   }
 
-  getHooks(event: HookEvent, phase: "before" | "after"): RegisteredHook[] {
+  getHooks(event: HookEvent, phase: "before" | "after"): readonly RegisteredHook[] {
     const key = `${event}:${phase}`;
     const cached = this.sortedCache.get(key);
-    if (cached) return cached;
+    if (cached) return [...cached];
     const sorted = this.hooks.get(event)
       .filter((h) => (h.config.phase ?? "after") === phase)
       .sort((a, b) => (a.config.priority ?? 50) - (b.config.priority ?? 50));
     this.sortedCache.set(key, sorted);
-    return sorted;
+    return [...sorted];
   }
 
   async runHooks(
@@ -95,8 +103,9 @@ export class CustomHookRegistry {
       try {
         if (!hookFilterMatches(hook.config.filter, event, input)) continue;
         ctx = ctxFactory();
-        if (this.deps) this.enrichContext(ctx, event, input);
-        await dispatchHookHandler(hook.module as HookHandlerModule, event, ctx, input);
+        const deps = this.deps;
+        if (deps) this.enrichContext(ctx, event, input, deps);
+        await dispatchHookHandler(hook.module, event, ctx, input);
       } catch (err) {
         const fields = {
           hook: hook.config.name,
@@ -113,8 +122,12 @@ export class CustomHookRegistry {
     }
   }
 
-  private enrichContext(ctx: HookContext, event: HookEvent, input: unknown): void {
-    const deps = this.deps!;
+  private enrichContext(
+    ctx: HookContext,
+    event: HookEvent,
+    input: unknown,
+    deps: NonNullable<CustomHookRegistry["deps"]>,
+  ): void {
 
     ctx.getFunctionState = (fnName: string) =>
       deps.functionRuntime.get(ctx.sessionID ?? "", fnName);
@@ -160,6 +173,7 @@ export class CustomHookRegistry {
 
     for (const hook of entries) {
       if (!hook.module?.onDispose) continue;
+      // Lifecycle contexts have no session, so inject is intentionally a no-op.
       const ctx: HookContext = {
         hookName: hook.config.name,
         config: hook.config.config,

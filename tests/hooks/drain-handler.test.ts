@@ -38,7 +38,7 @@ function mockSessionState() {
 function mockRuntime() {
   const states = new Map<string, { kv: Record<string, unknown>; phase: string }>();
   return {
-    init: vi.fn((sid: string, name: string) => {
+    init: vi.fn((sid: string, name: string, _schemaVersion?: number) => {
       const st = { kv: {} as Record<string, unknown>, phase: "active" };
       states.set(name, st);
       return st;
@@ -89,7 +89,7 @@ describe("drainHandlerContext", () => {
     expect(result.length).toBe(3000); // first inject fit, second was capped
   });
 
-  it("activates up to ACTIVATION_CAP (3) functions", () => {
+  it("activates up to ACTIVATION_CAP (3) functions in request order", () => {
     const ctx = mockFunctionContext({
       pendingActivations: {
         activate: ["fn-a", "fn-b", "fn-c", "fn-d"], // 4 requests, cap at 3
@@ -103,9 +103,10 @@ describe("drainHandlerContext", () => {
 
     drainHandlerContext(ctx as any, "sess-1", "fn-a", pc, ss as any, rt as any, allFns);
 
-    // fn-d should not be activated (beyond cap of 3)
-    expect(ss.activate).toHaveBeenCalledTimes(3);
-    expect(rt.init).toHaveBeenCalledTimes(3);
+    expect(ss.activate.mock.calls.map((call) => call[1])).toEqual([["fn-a"], ["fn-b"], ["fn-c"]]);
+    expect(rt.init.mock.calls.map((call) => call[1])).toEqual(["fn-a", "fn-b", "fn-c"]);
+    expect(ss._active).toEqual(new Set(["fn-a", "fn-b", "fn-c"]));
+    expect(ss._active.has("fn-d")).toBe(false);
   });
 
   it("deactivates the current function", () => {
@@ -208,5 +209,52 @@ describe("drainHandlerContext", () => {
     // schema version 3 from makeFn
     expect(rt.init.mock.calls[0][0]).toBe("sess-1");
     expect(rt.init.mock.calls[0][1]).toBe("fn-a");
+    expect(rt.init.mock.calls[0][2]).toBe(3);
+  });
+});
+
+describe("drainHandlerContext — byte cap and activation validation", () => {
+  it("measures the inject cap in UTF-8 bytes rather than UTF-16 code units", () => {
+    const multibyte = "界".repeat(1000); // 3000 UTF-8 bytes, 1000 code units
+    const ctx = mockFunctionContext({ injects: [multibyte, multibyte] });
+    const pc = new Map<string, string>();
+    const ss = mockSessionState();
+    const rt = mockRuntime();
+
+    drainHandlerContext(ctx as any, "sess-1", "fn-a", pc, ss as any, rt as any, []);
+
+    expect(pc.get("sess-1")).toBe(multibyte);
+  });
+
+  it("deduplicates and skips unknown activation requests without consuming the cap", () => {
+    const ctx = mockFunctionContext({
+      pendingActivations: {
+        activate: ["fn-a", "fn-a", "ghost", "fn-b", "fn-c", "fn-d"],
+        deactivate: [],
+      },
+    });
+    const pc = new Map<string, string>();
+    const ss = mockSessionState();
+    const rt = mockRuntime();
+    const allFns = [makeFn("fn-a"), makeFn("fn-b"), makeFn("fn-c"), makeFn("fn-d")];
+
+    drainHandlerContext(ctx as any, "sess-1", "fn-a", pc, ss as any, rt as any, allFns);
+
+    expect(ss.activate.mock.calls.map((call) => call[1][0])).toEqual(["fn-a", "fn-b", "fn-c"]);
+    expect(rt.init).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores a corrupted continuation-reasons value instead of spreading characters", () => {
+    const ctx = mockFunctionContext({ continuationReasons: ["fresh reason"] });
+    const pc = new Map<string, string>();
+    const ss = mockSessionState();
+    const rt = mockRuntime();
+    rt.init("sess-1", "fn-a");
+    const st = rt.get("sess-1", "fn-a")!;
+    st.kv.__pendingContinuationReasons = "corrupt";
+
+    drainHandlerContext(ctx as any, "sess-1", "fn-a", pc, ss as any, rt as any, []);
+
+    expect(st.kv.__pendingContinuationReasons).toEqual(["fresh reason"]);
   });
 });

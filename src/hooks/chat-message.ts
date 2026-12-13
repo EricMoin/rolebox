@@ -1,8 +1,8 @@
-import { parseFunctionActivation } from "../function/parser.ts";
+import { parseFunctionActivation, type FunctionCall } from "../function/parser.ts";
 import { functionSessionState } from "../function/session-state.ts";
 import { functionRuntime } from "../function/runtime-state.ts";
 import { runActivateObserve, runMessageObserve } from "../function/observe.ts";
-import { collectAllFunctions, appendCorrection } from "./context.ts";
+import { collectRoleFunctions, appendCorrection, createHookContext } from "./context.ts";
 import { isDispatchNotification } from "../dispatch/notification.ts";
 import { parseLoopParams } from "../loop/params.ts";
 import { LOOP_PROGRESS_MARKER, LOOP_FUNCTION_NAME } from "../loop/constants.ts";
@@ -10,24 +10,12 @@ import { COPILOT_MARKER } from "../copilot/constants.ts";
 import { createSubLogger } from "../logger.ts";
 import type { HookState } from "./state.ts";
 import type { HookDeps } from "./deps.ts";
-import type { HookContext } from "./custom/types.ts";
 
 const log = createSubLogger("hook-chat-msg");
 
 type ChatInput = { agent?: string; sessionID: string };
 type ChatOutput = { parts: Array<{ type: string; text?: string }> };
 type TextPart = { type: string; text?: string };
-
-function hookContext(input: ChatInput, state: HookState, name: string, logName: string): HookContext {
-  return {
-    hookName: name,
-    config: undefined,
-    sessionID: input.sessionID,
-    agent: input.agent,
-    inject: (text: string) => appendCorrection(state.pendingCorrections, input.sessionID, text),
-    log: createSubLogger(logName),
-  };
-}
 
 async function runChatHooks(
   input: ChatInput,
@@ -36,12 +24,20 @@ async function runChatHooks(
   text: string,
   phase: "before" | "after",
 ): Promise<void> {
+  const contextFor = (hookName: string, logName: string) =>
+    createHookContext(state, {
+      hookName,
+      logName,
+      sessionID: input.sessionID,
+      agent: input.agent,
+      includeAgent: true,
+    });
   if (phase === "before") {
     // Built-in hooks: before phase (runs before custom hooks)
     await deps.builtInHooks?.runHooks(
       "chat.message",
       "before",
-      () => hookContext(input, state, "[builtin.before]", "hook:builtin-before"),
+      () => contextFor("[builtin.before]", "hook:builtin-before"),
       { text },
       deps.builtinConfig ?? {},
     );
@@ -49,7 +45,7 @@ async function runChatHooks(
     await deps.customHooks.runHooks(
       "chat.message",
       "before",
-      () => hookContext(input, state, "[custom.before]", "hook:custom-before"),
+      () => contextFor("[custom.before]", "hook:custom-before"),
       { text },
     );
     return;
@@ -58,14 +54,14 @@ async function runChatHooks(
   await deps.customHooks.runHooks(
     "chat.message",
     "after",
-    () => hookContext(input, state, "[custom.after]", "hook:custom-after"),
+    () => contextFor("[custom.after]", "hook:custom-after"),
     { text },
   );
   // Built-in hooks: after phase (runs after custom hooks)
   await deps.builtInHooks?.runHooks(
     "chat.message",
     "after",
-    () => hookContext(input, state, "[builtin.after]", "hook:builtin-after"),
+    () => contextFor("[builtin.after]", "hook:builtin-after"),
     { text },
     deps.builtinConfig ?? {},
   );
@@ -86,12 +82,17 @@ async function handleGenuineUserTurn(
   text: string,
   synthetic: boolean,
 ): Promise<void> {
-  if (input.sessionID && !synthetic) {
-    state.userMessagedSessions.add(input.sessionID);
-    deps.notificationManager?.handleChatMessage(input.sessionID, input.agent);
-    if (state.activeLoopManager?.shouldCancelOnUserMessage(input.sessionID, text)) {
-      await state.activeLoopManager.cancelNow(input.sessionID);
-    }
+  if (!input.sessionID) return;
+  if (synthetic) {
+    state.userMessagedSessions.delete(input.sessionID);
+    state.userMessagedThisTurn.delete(input.sessionID);
+    return;
+  }
+  state.userMessagedSessions.add(input.sessionID);
+  state.userMessagedThisTurn.add(input.sessionID);
+  deps.notificationManager?.handleChatMessage(input.sessionID, input.agent);
+  if (state.activeLoopManager?.shouldCancelOnUserMessage(input.sessionID, text)) {
+    await state.activeLoopManager.cancelNow(input.sessionID);
   }
 }
 
@@ -136,7 +137,7 @@ function registerAgentAndAutoActivate(
   functionSessionState.activateDefaults(input.sessionID, autoFns, lockedNames);
   state.autoActivatedSessions.add(input.sessionID);
 
-  const autoActiveFns = collectAllFunctions(deps.roleFunctionsMap).filter((f) => autoFns.includes(f.name));
+  const autoActiveFns = collectRoleFunctions(deps.roleFunctionsMap, agentId).filter((f) => autoFns.includes(f.name));
   // Init runtime state for auto-activated functions before firing on:activate
   for (const fn of autoActiveFns) {
     functionRuntime.init(input.sessionID, fn.name, fn.state_schema_version ?? 1);
@@ -145,6 +146,8 @@ function registerAgentAndAutoActivate(
   const activateInjects = runActivateObserve({
     sessionID: input.sessionID,
     activeFns: autoActiveFns,
+    workspaceDir: deps.dir,
+    userMessagedThisTurn: state.userMessagedThisTurn.has(input.sessionID),
   });
   for (const inj of activateInjects) {
     appendCorrection(state.pendingCorrections, input.sessionID, inj);
@@ -156,7 +159,7 @@ function applyParsedActivation(
   input: ChatInput,
   state: HookState,
   deps: HookDeps,
-): { parsedFunctions: string[]; calls: ReturnType<typeof parseFunctionActivation>["calls"]; cleanedText: string } {
+): { parsedFunctions: string[]; calls: FunctionCall[]; cleanedText: string } {
   const { functions: parsedFunctions, calls, cleanedText } = parseFunctionActivation(part.text);
   if (parsedFunctions.length > 0) {
     part.text = cleanedText;
@@ -180,7 +183,7 @@ function activateLoopFromParsed(
   state: HookState,
   agentId: string | undefined,
   parsedFunctions: string[],
-  calls: ReturnType<typeof parseFunctionActivation>["calls"],
+  calls: FunctionCall[],
   cleanedText: string,
 ): void {
   if (!parsedFunctions.includes(LOOP_FUNCTION_NAME) || !agentId) return;
@@ -209,7 +212,7 @@ function activateLoopFromParsed(
   if (params.clamped || params.warning) {
     appendCorrection(state.pendingCorrections, input.sessionID, `Loop: ${params.iterations} iterations${clamped}${warn}`);
   }
-  // Forward optional objective from |loop| syntax args (subtask 4)
+  // Forward the optional objective from |loop| key=value args.
   const objective: string | undefined = loopCall.args.objective;
   const registerResult = state.activeLoopManager.register({
     originSessionId: input.sessionID,
@@ -222,19 +225,29 @@ function activateLoopFromParsed(
   if (!registerResult.ok) {
     appendCorrection(state.pendingCorrections, input.sessionID, `Loop not started: ${registerResult.error}`);
   }
-  // Activation acknowledgment is handled by the orchestrator prompt (T3)
+  // Successful registration needs no correction; the orchestrator prompt drives the loop.
 }
 
-function initializeActiveFunctionRuntime(input: ChatInput, state: HookState, deps: HookDeps): void {
+function initializeActiveFunctionRuntime(
+  input: ChatInput,
+  state: HookState,
+  deps: HookDeps,
+  newlyActivated: ReadonlySet<string>,
+): void {
   // --- function kernel: init runtime state for newly activated functions ---
-  const roleId = input.agent;
-  const roleFns = roleId ? deps.roleFunctionsMap.get(roleId) : null;
+  const roleId = input.agent ?? state.sessionAgentRegistry.get(input.sessionID);
+  const roleFns = collectRoleFunctions(deps.roleFunctionsMap, roleId);
   const activeFnNames = functionSessionState.getActive(input.sessionID);
   for (const fnName of activeFnNames) {
-    const resolvedFn = roleFns?.find((f) => f.name === fnName);
+    const resolvedFn = roleFns.find((f) => f.name === fnName);
     const sv = resolvedFn?.state_schema_version ?? 1;
+    const existing = functionRuntime.get(input.sessionID, fnName);
     const st = functionRuntime.init(input.sessionID, fnName, sv);
-    st.activatedAtTurn = st.currentTurn;
+    // Only newly activated functions start their turn_count clock now; a
+    // long-lived active function keeps its original activation turn.
+    if (newlyActivated.has(fnName) || existing === undefined || existing.schemaVersion !== sv) {
+      st.activatedAtTurn = st.currentTurn;
+    }
   }
   functionRuntime.markDirty();
 }
@@ -270,16 +283,18 @@ function runMessageObserveForActive(
   agentId: string | undefined,
   isAutoContinue: boolean,
 ): void {
-  if (isAutoContinue || !agentId) return;
+  const roleId = agentId ?? state.sessionAgentRegistry.get(input.sessionID);
+  if (isAutoContinue || !roleId) return;
   try {
     const activeNames = functionSessionState.getActive(input.sessionID);
     if (activeNames.size === 0) return;
-    const activeFns = collectAllFunctions(deps.roleFunctionsMap).filter((f) => activeNames.has(f.name));
+    const activeFns = collectRoleFunctions(deps.roleFunctionsMap, roleId).filter((f) => activeNames.has(f.name));
     if (activeFns.length === 0) return;
     const messageInjects = runMessageObserve({
       sessionID: input.sessionID,
       activeFns,
       workspaceDir: deps.dir,
+      userMessagedThisTurn: state.userMessagedThisTurn.has(input.sessionID),
     });
     for (const inj of messageInjects) {
       appendCorrection(state.pendingCorrections, input.sessionID, inj);
@@ -301,7 +316,7 @@ export async function handleChatMessage(
   }
   const firstText = output.parts.find(
     (p: TextPart) => p.type === "text" && typeof p.text === "string",
-  ) as { text?: string } | undefined;
+  );
   const firstTextStr = firstText?.text ?? "";
   const synthetic = classifySyntheticInjection(firstTextStr);
 
@@ -310,17 +325,21 @@ export async function handleChatMessage(
   clearWakeGatedFunctions(input, firstTextStr);
 
   const textPartIndex = output.parts.findIndex(
-    (p: TextPart) => p.type === "text" && "text" in p,
+    (p: TextPart) => p.type === "text" && typeof p.text === "string",
   );
   if (textPartIndex === -1) return;
 
   const part = output.parts[textPartIndex] as { type: string; text: string };
   const agentId = input.agent;
+  const previouslyActive = new Set(functionSessionState.getActive(input.sessionID));
   registerAgentAndAutoActivate(input, state, deps, agentId, synthetic);
 
   const { parsedFunctions, calls, cleanedText } = applyParsedActivation(part, input, state, deps);
   activateLoopFromParsed(input, state, agentId, parsedFunctions, calls, cleanedText);
-  initializeActiveFunctionRuntime(input, state, deps);
+  const newlyActivated = new Set(
+    [...functionSessionState.getActive(input.sessionID)].filter((name) => !previouslyActive.has(name)),
+  );
+  initializeActiveFunctionRuntime(input, state, deps, newlyActivated);
 
   const isAutoContinue = (firstText?.text ?? "").includes("[auto-continue");
   resetContinuationCounters(input, synthetic);

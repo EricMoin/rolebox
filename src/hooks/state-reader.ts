@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { stateDirFor } from "../utils/state-paths.ts";
 import { buildSessionScope } from "../utils/session-scope.ts";
+import { errorText } from "../utils/error-text.ts";
 import { createSubLogger } from "../logger.ts";
 
 const log = createSubLogger("hook:state-reader");
@@ -39,6 +40,25 @@ export interface RuntimeStateReadOptions {
   sessionID?: string;
 }
 
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errnoCode(error: unknown): string | undefined {
+  if (!isRecord(error)) return undefined;
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
+function stringField(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.length > 0 ? value : fallback;
+}
+
+function finiteNumberField(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
 // ── Reader ──────────────────────────────────────────────────────────────────
 
 // Deliberate exclusion: `activerole-<dirHash>.json` (the dsh adapter's
@@ -67,7 +87,9 @@ function matchingFiles(files: readonly string[], prefix: string): string[] {
  * another session's state.
  *
  * Each file is read defensively — a missing, corrupt, or unreadable file is
- * skipped (with a warning log) without hiding the other files.
+ * skipped (with a warning log) without hiding the other files. Malformed
+ * field values are dropped/fallback-normalized instead of leaking objects into
+ * the summary types.
  */
 export function readRuntimeState(
   dir: string,
@@ -78,8 +100,12 @@ export function readRuntimeState(
   let files: string[];
   try {
     files = readdirSync(stateDir).filter((f) => f.endsWith(".json"));
-  } catch {
-    // Directory doesn't exist yet — clean start, no state to report
+  } catch (err) {
+    // Missing directory is a clean start; other errors (e.g. EACCES/ENOTDIR)
+    // still degrade to no state but are surfaced in the log.
+    if (errnoCode(err) !== "ENOENT") {
+      log.warn("Failed to read runtime state directory", { error: errorText(err) });
+    }
     return {
       dispatchTasks: [],
       functionSessions: [],
@@ -87,9 +113,17 @@ export function readRuntimeState(
     };
   }
 
-  const scope = options.sessionID !== undefined
-    ? buildSessionScope(stateDir, options.sessionID).sessionIds
-    : undefined;
+  let scope: ReadonlySet<string> | undefined;
+  if (options.sessionID !== undefined) {
+    const scopeResult = buildSessionScope(stateDir, options.sessionID);
+    scope = scopeResult.sessionIds;
+    if (!scopeResult.complete) {
+      log.warn("Runtime state session scope is incomplete", {
+        sessionID: options.sessionID,
+        error: scopeResult.problems.map((p) => `${p.code}:${p.path}:${p.message}`).join("; "),
+      });
+    }
+  }
 
   return {
     dispatchTasks: readDispatchState(stateDir, files, scope),
@@ -109,31 +143,24 @@ function readDispatchState(
   for (const file of matchingFiles(files, "dispatch-")) {
     try {
       const raw = readFileSync(join(stateDir, file), "utf-8");
-      const parsed = JSON.parse(raw) as {
-        tasks?: Array<{
-          id?: string;
-          agent?: string;
-          status?: string;
-          startedAt?: string;
-          parentSessionId?: string;
-          sessionId?: string;
-        }>;
-      };
-      if (!Array.isArray(parsed.tasks)) continue;
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed) || !Array.isArray(parsed.tasks)) continue;
 
-      for (const t of parsed.tasks) {
+      for (const value of parsed.tasks) {
+        if (!isRecord(value)) continue;
         if (scope) {
-          const parent = typeof t.parentSessionId === "string" ? t.parentSessionId : undefined;
-          const child = typeof t.sessionId === "string" ? t.sessionId : undefined;
+          const parent = typeof value.parentSessionId === "string" ? value.parentSessionId : undefined;
+          const child = typeof value.sessionId === "string" ? value.sessionId : undefined;
           if (!(parent && scope.has(parent)) && !(child && scope.has(child))) continue;
         }
+        const id = typeof value.id === "string" && value.id.length > 0 ? value.id : "unknown";
         const summary: DispatchTaskSummary = {
-          id: t.id ?? "unknown",
-          agent: t.agent ?? "unknown",
-          status: t.status ?? "unknown",
-          startedAt: t.startedAt,
+          id,
+          agent: stringField(value.agent, "unknown"),
+          status: stringField(value.status, "unknown"),
+          startedAt: typeof value.startedAt === "string" ? value.startedAt : undefined,
         };
-        summaries.set(summary.id === "unknown" ? `${file}:${summaries.size}` : summary.id, summary);
+        summaries.set(id === "unknown" ? `${file}:${summaries.size}` : id, summary);
       }
     } catch (err) {
       log.warn("Failed to read dispatch state file", err);
@@ -147,34 +174,43 @@ function readFunctionState(
   files: string[],
   scope: ReadonlySet<string> | undefined,
 ): FunctionStateSummary[] {
-  const sessions = new Map<string, FunctionStateSummary>();
+  // Session id -> function name -> phase (Map preserves first-seen order while a
+  // later file/entry may update the same function's phase).
+  const sessions = new Map<string, Map<string, string>>();
   for (const file of matchingFiles(files, "fnstate-")) {
     try {
       const raw = readFileSync(join(stateDir, file), "utf-8");
-      const parsed = JSON.parse(raw) as {
-        sessions?: Array<{
-          sessionId?: string;
-          fns?: Array<{ name?: string; state?: { phase?: string } }>;
-        }>;
-      };
-      if (!Array.isArray(parsed.sessions)) continue;
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed) || !Array.isArray(parsed.sessions)) continue;
 
-      for (const s of parsed.sessions) {
-        if (!Array.isArray(s.fns)) continue;
-        const functions: FunctionStateSummary["functions"] = [];
-        for (const f of s.fns) {
-          if (typeof f.name !== "string" || f.name.length === 0) continue;
-          functions.push({ name: f.name, phase: f.state?.phase ?? "unknown" });
-        }
-        const sessionId = typeof s.sessionId === "string" ? s.sessionId : "unknown";
+      for (const value of parsed.sessions) {
+        if (!isRecord(value) || !Array.isArray(value.fns)) continue;
+        const sessionId = typeof value.sessionId === "string" && value.sessionId.length > 0
+          ? value.sessionId
+          : "unknown";
         if (scope && !scope.has(sessionId)) continue;
-        sessions.set(sessionId, { sessionId, functions });
+        let functions = sessions.get(sessionId);
+        if (!functions) {
+          functions = new Map();
+          sessions.set(sessionId, functions);
+        }
+        for (const fn of value.fns) {
+          if (!isRecord(fn)) continue;
+          if (typeof fn.name !== "string" || fn.name.length === 0) continue;
+          const phase = isRecord(fn.state) && typeof fn.state.phase === "string"
+            ? fn.state.phase
+            : "unknown";
+          functions.set(fn.name, phase);
+        }
       }
     } catch (err) {
       log.warn("Failed to read function state file", err);
     }
   }
-  return [...sessions.values()];
+  return [...sessions.entries()].map(([sessionId, functions]) => ({
+    sessionId,
+    functions: [...functions.entries()].map(([name, phase]) => ({ name, phase })),
+  }));
 }
 
 function readLoopState(
@@ -186,33 +222,24 @@ function readLoopState(
   for (const file of matchingFiles(files, "loops-")) {
     try {
       const raw = readFileSync(join(stateDir, file), "utf-8");
-      const parsed = JSON.parse(raw) as {
-        loops?: Array<{
-          id?: string;
-          state?: {
-            agent?: string;
-            current?: number;
-            total?: number;
-            phase?: string;
-            originSessionId?: string;
-          };
-        }>;
-      };
-      if (!Array.isArray(parsed.loops)) continue;
+      const parsed: unknown = JSON.parse(raw);
+      if (!isRecord(parsed) || !Array.isArray(parsed.loops)) continue;
 
-      for (const l of parsed.loops) {
-        if (l.state == null) continue;
+      for (const value of parsed.loops) {
+        if (!isRecord(value)) continue;
+        const state = value.state;
+        if (!isRecord(state)) continue;
         if (scope) {
-          const origin = l.state.originSessionId;
+          const origin = state.originSessionId;
           if (typeof origin !== "string" || !scope.has(origin)) continue;
         }
-        const id = l.id ?? "unknown";
+        const id = typeof value.id === "string" && value.id.length > 0 ? value.id : "unknown";
         loops.set(id, {
           id,
-          agent: l.state.agent ?? "unknown",
-          current: l.state.current ?? 0,
-          total: l.state.total ?? 0,
-          phase: l.state.phase ?? "unknown",
+          agent: stringField(state.agent, "unknown"),
+          current: finiteNumberField(state.current),
+          total: finiteNumberField(state.total),
+          phase: stringField(state.phase, "unknown"),
         });
       }
     } catch (err) {

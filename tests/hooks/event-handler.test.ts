@@ -1,10 +1,16 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { handleEvent } from "../../src/hooks/event-handler.ts";
-import { HookState } from "../../src/hooks/state.ts";
+import { HookState, hookState } from "../../src/hooks/state.ts";
 import type { HookDeps } from "../../src/hooks/deps.ts";
 import type { HookEvent, HookContext } from "../../src/hooks/custom/types.ts";
 import { functionRuntime } from "../../src/function/runtime-state.ts";
 import { functionSessionState } from "../../src/function/session-state.ts";
+import { ArtifactStore } from "../../src/function/artifact-store.ts";
+import { clearHandlersCache } from "../../src/function/handlers-loader.ts";
+import type { ResolvedFunction } from "../../src/types.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -71,22 +77,6 @@ function makeEvent(type: string, props?: Record<string, unknown>): any {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe("handleEvent — hook lifecycle phases", () => {
-  it("calls built-in hooks before and after for all event types", async () => {
-    const builtInRunHooks = makeBuiltInRunHooks();
-    const deps = minimalDeps({ builtInHooks: { runHooks: builtInRunHooks } as any });
-
-    await handleEvent(
-      makeEvent("session.idle", { sessionID: "sess-1" }),
-      makeState(),
-      deps,
-    );
-
-    // Called twice: before + after
-    expect(builtInRunHooks).toHaveBeenCalled();
-    expect(builtInRunHooks.mock.calls[0][0]).toBe("event");
-    expect(builtInRunHooks.mock.calls[1][0]).toBe("event");
-  });
-
   it("calls custom hooks before and after for all event types", async () => {
     const customRunHooks = makeCustomRunHooks();
     const builtInRunHooks = makeBuiltInRunHooks();
@@ -220,9 +210,11 @@ describe("handleEvent — session.idle", () => {
     });
 
     try {
+      const state = makeState();
+      state.sessionAgentRegistry.set(sid, "test-role");
       await handleEvent(
         makeEvent("session.idle", { sessionID: sid }),
-        makeState(),
+        state,
         deps,
       );
 
@@ -235,23 +227,48 @@ describe("handleEvent — session.idle", () => {
   });
 
   it("does not suppress continuation when loop phase is not owned", async () => {
+    const sid = "sess-1";
+    const fnName = "test-fn";
+    const testFn = {
+      name: fnName,
+      description: "test function",
+      content: "test content",
+      filePath: "/tmp/test.ts",
+      source: "role-local" as any,
+      continue_until: "never_satisfied",
+    };
+    functionRuntime.resetAll();
+    const st = functionRuntime.init(sid, fnName, 1);
+    st.phase = "active";
+    functionSessionState.clear(sid);
+    functionSessionState.activate(sid, [fnName]);
+
     const getLoopState = vi.fn(() => ({ phase: "awaiting_worker" }));
     const isActiveLoopOrigin = vi.fn(() => true);
     const prompt = vi.fn(() => Promise.resolve({ id: "ok" }));
     const deps = minimalDeps({
+      roleFunctionsMap: new Map([["test-role", [testFn]]]),
       dispatchManager: { handleSessionIdle: vi.fn(() => {}), isSyncSession: vi.fn(() => false), getInflightCount: vi.fn(() => 0) } as any,
       loopManager: { isActiveLoopOrigin, getLoopState } as any,
       session: { prompt } as any,
     });
 
-    await handleEvent(
-      makeEvent("session.idle", { sessionID: "sess-1" }),
-      makeState(),
-      deps,
-    );
+    try {
+      const state = makeState();
+      state.sessionAgentRegistry.set(sid, "test-role");
+      await handleEvent(
+        makeEvent("session.idle", { sessionID: sid }),
+        state,
+        deps,
+      );
 
-    // No active functions, so no continuation expected
-    expect(prompt).not.toHaveBeenCalled();
+      expect(isActiveLoopOrigin).toHaveBeenCalledWith(sid);
+      expect(getLoopState).toHaveBeenCalledWith(sid);
+      expect(prompt).toHaveBeenCalledTimes(1);
+    } finally {
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+    }
   });
 
   it("rolls back continuationCount when promptAsync fails", async () => {
@@ -295,9 +312,11 @@ describe("handleEvent — session.idle", () => {
 
     expect(st.continuationCount).toBe(0);
 
+    const state = makeState();
+    state.sessionAgentRegistry.set(sid, "test-role");
     await handleEvent(
       makeEvent("session.idle", { sessionID: sid }),
-      makeState(),
+      state,
       deps,
     );
 
@@ -390,11 +409,12 @@ describe("handleEvent — session.error", () => {
     expect(handleSessionError).not.toHaveBeenCalled();
   });
 
-  it("fails a non-terminal loop session once with a structured fallback message", async () => {
+  it("fails a non-terminal loop session once with a fallback message", async () => {
     const failSession = vi.fn(() => Promise.resolve());
+    const handleSessionError = vi.fn(() => Promise.resolve());
     const getLoopState = vi.fn(() => ({ phase: "running" }));
     const deps = minimalDeps({
-      dispatchManager: { handleSessionError: vi.fn(() => Promise.resolve()) } as any,
+      dispatchManager: { handleSessionError } as any,
       loopManager: {
         isLoopSession: vi.fn(() => true),
         getLoopState,
@@ -404,7 +424,41 @@ describe("handleEvent — session.error", () => {
 
     await handleEvent(makeEvent("session.error", { sessionID: "sess-1", error: { code: "boom" } }), makeState(), deps);
 
+    expect(handleSessionError).toHaveBeenCalledTimes(1);
+    expect(handleSessionError).toHaveBeenCalledWith("sess-1", { code: "boom" });
+    expect(failSession).toHaveBeenCalledTimes(1);
     expect(failSession).toHaveBeenCalledWith("sess-1", "Session error");
+  });
+
+  it("preserves an Error message as the loop failure reason", async () => {
+    const failSession = vi.fn(() => Promise.resolve());
+    const deps = minimalDeps({
+      dispatchManager: { handleSessionError: vi.fn(() => Promise.resolve()) } as any,
+      loopManager: {
+        isLoopSession: vi.fn(() => true),
+        getLoopState: vi.fn(() => ({ phase: "running" })),
+        failSession,
+      } as any,
+    });
+    await handleEvent(makeEvent("session.error", { sessionID: "sess-1", error: new Error("provider crashed") }), makeState(), deps);
+    expect(failSession).toHaveBeenCalledWith("sess-1", "provider crashed");
+  });
+
+  it("reads a string message from a plain error object", async () => {
+    const failSession = vi.fn(() => Promise.resolve());
+    const deps = minimalDeps({
+      dispatchManager: { handleSessionError: vi.fn(() => Promise.resolve()) } as any,
+      loopManager: {
+        isLoopSession: vi.fn(() => true),
+        getLoopState: vi.fn(() => ({ phase: "running" })),
+        failSession,
+      } as any,
+    });
+    await handleEvent(makeEvent("session.error", {
+      sessionID: "sess-1",
+      error: { message: "quota exceeded" },
+    }), makeState(), deps);
+    expect(failSession).toHaveBeenCalledWith("sess-1", "quota exceeded");
   });
 
   it("does not fail a loop session that already reached a terminal phase", async () => {
@@ -493,8 +547,9 @@ describe("handleEvent — message.updated", () => {
 });
 
 describe("handleEvent — unhandled event types", () => {
-  it("does not crash on unknown event types", async () => {
-    const deps = minimalDeps();
+  it("runs hook phases and dispatches nothing for unknown event types", async () => {
+    const customRunHooks = makeCustomRunHooks();
+    const deps = minimalDeps({ customHooks: { runHooks: customRunHooks } as any });
 
     await handleEvent(
       makeEvent("unknown.event.type", { someData: "value" }),
@@ -502,12 +557,21 @@ describe("handleEvent — unhandled event types", () => {
       deps,
     );
 
-    // Should not crash — unknown events are a no-op beyond hook phases
+    expect(customRunHooks).toHaveBeenCalledTimes(2);
+    expect(customRunHooks.mock.calls.map((call) => [call[0], call[1]])).toEqual([
+      ["event", "before"],
+      ["event", "after"],
+    ]);
+    expect(deps.dispatchManager.handleSessionIdle).not.toHaveBeenCalled();
+    expect(deps.dispatchManager.handleSessionStatus).not.toHaveBeenCalled();
+    expect(deps.dispatchManager.handleSessionError).not.toHaveBeenCalled();
+    expect(deps.dispatchManager.handleSessionDeleted).not.toHaveBeenCalled();
+    expect(deps.dispatchManager.handleMessageUpdated).not.toHaveBeenCalled();
   });
 });
 
 describe("handleEvent — registration/unregister pattern", () => {
-  it("calls builtInHooks.runHooks for registration check", async () => {
+  it("calls built-in hooks in before and after phases", async () => {
     const builtInRunHooks = makeBuiltInRunHooks();
 
     await handleEvent(
@@ -519,12 +583,52 @@ describe("handleEvent — registration/unregister pattern", () => {
       }),
     );
 
-    // Before phase
-    expect(builtInRunHooks.mock.calls[0][0]).toBe("event");
-    expect(builtInRunHooks.mock.calls[0][1]).toBe("before");
-    // After phase
-    expect(builtInRunHooks.mock.calls[1][0]).toBe("event");
-    expect(builtInRunHooks.mock.calls[1][1]).toBe("after");
+    expect(builtInRunHooks).toHaveBeenCalledTimes(2);
+    expect(builtInRunHooks.mock.calls.map((call) => [call[0], call[1]])).toEqual([
+      ["event", "before"],
+      ["event", "after"],
+    ]);
+  });
+});
+
+describe("handleEvent — injected HookState boundary", () => {
+  it("keeps concurrent hook injections isolated per injected state and off the default singleton", async () => {
+    const stateA = new HookState();
+    const stateB = new HookState();
+    const sessionID = "shared-session";
+    expect(hookState.pendingCorrections.has(sessionID)).toBe(false);
+
+    const depsFor = (label: string) => minimalDeps({
+      customHooks: {
+        runHooks: async (
+          _event: HookEvent,
+          phase: "before" | "after",
+          ctxFactory: () => HookContext,
+        ) => {
+          if (phase !== "before") return;
+          const ctx = ctxFactory();
+          await Promise.resolve();
+          ctx.inject(`${label}-correction`);
+        },
+      } as any,
+    });
+
+    await Promise.all([
+      handleEvent(
+        makeEvent("session.status", { sessionID, status: "busy" }),
+        stateA,
+        depsFor("a"),
+      ),
+      handleEvent(
+        makeEvent("session.status", { sessionID, status: "busy" }),
+        stateB,
+        depsFor("b"),
+      ),
+    ]);
+
+    expect(stateA.pendingCorrections.get(sessionID)).toBe("a-correction");
+    expect(stateB.pendingCorrections.get(sessionID)).toBe("b-correction");
+    expect(hookState.pendingCorrections.has(sessionID)).toBe(false);
   });
 });
 
@@ -600,4 +704,190 @@ describe("handleEvent — notification delivery ownership", () => {
     expect(manager.handleSessionDeleted).not.toHaveBeenCalled();
     expect(manager.handleMessageUpdated).not.toHaveBeenCalled();
   });
+});
+
+// ── Phase 2A: idle side effects, role scoping and observe wiring ─────────────
+
+function makeHandlerFn(name: string, dir: string, overrides?: Partial<ResolvedFunction>): ResolvedFunction {
+  return {
+    name,
+    description: name,
+    content: `${name} content`,
+    filePath: join(dir, `${name}.md`),
+    source: "role-local",
+    ...overrides,
+  } as ResolvedFunction;
+}
+
+describe("handleEvent — idle side effects and role-scoped functions", () => {
+  it.each(["sync", "inflight", "loop"] as const)(
+    "still runs Tier-2 onIdle handlers while continuation is suppressed (%s)",
+    async (reason) => {
+      const dir = mkdtempSync(join(tmpdir(), "rolebox-idle-handlers-"));
+      const sid = `sess-idle-${reason}`;
+      try {
+        writeFileSync(
+          join(dir, "handlers.mjs"),
+          'export const onIdle = (ctx) => { ctx.inject("idle-handler-ran"); };\n',
+          "utf-8",
+        );
+        const fn = makeHandlerFn("plan", dir, {
+          handlers: "handlers.mjs",
+          continue_until: "never_satisfied",
+        } as Partial<ResolvedFunction>);
+        functionRuntime.resetAll();
+        functionSessionState.clear(sid);
+        functionSessionState.activate(sid, ["plan"]);
+        functionRuntime.init(sid, "plan", 1);
+
+        const state = makeState();
+        state.sessionAgentRegistry.set(sid, "role-a");
+        const prompt = vi.fn(() => Promise.resolve({ id: "ok" }));
+        const dispatchManager = {
+          handleSessionIdle: vi.fn(() => Promise.resolve()),
+          isSyncSession: vi.fn(() => reason === "sync"),
+          getInflightCount: vi.fn(() => (reason === "inflight" ? 2 : 0)),
+        };
+        const loopManager = {
+          isActiveLoopOrigin: vi.fn(() => reason === "loop"),
+          getLoopState: vi.fn(() => ({ phase: "summarizing" })),
+        };
+        const deps = minimalDeps({
+          dir,
+          roleFunctionsMap: new Map([["role-a", [fn]]]),
+          dispatchManager: dispatchManager as any,
+          loopManager: loopManager as any,
+          session: { messages: vi.fn(() => Promise.resolve([])), prompt } as any,
+        });
+
+        await handleEvent(makeEvent("session.idle", { sessionID: sid }), state, deps);
+
+        expect(state.pendingCorrections.get(sid)).toContain("idle-handler-ran");
+        expect(prompt).not.toHaveBeenCalled();
+      } finally {
+        clearHandlersCache();
+        functionRuntime.resetAll();
+        functionSessionState.clear(sid);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("runs handlers from the session role only when roles share a function name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rolebox-idle-role-scope-"));
+    const sid = "sess-idle-role-scope";
+    try {
+      writeFileSync(join(dir, "handler-a.mjs"), 'export const onIdle = (ctx) => ctx.inject("handler-a");\n', "utf-8");
+      writeFileSync(join(dir, "handler-b.mjs"), 'export const onIdle = (ctx) => ctx.inject("handler-b");\n', "utf-8");
+      const fnA = makeHandlerFn("shared", dir, { handlers: "handler-a.mjs", content: "content-a" } as Partial<ResolvedFunction>);
+      const fnB = makeHandlerFn("shared", dir, { handlers: "handler-b.mjs", content: "content-b" } as Partial<ResolvedFunction>);
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+      functionSessionState.activate(sid, ["shared"]);
+      functionRuntime.init(sid, "shared", 1);
+
+      const state = makeState();
+      state.sessionAgentRegistry.set(sid, "role-b");
+      const deps = minimalDeps({
+        dir,
+        roleFunctionsMap: new Map([["role-a", [fnA]], ["role-b", [fnB]]]),
+        session: { messages: vi.fn(() => Promise.resolve([])), prompt: vi.fn(() => Promise.resolve({ id: "ok" })) } as any,
+      });
+
+      await handleEvent(makeEvent("session.idle", { sessionID: sid }), state, deps);
+
+      expect(state.pendingCorrections.get(sid)).toContain("handler-b");
+      expect(state.pendingCorrections.get(sid)).not.toContain("handler-a");
+    } finally {
+      clearHandlersCache();
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluates runTextCapture when guards with the workspace dir and user-turn context", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rolebox-idle-capture-"));
+    const sid = "sess-idle-capture";
+    try {
+      mkdirSync(join(dir, ".rolebox", "plans"), { recursive: true });
+      writeFileSync(join(dir, ".rolebox", "plans", "plan.md"), "- [ ] unfinished task\n", "utf-8");
+      const fn = makeHandlerFn("capture", dir, {
+        observe: [{
+          on: "tool_after",
+          capture_artifact: "result",
+          when: { all: ["plan_incomplete()", "user_approval()"] },
+        }],
+      } as Partial<ResolvedFunction>);
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+      functionSessionState.activate(sid, ["capture"]);
+      functionRuntime.init(sid, "capture", 1);
+
+      const assistantMessages = [{
+        info: { id: "msg-1", sessionID: sid, role: "assistant" as const, time: { created: 0 } },
+        parts: [{ id: "p1", sessionID: sid, messageID: "msg-1", type: "text", text: "```result\ncaptured-in-workspace\n```" }],
+      }];
+      const state = makeState();
+      state.sessionAgentRegistry.set(sid, "role-a");
+      state.userMessagedThisTurn.add(sid);
+      const deps = minimalDeps({
+        dir,
+        roleFunctionsMap: new Map([["role-a", [fn]]]),
+        session: { messages: vi.fn(() => Promise.resolve(assistantMessages)), prompt: vi.fn(() => Promise.resolve({ id: "ok" })) } as any,
+      });
+
+      await handleEvent(makeEvent("session.idle", { sessionID: sid }), state, deps);
+
+      expect(new ArtifactStore(dir).read(sid, "result")).toContain("captured-in-workspace");
+      expect(state.userMessagedThisTurn.has(sid)).toBe(false);
+    } finally {
+      clearHandlersCache();
+      functionRuntime.resetAll();
+      functionSessionState.clear(sid);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([true, false] as const)(
+    "wires the genuine user-turn flag into builtin continue_until user_approval() (%s)",
+    async (userMessaged) => {
+      const dir = mkdtempSync(join(tmpdir(), "rolebox-idle-approval-"));
+      const sid = `sess-idle-approval-${userMessaged}`;
+      try {
+        const fn = makeHandlerFn("plan", dir, {
+          continue_until: "user_approval()",
+        } as Partial<ResolvedFunction>);
+        functionRuntime.resetAll();
+        functionSessionState.clear(sid);
+        functionSessionState.activate(sid, ["plan"]);
+        functionRuntime.init(sid, "plan", 1);
+
+        const state = makeState();
+        state.sessionAgentRegistry.set(sid, "role-a");
+        if (userMessaged) state.userMessagedThisTurn.add(sid);
+        const prompt = vi.fn(() => Promise.resolve({ id: "ok" }));
+        const deps = minimalDeps({
+          dir,
+          roleFunctionsMap: new Map([["role-a", [fn]]]),
+          session: { messages: vi.fn(() => Promise.resolve([])), prompt } as any,
+        });
+
+        await handleEvent(makeEvent("session.idle", { sessionID: sid }), state, deps);
+
+        if (userMessaged) {
+          expect(functionRuntime.get(sid, "plan")?.phase).toBe("complete");
+          expect(prompt).not.toHaveBeenCalled();
+        } else {
+          expect(functionRuntime.get(sid, "plan")?.phase).toBe("active");
+          expect(prompt).toHaveBeenCalledOnce();
+        }
+        expect(state.userMessagedThisTurn.has(sid)).toBe(false);
+      } finally {
+        functionRuntime.resetAll();
+        functionSessionState.clear(sid);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

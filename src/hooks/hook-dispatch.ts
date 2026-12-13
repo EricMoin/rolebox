@@ -1,34 +1,25 @@
-import type { CanonicalEventType } from "../platform/types.ts";
-import type { HookContext, HookEvent } from "./custom/types.ts";
+import type { HookContext, HookEvent, HookFilter, HookHandlerModule } from "./custom/types.ts";
 
-export interface HookFilterLike {
-  tools?: readonly string[];
-  eventTypes?: readonly string[];
-}
-
-export interface HookHandlerModule {
-  onChatMessage?: (ctx: HookContext, input: { text: string }) => void | Promise<void>;
-  onToolBefore?: (ctx: HookContext, input: { tool: string; args: unknown }) => void | Promise<void>;
-  onToolAfter?: (ctx: HookContext, input: { tool: string; args: unknown; output: unknown }) => void | Promise<void>;
-  onSystemTransform?: (ctx: HookContext, input: { system: string[] }) => void | Promise<void>;
-  onEvent?: (ctx: HookContext, input: { type: string; properties?: Record<string, unknown> }) => void | Promise<void>;
-}
+export type { HookHandlerModule } from "./custom/types.ts";
 
 /** Whether a hook filter admits this event/input pair. */
 export function hookFilterMatches(
-  filter: HookFilterLike | undefined,
+  filter: HookFilter | undefined,
   event: HookEvent,
   input: unknown,
 ): boolean {
   if (!filter) return true;
   if (filter.tools && (event === "tool.execute.before" || event === "tool.execute.after")) {
-    const toolInput = input as { tool?: string } | undefined;
-    if (toolInput?.tool && !filter.tools.includes(toolInput.tool)) return false;
+    const toolInput = input as { tool?: unknown } | undefined;
+    // With a tools filter present, a missing/non-string discriminator cannot
+    // prove the hook applies: fail closed instead of letting malformed input
+    // bypass the filter.
+    if (typeof toolInput?.tool !== "string" || !filter.tools.includes(toolInput.tool)) return false;
   }
   if (filter.eventTypes && event === "event") {
-    const eventInput = input as { type?: string } | undefined;
-    const eventTypes: readonly string[] = filter.eventTypes as readonly CanonicalEventType[];
-    if (eventInput?.type && !eventTypes.includes(eventInput.type)) return false;
+    const eventInput = input as { type?: unknown } | undefined;
+    if (typeof eventInput?.type !== "string" ||
+      !filter.eventTypes.some((type) => type === eventInput.type)) return false;
   }
   return true;
 }
@@ -70,11 +61,8 @@ export class HookEventIndex<T> {
   }
 
   get(event: HookEvent): readonly T[] {
-    return this.byEvent.get(event) ?? [];
-  }
-
-  entries(): Array<[HookEvent, T[]]> {
-    return [...this.byEvent.entries()];
+    const list = this.byEvent.get(event);
+    return list ? [...list] : [];
   }
 
   clear(): void {

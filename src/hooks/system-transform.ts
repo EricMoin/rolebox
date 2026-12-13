@@ -5,7 +5,7 @@ import { ArtifactStore } from "../function/artifact-store.ts";
 import { evaluateGateAndTransitions } from "../function/phase-machine.ts";
 import type { CondEnv } from "../function/conditions.ts";
 import { buildFunctionBlock, buildActiveArtifactBlock, buildAvailableFunctionsBlock } from "../prompt/builder.ts";
-import { buildMemoryContext } from "../memory/context.ts";
+import { buildMemoryContext, wantsMemorySummaries } from "../memory/context.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { buildComputerContext } from "../computer/context.ts";
 import { buildBrowseContext } from "../browse/context.ts";
@@ -13,13 +13,12 @@ import { COMPUTER_TOOL_NAMES, decideComputerToolGrant } from "../loader/computer
 import { BROWSE_TOOL_NAMES, decideBrowseToolGrant } from "../loader/browse-grants.ts";
 import { MEMORY_TOOL_NAMES, memoryToolEnabled } from "../memory/tool-policy.ts";
 import { buildReminder } from "../prompt/reminder.ts";
-import { collectAllFunctions, appendCorrection } from "./context.ts";
+import { collectRoleFunctions, createHookContext, applySelfDeactivation } from "./context.ts";
 import { createSubLogger } from "../logger.ts";
 import { logEvent, withLogScope } from "../log/index.ts";
 import type { ResolvedFunction } from "../types.ts";
 import type { HookState } from "./state.ts";
 import type { HookDeps } from "./deps.ts";
-import type { HookContext } from "./custom/types.ts";
 import { buildGraphWorkerRolePrompt, findGraphWorkerRole } from "../prompt/graph-worker.ts";
 
 const log = createSubLogger("hook-sys-xform");
@@ -27,23 +26,6 @@ const log = createSubLogger("hook-sys-xform");
 type TransformInput = { sessionID?: string; agent?: string };
 type TransformOutput = { system: string[] };
 type TransformPhase = "before" | "after";
-
-function hookContext(
-  input: TransformInput,
-  sid: string,
-  state: HookState,
-  name: string,
-  logName: string,
-): HookContext {
-  return {
-    hookName: name,
-    config: undefined,
-    sessionID: sid,
-    agent: input.agent,
-    inject: (text: string) => appendCorrection(state.pendingCorrections, sid, text),
-    log: createSubLogger(logName),
-  };
-}
 
 async function runTransformHooks(
   input: TransformInput,
@@ -53,18 +35,26 @@ async function runTransformHooks(
   sid: string,
   phase: TransformPhase,
 ): Promise<void> {
+  const contextFor = (hookName: string, logName: string) =>
+    createHookContext(state, {
+      hookName,
+      logName,
+      sessionID: sid,
+      agent: input.agent,
+      includeAgent: true,
+    });
   if (phase === "before") {
     await deps.builtInHooks?.runHooks(
       "system.transform",
       "before",
-      () => hookContext(input, sid, state, "[builtin.before]", "hook:builtin-before"),
+      () => contextFor("[builtin.before]", "hook:builtin-before"),
       { system: output.system },
       deps.builtinConfig ?? {},
     );
     await deps.customHooks.runHooks(
       "system.transform",
       "before",
-      () => hookContext(input, sid, state, "[custom.before]", "hook:custom-before"),
+      () => contextFor("[custom.before]", "hook:custom-before"),
       { system: output.system },
     );
     return;
@@ -72,13 +62,13 @@ async function runTransformHooks(
   await deps.customHooks.runHooks(
     "system.transform",
     "after",
-    () => hookContext(input, sid, state, "[custom.after]", "hook:custom-after"),
+    () => contextFor("[custom.after]", "hook:custom-after"),
     { system: output.system },
   );
   await deps.builtInHooks?.runHooks(
     "system.transform",
     "after",
-    () => hookContext(input, sid, state, "[builtin.after]", "hook:builtin-after"),
+    () => contextFor("[builtin.after]", "hook:builtin-after"),
     { system: output.system },
     deps.builtinConfig ?? {},
   );
@@ -162,12 +152,11 @@ function buildRoleMemoryBlock(
   if (!agentId) return "";
   const role = findGraphWorkerRole([...deps.roleMap.values()], agentId);
   if (!role) return "";
-  const tools = MEMORY_TOOL_NAMES.filter((name) => memoryToolEnabled(name, role.config.tools));
+  const available = deps.availableTools ? new Set(deps.availableTools(sid)) : undefined;
+  const tools = MEMORY_TOOL_NAMES.filter((name) =>
+    memoryToolEnabled(name, role.config.tools) && (available === undefined || available.has(name)));
   const options = { roleId: agentId, config: role.config.memory, tools };
-  const wantsSummaries = role.config.memory?.inject !== false &&
-    (role.config.memory?.max_inject ?? 10) > 0 &&
-    tools.some((name) => name === "memory_recall" || name === "memory_read" || name === "memory_list");
-  if (!wantsSummaries) return buildMemoryContext(options);
+  if (!wantsMemorySummaries(role.config.memory, tools)) return buildMemoryContext(options);
   let owned: MemoryStore | undefined;
   try {
     const store = deps.memoryStoreProvider?.() ?? (owned = MemoryStore.open(deps.dir));
@@ -228,19 +217,16 @@ function advanceFunctionKernel(
       workspaceDir: deps.dir,
     };
     const tr = evaluateGateAndTransitions(fn, env);
-    // Collect transitions (applied atomically after loop)
+    // Transitions apply immediately in function order; later functions in this
+    // loop observe the active set updated by earlier ones.
     for (const name of tr.activate) {
+      const wasActive = functionSessionState.isActive(sid, name);
       functionSessionState.activate(sid, [name]);
       const resolved = allFunctions.find((f) => f.name === name);
       const st2 = functionRuntime.init(sid, name, resolved?.state_schema_version ?? 1);
-      st2.activatedAtTurn = st2.currentTurn;
+      if (!wasActive) st2.activatedAtTurn = st2.currentTurn;
     }
-    for (const name of tr.deactivate) {
-      // Self-deactivation rule: a function can only deactivate itself
-      if (name === fn.name) {
-        functionSessionState.deactivate(sid, name);
-      }
-    }
+    applySelfDeactivation(functionSessionState, sid, fn.name, tr.deactivate);
   }
   functionRuntime.markDirty();
   return artifacts;
@@ -300,6 +286,10 @@ export async function handleSystemTransform(
   if (!input.sessionID) return;
   const sid: string = input.sessionID;
   if (deps.isGraphWorker?.(sid)) {
+    // Current contract: graph worker turns only swap in the worker-role prompt
+    // and skip hook phases, pending corrections and tool/memory/function
+    // augmentation. Whether that narrower worker surface is the intended
+    // policy still needs owner confirmation (recorded in phase notes).
     replaceGraphWorkerPrompt(input, output, state, deps, sid);
     return;
   }
@@ -320,7 +310,7 @@ export async function handleSystemTransform(
     return;
   }
 
-  const allFunctions = collectAllFunctions(deps.roleFunctionsMap);
+  const allFunctions = collectRoleFunctions(deps.roleFunctionsMap, agentId);
   const activeFunctions = collectActiveFunctionDefinitions(sid, activeNames, allFunctions);
   const artifacts = advanceFunctionKernel(state, deps, sid, activeFunctions, allFunctions);
   const guarded = guardAndSortFunctions(sid, output, activeFunctions);

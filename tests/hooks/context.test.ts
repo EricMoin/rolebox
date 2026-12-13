@@ -1,5 +1,14 @@
 import { describe, it, expect, vi } from "vitest";
-import { appendCorrection, collectAllFunctions, fetchLastAssistantText } from "../../src/hooks/context.ts";
+import { configureLogging, createMemorySink } from "../../src/log/index.ts";
+import { beginLogTest, endLogTest } from "../helpers/log.ts";
+import {
+  appendCorrection,
+  applySelfDeactivation,
+  collectRoleFunctions,
+  createHookContext,
+  fetchLastAssistantText,
+} from "../../src/hooks/context.ts";
+import { HookState } from "../../src/hooks/state.ts";
 import type { ISessionClient } from "../../src/platform/ports/session-client.ts";
 import type { ResolvedFunction } from "../../src/types.ts";
 
@@ -38,51 +47,67 @@ describe("appendCorrection", () => {
   });
 });
 
-// ── collectAllFunctions ──────────────────────────────────────────────────────
+// ── createHookContext / applySelfDeactivation ───────────────────────────────
 
-describe("collectAllFunctions", () => {
-  it("returns an empty array for an empty map", () => {
-    const map = new Map<string, ResolvedFunction[]>();
-    expect(collectAllFunctions(map)).toEqual([]);
+describe("createHookContext", () => {
+  it("appends inject() output to the session's pending corrections", () => {
+    const state = new HookState();
+    const ctx = createHookContext(state, {
+      hookName: "[custom.before]",
+      logName: "hook:test",
+      sessionID: "sess-1",
+      agent: "role-a",
+      includeAgent: true,
+    });
+    expect(ctx.hookName).toBe("[custom.before]");
+    expect(ctx.config).toBeUndefined();
+    expect(ctx.sessionID).toBe("sess-1");
+    expect(ctx.agent).toBe("role-a");
+    ctx.inject("first");
+    ctx.inject("second");
+    expect(state.pendingCorrections.get("sess-1")).toBe("first\nsecond");
   });
 
-  it("collects functions from all roles in the map", () => {
-    const fn1 = { name: "fn1" } as ResolvedFunction;
-    const fn2 = { name: "fn2" } as ResolvedFunction;
-    const fn3 = { name: "fn3" } as ResolvedFunction;
+  it("omits agent unless requested and skips inject when session is required but absent", () => {
+    const state = new HookState();
+    const ctx = createHookContext(state, {
+      hookName: "[builtin.before]",
+      logName: "hook:test",
+      injectRequiresSession: true,
+    });
+    expect("agent" in ctx).toBe(false);
+    ctx.inject("dropped");
+    expect(state.pendingCorrections.size).toBe(0);
+  });
+});
 
-    const map = new Map<string, ResolvedFunction[]>([
-      ["role-a", [fn1]],
-      ["role-b", [fn2, fn3]],
+describe("applySelfDeactivation", () => {
+  it("deactivates only the current function from the requested list", () => {
+    const deactivate = vi.fn((_sid: string, _name: string) => {});
+    applySelfDeactivation({ deactivate }, "sess-1", "fn-a", ["fn-a", "fn-b"]);
+    expect(deactivate).toHaveBeenCalledTimes(1);
+    expect(deactivate).toHaveBeenCalledWith("sess-1", "fn-a");
+  });
+});
+
+// ── collectRoleFunctions ─────────────────────────────────────────────────────
+
+describe("collectRoleFunctions", () => {
+  it("returns only the acting role's function namespace", () => {
+    const roleA = { name: "shared", content: "a" } as ResolvedFunction;
+    const roleB = { name: "shared", content: "b" } as ResolvedFunction;
+    const map = new Map([
+      ["role-a", [roleA]],
+      ["role-b", [roleB]],
     ]);
-
-    const result = collectAllFunctions(map);
-    expect(result).toHaveLength(3);
-    expect(result).toContain(fn1);
-    expect(result).toContain(fn2);
-    expect(result).toContain(fn3);
-  });
-
-  it("handles roles with empty function arrays", () => {
-    const fn1 = { name: "fn1" } as ResolvedFunction;
-    const map = new Map<string, ResolvedFunction[]>([
-      ["role-a", []],
-      ["role-b", [fn1]],
-    ]);
-    expect(collectAllFunctions(map)).toHaveLength(1);
-  });
-
-  it("preserves function order within each role", () => {
-    const fns = [
-      { name: "a" } as ResolvedFunction,
-      { name: "b" } as ResolvedFunction,
-      { name: "c" } as ResolvedFunction,
-    ];
-    const map = new Map([["role", fns]]);
-    const result = collectAllFunctions(map);
-    expect(result[0].name).toBe("a");
-    expect(result[1].name).toBe("b");
-    expect(result[2].name).toBe("c");
+    expect(collectRoleFunctions(map, "role-b")).toEqual([roleB]);
+    expect(collectRoleFunctions(map, "unknown")).toEqual([]);
+    expect(collectRoleFunctions(map, undefined)).toEqual([]);
+    expect(collectRoleFunctions(map, "")).toEqual([]);
+    const singleRole = new Map([["role-a", [roleA]]]);
+    expect(collectRoleFunctions(singleRole, undefined)).toEqual([roleA]);
+    expect(collectRoleFunctions(singleRole, "")).toEqual([roleA]);
+    expect(collectRoleFunctions(singleRole, "role-a")).toEqual([roleA]);
   });
 });
 
@@ -161,6 +186,59 @@ describe("fetchLastAssistantText", () => {
     } as unknown as ISessionClient;
     const result = await fetchLastAssistantText(client, "sess-1");
     expect(result).toBeNull();
+  });
+
+  it("skips ignored and synthetic text parts", async () => {
+    const client: ISessionClient = {
+      messages: vi.fn(() =>
+        Promise.resolve([
+          {
+            info: { role: "assistant" },
+            parts: [
+              { type: "text", text: "hidden ignored", ignored: true },
+              { type: "text", text: "hidden synthetic", synthetic: true },
+              { type: "text", text: "visible" },
+            ],
+          },
+        ]),
+      ),
+    } as unknown as ISessionClient;
+    expect(await fetchLastAssistantText(client, "sess-1")).toBe("visible");
+  });
+
+  it("returns null when every text part is hidden", async () => {
+    const client: ISessionClient = {
+      messages: vi.fn(() =>
+        Promise.resolve([
+          {
+            info: { role: "assistant" },
+            parts: [
+              { type: "text", text: "hidden", ignored: true },
+              { type: "text", text: "also hidden", synthetic: true },
+            ],
+          },
+        ]),
+      ),
+    } as unknown as ISessionClient;
+    expect(await fetchLastAssistantText(client, "sess-1")).toBeNull();
+  });
+
+  it("logs a warning when the message fetch rejects", async () => {
+    const logState = beginLogTest();
+    const sink = createMemorySink({ capacity: 8 });
+    configureLogging({ sinks: [sink], level: "debug" });
+    try {
+      const client: ISessionClient = {
+        messages: vi.fn(() => Promise.reject(new Error("rpc failed"))),
+      } as unknown as ISessionClient;
+      expect(await fetchLastAssistantText(client, "sess-log")).toBeNull();
+      const record = sink.records().find((item) =>
+        item.channel === "hooks-context" && item.level === "warn" && item.fields?.sessionID === "sess-log");
+      expect(record).toBeDefined();
+      expect(record?.fields?.error).toContain("rpc failed");
+    } finally {
+      endLogTest(logState);
+    }
   });
 
   it("returns null when messages returns null", async () => {

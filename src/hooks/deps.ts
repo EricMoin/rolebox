@@ -7,7 +7,7 @@ import type { RecoveryEngine } from "../recovery/engine.ts";
 import type { BuiltInHookRegistry } from "../recovery/builtin/registry.ts";
 import type { NotificationManager } from "../notifications/manager.ts";
 import type { ExtensionRegistry } from "../extensions/registry.ts";
-import type { MemoryStore } from "../memory/store.ts";
+import type { MemorySummaryStore } from "../memory/store.ts";
 
 export interface HookDeps {
   /** Platform-agnostic session client. */
@@ -38,11 +38,13 @@ export interface HookDeps {
    * reopening/validating the SQLite schema on every system-prompt transform.
    * The owner closes it on dispose; callers must not close the returned store.
    */
-  memoryStoreProvider?: () => Pick<MemoryStore, "list">;
+  memoryStoreProvider?: () => MemorySummaryStore;
   /**
    * Resolved subagent registry (subagent id → owning parent). Retained for
    * host adapters that assemble it; the turn-end pipeline no longer consumes
    * it.
+   * @deprecated No hook pipeline reads this field. Remove it once host
+   * assemblers (hook-service / pi hook-pipeline) stop passing it.
    */
   resolvedSubagents?: Map<string, { parentFullId: string }>;
 }

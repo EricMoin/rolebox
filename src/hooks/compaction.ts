@@ -6,7 +6,7 @@ const log = createSubLogger("hook:compaction");
 /**
  * Maximum total characters of context strings to inject.
  * Keeps compaction context concise and avoids bloating the prompt.
- * Each section is ~300-500 chars; with 4 sections, this cap gives plenty of room.
+ * Each section is ~300-500 chars; this cap bounds the injected block.
  */
 const MAX_CONTEXT_CHARS = 2000;
 
@@ -78,27 +78,65 @@ export async function handleCompacting(
     return;
   }
 
-  // Assemble the context string within the character cap
-  let totalChars = 0;
+  // Assemble the context string within the character cap. Count the actual
+  // joined length (header, blank separators and newlines included) so the
+  // injected block cannot exceed the budget. A single oversized block is
+  // truncated at line boundaries instead of discarding all state.
   const header = "## Rolebox Runtime State (preserve across compaction)";
+  const truncationNotice = "_(additional state truncated — too large for compaction context)_";
   const contextLines: string[] = [header, ""];
+  const joinedLength = (lines: readonly string[]): number => lines.join("\n").length;
+  const clipToChars = (text: string, maxChars: number): string => {
+    if (maxChars <= 1) return "…".slice(0, Math.max(0, maxChars));
+    let out = "";
+    let used = 0;
+    for (const char of text) {
+      if (used + char.length > maxChars - 1) break;
+      out += char;
+      used += char.length;
+    }
+    return out + "…";
+  };
 
-  for (const block of blocks) {
-    const needed = block.length + 1; // +1 for newline separator
-    if (totalChars + needed > MAX_CONTEXT_CHARS) {
-      contextLines.push(
-        "_(additional state truncated — too large for compaction context)_",
-      );
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex++) {
+    const block = blocks[blockIndex];
+    if (joinedLength([...contextLines, block, ""]) <= MAX_CONTEXT_CHARS) {
+      contextLines.push(block, "");
+      continue;
+    }
+
+    const blockLines = block.split("\n");
+    const kept: string[] = [];
+    let truncated = false;
+    for (const line of blockLines) {
+      if (joinedLength([...contextLines, ...kept, line, truncationNotice]) <= MAX_CONTEXT_CHARS) {
+        kept.push(line);
+        continue;
+      }
+      const placeholder = "__CLIP__";
+      const baseLength = joinedLength([...contextLines, ...kept, placeholder, truncationNotice]) - placeholder.length;
+      const available = MAX_CONTEXT_CHARS - baseLength;
+      if (available > 50) {
+        const clipped = line.length > available ? clipToChars(line, available) : line;
+        if (joinedLength([...contextLines, ...kept, clipped, truncationNotice]) <= MAX_CONTEXT_CHARS) {
+          kept.push(clipped);
+        }
+      }
+      truncated = true;
       break;
     }
-    contextLines.push(block);
-    contextLines.push("");
-    totalChars += needed;
+    contextLines.push(...kept);
+    if (truncated || blockIndex < blocks.length - 1) {
+      contextLines.push(truncationNotice);
+    } else {
+      contextLines.push("");
+    }
+    break;
   }
 
   const contextString = contextLines.join("\n");
 
-  // Push context strings — one per logical section
+  // Push the assembled runtime-state block as one context string.
   output.context.push(contextString);
 
   log.debug("Injected runtime state into compaction context", {

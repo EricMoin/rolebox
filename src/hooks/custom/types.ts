@@ -1,6 +1,7 @@
 import type { Logger, ILogObj } from "../../logger.ts";
 import type { RecoveryConfig } from "../../recovery/types.ts";
 import type { CanonicalEventType } from "../../platform/types.ts";
+import type { DispatchTaskStatus } from "../../dispatch/types.ts";
 
 /** The lifecycle events a custom hook can listen to. */
 export type HookEvent =
@@ -13,9 +14,9 @@ export type HookEvent =
 /** Filter criteria to limit when a hook fires. */
 export interface HookFilter {
   /** Only fire for these tool names (tool.execute.before/after only) */
-  tools?: string[];
+  tools?: readonly string[];
   /** Only fire for these event subtypes (event hook only: session.idle, session.error, etc.) */
-  eventTypes?: CanonicalEventType[];
+  eventTypes?: readonly CanonicalEventType[];
 }
 
 /** A single custom hook declaration from role.yaml. */
@@ -44,7 +45,7 @@ export interface PromptBlock {
 
 export interface DispatchSnapshot {
   activeTaskCount: number;
-  tasks: Array<{ id: string; status: string; subagent: string }>;
+  tasks: Array<{ id: string; status: DispatchTaskStatus; subagent: string }>;
 }
 
 export interface HookContext {
@@ -52,6 +53,11 @@ export interface HookContext {
   config: Record<string, unknown> | undefined;
   sessionID?: string;
   agent?: string;
+  /**
+   * Append a guardrail correction to the active session. In lifecycle calls
+   * (`onLoad`/`onDispose`) no session is bound, so the implementation is a
+   * no-op.
+   */
   inject: (text: string) => void;
   log: Logger<ILogObj>;
 
@@ -63,18 +69,17 @@ export interface HookContext {
   getDispatchState?: () => DispatchSnapshot | undefined;
 }
 
-/** The module interface that custom hook files must export. */
-export interface HookModule {
-  /** Called on chat.message hook */
+/** The event-handler module surface shared by custom and built-in hooks. */
+export interface HookHandlerModule {
   onChatMessage?: (ctx: HookContext, input: { text: string }) => void | Promise<void>;
-  /** Called on tool.execute.before hook */
   onToolBefore?: (ctx: HookContext, input: { tool: string; args: unknown }) => void | Promise<void>;
-  /** Called on tool.execute.after hook */
   onToolAfter?: (ctx: HookContext, input: { tool: string; args: unknown; output: unknown }) => void | Promise<void>;
-  /** Called on system.transform hook */
   onSystemTransform?: (ctx: HookContext, input: { system: string[] }) => void | Promise<void>;
-  /** Called on event hook (session.idle, session.error, etc.) */
   onEvent?: (ctx: HookContext, input: { type: string; properties?: Record<string, unknown> }) => void | Promise<void>;
+}
+
+/** The module interface that custom hook files must export. */
+export interface HookModule extends HookHandlerModule {
   /** Called once when the hook is loaded (lifecycle) */
   onLoad?: (ctx: HookContext) => void | Promise<void>;
   /** Called once when the plugin disposes (lifecycle) */

@@ -286,16 +286,16 @@ describe("handleSystemTransform — correction injection", () => {
       }),
     );
 
-    // Correction should be pushed, then available functions
-    expect(output.system.length).toBeGreaterThanOrEqual(2);
     const correctionIdx = output.system.findIndex((s) => s.includes("Priority correction"));
+    const functionsIdx = output.system.findIndex((s) => s.startsWith("## Available functions"));
     expect(correctionIdx).toBeGreaterThanOrEqual(0);
+    expect(functionsIdx).toBeGreaterThan(correctionIdx);
+    expect(output.system[functionsIdx]).toContain("### fn1");
   });
 
   it("does not inject when no correction exists", async () => {
     const state = makeState();
     const output = { system: ["<prompt>base</prompt>"] };
-    const initialLen = output.system.length;
 
     await handleSystemTransform(
       { sessionID: "sess-1", agent: "test-agent" },
@@ -306,7 +306,7 @@ describe("handleSystemTransform — correction injection", () => {
       }),
     );
 
-    expect(output.system.length).toBeGreaterThanOrEqual(initialLen);
+    expect(output.system).toEqual(["<prompt>base</prompt>"]);
   });
 });
 
@@ -323,8 +323,10 @@ describe("handleSystemTransform — available functions block", () => {
       }),
     );
 
-    const fnBlock = output.system.find((s) => s.includes("fn1"));
+    const fnBlock = output.system.find((s) => s.startsWith("## Available functions"));
     expect(fnBlock).toBeDefined();
+    expect(fnBlock).toContain("### fn1");
+    expect(fnBlock).toContain("fn1 description");
   });
 
   it("does not inject available functions block when agent has no functions", async () => {
@@ -339,42 +341,12 @@ describe("handleSystemTransform — available functions block", () => {
       }),
     );
 
-    // No functions available, no graph state, no corrections — system stays empty
+    // No functions available, no corrections, no tool/memory context — system stays empty
     expect(output.system.length).toBe(0);
   });
 });
 
-describe("handleSystemTransform — memory injection", () => {
-  it("attempts memory injection when agentId is available", async () => {
-    const output = { system: [] as string[] };
-
-    // Memory store might fail if .rolebox dir doesn't exist, but it should be caught
-    await handleSystemTransform(
-      { sessionID: "sess-1", agent: "agent-a" },
-      output,
-      makeState(),
-      minimalDeps({
-        roleFunctionsMap: new Map([["agent-a", [] as any]]),
-        roleMap: new Map([["agent-a", { id: "agent-a", config: { memory: { inject: true } }, subagents: [] } as any]]),
-      }),
-    );
-
-    // Should not crash — memory store error is caught internally
-  });
-});
-
-describe("handleSystemTransform — function block and graph state", () => {
-  it("injects graph state block when graph session exists", async () => {
-    const output = { system: [] as string[] };
-
-    await handleSystemTransform(
-      { sessionID: "sess-1", agent: undefined },
-      output,
-      makeState(),
-      minimalDeps(),
-    );
-  });
-
+describe("handleSystemTransform — function block", () => {
   it("builds function block when active functions exist", async () => {
     const output = { system: [] as string[] };
 
@@ -393,9 +365,12 @@ describe("handleSystemTransform — function block and graph state", () => {
       }),
     );
 
-    // Should have at least function block + available functions
-    const fnBlock = output.system.find((s) => s.includes("## Available functions") || s.includes("fn1"));
+    const fnBlock = output.system.find((s) => s.startsWith("## Active functions"));
     expect(fnBlock).toBeDefined();
+    expect(fnBlock).toContain("### fn1");
+    expect(fnBlock).toContain("### fn2");
+    // priority 10 sorts before priority 20
+    expect(fnBlock!.indexOf("### fn1")).toBeLessThan(fnBlock!.indexOf("### fn2"));
   });
 
   it("emits a requires reminder instead of a function block when dependencies are missing", async () => {
@@ -435,6 +410,30 @@ describe("handleSystemTransform — function block and graph state", () => {
     const text = output.system.join("\n");
     expect(text).toContain("## Memory workflow");
     expect(text).not.toContain("## Available memory");
+  });
+
+  it("intersects memory tools with the host's available tools when supplied", async () => {
+    const role = {
+      id: "agent-a", prompt: "", functions: [], subagents: [],
+      config: { name: "A", description: "A", prompt: "A", tools: ["memory_recall"], memory: { inject: false } },
+    } as any;
+    const run = async (available: string[] | undefined) => {
+      const output = { system: [] as string[] };
+      functionSessionState.clear("sess-1");
+      await handleSystemTransform(
+        { sessionID: "sess-1", agent: "agent-a" },
+        output,
+        makeState(),
+        minimalDeps({
+          roleMap: new Map([["agent-a", role]]),
+          availableTools: available === undefined ? undefined : () => available,
+        }),
+      );
+      return output.system.join("\n");
+    };
+    expect(await run(undefined)).toContain("## Memory workflow");
+    expect(await run(["memory_recall"])).toContain("## Memory workflow");
+    expect(await run([])).not.toContain("## Memory workflow");
   });
 });
 
@@ -530,6 +529,32 @@ describe("custom hook block addressing", () => {
     } finally {
       delete (globalThis as Record<string, unknown>).__blockTags;
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("handleSystemTransform — role-scoped function definitions", () => {
+  it("uses the session role's definition when another role has a same-named function", async () => {
+    functionSessionState.clear("sess-1");
+    functionSessionState.activate("sess-1", ["shared"]);
+    try {
+      const output = { system: [] as string[] };
+      const state = makeState();
+      state.sessionAgentRegistry.set("sess-1", "role-b");
+      const deps = minimalDeps({
+        roleFunctionsMap: new Map([
+          ["role-a", [makeFn("shared", { content: "content-from-role-a" })]],
+          ["role-b", [makeFn("shared", { content: "content-from-role-b" })]],
+        ]),
+      });
+
+      await handleSystemTransform({ sessionID: "sess-1" }, output, state, deps);
+
+      const text = output.system.join("\n");
+      expect(text).toContain("content-from-role-b");
+      expect(text).not.toContain("content-from-role-a");
+    } finally {
+      functionSessionState.clear("sess-1");
     }
   });
 });
