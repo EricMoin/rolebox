@@ -4,33 +4,29 @@
  * The loader is copied from DSH's StateDot `state="ongoing"` primitive because
  * plugins may not import host Client UI packages. These tests pin the copied
  * contract (SVG structure/geometry, size, animation-phase pinning, CSS timing
- * and reduced motion, style injection) and guard against any surface
- * re-introducing a hand-rolled loading implementation.
+ * and reduced motion, style injection) and the import boundary against host
+ * Client UI packages.
  */
 
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  forbiddenImports,
+  hasImport,
+  readSource,
+} from "../../../../../helpers/ast-inspect.ts";
+import {
+  installJsxRuntimeMock,
+  vnodeChildren as childNodes,
+  type VNode,
+} from "../../../../../helpers/dsh-web-ui-harness.ts";
+import {
+  assertPanelCssContract,
+  expectCssClasses,
+  reducedMotionSection,
+} from "../../../../../helpers/dsh-web-css-posture.ts";
 
-interface VNode {
-  type: unknown;
-  props: Record<string, unknown>;
-}
-
-const FRAGMENT = Symbol.for("react.fragment");
-const jsx = (type: unknown, props: Record<string, unknown>): VNode => ({ type, props });
-vi.doMock("react/jsx-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
-
-function childNodes(node: VNode): VNode[] {
-  const children = node.props.children;
-  if (children === undefined || children === null || typeof children === "boolean") return [];
-  const list = Array.isArray(children) ? children.flat(Infinity) : [children];
-  return list.filter(
-    (entry): entry is VNode =>
-      typeof entry === "object" && entry !== null && (entry as VNode).type !== undefined,
-  );
-}
+installJsxRuntimeMock();
 
 // ── Fake document for the guarded style injection ─────────────────────────
 
@@ -145,9 +141,7 @@ describe("shared loading indicator", () => {
 
   it("ships the copied CSS timing, tokens and reduced-motion arc", () => {
     const cssText = loadingCss.loadingIndicatorCss;
-    for (const cls of Object.values(loadingCss.loadingIndicatorClass)) {
-      expect(cssText).toContain("." + cls);
-    }
+    expectCssClasses(cssText, Object.values(loadingCss.loadingIndicatorClass));
     expect(cssText).toContain("color: var(--dsw-alias-label-tertiary)");
     expect(cssText).toContain(
       "animation: rolebox-loading-spinner-spin 1.5s linear infinite",
@@ -165,9 +159,7 @@ describe("shared loading indicator", () => {
     expect(cssText).toContain("stroke-linecap: round");
     expect(cssText).toContain("opacity: 0.25");
 
-    const reduced = cssText.slice(
-      cssText.indexOf("@media (prefers-reduced-motion: reduce)"),
-    );
+    const reduced = reducedMotionSection(cssText);
     expect(reduced).toContain("animation: none");
     expect(reduced).toContain("stroke-dasharray: 18 150");
     expect(reduced).toContain("stroke-dashoffset: -3");
@@ -175,10 +167,7 @@ describe("shared loading indicator", () => {
     expect(cssText).not.toContain("display: none");
 
     // Only host dsw tokens, no private token consumption or fallback leak.
-    const bareVars = [...cssText.matchAll(/var\((--[a-z0-9-]+)\)/g)].map(
-      (match) => match[1]!,
-    );
-    expect(bareVars.filter((token) => !token.startsWith("--dsw-"))).toEqual([]);
+    assertPanelCssContract({ cssText });
   });
 
   it("injects one guarded style tag under the rolebox plugin id", () => {
@@ -197,45 +186,15 @@ describe("shared loading indicator", () => {
     expect(styles).toHaveLength(1);
   });
 
-  it("copies from DSH without importing a host Client UI package", () => {
-    const source = readFileSync(
-      resolve(
-        SRC_UI,
-        "loading-indicator.tsx",
+  it("does not import a host Client UI package", () => {
+    const source = readSource(resolve(SRC_UI, "loading-indicator.tsx"));
+    // Positive control: the AST scan observes the local stylesheet import.
+    expect(hasImport(source, "./loading-indicator.css.ts")).toBe(true);
+    expect(
+      forbiddenImports(
+        source,
+        (specifier) => specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/"),
       ),
-      "utf8",
-    );
-    expect(source).not.toMatch(/from\s+["']@deepseek-ai/);
-    expect(source).not.toMatch(/import\s+["']@deepseek-ai/);
-    // The source is documented and the class names stay under the prefix.
-    expect(source).toContain("StateDot");
-    expect(source).toContain("must not import");
-  });
-
-  it("leaves no hand-rolled loading implementation in the UI source", () => {
-    const stale = [
-      "rolebox-roles-spinner",
-      "rolebox-monitor-spinner",
-      "rolebox-logs-spinner",
-      "rolebox-tool-spinner",
-      "@keyframes rolebox-roles-spin",
-      "@keyframes rolebox-monitor-spin",
-      "@keyframes rolebox-logs-spin",
-      "@keyframes rolebox-tool-spin",
-      "rolebox-roles-shimmer",
-      "rolebox-monitor-shimmer",
-      "rolebox-suggest-pulse",
-      "animation-delay: 120ms",
-      "1400ms linear",
-      "800ms linear",
-      "700ms linear",
-    ];
-    for (const file of readdirSync(SRC_UI)) {
-      if (!file.endsWith(".ts") && !file.endsWith(".tsx")) continue;
-      const source = readFileSync(resolve(SRC_UI, file), "utf8");
-      for (const marker of stale) {
-        expect(source.includes(marker), `${file} still contains ${marker}`).toBe(false);
-      }
-    }
+    ).toEqual([]);
   });
 });

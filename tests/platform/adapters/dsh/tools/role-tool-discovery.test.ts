@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { installDshRoleToolDiscovery } from "../../../../../src/platform/adapters/dsh/tools/role-tool-discovery.ts";
 import type { DshWorkerAgent, DshGraphWorkerRegistry } from "../../../../../src/platform/adapters/dsh/execution/graph-worker.ts";
-import { loadDshWorkerExecutorFactory, type DshWorkerToolExecutor } from "../../../../../src/platform/adapters/dsh/execution/worker-executor.ts";
+import { loadDshWorkerExecutorFactory, type DshWorkerExecutorFactory, type DshWorkerToolExecutor } from "../../../../../src/platform/adapters/dsh/execution/worker-executor.ts";
 import type { DshToolDefinition } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 
 function tool(name: string): DshToolDefinition {
@@ -195,13 +195,12 @@ describe("DSH primary role discovery", () => {
     } finally { f.boundary.dispose(); }
   });
 
-  it("auto-discloses authorized undisclosed tools on tools/pre-execute without running them until the next step", async () => {
+  it("passes preloaded, discovery, nested, unauthorized, conditional and unknown calls through pre-execute", () => {
     const f = harness();
     f.begin();
     try {
       expect(f.eventOptions.get("tools/pre-execute")).toEqual({ prepend: true });
       const step1 = { id: "step-1" };
-      const step2 = { id: "step-2" };
 
       // Preloaded, discovery, nested, unauthorized, conditional, and unknown calls pass through.
       for (const pass of [
@@ -217,6 +216,15 @@ describe("DSH primary role discovery", () => {
         expect(next).toHaveBeenCalledTimes(1);
       }
       expect(f.notifyChange).not.toHaveBeenCalled();
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("auto-discloses an authorized undisclosed tool on pre-execute and denies first and duplicate calls in that step", () => {
+    const f = harness();
+    f.begin();
+    try {
+      const step1 = { id: "step-1" };
+      const step2 = { id: "step-2" };
 
       // First call to an authorized undisclosed tool discloses it and returns its schema.
       const next1 = vi.fn(() => ({ kind: "allow" }));
@@ -242,6 +250,14 @@ describe("DSH primary role discovery", () => {
       const next2 = vi.fn(() => ({ kind: "allow" }));
       expect(f.preExecute({ name: "bash", toolStep: step2 }, next2)).toEqual({ kind: "allow" });
       expect(next2).toHaveBeenCalledTimes(1);
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("does not block a described preloaded tool and blocks same-step calls to a just-described hidden tool until next step", async () => {
+    const f = harness();
+    f.begin();
+    try {
+      const step2 = { id: "step-2" };
 
       // Describing an already-preloaded tool does not block calling it in the same step.
       await f.call({ action: "describe", name: "read" }, f.agent, { toolStep: step2 });
@@ -258,14 +274,13 @@ describe("DSH primary role discovery", () => {
     } finally { f.boundary.dispose(); }
   });
 
-  it("intercepts undisclosed calls before earlier approval hooks on the real DSH executor pipeline", async () => {
+  async function mountExecutorPipeline() {
     const { Context } = await import("@deepseek-ai/cordis");
     const { default: dshSystemPrompt } = await import("@deepseek-ai/dsh-system-prompt");
     const { default: dshTools, defineTool } = await import("@deepseek-ai/dsh-tools");
     const { NativeToolExecutor } = await import("@deepseek-ai/dsh-tool-executor-native");
     const { createScope } = await import("@deepseek-ai/dsh-scope");
     const ctx = new Context();
-    let stop: (() => void) | undefined;
     try {
       await ctx.plugin(dshSystemPrompt);
       await ctx.plugin(dshTools);
@@ -311,42 +326,75 @@ describe("DSH primary role discovery", () => {
         createExecutor,
         notifyChange: () => ctx.emit("tools/change"),
       });
-      stop = discovery.dispose;
       discovery.prepare(agent);
+      return {
+        ctx,
+        agent,
+        runtimeAgent: agent as never,
+        signal: new AbortController().signal,
+        approvalSpy,
+        bashRun,
+        async dispose() {
+          discovery.dispose();
+          await ctx.fiber.dispose();
+        },
+      };
+    } catch (error) {
+      await ctx.fiber.dispose();
+      throw error;
+    }
+  }
 
-      const signal = new AbortController().signal;
-      const runtimeAgent = agent as never;
-      const step1 = await ctx.tools.resolve({ agent: runtimeAgent, signal, modelSelection: { provider: "p", model: "m" } });
-      const firstBatch = await ctx.tools.execute({
-        agent: runtimeAgent,
+  it("intercepts undisclosed calls before earlier approval hooks on the real DSH executor pipeline", async () => {
+    const p = await mountExecutorPipeline();
+    try {
+      const step1 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
+      const firstBatch = await p.ctx.tools.execute({
+        agent: p.runtimeAgent,
         calls: [{ type: "tool-call", id: "c1" as never, name: "bash", arguments: "{}" }],
-        signal,
+        signal: p.signal,
         toolSet: step1,
       });
       step1.dispose();
       expect(firstBatch.results[0].result.isError).toBe(true);
       expect(firstBatch.results[0].result.error?.info?.code).toBe("TOOL_DISCLOSED");
       expect(firstBatch.results[0].result.error?.message).toContain("Run shell commands");
-      expect(approvalSpy).not.toHaveBeenCalled();
-      expect(bashRun).not.toHaveBeenCalled();
+      expect(p.approvalSpy).not.toHaveBeenCalled();
+      expect(p.bashRun).not.toHaveBeenCalled();
+    } finally {
+      await p.dispose();
+    }
+  });
+
+  it("exposes the disclosed tool on the next real registry step and reaches normal approval policy", async () => {
+    const p = await mountExecutorPipeline();
+    try {
+      const step1 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
+      const firstBatch = await p.ctx.tools.execute({
+        agent: p.runtimeAgent,
+        calls: [{ type: "tool-call", id: "c1" as never, name: "bash", arguments: "{}" }],
+        signal: p.signal,
+        toolSet: step1,
+      });
+      step1.dispose();
+      expect(firstBatch.results[0].result.isError).toBe(true);
 
       // Next step now exposes bash and reaches normal approval / execution policy.
-      const step2 = await ctx.tools.resolve({ agent: runtimeAgent, signal, modelSelection: { provider: "p", model: "m" } });
-      const assembled = await ctx.systemPrompt.assemble({ scope: agent, toolSet: step2 });
+      const step2 = await p.ctx.tools.resolve({ agent: p.runtimeAgent, signal: p.signal, modelSelection: { provider: "p", model: "m" } });
+      const assembled = await p.ctx.systemPrompt.assemble({ scope: p.agent, toolSet: step2 });
       expect(assembled.tools.map(s => s.name)).toContain("bash");
-      const secondBatch = await ctx.tools.execute({
-        agent: runtimeAgent,
+      const secondBatch = await p.ctx.tools.execute({
+        agent: p.runtimeAgent,
         calls: [{ type: "tool-call", id: "c2" as never, name: "bash", arguments: "{}" }],
-        signal,
+        signal: p.signal,
         toolSet: step2,
       });
       step2.dispose();
-      expect(approvalSpy).toHaveBeenCalledTimes(1);
+      expect(p.approvalSpy).toHaveBeenCalledTimes(1);
       expect(secondBatch.results[0].result.isError).toBe(true);
       expect(secondBatch.results[0].result.error?.info?.code).toBe("APPROVAL_UNAVAILABLE");
     } finally {
-      stop?.();
-      await ctx.fiber.dispose();
+      await p.dispose();
     }
   });
 });
@@ -444,3 +492,92 @@ it.skipIf(!source || !existsSync(resolve(source, "packages/core/tool-registry-na
     }
   },
 );
+
+describe("DSH role tool discovery event boundary", () => {
+  function mountBoundary() {
+    const events = new Map<string, (...args: unknown[]) => unknown>();
+    const agent = {
+      id: "main",
+      session: { id: "main" },
+      ctx: {
+        get: () => ({ composedPreset: () => "rolebox-workbench" }),
+        tools: {
+          register: () => () => {},
+          setRoot: () => () => {},
+        },
+      },
+    };
+    const discovery = installDshRoleToolDiscovery({
+      tools: {
+        definitions: () => [],
+        selectExecutor: () => undefined as unknown as DshWorkerToolExecutor,
+      },
+      subscribe(event, listener) {
+        events.set(event, listener);
+        return () => {
+          events.delete(event);
+        };
+      },
+      agentOf: id => (id === "main" ? (agent as unknown as DshWorkerAgent) : undefined),
+      skipAgent: () => false,
+      canonicalName: name => name,
+      allowed: () => true,
+      roleOf: () => ({ id: "director", preload: [] }),
+      createExecutor: (() => {
+        throw new Error("factory boom");
+      }) as unknown as DshWorkerExecutorFactory,
+    });
+    return { events, agent, discovery };
+  }
+
+  it("registers four host subscriptions and contains malformed event payloads", () => {
+    const { events, discovery } = mountBoundary();
+    try {
+      // session/event, agent/created, agent/disposed, tools/pre-execute.
+      expect(events.size).toBe(4);
+      expect(events.get("session/event")?.(null, null)).toBeUndefined();
+      expect(events.get("session/event")?.({}, { type: "turn/start" })).toBeUndefined();
+      expect(events.get("session/event")?.(null, { type: "turn/start" })).toBeUndefined();
+      expect(events.get("agent/created")?.({})).toBeUndefined();
+      expect(events.get("agent/created")?.({ source: "resume", agent: null })).toBeUndefined();
+      expect(events.get("agent/created")?.({
+        source: "resume",
+        agent: {
+          session: {
+            snapshotEvents() {
+              throw new Error("bad session");
+            },
+          },
+        },
+      })).toBeUndefined();
+      expect(events.get("agent/disposed")?.({})).toBeUndefined();
+    } finally {
+      discovery.dispose();
+    }
+  });
+
+  it("contains prepare failures on a valid turn/start and keeps host subscriptions intact", () => {
+    const { events, agent, discovery } = mountBoundary();
+    try {
+      // A prepare failure on a valid turn/start is contained, leaves no surface
+      // bound, and keeps the host subscriptions intact.
+      expect(events.get("session/event")?.({ id: "main" }, { type: "turn/start" })).toBeUndefined();
+      expect(discovery.discoveryNameOf(agent as unknown as DshWorkerAgent)).toBeUndefined();
+      expect(events.size).toBe(4);
+      // Direct prepare() keeps its throwing contract for callers/tests.
+      expect(() => discovery.prepare(agent as unknown as DshWorkerAgent)).toThrow("factory boom");
+    } finally {
+      discovery.dispose();
+    }
+  });
+
+  it("clears all host subscriptions on dispose", () => {
+    const { events, discovery } = mountBoundary();
+    try {
+      expect(events.size).toBe(4);
+    } finally {
+      discovery.dispose();
+    }
+    expect(events.size).toBe(0);
+  });
+});

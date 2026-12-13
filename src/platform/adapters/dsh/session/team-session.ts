@@ -1,180 +1,46 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createSubLogger } from "../../../../logger.ts";
 import type { ISessionClient, SessionActivity } from "../../../ports/session-client.ts";
 import type { Message, SessionInfo, SessionStatus } from "../../../types.ts";
-import { getSystem } from "../../../system/index.ts";
-import { DshSessionAdapter, type DshSessionEventLike, type DshSessionLike, type DshSessionStoreLike } from "./session.ts";
+import { DshSessionAdapter } from "./session.ts";
+export type {
+  DshPeerComposition,
+  DshTeamAgent,
+  DshTeamAgentHandle,
+  DshTeamAgentOptions,
+  DshTeamAgents,
+  DshTeamSessionAdapterOptions,
+} from "./team-session-types.ts";
+import type {
+  AgentSetup,
+  DshPeerComposition,
+  DshTeamAgent,
+  DshTeamAgentHandle,
+  DshTeamAgentOptions,
+  DshTeamSessionAdapterOptions,
+  TeamPrompt,
+  TeamSessionDescriptor,
+} from "./team-session-types.ts";
 import { sessionEvents } from "./session-events.ts";
+import type { DshSessionEventLike, DshSessionLike } from "./session.ts";
 import { DshTeamSessionLease } from "./team-session-lease.ts";
-import type { DshWorkerAgent } from "../execution/graph-worker.ts";
-
-export interface DshTeamAgentOptions {
-  provider?: string;
-  model?: string;
-  reasoningEffort?: string;
-  maxTokens?: number;
-}
-
-/**
- * The host agent composition resolved for one team peer.
- *
- * A host that composes agents through an agent-preset registry (the DSH Web
- * profile) exposes a per-agent capability set: the preset's child plugin rows
- * supply the tools, prompt sections and loops of a new conversation. A peer is
- * created through the agent factory, which — unlike the gateway session path —
- * does not run that composition, so the adapter records the preset identity on
- * the session header and asks the host to mount it into the peer's own scoped
- * agent context before its first turn.
- */
-export interface DshPeerComposition {
-  /** Host preset identity written to the peer's session header and descriptor. */
-  presetId: string;
-  /** Mount the preset's composition into the unpublished peer's agent context. */
-  mount(agentCtx: unknown): Promise<void>;
-}
-
-interface TeamPrompt {
-  id: string;
-  role: "user";
-  content: Array<{ type: "text"; text: string }>;
-  source: { kind: "rolebox"; form: "notice"; summary: string };
-}
-
-interface PendingMessage {
-  readonly id: string;
-  readonly source?: { readonly kind?: string };
-  readonly content: readonly unknown[];
-}
-
-/** The live DSH agent operations required to execute a team turn. */
-export interface DshTeamAgent {
-  readonly id: string;
-  readonly session: DshSessionLike;
-  readonly status: "idle" | "running";
-  readonly model?: {
-    select(selection: { provider: string; model: string; reasoningEffort?: string }): void;
-  };
-  readonly ctx?: NonNullable<DshWorkerAgent["ctx"]> & {
-    on?(event: "agent/request", listener: (payload: unknown, next: () => Promise<DshTeamAgentOptions>) => Promise<DshTeamAgentOptions>): () => void;
-  };
-  readonly inbox: {
-    readonly nextTurn: readonly PendingMessage[];
-    readonly nextStep: readonly PendingMessage[];
-    remove(messageId: string): boolean;
-  };
-  followup(message: TeamPrompt): void;
-  inject(message: TeamPrompt): void;
-  cancel(cause: { kind: "hook"; reason: string }, options?: { keepInbox?: boolean }): void;
-  whenIdle(): Promise<void>;
-}
-
-export interface DshTeamAgentHandle {
-  agent: DshTeamAgent;
-  dispose(): Promise<void>;
-}
-
-type AgentSetup = (context: unknown, agent: DshTeamAgent) => void | Promise<void>;
-
-/** DSH's registry delegates create/resume to the mounted agent-loop factory. */
-export interface DshTeamAgents {
-  get(id: string): DshTeamAgent | undefined;
-  create(options: {
-    sessionId: string;
-    meta: { cwd: string; agentPreset?: string };
-    agentOptions?: DshTeamAgentOptions;
-    setup: AgentSetup;
-    signal: AbortSignal;
-  }): Promise<DshTeamAgentHandle>;
-  resume(options: {
-    resumeSessionId: string;
-    agentOptions?: DshTeamAgentOptions;
-    setup: AgentSetup;
-    signal: AbortSignal;
-  }): Promise<DshTeamAgentHandle>;
-}
-
-export interface DshTeamSessionAdapterOptions {
-  directory: string;
-  sessions: DshSessionStoreLike;
-  agents: DshTeamAgents;
-  /** Bind before publication so prompt, skill and permission readers see the role. */
-  bindRole(sessionId: string, roleId: string): void;
-  /** Detect user role changes on resident peers without overwriting their selection. */
-  roleOf?(sessionId: string): string | null | undefined;
-  /**
-   * Resolve a role's CURRENT spawn options. Returning `undefined` means the
-   * role is unknown (or is no longer a top-level candidate); a known role with
-   * no `agentOptions` has no usable provider/model.
-   */
-  resolveRole(roleId: string): { agentOptions?: DshTeamAgentOptions } | undefined;
-  /** Read resident or persisted history without creating a live agent. */
-  readExecutionEvents(id: string): Promise<readonly DshSessionEventLike[] | undefined>;
-  /**
-   * DSH Workspace attach seam: group the peer session under the Workspace that
-   * owns the adapter's directory. Optional — a host without a Workspace
-   * registry leaves the peer where the agent factory put it.
-   */
-  attachWorkspace?: (sessionId: string) => Promise<void>;
-  /**
-   * Host agent-composition seam: resolve the agent preset a peer records and
-   * mounts before its first turn — the host's per-agent capability set.
-   *
-   * Creation uses the team's captured preset; resume uses the peer's recorded
-   * preset. An absent ID selects the host default when the service is present.
-   */
-  composePeer?: (presetId: string | undefined, phase: "create" | "resume") => Promise<DshPeerComposition | undefined>;
-}
-
-interface Descriptor {
-  version: 1;
-  sessionId: string;
-  roleId: string;
-  directory: string;
-  createdAt: number;
-  agentOptions?: DshTeamAgentOptions;
-  /** Host agent preset this peer records and mounts; absent on preset-free hosts. */
-  agentPreset?: string;
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-/** Compare persisted and freshly resolved options so a descriptor is only rewritten on a real change. */
-function sameAgentOptions(a: DshTeamAgentOptions | undefined, b: DshTeamAgentOptions | undefined): boolean {
-  return a?.provider === b?.provider && a?.model === b?.model
-    && a?.reasoningEffort === b?.reasoningEffort && a?.maxTokens === b?.maxTokens;
-}
-
-/** Options for a resolved role, or a clear refusal when the role cannot run a turn. */
-function requireAgentOptions(roleId: string, role: { agentOptions?: DshTeamAgentOptions }): DshTeamAgentOptions {
-  if (!role.agentOptions?.provider || !role.agentOptions.model) {
-    throw new Error(`DSH team member role "${roleId}" has no usable provider/model; set model in its role.yaml or configure a host default model`);
-  }
-  return role.agentOptions;
-}
-
-function sessionDirectory(session: DshSessionLike): string | undefined {
-  const change = [...sessionEvents(session)].reverse().find(event => event.type === "working-directory/change");
-  if (!change) return session.header?.cwd;
-  return record(change.data) && typeof change.data.cwd === "string" ? change.data.cwd : undefined;
-}
-
-async function materialize<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("DSH team session setup timed out")), 25_000);
-  try { return await operation(controller.signal); } finally { clearTimeout(timer); }
-}
-
-function removePendingTeamDeliveries(agent: DshTeamAgent): void {
-  for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
-    const firstText = message.content.find(block => record(block) && block.type === "text");
-    if (message.source?.kind === "rolebox" && record(firstText) && typeof firstText.text === "string"
-      && firstText.text.startsWith("[rolebox-team ")) agent.inbox.remove(message.id);
-  }
-}
+import { sessionWorkingDirectory } from "./session-directory.ts";
+import {
+  materializeTeamPeer,
+  mapTeamSessionMessages,
+  observeTeamEventsActivity,
+  removePendingTeamDeliveries,
+  requireAgentOptions,
+  sameAgentOptions,
+  teamSessionMarker,
+} from "./team-session-support.ts";
+import {
+  readTeamDescriptor,
+  removeTeamDescriptor,
+  teamDescriptorPath,
+  writeTeamDescriptor,
+} from "./team-session-descriptor.ts";
 
 /** Independent, persistent DSH peers; the ordinary SessionStore cannot drive them. */
 export class DshTeamSessionAdapter extends DshSessionAdapter {
@@ -205,6 +71,13 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     this.leases = new DshTeamSessionLease(this.directory);
   }
 
+  /** True when the session's effective directory resolves to this adapter's workspace. */
+  private matchesWorkspace(session: DshSessionLike): boolean {
+    const directory = sessionWorkingDirectory(session);
+    // A session with no working directory must not be treated as process.cwd().
+    return directory !== undefined && resolve(directory) === this.directory;
+  }
+
   /** Dispose the per-agent request hook and drop the override record. */
   private releaseRequestOptions(id: string): void {
     const entry = this.requestOptions.get(id);
@@ -221,55 +94,19 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
   }
 
   private descriptorPath(id: string): string | undefined {
-    if (!/^rolebox-team-[a-f0-9-]{36}$/.test(id)) return undefined;
-    return join(this.directory, ".rolebox", "team-sessions", `${id}.json`);
+    return teamDescriptorPath(this.directory, id);
   }
 
-  private descriptor(id: string): Descriptor | undefined {
-    const path = this.descriptorPath(id);
-    if (!path) return undefined;
-    let data: unknown;
-    try { data = JSON.parse(readFileSync(path, "utf8")); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw new Error("Cannot read DSH team session descriptor", { cause: error });
-    }
-    if (!record(data) || data.version !== 1 || data.sessionId !== id || data.directory !== this.directory
-      || typeof data.roleId !== "string" || !data.roleId || !Number.isSafeInteger(data.createdAt) || (data.createdAt as number) < 0
-      || (data.agentOptions !== undefined && !record(data.agentOptions))
-      || (data.agentPreset !== undefined && (typeof data.agentPreset !== "string" || !data.agentPreset))) {
-      throw new Error("Invalid DSH team session descriptor");
-    }
-    return data as unknown as Descriptor;
+  private descriptor(id: string): TeamSessionDescriptor | undefined {
+    return readTeamDescriptor(this.directory, id);
   }
 
-  private saveDescriptor(descriptor: Descriptor): void {
-    const path = this.descriptorPath(descriptor.sessionId)!;
-    const directory = join(this.directory, ".rolebox", "team-sessions");
-    mkdirSync(directory, { recursive: true });
-    const temp = `${path}.${randomUUID()}.tmp`;
-    let file: number | undefined;
-    try {
-      file = openSync(temp, "wx", 0o600);
-      writeFileSync(file, JSON.stringify(descriptor));
-      fsyncSync(file);
-      closeSync(file);
-      file = undefined;
-      renameSync(temp, path);
-      if (getSystem().canSyncDirectoryEntries) {
-        const directoryFd = openSync(directory, "r");
-        try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
-      }
-    } finally {
-      if (file !== undefined) closeSync(file);
-      rmSync(temp, { force: true });
-    }
+  private saveDescriptor(descriptor: TeamSessionDescriptor): void {
+    writeTeamDescriptor(this.directory, descriptor);
   }
 
   private sessionMarker(session: DshSessionLike): string {
-    const events = sessionEvents(session);
-    const last = events.at(-1);
-    return `${events.length}:${last?.seq ?? ""}:${last?.time ?? ""}`;
+    return teamSessionMarker(session);
   }
 
   private async flush(session: DshSessionLike): Promise<void> {
@@ -302,13 +139,21 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     }
   }
 
-  private setup(descriptor: Descriptor, resume: boolean, composition?: DshPeerComposition): AgentSetup {
+  private setup(
+    descriptor: TeamSessionDescriptor,
+    resume: boolean,
+    composition?: DshPeerComposition,
+    onBound?: (rollback: () => void) => void,
+  ): AgentSetup {
     return async (context, agent) => {
       if (this.stopped) throw new Error("DSH team adapter is disposed");
-      if (agent.id !== descriptor.sessionId || resolve(sessionDirectory(agent.session) ?? "") !== this.directory) {
+      if (agent.id !== descriptor.sessionId || !this.matchesWorkspace(agent.session)) {
         throw new Error("DSH team session identity or workspace changed");
       }
-      this.options.bindRole(descriptor.sessionId, descriptor.roleId);
+      const binding = this.options.bindRole(descriptor.sessionId, descriptor.roleId);
+      onBound?.(typeof binding === "function"
+        ? binding
+        : () => this.options.unbindRole?.(descriptor.sessionId));
       // A replay is authorized by TeamRuntime's new delivery, not by an old inbox.
       if (resume) removePendingTeamDeliveries(agent);
       // Compose the peer's own capability set before publication, exactly as the
@@ -332,6 +177,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     if (!role?.agentOptions?.provider || !role.agentOptions.model) return null;
     const id = `rolebox-team-${randomUUID()}`;
     if (!this.leases.acquire(id)) return null;
+    let roleRollback: (() => void) | undefined;
     try {
       // Resolve the host composition BEFORE the descriptor is written: a peer
       // that silently loses its capability set must fail creation instead.
@@ -339,14 +185,15 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       if (input.agentPreset !== undefined && composition?.presetId !== input.agentPreset) {
         throw new Error(`DSH cannot apply the team's inherited agent preset ${input.agentPreset}`);
       }
-      const descriptor: Descriptor = { version: 1, sessionId: id, roleId: input.agent,
+      const descriptor: TeamSessionDescriptor = { version: 1, sessionId: id, roleId: input.agent,
         directory: this.directory, createdAt: Date.now(), agentOptions: role.agentOptions,
         ...(composition ? { agentPreset: composition.presetId } : {}) };
       this.saveDescriptor(descriptor);
-      this.options.bindRole(id, descriptor.roleId);
-      const handle = await materialize(signal => this.options.agents.create({ sessionId: id,
+      const handle = await materializeTeamPeer(signal => this.options.agents.create({ sessionId: id,
         meta: { cwd: this.directory, ...(composition ? { agentPreset: composition.presetId } : {}) },
-        agentOptions: descriptor.agentOptions, setup: this.setup(descriptor, false, composition), signal }));
+        agentOptions: descriptor.agentOptions,
+        setup: this.setup(descriptor, false, composition, rollback => { roleRollback = rollback; }),
+        signal }));
       this.handles.set(id, handle);
       if (this.stopped) { await handle.dispose(); this.handles.delete(id); throw new Error("DSH team adapter is disposed"); }
       await this.flush(handle.agent.session);
@@ -356,8 +203,36 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
       return this.info(descriptor, sessionEvents(handle.agent.session));
     } catch (error) {
       const handle = this.handles.get(id);
-      if (handle) { await handle.dispose(); this.handles.delete(id); }
+      this.handles.delete(id);
+      if (handle) {
+        try { await handle.dispose(); }
+        catch (disposeError) {
+          this._teamLog.debug("Team session rollback disposal failed", {
+            sessionId: id,
+            error: disposeError instanceof Error ? disposeError.message : String(disposeError),
+          });
+        }
+      }
+      this.durableMarkers.delete(id);
+      this.readFlushMarkers.delete(id);
       this.leases.release(id);
+      try { roleRollback?.(); }
+      catch (rollbackError) {
+        this._teamLog.debug("Team session role rollback failed", {
+          sessionId: id,
+          error: rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
+        });
+      }
+      const path = this.descriptorPath(id);
+      if (path) {
+        try { removeTeamDescriptor(path); }
+        catch (removeError) {
+          this._teamLog.debug("Team session descriptor rollback failed", {
+            sessionId: id,
+            error: removeError instanceof Error ? removeError.message : String(removeError),
+          });
+        }
+      }
       throw error;
     }
   }
@@ -455,8 +330,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
           if (composition) descriptor.agentPreset = composition.presetId;
           this.saveDescriptor(descriptor);
         }
-        this.options.bindRole(id, descriptor.roleId);
-        const handle = await materialize(signal => this.options.agents.resume({ resumeSessionId: id, agentOptions: descriptor.agentOptions,
+        const handle = await materializeTeamPeer(signal => this.options.agents.resume({ resumeSessionId: id, agentOptions: descriptor.agentOptions,
           setup: this.setup(descriptor, true, composition), signal }));
         this.handles.set(id, handle);
         if (this.stopped) { await handle.dispose(); this.handles.delete(id); throw new Error("DSH team adapter is disposed"); }
@@ -464,7 +338,16 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
         return handle.agent;
       } catch (error) {
         const handle = this.handles.get(id);
-        if (handle) { await handle.dispose(); this.handles.delete(id); }
+        this.handles.delete(id);
+        if (handle) {
+          try { await handle.dispose(); }
+          catch (disposeError) {
+            this._teamLog.debug("Team session resume rollback disposal failed", {
+              sessionId: id,
+              error: disposeError instanceof Error ? disposeError.message : String(disposeError),
+            });
+          }
+        }
         this.leases.release(id);
         throw error;
       }
@@ -476,7 +359,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
   override async prompt(id: string, input: Parameters<ISessionClient["prompt"]>[1]): Promise<{ id: string } | null> {
     const agent = await this.live(id, input.agent);
     if (this.forgetting.has(id)) throw new Error("DSH team session is being removed");
-    if (!agent || resolve(sessionDirectory(agent.session) ?? "") !== this.directory) return null;
+    if (!agent || !this.matchesWorkspace(agent.session)) return null;
     const text = input.parts.filter(part => part.type === "text").map(part => part.text).join("\n");
     if (!text) return null;
     const message: TeamPrompt = { id: randomUUID(), role: "user", content: [{ type: "text", text }],
@@ -509,7 +392,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     try {
       const resident = this.options.agents.get(id);
       const agent = resident?.status === "running" ? resident : await this.live(id, input.agent);
-      if (!agent || resolve(sessionDirectory(agent.session) ?? "") !== this.directory) {
+      if (!agent || !this.matchesWorkspace(agent.session)) {
         this.leases.release(id);
         return false;
       }
@@ -537,10 +420,22 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
           timer = setTimeout(() => reject(new Error("DSH cancellation timed out")), 10_000);
         })]);
       } finally { if (timer) clearTimeout(timer); }
-      if (agent.status !== "idle") return false;
+      if (agent.status !== "idle") {
+        this._teamLog.debug("Team session abort did not reach idle", {
+          sessionId: id,
+          status: agent.status,
+        });
+        return false;
+      }
       await this.flush(agent.session);
       return true;
-    } catch { return false; }
+    } catch (error) {
+      this._teamLog.debug("Team session abort failed", {
+        sessionId: id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
   }
 
   /**
@@ -568,7 +463,7 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
           removePendingTeamDeliveries(resident);
           await this.flush(resident.session);
         }
-        rmSync(path, { force: true });
+        removeTeamDescriptor(path);
         this.durableMarkers.delete(id);
         this.readFlushMarkers.delete(id);
         this.leases.release(id);
@@ -625,44 +520,16 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
     if (!descriptor) return "unknown";
     const events = await this.events(id);
     if (!events) return "unknown";
-    let busy = false;
-    for (const event of events) {
-      if (event.type === "turn/start") busy = true;
-      else if (event.type === "turn/end") busy = false;
-    }
-    return busy ? "interrupted" : "idle";
+    return observeTeamEventsActivity(events);
   }
 
   override async messages(id: string, input?: { directory?: string; limit?: number }): Promise<Message[]> {
     const events = await this.events(id);
     if (!events) return [];
-    const result: Message[] = [];
-    events.forEach((event, index) => {
-      const data = record(event.data) ? event.data : {};
-      const eventId = `${id}:event:${event.seq ?? index}`;
-      if (event.type === "turn/start") {
-        result.push({ info: { id: eventId, sessionID: id, role: "user", time: { created: event.time } }, parts: [] });
-      } else if (event.type === "turn/end") {
-        const reason = record(data.reason) ? data.reason : {};
-        const outcome = reason.kind === "completed" ? "succeeded"
-          : reason.kind === "aborted" || reason.kind === "interrupted" ? "interrupted" : "failed";
-        result.push({ info: { id: eventId, sessionID: id, role: "idle", finish: outcome,
-          time: { created: event.time, completed: event.time },
-          ...(outcome === "succeeded" ? {} : { error: reason.error ?? `DSH turn ended: ${String(reason.kind)}` }) }, parts: [] });
-      } else if (event.type === "user/message" || event.type === "assistant/message") {
-        const message = event.type === "user/message" ? data : record(data.message) ? data.message : undefined;
-        if (!message || typeof message.id !== "string" || !Array.isArray(message.content)) return;
-        const messageId = message.id;
-        result.push({ info: { id: messageId, sessionID: id,
-          role: event.type === "assistant/message" ? "assistant" : "user", time: { created: event.time } },
-          parts: message.content.flatMap((block, partIndex) => record(block) && block.type === "text" && typeof block.text === "string"
-            ? [{ id: `${messageId}:${partIndex}`, sessionID: id, messageID: messageId, type: "text" as const, text: block.text }] : []) });
-      }
-    });
-    return input?.limit && input.limit > 0 ? result.slice(-input.limit) : result;
+    return mapTeamSessionMessages(id, events, input?.limit);
   }
 
-  private info(descriptor: Descriptor, events: readonly DshSessionEventLike[]): SessionInfo {
+  private info(descriptor: TeamSessionDescriptor, events: readonly DshSessionEventLike[]): SessionInfo {
     return { id: descriptor.sessionId, directory: descriptor.directory, title: descriptor.roleId,
       version: "1", time: { created: descriptor.createdAt, updated: events.at(-1)?.time ?? descriptor.createdAt } };
   }
@@ -676,16 +543,29 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
 
   async dispose(): Promise<void> {
     this.stopped = true;
-    await Promise.allSettled(this.creating);
-    await Promise.allSettled(this.loading.values());
-    await Promise.allSettled(this.forgetting.values());
-    const results = await Promise.allSettled([...this.handles.values()].map(handle => handle.dispose()));
-    if (results.some(result => result.status === "rejected")) throw new Error("DSH team agents did not finish disposal");
-    this.handles.clear();
-    for (const id of [...this.requestOptions.keys()]) this.releaseRequestOptions(id);
-    this.requestOptions.clear();
-    this.durableMarkers.clear();
-    this.readFlushMarkers.clear();
-    this.leases.dispose();
+    let failure: Error | undefined;
+    try {
+      await Promise.allSettled(this.creating);
+      await Promise.allSettled(this.loading.values());
+      await Promise.allSettled(this.forgetting.values());
+      const results = await Promise.allSettled([...this.handles.values()].map(handle => handle.dispose()));
+      if (results.some(result => result.status === "rejected")) {
+        failure = new Error("DSH team agents did not finish disposal");
+      }
+    } finally {
+      this.handles.clear();
+      for (const id of [...this.requestOptions.keys()]) this.releaseRequestOptions(id);
+      this.requestOptions.clear();
+      this.durableMarkers.clear();
+      this.readFlushMarkers.clear();
+      try { this.leases.dispose(); }
+      catch (error) {
+        this._teamLog.warn("Team session lease disposal failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        failure ??= new Error("DSH team session lease disposal failed", { cause: error });
+      }
+    }
+    if (failure) throw failure;
   }
 }

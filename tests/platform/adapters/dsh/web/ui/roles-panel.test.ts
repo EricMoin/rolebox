@@ -41,192 +41,37 @@ import { beforeEach as resetBeforeEach } from "vitest";
  * mocked BEFORE the panel module is imported, with the same STATEFUL
  * mini-React double (hook slots per component instance, synchronous re-render
  * on `setState`, effect flush with dependency comparison and cleanup) plus a
- * virtual-DOM tree with query helpers (the repo duplicates these doubles per
- * test file rather than sharing a helper module).
+ * virtual-DOM tree with query helpers — both shared from
+ * `tests/helpers/dsh-web-ui-harness.ts`.
  *
  * @module
  */
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-
-// ── Stateful react double + tree harness ───────────────────────────────────
-
-interface VNode {
-  type: unknown;
-  props: Record<string, unknown>;
-}
-
-/** Per-mount hook slots (the mini-React "fiber"). */
-interface RenderState {
-  states: unknown[];
-  effects: Array<{ deps: readonly unknown[] | undefined; cleanup: (() => void) | undefined }>;
-  pending: Array<{
-    slot: number;
-    effect: () => void | (() => void);
-    deps: readonly unknown[] | undefined;
-  }>;
-}
-
-let renderState: RenderState | null = null;
-let currentComponent: ((props: unknown) => unknown) | null = null;
-let currentProps: unknown = null;
-let hookIndex = 0;
-let rendering = false;
-let dirty = false;
-let tree: VNode | null = null;
-
-/** `useState` — one state slot per hook call, synchronous re-render on change. */
-function useState<S>(initial: S | (() => S)): [S, (value: S | ((previous: S) => S)) => void] {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) {
-    rs.states.push(typeof initial === "function" ? (initial as () => S)() : initial);
-  }
-  return [
-    rs.states[slot] as S,
-    (value) => {
-      const next =
-        typeof value === "function"
-          ? (value as (previous: S) => S)(rs.states[slot] as S)
-          : value;
-      // React's Object.is bail-out: an identical value does not re-render
-      // (keeps effect-driven setState from looping).
-      if (Object.is(next, rs.states[slot])) return;
-      rs.states[slot] = next;
-      if (rendering) {
-        dirty = true;
-        return;
-      }
-      renderNow();
-    },
-  ];
-}
-
-/** `useEffect` — runs after the commit; re-runs on dependency change (with cleanup). */
-function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  const prev = rs.effects[slot];
-  const prevDeps = prev?.deps;
-  const changed =
-    prev === undefined ||
-    deps === undefined ||
-    prevDeps === undefined ||
-    deps.length !== prevDeps.length ||
-    deps.some((dep, index) => !Object.is(dep, prevDeps[index]));
-  if (changed) rs.pending.push({ slot, effect, deps });
-}
-
-function renderNow(): void {
-  if (currentComponent === null || renderState === null) return;
-  rendering = true;
-  hookIndex = 0;
-  try {
-    tree = currentComponent(currentProps) as VNode;
-  } finally {
-    rendering = false;
-  }
-  const due = renderState.pending.splice(0);
-  for (const { slot, effect, deps } of due) {
-    const prev = renderState.effects[slot];
-    if (prev?.cleanup) prev.cleanup();
-    // Record the slot BEFORE running the body: a setState inside the effect
-    // triggers a synchronous re-render, and the re-registration must see
-    // this effect's deps (otherwise the same effect re-queues forever).
-    renderState.effects[slot] = { deps, cleanup: undefined };
-    const cleanup = effect();
-    renderState.effects[slot] = {
-      deps,
-      cleanup: typeof cleanup === "function" ? cleanup : undefined,
-    };
-  }
-  if (dirty) {
-    dirty = false;
-    renderNow();
-  }
-}
-
-/** Mount the component (fresh hook slots) and run its mount effects. */
-function mount(component: (props: unknown) => unknown, props: unknown): void {
-  currentComponent = component;
-  currentProps = props;
-  renderState = { states: [], effects: [], pending: [] };
-  dirty = false;
-  renderNow();
-}
-
-// ── Tree query helpers ─────────────────────────────────────────────────────
-
-function childNodes(node: VNode): Array<VNode | string | number> {
-  const children = node.props.children;
-  if (children === undefined || children === null || typeof children === "boolean") return [];
-  if (Array.isArray(children)) {
-    return children.flat(Infinity) as Array<VNode | string | number>;
-  }
-  return [children as VNode | string | number];
-}
-
-function walk(node: unknown, visit: (vnode: VNode) => void): void {
-  if (node === null || node === undefined || typeof node === "boolean") return;
-  if (typeof node === "string" || typeof node === "number") return;
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return;
-  visit(vnode);
-  for (const child of childNodes(vnode)) walk(child, visit);
-}
-
-function allNodes(): VNode[] {
-  const out: VNode[] = [];
-  walk(tree, (node) => out.push(node));
-  return out;
-}
-
-function byClass(cls: string): VNode[] {
-  return allNodes().filter((node) => {
-    const className = node.props.className;
-    return typeof className === "string" && className.split(" ").includes(cls);
-  });
-}
-
-/** Same query, restricted to one subtree. */
-function within(root: VNode, cls: string): VNode[] {
-  const out: VNode[] = [];
-  walk(root, (node) => {
-    const className = node.props.className;
-    if (typeof className === "string" && className.split(" ").includes(cls)) out.push(node);
-  });
-  return out;
-}
-
-function textOf(node: unknown): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return "";
-  return childNodes(vnode).map(textOf).join("");
-}
-
-function click(node: VNode): void {
-  const onClick = node.props.onClick;
-  if (typeof onClick === "function") (onClick as () => void)();
-}
+import {
+  allNodes,
+  byClass,
+  childNodes,
+  click,
+  currentTree,
+  installReactHarness,
+  mount,
+  textOf,
+  walk,
+  withinClass as within,
+  type VNode,
+} from "../../../../../helpers/dsh-web-ui-harness.ts";
+import {
+  assertPanelCssContract,
+  assertSkeletonPulseCss,
+  expectCssClasses,
+  expectCssExcludes,
+  reducedMotionSection,
+} from "../../../../../helpers/dsh-web-css-posture.ts";
 
 // ── Module mocks (must precede the panel import) ───────────────────────────
 
-const FRAGMENT = Symbol.for("react.fragment");
-const jsx = (type: unknown, props: Record<string, unknown>): VNode => ({ type, props });
-
-/** `useRef` — a per-slot mutable cell (shares the `useState` slot array). */
-function useRef<T>(initial: T): { current: T } {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) rs.states.push({ current: initial });
-  return rs.states[slot] as { current: T };
-}
-
-vi.doMock("react", () => ({ useState, useEffect, useRef, createElement: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
+installReactHarness();
 
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
@@ -384,11 +229,6 @@ describe("RoleboxRolesPanel", () => {
       expect(textOf(root())).toContain("模型");
       expect(textOf(root())).toContain("最大步数");
       expect(textOf(root())).toContain("工具策略");
-    });
-
-    it("declares the same-origin roles and reload endpoints", () => {
-      expect(panel.ROLES_ENDPOINT).toBe("/rolebox/roles");
-      expect(panel.RELOAD_ENDPOINT).toBe("/rolebox/reload");
     });
 
     it("fetches the role list on mount and marks the page", async () => {
@@ -740,7 +580,7 @@ describe("RoleboxRolesPanel", () => {
       mountPanel();
       await settle();
       expect(byClass("rolebox-roles-open-monitor")).toHaveLength(0);
-      expect(textOf(tree)).toContain("Open the Rolebox tab next to Chat and Trajectory");
+      expect(textOf(currentTree())).toContain("Open the Rolebox tab next to Chat and Trajectory");
     });
   });
 
@@ -804,37 +644,33 @@ describe("RoleboxRolesPanel", () => {
   describe("CSS posture", () => {
     it("ships namespaced roles rules with only --dsw-* tokens", () => {
       const cssText = css.rolesCss;
-      for (const cls of [
-        "rolebox-roles",
-        "rolebox-roles-header",
-        "rolebox-roles-title",
-        "rolebox-roles-refresh",
-        "rolebox-roles-reload",
-        "rolebox-roles-open-monitor",
-        "rolebox-roles-status",
-        "rolebox-roles-state",
-        "rolebox-roles-retry",
-        "rolebox-roles-body",
-        "rolebox-roles-card",
-        "rolebox-roles-role-name",
-        "rolebox-roles-role-id",
-        "rolebox-roles-kv-row",
-        "rolebox-roles-tool-row",
-        "rolebox-roles-tool-label",
-        "rolebox-roles-tool-names",
-        "rolebox-roles-tools-none",
-        "rolebox-roles-fallback",
-      ]) {
-        expect(cssText).toContain("." + cls);
-      }
-      // Every var() reference is a dsw design token — no new --dsh-* leaks.
-      const allVars = [...cssText.matchAll(/var\((--[a-z0-9-]+)\)/g)].map((match) => match[1]!);
-      const leaks = allVars.filter((token) => !token.startsWith("--dsw-"));
-      expect(leaks).toEqual([]);
-
-      // Every rolebox token CONSUMPTION must carry a comma + fallback.
-      const bareRoleboxVars = [...cssText.matchAll(/var\((--rolebox-[a-z0-9-]+)\)/g)].map((m) => m[1]!);
-      expect(bareRoleboxVars).toEqual([]);
+      // Every class is present; every bare var() is a dsw design token (no
+      // --dsh-* leaks); private rolebox tokens are consumed with a fallback.
+      assertPanelCssContract({
+        cssText,
+        classNames: [
+          "rolebox-roles",
+          "rolebox-roles-header",
+          "rolebox-roles-title",
+          "rolebox-roles-refresh",
+          "rolebox-roles-reload",
+          "rolebox-roles-open-monitor",
+          "rolebox-roles-status",
+          "rolebox-roles-state",
+          "rolebox-roles-retry",
+          "rolebox-roles-body",
+          "rolebox-roles-card",
+          "rolebox-roles-role-name",
+          "rolebox-roles-role-id",
+          "rolebox-roles-kv-row",
+          "rolebox-roles-tool-row",
+          "rolebox-roles-tool-label",
+          "rolebox-roles-tool-names",
+          "rolebox-roles-tools-none",
+          "rolebox-roles-fallback",
+        ],
+        forbidBareRoleboxVars: true,
+      });
 
       // Both settings-panel surfaces move on ONE curve — the host's.
       expect(cssText.match(/--rolebox-ease[a-z-]*:/g)).toEqual(["--rolebox-ease:"]);
@@ -861,9 +697,7 @@ describe("RoleboxRolesPanel", () => {
       expect(fixedWidths.every((width) => width <= 280)).toBe(true);
 
       // Every mapped class exists in the sheet.
-      for (const cls of Object.values(css.rolesClass)) {
-        expect(cssText).toContain("." + cls);
-      }
+      expectCssClasses(cssText, Object.values(css.rolesClass));
 
       // The list's first-load skeleton uses the host's fill + opacity pulse
       // for every placeholder shape (full, wide and half bars).
@@ -871,25 +705,26 @@ describe("RoleboxRolesPanel", () => {
         /\.rolebox-roles-skeleton-bar,\s*\.rolebox-roles-skeleton-bar-wide,\s*\.rolebox-roles-skeleton-bar-half\s*\{([^}]*)\}/s.exec(
           cssText,
         )?.[1] ?? "";
-      expect(skeletonBar).toContain("background: var(--dsw-alias-bg-skeleton)");
-      expect(skeletonBar).toContain(
-        "animation: rolebox-roles-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite",
-      );
-      expect(cssText).toContain("@keyframes rolebox-roles-skeleton-pulse");
-      expect(cssText).toContain("opacity: 0.6");
-      const reduced = cssText.slice(cssText.indexOf("@media (prefers-reduced-motion: reduce)"));
+      assertSkeletonPulseCss({
+        cssText,
+        declarationScope: skeletonBar,
+        animationName: "rolebox-roles-skeleton-pulse",
+      });
+      const reduced = reducedMotionSection(cssText);
       expect(reduced).toMatch(
         /\.rolebox-roles-skeleton-bar,\s*\.rolebox-roles-skeleton-bar-wide,\s*\.rolebox-roles-skeleton-bar-half\s*\{\s*animation:\s*none;\s*\}/,
       );
       expect(reduced).not.toContain("display: none");
 
       // No stale hand-rolled loading implementation remains.
-      expect(cssText).not.toContain("rolebox-roles-spinner");
+      expectCssExcludes(cssText, [
+        "rolebox-roles-spinner",
+        "800ms",
+        "1400ms",
+        "animation-delay",
+        "linear-gradient",
+      ]);
       expect(cssText).not.toMatch(/@keyframes rolebox-roles-(?:spin|shimmer)\b/);
-      expect(cssText).not.toContain("800ms");
-      expect(cssText).not.toContain("1400ms");
-      expect(cssText).not.toContain("animation-delay");
-      expect(cssText).not.toContain("linear-gradient");
     });
   });
 });

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { createSubLogger, formatError } from "../../../../logger.ts";
 import { pageToolCatalog, uniqueToolCatalog } from "../../../worker-tools/catalog.ts";
 import type { DshWorkerAgent, DshWorkerToolSchema } from "../execution/graph-worker.ts";
 import { inspectDshToolBackend, readDshEffectiveToolCatalog, type DshHostToolSelections, type DshWorkerExecutorFactory,
@@ -6,6 +7,12 @@ import { inspectDshToolBackend, readDshEffectiveToolCatalog, type DshHostToolSel
 import { usesDshRoleToolDiscovery } from "../preset-discovery.ts";
 import { readDshSessionEvents } from "../session/session-events.ts";
 import type { DshToolDefinition } from "./tool-factory.ts";
+
+const log = createSubLogger("dsh-role-tool-discovery");
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 interface DshRoleToolDiscoveryOptions {
   tools: DshHostToolSelections & {
@@ -38,6 +45,10 @@ interface PrimarySurface {
 const workerOnly = new Set(["graph_submit_outcome", "graph_worker_tools", "graph_worker_code"]);
 // The Agent survives a plugin reload, including one that reloads this module.
 const retiredSurface = Symbol.for("rolebox.dsh.workbench.discovery.retired");
+// Execute-time validation. The host's enforced raw JSON Schema subset has no
+// bounds keywords (minimum/maxLength/minItems are rejected), so the model-
+// facing schema below mirrors only the types/enums while these limits stay
+// enforced inside execute().
 const directoryArgs = z.object({
   action: z.enum(["list", "search", "describe"]),
   query: z.string().max(4096).optional(),
@@ -249,17 +260,46 @@ export function installDshRoleToolDiscovery(options: DshRoleToolDiscoveryOptions
     const dispose = options.subscribe(event, listener, listenerOptions);
     if (dispose) subscriptions.push(dispose);
   }
+  /** Run prepare from host event callbacks without throwing into host dispatch. */
+  function prepareSafely(agent: DshWorkerAgent | undefined): void {
+    if (!agent) return;
+    try {
+      prepare(agent);
+    } catch (err) {
+      log.warn("Role tool discovery preparation failed", { error: formatError(err) });
+    }
+  }
   // A blank DSH session can still rebind to a different preset, including a
   // different executor. At turn/start its preset is locked and tool admission
   // has not yet captured the first model step.
   on("session/event", (session, event) => {
-    if ((event as { type: string }).type === "turn/start") prepare(options.agentOf((session as { id: string }).id));
+    if (!isRecord(event) || event.type !== "turn/start") return;
+    if (!isRecord(session) || typeof session.id !== "string") return;
+    try {
+      prepareSafely(options.agentOf(session.id));
+    } catch (err) {
+      log.warn("Role tool discovery session/event handler failed", { error: formatError(err) });
+    }
   });
   on("agent/created", payload => {
-    const { agent, source } = payload as { agent: DshWorkerAgent; source?: string };
-    if (source === "resume" && readDshSessionEvents(agent.session).some(event => event.type === "turn/start")) prepare(agent);
+    if (!isRecord(payload) || payload.source !== "resume" || !isRecord(payload.agent)) return;
+    const agent = payload.agent as unknown as DshWorkerAgent;
+    try {
+      if (readDshSessionEvents(agent.session).some(event => event.type === "turn/start")) {
+        prepareSafely(agent);
+      }
+    } catch (err) {
+      log.warn("Role tool discovery agent/created handler failed", { error: formatError(err) });
+    }
   });
-  on("agent/disposed", payload => release((payload as { agent: DshWorkerAgent }).agent));
+  on("agent/disposed", payload => {
+    if (!isRecord(payload) || !isRecord(payload.agent)) return;
+    try {
+      release(payload.agent as unknown as DshWorkerAgent);
+    } catch (err) {
+      log.warn("Role tool discovery agent/disposed handler failed", { error: formatError(err) });
+    }
+  });
 
   // Auto-disclose authorized tools called before describe() so the model receives
   // their schema immediately and can retry on the next step without an extra

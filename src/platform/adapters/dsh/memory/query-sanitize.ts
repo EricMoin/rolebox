@@ -1,7 +1,7 @@
 /** Shared bounds and sanitizer for LLM-offered recall queries. */
 
-export const DEFAULT_MAX_QUERY_CHARS = 80;
-export const DEFAULT_MAX_OFFERED_QUERIES = 5;
+const DEFAULT_MAX_QUERY_CHARS = 80;
+const DEFAULT_MAX_OFFERED_QUERIES = 5;
 
 /**
  * Trim, whitespace-collapse and bound offered queries, dropping empties and
@@ -13,6 +13,7 @@ export function sanitizeRecallQueries(
 ): string[] {
   const maxQueries = options.maxQueries ?? DEFAULT_MAX_OFFERED_QUERIES;
   const maxChars = options.maxChars ?? DEFAULT_MAX_QUERY_CHARS;
+  if (maxQueries <= 0) return [];
   const seen = new Set<string>();
   const kept: string[] = [];
   for (const query of queries) {

@@ -253,22 +253,34 @@ function renderBlock(input: {
   const intro = hint ? `${INTRO} ${hint}` : INTRO;
   const footer = ["", CITATION];
   const parts: string[] = [HEADING, "", intro, ""];
-  const limit = Math.max(0, input.maxChars - footer.join("\n").length - 1);
-  let used = parts.join("\n").length;
+  const limit = Math.max(0, input.maxChars - codePointLength(footer.join("\n")) - 1);
+  let used = codePointLength(parts.join("\n"));
   for (const entry of input.entries) {
     const headline = `- **${entry.title}** (\`${entry.id}\`, ${entry.scope}, ${entry.relevance})`;
     // newline + headline + newline + two-space indent + one reserved character
-    const fixed = 1 + headline.length + 1 + 2 + 1;
+    const fixed = 1 + codePointLength(headline) + 1 + 2 + 1;
     const available = limit - used - fixed;
     if (available < MIN_EXCERPT) break;
     const excerpt = excerptOf(entry.content, available);
     parts.push(headline, `  ${excerpt}`);
-    used += fixed - 1 + excerpt.length;
+    used += fixed - 1 + codePointLength(excerpt);
   }
   parts.push(...footer);
   const block = parts.join("\n");
-  if (block.length <= input.maxChars) return block;
-  return `${block.slice(0, Math.max(0, input.maxChars - 1)).trimEnd()}…`;
+  if (codePointLength(block) <= input.maxChars) return block;
+  return `${sliceCodePoints(block, Math.max(0, input.maxChars - 1)).trimEnd()}…`;
+}
+
+/** Count Unicode code points (the budget unit, not UTF-16 code units). */
+function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
+
+/** Slice by Unicode code points so a budget cut never leaves a lone surrogate. */
+function sliceCodePoints(text: string, limit: number): string {
+  if (limit <= 0) return "";
+  const points = Array.from(text);
+  return points.length <= limit ? text : points.slice(0, limit).join("");
 }
 
 /** The sentence naming the real read/search tools, or `''` without either. */
@@ -283,10 +295,9 @@ function toolHint(readTool: string | undefined, recallTool: string | undefined):
 /** Collapse whitespace and truncate one content excerpt by code point. */
 function excerptOf(content: string, limit: number): string {
   const collapsed = content.replace(/\s+/g, " ").trim();
-  const points = Array.from(collapsed);
-  if (points.length <= limit) return collapsed;
+  if (codePointLength(collapsed) <= limit) return collapsed;
   const cut = Math.max(1, limit - 1);
-  return `${points.slice(0, cut).join("").trimEnd()}…`;
+  return `${sliceCodePoints(collapsed, cut).trimEnd()}…`;
 }
 
 // ── Retrieval ───────────────────────────────────────────────────────────────

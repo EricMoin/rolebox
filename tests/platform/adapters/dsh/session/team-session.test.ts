@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import SessionStore, { SessionId } from "@deepseek-ai/dsh-session";
 import { MessageId } from "@deepseek-ai/dsh-llm";
-import { DshTeamSessionAdapter, type DshTeamAgent, type DshTeamAgentOptions, type DshTeamAgents } from "../../../../../src/platform/adapters/dsh/session/team-session.ts";
+import { DshTeamSessionAdapter, type DshTeamAgent, type DshTeamAgentHandle, type DshTeamAgentOptions, type DshTeamAgents } from "../../../../../src/platform/adapters/dsh/session/team-session.ts";
 import type { DshSessionEventLike, DshSessionLike, DshSessionStoreLike } from "../../../../../src/platform/adapters/dsh/session/session.ts";
 import { DshTeamSessionLease } from "../../../../../src/platform/adapters/dsh/session/team-session-lease.ts";
 import { TeamRuntime } from "../../../../../src/team/runtime.ts";
@@ -17,8 +17,8 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) awai
 type PendingPrompt = Omit<Parameters<DshTeamAgent["followup"]>[0], "source"> & { source: { kind: string; form?: string; summary?: string } };
 type RequestHook = Parameters<NonNullable<NonNullable<DshTeamAgent["ctx"]>["on"]>>[1];
 
-function fixture() {
-  const directory = mkdtempSync(join(tmpdir(), "rolebox-dsh-team-"));
+function fixture(existingDirectory?: string) {
+  const directory = existingDirectory ?? mkdtempSync(join(tmpdir(), "rolebox-dsh-team-"));
   cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
   const stored = new Map<string, DshSessionEventLike[]>();
   const sessions = new Map<string, DshSessionLike>();
@@ -125,8 +125,10 @@ function fixture() {
       return true;
     },
   };
+  const unbound: string[] = [];
   const options = { directory, sessions: store, agents: registry,
     bindRole(id: string, role: string) { roles.set(id, role); },
+    unbindRole(id: string) { roles.delete(id); unbound.push(id); },
     roleOf(id: string) { return roles.get(id); },
     resolveRole(role: string) { return role === "designer" ? { agentOptions: designerOptions } : undefined; },
     async readExecutionEvents(id: string) { return stored.get(id); },
@@ -164,7 +166,7 @@ function fixture() {
     const seed = async () => ({ ...selected });
     return requestHooks.get(id)!.reduceRight<() => Promise<DshTeamAgentOptions>>((next, listener) => () => listener({}, next), seed)();
   }
-  return { directory, sessions, store, agents, registry, roles, pending, created, resumed, cleared, stored, makeAdapter, complete, requestOptions,
+  return { directory, sessions, store, agents, registry, roles, unbound, pending, created, resumed, cleared, stored, makeAdapter, complete, requestOptions,
     attachCalls, composeCalls, mounted, contexts,
     hookDisposals: () => hookDisposals,
     flushCalls: () => flushCalls,
@@ -283,6 +285,101 @@ describe("DSH team execution sessions", () => {
     await expect(adapter.create({ directory: f.directory, agent: "designer" })).rejects.toThrow("Agent preset mount failed");
     expect(f.sessions.size).toBe(0);
     expect(f.stored.size).toBe(0);
+  });
+
+  it("removes a failed peer's descriptor and role binding and allows a clean retry", async () => {
+    const f = fixture();
+    f.setMount(false);
+    const adapter = f.makeAdapter(true, true);
+
+    await expect(adapter.create({ directory: f.directory, agent: "designer" })).rejects.toThrow("Agent preset mount failed");
+    const failedId = f.created[0].sessionId;
+    expect(existsSync(join(f.directory, ".rolebox", "team-sessions", `${failedId}.json`))).toBe(false);
+    expect(f.roles.has(failedId)).toBe(false);
+    expect(f.unbound).toContain(failedId);
+    expect(f.sessions.has(failedId)).toBe(false);
+
+    f.setMount(true);
+    const session = await adapter.create({ directory: f.directory, agent: "designer" });
+    expect(session).not.toBeNull();
+    expect(f.roles.get(session!.id)).toBe("designer");
+  });
+
+  it("rolls back a role binding through the disposer returned by bindRole", async () => {
+    const f = fixture();
+    const roles = new Map<string, string>();
+    let rollbackCalls = 0;
+    let capturedId = "";
+    const agents: DshTeamAgents = {
+      get: () => undefined,
+      async create(input) {
+        capturedId = input.sessionId;
+        await input.setup({}, {
+          id: input.sessionId,
+          session: { id: input.sessionId, events: [], header: { cwd: f.directory } },
+        } as unknown as DshTeamAgent);
+        throw new Error("Host create failed after setup");
+      },
+      async resume() { throw new Error("unused"); },
+    };
+    const adapter = new DshTeamSessionAdapter({
+      directory: f.directory, sessions: f.store, agents,
+      bindRole(id, role) {
+        roles.set(id, role);
+        return () => { roles.delete(id); rollbackCalls++; };
+      },
+      resolveRole(role) { return role === "designer" ? { agentOptions: { provider: "p", model: "m" } } : undefined; },
+      readExecutionEvents: async () => undefined,
+    });
+    cleanups.push(() => adapter.dispose());
+
+    await expect(adapter.create({ directory: f.directory, agent: "designer" }))
+      .rejects.toThrow("Host create failed after setup");
+    expect(roles.size).toBe(0);
+    expect(rollbackCalls).toBe(1);
+    expect(capturedId).toMatch(/^rolebox-team-/);
+    expect(existsSync(join(f.directory, ".rolebox", "team-sessions", `${capturedId}.json`))).toBe(false);
+  });
+
+  it("rejects a hanging host create after the setup timeout and disposes a late handle", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      let capturedSignal: AbortSignal | undefined;
+      let capturedId = "";
+      let resolveLate!: (handle: DshTeamAgentHandle) => void;
+      const agents: DshTeamAgents = {
+        get: () => undefined,
+        create(input) {
+          capturedId = input.sessionId;
+          capturedSignal = input.signal;
+          return new Promise<DshTeamAgentHandle>(resolve => { resolveLate = resolve; });
+        },
+        async resume() { throw new Error("unused"); },
+      };
+      const adapter = new DshTeamSessionAdapter({
+        directory: f.directory, sessions: f.store, agents,
+        bindRole(id, role) { f.roles.set(id, role); },
+        roleOf(id) { return f.roles.get(id); },
+        resolveRole(role) { return role === "designer" ? { agentOptions: { provider: "p", model: "m" } } : undefined; },
+        readExecutionEvents: async () => undefined,
+      });
+      cleanups.push(() => adapter.dispose());
+
+      const creation = adapter.create({ directory: f.directory, agent: "designer" });
+      const rejected = expect(creation).rejects.toThrow("timed out");
+      await vi.advanceTimersByTimeAsync(25_000);
+      await rejected;
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(existsSync(join(f.directory, ".rolebox", "team-sessions", `${capturedId}.json`))).toBe(false);
+
+      let lateDisposals = 0;
+      resolveLate({ agent: {} as DshTeamAgent, dispose: async () => { lateDisposals++; } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lateDisposals).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("queues separate waking turns and preserves only actually claimed delivery markers", async () => {
@@ -529,6 +626,32 @@ describe("DSH team execution sessions", () => {
     f.sessions.get(id)!.append("working-directory/change", { cwd: join(f.directory, "another-project") });
     expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team workspace-change]" }] })).toBeNull();
     expect(f.pending.get(id)).toEqual([]);
+  });
+
+  it("keeps the workspace when a malformed trailing directory change falls back to the header cwd", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    f.sessions.get(id)!.append("working-directory/change", { cwd: "" });
+    expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team malformed-change]" }] })).not.toBeNull();
+  });
+
+  it("rejects a peer with no working directory instead of resolving it to process.cwd()", async () => {
+    const temp = mkdtempSync(join(tmpdir(), "rolebox-dsh-team-cwd-"));
+    cleanups.push(() => rmSync(temp, { recursive: true, force: true }));
+    const previousCwd = process.cwd();
+    try {
+      process.chdir(temp);
+      const cwd = process.cwd();
+      const f = fixture(cwd);
+      const adapter = f.makeAdapter();
+      const id = (await adapter.create({ directory: cwd, agent: "designer" }))!.id;
+      const session = f.sessions.get(id) as unknown as { header?: { cwd?: string } };
+      session.header = {};
+      expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team missing-workspace]" }] })).toBeNull();
+      expect(f.pending.get(id)).toEqual([]);
+    } finally {
+      process.chdir(previousCwd);
+    }
   });
 
   it("refuses a resident peer after a user role change without replacing the user's selection", async () => {
@@ -795,6 +918,27 @@ describe("DSH team execution sessions", () => {
     expect(messages.find(message => message.info.id === "actual-prompt")?.parts[0]).toMatchObject({ text: "[rolebox-team actual-delivery]" });
     expect(messages.find(message => message.info.id === "actual-answer")?.parts[0]).toMatchObject({ text: "Actual output" });
     expect(messages.at(-1)?.info).toMatchObject({ role: "idle", finish: "failed", error: { message: "model failed" } });
+  });
+
+  it("completes request-hook and lease cleanup when a handle disposal fails", async () => {
+    const f = fixture(); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: f.directory, agent: "designer" }))!.id;
+    f.setRoleOptions({ provider: "example-provider", model: "updated-model" });
+    await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team run]" }] });
+    expect(f.requestHookCount(id)).toBe(1);
+    const probe = new DshTeamSessionLease(f.directory);
+    cleanups.push(() => probe.dispose());
+
+    f.setDisposal(false);
+    try {
+      await expect(adapter.dispose()).rejects.toThrow("did not finish disposal");
+      expect(f.hookDisposals()).toBe(1);
+      expect(f.requestHookCount(id)).toBe(0);
+      expect(probe.acquire(id)).toBe(true);
+      probe.release(id);
+    } finally {
+      f.setDisposal(true);
+    }
   });
 
   it("disposes the resident agent/request hook on adapter dispose (M-6)", async () => {

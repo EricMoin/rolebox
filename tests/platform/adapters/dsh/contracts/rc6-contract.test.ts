@@ -389,29 +389,7 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
     expect("ignorable" in event).toBe(false);
   });
 
-  it("(i) validateStoredEvents refuses rolebox/active-role without ignorable", () => {
-    // `validateStoredEvents` is the `0.1.5-rc.1` public fail-closed vocabulary
-    // gate (`dsh-session-persistence/lib/types/storage-contract.d.ts`) — the
-    // same real predicate the retired `assertEventsSupported` method wrapped.
-    // Unknown type + no `ignorable` -> refuse.
-    expect(() =>
-      validateStoredEvents(storedHeader(), [storedActiveRoleEvent()] as never),
-    ).toThrow(SessionFormatUnsupportedError);
-
-    // Positive control: the SAME unknown type WITH the marker is retained, so
-    // the refusal is specifically the missing `ignorable`, not the type alone.
-    expect(() =>
-      validateStoredEvents(storedHeader(), [storedActiveRoleEvent(true)] as never),
-    ).not.toThrow();
-  });
-
-  it("(j) validateStoredEvents refuses rolebox's stored log, ignorable:true is retained", () => {
-    // `0.1.5-rc.1` removed the backend-mounted `coordinator.load()` public path
-    // in favour of the per-session `SessionPersistence` Service (abstract;
-    // instantiated only by a concrete backend package) plus the exported
-    // `validateStoredEvents` gate. This probe asserts that same contract on the
-    // real gate: rolebox's stored log is refused, and the SAME log with
-    // `ignorable: true` is retained.
+  it("(i) validateStoredEvents refuses rolebox/active-role without ignorable and retains ignorable:true", () => {
     let reloadError: unknown;
     try {
       validateStoredEvents(storedHeader(), [storedActiveRoleEvent()] as never);
@@ -419,18 +397,14 @@ describe("rc.6 contract: real @deepseek-ai/dsh-session dist", () => {
       reloadError = error;
     }
     expect(reloadError).toBeInstanceOf(SessionFormatUnsupportedError);
-    expect((reloadError as SessionFormatUnsupportedError).message).toContain(
-      "not marked ignorable",
-    );
+    expect((reloadError as SessionFormatUnsupportedError).message).toContain("not marked ignorable");
 
     // Positive control through the same gate: the marker makes the stored log
-    // loadable.
+    // loadable, so the refusal is specifically the missing `ignorable`.
     const retained = validateStoredEvents(storedHeader(), [
       storedActiveRoleEvent(true),
     ] as never);
-    expect((retained[0] as unknown as { type: string }).type).toBe(
-      "rolebox/active-role",
-    );
+    expect((retained[0] as unknown as { type: string }).type).toBe("rolebox/active-role");
   });
 
   it("(k) regression: real sidecar activation logs zero custom events and reloads", async () => {

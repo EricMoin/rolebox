@@ -33,7 +33,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { load } from "js-yaml";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
-import { removeTempTree } from "../../graph/helpers/temp-dirs.ts";
+import { removeTempTree } from "../../helpers/temp-dirs.ts";
+import { forbiddenImports, hasImport, readSource } from "../../helpers/ast-inspect.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -527,6 +528,26 @@ async function invoke(
   return { status: res.statusCode, headers: res.headers, text: res.body };
 }
 
+/** Minimal host-web-server registrar double recording route prefixes. */
+function createRouteRegistrar(options: { rejectDuplicates?: boolean } = {}) {
+  const registered: DshWebRouteLike[] = [];
+  const seenPaths = new Set<string>();
+  const fakeWebServer: DshWebServerRouteRegistrar = {
+    register(route: DshWebRouteLike): () => void {
+      if (options.rejectDuplicates && seenPaths.has(route.path)) {
+        throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`);
+      }
+      seenPaths.add(route.path);
+      registered.push(route);
+      return () => {
+        const i = registered.indexOf(route);
+        if (i >= 0) registered.splice(i, 1);
+      };
+    },
+  };
+  return { registered, seenPaths, fakeWebServer };
+}
+
 // ── Fixtures ───────────────────────────────────────────────────────────────
 
 let tmpDir: string;
@@ -594,6 +615,8 @@ function roleIds(res: { text: string }): string[] {
  * (Windows: `EBUSY: resource busy or locked, rm …`).
  */
 const pendingDisposers = new Set<DshPluginDisposer>();
+/** Root-logger transport disposers attached by individual cases. */
+const logCleanups: Array<() => void> = [];
 
 /**
  * `apply()` with an UNCONDITIONALLY RELEASABLE disposer: a second call is a
@@ -608,10 +631,10 @@ async function applyTracked(
   const released = { value: false };
   const boot = await apply(ctx, config);
   const tracked = Object.assign(
-    (): void => {
+    (): void | Promise<void> => {
       if (released.value) return;
       released.value = true;
-      boot();
+      return boot();
     },
     {
       stats: boot.stats,
@@ -696,29 +719,573 @@ async function drivePreStep(
   }
 }
 
+/** Boot the plugin with a live parent and declare the entry graph for delivery tests. */
+async function bootDeclaredGraphEntry() {
+  writeRoleYaml("tester", SIMPLE_ROLE);
+  const INVOKING_SESSION = "plugin-invoking-session";
+  const graphNotices: unknown[] = [];
+  const parent = { id: "live-parent", inject: () => undefined, steer: (message: unknown) => { graphNotices.push(message); } };
+  const requested: string[] = [];
+  const agents = {
+    get(id: string) {
+      requested.push(id);
+      return parent;
+    },
+  };
+  const { ctx, tools, started } = createFakeCtx({ agents });
+  const cwd = process.cwd();
+  process.chdir(tmpDir);
+  const workspace = join(tmpDir, "session-workspace");
+  mkdirSync(workspace);
+  const priorApprovalPolicy = process.env.ROLEBOX_GRAPH_APPROVAL_POLICY;
+  process.env.ROLEBOX_GRAPH_APPROVAL_POLICY = JSON.stringify({
+    id: "plugin-review", revision: "1", rules: [{
+      graphId: "parent-graph", nodeId: "N1", approverSessions: ["reviewer-session", INVOKING_SESSION],
+    }],
+  });
+  let disposer: DshPluginDisposer | undefined;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await disposer?.();
+    } finally {
+      if (priorApprovalPolicy === undefined) delete process.env.ROLEBOX_GRAPH_APPROVAL_POLICY;
+      else process.env.ROLEBOX_GRAPH_APPROVAL_POLICY = priorApprovalPolicy;
+      process.chdir(cwd);
+    }
+  };
+  try {
+    disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+    const byName = new Map(tools.registeredTools.map((t) => [t.name, t]));
+    const exec = {
+      signal: new AbortController().signal,
+      callId: "plugin-call-1",
+      deferContext: () => {},
+      concludeTurn: () => {},
+      agent: {
+        id: INVOKING_SESSION,
+        session: { id: INVOKING_SESSION, header: { cwd: workspace } },
+      },
+    };
+    const declared = (await byName.get("graph_declare")!.execute(
+      {
+        declaration: {
+          version: 3,
+          name: "parent-graph",
+          nodes: [
+            { id: "N1", agent: "tester", prompt: "p", outcomes: [{ id: "done" }] },
+          ],
+          edges: [],
+        },
+      },
+      exec,
+    )) as { graph_id: string };
+    await vi.waitFor(() => expect(started.length).toBeGreaterThanOrEqual(1));
+    return {
+      INVOKING_SESSION,
+      graphNotices,
+      parent,
+      requested,
+      byName,
+      exec,
+      declared,
+      started,
+      tools,
+      ctx,
+      workspace,
+      dispose,
+    };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/** Boot a coordinator/planner graph worker and capture its scoped prompt/resource surface. */
+async function bootCoordinatorScopedWorker() {
+  writeRoleYaml("coordinator", [
+    "name: Coordinator", "description: Coordinates", "prompt: Coordinator-only prompt",
+    "model: parent-provider/model-name", "functions: [triage]", "disable_functions: [plan, execute, loop]",
+  ].join("\n"));
+  writeRoleYaml("coordinator/subagents/planner", [
+    "name: Planner", "description: Plans", "prompt: Planner-only prompt with literal {{model}}",
+    "model: worker-provider/model-name", "functions: [plan, unused]", "auto_activate: [plan]",
+    "disable_functions: [execute, loop]", "skills: [research]", "tools:", "  graph_declare: false",
+  ].join("\n"));
+  writeRoleSkill("coordinator/subagents/planner", "research");
+  const roleFiles: Record<string, string> = {
+    "coordinator/functions/triage.md": "---\nname: triage\ndescription: Route work\n---\nParent routing function",
+    "coordinator/subagents/planner/functions/plan.md": "---\nname: plan\ndescription: Plan work\n---\nChild planning function",
+    "coordinator/subagents/planner/functions/unused.md": "---\nname: unused\ndescription: Other work\n---\nInactive worker instructions",
+    "coordinator/references/schema.md": "The planning schema",
+  };
+  for (const [file, content] of Object.entries(roleFiles)) {
+    const path = join(tmpDir, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  const cwd = process.cwd();
+  process.chdir(tmpDir);
+  let disposer: DshPluginDisposer | undefined;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await disposer?.();
+    } finally {
+      process.chdir(cwd);
+    }
+  };
+  try {
+    new ActiveRoleStore(process.cwd()).saveSync(new Map(["parent"].map(sessionId =>
+      [sessionId, { sessionId, roleId: "coordinator", updatedAt: Date.now() }])));
+    const parent = { id: "parent", inject: () => undefined };
+    const liveAgents = new Map<string, { id: string; session?: { id: string; events: never[] } }>([["parent", parent]]);
+    const fixture = createFakeCtx({ agents: { get: id => liveAgents.get(id) }, systemPrompt: true });
+    const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
+    const requests: DshSubagentStartRequest[] = [];
+    const workerSections: DshSystemPromptSection[] = [];
+    const workerContexts: string[] = [];
+    // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`), standing in
+    // for the service's LOCAL path exactly as in the declared-tools test above:
+    // the child creation registers its scoped role before its first model request.
+    runtime.startActivation = async (spec) => {
+      requests.push({ ...spec.request, label: spec.label, signal: spec.signal });
+      const worker = { id: "worker", session: { id: "worker", events: [] }, ctx: {
+        systemPrompt: { section: (section: DshSystemPromptSection) => {
+          workerSections.push(section);
+          return () => { workerSections.splice(workerSections.indexOf(section), 1); };
+        } }, tools: {
+        presentAs: () => () => {}, register: (_definition: DshToolDefinition) => () => {},
+      } } };
+      liveAgents.set("worker", worker);
+      fixture.ctx.emit("agent/created", { agent: worker });
+      expect(fixture.sections.map(section => section.text({ agent: { id: "worker" } }))).toEqual([""]);
+      workerContexts.push(...fixture.contexts.map(context => context.text({ agent: { id: "worker" } })));
+      return { childId: "worker", result: Promise.resolve({ stopReason: "completed", output: [] }), dispose: async () => {} };
+    };
+    disposer = await applyTracked(fixture.ctx, {
+      roleboxDir: tmpDir,
+      computerUse: false,
+      // This case isolates the computer family; pin the browse family off so
+      // a machine WITH the optional Playwright driver and one without boot the
+      // same surface.
+      browseUse: false,
+    } as DshPluginConfig);
+    const declare = fixture.tools.registeredTools.find(tool => tool.name === "graph_declare")!;
+    await declare.execute({ declaration: {
+      version: 3, name: "worker-prompt", nodes: [{ id: "plan", agent: "coordinator--planner",
+        prompt: "Produce a strategy.", outcomes: [{ id: "strategy" }] }], edges: [],
+    } }, { signal: new AbortController().signal, callId: "declare-worker-prompt", deferContext: () => {}, concludeTurn: () => {},
+      agent: { id: "parent", session: { id: "parent", header: { cwd: tmpDir } } } });
+    return { fixture, parent, liveAgents, requests, workerSections, workerContexts, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/** Boot unfiltered and filtered graph boots while capturing the boot log. */
+async function bootFilteredToolsLog() {
+  writeRoleYaml("tester", SIMPLE_ROLE);
+  const logLines: string[] = [];
+  logCleanups.push(getRootLogger().attachTransport((entry) => {
+    try {
+      logLines.push(JSON.stringify(entry));
+    } catch {
+      // A log object this test cannot serialize is not the boot report.
+    }
+  }));
+
+  // Baseline boot — no filter: the whole compiled face, both paths.
+  const unfiltered = createFakeCtx();
+  const unfilteredDisposer = await applyTracked(unfiltered.ctx, {
+    roleboxDir: tmpDir,
+  } as DshPluginConfig);
+  const allKeys = unfiltered.tools.registeredTools.map((t) => t.name);
+
+  try {
+    // Filtered boot — the documented wildcard + exclusion shape, with one
+    // exclusion per registration path: `!asset` subtracts the role-snapshot
+    // generation's `asset_*` keys, `!web` the main loop's `web_*` keys. Both
+    // paths must therefore report, and neither may report the other's silence.
+    const filtered = createFakeCtx();
+    const filteredDisposer = await applyTracked(filtered.ctx, {
+      roleboxDir: tmpDir,
+      enabledNamespaces: ["*", "!asset", "!web"],
+    } as DshPluginConfig);
+    const keptKeys = filtered.tools.registeredTools.map((t) => t.name);
+    const boots = logLines
+      .filter((line) => line.includes("Plugin initialized"))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      try {
+        await filteredDisposer();
+      } finally {
+        await unfilteredDisposer();
+      }
+    };
+    return { boots, allKeys, keptKeys, dispose };
+  } catch (error) {
+    await unfilteredDisposer();
+    throw error;
+  }
+}
+
+/** Boot the plugin with a recording web-server registrar. */
+async function bootRouteRegistration(options: { rejectDuplicates?: boolean } = {}) {
+  writeRoleYaml("tester", SIMPLE_ROLE);
+  const registrar = createRouteRegistrar({ rejectDuplicates: options.rejectDuplicates });
+  const fixture = createFakeCtx({ webServer: registrar.fakeWebServer });
+  const disposer = await applyTracked(fixture.ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+  return { ...registrar, ...fixture, disposer };
+}
+
+/** Boot the reload/system-prompt fixture rooted at a temp cwd. */
+async function bootTempCwdWebFixture(options: {
+  webServer: DshWebServerRouteRegistrar;
+  systemPrompt?: boolean;
+  skills?: boolean;
+  config?: Partial<DshPluginConfig>;
+}) {
+  writeRoleYaml("tester", SIMPLE_ROLE);
+  const cwd = process.cwd();
+  process.chdir(tmpDir);
+  let disposer: DshPluginDisposer | undefined;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await disposer?.();
+    } finally {
+      process.chdir(cwd);
+    }
+  };
+  try {
+    const fixture = createFakeCtx({
+      webServer: options.webServer,
+      systemPrompt: options.systemPrompt === true,
+      skills: options.skills === true,
+    });
+    disposer = await applyTracked(fixture.ctx, {
+      roleboxDir: tmpDir,
+      ...options.config,
+    } as DshPluginConfig);
+    return { ...fixture, disposer, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/** Seed the workspace active-role sidecar and boot with web + systemPrompt seams. */
+async function bootActiveRoleSidecarFixture() {
+  writeRoleYaml("tester", SIMPLE_ROLE);
+  const { registered, fakeWebServer } = createRouteRegistrar();
+  const cwd = process.cwd();
+  process.chdir(tmpDir);
+  let disposer: DshPluginDisposer | undefined;
+  let disposed = false;
+  const sidecar = join(
+    process.cwd(),
+    ".rolebox",
+    "state",
+    `activerole-${shortHash(process.cwd())}.json`,
+  );
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await disposer?.();
+    } finally {
+      process.chdir(cwd);
+    }
+  };
+  try {
+    // Pre-seed the workspace sidecar (the ActiveRoleStore envelope) for a
+    // session, then boot: the plugin's store MUST hydrate the shared holder
+    // from THIS file. If it were rooted at dirs.configDir (the dsh home) the
+    // seed would be invisible and no role would be active.
+    mkdirSync(dirname(sidecar), { recursive: true });
+    writeFileSync(
+      sidecar,
+      JSON.stringify({
+        version: 1,
+        sessions: [{ sessionId: "s1", roleId: "tester", updatedAt: Date.now() }],
+      }),
+      "utf-8",
+    );
+    const fixture = createFakeCtx({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+    });
+    disposer = await applyTracked(fixture.ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+    return { ...fixture, registeredRoutes: registered, sidecar, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/** Boot the child-identity fixture with a web route and systemPrompt seams. */
+async function bootChildIdentityFixture(preset: string) {
+  writeRoleYaml("tester", SIMPLE_ROLE + "\ntool_preload: [read]\ntools: { write: false }");
+  const registrar = createRouteRegistrar();
+  const routes = registrar.registered;
+  const agents = new Map<string, FakeAgentLike>();
+  const fixture = createFakeCtx({
+    systemPrompt: true,
+    agents: { get: id => agents.get(id) },
+    webServer: registrar.fakeWebServer,
+  });
+  const { ctx, workerGuards, sections, contexts } = fixture;
+  const get = ctx.get.bind(ctx);
+  class NativeToolExecutor {
+    describe(schemas: DshToolDefinition[]) { return { schemas }; }
+    async execute() { return undefined; }
+  }
+  class LocalProvider implements DshSubagentProvider {
+    capabilities = { depthLimit: true, outputSchema: true, agentOptions: true, agentPreset: true };
+    constructor(readonly name: string, readonly inheritsParentContext: boolean) {}
+    async prepareContinuable() { return {}; }
+  }
+  class Spawn extends LocalProvider {}
+  class Fork extends LocalProvider {}
+  const loader = { import: async (name: string) => {
+    if (name === "@deepseek-ai/dsh-subagent-fork-in-process" || name === "@deepseek-ai/dsh-subagent-spawn-in-process") {
+      const fork = name.endsWith("-fork-in-process");
+      return { apply(owner: Pick<typeof ctx, "subagents">, config: { providerName: string }) {
+        owner.subagents.registerProvider(fork ? new Fork(config.providerName, true) : new Spawn(config.providerName, false));
+      } };
+    }
+    return { NativeToolExecutor, ToolExecutionPipeline: class {}, scopeParentOf: () => undefined };
+  } };
+  ctx.get = name => name === "loader" ? loader : get(name);
+  ctx.inject = (_, load) => load(ctx);
+  ctx.tools.setExecutor = () => () => {};
+  const read: DshToolDefinition = { name: "read", description: "Read", parameters: {},
+    output: { schema: {}, render: () => [] }, execute: async () => "read" };
+  const inheritedExecutor = new NativeToolExecutor();
+  const catalogs = new Map<object, DshToolDefinition[]>();
+  Object.assign(ctx.tools, { selectExecutor: () => inheritedExecutor, definitions: (agent: object) => catalogs.get(agent) ?? [read] });
+  ctx.tools.schemas = () => [read];
+  function child(id: string, ownProvider?: string, names: string[] = ["read"]) {
+    let executor: DshWorkerToolExecutor | undefined;
+    const scoped: DshToolDefinition[] = [];
+    const available = names.map(name => ({ ...read, name }));
+    const agent = { id, session: { id, header: { cwd: tmpDir }, inheritedEventCount: 1, events: ["reviewer", ...(ownProvider ? [ownProvider] : [])]
+      .map(provider => ({ type: "subagent/descriptor", data: { provider } })) }, ctx: {
+      get: () => ({ composedPreset: () => preset }),
+      tools: {
+        setExecutor(value: DshWorkerToolExecutor) { executor = value; return () => {}; },
+        register(tool: DshToolDefinition) { scoped.push(tool); return () => {}; },
+      },
+    } };
+    catalogs.set(agent, available);
+    agents.set(id, agent);
+    ctx.emit("session/event", agent.session, { type: "turn/start" });
+    return {
+      scoped, agent,
+      visible: () => (executor?.describe([...available, ...scoped]).schemas ?? available).map(tool => tool.name),
+      denies: (name: string) => workerGuards.some(guard => !!guard({ name, agent })),
+    };
+  }
+  const cwd = process.cwd();
+  let installed: DshPluginDisposer | undefined;
+  vi.stubEnv("DSH_HOME", tmpDataDir);
+  process.chdir(tmpDir);
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await installed?.();
+    } finally {
+      process.chdir(cwd);
+      vi.unstubAllEnvs();
+    }
+  };
+  try {
+    new ActiveRoleStore(tmpDir).saveSync(new Map(["spawn", "fork"].map(id =>
+      [id, { sessionId: id, roleId: "tester", updatedAt: Date.now() }])));
+    installed = await applyTracked(ctx, { roleboxDir: tmpDir, activeRole: "tester" });
+    ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "reviewer" });
+    return { preset, ctx, child, sections, contexts, workerGuards, routes, Spawn, Fork, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/** Boot a graph with two role-scoped workers and capture their start requests. */
+async function bootGraphWorkerFixture(preset: string, catalog: "getAll" | "schemas") {
+  writeRoleYaml("tester", SIMPLE_ROLE + "\ntools: { web_search: false }");
+  writeRoleYaml("tester/subagents/shooter", "name: Shooter\ndescription: Runs searches\nprompt: Search\ntools: { WebSearch: true, missing_tool: true }");
+  writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review");
+
+  const INVOKING_SESSION = "declared-tools-session";
+  const presetService = { get: () => ({ composedPreset: () => preset }) };
+  const parent = { id: INVOKING_SESSION, ctx: { ...presetService, tools: {} }, inject: () => undefined };
+  const fixture = createFakeCtx({ agents: { get: () => parent } });
+  if (catalog === "getAll") {
+    delete fixture.ctx.tools.schemas;
+    fixture.ctx.tools.getAll = scope => scope === parent ? fixture.tools.registeredTools : [];
+  } else {
+    const schemas = fixture.tools.schemas;
+    fixture.ctx.tools.schemas = scope => scope === parent ? schemas() : [];
+  }
+  const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
+  // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`). The delivery
+  // composes execution guidance and the model at the CALL SITE. The
+  // fake stands in for the service's LOCAL path: rolebox's provider declares
+  // `prepareContinuable`, so the provider's own start() is never called and the
+  // child creation the worker boundary observes is emitted here, inside the
+  // worker's start scope.
+  const requests: DshSubagentStartRequest[] = [];
+  const scopedSections: DshSystemPromptSection[][] = [];
+  const scopedTools: string[][] = [];
+  const workers: Array<{ id: string; session: { id: string; events: never[] } }> = [];
+  runtime.startActivation = async (spec) => {
+    requests.push({ ...spec.request, label: spec.label, signal: spec.signal });
+    const id = "worker-" + requests.length;
+    const sections: DshSystemPromptSection[] = [];
+    scopedSections.push(sections);
+    const registered: string[] = [];
+    scopedTools.push(registered);
+    const worker = {
+      id,
+      session: { id, events: [] },
+      ctx: {
+        ...presetService,
+        systemPrompt: { section: (section: DshSystemPromptSection) => { sections.push(section); return () => {}; } },
+        tools: { presentAs: () => () => {}, register: (tool: DshToolDefinition) => { registered.push(tool.name); return () => {}; } },
+      },
+    };
+    workers.push(worker);
+    fixture.ctx.emit("agent/created", { agent: worker });
+    return {
+      childId: id,
+      result: Promise.resolve({ stopReason: "completed", output: [] }),
+      dispose: async () => {},
+    };
+  };
+
+  const cwd = process.cwd();
+  process.chdir(tmpDir);
+  const workspace = join(tmpDir, "declared-tools-workspace");
+  mkdirSync(workspace);
+  let disposer: DshPluginDisposer | undefined;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      await disposer?.();
+    } finally {
+      process.chdir(cwd);
+    }
+  };
+  try {
+    new ActiveRoleStore(process.cwd()).saveSync(new Map([[INVOKING_SESSION, {
+      sessionId: INVOKING_SESSION, roleId: "tester", updatedAt: Date.now(),
+    }]]));
+    // Register computer tools so both workers can receive the same native schema.
+    disposer = await applyTracked(fixture.ctx, {
+      roleboxDir: tmpDir,
+      computerUse: true,
+    } as DshPluginConfig);
+    const byName = new Map(fixture.tools.registeredTools.map((t) => [t.name, t]));
+    const exec = {
+      signal: new AbortController().signal,
+      callId: "declared-tools-call-1",
+      deferContext: () => {},
+      concludeTurn: () => {},
+      agent: {
+        id: INVOKING_SESSION,
+        session: { id: INVOKING_SESSION, header: { cwd: workspace } },
+      },
+    };
+
+    // Both nodes use the same preset. Only the shooter overrides its role's tool map.
+    const declared = (await byName.get("graph_declare")!.execute(
+      {
+        declaration: {
+          version: 3,
+          name: "declared-tools-graph",
+          nodes: [
+            {
+              id: "shooter",
+              agent: "tester--shooter",
+              prompt: "shoot",
+              tools: ["computer_*"],
+              outcomes: [{ id: "done" }],
+            },
+            { id: "plain", agent: "tester--plain", prompt: "plain", tools: ["web_search"],
+              toolPresentation: { mode: "native" }, outcomes: [{ id: "done" }] },
+          ],
+          edges: [],
+        },
+      },
+      exec,
+    )) as { graph_id: string };
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    // Let the delivery's microtask tail finish before checking the retained
+    // execution bindings (one event-loop turn, not a timer delay).
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const requestOf = (node: string): DshSubagentStartRequest =>
+      requests.find((request) => (request.label ?? "").includes(node + "#"))!;
+    const promptText = (request: DshSubagentStartRequest): string =>
+      request.prompt.map((block) => block.text ?? "").join("\n\n");
+    return { fixture, parent, requests, scopedSections, scopedTools, workers, declared, requestOf, promptText, dispose };
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
 let tmpDataDir: string;
 let priorDataDir: string | undefined;
+const originalCwd = process.cwd();
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), "rolebox-dsh-plugin-"));
   tmpDataDir = mkdtempSync(join(tmpdir(), "rolebox-dsh-data-"));
   priorDataDir = process.env.ROLEBOX_DATA_DIR;
   process.env.ROLEBOX_DATA_DIR = tmpDataDir;
+  // The plugin roots workspace state (active-role sidecar, watchers, stores) at
+  // process.cwd(); isolate it in tmpDir so no case writes into the repository.
+  process.chdir(tmpDir);
 });
 
-afterEach(() => {
+afterEach(async () => {
   let firstError: unknown;
   try {
+    for (const detach of logCleanups.splice(0)) {
+      try {
+        detach();
+      } catch (error) {
+        if (firstError === undefined) firstError = error;
+      }
+    }
     // Release every boot this case did not release itself, BEFORE the removal:
     // each boot's host owns a store connection inside `tmpDataDir`.
     for (const disposer of [...pendingDisposers]) {
       pendingDisposers.delete(disposer);
       try {
-        disposer();
+        await disposer();
+        await disposer.whenDisposed();
       } catch (error) {
         if (firstError === undefined) firstError = error;
       }
     }
   } finally {
+    process.chdir(originalCwd);
     if (priorDataDir === undefined) delete process.env.ROLEBOX_DATA_DIR;
     else process.env.ROLEBOX_DATA_DIR = priorDataDir;
     for (const dir of [tmpDir, tmpDataDir]) {
@@ -906,10 +1473,10 @@ describe("dsh plugin apply()", () => {
     expect([...providers.keys()]).toContain("tester");
     expect(stats.registeredAgents).toBe(providers.size);
 
-    // Hooks are NOT installed on DSH: no empty DshHookProvider is constructed
-    // and no inert tool-hook listeners subscribe to the host bus (DH-03).
-    // `tools/pre-execute` is owned by role-tool-discovery; the hook provider's
-    // unique subscriptions (`post-execute` / `result`) are absent.
+    // Hooks are NOT installed on DSH: no hook provider is constructed and no
+    // inert tool-hook listeners subscribe to the host bus (DH-03).
+    // `tools/pre-execute` is owned by role-tool-discovery; the absent hook
+    // pipeline's unique subscriptions (`post-execute` / `result`) stay absent.
     expect(listeners.has("tools/post-execute")).toBe(false);
     expect(listeners.has("tools/result")).toBe(false);
     // The session/event listener belongs to the LSP workspace-change bridge.
@@ -941,8 +1508,8 @@ describe("dsh plugin apply()", () => {
 
     // Headless/minimal profile: no live-agent registry → graph-notify the
     // graph engine still assembles a graphNotify config, but prompt() is the
-    // documented no-op (the F6 notifier logs the degraded reminder). The
-    // injector is NOT wired, so the boot does not gate on it.
+    // documented no-op (the graph notification source logs the degraded
+    // reminder). The injector is NOT wired, so the boot does not gate on it.
     const { ctx: ctxNoAgents } = createFakeCtx();
     const disposerWithout = await applyTracked(
       ctxNoAgents,
@@ -953,126 +1520,55 @@ describe("dsh plugin apply()", () => {
   });
 
   it("dispatches a declared graph's entry attempt through ctx.subagents.startActivation with a live parent", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-
-    // A REAL invoking session id — the canonical `sessionID` resolved from the
-    // exec's live agent/session (tool-factory.ts:518). The live parent is
-    // resolved from THIS id, never the graph-scoped budget key or the callId.
-    const INVOKING_SESSION = "plugin-invoking-session";
-
-    // Live-agent registry double (the `ctx.agents` seam): records the session
-    // ids the delivery resolves and returns a sentinel live Agent.
-    const graphNotices: unknown[] = [];
-    const parent = { id: "live-parent", inject: () => undefined, steer: (message: unknown) => { graphNotices.push(message); } };
-    const requested: string[] = [];
-    const agents = {
-      get(id: string) {
-        requested.push(id);
-        return parent;
-      },
-    };
-    const { ctx, tools, started } = createFakeCtx({ agents });
-
-    // The host launcher and session deliberately use different workspaces.
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
-    const workspace = join(tmpDir, "session-workspace");
-    mkdirSync(workspace);
-    const priorApprovalPolicy = process.env.ROLEBOX_GRAPH_APPROVAL_POLICY;
-    process.env.ROLEBOX_GRAPH_APPROVAL_POLICY = JSON.stringify({
-      id: "plugin-review", revision: "1", rules: [{
-        graphId: "parent-graph", nodeId: "N1", approverSessions: ["reviewer-session", INVOKING_SESSION],
-      }],
-    });
-    let disposer: DshPluginDisposer | undefined;
+    const f = await bootDeclaredGraphEntry();
     try {
-      disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
-      const byName = new Map(tools.registeredTools.map((t) => [t.name, t]));
-      const exec = {
-        signal: new AbortController().signal,
-        callId: "plugin-call-1",
-        deferContext: () => {},
-        concludeTurn: () => {},
-        agent: {
-          id: INVOKING_SESSION,
-          session: { id: INVOKING_SESSION, header: { cwd: workspace } },
-        },
-      };
-
-      // Declare a graph whose entry node awaits a worker submission (no
-      // completion policy needed): the declaration seam starts it, and the
-      // host's delivery starts one dsh subagent run for the attempt.
-      const declared = (await byName.get("graph_declare")!.execute(
-        {
-          declaration: {
-            version: 3,
-            name: "parent-graph",
-            nodes: [
-              {
-                id: "N1",
-                agent: "tester",
-                prompt: "p",
-                outcomes: [{ id: "done" }],
-              },
-            ],
-            edges: [],
-          },
-        },
-        exec,
-      )) as { graph_id: string };
-
-      // The first execution is kicked from the declaration seam and completes
-      // its synchronous dispatch window before the tool returns; a short poll
-      // only guards the async start bookkeeping.
-      for (let i = 0; i < 50 && started.length === 0; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-
       // The OUTCOME delivery resolved the live parent from ctx.agents keyed by
       // the REAL invoking session and forwarded the SAME live Agent reference.
-      expect(declared.graph_id).toBe("parent-graph");
-      expect(queryGraphs(graphStoreRoot(getDataDir(), realpathSync(workspace))).graphs.map(graph => graph.graphId)).toEqual(["parent-graph"]);
+      expect(f.declared.graph_id).toBe("parent-graph");
+      expect(queryGraphs(graphStoreRoot(getDataDir(), realpathSync(f.workspace))).graphs.map(graph => graph.graphId)).toEqual(["parent-graph"]);
       expect(existsSync(graphStoreRoot(getDataDir(), tmpDir))).toBe(false);
       const secondWorkspace = join(tmpDir, "other-workspace");
       mkdirSync(secondWorkspace);
-      const secondExec = { ...exec, agent: { id: "other-parent", session: { id: "other-parent", header: { cwd: secondWorkspace } } } };
-      const second = await byName.get("graph_declare")!.execute({ declaration: {
+      const secondExec = { ...f.exec, agent: { id: "other-parent", session: { id: "other-parent", header: { cwd: secondWorkspace } } } };
+      const second = await f.byName.get("graph_declare")!.execute({ declaration: {
         version: 3, name: "parent-graph", budget: { max_executions: 0 },
         nodes: [{ id: "different-node", agent: "tester", prompt: "Other workspace", outcomes: [{ id: "done" }] }], edges: [],
       } }, secondExec) as { graph_id: string };
       expect(second.graph_id).toBe("parent-graph");
       expect(queryGraphs(graphStoreRoot(getDataDir(), realpathSync(secondWorkspace))).graphs[0]?.nodes.map(node => node.nodeId)).toEqual(["different-node"]);
-      expect(queryGraphs(graphStoreRoot(getDataDir(), realpathSync(workspace))).graphs[0]?.nodes.map(node => node.nodeId)).toEqual(["N1"]);
-      expect(started.length).toBeGreaterThanOrEqual(1);
-      expect(started[0].request.parent).toBe(parent);
-      expect(requested).toContain(INVOKING_SESSION);
+      expect(queryGraphs(graphStoreRoot(getDataDir(), realpathSync(f.workspace))).graphs[0]?.nodes.map(node => node.nodeId)).toEqual(["N1"]);
+      expect(f.started.length).toBeGreaterThanOrEqual(1);
+      expect(f.started[0].request.parent).toBe(f.parent);
+      expect(f.requested).toContain(f.INVOKING_SESSION);
+    } finally {
+      await f.dispose();
+    }
+  });
 
+  it("enforces the graph approval policy and delivers blocked notices through graph_control", async () => {
+    const f = await bootDeclaredGraphEntry();
+    try {
       const approvalArgs = {
         graph_id: "parent-graph", command: "approval-request", node_id: "N1",
         reason: "review", expires_at: Date.now() + 60000,
       };
-      const control = byName.get("graph_control")!;
-      const self = await control.execute({ ...approvalArgs, approver_session_id: INVOKING_SESSION }, exec) as { kind: string };
+      const control = f.byName.get("graph_control")!;
+      const self = await control.execute({ ...approvalArgs, approver_session_id: f.INVOKING_SESSION }, f.exec) as { kind: string };
       expect(self.kind).toBe("refused");
-      const raised = await control.execute({ ...approvalArgs, approver_session_id: "reviewer-session" }, exec) as { kind: string; approval?: { request: { authority: { policyId: string } } } };
+      const raised = await control.execute({ ...approvalArgs, approver_session_id: "reviewer-session" }, f.exec) as { kind: string; approval?: { request: { authority: { policyId: string } } } };
       expect(raised.kind).toBe("applied");
       expect(raised.approval?.request.authority.policyId).toBe("plugin-review");
-      const reviewer = { ...exec, agent: { id: "reviewer-session", session: { id: "reviewer-session", header: { cwd: workspace } } } };
+      const reviewer = { ...f.exec, agent: { id: "reviewer-session", session: { id: "reviewer-session", header: { cwd: f.workspace } } } };
       const approved = await control.execute({ graph_id: "parent-graph", command: "approve", node_id: "N1", reason: "reviewed" }, reviewer) as { kind: string };
       expect(approved.kind).toBe("applied");
-      const cancelled = await control.execute({ graph_id: "parent-graph", command: "cancel", reason: "Finished fixture" }, exec) as { kind: string };
+      const cancelled = await control.execute({ graph_id: "parent-graph", command: "cancel", reason: "Finished fixture" }, f.exec) as { kind: string };
       expect(cancelled.kind).toBe("applied");
-      for (let i = 0; i < 50 && !JSON.stringify(graphNotices).includes("Finished fixture"); i++) {
-        await new Promise(resolve => setTimeout(resolve, 5));
-      }
-      expect(JSON.stringify(graphNotices)).toContain("[GRAPH BLOCKED]");
-      expect(JSON.stringify(graphNotices)).toContain("Finished fixture");
-      expect(JSON.stringify(graphNotices)).toContain("graph_status");
+      await vi.waitFor(() => expect(JSON.stringify(f.graphNotices)).toContain("Finished fixture"));
+      expect(JSON.stringify(f.graphNotices)).toContain("[GRAPH BLOCKED]");
+      expect(JSON.stringify(f.graphNotices)).toContain("Finished fixture");
+      expect(JSON.stringify(f.graphNotices)).toContain("graph_status");
     } finally {
-      disposer?.();
-      if (priorApprovalPolicy === undefined) delete process.env.ROLEBOX_GRAPH_APPROVAL_POLICY;
-      else process.env.ROLEBOX_GRAPH_APPROVAL_POLICY = priorApprovalPolicy;
-      process.chdir(cwd);
+      await f.dispose();
     }
   });
 
@@ -1129,9 +1625,7 @@ describe("dsh plugin apply()", () => {
         exec,
       )) as { graph_id: string };
 
-      for (let i = 0; i < 50 && started.length === 0; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      }
+      await vi.waitFor(() => expect(started.length).toBeGreaterThanOrEqual(1));
       expect(declared.graph_id).toBe("late-mount-graph");
       expect(started.length).toBeGreaterThanOrEqual(1);
       expect(started[0]!.request.parent).toBe(parent);
@@ -1142,93 +1636,40 @@ describe("dsh plugin apply()", () => {
     }
   });
 
-  it.each(["standard", "rolebox-workbench"])("uses each child's provider identity for tools, permissions and memory in %s", async preset => {
-    writeRoleYaml("tester", SIMPLE_ROLE + "\ntool_preload: [read]\ntools: { write: false }");
-    const routes: DshWebRouteLike[] = [];
-    const agents = new Map<string, FakeAgentLike>();
-    const { ctx, workerGuards, sections, contexts } = createFakeCtx({
-      systemPrompt: true,
-      agents: { get: id => agents.get(id) },
-      webServer: { register(route) { routes.push(route); return () => {}; } },
-    });
-    const get = ctx.get.bind(ctx);
-    class NativeToolExecutor {
-      describe(schemas: DshToolDefinition[]) { return { schemas }; }
-      async execute() { return undefined; }
-    }
-    class LocalProvider implements DshSubagentProvider {
-      capabilities = { depthLimit: true, outputSchema: true, agentOptions: true, agentPreset: true };
-      constructor(readonly name: string, readonly inheritsParentContext: boolean) {}
-      async prepareContinuable() { return {}; }
-    }
-    class Spawn extends LocalProvider {}
-    class Fork extends LocalProvider {}
-    const loader = { import: async (name: string) => {
-      if (name === "@deepseek-ai/dsh-subagent-fork-in-process" || name === "@deepseek-ai/dsh-subagent-spawn-in-process") {
-        const fork = name.endsWith("-fork-in-process");
-        return { apply(owner: Pick<typeof ctx, "subagents">, config: { providerName: string }) {
-          owner.subagents.registerProvider(fork ? new Fork(config.providerName, true) : new Spawn(config.providerName, false));
-        } };
-      }
-      return { NativeToolExecutor, ToolExecutionPipeline: class {}, scopeParentOf: () => undefined };
-    } };
-    ctx.get = name => name === "loader" ? loader : get(name);
-    ctx.inject = (_, load) => load(ctx);
-    ctx.tools.setExecutor = () => () => {};
-    const read: DshToolDefinition = { name: "read", description: "Read", parameters: {},
-      output: { schema: {}, render: () => [] }, execute: async () => "read" };
-    const inheritedExecutor = new NativeToolExecutor();
-    const catalogs = new Map<object, DshToolDefinition[]>();
-    Object.assign(ctx.tools, { selectExecutor: () => inheritedExecutor, definitions: (agent: object) => catalogs.get(agent) ?? [read] });
-    ctx.tools.schemas = () => [read];
-    function child(id: string, ownProvider?: string, names: string[] = ["read"]) {
-      let executor: DshWorkerToolExecutor | undefined;
-      const scoped: DshToolDefinition[] = [];
-      const available = names.map(name => ({ ...read, name }));
-      const agent = { id, session: { id, header: { cwd: tmpDir }, inheritedEventCount: 1, events: ["reviewer", ...(ownProvider ? [ownProvider] : [])]
-        .map(provider => ({ type: "subagent/descriptor", data: { provider } })) }, ctx: {
-        get: () => ({ composedPreset: () => preset }),
-        tools: {
-          setExecutor(value: DshWorkerToolExecutor) { executor = value; return () => {}; },
-          register(tool: DshToolDefinition) { scoped.push(tool); return () => {}; },
-        },
-      } };
-      catalogs.set(agent, available);
-      agents.set(id, agent);
-      ctx.emit("session/event", agent.session, { type: "turn/start" });
-      return {
-        scoped, agent,
-        visible: () => (executor?.describe([...available, ...scoped]).schemas ?? available).map(tool => tool.name),
-        denies: (name: string) => workerGuards.some(guard => !!guard({ name, agent })),
-      };
-    }
-    const cwd = process.cwd();
-    let installed: DshPluginDisposer | undefined;
-    vi.stubEnv("DSH_HOME", tmpDataDir);
-    process.chdir(tmpDir);
+  it.each(["standard", "rolebox-workbench"])("distinguishes owned and external worker children by provider identity in %s", async preset => {
+    const f = await bootChildIdentityFixture(preset);
     try {
-      new ActiveRoleStore(tmpDir).saveSync(new Map(["spawn", "fork"].map(id =>
-        [id, { sessionId: id, roleId: "tester", updatedAt: Date.now() }])));
-      installed = await applyTracked(ctx, { roleboxDir: tmpDir, activeRole: "tester" });
-      ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "reviewer" });
-      const external = child("host-child", "reviewer");
+      const external = f.child("host-child", "reviewer");
       expect(external.scoped).toEqual([]);
       expect(external.visible()).toEqual(["read"]);
       expect(external.denies("read")).toBe(false);
-      expect(child("inherited-descriptor-only").visible()).toContain("role_tools");
-      const owned = child("role-child", "tester");
+      expect(f.child("inherited-descriptor-only").visible()).toContain("role_tools");
+      const owned = f.child("role-child", "tester");
       expect(owned.visible()).toEqual(["read", "role_tools"]);
       expect(owned.denies("write")).toBe(true);
 
       // The real backend names are configurable; a third party can use "spawn" too.
-      ctx.subagents.registerProvider({ ...ctx.subagents.getProvider("tester")!, name: "spawn" });
-      expect(child("external-spawn", "spawn", ["read", "write"]).visible()).toEqual(["read", "write"]);
-      ctx.subagents.registerProvider(new Spawn("isolated", false));
-      ctx.subagents.registerProvider(new Fork("inherited", true));
+      f.ctx.subagents.registerProvider({ ...f.ctx.subagents.getProvider("tester")!, name: "spawn" });
+      expect(f.child("external-spawn", "spawn", ["read", "write"]).visible()).toEqual(["read", "write"]);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it.each(["standard", "rolebox-workbench"])("applies preset-specific tools, memory context and reload revocation to delegated workers in %s", async preset => {
+    const f = await bootChildIdentityFixture(preset);
+    try {
+      // Keep the provider-identity fixture shape: an owned child also exists in
+      // this scenario and must lose its role tools after the tester role is removed.
+      f.ctx.subagents.registerProvider({ ...f.ctx.subagents.getProvider("tester")!, name: "spawn" });
+      const owned = f.child("role-child", "tester");
+      expect(owned.visible()).toEqual(["read", "role_tools"]);
+      f.ctx.subagents.registerProvider(new f.Spawn("isolated", false));
+      f.ctx.subagents.registerProvider(new f.Fork("inherited", true));
       seedWorkspaceMemory(tmpDir, { title: "Shared finding", content: "Visible to this workspace" });
       seedWorkspaceMemory(tmpDir, { title: "Coordinator finding", content: "Private to the coordinator" }, "tester");
       for (const [id, provider] of [["spawn", "isolated"], ["fork", "inherited"]]) {
-        const delegate = child(id, provider, ["read", "write", "memory_read"]);
+        const delegate = f.child(id, provider, ["read", "write", "memory_read"]);
         if (preset === "standard") {
           expect(delegate.visible()).toEqual(["read", "role_tools"]);
           expect(delegate.denies("write")).toBe(false);
@@ -1237,8 +1678,8 @@ describe("dsh plugin apply()", () => {
             agent: delegate.agent, callId: "delegate-write", signal: new AbortController().signal, deferContext() {}, concludeTurn() {},
           });
           expect(delegate.visible()).toContain("write");
-          expect(sections.find(section => section.name === "rolebox:role")!.text({ agent: delegate.agent })).toBe("");
-          const memory = contexts.find(context => context.name === "rolebox:memory")!.text({ agent: delegate.agent });
+          expect(f.sections.find(section => section.name === "rolebox:role")!.text({ agent: delegate.agent })).toBe("");
+          const memory = f.contexts.find(context => context.name === "rolebox:memory")!.text({ agent: delegate.agent });
           expect(memory).toContain("Find memory tools");
           expect(memory).toContain("Shared finding");
           expect(memory).not.toContain("Coordinator finding");
@@ -1247,13 +1688,11 @@ describe("dsh plugin apply()", () => {
         }
       }
       rmSync(join(tmpDir, "tester", "role.yaml"));
-      expect((await invoke(routes.find(route => route.path === "/rolebox")!.handler, "POST", "/rolebox/reload")).status).toBe(200);
+      expect((await invoke(f.routes.find(route => route.path === "/rolebox")!.handler, "POST", "/rolebox/reload")).status).toBe(200);
       expect(owned.visible()).toEqual(["role_tools"]);
       expect(owned.denies("read")).toBe(true);
     } finally {
-      installed?.();
-      process.chdir(cwd);
-      vi.unstubAllEnvs();
+      await f.dispose();
     }
   });
 
@@ -1262,146 +1701,52 @@ describe("dsh plugin apply()", () => {
     { catalog: "schemas", preset: "custom" },
     { catalog: "schemas", preset: "standard" },
     { catalog: "schemas", preset: "rolebox-workbench" },
-  ])("applies each worker's role with $catalog in $preset", async ({ catalog, preset }) => {
-    writeRoleYaml("tester", SIMPLE_ROLE + "\ntools: { web_search: false }");
-    writeRoleYaml("tester/subagents/shooter", "name: Shooter\ndescription: Runs searches\nprompt: Search\ntools: { WebSearch: true, missing_tool: true }");
-    writeRoleYaml("tester/subagents/plain", "name: Plain\ndescription: Uses inherited role settings\nprompt: Review");
-
-    const INVOKING_SESSION = "declared-tools-session";
-    const presetService = { get: () => ({ composedPreset: () => preset }) };
-    const parent = { id: INVOKING_SESSION, ctx: { ...presetService, tools: {} }, inject: () => undefined };
-    const fixture = createFakeCtx({ agents: { get: () => parent } });
-    if (catalog === "getAll") {
-      delete fixture.ctx.tools.schemas;
-      fixture.ctx.tools.getAll = scope => scope === parent ? fixture.tools.registeredTools : [];
-    } else {
-      const schemas = fixture.tools.schemas;
-      fixture.ctx.tools.schemas = scope => scope === parent ? schemas() : [];
-    }
-    const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
-    // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`). The delivery
-    // composes execution guidance and the model at the CALL SITE. The
-    // fake stands in for the service's LOCAL path: rolebox's provider declares
-    // `prepareContinuable`, so the provider's own start() is never called and the
-    // child creation the worker boundary observes is emitted here, inside the
-    // worker's start scope.
-    const requests: DshSubagentStartRequest[] = [];
-    const scopedSections: DshSystemPromptSection[][] = [];
-    const scopedTools: string[][] = [];
-    const workers: Array<{ id: string; session: { id: string; events: never[] } }> = [];
-    runtime.startActivation = async (spec) => {
-      requests.push({ ...spec.request, label: spec.label, signal: spec.signal });
-      const id = "worker-" + requests.length;
-      const sections: DshSystemPromptSection[] = [];
-      scopedSections.push(sections);
-      const registered: string[] = [];
-      scopedTools.push(registered);
-      const worker = {
-        id,
-        session: { id, events: [] },
-        ctx: {
-          ...presetService,
-          systemPrompt: { section: (section: DshSystemPromptSection) => { sections.push(section); return () => {}; } },
-          tools: { presentAs: () => () => {}, register: (tool: DshToolDefinition) => { registered.push(tool.name); return () => {}; } },
-        },
-      };
-      workers.push(worker);
-      fixture.ctx.emit("agent/created", { agent: worker });
-      return {
-        childId: id,
-        result: Promise.resolve({ stopReason: "completed", output: [] }),
-        dispose: async () => {},
-      };
-    };
-
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
-    const workspace = join(tmpDir, "declared-tools-workspace");
-    mkdirSync(workspace);
-    let disposer: DshPluginDisposer | undefined;
+  ])("applies per-node and role tool grants to graph workers with $catalog in $preset", async ({ catalog, preset }) => {
+    const f = await bootGraphWorkerFixture(preset, catalog as "getAll" | "schemas");
     try {
-      new ActiveRoleStore(process.cwd()).saveSync(new Map([[INVOKING_SESSION, {
-        sessionId: INVOKING_SESSION, roleId: "tester", updatedAt: Date.now(),
-      }]]));
-      // Register computer tools so both workers can receive the same native schema.
-      disposer = await applyTracked(fixture.ctx, {
-        roleboxDir: tmpDir,
-        computerUse: true,
-      } as DshPluginConfig);
-      const byName = new Map(fixture.tools.registeredTools.map((t) => [t.name, t]));
-      const exec = {
-        signal: new AbortController().signal,
-        callId: "declared-tools-call-1",
-        deferContext: () => {},
-        concludeTurn: () => {},
-        agent: {
-          id: INVOKING_SESSION,
-          session: { id: INVOKING_SESSION, header: { cwd: workspace } },
-        },
-      };
-
-      // Both nodes use the same preset. Only the shooter overrides its role's tool map.
-      const declared = (await byName.get("graph_declare")!.execute(
-        {
-          declaration: {
-            version: 3,
-            name: "declared-tools-graph",
-            nodes: [
-              {
-                id: "shooter",
-                agent: "tester--shooter",
-                prompt: "shoot",
-                tools: ["computer_*"],
-                outcomes: [{ id: "done" }],
-              },
-              { id: "plain", agent: "tester--plain", prompt: "plain", tools: ["web_search"],
-                toolPresentation: { mode: "native" }, outcomes: [{ id: "done" }] },
-            ],
-            edges: [],
-          },
-        },
-        exec,
-      )) as { graph_id: string };
-      expect(declared).toMatchObject({ graph_id: "declared-tools-graph" });
-
-      for (let i = 0; i < 50 && requests.length < 2; i++) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      expect(requests).toHaveLength(2);
-      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(f.declared).toMatchObject({ graph_id: "declared-tools-graph" });
       // Confirmed execution bindings must retain each node's grant through the
       // real entry's host delegation, after the temporary start scope ends.
-      const shooterIndex = requests.findIndex(request => request.label?.includes("shooter#"));
-      const plainIndex = requests.findIndex(request => request.label?.includes("plain#"));
-      const guard = fixture.workerGuards.find(check =>
-        check({ name: "graph_control", agent: workers[shooterIndex] })?.includes("Graph workers may only"))!;
+      const shooterIndex = f.requests.findIndex(request => request.label?.includes("shooter#"));
+      const plainIndex = f.requests.findIndex(request => request.label?.includes("plain#"));
+      const guard = f.fixture.workerGuards.find(check =>
+        check({ name: "graph_control", agent: f.workers[shooterIndex] })?.includes("Graph workers may only"))!;
       expect(guard).toBeDefined();
-      expect(guard({ name: "computer_screenshot", agent: workers[shooterIndex] })).toBeUndefined();
-      expect(guard({ name: "computer_screenshot", agent: workers[plainIndex] })).toBeUndefined();
-      expect(guard({ name: "web_search", agent: workers[shooterIndex] })).toBeUndefined();
-      expect(guard({ name: "web_search", agent: workers[plainIndex] })).toContain("was refused");
-      expect(guard({ name: "missing_tool", agent: workers[shooterIndex] })).toContain("was refused");
-      expect(fixture.workerGuards.some(check => check({ name: "web_search", agent: parent })?.includes("disabled"))).toBe(true);
-      for (const worker of workers) {
+      expect(guard({ name: "computer_screenshot", agent: f.workers[shooterIndex] })).toBeUndefined();
+      expect(guard({ name: "computer_screenshot", agent: f.workers[plainIndex] })).toBeUndefined();
+      expect(guard({ name: "web_search", agent: f.workers[shooterIndex] })).toBeUndefined();
+      expect(guard({ name: "web_search", agent: f.workers[plainIndex] })).toContain("was refused");
+      expect(guard({ name: "missing_tool", agent: f.workers[shooterIndex] })).toContain("was refused");
+      expect(f.fixture.workerGuards.some(check => check({ name: "web_search", agent: f.parent })?.includes("disabled"))).toBe(true);
+      for (const worker of f.workers) {
         expect(guard({ name: "hashline_read", agent: worker })).toBeUndefined();
         expect(guard({ name: "hashline_edit", agent: worker })).toBeUndefined();
       }
-      expect(guard({ name: "graph_control", agent: workers[shooterIndex] })).toContain("Graph workers may only");
+      expect(guard({ name: "graph_control", agent: f.workers[shooterIndex] })).toContain("Graph workers may only");
+    } finally {
+      await f.dispose();
+    }
+  });
 
-      const requestOf = (node: string): DshSubagentStartRequest =>
-        requests.find((request) => (request.label ?? "").includes(node + "#"))!;
-      const promptText = (request: DshSubagentStartRequest): string =>
-        request.prompt.map((block) => block.text ?? "").join("\n\n");
-      const shooter = requestOf("shooter");
-      const plain = requestOf("plain");
+  it.each([
+    { catalog: "getAll", preset: "custom" },
+    { catalog: "schemas", preset: "custom" },
+    { catalog: "schemas", preset: "standard" },
+    { catalog: "schemas", preset: "rolebox-workbench" },
+  ])("delivers role-scoped instructions and discovery flags to graph workers with $catalog in $preset", async ({ catalog, preset }) => {
+    const f = await bootGraphWorkerFixture(preset, catalog as "getAll" | "schemas");
+    try {
+      const shooter = f.requestOf("shooter");
+      const plain = f.requestOf("plain");
+      const promptText = f.promptText;
 
       // (b) THE START REQUEST NO LONGER CARRIES A TOOL FILTER: dsh 0.2.x removed
       // `SubagentStartRequest.toolFilter`, so the per-attempt face is no longer
       // expressed at the start seam. It is enforced by rolebox's OWN execution
       // guard (`installDshGraphWorkerBoundary`, pinned in
       // tests/platform/adapters/dsh/execution/graph-worker.test.ts and
-      // tests/platform/adapters/dsh/execution/worker-tool-allow-list.test.ts) and STATED in the
-      // prompt asserted below.
+      // tests/platform/adapters/dsh/execution/worker-tool-integration.test.ts) and STATED in
+      // the prompt asserted below.
       expect("toolFilter" in shooter).toBe(false);
       expect("toolFilter" in plain).toBe(false);
 
@@ -1421,88 +1766,23 @@ describe("dsh plugin apply()", () => {
       expect(promptText(shooter)).not.toBe(promptText(plain));
       const discovery = preset !== "custom";
       expect(promptText(plain).includes("graph_worker_tools")).toBe(discovery);
-      expect(scopedTools.map(names => names.includes("graph_worker_tools"))).toEqual([discovery, discovery]);
-      for (const [index, sections] of scopedSections.entries()) {
+      expect(f.scopedTools.map(names => names.includes("graph_worker_tools"))).toEqual([discovery, discovery]);
+      for (const [index, sections] of f.scopedSections.entries()) {
         expect(sections.map(section => section.name)).toEqual(["rolebox:role"]);
         expect(sections[0].interpolate).toBe(false);
         expect(sections[0].text({})).toContain("## Role instructions");
-        expect(promptText(requests[index])).not.toContain("## Role instructions");
+        expect(promptText(f.requests[index])).not.toContain("## Role instructions");
       }
     } finally {
-      disposer?.();
-      process.chdir(cwd);
+      await f.dispose();
     }
   });
 
-  it("registers only the graph target's role, functions and resources in its scoped system section", async () => {
-    writeRoleYaml("coordinator", [
-      "name: Coordinator", "description: Coordinates", "prompt: Coordinator-only prompt",
-      "model: parent-provider/model-name", "functions: [triage]", "disable_functions: [plan, execute, loop]",
-    ].join("\n"));
-    writeRoleYaml("coordinator/subagents/planner", [
-      "name: Planner", "description: Plans", "prompt: Planner-only prompt with literal {{model}}",
-      "model: worker-provider/model-name", "functions: [plan, unused]", "auto_activate: [plan]",
-      "disable_functions: [execute, loop]", "skills: [research]", "tools:", "  graph_declare: false",
-    ].join("\n"));
-    writeRoleSkill("coordinator/subagents/planner", "research");
-    const roleFiles: Record<string, string> = {
-      "coordinator/functions/triage.md": "---\nname: triage\ndescription: Route work\n---\nParent routing function",
-      "coordinator/subagents/planner/functions/plan.md": "---\nname: plan\ndescription: Plan work\n---\nChild planning function",
-      "coordinator/subagents/planner/functions/unused.md": "---\nname: unused\ndescription: Other work\n---\nInactive worker instructions",
-      "coordinator/references/schema.md": "The planning schema",
-    };
-    for (const [file, content] of Object.entries(roleFiles)) {
-      const path = join(tmpDir, file);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, content);
-    }
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
-    let disposer: DshPluginDisposer | undefined;
+  it("composes graph dispatch guidance without leaking the graph target's role prompt", async () => {
+    const f = await bootCoordinatorScopedWorker();
     try {
-      new ActiveRoleStore(process.cwd()).saveSync(new Map(["parent"].map(sessionId =>
-        [sessionId, { sessionId, roleId: "coordinator", updatedAt: Date.now() }])));
-      const parent = { id: "parent", inject: () => undefined };
-      const liveAgents = new Map<string, { id: string; session?: { id: string; events: never[] } }>([["parent", parent]]);
-      const fixture = createFakeCtx({ agents: { get: id => liveAgents.get(id) }, systemPrompt: true });
-      const runtime = fixture.ctx.subagents as DshSubagentDispatchRuntime;
-      const requests: DshSubagentStartRequest[] = [];
-      const workerSections: DshSystemPromptSection[] = [];
-      const workerContexts: string[] = [];
-      // THE RUNTIME'S ONLY ENTRY on dsh 0.2.x (`startActivation`), standing in
-      // for the service's LOCAL path exactly as in the declared-tools test above:
-      // the child creation registers its scoped role before its first model request.
-      runtime.startActivation = async (spec) => {
-        requests.push({ ...spec.request, label: spec.label, signal: spec.signal });
-        const worker = { id: "worker", session: { id: "worker", events: [] }, ctx: {
-          systemPrompt: { section: (section: DshSystemPromptSection) => {
-            workerSections.push(section);
-            return () => { workerSections.splice(workerSections.indexOf(section), 1); };
-          } }, tools: {
-          presentAs: () => () => {}, register: (_definition: DshToolDefinition) => () => {},
-        } } };
-        liveAgents.set("worker", worker);
-        fixture.ctx.emit("agent/created", { agent: worker });
-        expect(fixture.sections.map(section => section.text({ agent: { id: "worker" } }))).toEqual([""]);
-        workerContexts.push(...fixture.contexts.map(context => context.text({ agent: { id: "worker" } })));
-        return { childId: "worker", result: Promise.resolve({ stopReason: "completed", output: [] }), dispose: async () => {} };
-      };
-      disposer = await applyTracked(fixture.ctx, {
-        roleboxDir: tmpDir,
-        computerUse: false,
-        // This case isolates the computer family; pin the browse family off so
-        // a machine WITH the optional Playwright driver and one without boot
-        // the same surface.
-        browseUse: false,
-      } as DshPluginConfig);
-      const declare = fixture.tools.registeredTools.find(tool => tool.name === "graph_declare")!;
-      await declare.execute({ declaration: {
-        version: 3, name: "worker-prompt", nodes: [{ id: "plan", agent: "coordinator--planner",
-          prompt: "Produce a strategy.", outcomes: [{ id: "strategy" }] }], edges: [],
-      } }, { signal: new AbortController().signal, callId: "declare-worker-prompt", deferContext: () => {}, concludeTurn: () => {},
-        agent: { id: "parent", session: { id: "parent", header: { cwd: tmpDir } } } });
-      expect(requests).toHaveLength(1);
-      const dispatch = requests[0].prompt.map(block => block.text ?? "").join("\n\n");
+      expect(f.requests).toHaveLength(1);
+      const dispatch = f.requests[0].prompt.map(block => block.text ?? "").join("\n\n");
       expect(dispatch.match(/Graph control tools and recursive agent dispatch remain unavailable/g)).toHaveLength(1);
       expect(dispatch.match(/Only an accepted decision settles the attempt/g)).toHaveLength(1);
       expect(dispatch).not.toContain("You cannot dispatch agents or inspect/control graph state");
@@ -1510,24 +1790,36 @@ describe("dsh plugin apply()", () => {
       expect(dispatch).not.toContain("Use the authorized host and rolebox tools for commands, file operations, builds and tests");
       expect(dispatch).toContain("A prior rejected or refused submission does not disable this fallback");
       expect(dispatch).toContain("A host permission or approval denial is different");
-      expect(workerSections).toHaveLength(1);
-      expect(workerSections[0]).toMatchObject({ name: "rolebox:role", order: 50, interpolate: false });
-      const prompt = workerSections[0].text({ agent: { id: "worker" } });
-      expect(prompt).toContain("Planner-only prompt");
-      expect(prompt).toContain("literal {{model}}");
-      expect(prompt.match(/Planner-only prompt/g)).toHaveLength(1);
-      expect(prompt).toContain("## Active functions");
-      expect(prompt).toContain("Child planning function");
       expect(dispatch).toContain("Produce a strategy.");
       expect(dispatch).toContain("## Declared outcome contract");
       expect(dispatch.match(/attempt handoff/g)).toHaveLength(1);
       expect(dispatch).toContain("credential:");
+      expect(f.workerSections).toHaveLength(1);
+      const prompt = f.workerSections[0].text({ agent: { id: "worker" } });
       for (const text of ["Produce a strategy.", "## Declared outcome contract", "attempt handoff", "credential:"]) {
         expect(prompt).not.toContain(text);
       }
       for (const text of ["Planner-only prompt", "Child planning function", "## Role references", "Coordinator-only prompt", "Parent routing function"]) {
         expect(dispatch).not.toContain(text);
       }
+      expect(f.fixture.sections[0].text({ agent: { id: "parent" } })).toContain("Coordinator-only prompt");
+      expect(f.fixture.sections[0].text({ agent: { id: "parent" } })).not.toContain("Planner-only prompt");
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it("renders the worker's scoped system section from its own role prompt, functions and tool guidance", async () => {
+    const f = await bootCoordinatorScopedWorker();
+    try {
+      expect(f.workerSections).toHaveLength(1);
+      expect(f.workerSections[0]).toMatchObject({ name: "rolebox:role", order: 50, interpolate: false });
+      const prompt = f.workerSections[0].text({ agent: { id: "worker" } });
+      expect(prompt).toContain("Planner-only prompt");
+      expect(prompt).toContain("literal {{model}}");
+      expect(prompt.match(/Planner-only prompt/g)).toHaveLength(1);
+      expect(prompt).toContain("## Active functions");
+      expect(prompt).toContain("Child planning function");
       expect(prompt).not.toContain("Coordinator-only prompt");
       expect(prompt).not.toContain("Parent routing function");
       expect(prompt).not.toContain("## Available functions");
@@ -1538,32 +1830,47 @@ describe("dsh plugin apply()", () => {
       expect(prompt).toContain("Use load_reference with the listed name");
       expect(prompt).not.toContain("Prefer hashline_");
       expect(prompt).not.toContain("## Available sub-agents");
-      expect(requests[0].agentOptions).toEqual({ provider: "worker-provider", model: "model-name" });
+      // No parent function catalog or disabled workflow context is injected.
+      expect(f.workerContexts).toEqual(["", "", "", "", "", ""]);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it("resolves the worker's model and exposes only the graph target's references and resource tools", async () => {
+    const f = await bootCoordinatorScopedWorker();
+    try {
+      expect(f.requests[0].agentOptions).toEqual({ provider: "worker-provider", model: "model-name" });
+      const prompt = f.workerSections[0].text({ agent: { id: "worker" } });
       const referenceDirectory = prompt.match(/^Base directory: `([^`]+)`$/m)![1];
       // Prompt paths are POSIX-normalized by the reference resolver, so the
       // expectation must be too: a native join would differ on Windows.
       expect(referenceDirectory).toBe(toPosixPath(join(tmpDir, "coordinator", "references")));
       expect(prompt).toContain("- `schema` — ");
       expect(readFileSync(join(referenceDirectory, "schema.md"), "utf8")).toBe("The planning schema");
-      const resourceContext = { signal: new AbortController().signal, callId: "worker-resource", agent: liveAgents.get("worker"),
+      const resourceContext = { signal: new AbortController().signal, callId: "worker-resource", agent: f.liveAgents.get("worker"),
         deferContext: () => {}, concludeTurn: () => {} };
-      const skillLoader = fixture.tools.registeredTools.find(tool => tool.name === "load_role_skill")!;
+      const skillLoader = f.fixture.tools.registeredTools.find(tool => tool.name === "load_role_skill")!;
       expect(JSON.stringify(await skillLoader.execute({ name: "research" }, resourceContext))).toContain("## Skill: research");
-      const references = fixture.tools.registeredTools.find(tool => tool.name === "reference_search")!;
+      const references = f.fixture.tools.registeredTools.find(tool => tool.name === "reference_search")!;
       expect(JSON.stringify(await references.execute({ query: "planning schema" }, resourceContext))).toContain("The planning schema");
-      const referenceLoader = fixture.tools.registeredTools.find(tool => tool.name === "load_reference")!;
+      const referenceLoader = f.fixture.tools.registeredTools.find(tool => tool.name === "load_reference")!;
       expect(JSON.stringify(await referenceLoader.execute({ name: "schema" }, resourceContext))).toContain("The planning schema");
-      expect(JSON.stringify(await referenceLoader.execute({ name: "schema" }, { ...resourceContext, agent: parent })))
+      expect(JSON.stringify(await referenceLoader.execute({ name: "schema" }, { ...resourceContext, agent: f.parent })))
         .toContain("The planning schema");
-      // No parent function catalog or disabled workflow context is injected.
-      expect(workerContexts).toEqual(["", "", "", "", "", ""]);
-      expect(fixture.sections[0].text({ agent: { id: "parent" } })).toContain("Coordinator-only prompt");
-      expect(fixture.sections[0].text({ agent: { id: "parent" } })).not.toContain("Planner-only prompt");
-      disposer();
-      expect(workerSections).toEqual([]);
     } finally {
-      disposer?.();
-      process.chdir(cwd);
+      await f.dispose();
+    }
+  });
+
+  it("disposes the worker-scoped system section when the plugin disposer runs", async () => {
+    const f = await bootCoordinatorScopedWorker();
+    try {
+      expect(f.workerSections).toHaveLength(1);
+      await f.dispose();
+      expect(f.workerSections).toEqual([]);
+    } finally {
+      await f.dispose();
     }
   });
 
@@ -1744,13 +2051,13 @@ describe("dsh plugin apply()", () => {
     writeRoleYaml("tester", SIMPLE_ROLE);
     // Capture on the root logger the entry's sub-logger inherits from.
     const logLines: string[] = [];
-    getRootLogger().attachTransport((entry) => {
+    logCleanups.push(getRootLogger().attachTransport((entry) => {
       try {
         logLines.push(JSON.stringify(entry));
       } catch {
         // A log object this test cannot serialize is not the boot report.
       }
-    });
+    }));
 
     const { ctx } = createFakeCtx();
     const disposer = await applyTracked(ctx, {
@@ -1788,80 +2095,64 @@ describe("dsh plugin apply()", () => {
     disposer();
   });
 
-  it("the boot log's filteredTools is exactly what both registration paths dropped", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-    const logLines: string[] = [];
-    getRootLogger().attachTransport((entry) => {
-      try {
-        logLines.push(JSON.stringify(entry));
-      } catch {
-        // A log object this test cannot serialize is not the boot report.
-      }
-    });
+  it("unfiltered boots report empty filteredTools and filtered boots report names from both registration paths", async () => {
+    const f = await bootFilteredToolsLog();
+    try {
+      expect(f.boots).toHaveLength(2);
+      const unfilteredFields = f.boots[0]?.["1"] as
+        | Record<string, unknown>
+        | undefined;
+      const filteredFields = f.boots[1]?.["1"] as
+        | Record<string, unknown>
+        | undefined;
 
-    // Baseline boot — no filter: the whole compiled face, both paths.
-    const unfiltered = createFakeCtx();
-    const unfilteredDisposer = await applyTracked(unfiltered.ctx, {
-      roleboxDir: tmpDir,
-    } as DshPluginConfig);
-    const allKeys = unfiltered.tools.registeredTools.map((t) => t.name);
+      // An unfiltered boot drops nothing, so the field cannot report noise.
+      expect(unfilteredFields?.filteredTools).toEqual([]);
 
-    // Filtered boot — the documented wildcard + exclusion shape, with one
-    // exclusion per registration path: `!asset` subtracts the role-snapshot
-    // generation's `asset_*` keys, `!web` the main loop's `web_*` keys. Both
-    // paths must therefore report, and neither may report the other's silence.
-    const filtered = createFakeCtx();
-    const filteredDisposer = await applyTracked(filtered.ctx, {
-      roleboxDir: tmpDir,
-      enabledNamespaces: ["*", "!asset", "!web"],
-    } as DshPluginConfig);
-    const keptKeys = filtered.tools.registeredTools.map((t) => t.name);
+      expect(Array.isArray(filteredFields?.filteredTools)).toBe(true);
+      const dropped = filteredFields?.filteredTools as string[];
+      // The role-snapshot keys come from the second, reload-managed path...
+      expect(dropped).toContain("asset_search");
+      expect(dropped).toContain("asset_inspect");
+      expect(dropped).toContain("asset_validate");
+      // ...and the main-loop keys from the first: EACH path must be represented,
+      // or the `!asset`-only shape would let one of them report nothing and still
+      // satisfy the set-difference check below.
+      expect(dropped).toContain("web_search");
+      expect(dropped).toContain("web_read");
+      expect(dropped).toContain("web_fetch");
+      // The exclusions subtract only those namespaces, so a key outside both
+      // survives from each path (`reference_search` from the snapshot
+      // generation, `hashline_read` from the main loop).
+      expect(dropped).not.toContain("reference_search");
+      expect(f.keptKeys).toContain("reference_search");
+      expect(dropped).not.toContain("hashline_read");
+      expect(f.keptKeys).toContain("hashline_read");
+    } finally {
+      await f.dispose();
+    }
+  });
 
-    const boots = logLines
-      .filter((line) => line.includes("Plugin initialized"))
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
-    expect(boots).toHaveLength(2);
-    const unfilteredFields = boots[0]?.["1"] as
-      | Record<string, unknown>
-      | undefined;
-    const filteredFields = boots[1]?.["1"] as
-      | Record<string, unknown>
-      | undefined;
-
-    // An unfiltered boot drops nothing, so the field cannot report noise.
-    expect(unfilteredFields?.filteredTools).toEqual([]);
-
-    expect(Array.isArray(filteredFields?.filteredTools)).toBe(true);
-    const dropped = filteredFields?.filteredTools as string[];
-    // The role-snapshot keys come from the second, reload-managed path...
-    expect(dropped).toContain("asset_search");
-    expect(dropped).toContain("asset_inspect");
-    expect(dropped).toContain("asset_validate");
-    // ...and the main-loop keys from the first: EACH path must be represented,
-    // or the `!asset`-only shape would let one of them report nothing and still
-    // satisfy the set-difference check below.
-    expect(dropped).toContain("web_search");
-    expect(dropped).toContain("web_read");
-    expect(dropped).toContain("web_fetch");
-    // The exclusions subtract only those namespaces, so a key outside both
-    // survives from each path (`reference_search` from the snapshot
-    // generation, `hashline_read` from the main loop).
-    expect(dropped).not.toContain("reference_search");
-    expect(keptKeys).toContain("reference_search");
-    expect(dropped).not.toContain("hashline_read");
-    expect(keptKeys).toContain("hashline_read");
-    // WHAT THIS PROVES: `filteredTools` is EXACTLY the set difference between
-    // the two boots' registered names, sorted and duplicate-free — the names
-    // the filtered boot dropped and nothing else. Both registration paths
-    // contribute (asserted above), so neither can silently stop reporting, and
-    // no path can report a key it did not actually drop.
-    expect(dropped).toEqual(
-      allKeys.filter((key) => !keptKeys.includes(key)).sort(),
-    );
-    expect(new Set(dropped).size).toBe(dropped.length);
-
-    filteredDisposer();
-    unfilteredDisposer();
+  it("the boot log's filteredTools is exactly the sorted set difference between both registration paths", async () => {
+    const f = await bootFilteredToolsLog();
+    try {
+      expect(f.boots).toHaveLength(2);
+      const filteredFields = f.boots[1]?.["1"] as
+        | Record<string, unknown>
+        | undefined;
+      const dropped = filteredFields?.filteredTools as string[];
+      // WHAT THIS PROVES: `filteredTools` is EXACTLY the set difference between
+      // the two boots' registered names, sorted and duplicate-free — the names
+      // the filtered boot dropped and nothing else. Both registration paths
+      // contribute, so neither can silently stop reporting, and no path can
+      // report a key it did not actually drop.
+      expect(dropped).toEqual(
+        f.allKeys.filter((key) => !f.keptKeys.includes(key)).sort(),
+      );
+      expect(new Set(dropped).size).toBe(dropped.length);
+    } finally {
+      await f.dispose();
+    }
   });
 
   // ── Host tool-name collision fallback ────────────────────────────────────
@@ -1876,13 +2167,13 @@ describe("dsh plugin apply()", () => {
   /** Root-logger transport capturing every entry as a parsed log object. */
   const captureLogEntries = (): Array<Record<string, unknown>> => {
     const entries: Array<Record<string, unknown>> = [];
-    getRootLogger().attachTransport((entry) => {
+    logCleanups.push(getRootLogger().attachTransport((entry) => {
       try {
         entries.push(JSON.parse(JSON.stringify(entry)) as Record<string, unknown>);
       } catch {
         // A log object this test cannot serialize is not a boot entry.
       }
-    });
+    }));
     return entries;
   };
 
@@ -2479,225 +2770,187 @@ describe("dsh plugin apply()", () => {
     expect(listeners.get("session/event") ?? []).toHaveLength(0);
   });
 
-  it("registers /rolebox routes when ctx.get('webServer') returns a registrar", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-    const registered: DshWebRouteLike[] = [];
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        registered.push(route);
-        return () => {
-          const i = registered.indexOf(route);
-          if (i >= 0) registered.splice(i, 1);
-        };
-      },
-    };
-    const { ctx } = createFakeCtx({ webServer: fakeWebServer });
-
-    const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
-
-    // The seam registered the COMPOSED /rolebox prefix route exactly once —
-    // the real host webserver rejects duplicate (kind, path) registrations
-    // (`webserver: duplicate prefix route "/rolebox"`, lib/index.js:54-55),
-    // so the role-switch surface and the monitor surface share one handler —
-    // PLUS the log view's own `/rolebox/logs` prefix route: a different
-    // (kind, path) pair, so the duplicate check cannot fire and the host
-    // resolves by LONGEST prefix.
-    expect(disposer.stats.webRouteRegistered).toBe(true);
-    expect(disposer.stats.monitorRouteRegistered).toBe(true);
-    expect(disposer.stats.logsRouteRegistered).toBe(true);
-    expect(registered).toHaveLength(2);
-    const route = registered.find((candidate) => candidate.path === "/rolebox")!;
-    expect(route.kind).toBe("prefix");
-    expect(typeof route.handler).toBe("function");
-    const logsRoute = registered.find(
-      (candidate) => candidate.path === ROLEBOX_LOGS_ROUTE_PREFIX,
-    )!;
-    expect(logsRoute).toBeDefined();
-    expect(logsRoute.kind).toBe("prefix");
-    expect(typeof logsRoute.handler).toBe("function");
-
-    // The single composed handler serves BOTH surfaces: the role-switch
-    // surface (/roles — a bare JSON array) and the monitor surface
-    // (/status — the composed runtime snapshot, /metrics — the dispatch
-    // metrics snapshot).
-    const roles = await invoke(route.handler, "GET", "/rolebox/roles");
-    expect(roles.status).toBe(200);
-    expect(Array.isArray(JSON.parse(roles.text))).toBe(true);
-
-    const metrics = await invoke(route.handler, "GET", "/rolebox/metrics");
-    expect(metrics.status).toBe(200);
-    const metricsBody = JSON.parse(metrics.text) as {
-      counters: Record<string, unknown>;
-      gauges: Record<string, unknown>;
-      histograms: Record<string, unknown>;
-    };
-    expect(typeof metricsBody.counters).toBe("object");
-    expect(typeof metricsBody.gauges).toBe("object");
-    expect(typeof metricsBody.histograms).toBe("object");
-
-    const status = await invoke(route.handler, "GET", "/rolebox/status");
-    expect(status.status).toBe(200);
-    const statusBody = JSON.parse(status.text) as {
-      ok: boolean;
-      loops: { count: number; states: unknown[] };
-      engineGraphs: unknown[];
-      sessions: {
-        count: number;
-        mostRecentId: string | null;
-        activeRoles: Record<string, string | null>;
-      };
-    };
-    expect(statusBody.ok).toBe(true);
-    expect(typeof statusBody.loops.count).toBe("number");
-    expect(Array.isArray(statusBody.loops.states)).toBe(true);
-    expect(Array.isArray(statusBody.engineGraphs)).toBe(true);
-    expect(typeof statusBody.sessions.count).toBe("number");
-    expect(statusBody.sessions.mostRecentId).toBeNull();
-    expect(statusBody.sessions.activeRoles).toEqual({});
-
-    // The fiber disposer unmounts BOTH registrations.
-    disposer();
-    expect(registered).toHaveLength(0);
-  });
-
-  it("registers the /rolebox/logs route whenever the web server service is present", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-    const registered: DshWebRouteLike[] = [];
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        registered.push(route);
-        return () => {
-          const i = registered.indexOf(route);
-          if (i >= 0) registered.splice(i, 1);
-        };
-      },
-    };
-    const { ctx } = createFakeCtx({ webServer: fakeWebServer });
-
-    const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
-
-    // Proven against the REGISTRAR, not only the stats flag: `/rolebox/logs`
-    // is IN the registration table, beside the composed `/rolebox` route — a
-    // distinct (kind, path) pair, so the host's duplicate check cannot fire.
-    expect(disposer.stats.logsRouteRegistered).toBe(true);
-    expect(registered.some((route) => route.path === "/rolebox")).toBe(true);
-    const logsRoute = registered.find(
-      (route) => route.path === ROLEBOX_LOGS_ROUTE_PREFIX,
-    );
-    expect(logsRoute).toBeDefined();
-    expect(logsRoute!.kind).toBe("prefix");
-    expect(logsRoute!.path).toBe("/rolebox/logs");
-    expect(typeof logsRoute!.handler).toBe("function");
-
-    // …and the registered handler really serves the read-only view: one poll
-    // answers 200 with exactly the five keys `readLogView` returns. A missing
-    // log directory is an empty set rather than an error, so this drive READS
-    // (and never writes) the log location the writer's chain resolves.
-    const poll = await invoke(logsRoute!.handler, "GET", "/rolebox/logs");
-    expect(poll.status).toBe(200);
-    const body = JSON.parse(poll.text) as Record<string, unknown>;
-    expect(Object.keys(body).sort()).toEqual([
-      "cursor",
-      "records",
-      "skippedLines",
-      "source",
-      "truncated",
-    ]);
-    expect(Array.isArray(body.records)).toBe(true);
-
-    // Read-only: a known path with another method is 405 before any handler
-    // runs, so the mounted surface has no write.
-    const write = await invoke(logsRoute!.handler, "POST", "/rolebox/logs");
-    expect(write.status).toBe(405);
-
-    // The fiber disposer unmounts this registration too.
-    disposer();
-    expect(registered).toHaveLength(0);
-  });
-
-  it("registers each /rolebox prefix exactly once when the host rejects duplicate prefixes", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-    // Mirror the real @deepseek-ai/dsh-host-webserver register(): duplicate
-    // (kind, path) pairs THROW (`webserver: duplicate prefix route
-    // "/rolebox"`, lib/index.js:54-55) — a tolerant array double would never
-    // surface the collision this test guards against.
-    const registered: DshWebRouteLike[] = [];
-    const seenPaths = new Set<string>();
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        if (seenPaths.has(route.path)) {
-          throw new Error(
-            `webserver: duplicate ${route.kind} route "${route.path}"`,
-          );
-        }
-        seenPaths.add(route.path);
-        registered.push(route);
-        return () => {
-          const i = registered.indexOf(route);
-          if (i >= 0) registered.splice(i, 1);
-        };
-      },
-    };
-    const { ctx } = createFakeCtx({ webServer: fakeWebServer });
-
-    const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
-
-    // TWO registrations — `/rolebox` (composed) and `/rolebox/logs` — and no
-    // duplicate: the strict double above throws on a repeated path, so
-    // reaching this line proves each prefix was registered exactly once, and
-    // every surface reports registered.
-    expect(registered.map((candidate) => candidate.path).sort()).toEqual([
-      "/rolebox",
-      "/rolebox/logs",
-    ]);
-    expect(seenPaths.size).toBe(2);
-    expect(disposer.stats.webRouteRegistered).toBe(true);
-    expect(disposer.stats.monitorRouteRegistered).toBe(true);
-    expect(disposer.stats.logsRouteRegistered).toBe(true);
-
-    const composed = registered.find((candidate) => candidate.path === "/rolebox")!;
-    const roles = await invoke(composed.handler, "GET", "/rolebox/roles");
-    expect(roles.status).toBe(200);
-    expect(Array.isArray(JSON.parse(roles.text))).toBe(true);
-    const status = await invoke(composed.handler, "GET", "/rolebox/status");
-    expect(status.status).toBe(200);
-    const metrics = await invoke(composed.handler, "GET", "/rolebox/metrics");
-    expect(metrics.status).toBe(200);
-
-    disposer();
-    expect(registered).toHaveLength(0);
-  });
-
-  it("POST /rolebox/reload refreshes the route, skill, and prompt consumers", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-
-    // Host web server registrar — captures the composed /rolebox route so the
-    // test drives the reload + role-switch surface exactly as the monitor
-    // panel does.
-    const registered: DshWebRouteLike[] = [];
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        registered.push(route);
-        return () => {
-          const i = registered.indexOf(route);
-          if (i >= 0) registered.splice(i, 1);
-        };
-      },
-    };
-
-    // The switch persists through the workspace-rooted active-role store;
-    // isolate process.cwd() so the sidecar lands in tmpDir.
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
+  it("registers the composed /rolebox route and /rolebox/logs route with stats and unmounts both on dispose", async () => {
+    const f = await bootRouteRegistration();
     try {
-      const { ctx, sections, skillRegistrations, skillInvalidationCount } =
-        createFakeCtx({
-          webServer: fakeWebServer,
-          systemPrompt: true,
-          skills: true,
-        });
+      // The seam registered the COMPOSED /rolebox prefix route exactly once —
+      // the real host webserver rejects duplicate (kind, path) registrations
+      // (`webserver: duplicate prefix route "/rolebox"`, lib/index.js:54-55),
+      // so the role-switch surface and the monitor surface share one handler —
+      // PLUS the log view's own `/rolebox/logs` prefix route: a different
+      // (kind, path) pair, so the duplicate check cannot fire and the host
+      // resolves by LONGEST prefix.
+      expect(f.disposer.stats.webRouteRegistered).toBe(true);
+      expect(f.disposer.stats.monitorRouteRegistered).toBe(true);
+      expect(f.disposer.stats.logsRouteRegistered).toBe(true);
+      expect(f.registered).toHaveLength(2);
+      const route = f.registered.find((candidate) => candidate.path === "/rolebox")!;
+      expect(route.kind).toBe("prefix");
+      expect(typeof route.handler).toBe("function");
+      const logsRoute = f.registered.find(
+        (candidate) => candidate.path === ROLEBOX_LOGS_ROUTE_PREFIX,
+      )!;
+      expect(logsRoute).toBeDefined();
+      expect(logsRoute.kind).toBe("prefix");
+      expect(typeof logsRoute.handler).toBe("function");
 
-      const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+      // The fiber disposer unmounts BOTH registrations.
+      await f.disposer();
+      expect(f.registered).toHaveLength(0);
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("serves role-switch and monitor surfaces through the composed /rolebox handler", async () => {
+    const f = await bootRouteRegistration();
+    try {
+      const route = f.registered.find((candidate) => candidate.path === "/rolebox")!;
+      // The single composed handler serves BOTH surfaces: the role-switch
+      // surface (/roles — a bare JSON array) and the monitor surface
+      // (/status — the composed runtime snapshot, /metrics — the dispatch
+      // metrics snapshot).
+      const roles = await invoke(route.handler, "GET", "/rolebox/roles");
+      expect(roles.status).toBe(200);
+      expect(Array.isArray(JSON.parse(roles.text))).toBe(true);
+
+      const metrics = await invoke(route.handler, "GET", "/rolebox/metrics");
+      expect(metrics.status).toBe(200);
+      const metricsBody = JSON.parse(metrics.text) as {
+        counters: Record<string, unknown>;
+        gauges: Record<string, unknown>;
+        histograms: Record<string, unknown>;
+      };
+      expect(typeof metricsBody.counters).toBe("object");
+      expect(typeof metricsBody.gauges).toBe("object");
+      expect(typeof metricsBody.histograms).toBe("object");
+
+      const status = await invoke(route.handler, "GET", "/rolebox/status");
+      expect(status.status).toBe(200);
+      const statusBody = JSON.parse(status.text) as {
+        ok: boolean;
+        loops: { count: number; states: unknown[] };
+        engineGraphs: unknown[];
+        sessions: {
+          count: number;
+          mostRecentId: string | null;
+          activeRoles: Record<string, string | null>;
+        };
+      };
+      expect(statusBody.ok).toBe(true);
+      expect(typeof statusBody.loops.count).toBe("number");
+      expect(Array.isArray(statusBody.loops.states)).toBe(true);
+      expect(Array.isArray(statusBody.engineGraphs)).toBe(true);
+      expect(typeof statusBody.sessions.count).toBe("number");
+      expect(statusBody.sessions.mostRecentId).toBeNull();
+      expect(statusBody.sessions.activeRoles).toEqual({});
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("registers the /rolebox/logs prefix beside /rolebox and unmounts both on dispose", async () => {
+    const f = await bootRouteRegistration();
+    try {
+      // Proven against the REGISTRAR, not only the stats flag: `/rolebox/logs`
+      // is IN the registration table, beside the composed `/rolebox` route — a
+      // distinct (kind, path) pair, so the host's duplicate check cannot fire.
+      expect(f.disposer.stats.logsRouteRegistered).toBe(true);
+      expect(f.registered.some((route) => route.path === "/rolebox")).toBe(true);
+      const logsRoute = f.registered.find(
+        (route) => route.path === ROLEBOX_LOGS_ROUTE_PREFIX,
+      );
+      expect(logsRoute).toBeDefined();
+      expect(logsRoute!.kind).toBe("prefix");
+      expect(logsRoute!.path).toBe("/rolebox/logs");
+      expect(typeof logsRoute!.handler).toBe("function");
+
+      // The fiber disposer unmounts this registration too.
+      await f.disposer();
+      expect(f.registered).toHaveLength(0);
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("serves read-only log polling with the five-key view and rejects writes with 405", async () => {
+    const f = await bootRouteRegistration();
+    try {
+      const logsRoute = f.registered.find(
+        (route) => route.path === ROLEBOX_LOGS_ROUTE_PREFIX,
+      )!;
+      // …and the registered handler really serves the read-only view: one poll
+      // answers 200 with exactly the five keys `readLogView` returns. A missing
+      // log directory is an empty set rather than an error, so this drive READS
+      // (and never writes) the log location the writer's chain resolves.
+      const poll = await invoke(logsRoute.handler, "GET", "/rolebox/logs");
+      expect(poll.status).toBe(200);
+      const body = JSON.parse(poll.text) as Record<string, unknown>;
+      expect(Object.keys(body).sort()).toEqual([
+        "cursor",
+        "records",
+        "skippedLines",
+        "source",
+        "truncated",
+      ]);
+      expect(Array.isArray(body.records)).toBe(true);
+
+      // Read-only: a known path with another method is 405 before any handler
+      // runs, so the mounted surface has no write.
+      const write = await invoke(logsRoute.handler, "POST", "/rolebox/logs");
+      expect(write.status).toBe(405);
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("registers each /rolebox prefix exactly once when the host rejects duplicate prefixes and unmounts them", async () => {
+    const f = await bootRouteRegistration({ rejectDuplicates: true });
+    try {
+      // TWO registrations — `/rolebox` (composed) and `/rolebox/logs` — and no
+      // duplicate: the strict double above throws on a repeated path, so
+      // reaching this line proves each prefix was registered exactly once, and
+      // every surface reports registered.
+      expect(f.registered.map((candidate) => candidate.path).sort()).toEqual([
+        "/rolebox",
+        "/rolebox/logs",
+      ]);
+      expect(f.seenPaths.size).toBe(2);
+      expect(f.disposer.stats.webRouteRegistered).toBe(true);
+      expect(f.disposer.stats.monitorRouteRegistered).toBe(true);
+      expect(f.disposer.stats.logsRouteRegistered).toBe(true);
+
+      await f.disposer();
+      expect(f.registered).toHaveLength(0);
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("serves roles, status and metrics through the composed /rolebox route on a duplicate-rejecting host", async () => {
+    const f = await bootRouteRegistration({ rejectDuplicates: true });
+    try {
+      const composed = f.registered.find((candidate) => candidate.path === "/rolebox")!;
+      const roles = await invoke(composed.handler, "GET", "/rolebox/roles");
+      expect(roles.status).toBe(200);
+      expect(Array.isArray(JSON.parse(roles.text))).toBe(true);
+      const status = await invoke(composed.handler, "GET", "/rolebox/status");
+      expect(status.status).toBe(200);
+      const metrics = await invoke(composed.handler, "GET", "/rolebox/metrics");
+      expect(metrics.status).toBe(200);
+    } finally {
+      await f.disposer();
+    }
+  });
+
+  it("POST /rolebox/reload re-discovers roles, invalidates the skill catalog and refreshes the route consumer", async () => {
+    const { fakeWebServer, registered } = createRouteRegistrar();
+    const f = await bootTempCwdWebFixture({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+      skills: true,
+    });
+    try {
       const route = registered[0];
       expect(route).toBeDefined();
 
@@ -2706,10 +2959,10 @@ describe("dsh plugin apply()", () => {
       expect(
         roleIds(await invoke(route.handler, "GET", "/rolebox/roles")),
       ).toEqual(["tester"]);
-      expect(skillRegistrations).toHaveLength(1);
-      const provider = skillRegistrations[0].provider;
+      expect(f.skillRegistrations).toHaveLength(1);
+      const provider = f.skillRegistrations[0].provider;
       expect((await provider.list({})).map((candidate) => candidate.name)).toEqual([]);
-      expect(skillInvalidationCount()).toBe(0);
+      expect(f.skillInvalidationCount()).toBe(0);
 
       // Activate the boot role so its skills become candidates (the provider
       // advertises the active ∪ default roles).
@@ -2725,7 +2978,7 @@ describe("dsh plugin apply()", () => {
       writeRoleYaml("reloader", RELOADED_ROLE);
       writeRoleSkill("reloader", "reload-skill");
 
-      const invalidationsBefore = skillInvalidationCount();
+      const invalidationsBefore = f.skillInvalidationCount();
 
       // The reload route succeeds and reports the re-discovered set.
       const reload = await invoke(route.handler, "POST", "/rolebox/reload");
@@ -2738,12 +2991,37 @@ describe("dsh plugin apply()", () => {
       });
 
       // The live skill catalog was invalidated exactly once for the reload.
-      expect(skillInvalidationCount()).toBe(invalidationsBefore + 1);
+      expect(f.skillInvalidationCount()).toBe(invalidationsBefore + 1);
 
       // Route consumer: the re-synced registrar advertises the new role.
       expect(
         roleIds(await invoke(route.handler, "GET", "/rolebox/roles")),
       ).toEqual(["reloader", "tester"]);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it("POST /rolebox/reload refreshes the prompt and skill consumers for the new role", async () => {
+    const { fakeWebServer, registered } = createRouteRegistrar();
+    const f = await bootTempCwdWebFixture({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+      skills: true,
+    });
+    try {
+      const route = registered[0];
+      const switched = await invoke(
+        route.handler,
+        "POST",
+        "/rolebox/roles/switch",
+        JSON.stringify({ role: "tester", session: "s1" }),
+      );
+      expect(switched.status).toBe(200);
+      writeRoleYaml("reloader", RELOADED_ROLE);
+      writeRoleSkill("reloader", "reload-skill");
+      const reload = await invoke(route.handler, "POST", "/rolebox/reload");
+      expect(reload.status).toBe(200);
 
       // Prompt consumer: switching to the new role makes the rolebox:role
       // section serve its freshly resolved prompt (through the registrar the
@@ -2758,19 +3036,33 @@ describe("dsh plugin apply()", () => {
       // The resolved prompt carries the role's `## Available skills` section
       // after its own text, so assert the prompt prefix.
       expect(
-        sections[0].text({ agent: { id: "s1" }, sessionID: "s1" }),
+        f.sections[0].text({ agent: { id: "s1" }, sessionID: "s1" }),
       ).toStartWith("## Role instructions\n\nYou are a reloaded role.");
 
       // Skill consumer: the provider re-reads the SAME captured roles array on
       // every list(), so the new role's skill is advertised after the reload.
+      const provider = f.skillRegistrations[0].provider;
       expect(
         (await provider.list({})).map((candidate) => candidate.name),
       ).toContain("reload-skill");
+    } finally {
+      await f.dispose();
+    }
+  });
 
-      disposer();
+  it("POST /rolebox/reload unmounts the registered route on dispose", async () => {
+    const { fakeWebServer, registered } = createRouteRegistrar();
+    const f = await bootTempCwdWebFixture({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+      skills: true,
+    });
+    try {
+      expect(registered.find((route) => route.path === "/rolebox")).toBeDefined();
+      await f.dispose();
       expect(registered).toHaveLength(0);
     } finally {
-      process.chdir(cwd);
+      await f.dispose();
     }
   });
 
@@ -2832,41 +3124,16 @@ describe("dsh plugin apply()", () => {
     disposer();
   });
 
-  it("registers rolebox system-prompt contributions; the section provider serves the active role's prompt", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-
-    // Host web server registrar — captures the registered /rolebox route so
-    // the test can drive the switcher's REST surface (POST /roles/switch).
-    const registeredRoutes: DshWebRouteLike[] = [];
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        registeredRoutes.push(route);
-        return () => {
-          const i = registeredRoutes.indexOf(route);
-          if (i >= 0) registeredRoutes.splice(i, 1);
-        };
-      },
-    };
-
-    // The switch below persists through the workspace-rooted active-role
-    // store; isolate process.cwd() so the sidecar lands in tmpDir
-    // instead of the developer's project state.
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
+  it("registers rolebox system-prompt contributions alongside roles and tools", async () => {
+    const { fakeWebServer, registered } = createRouteRegistrar();
+    const f = await bootTempCwdWebFixture({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+      config: { browseUse: true },
+    });
     try {
-      const { ctx, sections, contexts } = createFakeCtx({
-        webServer: fakeWebServer,
-        systemPrompt: true,
-      });
-
-      // Both families are pinned ON: the computer family is on by default, and
-      // an explicit `browseUse: true` registers the browse family even on a
-      // machine where the optional Playwright driver is absent.
-      const disposer = await applyTracked(ctx, {
-        roleboxDir: tmpDir,
-        browseUse: true,
-      } as DshPluginConfig);
-      const stats = disposer.stats;
+      const { sections, contexts } = f;
+      const stats = f.disposer.stats;
 
       expect(sections).toHaveLength(1);
       expect(sections[0].name).toBe("rolebox:role");
@@ -2889,13 +3156,27 @@ describe("dsh plugin apply()", () => {
       // register alongside the contributions.
       expect(stats.resolved).toBeGreaterThanOrEqual(1);
       expect(stats.registeredTools).toBeGreaterThanOrEqual(1);
+      expect(registered.find((route) => route.path === "/rolebox")).toBeDefined();
+    } finally {
+      await f.dispose();
+    }
+  });
 
+  it("serves the active role prompt and context contributions after switching role", async () => {
+    const { fakeWebServer, registered } = createRouteRegistrar();
+    const f = await bootTempCwdWebFixture({
+      webServer: fakeWebServer,
+      systemPrompt: true,
+      config: { browseUse: true },
+    });
+    try {
+      const { sections, contexts } = f;
       // Activate the role via the switcher: the /rolebox switch route delegates
       // to DshRoleSwitcher.activate(role, session) — the session rides in the
       // POST body (`{ role, session }`; the `?session=` query is only honored
       // by the GET/DELETE handlers).
       const sessionId = "session-1";
-      const route = registeredRoutes[0];
+      const route = registered[0];
       expect(route).toBeDefined();
       const switched = await invoke(
         route.handler,
@@ -2931,70 +3212,33 @@ describe("dsh plugin apply()", () => {
       expect(contexts[5].order).toBe(30);
       expect(browse).toContain("browse_snapshot");
       expect(browse).toContain("browse_open");
-
-      disposer();
     } finally {
-      process.chdir(cwd);
+      await f.dispose();
     }
   });
 
-  it("roots the active-role store at process.cwd(), not dirs.configDir", async () => {
-    writeRoleYaml("tester", SIMPLE_ROLE);
-
-    // Capture the /rolebox route so the test can drive a switch through the
-    // switcher's REST surface (POST /roles/switch).
-    const registeredRoutes: DshWebRouteLike[] = [];
-    const fakeWebServer: DshWebServerRouteRegistrar = {
-      register(route: DshWebRouteLike): () => void {
-        registeredRoutes.push(route);
-        return () => {
-          const i = registeredRoutes.indexOf(route);
-          if (i >= 0) registeredRoutes.splice(i, 1);
-        };
-      },
-    };
-
-    // The plugin roots the sidecar at process.cwd() — isolate it in tmpDir.
-    const cwd = process.cwd();
-    process.chdir(tmpDir);
+  it("hydrates the active role from the workspace sidecar rooted at process.cwd(), not dirs.configDir", async () => {
+    const f = await bootActiveRoleSidecarFixture();
     try {
-      // Pre-seed the workspace sidecar (the ActiveRoleStore envelope) for a
-      // session, then boot: the plugin's store MUST hydrate the shared holder
-      // from THIS file. If it were rooted at dirs.configDir (the dsh home) the
-      // seed would be invisible and no role would be active.
-      const sidecar = join(
-        process.cwd(),
-        ".rolebox",
-        "state",
-        `activerole-${shortHash(process.cwd())}.json`,
-      );
-      mkdirSync(dirname(sidecar), { recursive: true });
-      writeFileSync(
-        sidecar,
-        JSON.stringify({
-          version: 1,
-          sessions: [{ sessionId: "s1", roleId: "tester", updatedAt: Date.now() }],
-        }),
-        "utf-8",
-      );
-
-      const { ctx, sections } = createFakeCtx({
-        webServer: fakeWebServer,
-        systemPrompt: true,
-      });
-      const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
-
+      const { sections } = f;
       // Read side: the hydrated selection is live — the prompt section
       // resolves the active role seeded in the workspace sidecar.
       expect(
         sections[0].text({ agent: { id: "s1" }, sessionID: "s1" }),
       ).toStartWith("## Role instructions\n\nYou are a test role.");
+    } finally {
+      await f.dispose();
+    }
+  });
 
+  it("persists route role switches to the workspace sidecar rooted at process.cwd()", async () => {
+    const f = await bootActiveRoleSidecarFixture();
+    try {
       // Write side: a switch through the host route persists to the SAME
       // workspace sidecar. The holder's save is fire-and-forget, so poll
       // briefly for the async atomic write to land.
       const switched = await invoke(
-        registeredRoutes[0].handler,
+        f.registeredRoutes[0].handler,
         "POST",
         "/rolebox/roles/switch",
         JSON.stringify({ role: "tester", session: "s2" }),
@@ -3004,27 +3248,19 @@ describe("dsh plugin apply()", () => {
       type Sidecar = {
         sessions?: Array<{ sessionId: string; roleId: string | null }>;
       };
-      let persisted: Sidecar = {};
-      const deadline = Date.now() + 1000;
-      while (Date.now() < deadline) {
-        try {
-          persisted = JSON.parse(readFileSync(sidecar, "utf-8")) as Sidecar;
-          if (persisted.sessions?.some((e) => e.sessionId === "s2")) break;
-        } catch {
-          // not written yet — keep polling
-        }
-        await new Promise((r) => setTimeout(r, 10));
-      }
+      await vi.waitFor(() => {
+        const parsed = JSON.parse(readFileSync(f.sidecar, "utf-8")) as Sidecar;
+        expect(parsed.sessions?.find((e) => e.sessionId === "s2")?.roleId).toBe("tester");
+      });
+      const persisted = JSON.parse(readFileSync(f.sidecar, "utf-8")) as Sidecar;
       expect(persisted.sessions?.find((e) => e.sessionId === "s2")?.roleId).toBe(
         "tester",
       );
       expect(persisted.sessions?.find((e) => e.sessionId === "s1")?.roleId).toBe(
         "tester",
       );
-
-      disposer();
     } finally {
-      process.chdir(cwd);
+      await f.dispose();
     }
   });
 
@@ -3247,6 +3483,16 @@ describe("dsh attachment seam probe", () => {
       ({ get: (name: string) => (name === id ? service : undefined) }) as unknown as DshPluginContext;
     expect(probeAttachments(named("attachments"))).toBe(service);
     expect(probeAttachments(named("attachment"))).toBe(service);
+  });
+
+  it("falls back to the named service when the property read throws", () => {
+    const ctx = {
+      get: (name: string) => name === "attachments" ? service : undefined,
+      get attachments() {
+        throw new Error("sibling plugin fiber");
+      },
+    } as unknown as DshPluginContext;
+    expect(probeAttachments(ctx)).toBe(service);
   });
 
   it("answers absent for a missing or non-conforming service (never a throw)", () => {
@@ -3745,23 +3991,13 @@ describe("dsh bundle patch files", () => {
 
 describe("dsh-plugin import hygiene", () => {
   const FILE = resolve(import.meta.dirname, "../../../src/entries/dsh.ts");
-
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
-    }
-    return specifiers;
-  }
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
 
   it("contains no @opencode-ai or @deepseek-ai imports", () => {
-    const specifiers = extractImportSpecifiers(readFileSync(FILE, "utf-8"));
-    const forbidden = specifiers.filter(
-      (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-    );
-    expect(forbidden, `${FILE} imports platform SDK packages`).toEqual([]);
+    const source = readSource(FILE);
+    // Positive control: the AST scan observes the entry's real adapter imports.
+    expect(hasImport(source, "../platform/adapters/dsh/entry/tool-registration.ts")).toBe(true);
+    expect(forbiddenImports(source, isPlatformSdk), `${FILE} imports platform SDK packages`).toEqual([]);
   });
 });

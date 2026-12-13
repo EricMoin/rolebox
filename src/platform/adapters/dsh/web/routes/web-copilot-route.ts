@@ -31,9 +31,11 @@
  *
  * The optional `intent` says WHY the browser asked: an absent field means
  * `"auto"` (the session went idle and the composer was empty), while
- * `"manual"` means the human clicked the suggestion button. It only selects
- * the prompt's `[none]` rule — `auto` stays conservative, `manual` can consider
- * grounded follow-ups but may also abstain — and never changes the response shape.
+ * `"manual"` means the human clicked the suggestion button. It selects the
+ * prompt's `[none]` rule and, for `"auto"`, strips tool-summary lines before
+ * prompt assembly — `auto` stays conservative, `manual` keeps tool summaries
+ * for the human-reviewed card and may also abstain — and never changes the
+ * response shape.
  *
  * Operational notes:
  *   - The request body is capped at 8192 bytes and drained when oversized, so
@@ -51,19 +53,23 @@
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createSubLogger, formatError } from "../../../../../logger.ts";
+import { createSubLogger } from "../../../../../logger.ts";
 import type { CopilotDraftIntent } from "../copilot-intent.ts";
 import type { CopilotSuggester } from "../copilot-suggest.ts";
 import {
-  errorBody,
+  ROLEBOX_ROUTE_PREFIX,
   isRecord,
-  readRequestBody,
+} from "./web-route-contract.ts";
+import {
+  errorBody,
+  handleRouteError,
+  readJsonBody,
   removeListener,
   sendJson,
 } from "./web-route-http.ts";
 
 /** Exact path owned by this route under the composed `/rolebox` prefix. */
-export const COPILOT_SUGGEST_ROUTE_PATH = "/rolebox/copilot/suggest";
+export const COPILOT_SUGGEST_ROUTE_PATH = `${ROLEBOX_ROUTE_PREFIX}/copilot/suggest`;
 
 /** Fixed request-body cap for the suggestion route (8 KiB). */
 export const COPILOT_SUGGEST_MAX_BODY_BYTES = 8192;
@@ -143,18 +149,13 @@ export class DshCopilotSuggestWebRoute {
         return sendJson(res, 405, errorBody("Method not allowed"));
       }
 
-      const body = await readRequestBody(req, this.maxBodyBytes);
-      if (body.aborted) return; // client is gone; nothing can be written
-      if (body.tooLarge) {
-        return sendJson(res, 413, errorBody("Request body too large"));
+      const body = await readJsonBody(req, this.maxBodyBytes);
+      if (!body.ok) {
+        // Client is gone; nothing can be written.
+        if (body.aborted) return;
+        return sendJson(res, body.status, errorBody(body.error));
       }
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body.text);
-      } catch {
-        return sendJson(res, 400, errorBody("Invalid JSON body"));
-      }
+      const parsed = body.value;
       if (
         !isRecord(parsed) ||
         typeof parsed.session !== "string" ||
@@ -162,6 +163,7 @@ export class DshCopilotSuggestWebRoute {
       ) {
         return sendJson(res, 400, errorBody("Missing or invalid 'session' field"));
       }
+      const sessionId = parsed.session;
 
       // `intent` is optional: absent means the automatic idle request. A
       // present value must be exactly one of the two known intents, so a typo
@@ -194,7 +196,7 @@ export class DshCopilotSuggestWebRoute {
 
       try {
         const result = await this.suggest(
-          parsed.session,
+          sessionId,
           controller.signal,
           intent,
         );
@@ -205,7 +207,7 @@ export class DshCopilotSuggestWebRoute {
         }
         if (result.status === "disabled") {
           this._log.debug("Copilot draft suggestions disabled", {
-            session: parsed.session,
+            session: sessionId,
             reason: result.reason,
           });
           return sendJson(res, 200, {
@@ -216,7 +218,7 @@ export class DshCopilotSuggestWebRoute {
         }
         if (result.status === "none") {
           this._log.debug("Copilot draft suggestion found nothing", {
-            session: parsed.session,
+            session: sessionId,
             reason: result.reason,
           });
           return sendJson(res, 200, { ok: true, status: "none" });
@@ -230,17 +232,10 @@ export class DshCopilotSuggestWebRoute {
         });
       } finally {
         removeListener(req, "close", onRequestClose);
-        if (typeof res.off === "function") res.off("close", onResponseClose);
+        removeListener(res, "close", onResponseClose);
       }
     } catch (err) {
-      this._log.error("Copilot suggest route handler failed", {
-        error: formatError(err),
-      });
-      if (res.headersSent) {
-        if (!res.writableEnded) res.end();
-        return;
-      }
-      return sendJson(res, 500, errorBody("Internal server error"));
+      handleRouteError(res, this._log, "Copilot suggest route handler failed", err);
     }
   }
 }

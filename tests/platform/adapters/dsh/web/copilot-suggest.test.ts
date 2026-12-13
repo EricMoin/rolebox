@@ -8,7 +8,7 @@
  * @module
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ISessionClient } from "../../../../../src/platform/ports/session-client.ts";
 import type { Message } from "../../../../../src/session/types.ts";
 import type {
@@ -576,15 +576,22 @@ describe("createCopilotSuggester — transcript and call", () => {
   });
 
   it("returns the suggestion with the configured model and a duration", async () => {
-    const llm = fakeLlm("Run the tests");
-    const suggest = createCopilotSuggester(deps({ llm: llm.llm }));
-    const result = await suggest("s1", signal());
-    expect(result.status).toBe("suggested");
-    if (result.status !== "suggested") return;
-    expect(result.text).toBe("Run the tests");
-    expect(result.model).toBe("test-model");
-    expect(result.ms).toBeGreaterThanOrEqual(0);
-    expect(llm.calls()).toBe(1);
+    const now = vi.spyOn(Date, "now")
+      .mockReturnValueOnce(1_000)
+      .mockReturnValueOnce(1_042);
+    try {
+      const llm = fakeLlm("Run the tests");
+      const suggest = createCopilotSuggester(deps({ llm: llm.llm }));
+      const result = await suggest("s1", signal());
+      expect(result.status).toBe("suggested");
+      if (result.status !== "suggested") return;
+      expect(result.text).toBe("Run the tests");
+      expect(result.model).toBe("test-model");
+      expect(result.ms).toBe(42);
+      expect(llm.calls()).toBe(1);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("maps a model miss to none with its stable reason", async () => {
@@ -615,6 +622,67 @@ describe("createCopilotSuggester — transcript and call", () => {
       status: "none",
       reason: "aborted",
     });
+    expect(llm.calls()).toBe(0);
+  });
+
+  it("returns aborted after the session existence await when the client leaves", async () => {
+    const llm = fakeLlm();
+    let resolveGet!: (value: unknown) => void;
+    const getPromise = new Promise<unknown>((resolve) => {
+      resolveGet = resolve;
+    });
+    let messagesCalls = 0;
+    const client = {
+      async get() {
+        return getPromise;
+      },
+      async messages() {
+        messagesCalls += 1;
+        return [];
+      },
+      async list() {
+        return [];
+      },
+    } as unknown as ISessionClient;
+    const suggest = createCopilotSuggester(deps({ sessionClient: client, llm: llm.llm }));
+    const controller = new AbortController();
+    const pending = suggest("s1", controller.signal);
+    controller.abort();
+    resolveGet({ id: "s1" });
+    await expect(pending).resolves.toEqual({ status: "none", reason: "aborted" });
+    expect(messagesCalls).toBe(0);
+    expect(llm.calls()).toBe(0);
+  });
+
+  it("returns aborted after transcript assembly when the client leaves", async () => {
+    const llm = fakeLlm();
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let resolveMessages!: (value: Message[]) => void;
+    const messagesPromise = new Promise<Message[]>((resolve) => {
+      resolveMessages = resolve;
+    });
+    const client = {
+      async get(id: string) {
+        return { id, directory: process.cwd() };
+      },
+      messages() {
+        markStarted();
+        return messagesPromise;
+      },
+      async list() {
+        return [];
+      },
+    } as unknown as ISessionClient;
+    const suggest = createCopilotSuggester(deps({ sessionClient: client, llm: llm.llm }));
+    const controller = new AbortController();
+    const pending = suggest("s1", controller.signal);
+    await started;
+    controller.abort();
+    resolveMessages([userMessage("add a retry to the fetch"), assistantMessage("where?")]);
+    await expect(pending).resolves.toEqual({ status: "none", reason: "aborted" });
     expect(llm.calls()).toBe(0);
   });
 });

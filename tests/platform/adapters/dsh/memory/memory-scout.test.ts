@@ -584,6 +584,22 @@ describe("DSH memory query scout", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("never calls the model for a partial AbortSignal-like payload", async () => {
+    const f = fixture();
+    seedLarge();
+    f.setSession(session(root, []));
+    const { llm, calls } = fakeLlm(fenced(["release notes"]));
+    f.install(llm);
+
+    const { result, decision } = await f.invoke(f.listeners[0], f.payload({
+      signal: { aborted: false, addEventListener() {} },
+    }));
+
+    expect(calls).toHaveLength(0);
+    expect(f.offers).toEqual([]);
+    expect(result).toBe(decision);
+  });
+
   it("installs the prompt handoff without an llm stream and disposes the listener", async () => {
     const f = fixture();
     f.setSession(session(root, []));
@@ -672,6 +688,46 @@ describe("DSH memory query scout", () => {
     await f.invoke(f.listeners[0], f.payload());
 
     expect(f.offers[0]?.queries).toEqual(["release notes"]);
+  });
+
+  it("caps fallback block-end text at the response limit and closes the iterator", async () => {
+    const f = fixture();
+    seedLarge();
+    f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
+    let returnCalls = 0;
+    const llm: DshMemoryScoutLlm = {
+      stream() {
+        return {
+          [Symbol.asyncIterator]() {
+            let sent = false;
+            return {
+              async next() {
+                if (sent) return { done: true as const, value: undefined };
+                sent = true;
+                const text = '{"queries":["release notes"],"pad":"' + "x".repeat(2100) + '"}';
+                return {
+                  done: false as const,
+                  value: { type: "block-end", index: 0, block: { type: "text", text } },
+                };
+              },
+              async return() {
+                returnCalls += 1;
+                return { done: true as const, value: undefined };
+              },
+            };
+          },
+        };
+      },
+    };
+    f.install(llm);
+
+    const { result, decision } = await f.invoke(f.listeners[0], f.payload());
+
+    // Truncation at the 2000-char cap removes the JSON closing brace, so the
+    // oversized fallback response is a miss rather than an unbounded read.
+    expect(f.offers).toEqual([]);
+    expect(returnCalls).toBe(1);
+    expect(result).toBe(decision);
   });
 
   it("uses the text deltas and ignores the repeated block-end text", async () => {
@@ -832,47 +888,103 @@ describe("DSH memory query scout", () => {
     };
     f.install(llm);
 
-    const { result, decision } = await f.invoke(f.listeners[0], f.payload());
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const pending = f.invoke(f.listeners[0], f.payload());
+      void pending.then(() => { settled = true; });
+      // The deadline boundary is virtual: still waiting one tick before it,
+      // then settled without sleeping real time.
+      await vi.advanceTimersByTimeAsync(9);
+      expect(settled).toBe(false);
+      expect(f.offers).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      const { result, decision } = await pending;
 
-    expect(f.offers).toEqual([]);
-    expect(result).toBe(decision);
+      expect(f.offers).toEqual([]);
+      expect(result).toBe(decision);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns the decision at the deadline when the stream ignores the abort", async () => {
-    const f = fixture({ timeoutMs: 20 });
-    seedLarge();
-    f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
-    let release: (() => void) | undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const requests: DshMemoryScoutRequest[] = [];
-    const llm: DshMemoryScoutLlm = {
-      stream(options) {
-        requests.push(options);
-        return (async function* () {
-          // Ignores options.signal entirely: only the deadline race can end
-          // the listener's wait.
-          await gate;
-          yield { type: "text-delta", index: 0, text: fenced(["late query"]) };
-        })();
-      },
-    };
-    f.install(llm);
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ timeoutMs: 20 });
+      seedLarge();
+      f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const requests: DshMemoryScoutRequest[] = [];
+      const llm: DshMemoryScoutLlm = {
+        stream(options) {
+          requests.push(options);
+          return (async function* () {
+            // Ignores options.signal entirely: only the deadline race can end
+            // the listener's wait.
+            await gate;
+            yield { type: "text-delta", index: 0, text: fenced(["late query"]) };
+          })();
+        },
+      };
+      f.install(llm);
 
-    const started = Date.now();
-    const { result, decision } = await f.invoke(f.listeners[0], f.payload());
-    const elapsed = Date.now() - started;
+      const pending = f.invoke(f.listeners[0], f.payload());
+      await vi.advanceTimersByTimeAsync(20);
+      const { result, decision } = await pending;
 
-    expect(elapsed).toBeLessThan(1000);
-    expect(requests[0]?.signal?.aborted).toBe(true);
-    expect(f.offers).toEqual([]);
-    expect(result).toBe(decision);
+      expect(requests[0]?.signal?.aborted).toBe(true);
+      expect(f.offers).toEqual([]);
+      expect(result).toBe(decision);
 
-    // Let the parked stream yield its late chunk: the deadline still wins.
-    release?.();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(f.offers).toEqual([]);
+      // Let the parked stream yield its late chunk: the deadline still wins.
+      release?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.offers).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes the stream iterator when the deadline wins over an abort-ignoring stream", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ timeoutMs: 20 });
+      seedLarge();
+      f.setSession(session(root, [userMessage(PROMPT, PROMPT_SEQ)]));
+      let returnCalls = 0;
+      const llm: DshMemoryScoutLlm = {
+        stream() {
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                // Never resolves and ignores the abort signal: only iterator
+                // cleanup on the deadline can release the underlying stream.
+                next: () => new Promise<IteratorResult<unknown>>(() => {}),
+                return: async () => {
+                  returnCalls += 1;
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          };
+        },
+      };
+      f.install(llm);
+
+      const pending = f.invoke(f.listeners[0], f.payload());
+      await vi.advanceTimersByTimeAsync(20);
+      const { result, decision } = await pending;
+
+      expect(result).toBe(decision);
+      expect(f.offers).toEqual([]);
+      expect(returnCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns the decision when the turn signal is already aborted", async () => {

@@ -25,6 +25,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -36,12 +37,23 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  forbiddenImports,
+  hasImport,
+  parseSourceText,
+  readSource,
+} from "../../../../helpers/ast-inspect.ts";
+import {
   ActiveRoleStore,
   ACTIVE_ROLE_STORE_VERSION,
   DEFAULT_ACTIVE_ROLE_MAX_SESSIONS,
   DEFAULT_ACTIVE_ROLE_TTL_MS,
 } from "../../../../../src/platform/adapters/dsh/roles/active-role-store.ts";
 import type { ActiveRoleEntry } from "../../../../../src/platform/adapters/dsh/roles/active-role-store.ts";
+import {
+  breakStaleLockFile,
+  releaseLockFile,
+  tryLockFile,
+} from "../../../../../src/platform/adapters/dsh/roles/active-role-lock.ts";
 import { shortHash } from "../../../../../src/utils/state-paths.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -135,7 +147,6 @@ describe("ActiveRoleStore persistence", () => {
   it("corrupt JSON → load() returns null without throwing", () => {
     mkdirSync(join(tempDir, ".rolebox", "state"), { recursive: true });
     writeFileSync(stateFileFor(tempDir), "not valid json {{{");
-    expect(() => store.load()).not.toThrow();
     expect(store.load()).toBeNull();
   });
 
@@ -312,6 +323,77 @@ describe("ActiveRoleStore cross-process writes", () => {
 
     expect(store.load()!.get("after-stale-lock")).toEqual(entry);
     expect(stateFilesEndingWith(tempDir, ".lock")).toEqual([]);
+  });
+
+  it("breaks an owned stale lock without leaving lock or quarantine siblings", () => {
+    const stateDir = join(tempDir, ".rolebox", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const lockPath = lockFileFor(tempDir);
+    writeFileSync(lockPath, JSON.stringify({ token: "dead-owner-token", pid: 999 }));
+    const longAgo = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, longAgo, longAgo);
+
+    const entry = makeEntry({ sessionId: "after-owned-stale-lock" });
+    store.saveSync(new Map([[entry.sessionId, entry]]));
+
+    expect(store.load()!.get("after-owned-stale-lock")).toEqual(entry);
+    const leftovers = readdirSync(stateDir).filter(
+      (file) =>
+        file.endsWith(".lock") ||
+        file.includes(".stale-") ||
+        file.includes(".release-"),
+    );
+    expect(leftovers).toEqual([]);
+  });
+});
+
+describe("active-role-lock primitives", () => {
+  let tempDir: string;
+  let lockPath: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "active-role-lock-"));
+    const stateDir = join(tempDir, ".rolebox", "state");
+    mkdirSync(stateDir, { recursive: true });
+    lockPath = join(stateDir, "active.lock");
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("records an owner token and only releases the lock it still owns", () => {
+    const logger = { warn: () => {} };
+
+    const attempt = tryLockFile(lockPath, logger);
+    expect(attempt.kind).toBe("held");
+    if (attempt.kind !== "held") throw new Error("expected held lock");
+    expect(JSON.parse(readFileSync(lockPath, "utf-8"))).toEqual({
+      token: attempt.lock.token,
+      pid: process.pid,
+    });
+    expect(tryLockFile(lockPath, logger)).toEqual({ kind: "busy" });
+
+    // Simulate our lock being broken after going stale and replaced by a new
+    // writer's lock: the old holder's release must not delete the new lock.
+    writeFileSync(lockPath, JSON.stringify({ token: "new-owner-token", pid: 4242 }));
+    releaseLockFile(attempt.lock);
+    expect(existsSync(lockPath)).toBe(true);
+    expect(JSON.parse(readFileSync(lockPath, "utf-8"))).toEqual({
+      token: "new-owner-token",
+      pid: 4242,
+    });
+
+    // A fresh lock with an owner token is never mistaken for a stale one.
+    expect(breakStaleLockFile(lockPath)).toBe(false);
+    expect(existsSync(lockPath)).toBe(true);
+
+    // Releasing the current owner removes its own lock file.
+    rmSync(lockPath);
+    const owned = tryLockFile(lockPath, logger);
+    if (owned.kind !== "held") throw new Error("expected held lock");
+    releaseLockFile(owned.lock);
+    expect(existsSync(lockPath)).toBe(false);
   });
 });
 
@@ -536,6 +618,26 @@ describe("ActiveRoleStore lifecycle / GC (prune on load)", () => {
     expect(loaded!.size).toBe(0);
   });
 
+  it("falls back to TTL-only pruning when a census iterator throws", () => {
+    const now = Date.now();
+    const store = new ActiveRoleStore(tempDir, {
+      ttlMs: DAY_MS,
+      liveSessionIds: () => (function* () {
+        throw new Error("census iterator failed");
+      })(),
+    });
+    store.saveSync(
+      new Map<string, ActiveRoleEntry>([
+        ["old", makeEntry({ sessionId: "old", updatedAt: now - 10 * DAY_MS })],
+        ["fresh", makeEntry({ sessionId: "fresh", updatedAt: now - 1_000 })],
+      ]),
+    );
+
+    const loaded = store.load();
+
+    expect([...loaded!.keys()]).toEqual(["fresh"]);
+  });
+
   it("keeps migrated rows with unknown age (updatedAt 0) across load", () => {
     mkdirSync(join(tempDir, ".rolebox", "state"), { recursive: true });
     writeFileSync(
@@ -556,20 +658,101 @@ describe("ActiveRoleStore lifecycle / GC (prune on load)", () => {
   });
 });
 
-describe("ActiveRoleStore module stays free of platform SDK imports", () => {
-  it("contains no @deepseek-ai/* or @opencode-ai/* imports", () => {
-    const file = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/active-role-store.ts");
-    const source = readFileSync(file, "utf-8");
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
+describe("ActiveRoleStore split modules", () => {
+  it("re-exports constants from the shared type module and persists the documented envelope", async () => {
+    const [facade, types] = await Promise.all([
+      import("../../../../../src/platform/adapters/dsh/roles/active-role-store.ts"),
+      import("../../../../../src/platform/adapters/dsh/roles/active-role-types.ts"),
+    ]);
+    expect(facade.ACTIVE_ROLE_STORE_VERSION).toBe(types.ACTIVE_ROLE_STORE_VERSION);
+    expect(facade.ACTIVE_ROLE_STORE_MIN_VERSION).toBe(types.ACTIVE_ROLE_STORE_MIN_VERSION);
+    expect(facade.DEFAULT_ACTIVE_ROLE_TTL_MS).toBe(types.DEFAULT_ACTIVE_ROLE_TTL_MS);
+    expect(facade.DEFAULT_ACTIVE_ROLE_MAX_SESSIONS).toBe(types.DEFAULT_ACTIVE_ROLE_MAX_SESSIONS);
+
+    const dir = mkdtempSync(join(tmpdir(), "active-role-envelope-"));
+    try {
+      const updatedAt = Date.now();
+      const sessions = new Map<string, ActiveRoleEntry>([
+        ["s1", makeEntry({ sessionId: "s1", roleId: "role-a", updatedAt })],
+      ]);
+      const store = new ActiveRoleStore(dir);
+      store.saveSync(sessions);
+      const serialized = readFileSync(stateFileFor(dir), "utf-8");
+      expect(serialized).toBe(JSON.stringify({
+        version: ACTIVE_ROLE_STORE_VERSION,
+        sessions: [{ sessionId: "s1", roleId: "role-a", updatedAt }],
+      }, null, 2));
+      expect(store.load()).toEqual(sessions);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    const forbidden = specifiers.filter(
-      (s) => s.includes("@deepseek-ai/") || s.includes("@opencode-ai/"),
+  });
+
+  it("keeps split helper modules limited to sibling-consumed exports", async () => {
+    const [file, lock, prune] = await Promise.all([
+      import("../../../../../src/platform/adapters/dsh/roles/active-role-file.ts"),
+      import("../../../../../src/platform/adapters/dsh/roles/active-role-lock.ts"),
+      import("../../../../../src/platform/adapters/dsh/roles/active-role-prune.ts"),
+    ]);
+    expect(Object.keys(file).sort()).toEqual([
+      "readActiveRoleFile",
+      "replaceActiveRoleFileSync",
+      "serializeActiveRoleFile",
+    ]);
+    expect(Object.keys(lock).sort()).toEqual([
+      "breakStaleLockFile",
+      "releaseLockFile",
+      "tryLockFile",
+    ]);
+    expect(Object.keys(prune).sort()).toEqual([
+      "applySessionCap",
+      "pruneActiveRoleEntries",
+    ]);
+  });
+
+  it("removes the private store lock delegates and test seam", () => {
+    const store = new ActiveRoleStore("/tmp/irrelevant-lock-seam");
+    expect("tryLock" in store).toBe(false);
+    expect("breakStaleLock" in store).toBe(false);
+    expect("releaseLock" in store).toBe(false);
+  });
+});
+
+describe("ActiveRoleStore module stays free of platform SDK imports", () => {
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@deepseek-ai/") || specifier.includes("@opencode-ai/");
+
+  it("contains no @deepseek-ai/* or @opencode-ai/* imports in any split module", () => {
+    const files = [
+      "active-role-store.ts",
+      "active-role-types.ts",
+      "active-role-file.ts",
+      "active-role-lock.ts",
+      "active-role-prune.ts",
+    ].map((file) =>
+      resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles", file),
     );
-    expect(forbidden).toEqual([]);
+    // Positive control: the AST scan observes the facade's real split imports.
+    expect(hasImport(readSource(files[0]!), "./active-role-prune.ts")).toBe(true);
+    for (const file of files) {
+      const source = readSource(file);
+      expect(forbiddenImports(source, isPlatformSdk), file).toEqual([]);
+    }
+  });
+
+  it("flags platform SDK references across import forms", () => {
+    const probe = parseSourceText(`
+      // import type {} from "@deepseek-ai/decoy";
+      import type {} from "@deepseek-ai/dsh-tools";
+      export { thing } from "@opencode-ai/sdk";
+      const lazy = import("@opencode-ai/dynamic");
+      const req = require("@deepseek-ai/require");
+    `, "probe.ts");
+    expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
+      "import:@deepseek-ai/dsh-tools",
+      "re-export:@opencode-ai/sdk",
+      "dynamic-import:@opencode-ai/dynamic",
+      "require:@deepseek-ai/require",
+    ]);
   });
 });

@@ -31,8 +31,8 @@
  *      The former `rolebox/active-role` session event was removed: rc.6
  *      persistence refuses to reload an unknown event type that lacks the
  *      `ignorable: true` marker, and there is no public `append()` option to
- *      set it (). The holder is
- *      hydrated synchronously from the sidecar at construction, every mutation
+ *      set it. The holder is hydrated synchronously from the sidecar at
+ *      construction, every mutation
  *      is written back asynchronously (best-effort), and the harness
  *      `session/flush` checkpoint drains the sidecar durably
  *      ({@link ActiveRoleRef.flush}, bounded + non-throwing). The plugin fiber
@@ -56,9 +56,9 @@
  *      replaced by the default.
  *
  * The dsh platform has no per-turn system-prompt hook (`system-transform`
- * is a documented no-op at the hook level in hook-provider.ts: dsh composes
- * the model-facing system prompt from its mounted `systemPrompt` service,
- * §3.1). Session-level injection now flows through {@link DshSystemPromptAdapter}
+ * has no hook-level implementation on dsh: it composes the model-facing
+ * system prompt from its mounted `systemPrompt` service, §3.1). Session-level
+ * injection now flows through {@link DshSystemPromptAdapter}
  * (system-prompt.ts — the `rolebox:role` section + `rolebox:context` entry,
  * resolved per-session via `context.agent.id`). Spawn-time application for
  * subagents lives in {@link DshAgentRegistrar} (shared {@link ActiveRoleRef},
@@ -86,6 +86,10 @@ import type {
 } from "../session/session.ts";
 /** Module logger for the persistence seam owned by {@link createActiveRoleRef}. */
 const log = createSubLogger("dsh-active-role");
+
+function logSidecarSaveFailure(err: unknown): void {
+  log.debug("active-role sidecar save failed", { error: formatError(err) });
+}
 
 /**
  * Legacy session-event type rolebox appended before the sidecar. It is read ONLY to
@@ -205,12 +209,12 @@ export function createActiveRoleRef(
       if (!persistence) return;
       try {
         // Best-effort async write: the in-memory map is authoritative for the
-        // running process, so a slow/failed write must not fail the switch.
-        void persistence.save(bySession);
+        // running process, so a slow/failed write must not fail the switch and
+        // an async rejection must not escape as unhandled.
+        const pending = persistence.save(bySession);
+        void Promise.resolve(pending).catch(logSidecarSaveFailure);
       } catch (err) {
-        log.debug("active-role sidecar save failed", {
-          error: formatError(err),
-        });
+        logSidecarSaveFailure(err);
       }
     },
     snapshot: () => new Map(bySession),
@@ -451,7 +455,7 @@ export class DshRoleSwitcher {
    *   2. **read-only legacy-event adoption** — when the sidecar is silent, the
    *      session's own log is scanned for a legacy `rolebox/active-role` event
    *      and the last selection is adopted into the sidecar. The log itself is
-   *      never written (rc.6 would refuse to reload it — ).
+   *      never written (rc.6 would refuse to reload it).
    *   3. **fork inheritance** — a session with neither source inherits its
    *      parent's selection through the durable `header.parentSession`; the
    *      parent is resolved from the store and read with the same 1→2 order.
@@ -588,7 +592,7 @@ export class DshRoleSwitcher {
    * @returns The persisted role id, `null` for an explicit clear, or
    *          `undefined` when neither source has a record.
    */
-  private readPersistedRole(session: DshSessionLike): string | null | undefined {
+  private readPersistedRole(session: DshRestorableSession): string | null | undefined {
     if (this.activeRole.has(session.id)) return this.activeRole.get(session.id);
     return scanLegacyActiveRole(sessionEvents(session));
   }
@@ -596,9 +600,28 @@ export class DshRoleSwitcher {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+/**
+ * The narrow session surface restore needs: id, header lineage markers, and
+ * the event log. A payload carrying only these must not be asserted to be a
+ * full DshSessionLike (which also owns append/deriveMessages/seq).
+ */
+interface DshRestorableSession {
+  readonly id: string;
+  readonly header?: DshSessionLike["header"];
+  readonly events?: readonly DshSessionEventLike[];
+  snapshotEvents?(): readonly DshSessionEventLike[];
+}
+
 /** Structural record guard. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRestorableSession(
+  payload: Record<string, unknown>,
+): payload is Record<string, unknown> & DshRestorableSession {
+  return typeof payload.id === "string" &&
+    (typeof payload.snapshotEvents === "function" || Array.isArray(payload.events));
 }
 
 /**
@@ -611,11 +634,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function resolveSession(
   payload: unknown,
   store: DshSessionStoreLike,
-): DshSessionLike | undefined {
+): DshRestorableSession | undefined {
   if (isRecord(payload)) {
-    if (typeof payload.id === "string" && (typeof payload.snapshotEvents === "function" || Array.isArray(payload.events))) {
-      return payload as unknown as DshSessionLike;
-    }
+    if (isRestorableSession(payload)) return payload;
     if (typeof payload.sessionID === "string") {
       return store.get(payload.sessionID);
     }
@@ -636,7 +657,7 @@ function resolveSession(
  * @returns The parent session id, or `undefined` when the session is not a
  *          fork (or the field is absent/malformed).
  */
-function resolveParentSessionId(session: DshSessionLike): string | undefined {
+function resolveParentSessionId(session: DshRestorableSession): string | undefined {
   const parent = session.header?.parentSession;
   return typeof parent === "string" && parent.length > 0 ? parent : undefined;
 }
@@ -655,7 +676,7 @@ function resolveParentSessionId(session: DshSessionLike): string | undefined {
  * @param session - The session being created.
  * @returns `true` when the session is a delegated subagent session.
  */
-function isSubagentSession(session: DshSessionLike): boolean {
+function isSubagentSession(session: DshRestorableSession): boolean {
   if (session.header?.origin === "subagent") return true;
   const depth = session.header?.delegationDepth;
   if (typeof depth === "number" && depth > 0) return true;

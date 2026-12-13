@@ -1,21 +1,48 @@
 
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  forbiddenImports,
+  hasImport,
+  parseSourceText,
+  readSource,
+} from "../../../../helpers/ast-inspect.ts";
 import { z } from "zod";
 import { buildCanonicalTools } from "../../../../../src/platform/tool-assembly.ts";
 import type { BuildToolsOptions } from "../../../../../src/platform/tool-assembly.ts";
+import { createOutcomeGraphTools } from "../../../../../src/graph/tools/index.ts";
+import { createLoopTools } from "../../../../../src/loop/loop-tools.ts";
 import {
   DshToolFactory,
   DshReservedToolNameError,
+  DSH_IMAGE_ATTACHMENT_REFS_KEY,
   DSH_RESERVED_RUN_CODE_NAME,
+  DSH_TOOL_PRESENTATION,
+  dslParameterMapToJsonSchema,
+  verifyZodSchemaContract,
 } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
+import {
+  DSH_TOOL_PRESENTATION as SPLIT_DSH_TOOL_PRESENTATION,
+} from "../../../../../src/platform/adapters/dsh/tools/tool-presentation.ts";
+import {
+  DSH_IMAGE_ATTACHMENT_REFS_KEY as SPLIT_IMAGE_REFS_KEY,
+} from "../../../../../src/platform/adapters/dsh/tools/tool-value.ts";
+import {
+  DSH_RESERVED_RUN_CODE_NAME as SPLIT_RESERVED_NAME,
+  DshReservedToolNameError as SplitReservedToolNameError,
+} from "../../../../../src/platform/adapters/dsh/tools/tool-reserved-name.ts";
+import {
+  dslParameterMapToJsonSchema as splitDslParameterMapToJsonSchema,
+  verifyZodSchemaContract as splitVerifyZodSchemaContract,
+} from "../../../../../src/platform/adapters/dsh/tools/tool-schema.ts";
 import type {
   DshToolDefinition,
   DshToolRunContext,
   DshJsonSchema,
 } from "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts";
 import type { DshContentBlock } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
+import type { DshContentBlock as SharedDshContentBlock } from "../../../../../src/platform/adapters/dsh/contract-types.ts";
+import type { DshContentBlock as SubagentDshContentBlock } from "../../../../../src/platform/adapters/dsh/roles/subagent-contract.ts";
 import { opencodeCapabilities } from "../../../../../src/platform/capabilities.ts";
 import { defineTool } from "../../../../../src/platform/ports/tool-factory.ts";
 import type { CanonicalToolDef } from "../../../../../src/platform/types.ts";
@@ -76,12 +103,23 @@ function makeFakeToolsRegistry() {
 // erased at runtime; `tsc --noEmit` gates them.
 type _IsRequired<T, K extends keyof T> = undefined extends T[K] ? false : true;
 type _AllRequired<T extends readonly true[]> = T;
+type _AssertTrue<T extends true> = T;
+type _Equivalent<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type _DshToolRunContextRequired = _AllRequired<
   [
+    _IsRequired<DshToolRunContext, "signal">,
     _IsRequired<DshToolRunContext, "callId">,
     _IsRequired<DshToolRunContext, "deferContext">,
     _IsRequired<DshToolRunContext, "concludeTurn">,
   ]
+>;
+// Shared dsh content-block structure lives in dsh/contract-types.ts; the
+// historical role re-export paths must remain structurally identical.
+type _DshContentBlockSharedAlias = _AssertTrue<
+  _Equivalent<DshContentBlock, SharedDshContentBlock>
+>;
+type _DshContentBlockSubagentAlias = _AssertTrue<
+  _Equivalent<DshContentBlock, SubagentDshContentBlock>
 >;
 
 const dshToolRunContextFixture = {
@@ -92,9 +130,10 @@ const dshToolRunContextFixture = {
 } satisfies DshToolRunContext;
 
 describe("dsh tool-factory type contract", () => {
-  it("keeps callId/deferContext/concludeTurn required on DshToolRunContext", () => {
+  it("keeps signal/callId/deferContext/concludeTurn required on DshToolRunContext", () => {
     // The assertion above is compile-time; this runtime check keeps the file
     // exercised so the type block cannot be silently deleted.
+    expect(dshToolRunContextFixture.signal).toBeInstanceOf(AbortSignal);
     expect(dshToolRunContextFixture.callId).toBe("call-1");
     expect(dshToolRunContextFixture.deferContext).toBeTypeOf("function");
     expect(dshToolRunContextFixture.concludeTurn).toBeTypeOf("function");
@@ -319,8 +358,8 @@ describe("DshToolFactory output contract", () => {
     // The real dsh-tools register() validates output.schema with
     // assertSupportedJsonSchema (raw subset, contract §3.3) and rejects the
     // DSL-only `{type:"json"}` node — a `{type:"json"}` output.schema blocked
-    // a clean `dsh` boot in the packaging subtask's live boot test. The
-    // adapter must emit an annotation-only `{}` (unconstrained JSON) instead.
+    // a clean `dsh` boot in a live dsh boot test. The adapter must emit an
+    // annotation-only `{}` (unconstrained JSON) instead.
     const factory = new DshToolFactory();
     const tool = defineTool({
       description: "output schema subset test",
@@ -448,7 +487,7 @@ describe("DshToolFactory JSON-string result envelope", () => {
   });
 });
 
-// ── Incoming args validation (subtask 6: root-cause fix for loop_start) ────
+// ── Incoming args validation (root-cause fix for loop_start) ───────────────
 // The dsh host registers `parameters` as raw JSON Schema for the wire and does
 // NOT parse them, so the adapter must safeParse incoming args itself. Before
 // the fix, `def.execute(args as never, …)` passed raw args with required args
@@ -485,6 +524,19 @@ describe("DshToolFactory incoming args validation", () => {
     expect(typeof value).toBe("string");
     expect(value).toBe('invalid arguments: missing required property "prompt"');
     expect(value as string).not.toContain("Cannot read properties of undefined");
+  });
+
+  it("applies the shared correction format inside the DSH factory", async () => {
+    const factory = new DshToolFactory();
+    const tool = defineTool({
+      description: "typed tool",
+      args: { count: z.number().int(), options: z.object({}) },
+      async execute() { return "ok"; },
+    });
+    const compiled = factory.compileAll({ typed: tool }) as Record<string, DshToolDefinition>;
+    const value = await compiled.typed.execute({ count: 1.5, options: 3 }, makeExec());
+    expect(String(value)).toContain('"count" must be an integer');
+    expect(String(value)).toContain('"options" must be an object');
   });
 
   it("applies a zod .default() so the tool body sees the default when the arg is omitted", async () => {
@@ -562,7 +614,7 @@ describe("DshToolFactory incoming args validation", () => {
   });
 });
 
-// ── Reserved tool-name guard (subtask 3: dsh reserves `run_code`) ──────────
+// ── Reserved tool-name guard (dsh reserves `run_code`) ─────────────────────
 // dsh reserves `run_code` unconditionally for its PTC/code-mode presentation
 // transport, and `ctx.tools.register()` throws on the collision
 // (dsh 0.1.5-rc.1 packages/core/tools/src/index.ts:1044-1046). The factory
@@ -620,62 +672,113 @@ describe("DshToolFactory reserved run_code guard", () => {
     expect(registered).toBe(0);
   });
 
-  it("does not reject a non-reserved tool name (negative control)", () => {
+  it("compiles a non-reserved tool name and preserves its definition", async () => {
     const factory = new DshToolFactory();
-    expect(() => factory.compileAll({ not_run_code: makeTool() })).not.toThrow();
+    const compiled = factory.compileAll({ not_run_code: makeTool() }) as Record<string, DshToolDefinition>;
+
+    expect(Object.keys(compiled)).toEqual(["not_run_code"]);
+    expect(compiled.not_run_code.name).toBe("not_run_code");
+    expect(compiled.not_run_code.parameters).toEqual({ type: "object", properties: {} });
+    expect(await compiled.not_run_code.execute({}, {
+      signal: new AbortController().signal,
+      callId: "call-1",
+      deferContext: () => {},
+      concludeTurn: () => {},
+    })).toBe("ok");
   });
 
-  it("grep assertion: no existing rolebox tool name collides with run_code", () => {
-    // Grep the tool-registry sources the dsh plugin merges
-    // (src/entries/dsh.ts: buildCanonicalTools ∪ createOutcomeGraphTools ∪
-    // createLoopTools) for their declared tool names, and assert none is the
-    // reserved `run_code`.
-    const registrySources: Array<{ path: string; pattern: RegExp }> = [
-      {
-        path: "src/platform/tool-assembly.ts",
-        pattern: /^\s*tools\.([A-Za-z_][A-Za-z0-9_]*)\s*=/gm,
-      },
-      {
-        path: "src/graph/tools/index.ts",
-        pattern: /^\s+(graph_[a-z_]+)\s*:\s*create/gm,
-      },
-      {
-        path: "src/loop/loop-tools.ts",
-        pattern: /^\s+(loop_[a-z_]+)\s*:\s*create/gm,
-      },
-    ];
-    const names = new Set<string>();
-    for (const { path, pattern } of registrySources) {
-      const source = readFileSync(resolve(import.meta.dirname, "../../../../..", path), "utf-8");
-      for (const match of source.matchAll(pattern)) names.add(match[1]);
-    }
-    // Sanity: the scan actually found the rolebox tool registry.
+  it("no built-in rolebox tool name collides with run_code", () => {
+    const names = new Set(Object.keys(buildCanonicalTools(makeBaseOpts())));
+    for (const name of Object.keys(createOutcomeGraphTools({} as never))) names.add(name);
+    for (const name of Object.keys(createLoopTools({} as never))) names.add(name);
     expect(names.size).toBeGreaterThanOrEqual(20);
-    expect([...names]).not.toContain(DSH_RESERVED_RUN_CODE_NAME);
+    expect(names.has(DSH_RESERVED_RUN_CODE_NAME)).toBe(false);
+  });
+});
+
+describe("DshToolFactory presentation projections", () => {
+  it("keeps every presentCall projection pure and non-throwing for non-object args", () => {
+    for (const [name, entry] of Object.entries(DSH_TOOL_PRESENTATION)) {
+      if (!entry.presentCall) continue;
+      for (const args of [null, undefined, "text", 42, []]) {
+        const first = entry.presentCall!(args);
+        const second = entry.presentCall!(args);
+        expect(second, `${name}(${String(args)})`).toEqual(first);
+      }
+    }
+    expect(DSH_TOOL_PRESENTATION.hashline_read?.presentCall?.(null)).toBeUndefined();
+    expect(DSH_TOOL_PRESENTATION.web_search?.presentCall?.(null)).toBeUndefined();
+    expect(DSH_TOOL_PRESENTATION.computer_screenshot?.presentCall?.(null)).toEqual({
+      card: "generic",
+      title: "Screenshot the screen",
+    });
   });
 });
 
 // ── Import hygiene ────────────────────────────────────────────────────────
 
+describe("dsh tool-factory split module surface", () => {
+  it("re-exports the split values unchanged", () => {
+    expect(dslParameterMapToJsonSchema).toBe(splitDslParameterMapToJsonSchema);
+    expect(verifyZodSchemaContract).toBe(splitVerifyZodSchemaContract);
+    expect(DSH_IMAGE_ATTACHMENT_REFS_KEY).toBe(SPLIT_IMAGE_REFS_KEY);
+    expect(DSH_RESERVED_RUN_CODE_NAME).toBe(SPLIT_RESERVED_NAME);
+    expect(DshReservedToolNameError).toBe(SplitReservedToolNameError);
+    expect(DSH_TOOL_PRESENTATION).toBe(SPLIT_DSH_TOOL_PRESENTATION);
+  });
+
+  it("keeps zodShapeToDsh a module-level helper rather than a facade export", async () => {
+    const [facade, schema] = await Promise.all([
+      import("../../../../../src/platform/adapters/dsh/tools/tool-factory.ts"),
+      import("../../../../../src/platform/adapters/dsh/tools/tool-schema.ts"),
+    ]);
+    expect("zodShapeToDsh" in facade).toBe(false);
+    expect(typeof schema.zodShapeToDsh).toBe("function");
+  });
+
+  it("keeps the shared content block type re-exported through the role modules", () => {
+    // The structural equivalence is proved at compile time by the type aliases
+    // above; this runtime check keeps the contract fixture exercised.
+    const shared: SharedDshContentBlock = { type: "text", text: "ok" };
+    const legacy: DshContentBlock = shared;
+    const subagent: SubagentDshContentBlock = legacy;
+    expect(subagent.type).toBe("text");
+  });
+});
+
 describe("dsh tool-factory adapter import hygiene", () => {
-  const FILE = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/tools/tool-factory.ts");
+  const FILES = [
+    ...["tool-factory.ts", "tool-types.ts", "tool-schema.ts", "tool-value.ts", "tool-presentation.ts", "tool-reserved-name.ts"].map((file) =>
+      resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/tools", file),
+    ),
+    resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/contract-types.ts"),
+  ];
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
 
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
+  it("contains no @opencode-ai/* or @deepseek-ai/* imports in any split module", () => {
+    const toolFactory = readSource(FILES[0]!);
+    // Positive control: the AST scan observes the facade's real split imports.
+    expect(hasImport(toolFactory, "./tool-schema.ts")).toBe(true);
+    for (const file of FILES) {
+      const source = readSource(file);
+      expect(forbiddenImports(source, isPlatformSdk), `${file} imports platform SDK packages`).toEqual([]);
     }
-    return specifiers;
-  }
+  });
 
-  it("contains no @opencode-ai/* or @deepseek-ai/* imports", () => {
-    const specifiers = extractImportSpecifiers(readFileSync(FILE, "utf-8"));
-    const forbidden = specifiers.filter(
-      (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-    );
-    expect(forbidden, `${FILE} imports platform SDK packages`).toEqual([]);
+  it("flags platform SDK references across import forms", () => {
+    const probe = parseSourceText(`
+      // import type {} from "@deepseek-ai/decoy";
+      import type {} from "@deepseek-ai/dsh-tools";
+      export { thing } from "@opencode-ai/sdk";
+      const lazy = import("@opencode-ai/dynamic");
+      const req = require("@deepseek-ai/require");
+    `, "probe.ts");
+    expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
+      "import:@deepseek-ai/dsh-tools",
+      "re-export:@opencode-ai/sdk",
+      "dynamic-import:@opencode-ai/dynamic",
+      "require:@deepseek-ai/require",
+    ]);
   });
 });

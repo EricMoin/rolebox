@@ -18,8 +18,13 @@
  */
 
 import { describe, it, expect, beforeEach } from "vitest";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  forbiddenImports,
+  hasImport,
+  parseSourceText,
+  readSource,
+} from "../../../../helpers/ast-inspect.ts";
 import {
   DshAgentRegistrar,
   DshSpawnNotWiredError,
@@ -54,7 +59,7 @@ type _DshSubagentRunResultTyped = _AssertTrue<
 const capturedInfos: unknown[][] = [];
 // Provider-route safety path emits `warn` when a split provider has no
 // registered dsh llm adapter; captured separately so the degrade tests can
-// assert exactly ONE warning without touching the info-diagnostic assertions.
+// assert the warning for that composition without touching the info diagnostics.
 const capturedWarns: unknown[][] = [];
 __setLoggerForTest({
   warn: (...args: unknown[]) => {
@@ -104,8 +109,11 @@ class FakeSubagentRuntime implements DshSubagentRuntime {
   readonly disposals: string[] = [];
   /** start() requests each registered provider has received, keyed by name. */
   private readonly startCalls = new Map<string, DshSubagentStartRequest[]>();
+  /** When true, registerProvider throws before mutating the fake registry. */
+  throwOnRegister = false;
 
   registerProvider(provider: DshSubagentProvider): () => void {
+    if (this.throwOnRegister) throw new Error(`register failed: ${provider.name}`);
     const calls: DshSubagentStartRequest[] = [];
     this.startCalls.set(provider.name, calls);
     // Wrap start() so tests can observe delegation (and prove non-re-entry)
@@ -217,6 +225,10 @@ describe("DshAgentRegistrar", () => {
     const provider = fake.getProvider("a")!;
     expect(provider.name).toBe("a");
     expect(provider.inheritsParentContext).toBe(false);
+    // dsh 0.3.x selects the local activation path from this explicit flag;
+    // 0.2.x still uses prepareContinuable, so both must stay advertised.
+    expect(provider.continuable).toBe(true);
+    expect(typeof provider.prepareContinuable).toBe("function");
     // dsh 0.2.x requires the four SubagentCapabilities booleans; rolebox's
     // provider emits its definition's model override as the start-time
     // `agentOptions` request option, so that one is true and the rest false. The
@@ -252,6 +264,25 @@ describe("DshAgentRegistrar", () => {
       expect(typeof value).toBe("boolean");
     }
     expect(capabilities.agentOptions).toBe(true);
+  });
+
+  it("register() treats a definition with reordered keys as unchanged", async () => {
+    const def = makeDef();
+    const reordered: AgentDefinition = {
+      maxSteps: def.maxSteps,
+      tools: { deny: ["rm"], allow: ["bash"] },
+      model: def.model,
+      systemPrompt: def.systemPrompt,
+      description: def.description,
+      name: def.name,
+      id: def.id,
+    };
+
+    await registrar.register([def]);
+    await registrar.register([reordered]);
+
+    expect(fake.registrations).toEqual([def.id]);
+    expect(fake.disposals).toEqual([]);
   });
 
   it("register() is idempotent for identical definitions", async () => {
@@ -337,6 +368,47 @@ describe("DshAgentRegistrar", () => {
     expect(result.unchanged.sort()).toEqual(["a", "b"]);
     expect(fake.registrations).toEqual(["a", "b"]); // no re-registration
     expect(fake.disposals).toEqual([]);
+  });
+
+  it("sync() drops the stale catalog entry when re-registering a changed id throws", async () => {
+    const original = makeDef({ id: "a", model: "claude-sonnet" });
+    await registrar.sync([original]);
+    expect(fake.list()).toEqual(["a"]);
+
+    const changed = makeDef({ id: "a", model: "gpt-5" });
+    fake.throwOnRegister = true;
+    await expect(registrar.sync([changed])).rejects.toThrow("register failed: a");
+
+    // The old provider was disposed before the failed register; the local
+    // catalog must not still claim it is registered on the host.
+    expect(fake.list()).toEqual([]);
+    expect(await registrar.list()).toEqual([]);
+    expect(registrar.getRegisteredAgents()).toEqual([]);
+
+    // The rollback/retry path sees the id as missing and re-registers it.
+    fake.throwOnRegister = false;
+    const rolledBack = await registrar.sync([original]);
+    expect(rolledBack.added).toEqual(["a"]);
+    expect(fake.list()).toEqual(["a"]);
+    expect(await registrar.list()).toEqual(["a"]);
+    expect(registrar.getRegisteredAgents()).toEqual([original]);
+  });
+
+  it("register() drops the stale catalog entry when replacing a changed id throws", async () => {
+    const original = makeDef({ id: "a", model: "claude-sonnet" });
+    await registrar.register([original]);
+
+    const changed = makeDef({ id: "a", model: "gpt-5" });
+    fake.throwOnRegister = true;
+    await expect(registrar.register([changed])).rejects.toThrow("register failed: a");
+
+    expect(fake.list()).toEqual([]);
+    expect(await registrar.list()).toEqual([]);
+
+    fake.throwOnRegister = false;
+    await registrar.register([original]);
+    expect(fake.list()).toEqual(["a"]);
+    expect(await registrar.list()).toEqual(["a"]);
   });
 
   it("sync() adds new agents and disposes removed ones together", async () => {
@@ -502,8 +574,8 @@ describe("DshAgentRegistrar", () => {
   // A split provider dsh has no registered llm adapter for must not turn a
   // working spawn into a hard NO_ADAPTER failure. With a providerRoutes probe
   // wired, an unregistered route degrades to a model-only override (base
-  // provider untouched) and logs ONE warning; a registered route still emits
-  // { provider, model }; no probe preserves the pure split (subtask 3).
+  // provider untouched) and logs a warning; a registered route still emits
+  // { provider, model }; no probe preserves the pure split.
 
   it("(e) degrades an unregistered split provider to model-only with one warning", async () => {
     const request = await startCapturing(
@@ -538,7 +610,7 @@ describe("DshAgentRegistrar", () => {
     expect(capturedWarns).toHaveLength(0);
   });
 
-  it("(g) preserves the split when no providerRoutes probe is wired (subtask 3 behavior)", async () => {
+  it("(g) preserves the split when no providerRoutes probe is wired", async () => {
     const request = await startCapturing(
       makeDef({ model: "openrouter/openai/gpt-4o-mini" }),
       { provider: "openai" },
@@ -765,25 +837,71 @@ describe("DshAgentRegistrar onSpawn wiring diagnostic", () => {
   });
 });
 
+describe("DshAgentRegistrar split modules and continuable compatibility", () => {
+  it("keeps the fresh-start prepareContinuable contract beside the 0.3 continuable flag", async () => {
+    const registrar = new DshAgentRegistrar({
+      subagents: new FakeSubagentRuntime(),
+      onSpawn: async () => makeRun(),
+    });
+    const provider = registrar.buildProvider(makeDef());
+    expect(provider.continuable).toBe(true);
+    expect(typeof provider.prepareContinuable).toBe("function");
+    const spec = await provider.prepareContinuable!({
+      sessionId: "child-session",
+      parent: {},
+      signal: new AbortController().signal,
+    });
+    expect(spec).toEqual({});
+  });
+
+  it("re-exports errors and activationToRun from the split contract modules", async () => {
+    const [facade, errors, contract] = await Promise.all([
+      import("../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts"),
+      import("../../../../../src/platform/adapters/dsh/roles/subagent-errors.ts"),
+      import("../../../../../src/platform/adapters/dsh/roles/subagent-contract.ts"),
+    ]);
+    expect(facade.DshSpawnNotWiredError).toBe(errors.DshSpawnNotWiredError);
+    expect(facade.DshSpawnRecursionError).toBe(errors.DshSpawnRecursionError);
+    expect(facade.activationToRun).toBe(contract.activationToRun);
+  });
+});
+
 describe("DshAgentRegistrar import boundary", () => {
-  const FILE = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts");
+  const FILES = [
+    "agent-registrar.ts",
+    "subagent-contract.ts",
+    "subagent-capabilities.ts",
+    "subagent-composition.ts",
+    "subagent-errors.ts",
+  ].map((file) =>
+    resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles", file),
+  );
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
 
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
+  it("contains no @opencode-ai or @deepseek-ai imports in any split module", () => {
+    const registrar = readSource(FILES[0]!);
+    // Positive control: the AST scan observes the facade's real split imports.
+    expect(hasImport(registrar, "./subagent-capabilities.ts")).toBe(true);
+    for (const file of FILES) {
+      const source = readSource(file);
+      expect(forbiddenImports(source, isPlatformSdk), `${file} imports platform SDK packages`).toEqual([]);
     }
-    return specifiers;
-  }
+  });
 
-  it("contains no @opencode-ai or @deepseek-ai imports", () => {
-    const specifiers = extractImportSpecifiers(readFileSync(FILE, "utf-8"));
-    const forbidden = specifiers.filter(
-      (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-    );
-    expect(forbidden, `${FILE} imports platform SDK packages`).toEqual([]);
+  it("flags platform SDK references across import forms", () => {
+    const probe = parseSourceText(`
+      // import type {} from "@deepseek-ai/decoy";
+      import type {} from "@deepseek-ai/dsh-tools";
+      export { thing } from "@opencode-ai/sdk";
+      const lazy = import("@opencode-ai/dynamic");
+      const req = require("@deepseek-ai/require");
+    `, "probe.ts");
+    expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
+      "import:@deepseek-ai/dsh-tools",
+      "re-export:@opencode-ai/sdk",
+      "dynamic-import:@opencode-ai/dynamic",
+      "require:@deepseek-ai/require",
+    ]);
   });
 });

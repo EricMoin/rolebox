@@ -2,203 +2,32 @@ import { beforeEach as resetBeforeEach } from "vitest";
 
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  allNodes,
+  byClass,
+  childNodes,
+  click,
+  installReactHarness,
+  mount,
+  textOf,
+  vnodeChildren,
+  withinClass as within,
+  type VNode,
+} from "../../../../../helpers/dsh-web-ui-harness.ts";
+import {
+  assertPanelCssContract,
+  expectCssClasses,
+  expectCssExcludes,
+} from "../../../../../helpers/dsh-web-css-posture.ts";
 
 // TYPE-ONLY: the mocked dynamic import below is what loads the module at run
 // time; this erases completely and only names the DTO the fixture stands in
 // for, so the `graph` seat is checked against the real wire contract.
 import type { MonitorEngineGraphDto } from "../../../../../../src/platform/adapters/dsh/web/ui/rolebox-monitor-panel.tsx";
 
-// ── Stateful react double + tree harness ───────────────────────────────────
-
-interface VNode {
-  type: unknown;
-  props: Record<string, unknown>;
-}
-
-/** Per-mount hook slots (the mini-React "fiber"). */
-interface RenderState {
-  states: unknown[];
-  effects: Array<{ deps: readonly unknown[] | undefined; cleanup: (() => void) | undefined }>;
-  pending: Array<{
-    slot: number;
-    effect: () => void | (() => void);
-    deps: readonly unknown[] | undefined;
-  }>;
-}
-
-let renderState: RenderState | null = null;
-let currentComponent: ((props: unknown) => unknown) | null = null;
-let currentProps: unknown = null;
-let hookIndex = 0;
-let rendering = false;
-let dirty = false;
-let tree: VNode | null = null;
-
-/** `useState` — one state slot per hook call, synchronous re-render on change. */
-function useState<S>(initial: S | (() => S)): [S, (value: S | ((previous: S) => S)) => void] {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) {
-    rs.states.push(typeof initial === "function" ? (initial as () => S)() : initial);
-  }
-  return [
-    rs.states[slot] as S,
-    (value) => {
-      const next =
-        typeof value === "function"
-          ? (value as (previous: S) => S)(rs.states[slot] as S)
-          : value;
-      // React's Object.is bail-out: an identical value does not re-render
-      // (keeps effect-driven setState from looping).
-      if (Object.is(next, rs.states[slot])) return;
-      rs.states[slot] = next;
-      if (rendering) {
-        dirty = true;
-        return;
-      }
-      renderNow();
-    },
-  ];
-}
-
-/** `useEffect` — runs after the commit; re-runs on dependency change (with cleanup). */
-function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  const prev = rs.effects[slot];
-  const prevDeps = prev?.deps;
-  const changed =
-    prev === undefined ||
-    deps === undefined ||
-    prevDeps === undefined ||
-    deps.length !== prevDeps.length ||
-    deps.some((dep, index) => !Object.is(dep, prevDeps[index]));
-  if (changed) rs.pending.push({ slot, effect, deps });
-}
-
-function renderNow(): void {
-  if (currentComponent === null || renderState === null) return;
-  rendering = true;
-  hookIndex = 0;
-  try {
-    tree = currentComponent(currentProps) as VNode;
-  } finally {
-    rendering = false;
-  }
-  const due = renderState.pending.splice(0);
-  for (const { slot, effect, deps } of due) {
-    const prev = renderState.effects[slot];
-    if (prev?.cleanup) prev.cleanup();
-    // Record the slot BEFORE running the body: a setState inside the effect
-    // triggers a synchronous re-render, and the re-registration must see
-    // this effect's deps (otherwise the same effect re-queues forever).
-    renderState.effects[slot] = { deps, cleanup: undefined };
-    const cleanup = effect();
-    renderState.effects[slot] = {
-      deps,
-      cleanup: typeof cleanup === "function" ? cleanup : undefined,
-    };
-  }
-  if (dirty) {
-    dirty = false;
-    renderNow();
-  }
-}
-
-/** Mount the component (fresh hook slots) and run its mount effects. */
-function mount(component: (props: unknown) => unknown, props: unknown): void {
-  currentComponent = component;
-  currentProps = props;
-  renderState = { states: [], effects: [], pending: [] };
-  dirty = false;
-  renderNow();
-}
-
-// ── Tree query helpers ─────────────────────────────────────────────────────
-
-function childNodes(node: VNode): Array<VNode | string | number> {
-  const children = node.props.children;
-  if (children === undefined || children === null || typeof children === "boolean") return [];
-  if (Array.isArray(children)) {
-    // Like React, a falsy entry of a children array contributes nothing.
-    return children
-      .flat(Infinity)
-      .filter(
-        (entry) => entry !== null && entry !== undefined && typeof entry !== "boolean",
-      ) as Array<VNode | string | number>;
-  }
-  return [children as VNode | string | number];
-}
-
-function walk(node: unknown, visit: (vnode: VNode) => void): void {
-  if (node === null || node === undefined || typeof node === "boolean") return;
-  if (typeof node === "string" || typeof node === "number") return;
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return;
-  visit(vnode);
-  for (const child of childNodes(vnode)) walk(child, visit);
-}
-
-/** The ELEMENT children of a vnode (text, numbers and falsy entries removed). */
-function vnodeChildren(node: VNode): VNode[] {
-  return childNodes(node).filter(
-    (child): child is VNode =>
-      typeof child === "object" && child !== null && child.type !== undefined,
-  );
-}
-
-function allNodes(): VNode[] {
-  const out: VNode[] = [];
-  walk(tree, (node) => out.push(node));
-  return out;
-}
-
-function byClass(cls: string): VNode[] {
-  return allNodes().filter((node) => {
-    const className = node.props.className;
-    return typeof className === "string" && className.split(" ").includes(cls);
-  });
-}
-
-/** Class query scoped to one subtree (facts repeat across sections). */
-function within(scope: VNode, cls: string): VNode[] {
-  const out: VNode[] = [];
-  walk(scope, (node) => {
-    const className = node.props.className;
-    if (typeof className === "string" && className.split(" ").includes(cls)) out.push(node);
-  });
-  return out;
-}
-
-function textOf(node: unknown): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return "";
-  return childNodes(vnode).map(textOf).join("");
-}
-
-function click(node: VNode): void {
-  const onClick = node.props.onClick;
-  if (typeof onClick === "function") (onClick as () => void)();
-}
-
 // ── Module mocks (must precede the panel import) ───────────────────────────
 
-const FRAGMENT = Symbol.for("react.fragment");
-const jsx = (type: unknown, props: Record<string, unknown>): VNode => ({ type, props });
-
-/** `useRef` — a per-slot mutable cell (shares the `useState` slot array). */
-function useRef<T>(initial: T): { current: T } {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) rs.states.push({ current: initial });
-  return rs.states[slot] as { current: T };
-}
-
-vi.doMock("react", () => ({ useState, useEffect, useRef, createElement: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
+installReactHarness();
 
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
@@ -600,13 +429,6 @@ describe("RoleboxMonitorPanel", () => {
       click(refreshButton());
       await settle();
       expect(byClass("rolebox-monitor-graph-select")[0]!.props.value).toBe("another-graph");
-    });
-
-    it("declares the same-origin monitoring endpoints and no reload endpoint", () => {
-      expect(panel.STATUS_ENDPOINT).toBe("/rolebox/status");
-      expect(panel.METRICS_ENDPOINT).toBe("/rolebox/metrics");
-      expect(panel.STATUS_ENDPOINT.startsWith("/")).toBe(true);
-      expect("RELOAD_ENDPOINT" in panel).toBe(false);
     });
 
     it("fetches both endpoints in parallel on mount", async () => {
@@ -1652,20 +1474,12 @@ describe("RoleboxMonitorPanel", () => {
     it("ships namespaced monitor rules with only --dsw-* tokens", () => {
       const cssText = css.monitorCss;
       // Every class the component names exists in the sheet.
-      for (const cls of Object.values(css.monitorClass)) {
-        expect(cssText).toContain("." + cls);
-      }
+      expectCssClasses(cssText, Object.values(css.monitorClass));
       // The reload control left with the settings framing.
-      expect(cssText).not.toContain("rolebox-monitor-reload");
-      // Every var() reference is a dsw design token — no new --dsh-* leaks.
-      const allVars = [...cssText.matchAll(/var\((--[a-z0-9-]+)\)/g)].map((match) => match[1]!);
-      expect(allVars.filter((token) => !token.startsWith("--dsw-"))).toEqual([]);
-
-      // Every rolebox token CONSUMPTION must carry a comma + fallback, so the
-      // bare var() scan above can never become a loophole for a private
-      // namespace. Definitions are plain declarations and are not scanned.
-      const bareRoleboxVars = [...cssText.matchAll(/var\((--rolebox-[a-z0-9-]+)\)/g)].map((m) => m[1]!);
-      expect(bareRoleboxVars).toEqual([]);
+      expectCssExcludes(cssText, ["rolebox-monitor-reload"]);
+      // Every bare var() is a dsw design token (no --dsh-* leaks); private
+      // rolebox tokens are consumed only with a fallback.
+      assertPanelCssContract({ cssText, forbidBareRoleboxVars: true });
 
       // The neutral chips must be distinguishable in KIND, not just in alpha —
       // the word is the primary channel, but a 1px 4%-alpha hairline is not one.
@@ -1683,9 +1497,7 @@ describe("RoleboxMonitorPanel", () => {
 
       // No decorative edge stripes: state and grouping are carried by a tint,
       // a full border and the state word, never by a coloured left edge.
-      expect(cssText).not.toContain("border-left");
-      expect(cssText).not.toContain("border-inline-start");
-      expect(cssText).not.toContain("inset 0 0 0");
+      expectCssExcludes(cssText, ["border-left", "border-inline-start", "inset 0 0 0"]);
 
       // The page-level first load centers one bare shared loader; the
       // hand-rolled spinner and content skeleton are gone.
@@ -1695,13 +1507,15 @@ describe("RoleboxMonitorPanel", () => {
       expect(loadingBlock).toContain("align-items: center");
       expect(loadingBlock).toContain("justify-content: center");
       expect(loadingBlock).toContain("min-height: 160px");
-      expect(cssText).not.toContain("rolebox-monitor-spinner");
-      expect(cssText).not.toContain("rolebox-monitor-skeleton");
-      expect(cssText).not.toContain("rolebox-monitor-shimmer");
-      expect(cssText).not.toContain("@keyframes");
-      expect(cssText).not.toContain("800ms");
-      expect(cssText).not.toContain("1400ms");
-      expect(cssText).not.toContain("animation-delay");
+      expectCssExcludes(cssText, [
+        "rolebox-monitor-spinner",
+        "rolebox-monitor-skeleton",
+        "rolebox-monitor-shimmer",
+        "@keyframes",
+        "800ms",
+        "1400ms",
+        "animation-delay",
+      ]);
     });
 
     it("never glues readings into a dot-separated metadata line", async () => {

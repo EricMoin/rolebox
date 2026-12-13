@@ -54,4 +54,29 @@ describe("DSH preset discovery", () => {
     expect(afterReload).toContain("Revised brief.");
     expect(afterReload).not.toMatch(/director--design|team_list_roles/);
   });
+
+  it("invalidates the cached discovery prompt when registered tool names grow or change", () => {
+    const director = role("director");
+    director.subagents.push({ ...role("director--design"), parentId: director.id, inheritedFrom: {} });
+    const roles = [director];
+    const names = new Map<string, string>([["read", "read"]]);
+    const render = createDiscoveryRolePrompt(() => roles, names);
+
+    const before = render("director");
+    expect(before).not.toContain("rolebox_team_list_roles");
+    expect(before).not.toContain("graph_declare_alias");
+
+    names.set("rolebox_team_list_roles", "team_list_roles");
+    names.set("graph_declare_alias", "graph_declare");
+    const afterGrowth = render("director");
+    expect(afterGrowth).toContain("rolebox_team_list_roles");
+    expect(afterGrowth).toContain("graph_declare_alias");
+
+    // Same-size alias change also invalidates the cached prompt.
+    names.delete("rolebox_team_list_roles");
+    names.set("renamed_team_tool", "team_list_roles");
+    const afterRename = render("director");
+    expect(afterRename).toContain("renamed_team_tool");
+    expect(afterRename).not.toContain("rolebox_team_list_roles");
+  });
 });

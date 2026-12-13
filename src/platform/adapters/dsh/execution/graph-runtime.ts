@@ -127,7 +127,7 @@ export function openDshGraphRuntime(
         });
         return;
       }
-      // THE ONE ENTRY FOR "THE EXECUTION ENDED" (DEFECT 2). The run reached its
+      // THE ONE ENTRY FOR "THE EXECUTION ENDED". The run reached its
       // end; whether that end SETTLES the attempt is the host's decision, and
       // the outcome may come from the plan's pinned completion OR from the
       // outcome the WORKER'S OWN LAST TURN declared. `complete` alone could not
@@ -165,7 +165,7 @@ export function openDshGraphRuntime(
   // one path-shaped part of the boundary — `credential-vault.ts` states why it
   // is not isolation by itself and what the vault does NOT put on disk.
   const outcomeStoreRoot = graphStoreRoot(roleboxDataDir(), workspace);
-  // THE SHIPPED CAPABILITY SET IS BUILT ONCE AND SHARED (P4 items 1, 3, 4).
+  // THE SHIPPED CAPABILITY SET IS BUILT ONCE AND SHARED.
   //
   // ONE validator registry and ONE completion-policy registry are handed to the
   // HOST (the run path) and to the TOOLSET (graph_declare's compile step), so
@@ -238,7 +238,7 @@ export function openDshGraphRuntime(
     // is (the vault default), because this host cannot substantiate the
     // platform boundary a durable value would need.
     //
-    // THE SHIPPED ACCEPTANCE PRIMITIVES (P4 items 2 and 4): schema, artifact,
+    // THE SHIPPED ACCEPTANCE PRIMITIVES: schema, artifact,
     // command exit and human approval are installed here, each with a real
     // implementation, and the SAME registry is handed to the toolset below so a
     // declaration is compiled against exactly what the run path can check.
@@ -252,7 +252,7 @@ export function openDshGraphRuntime(
     // execution: for a local dsh run the run id IS the published child session
     // id, so the worker of an attempt is the session `onStarted` reported.
     workerSessionOf: (execution) => execution.executionId,
-    // THE PLATFORM PORTS (P2 part 2 / F3). The dispatch adapter's own question
+    // THE PLATFORM PORTS. The dispatch adapter's own question
     // — "does an execution already exist for this stable effect id, and which
     // one?" — is answered from the dsh child listing by the run's durable label,
     // and the boot sweep's terminal read and re-subscribe are installed too.
@@ -264,7 +264,7 @@ export function openDshGraphRuntime(
     // rounded into a launch, a settlement or a silent strand.
     query: outcomeDelivery.executionQuery,
     observeExecution: outcomeDelivery.observeExecution,
-    // THE PLATFORM'S READING OF THE WORKER'S OWN LAST TURN (DEFECT 2): the
+    // THE PLATFORM'S READING OF THE WORKER'S OWN LAST TURN: the
     // outcome an execution that ended WITHOUT its pinned completion declared
     // for itself. The adapter records a reading exactly where it already reads
     // the child's events (the execution-query prime and the completion watch)
@@ -272,7 +272,7 @@ export function openDshGraphRuntime(
     // guess, and never a credential.
     derivedOutcomeOf: outcomeDelivery.derivedOutcomeOf,
     watchCompletion: outcomeDelivery.watchCompletion,
-    // THE PLATFORM CANCEL PORT (P3). A trusted cancel command's durable intents
+    // THE PLATFORM CANCEL PORT. A trusted cancel command's durable intents
     // are handed to dsh through this: a run THIS process started is aborted
     // through its run handle and confirmed by its own `result` promise
     // (`stopReason === "aborted"`); a run it did not start is answered
@@ -307,8 +307,8 @@ export function openDshGraphRuntime(
   });
 
   // The outcome toolset: the four entries that operate on a DECLARED graph.
-  // No manager / dispatch seam is injected, so it can never build a legacy
-  // engine; the outcome deps are the host layer above.
+  // No manager / dispatch seam is injected, so it never builds a separate
+  // dispatch engine; the outcome deps are the host layer above.
   const runtimeTools: Record<string, CanonicalToolDef> = {
     ...graphApplication.createTools(
       effectiveGraphAgent,
@@ -325,7 +325,7 @@ export function openDshGraphRuntime(
   void outcomeHost
     .recoverDeclaredGraphs()
     .then(async (report) => {
-      // THE AWAITING INVENTORY IS CONSUMED, NOT JUST PRINTED (F4). Every
+      // THE AWAITING INVENTORY IS CONSUMED, NOT JUST PRINTED. Every
       // confirmed execution the sweep is still waiting on is handed back to the
       // platform adapter, which re-subscribes where dsh supports it and reports
       // the ones it cannot keep observing. On dsh the watch is `unsupported`

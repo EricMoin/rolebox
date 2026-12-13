@@ -28,16 +28,25 @@ export class DshLspService {
   readonly tools: Record<string, CanonicalToolDef>;
 
   constructor(directory: string, contextOf: (context: CanonicalToolContext) => LspContext) {
-    const templates = createAllLspTools(new LspClientManager(directory), new LspDocumentManager());
+    const root = resolve(directory);
+    const client = new LspClientManager(root);
+    const documents = new LspDocumentManager();
+    const templates = createAllLspTools(client, documents);
+    // Reuse the template generation's managers as the default workspace so
+    // construction never allocates a second, unused manager pair.
+    this.workspaces.set(root, { directory: root, client, documents, tools: templates,
+      sessions: new Set(), pending: new Set() });
     this.tools = Object.fromEntries(Object.entries(templates).map(([name, definition]) => [name, {
       ...definition,
       execute: async (input, context) => {
         if (this.stopping) throw new Error("LSP service is shutting down");
         context.abort.throwIfAborted();
         const caller = contextOf(context);
-        const workspace = this.workspace(caller.directory || directory);
+        const workspace = this.workspace(caller.directory || root);
         if (caller.sessionID) this.observe(this.bindSession(caller.sessionID, workspace));
-        const pending = workspace.tools[name]!.execute(input, context);
+        const tool = workspace.tools[name];
+        if (!tool) throw new Error(`LSP tool ${name} is unavailable in this workspace`);
+        const pending = tool.execute(input, context);
         workspace.pending.add(pending);
         try { return await pending; }
         finally {

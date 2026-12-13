@@ -25,8 +25,15 @@
  * @module
  */
 
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  MockReq,
+  MockRes,
+  createFakeWebServer,
+  invoke,
+  json,
+} from "../../../../../helpers/dsh-web-route-harness.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,10 +46,7 @@ import {
   EVENT_COALESCE_MS,
   ROLEBOX_MONITOR_ROUTE_PREFIX,
 } from "../../../../../../src/platform/adapters/dsh/web/routes/web-rolebox-monitor-route.ts";
-import type {
-  DshWebRouteLike,
-  DshWebServerRouteRegistrar,
-} from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
+import type { DshWebRouteLike } from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
 import { DshAgentRegistrar } from "../../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type {
   DshSubagentProvider,
@@ -164,24 +168,6 @@ function makeStore(sessions: DshSessionLike[]): DshSessionStoreLike {
   };
 }
 
-/** Fake registrar double — captures registered routes, returns disposers. */
-function createFakeWebServer() {
-  const registered: DshWebRouteLike[] = [];
-  const webServer: DshWebServerRouteRegistrar = {
-    register(route: DshWebRouteLike): () => void {
-      registered.push(route);
-      let disposed = false;
-      return () => {
-        if (disposed) return;
-        disposed = true;
-        const idx = registered.indexOf(route);
-        if (idx >= 0) registered.splice(idx, 1);
-      };
-    },
-  };
-  return { webServer, registered };
-}
-
 /** Minimal LoopState factory with defaults for every required field. */
 function makeLoopState(overrides: Partial<LoopState> = {}): LoopState {
   return {
@@ -209,80 +195,6 @@ function makeLoopCoordinator(states: LoopState[] = []) {
   } as unknown as LoopCoordinator;
 }
 
-// ── Mock req/res (no node:http server is created) ───────────────────────────
-
-/** Minimal IncomingMessage double: url/method + data/end/error listeners. */
-class MockReq {
-  url: string;
-  method: string;
-  private listeners = new Map<string, Array<(chunk?: unknown) => void>>();
-
-  constructor(method: string, url: string) {
-    this.method = method;
-    this.url = url;
-  }
-
-  on(event: string, cb: (chunk?: unknown) => void) {
-    const arr = this.listeners.get(event) ?? [];
-    arr.push(cb);
-    this.listeners.set(event, arr);
-    return this;
-  }
-
-  /** Emit a body chunk to registered `data` listeners. */
-  push(chunk: string | Buffer): void {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    for (const cb of this.listeners.get("data") ?? []) cb(buf);
-  }
-
-  /** Emit `end` to registered listeners. */
-  finish(): void {
-    for (const cb of this.listeners.get("end") ?? []) cb();
-  }
-}
-
-/** Minimal ServerResponse double: records status/headers/body. */
-class MockRes {
-  statusCode = 0;
-  headers: Record<string, string> = {};
-  body = "";
-  headersSent = false;
-
-  writeHead(status: number, headers: Record<string, string>) {
-    this.statusCode = status;
-    this.headers = headers;
-    this.headersSent = true;
-    return this;
-  }
-
-  end(text = "") {
-    this.body = text;
-    return this;
-  }
-}
-
-/** Invoke a route handler with a mock req/res and await completion. */
-async function invoke(
-  handler: DshWebRouteLike["handler"],
-  method: string,
-  path: string,
-): Promise<{ status: number; headers: Record<string, string>; text: string }> {
-  const req = new MockReq(method, path);
-  const res = new MockRes();
-  const pending = handler(
-    req as unknown as IncomingMessage,
-    res as unknown as ServerResponse,
-  );
-  req.finish();
-  if (pending) await pending;
-  return { status: res.statusCode, headers: res.headers, text: res.body };
-}
-
-/** Parse a JSON response body, or fail loudly if it isn't JSON. */
-function json<T = any>(result: { text: string }): T {
-  return JSON.parse(result.text) as T;
-}
-
 /**
  * SSE-capable response double.
  *
@@ -293,9 +205,12 @@ function json<T = any>(result: { text: string }): T {
 class SseRes extends MockRes {
   readonly chunks: string[] = [];
   destroyed = false;
+  writableEnded = false;
+  throwOnWrite = false;
   private readonly listeners = new Map<string, Array<() => void>>();
 
   write(chunk: string): boolean {
+    if (this.throwOnWrite) throw new Error("socket write failed");
     this.chunks.push(String(chunk));
     return true;
   }
@@ -355,6 +270,15 @@ function frames(res: SseRes): Array<Record<string, unknown>> {
 
 // ── Fixture ─────────────────────────────────────────────────────────────────
 
+/** Temporary fixture state directories, removed after every test. */
+const fixtureStateDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of fixtureStateDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /**
  * Full fixture: primary roles `alpha`/`beta` in the catalog, sessions `s1`
  * (older) and `s2` (newer) in the store, one live loop, and a real switcher
@@ -378,6 +302,7 @@ async function createFixture() {
     makeLoopState({ originSessionId: "origin-1", agent: "emperor", current: 2, total: 3 }),
   ]);
   const stateDir = mkdtempSync(join(tmpdir(), "dsh-monitor-route-"));
+  fixtureStateDirs.push(stateDir);
   const route = new DshRoleboxMonitorWebRoute(switcher, store, loopCoordinator, stateDir, monitorOptions());
   return { switcher, store, route, stateDir, s1, s2 };
 }
@@ -448,30 +373,35 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/events", () => {
   });
 
   it("coalesces a burst into one immediate and one trailing frame", async () => {
-    const fixture = await createFixture();
-    const { webServer, registered } = createFakeWebServer();
-    fixture.route.register(webServer);
-    const res = await openChannel(registered[0].handler);
+    vi.useFakeTimers();
+    try {
+      const fixture = await createFixture();
+      const { webServer, registered } = createFakeWebServer();
+      const dispose = fixture.route.register(webServer);
+      const res = await openChannel(registered[0].handler);
 
-    // A graph settling fires many signals; the console needs to know THAT
-    // something moved, not how many times.
-    fixture.route.notifyChanged("file");
-    fixture.route.notifyChanged("file");
-    fixture.route.notifyChanged("graph");
-    fixture.route.notifyChanged("loop");
-    expect(frames(res).filter((frame) => frame.type === "changed")).toHaveLength(1);
+      // A graph settling fires many signals; the console needs to know THAT
+      // something moved, not how many times.
+      fixture.route.notifyChanged("file");
+      fixture.route.notifyChanged("file");
+      fixture.route.notifyChanged("graph");
+      fixture.route.notifyChanged("loop");
+      expect(frames(res).filter((frame) => frame.type === "changed")).toHaveLength(1);
 
-    // Wait for the observable trailing frame instead of a wall-clock sleep.
-    await expect
-      .poll(
-        () => frames(res).filter((frame) => frame.type === "changed").length,
-        { timeout: EVENT_COALESCE_MS + 2_000, interval: 20 },
-      )
-      .toBe(2);
-    const changed = frames(res).filter((frame) => frame.type === "changed");
-    expect(changed).toHaveLength(2);
-    // The trailing frame carries the pending reason.
-    expect(changed[1]!.reason).toBe("loop");
+      // The trailing frame lands exactly at the coalescing boundary.
+      await vi.advanceTimersByTimeAsync(EVENT_COALESCE_MS - 1);
+      expect(frames(res).filter((frame) => frame.type === "changed")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const changed = frames(res).filter((frame) => frame.type === "changed");
+      expect(changed).toHaveLength(2);
+      // The trailing frame carries the pending reason.
+      expect(changed[1]!.reason).toBe("loop");
+
+      dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops a stream the peer closed, and stops signalling when none remain", async () => {
@@ -485,6 +415,83 @@ describe("DshRoleboxMonitorWebRoute GET /rolebox/events", () => {
     fixture.route.notifyChanged("loop");
 
     expect(res.chunks.length).toBe(before);
+  });
+
+  it("isolates a synchronous write throw, drops the bad stream, and keeps siblings live", async () => {
+    const fixture = await createFixture();
+    const { webServer, registered } = createFakeWebServer();
+    fixture.route.register(webServer);
+    const handler = registered[0].handler;
+    const healthy = await openChannel(handler);
+    const broken = await openChannel(handler);
+    const ended = await openChannel(handler);
+    broken.throwOnWrite = true;
+    ended.writableEnded = true;
+
+    expect(() => fixture.route.notifyChanged("loop")).not.toThrow();
+
+    const healthyChanged = frames(healthy).filter((frame) => frame.type === "changed");
+    expect(healthyChanged).toHaveLength(1);
+    expect(healthyChanged[0]).toMatchObject({ type: "changed", reason: "loop" });
+    expect(frames(broken).filter((frame) => frame.type === "changed")).toHaveLength(0);
+    expect(frames(ended).filter((frame) => frame.type === "changed")).toHaveLength(0);
+  });
+
+  it("contains write throws inside the coalescing timer callback", async () => {
+    vi.useFakeTimers();
+    try {
+      const fixture = await createFixture();
+      const { webServer, registered } = createFakeWebServer();
+      const dispose = fixture.route.register(webServer);
+      const handler = registered[0].handler;
+      const healthy = await openChannel(handler);
+      const broken = await openChannel(handler);
+
+      // Immediate frame succeeds on both streams and opens the coalesce window.
+      fixture.route.notifyChanged("loop");
+      expect(frames(healthy).filter((frame) => frame.type === "changed")).toHaveLength(1);
+      expect(frames(broken).filter((frame) => frame.type === "changed")).toHaveLength(1);
+
+      // The trailing frame is written from setTimeout with no caller to catch;
+      // the throwing stream must be dropped while the sibling still receives it.
+      broken.throwOnWrite = true;
+      expect(() => fixture.route.notifyChanged("file")).not.toThrow();
+      await vi.advanceTimersByTimeAsync(EVENT_COALESCE_MS);
+      const changed = frames(healthy).filter((frame) => frame.type === "changed");
+      expect(changed).toHaveLength(2);
+      expect(changed[1]).toMatchObject({ type: "changed", reason: "file" });
+      expect(frames(broken).filter((frame) => frame.type === "changed")).toHaveLength(1);
+
+      dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never rejects: an async delegate rejection is a stable 500", async () => {
+    const fixture = await createFixture();
+    const route = new DshRoleboxMonitorWebRoute(
+      fixture.switcher,
+      fixture.store,
+      makeLoopCoordinator(),
+      fixture.stateDir,
+      {
+        ...monitorOptions(),
+        delegate: async () => {
+          throw new Error("delegate exploded");
+        },
+      },
+    );
+    const { webServer, registered } = createFakeWebServer();
+    route.register(webServer);
+
+    const res = await invoke(registered[0].handler, "GET", "/rolebox/roles");
+    expect(res.status).toBe(500);
+    expect(json<{ ok: boolean; error: string }>(res)).toEqual({
+      ok: false,
+      error: "Internal server error",
+    });
   });
 
   it("closes every open stream when the route is disposed", async () => {

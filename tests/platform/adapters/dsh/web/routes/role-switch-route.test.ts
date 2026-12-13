@@ -37,7 +37,11 @@
  */
 
 import { describe, it, expect } from "vitest";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  createFakeWebServer,
+  invoke,
+  json,
+} from "../../../../../helpers/dsh-web-route-harness.ts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,10 +50,6 @@ import { DshRoleSwitcher } from "../../../../../../src/platform/adapters/dsh/rol
 import {
   DshRoleSwitchWebRoute,
   ROLE_SWITCH_ROUTE_PREFIX,
-} from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
-import type {
-  DshWebRouteLike,
-  DshWebServerRouteRegistrar,
 } from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
 import { DshRoleboxMonitorWebRoute } from "../../../../../../src/platform/adapters/dsh/web/routes/web-rolebox-monitor-route.ts";
 import type { DshRoleboxReloadResult } from "../../../../../../src/platform/adapters/dsh/roles/rolebox-reload.ts";
@@ -161,106 +161,11 @@ function makeStore(sessions: DshSessionLike[]): DshSessionStoreLike {
   };
 }
 
-/** Fake registrar double — captures registered routes, returns disposers. */
-function createFakeWebServer() {
-  const registered: DshWebRouteLike[] = [];
-  const webServer: DshWebServerRouteRegistrar = {
-    register(route: DshWebRouteLike): () => void {
-      registered.push(route);
-      let disposed = false;
-      return () => {
-        if (disposed) return;
-        disposed = true;
-        const idx = registered.indexOf(route);
-        if (idx >= 0) registered.splice(idx, 1);
-      };
-    },
-  };
-  return { webServer, registered };
-}
-
 /** Fake LoopCoordinator — the monitor route only needs getAllLoopStates(). */
 function makeLoopCoordinator(): LoopCoordinator {
   return {
     getAllLoopStates: () => new Map(),
   } as unknown as LoopCoordinator;
-}
-
-// ── Mock req/res (no node:http server is created) ───────────────────────────
-
-/** Minimal IncomingMessage double: url/method + data/end/error listeners. */
-class MockReq {
-  url: string;
-  method: string;
-  private listeners = new Map<string, Array<(chunk?: unknown) => void>>();
-
-  constructor(method: string, url: string) {
-    this.method = method;
-    this.url = url;
-  }
-
-  on(event: string, cb: (chunk?: unknown) => void) {
-    const arr = this.listeners.get(event) ?? [];
-    arr.push(cb);
-    this.listeners.set(event, arr);
-    return this;
-  }
-
-  /** Emit a body chunk to registered `data` listeners. */
-  push(chunk: string | Buffer): void {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    for (const cb of this.listeners.get("data") ?? []) cb(buf);
-  }
-
-  /** Emit `end` to registered listeners. */
-  finish(): void {
-    for (const cb of this.listeners.get("end") ?? []) cb();
-  }
-}
-
-/** Minimal ServerResponse double: records status/headers/body. */
-class MockRes {
-  statusCode = 0;
-  headers: Record<string, string> = {};
-  body = "";
-  headersSent = false;
-
-  writeHead(status: number, headers: Record<string, string>) {
-    this.statusCode = status;
-    this.headers = headers;
-    this.headersSent = true;
-    return this;
-  }
-
-  end(text = "") {
-    this.body = text;
-    return this;
-  }
-}
-
-/** Invoke a route handler with a mock req/res and await completion. */
-async function invoke(
-  handler: DshWebRouteLike["handler"],
-  method: string,
-  path: string,
-  body?: string,
-): Promise<{ status: number; headers: Record<string, string>; text: string }> {
-  const req = new MockReq(method, path);
-  const res = new MockRes();
-  const pending = handler(
-    req as unknown as IncomingMessage,
-    res as unknown as ServerResponse,
-  );
-  if (body !== undefined) req.push(body);
-  req.finish();
-  if (pending) await pending;
-  return { status: res.statusCode, headers: res.headers, text: res.body };
-}
-
-function json(result: { text: string }): unknown;
-function json<T>(result: { text: string }): T;
-function json<T = unknown>(result: { text: string }): T {
-  return JSON.parse(result.text) as T;
 }
 
 // ── Fixture ─────────────────────────────────────────────────────────────────
@@ -662,6 +567,35 @@ describe("DshRoleSwitchWebRoute POST /rolebox/reload", () => {
 
     expect(res.status).toBe(500);
     expect(json(res)).toEqual({ ok: false, error: "Internal server error" });
+  });
+
+  it("never rejects: an async switch/clear failure yields a stable 500", async () => {
+    const fixture = await createFixture();
+    const failingSwitcher = {
+      listRoles: () => fixture.switcher.listRoles(),
+      getActive: () => null,
+      activate: async () => {
+        throw new Error("activate exploded");
+      },
+    } as unknown as DshRoleSwitcher;
+    const route = new DshRoleSwitchWebRoute(failingSwitcher, fixture.store);
+
+    const switched = await invoke(
+      (req, res) => route.handle(req, res),
+      "POST",
+      "/rolebox/roles/switch",
+      JSON.stringify({ role: "alpha", session: "s1" }),
+    );
+    expect(switched.status).toBe(500);
+    expect(json(switched)).toEqual({ ok: false, error: "Internal server error" });
+
+    const cleared = await invoke(
+      (req, res) => route.handle(req, res),
+      "DELETE",
+      "/rolebox/roles/active?session=s1",
+    );
+    expect(cleared.status).toBe(500);
+    expect(json(cleared)).toEqual({ ok: false, error: "Internal server error" });
   });
 
   it("returns 405 for the wrong method on the known /reload path", async () => {

@@ -94,17 +94,23 @@ function createMinimalCtx(options: { webServer?: boolean } = {}): {
   return { ctx, registered: registeredRoutes };
 }
 
+const originalCwd = process.cwd();
+
 describe("dsh state watcher webServer gate", () => {
   let root: string;
   let roleboxDir: string;
   let skillsDir: string;
   let dataDir: string;
-  const previousDataDir = process.env.ROLEBOX_DATA_DIR;
+  let previousDataDir: string | undefined;
 
   beforeEach(() => {
+    previousDataDir = process.env.ROLEBOX_DATA_DIR;
     hoisted.watchRoleboxState.mockClear();
     hoisted.disposeWatcher.mockClear();
     root = mkdtempSync(join(tmpdir(), "dsh-watch-wiring-"));
+    // The plugin roots workspace state (active-role sidecar, watchers) at
+    // process.cwd(); isolate it in root so nothing writes into the repository.
+    process.chdir(root);
     roleboxDir = join(root, "rolebox");
     skillsDir = join(root, "skills");
     dataDir = join(root, "data");
@@ -119,6 +125,7 @@ describe("dsh state watcher webServer gate", () => {
   });
 
   afterEach(() => {
+    process.chdir(originalCwd);
     if (previousDataDir === undefined) delete process.env.ROLEBOX_DATA_DIR;
     else process.env.ROLEBOX_DATA_DIR = previousDataDir;
     rmSync(root, { recursive: true, force: true });

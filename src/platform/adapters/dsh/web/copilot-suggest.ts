@@ -141,8 +141,9 @@ export function createCopilotSuggester(
     try {
       exists = await deps.sessionClient.get(sessionId);
     } catch {
-      return { status: "none", reason: "transcript-unavailable" };
+      return { status: "none", reason: signal.aborted ? "aborted" : "transcript-unavailable" };
     }
+    if (signal.aborted) return { status: "none", reason: "aborted" };
     if (exists === null || exists === undefined) {
       return { status: "unknown-session" };
     }
@@ -174,6 +175,7 @@ export function createCopilotSuggester(
       max_chars: config.transcript_max_chars,
       include_tools: true,
     });
+    if (signal.aborted) return { status: "none", reason: "aborted" };
     if (transcript === null) {
       return { status: "none", reason: "transcript-unavailable" };
     }

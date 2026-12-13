@@ -228,6 +228,81 @@ describe("DSH graph worker presentation", () => {
     } finally { boundary.dispose(); }
   });
 
+  it("releases a worker's owned resources when the host disposes the agent", async () => {
+    const listeners = new Map<string, (...args: unknown[]) => unknown>();
+    const boundary = installDshGraphWorkerBoundary({ workerPrincipalOf: () => undefined }, {
+      guard: () => () => {},
+    }, (event, listener) => { listeners.set(event, listener); return () => { listeners.delete(event); }; },
+    undefined, (_agent, startup) => `Role ${startup.agent}`);
+    const worker = promptAgent("removable-worker");
+    try {
+      await boundary.start("removable-attempt", async () => {
+        await listeners.get("agent/created")!({ agent: worker });
+      }, { agent: "removable-worker-role" });
+      expect(worker.sections.size).toBe(1);
+      expect(boundary.isWorker(worker)).toBe(true);
+
+      await listeners.get("agent/disposed")!({ agent: worker });
+      expect(worker.sections.size).toBe(0);
+      expect(worker.disposed()).toBe(1);
+      expect(boundary.isWorker(worker)).toBe(false);
+
+      boundary.dispose();
+      expect(worker.disposed()).toBe(1);
+    } finally { boundary.dispose(); }
+  });
+
+  it("continues releasing sibling disposers when one worker disposer throws", async () => {
+    const listeners = new Map<string, (...args: unknown[]) => unknown>();
+    const boundary = installDshGraphWorkerBoundary({ workerPrincipalOf: () => undefined }, {
+      guard: () => () => {},
+    }, (event, listener) => { listeners.set(event, listener); return () => { listeners.delete(event); }; },
+    undefined, () => "Worker role");
+    const worker = promptAgent("throwing-worker");
+    const presentAs = worker.ctx.tools.presentAs;
+    let presentAsDisposals = 0;
+    worker.ctx.tools.presentAs = mode => {
+      presentAs(mode);
+      return () => { presentAsDisposals++; throw new Error("presentAs dispose failed"); };
+    };
+    boundary.prepare(worker, true);
+    expect(worker.sections.size).toBe(1);
+
+    expect(() => listeners.get("agent/disposed")!({ agent: worker })).not.toThrow();
+    expect(presentAsDisposals).toBe(1);
+    expect(worker.sections.size).toBe(0);
+    expect(worker.disposed()).toBe(1);
+    expect(() => boundary.dispose()).not.toThrow();
+    expect(presentAsDisposals).toBe(1);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("isolates rollback disposer failures and restores a clean retry state", async () => {
+    let failPrincipal = true;
+    const boundary = installDshGraphWorkerBoundary({
+      workerPrincipalOf: id => {
+        if (id === "rollback-worker" && failPrincipal) {
+          failPrincipal = false;
+          throw new Error("principal failed");
+        }
+        return undefined;
+      },
+    }, { guard: () => () => {} }, () => undefined, undefined, () => "Worker role");
+    const worker = promptAgent("rollback-worker");
+    const presentAs = worker.ctx.tools.presentAs;
+    worker.ctx.tools.presentAs = mode => {
+      presentAs(mode);
+      return () => { throw new Error("presentAs dispose failed"); };
+    };
+    try {
+      expect(() => boundary.prepare(worker, true)).toThrow("principal failed");
+      expect(worker.sections.size).toBe(0);
+      expect(worker.disposed()).toBe(1);
+      expect(boundary.isWorker(worker)).toBe(false);
+    } finally { boundary.dispose(); }
+    expect(worker.sections.size).toBe(0);
+  });
+
   it("rolls back the scoped role when tool preparation fails and permits a clean retry", async () => {
     const boundary = installDshGraphWorkerBoundary({ workerPrincipalOf: () => undefined }, {
       guard: () => () => {},

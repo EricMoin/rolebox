@@ -36,6 +36,7 @@ class WorkingDirectory extends Service {
 }
 
 let directory: string;
+const originalCwd = process.cwd();
 let originalEnvironment: Record<"DSH_HOME" | "ROLEBOX_DATA_DIR", string | undefined>;
 const cleanups: Array<() => void | Promise<void>> = [];
 const originalServers = LANGUAGE_SERVER_REGISTRY.typescript;
@@ -46,6 +47,9 @@ beforeEach(() => {
   for (const name of ["roles", "skills", "host", "data"]) mkdirSync(join(directory, name));
   process.env.DSH_HOME = join(directory, "host");
   process.env.ROLEBOX_DATA_DIR = join(directory, "data");
+  // The plugin roots workspace state (active-role sidecar, watchers) at
+  // process.cwd(); isolate it in directory so nothing writes into the repository.
+  process.chdir(directory);
   LANGUAGE_SERVER_REGISTRY.typescript = [{
     ...originalServers![0]!, command: process.execPath,
     args: [fileURLToPath(new URL("../../lsp/fixtures/server.mjs", import.meta.url)), "--trace-file", join(directory, "trace.jsonl")],
@@ -63,6 +67,7 @@ afterEach(async () => {
     if (errors.length) throw new AggregateError(errors, "LSP test cleanup failed");
   }
   finally {
+    process.chdir(originalCwd);
     LANGUAGE_SERVER_REGISTRY.typescript = originalServers!;
     for (const [key, value] of Object.entries(originalEnvironment)) {
       if (value === undefined) delete process.env[key];
@@ -115,6 +120,7 @@ async function fixture(takenHover = false) {
   function session(id: string, root: string) {
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, "index.ts"), 'export const answer: number = "bad";\n');
+    writeFileSync(join(root, "package.json"), "{}\n");
     const value = { id, header: { cwd: root }, events: [] as { type: string; data?: unknown }[] };
     sessions.entries.set(id, value);
     return { id, session: value } as unknown as Agent;
@@ -150,6 +156,88 @@ async function fixture(takenHover = false) {
     ctx.emit("session/disposed", value as never);
   }
   return { ctx, session, call, execute, changeWorkspace, disposeSession, workingDirectory, disposer: disposer!, fiber };
+}
+
+const LSP_TOOL_CASES: Array<[string, string, string[]]> = [
+  ["lsp_code_actions", "## Code Actions (1)", ["textDocument/codeAction"]],
+  ["lsp_code_lens", "## Code Lenses (1)", ["textDocument/codeLens"]],
+  ["lsp_completion", "## Completion Items (showing 1 of 1)", ["textDocument/completion"]],
+  ["lsp_diagnostics", "Expected a number", []],
+  ["lsp_document_colors", "## Document Colors (1)", ["textDocument/documentColor"]],
+  ["lsp_document_highlights", "## Document Highlights (1)", ["textDocument/documentHighlight"]],
+  ["lsp_document_links", "## Document Links (1)", ["textDocument/documentLink"]],
+  ["lsp_document_symbols", "## Document Symbols", ["textDocument/documentSymbol"]],
+  ["lsp_execute_code_action", '## Code Action: "Fixture fix"', ["textDocument/codeAction"]],
+  ["lsp_find_references", "## References (1)", ["textDocument/references"]],
+  ["lsp_folding_ranges", "## Folding Ranges (1)", ["textDocument/foldingRange"]],
+  ["lsp_format_document", "## Format Complete", ["textDocument/formatting"]],
+  ["lsp_format_range", "## Range Format Complete", ["textDocument/rangeFormatting"]],
+  ["lsp_goto_declaration", "## Declarations", ["textDocument/declaration"]],
+  ["lsp_goto_definition", "## Definitions", ["textDocument/definition"]],
+  ["lsp_goto_implementation", "## Implementations", ["textDocument/implementation"]],
+  ["lsp_goto_type_definition", "## Type Definitions", ["textDocument/typeDefinition"]],
+  ["lsp_incoming_calls", "## Incoming Calls (1)", ["callHierarchy/incomingCalls"]],
+  ["lsp_inlay_hints", "## Inlay Hints (1)", ["textDocument/inlayHint"]],
+  ["lsp_outgoing_calls", "## Outgoing Calls (1)", ["callHierarchy/outgoingCalls"]],
+  ["lsp_prepare_call_hierarchy", "## Call Hierarchy — 1 item(s)", ["textDocument/prepareCallHierarchy"]],
+  ["lsp_prepare_rename", "**Current name:** `answer`", ["textDocument/prepareRename"]],
+  ["lsp_rename", "## Rename to `renamed`", ["textDocument/rename"]],
+  ["lsp_selection_ranges", "## Selection Ranges (1 position(s))", ["textDocument/selectionRange"]],
+  ["lsp_semantic_tokens", "## Semantic Tokens (1)", ["textDocument/semanticTokens/full"]],
+  ["lsp_signature_help", "## Signature Help", ["textDocument/signatureHelp"]],
+  ["lsp_type_hierarchy_subtypes", "## Subtypes (1)", ["textDocument/prepareTypeHierarchy", "typeHierarchy/subtypes"]],
+  ["lsp_type_hierarchy_supertypes", "## Supertypes (1)", ["textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes"]],
+  ["lsp_workspace_symbols", '## Workspace Symbols matching "answer"', ["workspace/symbol"]],
+];
+const LSP_NAVIGATION_CASES: Array<[string, string, string[]]> = LSP_TOOL_CASES.filter(([name]) =>
+  [
+    "lsp_code_actions",
+    "lsp_code_lens",
+    "lsp_completion",
+    "lsp_diagnostics",
+    "lsp_document_colors",
+    "lsp_document_highlights",
+    "lsp_document_links",
+    "lsp_document_symbols",
+    "lsp_find_references",
+    "lsp_folding_ranges",
+    "lsp_inlay_hints",
+    "lsp_selection_ranges",
+    "lsp_semantic_tokens",
+    "lsp_signature_help",
+    "lsp_workspace_symbols",
+  ].includes(name),
+);
+
+const LSP_HIERARCHY_CASES: Array<[string, string, string[]]> = LSP_TOOL_CASES.filter(([name]) =>
+  [
+    "lsp_goto_declaration",
+    "lsp_goto_definition",
+    "lsp_goto_implementation",
+    "lsp_goto_type_definition",
+    "lsp_incoming_calls",
+    "lsp_outgoing_calls",
+    "lsp_prepare_call_hierarchy",
+    "lsp_type_hierarchy_subtypes",
+    "lsp_type_hierarchy_supertypes",
+  ].includes(name),
+);
+
+const LSP_EDIT_CASES: Array<[string, string, string[]]> = LSP_TOOL_CASES.filter(([name]) =>
+  [
+    "lsp_execute_code_action",
+    "lsp_format_document",
+    "lsp_format_range",
+    "lsp_prepare_rename",
+    "lsp_rename",
+  ].includes(name),
+);
+
+/** The shared `item` argument for call-hierarchy / rename / code-action cases. */
+function lspToolItem(filePath: string) {
+  return { name: "answer", kind: 13, uri: pathToFileURL(filePath).href,
+    range: { start: { line: 0, character: 13 }, end: { line: 0, character: 19 } },
+    selectionRange: { start: { line: 0, character: 13 }, end: { line: 0, character: 19 } } };
 }
 
 describe("DSH LSP through the installed tool runtime and a stdio server", () => {
@@ -327,12 +415,32 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     const agent = f.session("main", root);
     await f.call("lsp_hover", { filePath: join(root, "index.ts"), line: 0, character: 14 }, agent);
     const pid = trace().find(entry => entry.event === "spawn")!.pid;
-    const started = performance.now();
-    await f.fiber.dispose();
-    await f.disposer.whenDisposed();
-    expect(performance.now() - started).toBeLessThan(5000);
-    expect(trace().some(entry => entry.method === "shutdown")).toBe(true);
-    expect(alive(pid)).toBe(false);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let disposed = false;
+      const disposal = f.fiber.dispose().then(() => { disposed = true; });
+      // Wait on real event-loop turns for the real child to observe the shutdown
+      // request (I/O is not driven by the virtual clock).
+      const deadline = Date.now() + 5000;
+      while (!trace().some(entry => entry.method === "shutdown")) {
+        if (Date.now() > deadline) throw new Error("the shutdown request was never sent");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      expect(disposed).toBe(false);
+      // The server never answers shutdown; the manager's bound must expire at
+      // 2000ms of request timeout before disposal can complete.
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(disposed).toBe(false);
+      expect(alive(pid)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      await disposal;
+      await f.disposer.whenDisposed();
+      expect(trace().some(entry => entry.method === "shutdown")).toBe(true);
+      expect(alive(pid)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 8000);
 
   it("rejects cancellation at the canonical LSP wrapper before acquiring a workspace", async () => {
@@ -350,55 +458,13 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
     expect(trace()).toEqual([]);
   });
 
-  it("calls all 32 tools, including cold-start hover, diagnostics, rename and hierarchy", async () => {
-    const f = await fixture();
-    const root = join(directory, "project & + $ , ; = @");
-    const agent = f.session("main", root);
-    const filePath = join(root, "index.ts");
-    const names = f.ctx.tools.schemas().map(tool => tool.name);
-    expect(names).toHaveLength(32);
-    const detected = await f.call("lsp_servers", {}, agent);
-    expect(detected).toContain("### Detected (Not Started)");
-    expect(detected).toContain("- typescript");
-    expect(detected).not.toContain("### Running");
-    expect(trace()).toEqual([]);
-
-    expect(await f.call("lsp_hover", { filePath, line: 0, character: 14 }, agent)).toContain(pathToFileURL(root).href);
-    const item = { name: "answer", kind: 13, uri: pathToFileURL(filePath).href,
-      range: { start: { line: 0, character: 13 }, end: { line: 0, character: 19 } },
-      selectionRange: { start: { line: 0, character: 13 }, end: { line: 0, character: 19 } } };
-    const cases: Array<[string, string, string[]]> = [
-      ["lsp_code_actions", "## Code Actions (1)", ["textDocument/codeAction"]],
-      ["lsp_code_lens", "## Code Lenses (1)", ["textDocument/codeLens"]],
-      ["lsp_completion", "## Completion Items (showing 1 of 1)", ["textDocument/completion"]],
-      ["lsp_diagnostics", "Expected a number", []],
-      ["lsp_document_colors", "## Document Colors (1)", ["textDocument/documentColor"]],
-      ["lsp_document_highlights", "## Document Highlights (1)", ["textDocument/documentHighlight"]],
-      ["lsp_document_links", "## Document Links (1)", ["textDocument/documentLink"]],
-      ["lsp_document_symbols", "## Document Symbols", ["textDocument/documentSymbol"]],
-      ["lsp_execute_code_action", '## Code Action: "Fixture fix"', ["textDocument/codeAction"]],
-      ["lsp_find_references", "## References (1)", ["textDocument/references"]],
-      ["lsp_folding_ranges", "## Folding Ranges (1)", ["textDocument/foldingRange"]],
-      ["lsp_format_document", "## Format Complete", ["textDocument/formatting"]],
-      ["lsp_format_range", "## Range Format Complete", ["textDocument/rangeFormatting"]],
-      ["lsp_goto_declaration", "## Declarations", ["textDocument/declaration"]],
-      ["lsp_goto_definition", "## Definitions", ["textDocument/definition"]],
-      ["lsp_goto_implementation", "## Implementations", ["textDocument/implementation"]],
-      ["lsp_goto_type_definition", "## Type Definitions", ["textDocument/typeDefinition"]],
-      ["lsp_incoming_calls", "## Incoming Calls (1)", ["callHierarchy/incomingCalls"]],
-      ["lsp_inlay_hints", "## Inlay Hints (1)", ["textDocument/inlayHint"]],
-      ["lsp_outgoing_calls", "## Outgoing Calls (1)", ["callHierarchy/outgoingCalls"]],
-      ["lsp_prepare_call_hierarchy", "## Call Hierarchy — 1 item(s)", ["textDocument/prepareCallHierarchy"]],
-      ["lsp_prepare_rename", "**Current name:** `answer`", ["textDocument/prepareRename"]],
-      ["lsp_rename", "## Rename to `renamed`", ["textDocument/rename"]],
-      ["lsp_selection_ranges", "## Selection Ranges (1 position(s))", ["textDocument/selectionRange"]],
-      ["lsp_semantic_tokens", "## Semantic Tokens (1)", ["textDocument/semanticTokens/full"]],
-      ["lsp_signature_help", "## Signature Help", ["textDocument/signatureHelp"]],
-      ["lsp_type_hierarchy_subtypes", "## Subtypes (1)", ["textDocument/prepareTypeHierarchy", "typeHierarchy/subtypes"]],
-      ["lsp_type_hierarchy_supertypes", "## Supertypes (1)", ["textDocument/prepareTypeHierarchy", "typeHierarchy/supertypes"]],
-      ["lsp_workspace_symbols", '## Workspace Symbols matching "answer"', ["workspace/symbol"]],
-    ];
-    expect([...cases.map(([name]) => name), "lsp_servers", "lsp_hover", "lsp_restart_server"].sort()).toEqual([...names].sort());
+  async function runLspToolCases(
+    f: Awaited<ReturnType<typeof fixture>>,
+    agent: Agent,
+    filePath: string,
+    cases: Array<[string, string, string[]]>,
+  ): Promise<void> {
+    const item = lspToolItem(filePath);
     for (const [name, success, methods] of cases) {
       writeFileSync(filePath, 'export const answer: number = "bad";\n');
       const before = trace().length;
@@ -412,6 +478,55 @@ describe("DSH LSP through the installed tool runtime and a stdio server", () => 
       if (name === "lsp_format_document") expect(readFileSync(filePath, "utf8")).toStartWith("// formatted\n");
       if (name === "lsp_format_range") expect(readFileSync(filePath, "utf8")).toStartWith("// range formatted\n");
     }
+  }
+
+  it("exposes all 32 tools and detects configured servers without starting one", async () => {
+    const f = await fixture();
+    const root = join(directory, "project & + $ , ; = @");
+    const agent = f.session("main", root);
+    const names = f.ctx.tools.schemas().map(tool => tool.name);
+    expect(names).toHaveLength(32);
+    expect([...LSP_TOOL_CASES.map(([name]) => name), "lsp_servers", "lsp_hover", "lsp_restart_server"].sort()).toEqual([...names].sort());
+    const detected = await f.call("lsp_servers", {}, agent);
+    expect(detected).toContain("### Detected (Not Started)");
+    expect(detected).toContain("- typescript");
+    expect(detected).not.toContain("### Running");
+    expect(trace()).toEqual([]);
+  });
+
+  it("serves cold-start hover and the navigation and language-feature tools", async () => {
+    const f = await fixture();
+    const root = join(directory, "project & + $ , ; = @");
+    const agent = f.session("main", root);
+    const filePath = join(root, "index.ts");
+    expect(await f.call("lsp_hover", { filePath, line: 0, character: 14 }, agent)).toContain(pathToFileURL(root).href);
+    await runLspToolCases(f, agent, filePath, LSP_NAVIGATION_CASES);
+  });
+
+  it("serves goto, call-hierarchy and type-hierarchy tools", async () => {
+    const f = await fixture();
+    const root = join(directory, "project & + $ , ; = @");
+    const agent = f.session("main", root);
+    const filePath = join(root, "index.ts");
+    await f.call("lsp_hover", { filePath, line: 0, character: 14 }, agent);
+    await runLspToolCases(f, agent, filePath, LSP_HIERARCHY_CASES);
+  });
+
+  it("serves edit, rename and formatting tools with file writeback", async () => {
+    const f = await fixture();
+    const root = join(directory, "project & + $ , ; = @");
+    const agent = f.session("main", root);
+    const filePath = join(root, "index.ts");
+    await f.call("lsp_hover", { filePath, line: 0, character: 14 }, agent);
+    await runLspToolCases(f, agent, filePath, LSP_EDIT_CASES);
+  });
+
+  it("restarts the server and re-opens the document exactly once", async () => {
+    const f = await fixture();
+    const root = join(directory, "project & + $ , ; = @");
+    const agent = f.session("main", root);
+    const filePath = join(root, "index.ts");
+    await f.call("lsp_hover", { filePath, line: 0, character: 14 }, agent);
     const previousPid = trace().find(entry => entry.event === "spawn")!.pid;
     const restarted = await f.call("lsp_restart_server", { languageId: "typescript" }, agent);
     expect(restarted).toContain("Status: running");

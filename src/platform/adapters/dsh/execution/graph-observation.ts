@@ -244,6 +244,7 @@ export function readDshLastTurnDeclaration(events: readonly DshSessionEventLike[
     }
   }
   if (!final) return { kind: "absent", reason: "No terminal turn after the owning execution descriptor" };
+  if (opened >= 0) return { kind: "absent", reason: "The final dsh turn has not ended" };
   const closing = elementAt(window, final.end);
   const closingData = isRecord(readProperty(closing, "data")) ? readProperty(closing, "data") : undefined;
   const closingReason = isRecord(readProperty(closingData, "reason")) ? readProperty(closingData, "reason") : undefined;

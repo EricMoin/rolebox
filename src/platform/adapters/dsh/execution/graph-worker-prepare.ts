@@ -1,4 +1,5 @@
 import type { AsyncLocalStorage } from "node:async_hooks";
+import { createSubLogger, formatError } from "../../../../logger.ts";
 import { createWorkerCapabilityTools, createWorkerToolSession } from "../../../worker-tools/index.ts";
 import { workerPresentationTools } from "../../../../graph/domain/worker-tools.ts";
 import { DshToolFactory, type DshToolDefinition, type DshToolRunContext } from "../tools/tool-factory.ts";
@@ -43,6 +44,8 @@ export interface DshWorkerPrepareContext {
   readonly prepared: WeakMap<DshWorkerAgent, DshWorkerState>;
   readonly workerSessions: Set<string>;
   readonly disposers: Array<() => void>;
+  /** Adopt per-agent owned disposers so agent disposal/boundary close releases them. */
+  readonly adoptOwned: (agent: DshWorkerAgent, owned: readonly (() => void)[]) => void;
   readonly isWorker: (agent?: DshWorkerAgent) => boolean;
   readonly descriptorStartup: (agent?: DshWorkerAgent) => DshWorkerStartupTools | undefined;
   readonly grantOf: (agent?: DshWorkerAgent) => DshWorkerStartupTools;
@@ -51,6 +54,38 @@ export interface DshWorkerPrepareContext {
   readonly visibleToWorker: (name: string, grant: DshWorkerStartupTools, activated?: Set<string>) => boolean;
   readonly calls: AsyncLocalStorage<DshWorkerCall>;
   nextSubcall(): number;
+}
+
+const log = createSubLogger("dsh-graph-worker-prepare");
+
+function isWorkerCapabilityTool(value: unknown): value is DshToolDefinition {
+  if (value === null || typeof value !== "object") return false;
+  const tool = value as Record<string, unknown>;
+  const output = tool.output;
+  return typeof tool.name === "string" &&
+    typeof tool.description === "string" &&
+    typeof tool.execute === "function" &&
+    output !== null && typeof output === "object" &&
+    typeof (output as { render?: unknown }).render === "function";
+}
+
+/** Serialize a worker tool result for display without throwing on hostile values. */
+function serializeWorkerResult(result: unknown): string {
+  try {
+    return JSON.stringify(result) ?? "null";
+  } catch {
+    return "[unserializable result]";
+  }
+}
+
+function releaseOwned(owned: readonly (() => void)[]): void {
+  for (const dispose of [...owned].reverse()) {
+    try {
+      dispose();
+    } catch (error) {
+      log.debug("dsh graph worker rollback disposer failed", { error: formatError(error) });
+    }
+  }
 }
 
 /**
@@ -82,6 +117,9 @@ export function prepareDshGraphWorker(
       if (rolePromptOf) {
         const registry = agent.ctx?.systemPrompt;
         if (!registry) throw new Error("Graph workers require an agent-scoped system-prompt registry");
+        // Validate the worker role prompt before publishing the section; an
+        // unresolvable role must fail preparation instead of registering a
+        // section that throws during prompt assembly.
         rolePromptOf(agent, state.startup);
         owned.push(registry.section({ name: "rolebox:role", order: 50, interpolate: false, text: () => rolePromptOf(agent, state.startup) }));
       }
@@ -148,7 +186,7 @@ export function prepareDshGraphWorker(
       boundary.checkAvailability(agent, grant);
       const presentation = grant.toolPresentation ?? { mode: "native" };
       if (presentation.mode === "native") {
-        boundary.disposers.push(...owned);
+        boundary.adoptOwned(agent, owned);
         return;
       }
       const discoveryOnly = presentation.mode === "discover" && roleDiscovery;
@@ -156,15 +194,20 @@ export function prepareDshGraphWorker(
       if (!scoped.register || (!state.root && !boundary.tools.schemas) || !invoke) {
         throw new Error("Worker discovery and code presentation require scoped registration, tool schemas and registry execution");
       }
+      const catalogFor = (outer: DshWorkerCall): readonly DshWorkerToolSchema[] => {
+        const catalog = boundary.catalogOf(agent, outer.toolSet);
+        if (catalog === undefined) throw new Error("Worker tool catalog is unavailable");
+        return catalog;
+      };
       const sessionFor = (outer: DshWorkerCall) => createWorkerToolSession({
         presentation,
         allowedTools: () => {
           const current = boundary.grantOf(agent);
-          return (boundary.catalogOf(agent, outer.toolSet) ?? []).filter(tool => dshWorkerTaskToolAllowed(tool.name, current.inheritedTools))
+          return catalogFor(outer).filter(tool => dshWorkerTaskToolAllowed(tool.name, current.inheritedTools))
             .map(tool => tool.name);
         },
         registry: {
-          list: () => boundary.catalogOf(agent, outer.toolSet)!.map(schema => {
+          list: () => catalogFor(outer).map(schema => {
             const definition = (state.root ? state.root.get(schema.name, agent) : boundary.tools.get?.(schema.name, agent)) as { output?: { schema?: unknown } } | undefined;
             return { name: schema.name, description: schema.description, inputSchema: schema.parameters,
               ...(definition?.output?.schema === undefined ? {} : { outputSchema: definition.output.schema }),
@@ -177,8 +220,13 @@ export function prepareDshGraphWorker(
               ...(outer.toolStep === undefined ? {} : { toolStep: outer.toolStep }),
               ...(outer.toolSet === undefined ? {} : { toolSet: outer.toolSet }), signal: executionContext.signal });
             if (result !== null && typeof result === "object") {
-              const delivered = result as { additionalContexts?: unknown[]; concludesTurn?: boolean };
-              for (const context of delivered.additionalContexts ?? []) outer.deferContext(context);
+              const delivered = result as { additionalContexts?: unknown; concludesTurn?: unknown };
+              if (delivered.additionalContexts !== undefined) {
+                if (!Array.isArray(delivered.additionalContexts)) {
+                  throw new Error("Worker tool result additionalContexts must be an array");
+                }
+                for (const context of delivered.additionalContexts) outer.deferContext(context);
+              }
               if (delivered.concludesTurn === true) outer.concludeTurn();
             }
             return result;
@@ -194,12 +242,15 @@ export function prepareDshGraphWorker(
           if (!outer || outer.agent !== agent) throw new Error("Worker tool invocation requires its original host execution");
           return sessionFor(outer);
         },
-        formatResult: result => ({ output: JSON.stringify(result), metadata: {
+        formatResult: result => ({ output: serializeWorkerResult(result), metadata: {
           nativeResult: result, ...(nativeResultFailed(result) ? { error: true } : {}),
         } }),
       }));
       for (const name of workerPresentationTools(presentation)) {
-        const compiled = capabilities[name] as DshToolDefinition;
+        const compiled = capabilities[name];
+        if (!isWorkerCapabilityTool(compiled)) {
+          throw new Error(`Worker capability tool is unavailable: ${name}`);
+        }
         const execute = compiled.execute;
         const render = compiled.output.render;
         owned.push(scoped.register({ ...compiled,
@@ -214,9 +265,9 @@ export function prepareDshGraphWorker(
           execute: (args, execution) => boundary.calls.run(execution, () => execute(args, execution)),
         }));
       }
-      boundary.disposers.push(...owned);
+      boundary.adoptOwned(agent, owned);
     } catch (error) {
-      for (const dispose of owned.reverse()) dispose();
+      releaseOwned(owned);
       boundary.prepared.delete(agent);
       if (sessionId) boundary.workerSessions.delete(sessionId);
       throw error;

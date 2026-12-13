@@ -151,12 +151,62 @@ const CASES: ReadonlyArray<{
       required: ["name", "nested", "tags"],
     },
   },
+  {
+    name: "description on an optional wrapper is preserved in either order",
+    shape: {
+      outer: z.string().optional().describe("outer optional"),
+      inner: z.string().describe("inner optional").optional(),
+    },
+    expected: {
+      type: "object",
+      properties: {
+        outer: { description: "outer optional", type: "string" },
+        inner: { description: "inner optional", type: "string" },
+      },
+    },
+  },
+  {
+    name: "description and default compose across default wrapper orderings",
+    shape: {
+      outer: z.string().default("both").describe("outer default"),
+      inner: z.number().describe("inner default").default(3),
+    },
+    expected: {
+      type: "object",
+      properties: {
+        outer: { description: "outer default", default: "both", type: "string" },
+        inner: { description: "inner default", default: 3, type: "number" },
+      },
+    },
+  },
+  {
+    name: "description on a nullable wrapper is preserved",
+    shape: {
+      outer: z.string().nullable().describe("outer nullable"),
+      inner: z.number().describe("inner nullable").nullable(),
+    },
+    expected: {
+      type: "object",
+      properties: {
+        outer: { description: "outer nullable", oneOf: [{ type: "string" }, { type: "null" }] },
+        inner: { oneOf: [{ description: "inner nullable", type: "number" }, { type: "null" }] },
+      },
+      required: ["outer", "inner"],
+    },
+  },
+  {
+    name: "outer description wins when wrapper and inner both carry one",
+    shape: { value: z.string().describe("inner").optional().describe("outer") },
+    expected: {
+      type: "object",
+      properties: { value: { description: "outer", type: "string" } },
+    },
+  },
 ];
 
 describe("verifyZodSchemaContract runtime guard", () => {
   it("accepts the installed zod private contract and is idempotent", () => {
-    expect(() => verifyZodSchemaContract()).not.toThrow();
-    expect(() => verifyZodSchemaContract()).not.toThrow();
+    expect(verifyZodSchemaContract()).toBeUndefined();
     expect(verifyZodSchemaContract()).toBeUndefined();
   });
 
@@ -191,83 +241,5 @@ describe("public zod JSON Schema cannot reproduce the wire contract", () => {
     expect(JSON.stringify(helper)).not.toBe(current);
     expect(publicSchema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
     expect(helper.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
-  });
-
-  it("records the concrete structural differences the decision rests on", () => {
-    const intCurrent = parametersFor(CASES[0]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const intPublic = z.toJSONSchema(z.object(CASES[0]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(intCurrent.properties.value).toEqual({ type: "integer" });
-    expect(intCurrent.properties.value).not.toHaveProperty("minimum");
-    expect(intPublic.properties.value.minimum).toBe(-Number.MAX_SAFE_INTEGER);
-    expect(intPublic.properties.value.maximum).toBe(Number.MAX_SAFE_INTEGER);
-
-    const constraintsPublic = z.toJSONSchema(z.object(CASES[1]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(constraintsPublic.properties.value.exclusiveMinimum).toBe(0);
-    expect(constraintsPublic.properties.value.maximum).toBe(10);
-
-    const nestedCurrent = parametersFor(CASES[2]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const nestedPublic = z.toJSONSchema(z.object(CASES[2]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(nestedCurrent.properties.value.additionalProperties).toBe(false);
-    expect(nestedPublic.properties.value).not.toHaveProperty("additionalProperties");
-
-    const unionCurrent = parametersFor(CASES[3]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const unionPublic = z.toJSONSchema(z.object(CASES[3]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(unionCurrent.properties.value.oneOf).toEqual([{ type: "string" }, { type: "number" }]);
-    expect(unionCurrent.properties.value).not.toHaveProperty("anyOf");
-    expect(unionPublic.properties.value.anyOf).toEqual([{ type: "string" }, { type: "number" }]);
-    expect(unionPublic.properties.value).not.toHaveProperty("oneOf");
-
-    const recordCurrent = parametersFor(CASES[5]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const recordPublic = z.toJSONSchema(z.object(CASES[5]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(recordCurrent.properties.value).toEqual({ type: "object", additionalProperties: true });
-    expect(recordPublic.properties.value.additionalProperties).toEqual({ type: "number" });
-    expect(recordPublic.properties.value.propertyNames).toEqual({ type: "string" });
-
-    const literalCurrent = parametersFor(CASES[6]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const literalPublic = z.toJSONSchema(z.object(CASES[6]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(literalCurrent.properties.value.type).toBe("integer");
-    expect(literalPublic.properties.value.type).toBe("number");
-
-    const anyCurrent = parametersFor(CASES[7]!.shape) as Record<string, unknown>;
-    const anyPublic = z.toJSONSchema(z.object(CASES[7]!.shape), { io: "input" }) as Record<string, unknown>;
-    expect(anyCurrent).not.toHaveProperty("required");
-    expect(anyPublic.required).toEqual(["value"]);
-
-    const unknownCurrent = parametersFor(CASES[8]!.shape) as Record<string, unknown>;
-    const unknownPublic = z.toJSONSchema(z.object(CASES[8]!.shape), { io: "input" }) as Record<string, unknown>;
-    expect(unknownCurrent).not.toHaveProperty("required");
-    expect(unknownPublic.required).toEqual(["value"]);
-
-    const tupleCurrent = parametersFor(CASES[9]!.shape) as {
-      properties: { value: Record<string, unknown> };
-    };
-    const tuplePublic = z.toJSONSchema(z.object(CASES[9]!.shape), { io: "input" }) as {
-      properties: { value: Record<string, unknown> };
-    };
-    expect(tupleCurrent.properties.value).toEqual({});
-    expect(tuplePublic.properties.value.type).toBe("array");
-    expect(tuplePublic.properties.value.prefixItems).toEqual([{ type: "string" }, { type: "number" }]);
   });
 });

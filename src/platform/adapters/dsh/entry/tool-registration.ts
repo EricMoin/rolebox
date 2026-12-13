@@ -1,9 +1,30 @@
 /**
- * dsh tool namespace filtering and duplicate-name collision planning.
+ * dsh tool registration: namespace filtering, duplicate-name collision
+ * planning, boot-time registration and the reloadable role-snapshot
+ * generation.
+ *
+ * Extracted from `src/entries/dsh.ts` so the entry owns bootstrap/wiring while
+ * this module owns the two registration paths (the main boot loop and the
+ * reload generation) with identical gate order, collision handling, map
+ * bookkeeping and disposer behavior.
  */
 
 import type { DshToolDefinition } from "../tools/tool-factory.ts";
 import { DSH_GRAPH_WORKER_TOOLS } from "../execution/graph-worker.ts";
+import type { DshToolsRegistry } from "./plugin-contract.ts";
+import type { CanonicalToolDef } from "../../../types.ts";
+import type { Logger } from "../../../../logger.ts";
+import type { ResolvedRole } from "../../../../types.ts";
+import {
+  buildRoleSnapshotTools,
+  ROLE_SNAPSHOT_TOOL_KEYS,
+} from "../../../tool-assembly.ts";
+import { bindRoleVisibility } from "../../../role-visibility.ts";
+import { createLoadRoleSkillTool } from "../../../../asset/skill-tool.ts";
+import {
+  isBrowseUseRegistrationAllowed,
+  isComputerUseRegistrationAllowed,
+} from "../tools/role-tool-policy.ts";
 
 /**
  * Namespace filter for tool registration.
@@ -142,6 +163,174 @@ export function resolveToolForRegistration(
     action: "register-prefixed",
     canonicalName: key,
     definition: { ...definition, name: prefixedName },
+  };
+}
+
+export interface DshToolRegistrationOptions {
+  readonly tools: Pick<DshToolsRegistry, "register" | "get">;
+  readonly log: Pick<Logger, "warn" | "debug">;
+  readonly enabledNamespaces: string[] | undefined;
+  readonly computerUseEnabled: boolean;
+  readonly browseUseEnabled: boolean;
+  readonly canonicalToolNames: Map<string, string>;
+  readonly publishedToolNames: Map<string, string>;
+  readonly factory: {
+    compileAll(defs: Record<string, CanonicalToolDef>): Record<string, unknown>;
+  };
+  readonly getEffectiveAgent: (sessionID?: string) => string | undefined;
+}
+
+export interface DshToolRegistration {
+  /** Compiled keys the family/namespace filters dropped across both paths. */
+  readonly filteredTools: Set<string>;
+  /**
+   * Role-snapshot registration seam (in-process role reload): dispose the
+   * previous generation FIRST, then compile and register a fresh snapshot.
+   */
+  registerRoleSnapshotTools(roles: ResolvedRole[]): number;
+  /** Register the compiled boot tool set (role-snapshot keys excluded). */
+  registerBootTools(compiled: Record<string, unknown>): number;
+  /** Dispose every tool registered by `registerBootTools`. */
+  disposeBootTools(): void;
+  /** Dispose the currently retained role-snapshot generation. */
+  disposeRoleSnapshotTools(): void;
+}
+
+/**
+ * Build the dsh tool registration state machine shared by the boot loop and
+ * the role-snapshot reload seam.
+ *
+ * Gate order is preserved exactly: computer-use family gate, browse-use family
+ * gate, then the canonical `enabledNamespaces` filter, then the host collision
+ * probe. Refusals from the first three gates are recorded in
+ * {@link DshToolRegistration.filteredTools}; a host collision skip is not a
+ * filter drop.
+ */
+export function createDshToolRegistration(
+  options: DshToolRegistrationOptions,
+): DshToolRegistration {
+  const { tools, log, canonicalToolNames, publishedToolNames, factory } = options;
+  // Optional collision probe: the host registry's public lookup, bound once
+  // (the host resolves `get` through its scope machinery, so it is read from
+  // the registry, never detached from it). Absent on a double that does not
+  // expose it — "no probing", i.e. the old direct registration path.
+  const probeToolName: ((toolName: string) => unknown) | undefined =
+    typeof tools.get === "function"
+      ? (toolName: string) => tools.get?.(toolName)
+      : undefined;
+  const roleSnapshotDisposers: Array<() => void> = [];
+  const bootToolDisposers: Array<() => void> = [];
+  const filteredTools = new Set<string>();
+
+  const tryRegister = (
+    key: string,
+    def: unknown,
+  ): { definition: DshToolDefinition; dispose: () => void } | undefined => {
+    // Order: the family gates FIRST (computer use, then browse use), then the
+    // namespace filter (CANONICAL names), then the collision probe. Each gate
+    // is checked independently of — and before — `enabledNamespaces`, because
+    // a profile that declares `["*"]` matches those namespace prefixes like
+    // any other and must never turn screen control or browsing on. Only the
+    // resolved gates can, and a refused name is reported exactly like a
+    // namespace-filter drop.
+    if (!isComputerUseRegistrationAllowed(key, options.computerUseEnabled)) {
+      filteredTools.add(key);
+      return undefined;
+    }
+    if (!isBrowseUseRegistrationAllowed(key, options.browseUseEnabled)) {
+      filteredTools.add(key);
+      return undefined;
+    }
+    if (!isNamespaceEnabled(key, options.enabledNamespaces)) {
+      filteredTools.add(key);
+      return undefined;
+    }
+    // compileAll() is typed `Record<string, unknown>` (the IToolFactory port
+    // contract); the compiled objects are structurally DshToolDefinition.
+    const plan = resolveToolForRegistration(
+      key,
+      def as DshToolDefinition,
+      probeToolName,
+      log,
+    );
+    // A tool the host already owns under BOTH names is skipped, never a
+    // boot failure — and never counted as a FILTER drop: `filteredTools`
+    // reports the namespace filter's decisions only.
+    if (plan.action === "skip") return undefined;
+    const dispose = tools.register(plan.definition);
+    return { definition: plan.definition, dispose };
+  };
+
+  const registerRoleSnapshotTools = (roles: ResolvedRole[]): number => {
+    disposeRoleSnapshotTools();
+    const compiled = factory.compileAll({
+      ...buildRoleSnapshotTools(roles, options.getEffectiveAgent),
+      ...bindRoleVisibility({ load_role_skill: createLoadRoleSkillTool(roles) }, roles, options.getEffectiveAgent),
+    });
+    let registered = 0;
+    for (const [key, def] of Object.entries(compiled)) {
+      const plan = tryRegister(key, def);
+      if (!plan) continue;
+      const actual = plan.definition.name;
+      canonicalToolNames.set(actual, key);
+      publishedToolNames.set(key, actual);
+      roleSnapshotDisposers.push(() => {
+        plan.dispose();
+        canonicalToolNames.delete(actual);
+        publishedToolNames.delete(key);
+      });
+      registered++;
+    }
+    return registered;
+  };
+
+  const disposeRoleSnapshotTools = (): void => {
+    for (const dispose of roleSnapshotDisposers.splice(0)) {
+      try {
+        dispose();
+      } catch (err) {
+        log.debug("role-snapshot tool disposer failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  const registerBootTools = (compiled: Record<string, unknown>): number => {
+    let registered = 0;
+    for (const [key, def] of Object.entries(compiled)) {
+      // The role-snapshot tools are registered as their own disposition-managed
+      // generation — never here, or the host's duplicate-name rejection would
+      // throw on boot.
+      if (key in ROLE_SNAPSHOT_TOOL_KEYS) continue;
+      const plan = tryRegister(key, def);
+      if (!plan) continue;
+      canonicalToolNames.set(plan.definition.name, key);
+      publishedToolNames.set(key, plan.definition.name);
+      bootToolDisposers.push(plan.dispose);
+      registered++;
+    }
+    return registered;
+  };
+
+  const disposeBootTools = (): void => {
+    for (const dispose of bootToolDisposers.splice(0)) {
+      try {
+        dispose();
+      } catch (err) {
+        log.debug("tool disposer failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
+  return {
+    filteredTools,
+    registerRoleSnapshotTools,
+    registerBootTools,
+    disposeBootTools,
+    disposeRoleSnapshotTools,
   };
 }
 

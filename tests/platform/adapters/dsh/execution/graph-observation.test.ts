@@ -40,7 +40,7 @@ it("uses a read-only cold session handle and closes it on success and read failu
   expect(await readDshExecutionEvents(sessions, undefined, "worker")).toBeUndefined();
 });
 
-// ── Last-turn declaration reading — DEFECT 2 ─────────────────────────────────
+// ── Last-turn declaration reading ───────────────────────────────────────────
 
 const text = (value: string) => ({ type: "text", text: value });
 const assistant = (content: unknown[]) => event("assistant/message", { turn: 1, step: 1, message: { content }, stream: [] });
@@ -144,6 +144,17 @@ it("uses the last turn pair inside the owned window", () => {
     kind: "declared",
     declaration: { outcomeId: "last-turn", derivation: { eventIndex: 5, turnIndex: 6 } },
   });
+});
+
+it("is absent when a trailing turn/start leaves the final turn unended", () => {
+  const events = [descriptor, began, assistant([text(block('{"outcome_id":"done"}'))]), ended("completed"),
+    event("turn/start", { turn: 2 })];
+  expect(observe(events).kind).toBe("unknown");
+  const reading = readTurn(events);
+  expect(reading.kind).toBe("absent");
+  expect(reasonOf(reading)).toContain("has not ended");
+  // Still no terminal turn at all keeps the existing reason.
+  expect(absentReason(readTurn([descriptor, began]))).toContain("No terminal turn");
 });
 
 it("lets a later descriptor reset the owned window for both readers", () => {

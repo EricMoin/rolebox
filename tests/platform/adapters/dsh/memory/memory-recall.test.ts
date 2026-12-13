@@ -427,6 +427,24 @@ describe("DSH turn recall", () => {
     expect(rendered).toContain(CITATION);
   });
 
+  it("budgets and truncates the block by Unicode code points", () => {
+    const f = fixture({ maxChars: 700 });
+    f.active.set(SESSION, "role-a");
+    const id = seed({
+      title: "Deployment migration",
+      content: "deployment migration " + "🚀".repeat(500),
+    });
+    f.setSession(session(SESSION, root, [userMessage("deployment migration", 1)]));
+
+    const rendered = f.render();
+
+    expect(Array.from(rendered).length).toBeLessThanOrEqual(700);
+    expect(rendered).toContain(id);
+    expect(rendered).toContain("…");
+    expect(rendered).toContain("🚀");
+    expect(rendered.isWellFormed()).toBe(true);
+  });
+
   it("bounds the block at maxChars and marks a truncated excerpt", () => {
     const f = fixture({ maxChars: 900 });
     f.active.set(SESSION, "role-a");
@@ -539,7 +557,7 @@ describe("DSH turn recall", () => {
     expect(after?.access_count).toBe(before?.access_count);
   });
 
-  it("renders '' and never throws when the store cannot be opened", () => {
+  it("renders '' when the store cannot be opened", () => {
     const f = fixture();
     f.active.set(SESSION, "role-a");
     seed();
@@ -548,7 +566,6 @@ describe("DSH turn recall", () => {
       throw new Error("store unavailable");
     });
     try {
-      expect(() => f.render()).not.toThrow();
       expect(f.render()).toBe("");
     } finally {
       open.mockRestore();
@@ -661,8 +678,14 @@ describe("DSH turn recall", () => {
     try {
       f.recall.offerQueries(SESSION, "message-1", ["alpha", "beta", "gamma", "delta", "epsilon"]);
       f.render();
-      // One deterministic search plus the first three offered queries.
-      expect(search).toHaveBeenCalledTimes(4);
+      // One deterministic search plus the first three offered queries, in order,
+      // scoped to the active role with the expanded recall budget.
+      expect(search.mock.calls.map(([options]) => options)).toEqual([
+        { query: '"deployment" OR "migration"', roleId: "role-a", limit: 9 },
+        { query: '"alpha"', roleId: "role-a", limit: 9 },
+        { query: '"beta"', roleId: "role-a", limit: 9 },
+        { query: '"gamma"', roleId: "role-a", limit: 9 },
+      ]);
     } finally {
       search.mockRestore();
     }
@@ -684,8 +707,12 @@ describe("DSH turn recall", () => {
         "x".repeat(81),
       ]);
       f.render();
-      // One deterministic search plus ONE accepted scout query.
-      expect(search).toHaveBeenCalledTimes(2);
+      // One deterministic search plus the normalized, accepted scout query;
+      // the duplicate, blank, and over-long entries never reach the store.
+      expect(search.mock.calls.map(([options]) => options)).toEqual([
+        { query: '"deployment" OR "migration"', roleId: "role-a", limit: 9 },
+        { query: '"rollout" OR "gate"', roleId: "role-a", limit: 9 },
+      ]);
     } finally {
       search.mockRestore();
     }
@@ -797,7 +824,6 @@ describe("DSH turn recall", () => {
       }),
       activeRole: f.active,
       roleFunctionsMap: new Map(),
-      directory: root,
       recallContext: context => f.recall.render(context),
     });
     adapter.register({

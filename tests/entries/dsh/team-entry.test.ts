@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { shortHash } from "../../../src/utils/state-paths.ts";
 import { apply, type DshPluginContext, type DshPluginDisposer } from "../../../src/entries/dsh.ts";
 import type { DshSubagentProvider } from "../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type { DshTeamAgent, DshTeamAgents, DshTeamAgentHandle } from "../../../src/platform/adapters/dsh/session/team-session.ts";
@@ -38,17 +39,17 @@ afterEach(async () => {
 });
 
 async function eventually(check: () => boolean | Promise<boolean>) {
-  for (let index = 0; index < 200; index++) {
-    if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  throw new Error("Expected DSH team progress did not occur");
+  await vi.waitFor(async () => {
+    expect(await check(), "Expected DSH team progress did not occur").toBe(true);
+  }, { timeout: 2_000, interval: 10 });
 }
 
 function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean; flush?: boolean; guard?: boolean; collision?: boolean;
   workspaceRegistry?: boolean;
   agentPresets?: boolean;
   agentPresetsFailResolve?: boolean;
+  agentPresetsFailMount?: boolean;
+  skills?: boolean;
   agentDefaultModel?: { provider: string; model: string; reasoningEffort?: string };
   /**
    * Opt-in late mount: the named optional service is HIDDEN from `ctx.get`
@@ -75,6 +76,8 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
   const workspaceAttachCalls: Array<{ directory: string; sessionId: string }> = [];
   const presetResolveCalls: Array<string | undefined> = [];
   const presetMountCalls: Array<{ ctx: unknown; id?: string }> = [];
+  const createAttempts: string[] = [];
+  let skillInvalidations = 0;
   let disposalBarrier: Promise<void> | undefined;
   const emit = (event: string, ...args: unknown[]) => { for (const listener of listeners.get(event) ?? []) listener(...args); };
   const makeSession = (id: string, directory: string, initial: DshSessionEventLike[] = []): DshSessionLike => {
@@ -151,12 +154,23 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
     },
     async mount(ctx: unknown, id?: string) {
       presetMountCalls.push({ ctx, id });
+      if (options.agentPresetsFailMount) throw new Error("Agent preset mount failed");
       return { id: id ?? "standard" };
+    },
+  } : undefined;
+  const skills = options.skills ? {
+    registerProvider(create: (control: { signal: AbortSignal; invalidate: () => void }) => unknown) {
+      create({
+        signal: new AbortController().signal,
+        invalidate: () => { skillInvalidations++; },
+      });
+      return () => {};
     },
   } : undefined;
   const agents: DshTeamAgents = {
     get: id => live.get(id),
     async create(input) {
+      createAttempts.push(input.sessionId);
       spawnToolAvailability.push(tools.has("team_create") || tools.has("rb_team_create"));
       const agent = makeAgent(makeSession(input.sessionId, input.meta.cwd));
       await input.setup({ sessionId: input.sessionId }, agent);
@@ -203,8 +217,10 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
     },
     agents,
     ...(options.prompt === false ? {} : { systemPrompt }),
+    ...(skills ? { skills } : {}),
     get(name) {
       if (name === "agents") return agents;
+      if (name === "skills") return skills;
       if (name === "workspaceRegistry") {
         if (options.workspaceRegistry) return workspaceRegistry;
         return options.lateHost?.workspaceRegistry && lateHostMounted ? workspaceRegistry : undefined;
@@ -241,8 +257,14 @@ function host(options: { persistence?: boolean; prompt?: boolean; loop?: boolean
   };
   const finish = (agent: DshTeamAgent, text = "Turn completed") => (agent as DshTeamAgent & { finish(text: string): void }).finish(text);
   const fail = (agent: DshTeamAgent, text: string) => (agent as DshTeamAgent & { fail(text: string): void }).fail(text);
-  return { ctx, tools, live, owner, call, finish, fail, created, resumed, sent, disposed, persisted, listeners, spawnToolAvailability,
-    workspaceResolveCalls, workspaceAttachCalls, presetResolveCalls, presetMountCalls,
+  // Drive the real host wake path: a session/event makes the team wiring pump
+  // its durable state immediately instead of waiting for the 1s loop interval.
+  const wakeTeam = (session: DshSessionLike) => {
+    emit("session/event", session, { type: "session.updated" });
+  };
+  return { ctx, tools, live, owner, call, finish, fail, created, resumed, sent, disposed, persisted, listeners, spawnToolAvailability, wakeTeam,
+    workspaceResolveCalls, workspaceAttachCalls, presetResolveCalls, presetMountCalls, createAttempts,
+    skillInvalidationCount: () => skillInvalidations,
     mountLateHost: () => { lateHostMounted = true; },
     delayDisposal: (barrier: Promise<void>) => { disposalBarrier = barrier; } };
 }
@@ -336,6 +358,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Build", goal: "Work together" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.created.length === 1 && fixture.presetMountCalls.length === 1);
 
     const peerId = fixture.created[0]!.id;
@@ -366,6 +389,7 @@ describe("DSH team entry", () => {
       owner.session.append("agent-preset/selected", { agentPreset: preset });
       await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
       await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+      fixture.wakeTeam(owner.session);
       await eventually(() => fixture.created.length === 1);
       const peer = fixture.created[0]!;
       expect(fixture.presetResolveCalls).toEqual(["rolebox-workbench"]);
@@ -384,11 +408,39 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Design", goal: "Prepare a layout" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(async () => (await fixture.call("team_status", { team_id: team.id }, owner)).status === "paused");
     const status = await fixture.call("team_status", { team_id: team.id }, owner) as TeamState;
     expect(status.members.find(member => member.roleId === "designer")?.error).toContain("Cannot resolve inherited team preset rolebox-workbench");
     expect(fixture.presetResolveCalls).toEqual(["rolebox-workbench"]);
     expect(fixture.created).toEqual([]);
+  });
+
+  it("rolls back a failed peer's active role binding, sidecar record, and skill catalog", async () => {
+    const fixture = host({ agentPresets: true, agentPresetsFailMount: true, skills: true });
+    const owner = fixture.owner("owner");
+    const plugin = await boot(fixture);
+    await plugin.activateRole("developer", owner.id);
+    const team = await fixture.call("team_create", { name: "Rollback", goal: "Fail during peer setup" }, owner) as TeamState;
+    await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
+    const invalidationsBefore = fixture.skillInvalidationCount();
+    await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Start work" }, owner);
+    fixture.wakeTeam(owner.session);
+    await eventually(async () => (await fixture.call("team_status", { team_id: team.id }, owner)).status === "paused");
+    expect(fixture.createAttempts.length).toBeGreaterThan(0);
+    // Both the bind and its rollback refresh the shared skill catalog.
+    expect(fixture.skillInvalidationCount()).toBeGreaterThanOrEqual(invalidationsBefore + 2);
+
+    const sidecarPath = join(root, ".rolebox", "state", `activerole-${shortHash(process.cwd())}.json`);
+    const persisted = JSON.parse(readFileSync(sidecarPath, "utf8")) as {
+      sessions: Array<{ sessionId: string; roleId: string | null }>;
+    };
+    for (const attemptedId of fixture.createAttempts) {
+      expect(attemptedId).toMatch(/^rolebox-team-/);
+      expect(plugin.getActiveRole(attemptedId)).toBeNull();
+      expect(persisted.sessions.filter(row => row.sessionId === attemptedId && row.roleId !== null)).toEqual([]);
+      expect(existsSync(join(root, "workspace-a", ".rolebox", "team-sessions", `${attemptedId}.json`))).toBe(false);
+    }
   });
 
   it("attaches a peer to the creator's workspace when the registry mounts after boot", async () => {
@@ -403,6 +455,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Late attach", goal: "Attach after boot" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.created.length === 1);
     const peerId = fixture.created[0]!.id;
 
@@ -424,6 +477,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Late preset", goal: "Compose after boot" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.created.length === 1 && fixture.presetMountCalls.length === 1);
     const peerId = fixture.created[0]!.id;
 
@@ -442,6 +496,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Build", goal: "Work together" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     // A failed default preset resolution must fail the spawn, not silently
     // create a peer without the host's capability set.
     await eventually(async () => {
@@ -537,6 +592,7 @@ describe("DSH team entry", () => {
     const defaulted = await withDefault.call("team_create", { name: "Draft", goal: "Write the release notes" }, other) as TeamState;
     await expect(withDefault.call("team_add", { team_id: defaulted.id, role_id: "writer" }, other)).resolves.toBeDefined();
     await withDefault.call("team_send_event", { team_id: defaulted.id, kind: "message", content: "Draft the notes" }, other);
+    withDefault.wakeTeam(other.session);
     await eventually(() => withDefault.created.some(peer => peer.model === "host-model"));
     expect(withDefault.created.find(peer => peer.model === "host-model")).toMatchObject({ provider: "host-provider" });
   });
@@ -564,6 +620,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Build", goal: "Work together" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.created.length === 1 && fixture.sent.some(message => message.id === fixture.created[0]!.id));
     const peer = fixture.live.get(fixture.created[0]!.id)!;
 
@@ -578,8 +635,10 @@ describe("DSH team entry", () => {
 
     const resumed = String(await fixture.call("team_resume", { team_id: team.id }, owner));
     expect(resumed).toContain("provider returned 500");
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.sent.filter(message => message.id === peer.id).length >= 2);
     fixture.finish(peer, "Design is ready");
+    fixture.wakeTeam(peer.session);
     await eventually(async () => {
       const status = await fixture.call("team_status", { team_id: team.id }, owner) as TeamState;
       return status.status === "active" && status.events.some(event => event.type === "turn_completed");
@@ -594,6 +653,7 @@ describe("DSH team entry", () => {
     const team = await fixture.call("team_create", { name: "Build", goal: "Work together" }, owner) as TeamState;
     await fixture.call("team_add", { team_id: team.id, role_id: "designer" }, owner);
     await fixture.call("team_send_event", { team_id: team.id, kind: "message", content: "Prepare the design" }, owner);
+    fixture.wakeTeam(owner.session);
     await eventually(() => fixture.created.length === 1);
     const peerId = fixture.created[0]!.id;
     const descriptor = join(root, "workspace-a", ".rolebox", "team-sessions", `${peerId}.json`);

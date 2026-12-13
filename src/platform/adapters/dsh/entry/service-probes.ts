@@ -3,23 +3,16 @@
  * attachments, host defaults), all degrading to "absent" when unavailable.
  */
 
-import { createSubLogger } from "../../../../logger.ts";
 import type { TeamAgentOptions } from "../../../../team/agent-options.ts";
 import type { DraftLlm } from "../../../../copilot/draft/suggest.ts";
 import type { DshSystemPromptRegistry } from "../context/system-prompt.ts";
 import type { DshWebServerRouteRegistrar } from "../web/routes/web-role-switch-route.ts";
 import type { DshSkillProvider, DshSkillProviderControl, DshSkillProviderLike } from "../roles/skill-provider.ts";
-import type { DshLlmRuntimeLike, DshServiceContext } from "./context-probes.ts";
+import type { DshAttachmentService } from "../tools/attachment.ts";
+import type { DshLlmRuntimeLike } from "./context-probes.ts";
+import { hasCallable, probeFailed, probeOptionalService, type DshServiceContext } from "./probe-helpers.ts";
 
-const log = createSubLogger("dsh-plugin");
-
-function probeFailed(service: string, error: unknown, stage: "property" | "get" | "call"): void {
-  log.debug("optional dsh service probe failed", {
-    service,
-    stage,
-    error: error instanceof Error ? error.message : String(error),
-  });
-}
+export type { DshAttachmentService } from "../tools/attachment.ts";
 
 /**
  * Structurally probe the cordis ctx for the dsh host web server service.
@@ -36,21 +29,11 @@ function probeFailed(service: string, error: unknown, stage: "property" | "get" 
 export function probeWebServer(
   ctx: DshServiceContext,
 ): DshWebServerRouteRegistrar | undefined {
-  let service: unknown;
-  try {
-    service = typeof ctx.get === "function" ? ctx.get("webServer") : undefined;
-  } catch (error) {
-    probeFailed("webServer", error, "get");
-    return undefined;
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { register?: unknown }).register === "function"
-  ) {
-    return service as DshWebServerRouteRegistrar;
-  }
-  return undefined;
+  return probeOptionalService<DshWebServerRouteRegistrar>(ctx, {
+    service: "webServer",
+    names: ["webServer"],
+    accept: (candidate): candidate is DshWebServerRouteRegistrar => hasCallable(candidate, ["register"]),
+  });
 }
 
 /**
@@ -66,21 +49,11 @@ export function probeWebServer(
  * the unknown name, or a non-conforming value all resolve to "absent".
  */
 export function probeLlm(ctx: DshServiceContext): DraftLlm | undefined {
-  let service: unknown;
-  try {
-    service = typeof ctx.get === "function" ? ctx.get("llm") : undefined;
-  } catch (error) {
-    probeFailed("llm", error, "get");
-    return undefined;
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { stream?: unknown }).stream === "function"
-  ) {
-    return service as DraftLlm;
-  }
-  return undefined;
+  return probeOptionalService<DraftLlm>(ctx, {
+    service: "llm",
+    names: ["llm"],
+    accept: (candidate): candidate is DraftLlm => hasCallable(candidate, ["stream"]),
+  });
 }
 
 /**
@@ -112,32 +85,12 @@ export function probeLlm(ctx: DshServiceContext): DraftLlm | undefined {
 export function probeSystemPrompt(
   ctx: DshServiceContext,
 ): DshSystemPromptRegistry | undefined {
-  let service: unknown;
-  try {
-    service = ctx.systemPrompt;
-  } catch (error) {
-    // Sibling-fiber service (full profile) — the property read throws;
-    // fall through to the cross-fiber named-service resolver below.
-    probeFailed("systemPrompt", error, "property");
-    service = undefined;
-  }
-  if (service === undefined && typeof ctx.get === "function") {
-    try {
-      service = ctx.get("systemPrompt");
-    } catch (error) {
-      probeFailed("systemPrompt", error, "get");
-      return undefined;
-    }
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { section?: unknown }).section === "function" &&
-    typeof (service as { context?: unknown }).context === "function"
-  ) {
-    return service as DshSystemPromptRegistry;
-  }
-  return undefined;
+  return probeOptionalService<DshSystemPromptRegistry>(ctx, {
+    service: "systemPrompt",
+    property: "systemPrompt",
+    names: ["systemPrompt"],
+    accept: (candidate): candidate is DshSystemPromptRegistry => hasCallable(candidate, ["section", "context"]),
+  });
 }
 
 /**
@@ -185,58 +138,12 @@ interface DshSkillRegistryLike {
 export function probeSkillRegistry(
   ctx: DshServiceContext,
 ): DshSkillRegistryLike | undefined {
-  let service: unknown;
-  try {
-    service = ctx.skills;
-  } catch (error) {
-    // Sibling-fiber service (full profile) — the property read throws;
-    // fall through to the cross-fiber named-service resolver below.
-    probeFailed("skills", error, "property");
-    service = undefined;
-  }
-  if (service === undefined && typeof ctx.get === "function") {
-    try {
-      service = ctx.get("skills");
-    } catch (error) {
-      probeFailed("skills", error, "get");
-      return undefined;
-    }
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { registerProvider?: unknown }).registerProvider === "function"
-  ) {
-    return service as DshSkillRegistryLike;
-  }
-  return undefined;
-}
-
-/**
- * Structural mirror of the host's image-attachment service.
- *
- * THE OWNING MODULE IS `src/platform/adapters/dsh/tools/attachment.ts` (the
- * media-transport node). This LOCAL declaration is deliberate: the entry
- * declares the seam it consumes so this file compiles and is reviewable on its
- * own, instead of depending on a module another node writes in parallel. The
- * shape mirrors the agreed contract — `saveImage({ data, mediaType, name? })`
- * resolves to `{ attachmentId, mediaType, bytes, width, height, name? }` — and
- * is consumed STRUCTURALLY (duck typed on `saveImage`), never value-imported,
- * exactly like `ctx.agents` / `ctx.skills`.
- */
-export interface DshAttachmentService {
-  saveImage(input: {
-    data: Uint8Array;
-    mediaType: string;
-    name?: string;
-  }): Promise<{
-    attachmentId: string;
-    mediaType: string;
-    bytes: number;
-    width: number;
-    height: number;
-    name?: string;
-  }>;
+  return probeOptionalService<DshSkillRegistryLike>(ctx, {
+    service: "skills",
+    property: "skills",
+    names: ["skills"],
+    accept: (candidate): candidate is DshSkillRegistryLike => hasCallable(candidate, ["registerProvider"]),
+  });
 }
 
 /**
@@ -253,28 +160,13 @@ export interface DshAttachmentService {
  * text-only output instead of failing the boot.
  */
 export function probeAttachments(ctx: DshServiceContext): DshAttachmentService | undefined {
-  const reads: Array<() => unknown> = [
-    () => ctx.attachments,
-    () => (typeof ctx.get === "function" ? ctx.get("attachments") : undefined),
-    () => (typeof ctx.get === "function" ? ctx.get("attachment") : undefined),
-  ];
-  for (const read of reads) {
-    let service: unknown;
-    try {
-      service = read();
-    } catch (error) {
-      probeFailed("attachments", error, "get");
-      service = undefined;
-    }
-    if (
-      service !== undefined &&
-      service !== null &&
-      typeof (service as { saveImage?: unknown }).saveImage === "function"
-    ) {
-      return service as DshAttachmentService;
-    }
-  }
-  return undefined;
+  return probeOptionalService<DshAttachmentService>(ctx, {
+    service: "attachments",
+    property: "attachments",
+    names: ["attachments", "attachment"],
+    accept: (candidate): candidate is DshAttachmentService => hasCallable(candidate, ["saveImage"]),
+    continueOnRejection: true,
+  });
 }
 
 /**
@@ -298,31 +190,12 @@ export function probeAttachments(ctx: DshServiceContext): DshAttachmentService |
 export function probeLlmRoutes(
   ctx: DshServiceContext,
 ): DshLlmRuntimeLike | undefined {
-  let service: unknown;
-  try {
-    service = ctx.llm;
-  } catch (error) {
-    // Sibling-fiber service (full profile) — the property read throws;
-    // fall through to the cross-fiber named-service resolver below.
-    probeFailed("llm", error, "property");
-    service = undefined;
-  }
-  if (service === undefined && typeof ctx.get === "function") {
-    try {
-      service = ctx.get("llm");
-    } catch (error) {
-      probeFailed("llm", error, "get");
-      return undefined;
-    }
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { listProviders?: unknown }).listProviders === "function"
-  ) {
-    return service as DshLlmRuntimeLike;
-  }
-  return undefined;
+  return probeOptionalService<DshLlmRuntimeLike>(ctx, {
+    service: "llm",
+    property: "llm",
+    names: ["llm"],
+    accept: (candidate): candidate is DshLlmRuntimeLike => hasCallable(candidate, ["listProviders"]),
+  });
 }
 
 /**
@@ -348,22 +221,11 @@ interface DshAgentDefaultModelLike {
 export function probeAgentDefaultModel(
   ctx: DshServiceContext,
 ): DshAgentDefaultModelLike | undefined {
-  if (typeof ctx.get !== "function") return undefined;
-  let service: unknown;
-  try {
-    service = ctx.get("agentDefaultModel");
-  } catch (error) {
-    probeFailed("agentDefaultModel", error, "get");
-    return undefined;
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { currentSelection?: unknown }).currentSelection === "function"
-  ) {
-    return service as DshAgentDefaultModelLike;
-  }
-  return undefined;
+  return probeOptionalService<DshAgentDefaultModelLike>(ctx, {
+    service: "agentDefaultModel",
+    names: ["agentDefaultModel"],
+    accept: (candidate): candidate is DshAgentDefaultModelLike => hasCallable(candidate, ["currentSelection"]),
+  });
 }
 
 /**

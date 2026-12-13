@@ -10,10 +10,9 @@
  *
  * and `register` returns a disposer. This module consumes that surface
  * structurally (duck typing) — it does NOT import `@deepseek-ai/*` and never
- * creates an HTTP server of its own. The route types, the `/rolebox` prefix
- * constant and the `{ ok: false, error }` error shape are shared with the
- * sibling role-switch and monitor routes, so all three surfaces describe one
- * vocabulary.
+ * creates an HTTP server of its own. The route types and the `/rolebox` prefix
+ * constant live in `web-route-contract.ts` alongside the sibling role-switch
+ * and monitor routes, so all three surfaces describe one vocabulary.
  *
  * ── The registered route ────────────────────────────────────────────────────
  *
@@ -33,7 +32,7 @@
  * handler matches its own prefix either way. Both options are properties of
  * the SAME class, so no edit to `web-rolebox-monitor-route.ts` is required or
  * wanted. The `/rolebox` prefix itself is shared through
- * {@link ROLE_SWITCH_ROUTE_PREFIX} so the two routes cannot drift apart.
+ * {@link ROLEBOX_ROUTE_PREFIX} so the two routes cannot drift apart.
  *
  * ── REST contract under the prefix (GET-only, read-only) ───────────────────
  *
@@ -130,19 +129,24 @@
  */
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createSubLogger, formatError } from "../../../../../logger.ts";
-import { DEFAULT_LOG_VIEW_LIMIT, MAX_LOG_QUERY_LIMIT, readLogView } from "../../../../../log/index.ts";
-import type { LogRecord, LogSource, LogViewQuery } from "../../../../../log/index.ts";
-import { isLogLevel, LOG_LEVELS, type LogLevel } from "../../../../../log/types.ts";
+import { createSubLogger } from "../../../../../logger.ts";
+import { readLogView } from "../../../../../log/index.ts";
+import type { LogRecord, LogSource } from "../../../../../log/index.ts";
 import {
-  ROLE_SWITCH_ROUTE_PREFIX,
+  ROLEBOX_ROUTE_PREFIX,
   type DshWebRouteLike,
   type DshWebServerRouteRegistrar,
-} from "./web-role-switch-route.ts";
-import { errorBody, sendJson } from "./web-route-http.ts";
+} from "./web-route-contract.ts";
+import { errorBody, handleRouteError, sendJson } from "./web-route-http.ts";
+import { parseLogsRouteQuery } from "./logs-query.ts";
+export {
+  MAX_LOGS_ROUTE_LIMIT,
+  parseLogsRouteQuery,
+} from "./logs-query.ts";
+export type { LogsRouteQueryParse } from "./logs-query.ts";
 
 /** Route prefix registered on the dsh host web server, under the shared `/rolebox` prefix. */
-export const ROLEBOX_LOGS_ROUTE_PREFIX = `${ROLE_SWITCH_ROUTE_PREFIX}/logs`;
+export const ROLEBOX_LOGS_ROUTE_PREFIX = `${ROLEBOX_ROUTE_PREFIX}/logs`;
 
 /** Stable error shape for every non-2xx JSON response (shared with the sibling routes). */
 export interface RoleboxLogsErrorBody {
@@ -196,11 +200,6 @@ export interface DshRoleboxLogsRouteOptions {
    */
   delegate?: DshWebRouteLike["handler"];
 }
-
-/** The parsed result of a query string: a view query, or the reason it is illegible. */
-export type LogsRouteQueryParse =
-  | { ok: true; query: LogViewQuery }
-  | { ok: false; error: string };
 
 /**
  * Route adapter exposing the rolebox log view on the host web server.
@@ -277,17 +276,10 @@ export class DshRoleboxLogsWebRoute {
         return this.serveView(url.searchParams, res);
       }
 
-      if (this.delegate) return this.delegate(req, res);
+      if (this.delegate) return await this.delegate(req, res);
       return sendJson(res, 404, errorBody("Not found"));
     } catch (err) {
-      this._log.error("Rolebox logs route handler failed", {
-        error: formatError(err),
-      });
-      if (!res.headersSent) {
-        sendJson(res, 500, errorBody("Internal server error"));
-      } else {
-        res.end();
-      }
+      handleRouteError(res, this._log, "Rolebox logs route handler failed", err);
     }
   }
 
@@ -317,145 +309,3 @@ export class DshRoleboxLogsWebRoute {
     sendJson(res, 200, body, { noStore: true });
   }
 }
-
-// ── Query parsing ────────────────────────────────────────────────────────────
-
-/** The query parameters this route understands, in the order the docs list them. */
-export const LOGS_ROUTE_PARAMS: readonly string[] = [
-  "cursor",
-  "limit",
-  "level",
-  "channel",
-  "code",
-  "graph",
-  "session",
-  "text",
-];
-
-/** A non-blank single value: trimmed, or `undefined` for absent/blank/empty. */
-function scalarParam(params: URLSearchParams, name: string): string | undefined {
-  const raw = params.get(name);
-  if (raw === null) return undefined;
-  const trimmed = raw.trim();
-  return trimmed.length === 0 ? "" : trimmed;
-}
-
-/**
- * A list parameter: every occurrence of `name`, each split on commas, trimmed
- * and de-blanked. Returns `undefined` when the parameter is absent and an
- * EMPTY ARRAY when it was given but names nothing (`?channel=` or `?channel=,`),
- * which the caller reports as illegible.
- */
-function listParam(params: URLSearchParams, name: string): string[] | undefined {
-  const raw = params.getAll(name);
-  if (raw.length === 0) return undefined;
-  const values: string[] = [];
-  for (const entry of raw) {
-    for (const part of entry.split(",")) {
-      const trimmed = part.trim();
-      if (trimmed.length > 0) values.push(trimmed);
-    }
-  }
-  return values;
-}
-
-/**
- * Parse a `/rolebox/logs` query string against the view contract.
- *
- * Pure and non-throwing: an illegible parameter comes back as
- * `{ ok: false, error }` with a message that names the parameter, the accepted
- * form and the value it got — the same posture as the CLI's usage errors, so a
- * human reading a `400` learns what to send instead. The source is named by the
- * CALLER (the route's construction options), never by the query string.
- *
- * @param params - the request's search parameters.
- * @param source - the fixed source this route reads (`logDir` / `logFile`).
- */
-export function parseLogsRouteQuery(
-  params: URLSearchParams,
-  source: { logDir?: string; logFile?: string } = {},
-): LogsRouteQueryParse {
-  let limit: number | undefined;
-  const limitText = scalarParam(params, "limit");
-  if (limitText !== undefined) {
-    if (!/^\d+$/.test(limitText)) {
-      return {
-        ok: false,
-        error: `limit must be a whole number of records, 0 or more (got "${limitText}")`,
-      };
-    }
-    const requested = Number(limitText);
-    if (!Number.isFinite(requested)) {
-      return {
-        ok: false,
-        error: `limit is too large (maximum ${MAX_LOG_QUERY_LIMIT})`,
-      };
-    }
-    limit = Math.min(Math.floor(requested), MAX_LOG_QUERY_LIMIT);
-  }
-
-  let minLevel: LogLevel | undefined;
-  const levelText = scalarParam(params, "level");
-  if (levelText !== undefined) {
-    const normalized = levelText.toLowerCase();
-    if (!isLogLevel(normalized)) {
-      return {
-        ok: false,
-        error: `level must be one of ${LOG_LEVELS.join(", ")} (got "${levelText}")`,
-      };
-    }
-    minLevel = normalized;
-  }
-
-  const channels = listParam(params, "channel");
-  if (channels !== undefined && channels.length === 0) {
-    return { ok: false, error: 'channel needs at least one value (got "")' };
-  }
-  const codes = listParam(params, "code");
-  if (codes !== undefined && codes.length === 0) {
-    return { ok: false, error: 'code needs at least one value (got "")' };
-  }
-
-  const scopeParam = (name: string, label: string): string | undefined | { error: string } => {
-    const value = scalarParam(params, name);
-    if (value === "") return { error: `${label} needs a value (got "")` };
-    return value;
-  };
-
-  const graph = scopeParam("graph", "graph");
-  if (typeof graph === "object") return { ok: false, error: graph.error };
-  const session = scopeParam("session", "session");
-  if (typeof session === "object") return { ok: false, error: session.error };
-  const text = scopeParam("text", "text");
-  if (typeof text === "object") return { ok: false, error: text.error };
-
-  const cursorText = scalarParam(params, "cursor");
-
-  return {
-    ok: true,
-    query: {
-      ...(source.logFile !== undefined ? { logFile: source.logFile } : {}),
-      ...(source.logDir !== undefined ? { logDir: source.logDir } : {}),
-      // An empty `cursor=` is the ABSENCE of a cursor: the view layer treats an
-      // unreadable watermark as absent, and "" is exactly that.
-      ...(cursorText !== undefined && cursorText !== "" ? { cursor: cursorText } : {}),
-      ...(limit !== undefined ? { limit } : {}),
-      ...(minLevel !== undefined ? { minLevel } : {}),
-      ...(channels !== undefined ? { channels } : {}),
-      ...(codes !== undefined ? { codes } : {}),
-      ...(typeof graph === "string" ? { graphId: graph } : {}),
-      ...(typeof session === "string" ? { sessionId: session } : {}),
-      ...(typeof text === "string" ? { text } : {}),
-    },
-  };
-}
-
-/**
- * The view window a request that names no `limit` gets. Exported so a client
- * (and the docs) can state the default without importing the view module, and
- * deliberately the SAME constant the view layer uses.
- */
-export const DEFAULT_LOGS_ROUTE_LIMIT = DEFAULT_LOG_VIEW_LIMIT;
-
-/** Hard ceiling the route applies to `?limit=`; larger values are clamped. */
-export const MAX_LOGS_ROUTE_LIMIT = MAX_LOG_QUERY_LIMIT;

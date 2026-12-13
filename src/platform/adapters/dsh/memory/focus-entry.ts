@@ -13,7 +13,7 @@ import type { MemoryEntry } from "../../../../memory/types.ts";
 export const FOCUS_TAG = "session-focus";
 
 /** Case-insensitive fallback title prefix for entries written without the tag. */
-export const FOCUS_TITLE_PREFIX = "session focus";
+const FOCUS_TITLE_PREFIX = "session focus";
 
 /** Canonical title prefix used when writing a new session-focus entry. */
 export const FOCUS_TITLE = "Session focus";

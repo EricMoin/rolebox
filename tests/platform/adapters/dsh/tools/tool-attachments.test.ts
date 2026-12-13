@@ -206,7 +206,7 @@ describe("DshToolFactory image attachment transport", () => {
     };
     const tool = compileOne(webFetchImageResult(), new DshToolFactory({ attachments: service }));
 
-    expect(tool.execute({}, makeExec())).rejects.toThrow("attachment store offline");
+    await expect(tool.execute({}, makeExec())).rejects.toThrow("attachment store offline");
   });
 
   it("resolves attachmentsProvider per execute so a late-mounted service is used", async () => {

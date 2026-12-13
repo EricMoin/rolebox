@@ -2,6 +2,7 @@ import { findGraphWorkerRole } from "../../../../prompt/graph-worker.ts";
 import type { ResolvedRole } from "../../../../types.ts";
 import type { DshWorkerStartupTools } from "../execution/graph-worker.ts";
 import { readDshSessionEvents, type DshEventSource } from "../session/session-events.ts";
+import { sessionWorkingDirectory } from "../session/session-directory.ts";
 
 export interface DshContextAgent {
   id?: string;
@@ -44,12 +45,6 @@ export function resolveDshSessionContext(options: DshContextOptions, agent: DshC
   const role = requested ? findGraphWorkerRole(options.roles(), requested) : undefined;
   const nativeDelegate = !roleOverride && !worker && !role && !!provider && options.isNativeDelegate?.(agent, provider) === true;
   let directory = session?.id ? options.workspace?.(session) : undefined;
-  if (directory === undefined) {
-    const change = events.slice().reverse().find(event => event.type === "working-directory/change");
-    const data = change?.data;
-    directory = change
-      ? data && typeof data === "object" && "cwd" in data && typeof data.cwd === "string" ? data.cwd : undefined
-      : session?.header?.cwd;
-  }
+  if (directory === undefined) directory = sessionWorkingDirectory(session, events);
   return { requestedRoleId: nativeDelegate ? null : requested, role, roleId: role?.id ?? "", provider, nativeDelegate, directory, worker, ownEvents };
 }

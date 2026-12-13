@@ -25,48 +25,32 @@
  * Failure is never fatal: a platform without `fs.watch`, an unreadable
  * directory, or a directory that does not exist yet all degrade to "no file
  * signal" and the console still updates on the other two edges plus manual
- * refresh.
+ * refresh. A watcher that emits `'error'` is treated as dead: the handle is
+ * closed and removed, and reconciliation re-arms the desired directory (or its
+ * nearest existing ancestor while the state root is unavailable).
  *
  * @module
  */
 
-import { existsSync, statSync, watch, type FSWatcher } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { watch, type FSWatcher } from "node:fs";
+import { resolve } from "node:path";
 import { stateDirFor } from "../../../../utils/state-paths.ts";
+import { createSubLogger, formatError } from "../../../../logger.ts";
+import {
+  isWatchedDirectory,
+  resolveWatchTargets,
+} from "./state-watch-reconcile.ts";
 
-/**
- * Directories watched under the state root.
- *
- * The root itself holds `engine-*.json`, `dispatch-*.json` and
- * `metrics-*.json`; the subdirectories hold progress, checkpoint and result
- * files the console reads. Watching a directory that is absent is skipped
- * rather than created: rolebox makes these lazily, and creating one to watch
- * it would be a side effect of merely looking.
- */
-const WATCHED_SUBDIRS = ["", "progress", "checkpoints", "results"] as const;
+const log = createSubLogger("dsh-state-watch");
 
 /** Coalescing window for raw file-system events. */
 export const WATCH_DEBOUNCE_MS = 120;
 
-/** True when `target` currently exists as a directory. */
-function isDirectory(target: string): boolean {
-  try {
-    return existsSync(target) && statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
-}
+/** First retry delay after a pass that left the state root unwatched. */
+const INITIAL_RETRY_MS = 250;
 
-/** Nearest existing directory at or above `target` (undefined at fs root miss). */
-function nearestExistingDirectory(target: string): string | undefined {
-  let current = resolve(target);
-  for (;;) {
-    if (isDirectory(current)) return current;
-    const parent = dirname(current);
-    if (parent === current) return undefined;
-    current = parent;
-  }
-}
+/** Upper bound for the reconciliation retry backoff. */
+const RETRY_MAX_MS = 5000;
 
 /**
  * Watch rolebox's state directory for changes that could move the snapshot.
@@ -82,11 +66,10 @@ export function watchRoleboxState(dir: string, onChange: () => void): () => void
   const watchers = new Map<string, FSWatcher>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let retryDelayMs = 250;
+  let retryDelayMs = INITIAL_RETRY_MS;
   let disposed = false;
   let reconciling = false;
   let reconcileAgain = false;
-  const RETRY_MAX_MS = 5000;
 
   /**
    * Coalesce a burst of raw events into one call.
@@ -123,7 +106,7 @@ export function watchRoleboxState(dir: string, onChange: () => void): () => void
 
   const arm = (target: string): void => {
     if (disposed || watchers.has(target)) return;
-    if (!isDirectory(target)) return;
+    if (!isWatchedDirectory(target)) return;
     try {
       const watcher = watch(target, { persistent: false }, () => {
         // A newly created/deleted directory changes what should be watched;
@@ -137,16 +120,37 @@ export function watchRoleboxState(dir: string, onChange: () => void): () => void
       // the ordinary life of a watched state directory that way (the directory
       // removed while it was being watched, a permission error, an exhausted
       // watch budget), so an unlistened watcher turns a routine file-system
-      // condition into a crash of whatever process hosts the run console. The
-      // contract above already says a watcher that cannot report degrades to
-      // "no file signal" with the console still correct on its other edges, so
-      // the error is absorbed here.
+      // condition into a crash of whatever process hosts the run console.
       //
-      // Absorbed SILENTLY rather than logged: this edge exists so that state
-      // writes reach the console, and a failure path that wrote a record of
-      // itself would be feeding the very edge that just failed; the contract
-      // above already makes a missing signal invisible.
-      watcher.on("error", () => {});
+      // An errored watcher is dead on the platforms that report it: keeping the
+      // handle would leave reconciliation believing the target is armed. Drop
+      // and close it, then reconcile to re-arm the current desired target (or
+      // schedule the bounded retry while the state root is unavailable).
+      const onError = (error: unknown): void => {
+        if (disposed) return;
+        if (watchers.get(target) === watcher) watchers.delete(target);
+        try {
+          watcher.close();
+        } catch {
+          /* already closed */
+        }
+        log.debug("dsh state watcher failed; re-arming", {
+          target,
+          error: formatError(error),
+        });
+        try {
+          reconcile();
+        } catch (reconcileError) {
+          // Never let recovery escape the watcher callback: keep the bounded
+          // retry as the fallback instead.
+          log.debug("dsh state watcher reconcile after error failed", {
+            target,
+            error: formatError(reconcileError),
+          });
+          scheduleRetry();
+        }
+      };
+      watcher.on("error", onError);
       watchers.set(target, watcher);
     } catch {
       // Unsupported platform / exhausted inotify watches / permissions: this
@@ -159,7 +163,7 @@ export function watchRoleboxState(dir: string, onChange: () => void): () => void
       clearTimeout(retryTimer);
       retryTimer = null;
     }
-    retryDelayMs = 250;
+    retryDelayMs = INITIAL_RETRY_MS;
   };
 
   const scheduleRetry = (): void => {
@@ -185,19 +189,8 @@ export function watchRoleboxState(dir: string, onChange: () => void): () => void
     try {
       do {
         reconcileAgain = false;
-        const rootExists = isDirectory(root);
-        const desired = new Set<string>();
-        if (rootExists) {
-          desired.add(root);
-          for (const sub of WATCHED_SUBDIRS) {
-            if (sub === "") continue;
-            const target = join(root, sub);
-            if (isDirectory(target)) desired.add(target);
-          }
-        } else {
-          const ancestor = nearestExistingDirectory(root);
-          if (ancestor !== undefined) desired.add(ancestor);
-        }
+        const { rootExists, targets } = resolveWatchTargets(root);
+        const desired = new Set(targets);
         for (const target of [...watchers.keys()]) {
           if (!desired.has(target)) closeWatcher(target);
         }

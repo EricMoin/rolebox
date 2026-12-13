@@ -34,14 +34,36 @@ export function usesDshRoleToolDiscovery(context: { agent?: unknown }): boolean 
   return isDshDiscoveryPreset(dshAgentPreset(context));
 }
 
+interface DiscoveryPromptCacheEntry {
+  readonly prompt: string;
+  readonly registeredNames: ReadonlyArray<readonly [string, string]>;
+}
+
+function sameRegisteredNames(
+  snapshot: ReadonlyArray<readonly [string, string]>,
+  current: ReadonlyMap<string, string>,
+): boolean {
+  if (snapshot.length !== current.size) return false;
+  let index = 0;
+  for (const [name, key] of current) {
+    const entry = snapshot[index++];
+    if (entry === undefined || entry[0] !== name || entry[1] !== key) return false;
+  }
+  return true;
+}
+
 export function createDiscoveryRolePrompt(roles: () => readonly ResolvedRole[], registeredNames: ReadonlyMap<string, string>) {
-  // Reload replaces the resolved role objects, including their skill/reference catalogs.
-  const cache = new WeakMap<ResolvedRole, string>();
+  // Reload replaces the resolved role objects, including their skill/reference
+  // catalogs. The cache entry also snapshots the registeredNames map: the entry
+  // bridge populates/updates tool aliases over time, so a prompt rendered
+  // before all names are published (or before an alias changes) must rebuild
+  // once the map no longer matches the snapshot.
+  const cache = new WeakMap<ResolvedRole, DiscoveryPromptCacheEntry>();
   return (roleId: string): string | undefined => {
     const role = roles().find(candidate => candidate.id === roleId);
     if (!role) return undefined;
     const cached = cache.get(role);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && sameRegisteredNames(cached.registeredNames, registeredNames)) return cached.prompt;
     const allowedName = (canonical: string) => {
       for (const [name, key] of registeredNames) {
         if (key === canonical && dshRoleToolRule(role.config.tools, name, key) !== false) return name;
@@ -50,7 +72,9 @@ export function createDiscoveryRolePrompt(roles: () => readonly ResolvedRole[], 
     const prompt = buildPrimaryRolePrompt(role, {
       compactDelegation: { graphTool: allowedName("graph_declare"), teamTool: allowedName("team_list_roles") },
     });
-    if (registeredNames.size > 0) cache.set(role, prompt);
+    if (registeredNames.size > 0) {
+      cache.set(role, { prompt, registeredNames: [...registeredNames].map(([name, key]) => [name, key] as const) });
+    }
     return prompt;
   };
 }

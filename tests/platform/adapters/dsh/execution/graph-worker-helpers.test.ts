@@ -1,5 +1,4 @@
-/** Structural split guards and pure helper behavior for the DSH worker boundary. */
-import { readFileSync } from "node:fs";
+/** Pure helper behavior for the DSH worker boundary. */
 import { describe, expect, it } from "vitest";
 import {
   DSH_GRAPH_WORKER_GRANT,
@@ -12,19 +11,8 @@ import {
   workerGuidance,
 } from "../../../../../src/platform/adapters/dsh/execution/graph-worker-helpers.ts";
 
-const source = readFileSync(
-  "src/platform/adapters/dsh/execution/graph-worker.ts",
-  "utf8",
-);
-
-describe("DSH graph worker boundary split", () => {
-  it("keeps the public facade while delegating prepare and helper stages", () => {
-    expect(source).toContain('from "./graph-worker-prepare.ts"');
-    expect(source).toContain('from "./graph-worker-helpers.ts"');
-    expect(source).toContain('from "./graph-worker-types.ts"');
-    expect(source).not.toContain("function nativeResultContent");
-    expect(source).not.toContain("const state: DshWorkerState");
-    expect(source).not.toContain("createWorkerToolSession(");
+describe("DSH graph worker boundary helpers", () => {
+  it("exports the boundary facade and keeps the worker tool set equal to the grant", () => {
     expect(typeof installDshGraphWorkerBoundary).toBe("function");
     expect(DSH_GRAPH_WORKER_TOOLS).toEqual(DSH_GRAPH_WORKER_GRANT);
   });
@@ -44,8 +32,15 @@ describe("DSH graph worker boundary split", () => {
 
   it("flattens native result content and rewrites known guidance only", () => {
     expect(nativeResultContent({ content: [{ type: "text" }] })).toEqual([{ type: "text" }]);
+    expect(nativeResultContent({ content: [
+      { type: "text", text: "ok" },
+      { type: "text", text: 42 },
+      { type: 7 },
+      null,
+    ] })).toEqual([{ type: "text", text: "ok" }]);
     expect(nativeResultContent({ value: { emitted: [{ content: [{ type: "text" }] }] } }))
       .toEqual([{ type: "text" }]);
+    expect(nativeResultContent({ value: {}, emitted: "not-an-array" })).toEqual([]);
     const section = {
       name: "tool:bash",
       text: "Check the [exit code: N] marker on every bash result; investigate failures before moving on.",

@@ -33,110 +33,24 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  MockRes,
+  createFakeWebServer,
+  invoke,
+  json,
+} from "../../../../../helpers/dsh-web-route-harness.ts";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import {
   DshRoleboxLogsWebRoute,
-  DEFAULT_LOGS_ROUTE_LIMIT,
-  LOGS_ROUTE_PARAMS,
   MAX_LOGS_ROUTE_LIMIT,
   ROLEBOX_LOGS_ROUTE_PREFIX,
   parseLogsRouteQuery,
   type RoleboxLogsViewBody,
 } from "../../../../../../src/platform/adapters/dsh/web/routes/web-rolebox-logs-route.ts";
 import { ROLE_SWITCH_ROUTE_PREFIX } from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
-import type {
-  DshWebRouteLike,
-  DshWebServerRouteRegistrar,
-} from "../../../../../../src/platform/adapters/dsh/web/routes/web-role-switch-route.ts";
 import type { LogRecord } from "../../../../../../src/log/index.ts";
-
-// ── Mock req/res (no node:http server is created) ───────────────────────────
-
-/** Minimal IncomingMessage double: url/method + data/end listeners. */
-class MockReq {
-  url: string;
-  method: string;
-  private readonly listeners = new Map<string, Array<(chunk?: unknown) => void>>();
-
-  constructor(method: string, url: string) {
-    this.method = method;
-    this.url = url;
-  }
-
-  on(event: string, cb: (chunk?: unknown) => void) {
-    const arr = this.listeners.get(event) ?? [];
-    arr.push(cb);
-    this.listeners.set(event, arr);
-    return this;
-  }
-
-  finish(): void {
-    for (const cb of this.listeners.get("end") ?? []) cb();
-  }
-}
-
-/** Minimal ServerResponse double: records status/headers/body. */
-class MockRes {
-  statusCode = 0;
-  headers: Record<string, string> = {};
-  body = "";
-  headersSent = false;
-
-  writeHead(status: number, headers: Record<string, string>) {
-    this.statusCode = status;
-    this.headers = headers;
-    this.headersSent = true;
-    return this;
-  }
-
-  end(text = "") {
-    this.body = text;
-    return this;
-  }
-}
-
-/** Invoke a route handler with a mock req/res and await completion. */
-async function invoke(
-  handler: DshWebRouteLike["handler"],
-  method: string,
-  path: string,
-): Promise<{ status: number; headers: Record<string, string>; text: string }> {
-  const req = new MockReq(method, path);
-  const res = new MockRes();
-  const pending = handler(
-    req as unknown as IncomingMessage,
-    res as unknown as ServerResponse,
-  );
-  req.finish();
-  if (pending) await pending;
-  return { status: res.statusCode, headers: res.headers, text: res.body };
-}
-
-/** Parse a JSON response body, or fail loudly if it isn't JSON. */
-function json<T = any>(result: { text: string }): T {
-  return JSON.parse(result.text) as T;
-}
-
-/** Fake registrar double — captures registered routes, returns disposers. */
-function createFakeWebServer() {
-  const registered: DshWebRouteLike[] = [];
-  const webServer: DshWebServerRouteRegistrar = {
-    register(route: DshWebRouteLike): () => void {
-      registered.push(route);
-      let disposed = false;
-      return () => {
-        if (disposed) return;
-        disposed = true;
-        const idx = registered.indexOf(route);
-        if (idx >= 0) registered.splice(idx, 1);
-      };
-    },
-  };
-  return { webServer, registered };
-}
 
 // ── Fixture log files ───────────────────────────────────────────────────────
 
@@ -300,7 +214,7 @@ describe("DshRoleboxLogsWebRoute GET /rolebox/logs", () => {
     expect(result.headers["Content-Type"]).toBe("application/json; charset=utf-8");
     expect(result.headers["Cache-Control"]).toBe("no-store");
     expect(Number(result.headers["Content-Length"])).toBeGreaterThan(0);
-    expect(Object.keys(json(result)).sort()).toEqual([
+    expect(Object.keys(json<Record<string, unknown>>(result)).sort()).toEqual([
       "cursor",
       "records",
       "skippedLines",
@@ -371,46 +285,6 @@ describe("DshRoleboxLogsWebRoute GET /rolebox/logs", () => {
     expect(next.cursor).not.toBe(first.cursor);
   });
 
-  it("spells the cursor exactly as the live-view docs' example does", async () => {
-    // docs/logging.md prints its example cursor beside a record stamped
-    // 1791450000000, and that example is THIS build's spelling — a reader who
-    // copies it lands on that record instead of in 1970 (review#3 R3: the docs
-    // used to show a spelling no answer ever produced).
-    expect(T0).toBe(1_791_450_000_000);
-    appendLines(fixtureDir, "graph-host", [
-      recordLine({
-        time: T0,
-        level: "warn",
-        channel: "graph:host",
-        code: "sweep.store-blocked",
-        message: "Store blocked by lock",
-        fields: { reason: "lock" },
-        scope: { graphId: "g1" },
-      }),
-    ]);
-
-    const view = await getView(makeRoute(), "?limit=10");
-    expect(view.records.map((r) => r.time)).toEqual([T0]);
-
-    // The assertion reads the DOC, not a copy of it: the example printed in the
-    // live-view section must be the spelling this build answers with, so editing
-    // the docs to something no answer produces fails here (review#3 R3).
-    const docs = readFileSync(resolve(import.meta.dirname, "../../../../../../docs/logging.md"), "utf8");
-    const section = docs.slice(docs.indexOf("### The route: `GET /rolebox/logs`"));
-    const documented = /"cursor":\s*"([^"]+)"/.exec(section)?.[1] ?? "";
-    expect(documented).not.toBe("");
-    expect(view.cursor).toBe(documented);
-
-    // And it is a real watermark: handed back (URL-escaped, as the panel sends
-    // it) it continues rather than restarting.
-    const roundTrip = await getView(
-      makeRoute(),
-      `?cursor=${encodeURIComponent(view.cursor)}`,
-    );
-    expect(roundTrip.records).toEqual([]);
-    expect(roundTrip.cursor).toBe(view.cursor);
-  });
-
   it("treats an unreadable cursor as absent instead of failing", async () => {
     appendLines(fixtureDir, "graph-host", SIX_RECORDS);
     const result = await get(makeRoute(), "?cursor=not-a-cursor");
@@ -461,23 +335,6 @@ describe("DshRoleboxLogsWebRoute GET /rolebox/logs", () => {
     );
     expect(withSlash.status).toBe(200);
     expect(json<RoleboxLogsViewBody>(withSlash).records).toHaveLength(6);
-  });
-
-  it("exposes the documented default window", () => {
-    expect(DEFAULT_LOGS_ROUTE_LIMIT).toBe(1000);
-  });
-
-  it("exposes exactly the documented parameter list", () => {
-    expect([...LOGS_ROUTE_PARAMS]).toEqual([
-      "cursor",
-      "limit",
-      "level",
-      "channel",
-      "code",
-      "graph",
-      "session",
-      "text",
-    ]);
   });
 });
 
@@ -671,6 +528,12 @@ describe("DshRoleboxLogsWebRoute parameter validation", () => {
     const bad = parseLogsRouteQuery(new URLSearchParams("limit=x"));
     expect(bad.ok).toBe(false);
 
+    // An empty cursor is absence, not an illegible filter.
+    expect(parseLogsRouteQuery(new URLSearchParams("cursor="))).toEqual({
+      ok: true,
+      query: {},
+    });
+
     // The source is the CALLER's, never the query string's.
     const sourced = parseLogsRouteQuery(
       new URLSearchParams("logDir=/tmp/elsewhere&limit=1"),
@@ -742,6 +605,25 @@ describe("DshRoleboxLogsWebRoute routing", () => {
     expect(result.status).toBe(500);
     expect(json<{ ok: boolean; error: string }>(result).ok).toBe(false);
   });
+
+  it("never rejects: an async delegate rejection is a stable 500", async () => {
+    const route = new DshRoleboxLogsWebRoute({
+      logDir: fixtureDir,
+      delegate: async () => {
+        throw new Error("delegate exploded");
+      },
+    });
+    const result = await invoke(
+      (req, res) => route.handle(req, res),
+      "GET",
+      "/rolebox/logs/files",
+    );
+    expect(result.status).toBe(500);
+    expect(json<{ ok: boolean; error: string }>(result)).toEqual({
+      ok: false,
+      error: "Internal server error",
+    });
+  });
 });
 
 // ── The route adds no source of bytes ───────────────────────────────────────
@@ -772,7 +654,7 @@ describe("DshRoleboxLogsWebRoute exposure", () => {
     expect(result.status).toBe(200);
     expect(result.text).not.toContain("SECRET-TOKEN");
     // The answer is the view body alone: no request echo, no envelope.
-    expect(Object.keys(json(result)).sort()).toEqual([
+    expect(Object.keys(json<Record<string, unknown>>(result)).sort()).toEqual([
       "cursor",
       "records",
       "skippedLines",

@@ -35,82 +35,91 @@ function appendTodo(session: { append(type: never, data: never): unknown }, todo
   session.append("todo/write" as never, { todos } as never);
 }
 
+/** Mount the real SessionStore and seed one complete turn with tool activity. */
+async function seedRealSession() {
+  const sessions = await mountStore();
+  const session = sessions.create(SessionId("real-session"), {
+    meta: { cwd: "/repo/real" },
+  });
+
+  session.append("turn/start", { turn: 1 });
+  appendTodo(session, [
+    { content: "Fix bug", status: "pending", priority: "high", id: "t1" },
+  ]);
+  const userEvent = session.append(
+    "user/message",
+    {
+      id: "m1" as never,
+      role: "user",
+      content: [{ type: "text", text: "Build the widget" }],
+      source: { kind: "user" },
+    } as never,
+    { surfaceOp: "append" },
+  );
+  session.append(
+    "assistant/message",
+    {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: {
+        id: "m2" as never,
+        role: "assistant",
+        source: {
+          kind: "model",
+          provider: "example-provider",
+          model: "example-model",
+        },
+        content: [
+          { type: "text", text: "On it" },
+          {
+            type: "tool-call",
+            id: "call-1",
+            name: "bash",
+            arguments: '{"command":"ls"}',
+          },
+        ],
+      },
+    } as never,
+    { surfaceOp: "append" },
+  );
+  session.append(
+    "tool/result",
+    {
+      turn: 1,
+      step: 1,
+      message: {
+        id: "m3" as never,
+        role: "tool",
+        source: { kind: "tool", callId: "call-1" },
+        toolCallId: "call-1",
+        isError: false,
+        content: [
+          {
+            type: "text",
+            text: '[{"file":"a.ts","before":"x","after":"y","additions":1,"deletions":1}]',
+          },
+        ],
+      },
+    } as never,
+    { surfaceOp: "append" },
+  );
+  session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
+
+  const adapter = new DshSessionAdapter(sessions as unknown as DshSessionStoreLike);
+  return { sessions, session, adapter, userEvent };
+}
+
 describe("DshSessionAdapter against the real installed Session", () => {
-  it("reads snapshotEvents-backed todo/diff/status/fork/list/get/messages from a real Session", async () => {
-    const sessions = await mountStore();
-    const session = sessions.create(SessionId("real-session"), {
-      meta: { cwd: "/repo/real" },
-    });
+  it("exposes no public events array on the pinned Session surface", async () => {
+    const { session } = await seedRealSession();
     // Pinned host surface: the public events array does not exist.
     expect("events" in session).toBe(false);
     expect((session as unknown as { events?: unknown }).events).toBeUndefined();
+  });
 
-    session.append("turn/start", { turn: 1 });
-    appendTodo(session, [
-      { content: "Fix bug", status: "pending", priority: "high", id: "t1" },
-    ]);
-    const userEvent = session.append(
-      "user/message",
-      {
-        id: "m1" as never,
-        role: "user",
-        content: [{ type: "text", text: "Build the widget" }],
-        source: { kind: "user" },
-      } as never,
-      { surfaceOp: "append" },
-    );
-    session.append(
-      "assistant/message",
-      {
-        turn: 1,
-        step: 1,
-        stream: [],
-        message: {
-          id: "m2" as never,
-          role: "assistant",
-          source: {
-            kind: "model",
-            provider: "example-provider",
-            model: "example-model",
-          },
-          content: [
-            { type: "text", text: "On it" },
-            {
-              type: "tool-call",
-              id: "call-1",
-              name: "bash",
-              arguments: '{"command":"ls"}',
-            },
-          ],
-        },
-      } as never,
-      { surfaceOp: "append" },
-    );
-    session.append(
-      "tool/result",
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          id: "m3" as never,
-          role: "tool",
-          source: { kind: "tool", callId: "call-1" },
-          toolCallId: "call-1",
-          isError: false,
-          content: [
-            {
-              type: "text",
-              text: '[{"file":"a.ts","before":"x","after":"y","additions":1,"deletions":1}]',
-            },
-          ],
-        },
-      } as never,
-      { surfaceOp: "append" },
-    );
-    session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
-
-    const adapter = new DshSessionAdapter(sessions as unknown as DshSessionStoreLike);
-
+  it("lists and gets sessions from real header.cwd, user title and event times", async () => {
+    const { session, adapter, userEvent } = await seedRealSession();
     // list / get: real header.cwd, title from user/message, real event times.
     const times = session.snapshotEvents().map((event) => event.time);
     const listed = await adapter.list("/repo/real");
@@ -128,7 +137,10 @@ describe("DshSessionAdapter against the real installed Session", () => {
     const got = await adapter.get("real-session");
     expect(got?.title).toBe("Build the widget");
     expect(got?.time).toEqual(listed[0]!.time);
+  });
 
+  it("reads todo, diff and idle status from snapshotEvents-backed log", async () => {
+    const { adapter } = await seedRealSession();
     // todo / diff / status from snapshotEvents().
     const todos = await adapter.todo("real-session");
     expect(todos).toHaveLength(1);
@@ -139,7 +151,10 @@ describe("DshSessionAdapter against the real installed Session", () => {
       { file: "a.ts", before: "x", after: "y", additions: 1, deletions: 1 },
     ]);
     expect(await adapter.status("real-session")).toEqual({ type: "idle" });
+  });
 
+  it("maps messages with real timestamps and paired tool call parts", async () => {
+    const { adapter } = await seedRealSession();
     // messages: real timestamps and paired tool call (tool-role result merged).
     const messages = await adapter.messages("real-session");
     expect(messages.map((message) => message.info.id)).toEqual(["m1", "m2"]);
@@ -152,7 +167,10 @@ describe("DshSessionAdapter against the real installed Session", () => {
     expect(toolPart.tool).toBe("bash");
     expect(toolPart.state.status).toBe("completed");
     expect(toolPart.state.output).toContain("a.ts");
+  });
 
+  it("forks at a messageID resolved to the real event seq", async () => {
+    const { adapter } = await seedRealSession();
     // fork: messageID resolves to the real event seq and forks successfully.
     const fork = await adapter.fork("real-session", { messageID: "m1" });
     expect(fork).not.toBeNull();

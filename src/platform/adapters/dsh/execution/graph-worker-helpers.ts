@@ -33,7 +33,10 @@ export function message(error: unknown): string {
 }
 
 // The host exposes the effective text but not the owner of a section. Only
-// adjust known built-in wording, since a preset can reuse any of these names.
+// adjust the known built-in wording below (the pinned host's versioned match
+// table); a preset can reuse any of these names and unknown wording is left
+// untouched. Prefer section metadata or the tool catalog once the host exposes
+// section ownership, and extend these variants together with host upgrades.
 const bashGuidance = "Check the [exit code: N] marker on every bash result; investigate failures before moving on.";
 const editGuidance = [
   "Read a file before editing it unless you just created or edited it in this session.",
@@ -111,14 +114,24 @@ export function createWorkerGrantPredicates(
   };
 }
 
+function isDshContentBlock(value: unknown): value is DshContentBlock {
+  if (value === null || typeof value !== "object") return false;
+  const block = value as Record<string, unknown>;
+  if (typeof block.type !== "string") return false;
+  for (const key of ["text", "id", "name", "arguments", "toolCallId"]) {
+    if (block[key] !== undefined && typeof block[key] !== "string") return false;
+  }
+  return block.isError === undefined || typeof block.isError === "boolean";
+}
+
 export function nativeResultContent(value: unknown): DshContentBlock[] {
   if (value === null || typeof value !== "object") return [];
   const result = value as { content?: unknown; emitted?: unknown[]; value?: unknown };
   if (Array.isArray(result.content)) {
-    return result.content.filter((block): block is DshContentBlock =>
-      block !== null && typeof block === "object" && typeof block.type === "string");
+    return result.content.filter(isDshContentBlock);
   }
-  return [nativeResultContent(result.value), ...(result.emitted ?? []).map(nativeResultContent)].flat();
+  const emitted = Array.isArray(result.emitted) ? result.emitted : [];
+  return [nativeResultContent(result.value), ...emitted.map(nativeResultContent)].flat();
 }
 
 export function nativeResultFailed(value: unknown): boolean {

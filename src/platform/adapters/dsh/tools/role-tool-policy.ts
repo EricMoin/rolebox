@@ -21,9 +21,10 @@ import {
   decideBrowseToolGrant,
   isBrowseToolName,
 } from "../../../../loader/browse-grants.ts";
-import { createSubLogger } from "../../../../logger.ts";
+import { createSubLogger, formatError } from "../../../../logger.ts";
 import { MEMORY_TOOL_NAMES } from "../../../../memory/tool-policy.ts";
 
+const roleLog = createSubLogger("dsh-role-tool-policy");
 const computerLog = createSubLogger("dsh-computer-use-policy");
 const browseLog = createSubLogger("dsh-browse-use-policy");
 
@@ -86,21 +87,39 @@ interface PrimaryRoleGuardOptions {
   isDiscoveryTool?(agent: NonNullable<DshToolGuardExecution["agent"]>, name: string): boolean;
 }
 
+/** Read the tool name for a refusal reason without letting a hostile accessor throw. */
+function safeToolName(execution: DshToolGuardExecution): string {
+  try {
+    return typeof execution.name === "string" ? execution.name : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** Enforce the active top-level role on its own calls. A graph attempt has a separate grant. */
 export function installDshRoleToolGuard(options: PrimaryRoleGuardOptions): (() => void) | undefined {
   return options.tools.guard?.(execution => {
-    if (!execution.agent || !dshGuardSessionId(execution)) return;
-    // The scoped discovery tool can describe only the current role's authorized tools.
-    if (options.isDiscoveryTool?.(execution.agent, execution.name)) return;
-    const name = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
-    const hasFamilyPolicy = isComputerToolName(name) || isBrowseToolName(name) || MEMORY_TOOL_NAMES.some(tool => tool === name);
-    if (hasFamilyPolicy && name === execution.name) return;
-    const { role, worker } = options.contextOf(execution.agent);
-    if (!role || worker || role.parentId) return;
-    // Family policies enforce canonical rules. A collision name can also be explicitly disabled.
-    if (hasFamilyPolicy && role.config.tools?.[execution.name] !== false) return;
-    if (dshRoleToolRule(role.config.tools, execution.name, name) === false) {
-      return `Tool ${JSON.stringify(execution.name)} is disabled for the active role ${JSON.stringify(role.id)}.`;
+    try {
+      if (!execution.agent || !dshGuardSessionId(execution)) return;
+      // The scoped discovery tool can describe only the current role's authorized tools.
+      if (options.isDiscoveryTool?.(execution.agent, execution.name)) return;
+      const name = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
+      const hasFamilyPolicy = isComputerToolName(name) || isBrowseToolName(name) || MEMORY_TOOL_NAMES.some(tool => tool === name);
+      if (hasFamilyPolicy && name === execution.name) return;
+      const { role, worker } = options.contextOf(execution.agent);
+      if (!role || worker || role.parentId) return;
+      // Family policies enforce canonical rules. A collision name can also be explicitly disabled.
+      if (hasFamilyPolicy && role.config.tools?.[execution.name] !== false) return;
+      if (dshRoleToolRule(role.config.tools, execution.name, name) === false) {
+        return `Tool ${JSON.stringify(execution.name)} is disabled for the active role ${JSON.stringify(role.id)}.`;
+      }
+    } catch (error) {
+      // The guard cannot evaluate the role policy: refuse the call rather than
+      // letting an exception escape into the host check chain or allowing it.
+      roleLog.warn("role tool guard failed; refusing the call (fail closed)", {
+        error: formatError(error),
+      });
+      return `Tool ${JSON.stringify(safeToolName(execution))} was refused because the active role policy could not be resolved (fail closed).`;
     }
   });
 }
@@ -250,15 +269,24 @@ function installDshToolFamilyPolicy(
   }
 
   const disposer = options.tools.guard((execution) => {
-    const toolName = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
-    if (!family.isFamilyToolName(toolName)) return undefined;
-    const decision = family.decide({
-      toolName,
-      roleId: options.roleOfExecution ? options.roleOfExecution(execution)
-        : options.activeRoleOf(dshGuardSessionId(execution)),
-      roles: options.roles(),
-    });
-    return decision.granted ? undefined : decision.reason;
+    try {
+      const toolName = options.canonicalToolNameOf?.(execution.name) ?? execution.name;
+      if (!family.isFamilyToolName(toolName)) return undefined;
+      const decision = family.decide({
+        toolName,
+        roleId: options.roleOfExecution ? options.roleOfExecution(execution)
+          : options.activeRoleOf(dshGuardSessionId(execution)),
+        roles: options.roles(),
+      });
+      return decision.granted ? undefined : decision.reason;
+    } catch (error) {
+      // The guard cannot evaluate the family grant: refuse the call rather than
+      // letting an exception escape into the host check chain or allowing it.
+      log.warn(`${label} guard failed; refusing the call (fail closed)`, {
+        error: formatError(error),
+      });
+      return `Tool ${JSON.stringify(safeToolName(execution))} was refused because the ${label} policy could not be resolved (fail closed).`;
+    }
   });
 
   if (typeof disposer !== "function") {

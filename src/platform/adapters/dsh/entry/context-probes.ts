@@ -9,26 +9,15 @@ import { randomUUID } from "node:crypto";
 import { createSubLogger } from "../../../../logger.ts";
 import type { DshPromptInjector, DshSessionStoreLike } from "../session/session.ts";
 import type { DshMemoryScoutLlm } from "../memory/memory-scout.ts";
+import {
+  hasCallable,
+  probeFailed,
+  probeOptionalService,
+  type DshServiceContext,
+} from "./probe-helpers.ts";
+export type { DshServiceContext } from "./probe-helpers.ts";
 
 const log = createSubLogger("dsh-plugin");
-
-function probeFailed(service: string, error: unknown, stage: "property" | "get" | "call"): void {
-  log.debug("optional dsh service probe failed", {
-    service,
-    stage,
-    error: error instanceof Error ? error.message : String(error),
-  });
-}
-
-/** The optional-service surface every probe reads. */
-export interface DshServiceContext {
-  readonly agents?: unknown;
-  readonly llm?: unknown;
-  readonly systemPrompt?: unknown;
-  readonly skills?: unknown;
-  readonly attachments?: unknown;
-  get?(name: string): unknown;
-}
 
 // ── Structural dsh live-agent surface (contract §4.2, duck-typed) ──────────
 //
@@ -155,39 +144,20 @@ export function scoutLlmOf(llm: DshLlmRuntimeLike | undefined): DshScoutLlmServi
  * probe — a service mounted by a SIBLING plugin fiber (the real profile shape)
  * is invisible to the property-resolver walk — so a throw on `ctx.agents`
  * falls through to the named-service resolver `ctx.get("agents")`, which reads
- * the shared reflect store across fibers. Both paths probe `get(id)` to
- * confirm the service is the agent registry (not some unrelated `agents`
- * service). The probe is deliberately NOT gated on the `inject` roster: an
- * optional service must not gate plugin activation.
+ * the shared reflect store across fibers. Both paths validate that `get` is a
+ * callable function to confirm the service's structural shape (this probe does
+ * not invoke `get(id)`). The probe is deliberately NOT gated on the `inject`
+ * roster: an optional service must not gate plugin activation.
  */
 export function probeAgentRegistry(
   ctx: DshServiceContext,
 ): DshAgentRegistryLike | undefined {
-  let service: unknown;
-  try {
-    service = ctx.agents;
-  } catch (error) {
-    // Sibling-fiber service (full profile) — the property read throws; fall
-    // through to the cross-fiber named-service resolver below.
-    probeFailed("agents", error, "property");
-    service = undefined;
-  }
-  if (service === undefined && typeof ctx.get === "function") {
-    try {
-      service = ctx.get("agents");
-    } catch (error) {
-      probeFailed("agents", error, "get");
-      return undefined;
-    }
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { get?: unknown }).get === "function"
-  ) {
-    return service as DshAgentRegistryLike;
-  }
-  return undefined;
+  return probeOptionalService<DshAgentRegistryLike>(ctx, {
+    service: "agents",
+    property: "agents",
+    names: ["agents"],
+    accept: (candidate): candidate is DshAgentRegistryLike => hasCallable(candidate, ["get"]),
+  });
 }
 
 /** Minimal structural dsh Workspace (`@deepseek-ai/dsh-workspace`), duck-typed. */
@@ -218,22 +188,11 @@ export interface DshWorkspaceRegistryLike {
 export function probeWorkspaceRegistry(
   ctx: DshServiceContext,
 ): DshWorkspaceRegistryLike | undefined {
-  if (typeof ctx.get !== "function") return undefined;
-  let service: unknown;
-  try {
-    service = ctx.get("workspaceRegistry");
-  } catch (error) {
-    probeFailed("workspaceRegistry", error, "get");
-    return undefined;
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { resolveByPath?: unknown }).resolveByPath === "function"
-  ) {
-    return service as DshWorkspaceRegistryLike;
-  }
-  return undefined;
+  return probeOptionalService<DshWorkspaceRegistryLike>(ctx, {
+    service: "workspaceRegistry",
+    names: ["workspaceRegistry"],
+    accept: (candidate): candidate is DshWorkspaceRegistryLike => hasCallable(candidate, ["resolveByPath"]),
+  });
 }
 
 /** Minimal structural dsh agent-preset registry (`@deepseek-ai/dsh-agent-preset-registry`). */
@@ -262,23 +221,11 @@ export interface DshAgentPresetRegistryLike {
 export function probeAgentPresets(
   ctx: DshServiceContext,
 ): DshAgentPresetRegistryLike | undefined {
-  if (typeof ctx.get !== "function") return undefined;
-  let service: unknown;
-  try {
-    service = ctx.get("agentPresets");
-  } catch (error) {
-    probeFailed("agentPresets", error, "get");
-    return undefined;
-  }
-  if (
-    service !== undefined &&
-    service !== null &&
-    typeof (service as { resolve?: unknown }).resolve === "function" &&
-    typeof (service as { mount?: unknown }).mount === "function"
-  ) {
-    return service as DshAgentPresetRegistryLike;
-  }
-  return undefined;
+  return probeOptionalService<DshAgentPresetRegistryLike>(ctx, {
+    service: "agentPresets",
+    names: ["agentPresets"],
+    accept: (candidate): candidate is DshAgentPresetRegistryLike => hasCallable(candidate, ["resolve", "mount"]),
+  });
 }
 
 /**
@@ -292,6 +239,24 @@ function boundNoticeSummary(text: string): string {
   const firstLine = (text.split(/\r?\n/, 1)[0] ?? "").trim();
   const summary = firstLine || text.trim();
   return summary.length <= 120 ? summary : `${summary.slice(0, 119)}…`;
+}
+
+type AgentDelivery = (message: DshUserMessageLike) => unknown | Promise<unknown>;
+
+/**
+ * Choose the delivery member for `noReply` with the documented priority:
+ * `true` → non-waking `inject`; `false` → waking `steer` then `followup`;
+ * `undefined` → waking preferred with `inject` as the legacy fallback.
+ * `.bind(agent)` preserves the method receiver.
+ */
+function selectDelivery(agent: DshAgentLike, noReply: boolean | undefined): AgentDelivery | undefined {
+  const member = (name: "steer" | "followup" | "inject"): AgentDelivery | undefined => {
+    const candidate = agent[name];
+    return typeof candidate === "function" ? candidate.bind(agent) : undefined;
+  };
+  if (noReply === true) return member("inject");
+  if (noReply === false) return member("steer") ?? member("followup");
+  return member("steer") ?? member("followup") ?? member("inject");
 }
 
 /**
@@ -349,30 +314,7 @@ export function buildAgentPromptInjector(
       }
       if (!agent) return null;
 
-      // Delivery member selection (see the docstring): noReply:true → non-waking
-      // `inject` only; noReply:false → waking `steer`/`followup` only; undefined
-      // → legacy waking-preferred-with-inject-fallback. `.bind(agent)` preserves
-      // the method receiver.
-      const deliver:
-        | ((message: DshUserMessageLike) => unknown | Promise<unknown>)
-        | undefined =
-        options?.noReply === true
-          ? typeof agent.inject === "function"
-            ? agent.inject.bind(agent)
-            : undefined
-          : options?.noReply === false
-            ? typeof agent.steer === "function"
-              ? agent.steer.bind(agent)
-              : typeof agent.followup === "function"
-                ? agent.followup.bind(agent)
-                : undefined
-            : typeof agent.steer === "function"
-              ? agent.steer.bind(agent)
-              : typeof agent.followup === "function"
-                ? agent.followup.bind(agent)
-                : typeof agent.inject === "function"
-                  ? agent.inject.bind(agent)
-                  : undefined;
+      const deliver = selectDelivery(agent, options?.noReply);
       if (!deliver) return null;
 
       // The reminder text already carries the graph marker + the resolved
@@ -393,8 +335,8 @@ export function buildAgentPromptInjector(
         },
       };
       try {
-        // Fire-and-forget: resolve a sync or async delivery uniformly, treat
-        // a rejection as a degradation.
+        // Await sync and async deliveries uniformly: a throw or rejection
+        // degrades the whole injection to `null`.
         await Promise.resolve(deliver(message));
         return { id };
       } catch (error) {
@@ -407,10 +349,3 @@ export function buildAgentPromptInjector(
     },
   };
 }
-
-
-/**
- * Resolve the rolebox directories for the dsh platform, applying the
- * `roleboxDir` / `skillsDir` config overrides on top of `dshPlatformPaths()`
- * (which resolves `$DSH_HOME` or `~/.dsh` — contract §5.1).
- */

@@ -273,7 +273,10 @@ describe("role-snapshot tool registration seam", () => {
         const foreign = await loader.execute({ name: "guide" }, { ...makeExec(), agent: { id: "peer-session", session: { id: "peer-session" } } });
         expect(foreign).toContain("Role assets require an active role");
       }
-    } finally { await disposer(); }
+    } finally {
+      await disposer();
+      await disposer.whenDisposed();
+    }
   });
 
   it("advertises exactly the five role-snapshot tool keys", () => {
@@ -308,7 +311,8 @@ describe("role-snapshot tool registration seam", () => {
     // The stats count still matches the live registry exactly.
     expect(disposer.stats.registeredTools).toBe(tools.registeredTools.length);
 
-    disposer();
+    await disposer();
+    await disposer.whenDisposed();
     expect(tools.registeredTools).toHaveLength(0);
   });
 
@@ -341,7 +345,8 @@ describe("role-snapshot tool registration seam", () => {
     expect(await currentTool(tools, "load_role_skill").execute({ name: "alpha-skill" }, makeExec())).toContain("Skill not found");
     expect(await currentTool(tools, "load_role_skill").execute({ name: "missing" }, makeExec())).toContain("beta-skill");
 
-    disposer();
+    await disposer();
+    await disposer.whenDisposed();
     expect(tools.registeredTools).toHaveLength(0);
   });
 
@@ -366,6 +371,7 @@ describe("role-snapshot tool registration seam", () => {
       expect(foreign).not.toContain("Private worker skill body");
     } finally {
       await disposer();
+      await disposer.whenDisposed();
     }
   });
 });

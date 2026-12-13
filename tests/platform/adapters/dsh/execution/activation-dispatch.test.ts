@@ -103,11 +103,115 @@ describe.each(["flat", "nested"] as const)("DSH %s activation task options", (la
     try {
       delivery.deliver(request, effect, { sessionId: "activation-parent" });
       await vi.waitFor(() => expect(onSettled).toHaveBeenCalled());
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Drain one macrotask turn so Node would dispatch an unhandledRejection
+      // if the throwing continuations had escaped, without a wall-clock delay.
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(onStartFailed).not.toHaveBeenCalled();
       expect(unhandled).toEqual([]);
     } finally {
       process.off("unhandledRejection", onUnhandled);
+      delivery.close();
+    }
+  });
+
+  it("reports a synchronously throwing startWorker through onStartFailed", async () => {
+    const host = fixture();
+    const onStarted = vi.fn();
+    const onStartFailed = vi.fn();
+    const onSettled = vi.fn();
+    const delivery = new DshOutcomeDelivery({
+      ...host,
+      startWorker: () => {
+        throw new Error("sync startWorker boom");
+      },
+      onStarted,
+      onStartFailed,
+      onSettled,
+    });
+    const request: OutcomeDispatchRequest = {
+      graphId: "activation-graph-sync-worker", planRevision: "1", nodeId: "work", attemptId: "work#1",
+      agent: "worker", prompt: "Complete the assigned work.", credential: "fixture-credential",
+      outcomes: [{ id: "done", acceptance: [] }],
+    };
+    const effect = { graphId: request.graphId, attemptId: request.attemptId, effectId: "dispatch:work#1" };
+    try {
+      expect(() => delivery.deliver(request, effect, { sessionId: "activation-parent" })).not.toThrow();
+      await vi.waitFor(() => expect(onStartFailed).toHaveBeenCalledWith(
+        request, effect, expect.stringContaining("sync startWorker boom"),
+      ));
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(onSettled).not.toHaveBeenCalled();
+    } finally {
+      delivery.close();
+    }
+  });
+
+  it("reports a synchronously throwing startActivation through onStartFailed", async () => {
+    const host = fixture();
+    const subagents = {
+      ...host.subagents,
+      startActivation: () => {
+        throw new Error("sync startActivation boom");
+      },
+    };
+    const onStarted = vi.fn();
+    const onStartFailed = vi.fn();
+    const delivery = new DshOutcomeDelivery({
+      ...host,
+      subagents,
+      onStarted,
+      onStartFailed,
+      onSettled: vi.fn(),
+    });
+    const request: OutcomeDispatchRequest = {
+      graphId: "activation-graph-sync-activation", planRevision: "1", nodeId: "work", attemptId: "work#1",
+      agent: "worker", prompt: "Complete the assigned work.", credential: "fixture-credential",
+      outcomes: [{ id: "done", acceptance: [] }],
+    };
+    const effect = { graphId: request.graphId, attemptId: request.attemptId, effectId: "dispatch:work#1" };
+    try {
+      expect(() => delivery.deliver(request, effect, { sessionId: "activation-parent" })).not.toThrow();
+      await vi.waitFor(() => expect(onStartFailed).toHaveBeenCalledWith(
+        request, effect, expect.stringContaining("sync startActivation boom"),
+      ));
+      expect(onStarted).not.toHaveBeenCalled();
+    } finally {
+      delivery.close();
+    }
+  });
+
+  it("disposes a started run and reports failure when its result accessor throws", async () => {
+    const host = fixture();
+    const dispose = vi.fn(async () => {});
+    const startedRun = {
+      id: "activation-child",
+      get result(): Promise<never> {
+        throw new Error("result getter boom");
+      },
+      dispose,
+    };
+    const onStartFailed = vi.fn();
+    const onSettled = vi.fn();
+    const delivery = new DshOutcomeDelivery({
+      ...host,
+      startWorker: async () => startedRun,
+      onStartFailed,
+      onSettled,
+    });
+    const request: OutcomeDispatchRequest = {
+      graphId: "activation-graph-bad-result", planRevision: "1", nodeId: "work", attemptId: "work#1",
+      agent: "worker", prompt: "Complete the assigned work.", credential: "fixture-credential",
+      outcomes: [{ id: "done", acceptance: [] }],
+    };
+    const effect = { graphId: request.graphId, attemptId: request.attemptId, effectId: "dispatch:work#1" };
+    try {
+      expect(() => delivery.deliver(request, effect, { sessionId: "activation-parent" })).not.toThrow();
+      await vi.waitFor(() => expect(onStartFailed).toHaveBeenCalledWith(
+        request, effect, expect.stringContaining("result getter boom"),
+      ));
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(onSettled).not.toHaveBeenCalled();
+    } finally {
       delivery.close();
     }
   });

@@ -104,4 +104,21 @@ describe("DSH computer workflow", () => {
       expect(guard!({ name: "rolebox_computer_click", agent })).toContain("denied");
     } finally { policy.dispose(); }
   });
+
+  it("renders '' instead of throwing when a host resolver fails", () => {
+    const failures: Array<Partial<DshContextOptions>> = [
+      { tools: () => { throw new Error("tools unavailable"); } },
+      { roles: () => { throw new Error("roles unavailable"); } },
+      { activeRole: () => { throw new Error("active role unavailable"); } },
+      { session: () => { throw new Error("session unavailable"); } },
+      { names: () => { throw new Error("names unavailable"); } },
+      { primaryDiscovery: () => { throw new Error("discovery unavailable"); } },
+    ];
+    for (const override of failures) {
+      const f = fixture();
+      Object.assign(f.options, override);
+      expect(() => f.render({ id: "s" })).not.toThrow();
+      expect(f.render({ id: "s" })).toBe("");
+    }
+  });
 });

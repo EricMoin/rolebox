@@ -115,7 +115,7 @@ describe("DSH memory prompt and execution integration", () => {
     const contexts = new Map<string, DshSystemPromptContextEntry>();
     const adapter = new DshSystemPromptAdapter({
       registrar: new DshAgentRegistrar({ subagents: { registerProvider: () => () => {}, getProvider: () => undefined, list: () => [] } }),
-      activeRole: f.active, roleFunctionsMap: new Map(), directory: root,
+      activeRole: f.active, roleFunctionsMap: new Map(),
       memoryContext: context => f.memory.render(context.agent ?? {}),
     });
     adapter.register({ section: () => () => {}, context: entry => {
@@ -348,7 +348,7 @@ describe("DSH memory prompt and execution integration", () => {
 
   it("rejects missing or relative workspaces before any store can fall back to process cwd", async () => {
     const f = fixture();
-    const open = vi.spyOn(MemoryStore, "create");
+    const open = vi.spyOn(MemoryStore, "open");
     try {
       for (const cwd of [undefined, "relative-workspace"]) {
         const agent = f.agent();
@@ -359,5 +359,34 @@ describe("DSH memory prompt and execution integration", () => {
       }
       expect(open).not.toHaveBeenCalled();
     } finally { open.mockRestore(); }
+  });
+
+  it("renders '' instead of throwing when a context resolver fails", () => {
+    const base: DshMemoryOptions = {
+      roles: () => [role("role-a")],
+      activeRole: () => "role-a",
+      session: () => undefined,
+      tools: () => [],
+    };
+    const failures: Array<Partial<DshMemoryOptions>> = [
+      { roles: () => { throw new Error("roles unavailable"); } },
+      { activeRole: () => { throw new Error("active role unavailable"); } },
+      { session: () => { throw new Error("session unavailable"); } },
+      { tools: () => { throw new Error("tools unavailable"); } },
+      { names: () => { throw new Error("names unavailable"); } },
+      { primaryDiscovery: () => { throw new Error("discovery unavailable"); } },
+    ];
+    for (const override of failures) {
+      const context = createDshMemoryContext({ ...base, ...override });
+      expect(() => context.render({ id: "s" })).not.toThrow();
+      expect(context.render({ id: "s" })).toBe("");
+    }
+  });
+});
+
+describe("dsh memory-context module surface", () => {
+  it("keeps the workflow tool table internal to the module", async () => {
+    const module = await import("../../../../../src/platform/adapters/dsh/memory/memory-context.ts");
+    expect(Object.keys(module).sort()).toEqual(["createDshMemoryContext"]);
   });
 });

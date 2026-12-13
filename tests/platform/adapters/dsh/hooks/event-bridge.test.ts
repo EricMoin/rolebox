@@ -1,7 +1,8 @@
 
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
+import { importReferences, readSource } from "../../../../helpers/ast-inspect.ts";
 import {
   DshEventBridge,
   mapDshEventType,
@@ -36,7 +37,7 @@ function createFakeCtx() {
 }
 
 /** Let fire-and-forget async dispatch settle before asserting. */
-const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const flush = () => setImmediate();
 
 describe("DshEventBridge", () => {
   it("emitting a canonical event triggers the subscribed handler", async () => {
@@ -321,10 +322,6 @@ describe("mapDshEventType", () => {
     // SessionEvent sub-types
     expect(mapDshEventType("user/message")).toBe("message.created");
     expect(mapDshEventType("assistant/message")).toBe("message.created");
-    // `assistant/chunk` was a dead key — absent from the harness's
-    // KNOWN_SESSION_EVENT_TYPES (guarded in dsh-event-vocabulary.test.ts) — so it now
-    // resolves to "unknown" like any other unmapped type.
-    expect(mapDshEventType("assistant/chunk")).toBe("unknown");
     expect(mapDshEventType("tool/call")).toBe("part.created");
     expect(mapDshEventType("tool/result")).toBe("message.updated");
     expect(mapDshEventType("turn/start")).toBe("session.status");
@@ -338,29 +335,11 @@ describe("mapDshEventType", () => {
 });
 
 describe("DshEventBridge import boundary", () => {
-  /** Import statements of a source file, with their statement-level `type` modifier. */
-  function extractImports(
-    source: string,
-  ): Array<{ typeOnly: boolean; specifier: string }> {
-    const importRe =
-      /import\s+(type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const imports: Array<{ typeOnly: boolean; specifier: string }> = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      imports.push({ typeOnly: match[1] !== undefined, specifier: match[2] });
-    }
-    return imports;
-  }
-
   it("never imports @opencode-ai, and only type-imports @deepseek-ai", () => {
-    // Check import statements only — docstrings legitimately mention the package scopes
-    // when documenting the boundary rule.
-    const imports = extractImports(
-      readFileSync(
-        resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/hooks/event-bridge.ts"),
-        "utf-8",
-      ),
+    const source = readSource(
+      resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/hooks/event-bridge.ts"),
     );
+    const imports = importReferences(source);
     // `@deepseek-ai/cordis` is imported type-only for the `Events` vocabulary (erased at
     // build time); a VALUE import of any platform SDK would add a runtime dependency to
     // src/, and `@opencode-ai/*` is forbidden outright.
@@ -373,8 +352,8 @@ describe("DshEventBridge import boundary", () => {
       .map(({ specifier }) => specifier);
     expect(forbidden).toEqual([]);
 
-    // Sanity check: the pattern must actually see the type-only @deepseek-ai imports, so a
-    // broken regex cannot make this boundary test pass vacuously.
+    // Positive control: the AST scan must actually see the type-only @deepseek-ai
+    // imports, so an empty scan cannot make this boundary test pass vacuously.
     expect(
       imports.some((i) => i.typeOnly && i.specifier === "@deepseek-ai/cordis"),
     ).toBe(true);

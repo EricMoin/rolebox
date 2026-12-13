@@ -80,8 +80,21 @@ import type { AgentDefinition } from "../../../../types.ts";
 import type { DshRoleSwitcher } from "../../roles/role-switcher.ts";
 import type { DshRoleboxReloadResult } from "../../roles/rolebox-reload.ts";
 import type { DshSessionStoreLike } from "../../session/session.ts";
-import { errorBody, isRecord, readRequestBody, sendJson } from "./web-route-http.ts";
+import {
+  ROLEBOX_ROUTE_PREFIX,
+  isRecord,
+  type DshWebRouteLike,
+  type DshWebServerRouteRegistrar,
+} from "./web-route-contract.ts";
+import {
+  errorBody,
+  handleRouteError,
+  readJsonBody,
+  sendJson,
+} from "./web-route-http.ts";
 import { mostRecentSessionId } from "./web-session-recency.ts";
+
+export type { DshWebRouteLike, DshWebServerRouteRegistrar };
 
 /**
  * Serialized switchable role — the `GET /rolebox/roles` list item shape.
@@ -107,8 +120,13 @@ export interface RoleSwitchErrorBody {
   error: string;
 }
 
-/** Route prefix registered on the dsh host web server. */
-export const ROLE_SWITCH_ROUTE_PREFIX = "/rolebox";
+/**
+ * Route prefix registered on the dsh host web server.
+ *
+ * Kept as a named export for existing importers; the shared spelling lives in
+ * `web-route-contract.ts` alongside the sibling routes.
+ */
+export const ROLE_SWITCH_ROUTE_PREFIX = ROLEBOX_ROUTE_PREFIX;
 
 /** Fallback session key when no explicit session and no store sessions exist. */
 const DEFAULT_SESSION_KEY = "default";
@@ -133,27 +151,6 @@ export interface DshRoleSwitchRouteOptions {
    * not explicitly wire.
    */
   reload?: () => Promise<DshRoleboxReloadResult>;
-}
-
-/**
- * Structural `WebRoute` from `@deepseek-ai/dsh-host-webserver` — consumed by
- * duck typing, never imported from the package.
- */
-export interface DshWebRouteLike {
-  kind: "exact" | "prefix";
-  path: string;
-  handler(
-    req: IncomingMessage,
-    res: ServerResponse,
-  ): void | Promise<void>;
-}
-
-/**
- * Structural `ctx.webServer` registrar surface from
- * `@deepseek-ai/dsh-host-webserver` — `register(route)` returns a disposer.
- */
-export interface DshWebServerRouteRegistrar {
-  register(route: DshWebRouteLike): () => void;
 }
 
 /**
@@ -199,7 +196,7 @@ export class DshRoleSwitchWebRoute {
   register(webServer: DshWebServerRouteRegistrar): () => void {
     return webServer.register({
       kind: "prefix",
-      path: ROLE_SWITCH_ROUTE_PREFIX,
+      path: ROLEBOX_ROUTE_PREFIX,
       handler: (req, res) => this.handle(req, res),
     });
   }
@@ -220,23 +217,23 @@ export class DshRoleSwitchWebRoute {
       const path = url.pathname;
       const session = url.searchParams.get("session");
 
-      if (!path.startsWith(ROLE_SWITCH_ROUTE_PREFIX)) {
+      if (!path.startsWith(ROLEBOX_ROUTE_PREFIX)) {
         return sendJson(res, 404, errorBody("Not found"));
       }
-      const sub = path.slice(ROLE_SWITCH_ROUTE_PREFIX.length); // e.g. "/roles"
+      const sub = path.slice(ROLEBOX_ROUTE_PREFIX.length); // e.g. "/roles"
 
       if (method === "GET" && sub === "/roles") return this.serveRoles(res);
       if (method === "GET" && sub === "/roles/active") {
         return this.serveActive(res, session);
       }
       if (method === "POST" && sub === "/roles/switch") {
-        return this.serveSwitch(req, res);
+        return await this.serveSwitch(req, res);
       }
       if (method === "DELETE" && sub === "/roles/active") {
-        return this.serveClear(res, session);
+        return await this.serveClear(res, session);
       }
       if (method === "POST" && sub === "/reload") {
-        return this.serveReload(res);
+        return await this.serveReload(res);
       }
 
       if (KNOWN_SUB_PATHS.has(sub)) {
@@ -244,14 +241,7 @@ export class DshRoleSwitchWebRoute {
       }
       return sendJson(res, 404, errorBody("Not found"));
     } catch (err) {
-      this._log.error("Role-switch route handler failed", {
-        error: formatError(err),
-      });
-      if (!res.headersSent) {
-        sendJson(res, 500, errorBody("Internal server error"));
-      } else {
-        res.end();
-      }
+      handleRouteError(res, this._log, "Role-switch route handler failed", err);
     }
   }
 
@@ -276,18 +266,12 @@ export class DshRoleSwitchWebRoute {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const body = await readRequestBody(req, this.maxBodyBytes);
-    if (body.aborted) return;
-    if (body.tooLarge) {
-      return sendJson(res, 413, errorBody("Request body too large"));
+    const body = await readJsonBody(req, this.maxBodyBytes);
+    if (!body.ok) {
+      if (body.aborted) return;
+      return sendJson(res, body.status, errorBody(body.error));
     }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body.text);
-    } catch {
-      return sendJson(res, 400, errorBody("Invalid JSON body"));
-    }
+    const parsed = body.value;
     if (!isRecord(parsed) || typeof parsed.role !== "string" || parsed.role.length === 0) {
       return sendJson(res, 400, errorBody("Missing or invalid 'role' field"));
     }
@@ -322,8 +306,8 @@ export class DshRoleSwitchWebRoute {
    * `409 { ok: false, disabled: true, error }` when the reloader is
    * kill-switched; `409 { ok: false, error }` when the reload is busy or
    * failed; `404` when no callback is wired. A callback that throws is
-   * caught HERE (the `handle` try/catch cannot see a rejection adopted by a
-   * `return <promise>` branch) and answered `500`.
+   * caught HERE for the route-specific log context and answered `500`; the
+   * outer `handle` try/catch also awaits this handler.
    */
   private async serveReload(res: ServerResponse): Promise<void> {
     if (!this.reload) {
@@ -376,9 +360,6 @@ export class DshRoleSwitchWebRoute {
     if (explicit && explicit.length > 0) return explicit;
     return mostRecentSessionId(this.store.list()) ?? DEFAULT_SESSION_KEY;
   }
-
-
-
 }
 
 // ── Routing constants ────────────────────────────────────────────────────────

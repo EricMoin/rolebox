@@ -227,53 +227,141 @@ async function runAssetSearch(
   return String(await tools.asset_search.execute({ query }, makeExec()));
 }
 
+function staleAgentDefinition(): AgentDefinition {
+  return {
+    id: "stale-role",
+    name: "stale-role",
+    description: "stale",
+    systemPrompt: "stale",
+    mode: RoleMode.Primary,
+  };
+}
+
+interface LiveReloadScene {
+  roles: ResolvedRole[];
+  functions: Map<string, ResolvedFunction[]>;
+  registrar: RegistrarSpy;
+  snapshotCalls: ResolvedRole[][];
+  skillsRefreshes: () => number;
+  tools: () => Record<string, DshToolDefinition>;
+  reloader: DshRoleboxReloader;
+}
+
+/** Seed a reloadable live role alongside stale in-memory consumers. */
+async function createLiveReloadScene(): Promise<LiveReloadScene> {
+  writeRole("live-role", ["fresh-skill"]);
+  const staleFunctions: ResolvedFunction[] = [];
+  const roles: ResolvedRole[] = [staleRole("stale-role", "stale-skill")];
+  const functions = new Map<string, ResolvedFunction[]>([
+    ["stale-role", staleFunctions],
+  ]);
+  const registrar = createRegistrarSpy();
+  await registrar.sync([staleAgentDefinition()]);
+  let tools = compileSnapshot(roles);
+  const snapshotCalls: ResolvedRole[][] = [];
+  let skillsRefreshes = 0;
+  const reloader = new DshRoleboxReloader({
+    directories: directories(),
+    resolvedRoles: roles,
+    roleFunctionsMap: functions,
+    registrar,
+    refreshRoleSnapshotTools: (nextRoles) => {
+      snapshotCalls.push(nextRoles);
+      tools = compileSnapshot(nextRoles);
+      return Object.keys(tools).length;
+    },
+    refreshSkills: () => {
+      skillsRefreshes++;
+    },
+  });
+  return {
+    roles,
+    functions,
+    registrar,
+    snapshotCalls,
+    skillsRefreshes: () => skillsRefreshes,
+    tools: () => tools,
+    reloader,
+  };
+}
+
+interface StaleRoleState {
+  stale: ResolvedRole;
+  staleFunctions: ResolvedFunction[];
+  roles: ResolvedRole[];
+  functions: Map<string, ResolvedFunction[]>;
+  staleOpenEntry: OpenRoleEntry | undefined;
+  registrar: RegistrarSpy;
+}
+
+/** Seed stale roles/functions/open-registry/catalog for rollback assertions. */
+async function seedStaleRoleState(options: { open?: boolean } = {}): Promise<StaleRoleState> {
+  writeRole("live-role", ["fresh-skill"], options.open === true);
+  const stale = staleRole("stale-role", "stale-skill");
+  const staleFunctions: ResolvedFunction[] = [];
+  const roles: ResolvedRole[] = [stale];
+  const functions = new Map<string, ResolvedFunction[]>([
+    ["stale-role", staleFunctions],
+  ]);
+  const staleOpenEntry: OpenRoleEntry | undefined = options.open
+    ? {
+        roleId: "stale-role",
+        name: "stale-role",
+        description: "stale pre-reload role",
+        exports: [],
+      }
+    : undefined;
+  if (staleOpenEntry) {
+    roleOpenRegistry.clear();
+    roleOpenRegistry.set("stale-role", staleOpenEntry);
+  }
+  const registrar = createRegistrarSpy();
+  await registrar.sync([staleAgentDefinition()]);
+  return { stale, staleFunctions, roles, functions, staleOpenEntry, registrar };
+}
+
+/** Shared rollback assertions for the captured role containers and catalog. */
+function expectRoleStateRestored(state: StaleRoleState, options: { open?: boolean } = {}): void {
+  expect(state.roles).toHaveLength(1);
+  expect(state.roles[0]).toBe(state.stale);
+  expect(state.functions.get("stale-role")).toBe(state.staleFunctions);
+  expect([...state.functions.keys()]).toEqual(["stale-role"]);
+  if (options.open) {
+    expect(roleOpenRegistry.get("stale-role")).toBe(state.staleOpenEntry);
+    expect([...roleOpenRegistry.keys()]).toEqual(["stale-role"]);
+  }
+  expect([...state.registrar.catalog.keys()]).toEqual(["stale-role"]);
+}
+
+/** Reloader whose snapshot-tool refresh throws after the in-place role swap. */
+function createThrowingSnapshotReloader(state: StaleRoleState) {
+  const refreshedIds: string[][] = [];
+  let skillsRefreshes = 0;
+  const reloader = new DshRoleboxReloader({
+    directories: directories(),
+    resolvedRoles: state.roles,
+    roleFunctionsMap: state.functions,
+    registrar: state.registrar,
+    // Throws AFTER the swap: the new roles are already in place, so only the
+    // rollback can preserve the previous state.
+    refreshRoleSnapshotTools: (nextRoles) => {
+      refreshedIds.push(nextRoles.map((role) => role.id));
+      throw new Error("role-snapshot re-registration failed");
+    },
+    refreshSkills: () => {
+      skillsRefreshes++;
+    },
+  });
+  return { reloader, refreshedIds, skillsRefreshes: () => skillsRefreshes };
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 describe("DshRoleboxReloader", () => {
-  it("re-resolves roles in place and refreshes every captured consumer", async () => {
-    writeRole("live-role", ["fresh-skill"]);
+  it("re-resolves roles in place, swaps the functions map and re-syncs the same registrar", async () => {
+    const scene = await createLiveReloadScene();
 
-    // Captured pre-reload state: a role that is gone from disk, a matching
-    // functions-map entry and a matching agent catalog entry.
-    const staleFunctions: ResolvedFunction[] = [];
-    const roles: ResolvedRole[] = [staleRole("stale-role", "stale-skill")];
-    const functions = new Map<string, ResolvedFunction[]>([
-      ["stale-role", staleFunctions],
-    ]);
-    const registrar = createRegistrarSpy();
-    await registrar.sync([
-      {
-        id: "stale-role",
-        name: "stale-role",
-        description: "stale",
-        systemPrompt: "stale",
-        mode: RoleMode.Primary,
-      },
-    ]);
-
-    // Boot generation: the snapshot tools bind to the STALE array, warming the
-    // module-level asset index with the stale role's assets.
-    let tools = compileSnapshot(roles);
-    expect(await runAssetSearch(tools, "stale-skill")).toContain("stale-role");
-
-    const snapshotCalls: ResolvedRole[][] = [];
-    let skillsRefreshes = 0;
-    const reloader = new DshRoleboxReloader({
-      directories: directories(),
-      resolvedRoles: roles,
-      roleFunctionsMap: functions,
-      registrar,
-      refreshRoleSnapshotTools: (nextRoles) => {
-        snapshotCalls.push(nextRoles);
-        tools = compileSnapshot(nextRoles);
-        return Object.keys(tools).length;
-      },
-      refreshSkills: () => {
-        skillsRefreshes++;
-      },
-    });
-
-    const result: DshRoleboxReloadResult = await reloader.reload();
+    const result: DshRoleboxReloadResult = await scene.reloader.reload();
 
     expect(result).toEqual({
       kind: "reloaded",
@@ -283,30 +371,37 @@ describe("DshRoleboxReloader", () => {
     });
 
     // The captured array reference is preserved; only its contents were swapped.
-    expect(roles).toHaveLength(1);
-    expect(roles[0].id).toBe("live-role");
-    expect(roles[0].skills.map((skill) => skill.name)).toEqual(["fresh-skill"]);
+    expect(scene.roles).toHaveLength(1);
+    expect(scene.roles[0].id).toBe("live-role");
+    expect(scene.roles[0].skills.map((skill) => skill.name)).toEqual(["fresh-skill"]);
 
     // The shared functions map is swapped in place too (stale keys dropped).
-    expect(functions.has("live-role")).toBe(true);
-    expect(functions.has("stale-role")).toBe(false);
+    expect(scene.functions.has("live-role")).toBe(true);
+    expect(scene.functions.has("stale-role")).toBe(false);
 
     // The SAME registrar instance was re-synced (seed + reload).
-    expect(registrar.syncCalls).toHaveLength(2);
-    expect([...registrar.catalog.keys()]).toEqual(["live-role"]);
+    expect(scene.registrar.syncCalls).toHaveLength(2);
+    expect([...scene.registrar.catalog.keys()]).toEqual(["live-role"]);
 
     // The role-snapshot generation was rebuilt from the SAME array, and the
     // skill catalog was refreshed exactly once.
-    expect(snapshotCalls).toHaveLength(1);
-    expect(snapshotCalls[0]).toBe(roles);
-    expect(skillsRefreshes).toBe(1);
+    expect(scene.snapshotCalls).toHaveLength(1);
+    expect(scene.snapshotCalls[0]).toBe(scene.roles);
+    expect(scene.skillsRefreshes()).toBe(1);
+  });
+
+  it("invalidates the asset index so rebuilt snapshot tools serve the new snapshot", async () => {
+    const scene = await createLiveReloadScene();
+    expect(await runAssetSearch(scene.tools(), "stale-skill")).toContain("stale-role");
+
+    await scene.reloader.reload();
 
     // The rebuilt tools serve the NEW snapshot. The roles array is the SAME
     // reference as the boot generation's, so without the asset-index
     // invalidation the stale cache (keyed by reference identity) would still
     // answer with the pre-reload role here.
-    expect(await runAssetSearch(tools, "fresh-skill")).toContain("live-role");
-    expect(await runAssetSearch(tools, "stale-skill")).not.toContain("stale-role");
+    expect(await runAssetSearch(scene.tools(), "fresh-skill")).toContain("live-role");
+    expect(await runAssetSearch(scene.tools(), "stale-skill")).not.toContain("stale-role");
   });
 
   it("rejects a second concurrent reload with the single-flight guard", async () => {
@@ -388,54 +483,9 @@ describe("DshRoleboxReloader", () => {
     expect(reloader.isDisabled).toBe(false);
   });
 
-  it("restores the previous state when a refresh throws mid-reload", async () => {
-    writeRole("live-role", ["fresh-skill"], true);
-
-    const stale = staleRole("stale-role", "stale-skill");
-    const staleFunctions: ResolvedFunction[] = [];
-    const roles: ResolvedRole[] = [stale];
-    const functions = new Map<string, ResolvedFunction[]>([
-      ["stale-role", staleFunctions],
-    ]);
-    const staleOpenEntry: OpenRoleEntry = {
-      roleId: "stale-role",
-      name: "stale-role",
-      description: "stale pre-reload role",
-      exports: [],
-    };
-    roleOpenRegistry.clear();
-    roleOpenRegistry.set("stale-role", staleOpenEntry);
-
-    const registrar = createRegistrarSpy();
-    await registrar.sync([
-      {
-        id: "stale-role",
-        name: "stale-role",
-        description: "stale",
-        systemPrompt: "stale",
-        mode: RoleMode.Primary,
-      },
-    ]);
-
-    // The refresh receives the live array by reference, so the ids must be
-    // captured AT CALL TIME — after the rollback the array holds the old roles.
-    const refreshedIds: string[][] = [];
-    let skillsRefreshes = 0;
-    const reloader = new DshRoleboxReloader({
-      directories: directories(),
-      resolvedRoles: roles,
-      roleFunctionsMap: functions,
-      registrar,
-      // Throws AFTER the swap: the new roles are already in place, so only the
-      // rollback can preserve the previous state.
-      refreshRoleSnapshotTools: (nextRoles) => {
-        refreshedIds.push(nextRoles.map((role) => role.id));
-        throw new Error("role-snapshot re-registration failed");
-      },
-      refreshSkills: () => {
-        skillsRefreshes++;
-      },
-    });
+  it("restores the previous roles, functions, open-role registry and agent catalog when a refresh throws mid-reload", async () => {
+    const state = await seedStaleRoleState({ open: true });
+    const { reloader, refreshedIds, skillsRefreshes } = createThrowingSnapshotReloader(state);
 
     const result: DshRoleboxReloadResult = await reloader.reload();
 
@@ -450,18 +500,20 @@ describe("DshRoleboxReloader", () => {
 
     // ...and was rolled back: the captured containers are the same objects and
     // hold the same contents as before the reload.
-    expect(roles).toHaveLength(1);
-    expect(roles[0]).toBe(stale);
-    expect(functions.get("stale-role")).toBe(staleFunctions);
-    expect([...functions.keys()]).toEqual(["stale-role"]);
-    expect(roleOpenRegistry.get("stale-role")).toBe(staleOpenEntry);
-    expect([...roleOpenRegistry.keys()]).toEqual(["stale-role"]);
-
-    // The agent catalog was re-synced back to the previous definitions.
-    expect([...registrar.catalog.keys()]).toEqual(["stale-role"]);
+    expectRoleStateRestored(state, { open: true });
 
     // The skill refresh never ran (the throw came first).
-    expect(skillsRefreshes).toBe(0);
+    expect(skillsRefreshes()).toBe(0);
+  });
+
+  it("releases the single-flight guard after a refresh fails mid-reload", async () => {
+    const state = await seedStaleRoleState();
+    const { reloader } = createThrowingSnapshotReloader(state);
+
+    expect(await reloader.reload()).toEqual({
+      kind: "failed",
+      reason: "role-snapshot re-registration failed",
+    });
 
     // The guard is released, so a later attempt is not stuck "in progress".
     const retry = await reloader.reload();
@@ -472,20 +524,15 @@ describe("DshRoleboxReloader", () => {
   });
 
   it("restores the previous state when the skill refresh throws after the tool rebuild", async () => {
-    writeRole("live-role", ["fresh-skill"]);
-
-    const stale = staleRole("stale-role", "stale-skill");
-    const roles: ResolvedRole[] = [stale];
-    const functions = new Map<string, ResolvedFunction[]>([["stale-role", []]]);
-    const registrar = createRegistrarSpy();
+    const state = await seedStaleRoleState();
 
     const refreshedIds: string[][] = [];
     const generations: Array<Record<string, DshToolDefinition>> = [];
     const reloader = new DshRoleboxReloader({
       directories: directories(),
-      resolvedRoles: roles,
-      roleFunctionsMap: functions,
-      registrar,
+      resolvedRoles: state.roles,
+      roleFunctionsMap: state.functions,
+      registrar: state.registrar,
       refreshRoleSnapshotTools: (nextRoles) => {
         refreshedIds.push(nextRoles.map((role) => role.id));
         const compiled = compileSnapshot(nextRoles);
@@ -506,9 +553,7 @@ describe("DshRoleboxReloader", () => {
       reason: "skill catalog refresh failed",
     });
     expect(refreshedIds).toEqual([["live-role"], ["stale-role"]]);
-    expect(roles).toHaveLength(1);
-    expect(roles[0]).toBe(stale);
-    expect([...functions.keys()]).toEqual(["stale-role"]);
+    expectRoleStateRestored(state);
 
     // The generation that remains registered was rebuilt from the restored
     // array on rollback, so it serves the previous roles again — the failed
@@ -519,7 +564,7 @@ describe("DshRoleboxReloader", () => {
     expect(await runAssetSearch(currentTools, "fresh-skill")).not.toContain("live-role");
   });
 
-  it("rolls back agent catalog when registrar sync fails mid-way (H-3)", async () => {
+  async function runFailingRegistrarReload() {
     writeRole("live-role", ["fresh-skill"]);
     const stale = staleRole("stale-role", "stale-skill");
     const roles: ResolvedRole[] = [stale];
@@ -566,21 +611,38 @@ describe("DshRoleboxReloader", () => {
       },
     };
 
+    let snapshotRefreshes = 0;
     const reloader = new DshRoleboxReloader({
       directories: directories(),
       resolvedRoles: roles,
       roleFunctionsMap: new Map(),
       registrar,
-      refreshRoleSnapshotTools: () => 1,
+      refreshRoleSnapshotTools: () => {
+        snapshotRefreshes += 1;
+        return 1;
+      },
       refreshSkills: () => {},
     });
     const result = await reloader.reload();
+    return { result, roles, catalog, snapshotRefreshes: () => snapshotRefreshes };
+  }
+
+  it("rolls back agent catalog when registrar sync fails mid-way", async () => {
+    const { result, roles, catalog } = await runFailingRegistrarReload();
     expect(result).toEqual({ kind: "failed", reason: "provider registration failed mid-sync" });
     expect(roles.map((role) => role.id)).toEqual(["stale-role"]);
     expect([...catalog.keys()].map((key) => (key as unknown as AgentDefinition).id)).toEqual(["stale-role"]);
   });
 
-  it("restores the model-resolver cache when reload fails after init (H-3)", async () => {
+  it("does not refresh role-snapshot tools when registrar sync fails before the tool refresh step", async () => {
+    const { result, snapshotRefreshes } = await runFailingRegistrarReload();
+    expect(result).toEqual({ kind: "failed", reason: "provider registration failed mid-sync" });
+    // The failure happened before the tool refresh step, so rollback must not
+    // touch the role-snapshot tool generation.
+    expect(snapshotRefreshes()).toBe(0);
+  });
+
+  it("restores the model-resolver cache when reload fails after init", async () => {
     const snapshot = snapshotModelResolver();
     try {
       const stale = staleRole("stale-role", "stale-skill");

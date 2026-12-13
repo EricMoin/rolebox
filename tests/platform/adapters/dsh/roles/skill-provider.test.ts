@@ -42,7 +42,7 @@
  * @module
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import SkillRegistry from "@deepseek-ai/dsh-skill";
 import {
@@ -69,7 +69,7 @@ import type {
 import { SkillScope } from "../../../../../src/constants.ts";
 import type { ResolvedRole, ResolvedSkill, ResolvedSubAgent } from "../../../../../src/types.ts";
 import { createLoadRoleSkillTool } from "../../../../../src/asset/skill-tool.ts";
-import { makeToolContext } from "../../../../asset/helpers.ts";
+import { makeToolContext } from "../../../../helpers/tool-context.ts";
 
 // ── Fixture helpers ─────────────────────────────────────────────────────────
 
@@ -158,13 +158,18 @@ function makeProvider(overrides: Partial<DshSkillProviderDeps> = {}): DshSkillPr
 }
 
 /** Reject if `p` does not settle within `ms` — proves abort "settles promptly". */
-function withTimeout<T>(p: Promise<T>, ms = 1000): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error("did not settle promptly")), ms),
-    ),
-  ]);
+async function withTimeout<T>(p: Promise<T>, ms = 1000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("did not settle promptly")), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 // ── Hermetic environment ────────────────────────────────────────────────────
@@ -472,25 +477,39 @@ describe("DshSkillProvider (h) abort handling", () => {
     const provider = makeProvider();
     const candidate = (await provider.list({})).find((c) => c.name === "active-skill")!;
 
-    // Pre-aborted signal: list() short-circuits to [], get() to undefined.
-    const controller = new AbortController();
-    controller.abort();
-    expect(await withTimeout(provider.list({ signal: controller.signal }))).toEqual([]);
-    expect(
-      await withTimeout(provider.get(candidate, { signal: controller.signal })),
-    ).toBeUndefined();
+    vi.useFakeTimers();
+    try {
+      // The fallback deadline is virtual: a prompt abort settles in microtasks,
+      // while a hang trips the fake 1s timer without a real wait.
+      const settlePromptly = async <T>(promise: Promise<T>): Promise<T> => {
+        const guarded = withTimeout(promise, 1000);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(1000);
+        return await guarded;
+      };
 
-    // Aborted mid-flight (during role resolution): still settles to [].
-    const midFlight = new AbortController();
-    const resolving = new DshSkillProvider({
-      roles: async () => {
-        midFlight.abort();
-        return roles;
-      },
-      activeRole: alphaActive(),
-      defaultRoleId: "primary",
-    });
-    expect(await withTimeout(resolving.list({ signal: midFlight.signal }))).toEqual([]);
+      // Pre-aborted signal: list() short-circuits to [], get() to undefined.
+      const controller = new AbortController();
+      controller.abort();
+      expect(await settlePromptly(provider.list({ signal: controller.signal }))).toEqual([]);
+      expect(
+        await settlePromptly(provider.get(candidate, { signal: controller.signal })),
+      ).toBeUndefined();
+
+      // Aborted mid-flight (during role resolution): still settles to [].
+      const midFlight = new AbortController();
+      const resolving = new DshSkillProvider({
+        roles: async () => {
+          midFlight.abort();
+          return roles;
+        },
+        activeRole: alphaActive(),
+        defaultRoleId: "primary",
+      });
+      expect(await settlePromptly(resolving.list({ signal: midFlight.signal }))).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -508,62 +527,54 @@ describe("DshSkillProvider (i) default role fallback", () => {
   });
 });
 
-// ── (j) invalidate — the subtask-7 hot-reload refresh seam ──────────────────
+// ── (j) invalidate — the hot-reload refresh seam ───────────────────────────
 //
 // The provider retains the `control` handed to the factory
 // (`dsh-skill/lib/index.js:151-159`) and exposes `invalidate()` as the single
 // refresh seam the dsh plugin calls on an active-role change or a role
-// re-resolution. These tests pin the three guarantees: exactly one forward per
-// call, a disposal no-op (the control signal aborts on teardown), and throw
+// re-resolution. These tests pin the guarantees: exactly one forward per call,
+// a disposal no-op (the control signal aborts on teardown), and throw
 // containment.
 
 describe("DshSkillProvider (j) invalidate", () => {
   it("forwards invalidate() to the registration control exactly once per call", () => {
-    let calls = 0;
+    const invalidate = vi.fn();
     const provider = new DshSkillProvider(
       { roles: [] },
-      { signal: new AbortController().signal, invalidate: () => calls++ },
+      { signal: new AbortController().signal, invalidate },
     );
 
     provider.invalidate();
-    expect(calls).toBe(1);
+    expect(invalidate).toHaveBeenCalledTimes(1);
     provider.invalidate();
-    expect(calls).toBe(2);
+    expect(invalidate).toHaveBeenCalledTimes(2);
   });
 
-  it("is a safe no-op after disposal (control.signal aborted)", () => {
-    let calls = 0;
-    const lifecycle = new AbortController();
-    const provider = new DshSkillProvider(
-      { roles: [] },
-      { signal: lifecycle.signal, invalidate: () => calls++ },
-    );
+  it("does not propagate from a missing, disposed, or throwing control", () => {
+    const missing = new DshSkillProvider({ roles: [] });
+    expect(missing.invalidate()).toBeUndefined();
 
+    const disposedInvalidate = vi.fn();
+    const lifecycle = new AbortController();
+    const disposed = new DshSkillProvider(
+      { roles: [] },
+      { signal: lifecycle.signal, invalidate: disposedInvalidate },
+    );
     // Disposal of the exact registration aborts the control signal
     // (`dsh-skill/lib/index.js:170`); a stale provider must not poke it.
     lifecycle.abort();
+    expect(disposed.invalidate()).toBeUndefined();
+    expect(disposedInvalidate).not.toHaveBeenCalled();
 
-    expect(() => provider.invalidate()).not.toThrow();
-    expect(calls).toBe(0);
-  });
-
-  it("contains a throwing control.invalidate() instead of propagating", () => {
-    const provider = new DshSkillProvider(
+    const throwingInvalidate = vi.fn(() => {
+      throw new Error("registry exploded");
+    });
+    const throwing = new DshSkillProvider(
       { roles: [] },
-      {
-        signal: new AbortController().signal,
-        invalidate: () => {
-          throw new Error("registry exploded");
-        },
-      },
+      { signal: new AbortController().signal, invalidate: throwingInvalidate },
     );
-
-    expect(() => provider.invalidate()).not.toThrow();
-  });
-
-  it("is a no-op when constructed without a control", () => {
-    const provider = new DshSkillProvider({ roles: [] });
-    expect(() => provider.invalidate()).not.toThrow();
+    expect(throwing.invalidate()).toBeUndefined();
+    expect(throwingInvalidate).toHaveBeenCalledTimes(1);
   });
 });
 

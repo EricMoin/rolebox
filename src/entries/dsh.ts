@@ -1,19 +1,19 @@
 import { createDshGraphWorkerGrantHost } from "../platform/adapters/dsh/execution/graph-worker-host.ts";
 import { readDshExecutionEvents } from "../platform/adapters/dsh/execution/graph-observation.ts";
 import { openDshGraphRuntime, type DshGraphRuntimeDeps } from "../platform/adapters/dsh/execution/graph-runtime.ts";
-import { isNamespaceEnabled, resolveToolForRegistration } from "../platform/adapters/dsh/entry/tool-registration.ts";
+import { createDshToolRegistration } from "../platform/adapters/dsh/entry/tool-registration.ts";
+import { createDshTeamWiring } from "../platform/adapters/dsh/entry/team-wiring.ts";
 import {
   probeAgentDefaultModel,
   probeAttachments,
-  probeLlm,
   probeLlmRoutes,
   probeSkillRegistry,
   probeSystemPrompt,
   probeWebServer,
-  readHostAgentDefaults,
-  type DshAttachmentService,
 } from "../platform/adapters/dsh/entry/service-probes.ts";
-export { probeAttachments, type DshAttachmentService } from "../platform/adapters/dsh/entry/service-probes.ts";
+export { probeAttachments } from "../platform/adapters/dsh/entry/service-probes.ts";
+import type { DshAttachmentService } from "../platform/adapters/dsh/index.ts";
+export type { DshAttachmentService } from "../platform/adapters/dsh/index.ts";
 
 import { loadDshWorkerExecutorFactory, type DshWorkerExecutorContext } from "../platform/adapters/dsh/execution/worker-executor.ts";
 import { createGraphNotificationSender } from "../platform/graph-notifications.ts";
@@ -76,23 +76,43 @@ import { createGraphWaitTool } from "../graph/tools/wait.ts";
  * @module
  */
 
-import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import type { CanonicalToolContext, CanonicalToolDef } from "../platform/types.ts";
 import { createOutcomeGraphTools } from "../graph/tools/index.ts";
 import { createGraphToolSet } from "../graph/tools/graph-tools.ts";
-import { z } from "zod";
-import { resolveRoleboxDirectories, initializeRoleboxRuntime } from "../platform/factory.ts";
+import { initializeRoleboxRuntime } from "../platform/factory.ts";
 import type {
-  RoleboxDirectories,
   InitializeRuntimeOptions,
 } from "../platform/factory.ts";
+import {
+  Config,
+  inject,
+  name,
+  resolveDshPluginDirectories,
+  type DshPluginConfig,
+} from "../platform/adapters/dsh/entry/plugin-config.ts";
+export { Config, inject, name } from "../platform/adapters/dsh/entry/plugin-config.ts";
+export type { DshPluginConfig } from "../platform/adapters/dsh/entry/plugin-config.ts";
+import type {
+  DshPluginContext,
+  DshPluginDisposer,
+} from "../platform/adapters/dsh/entry/plugin-contract.ts";
+export type {
+  DshPluginContext,
+  DshPluginDisposer,
+  DshPluginStats,
+  DshToolsRegistry,
+} from "../platform/adapters/dsh/entry/plugin-contract.ts";
+import {
+  armDshWebWatchers,
+  createRoleboxChangeBus,
+  registerDshWebSurfaces,
+} from "../platform/adapters/dsh/entry/web-surfaces.ts";
 import {
   buildAgentPromptInjector,
   probeAgentPresets,
   probeAgentRegistry,
-  probeWorkspaceRegistry,
   scoutLlmOf,
   type DshLlmRuntimeLike,
 } from "../platform/adapters/dsh/entry/context-probes.ts";
@@ -101,22 +121,14 @@ import { DshAgentRegistrar } from "../platform/adapters/dsh/roles/agent-registra
 import type {
   DshProviderRouteProbe,
   DshSpawnContextProvider,
-  DshSpawnDelegate,
   DshSubagentProvider,
 } from "../platform/adapters/dsh/roles/agent-registrar.ts";
 import { DshDispatchAdapter } from "../platform/adapters/dsh/execution/dispatch.ts";
 import { DshToolFactory } from "../platform/adapters/dsh/tools/tool-factory.ts";
 import { DshLspService } from "../platform/adapters/dsh/tools/lsp.ts";
-import type { DshToolDefinition } from "../platform/adapters/dsh/tools/tool-factory.ts";
 import { DshSessionAdapter } from "../platform/adapters/dsh/session/session.ts";
 import { readDshSessionEvents } from "../platform/adapters/dsh/session/session-events.ts";
 import { createDshSessionTools } from "../platform/adapters/dsh/session/session-visibility.ts";
-import { DshTeamSessionAdapter, type DshTeamSessionAdapterOptions } from "../platform/adapters/dsh/session/team-session.ts";
-import { TeamRuntime } from "../team/runtime.ts";
-import { createTeamTools } from "../team/tools.ts";
-import { resolveTeamAgentOptions, type TeamAgentOptions } from "../team/agent-options.ts";
-import { createLoadRoleSkillTool } from "../asset/skill-tool.ts";
-import { bindRoleVisibility } from "../platform/role-visibility.ts";
 import type {
   DshPromptInjector,
   DshSessionEventLike,
@@ -129,8 +141,6 @@ import {
   installDshBrowseUsePolicy,
   installDshComputerUsePolicy,
   installDshRoleToolGuard,
-  isBrowseUseRegistrationAllowed,
-  isComputerUseRegistrationAllowed,
 } from "../platform/adapters/dsh/tools/role-tool-policy.ts";
 import { resolveComputerUseGate } from "../loader/computer-use-gate.ts";
 import { resolveBrowseUseGate } from "../loader/browse-use-gate.ts";
@@ -155,34 +165,13 @@ import type {
   DshSkillProviderLike,
 } from "../platform/adapters/dsh/roles/skill-provider.ts";
 import {
-  DshRoleSwitchWebRoute,
-  ROLE_SWITCH_ROUTE_PREFIX,
-} from "../platform/adapters/dsh/web/routes/web-role-switch-route.ts";
-import type { DshWebServerRouteRegistrar } from "../platform/adapters/dsh/web/routes/web-role-switch-route.ts";
-import { DshRoleboxMonitorWebRoute } from "../platform/adapters/dsh/web/routes/web-rolebox-monitor-route.ts";
-import { readLiveEngineGraphs } from "../platform/state/engine.ts";
-import { stateDirFor } from "../utils/state-paths.ts";
-import { metrics } from "../dispatch/persistence/metrics.ts";
-import { DshCopilotSuggestWebRoute } from "../platform/adapters/dsh/web/routes/web-copilot-route.ts";
-import { createCopilotSuggester } from "../platform/adapters/dsh/web/copilot-suggest.ts";
-import {
   globalCopilotConfigPath,
   projectCopilotConfigPath,
   readCopilotFragmentFromJsonFile,
   readCopilotFragmentFromYamlFile,
 } from "../copilot/config-sources.ts";
 import type { DraftLlm } from "../copilot/draft/suggest.ts";
-import {
-  DshRoleboxLogsWebRoute,
-  ROLEBOX_LOGS_ROUTE_PREFIX,
-} from "../platform/adapters/dsh/web/routes/web-rolebox-logs-route.ts";
-import { watchRoleboxState } from "../platform/adapters/dsh/web/watch-rolebox-state.ts";
-import { DshRoleboxReloader } from "../platform/adapters/dsh/roles/rolebox-reload.ts";
-import {
-  buildCanonicalTools,
-  buildRoleSnapshotTools,
-  ROLE_SNAPSHOT_TOOL_KEYS,
-} from "../platform/tool-assembly.ts";
+import { buildCanonicalTools } from "../platform/tool-assembly.ts";
 import { disposeTerminalSessions } from "../terminal/session-registry.ts";
 import { dshCapabilities } from "../platform/capabilities.ts";
 import { ProcessFatalReporter } from "../core/process-fatal-reporter.ts";
@@ -208,357 +197,7 @@ import { createSubLogger } from "../logger.ts";
 import { workbenchPresetPlugin } from "../platform/adapters/dsh/workbench-preset.ts";
 import { createDiscoveryRolePrompt, dshAgentPreset, isDshDiscoveryPreset, roleToolPreload, usesDshRoleToolDiscovery } from "../platform/adapters/dsh/preset-discovery.ts";
 import { loadDshInProcessProviders } from "../platform/adapters/dsh/roles/in-process-providers.ts";
-import { watchLogSource } from "../log/index.ts";
 import { roleFunctionsMap } from "../resolver/registry.ts";
-import type { ResolvedRole } from "../types.ts";
-
-// ── Plugin metadata ────────────────────────────────────────────────────────
-
-/** Plugin name — the cordis fiber/logger label (contract §2.2). */
-export const name = "rolebox";
-
-/**
- * dsh services this plugin waits for (contract §2.2 `inject`).
- * `tools` / `sessions` / `subagents` are the services rolebox's dsh adapters
- * consume; see the module docstring for why the live-agent `agents` service is
- * probed optionally (graph-notify) rather than injected.
- */
-export const inject: string[] = ["tools", "sessions", "subagents"];
-
-// ── Config (StandardSchemaV1, contract §2.4) ───────────────────────────────
-
-/**
- * Plugin config schema — a zod v4 schema implementing the StandardSchemaV1
- * interface cordis 4.0.1 requires for `Config` (see module docstring).
- *
- * All options are optional:
- *   - `roleboxDir`        — override the rolebox directory (default:
- *                           `{cwd}/rolebox` if present, else `{dsh home}/rolebox`)
- *   - `skillsDir`         — override the global skills directory (default:
- *                           `{dsh home}/skills`)
- *   - `defaultRole`       — role id (directory name) promoted to primary
- *   - `computerUse`       — optional opt-out for rolebox's computer_* tools;
- *                           absent enables the family, false disables it.
- *   - `browseUse`         — optional opt-in/opt-out for rolebox's browse_* tools;
- *                           absent AUTO-detects the optional Playwright driver,
- *                           false always disables the family and true always
- *                           enables it (browse_status then reports a missing
- *                           driver instead of the tools being absent).
- *   - `enabledNamespaces` — allow-list of tool names / namespace prefixes,
- *                           composable with `!` exclusions (e.g.
- *                           `["*", "!web"]`); `"*"` or absent registers every
- *                           assembled tool
- *   - `onSpawn`           — programmatic spawn delegate (a host seam, NOT
- *                           representable in YAML); when supplied, registered
- *                           providers delegate to it. When omitted, they fall
- *                           back to the host provider named by
- *                           `spawnProviderName` (default `"spawn"`); only when
- *                           that provider is unregistered do they reject with
- *                           `DshSpawnNotWiredError`
- *   - `spawnProviderName` — YAML-representable name of the `ctx.subagents`
- *                           provider rolebox delegates real spawning to when
- *                           `onSpawn` is absent (default `"spawn"`)
- *
- * There is deliberately no web-server config: the role-switch UI now mounts
- * on dsh's own host webserver via the optional `webServer` service seam (see
- * {@link probeWebServer}) and the `dsh.client` slot plugin — no bind host or
- * port belongs on this plugin.
- */
-export const Config = z.object({
-  roleboxDir: z
-    .string()
-    .optional()
-    .describe("Absolute path to the directory containing role.yaml files"),
-  skillsDir: z
-    .string()
-    .optional()
-    .describe("Absolute path to the global skills directory"),
-  defaultRole: z
-    .string()
-    .optional()
-    .describe("Role id (directory name) to promote to primary"),
-  activeRole: z
-    .string()
-    .optional()
-    .describe(
-      "Default top-level role to activate for new sessions that have no persisted selection. Useful for headless hosts with no role picker; an explicit switch or a persisted selection still wins, and team member sessions keep their assigned role.",
-    ),
-  computerUse: z
-    .boolean()
-    .optional()
-    .describe(
-      "Expose rolebox computer_* tools by default. Set false to disable this family; an explicit false in the global or project config also disables it. Roles may restrict individual tools. OS permissions are requested through computer_permissions when needed.",
-    ),
-  browseUse: z
-    .boolean()
-    .optional()
-    .describe(
-      "Expose rolebox browse_* tools (headless browser navigation, page snapshots, interaction and observation). Omitted means AUTO: the family is registered only when the optional playwright dependency resolves from rolebox, so a machine without it gets no dead tool surface. Set true to register it anyway when the driver is missing (browse_status then reports the gap), or false to disable the family. An explicit false in the global or project config also disables it. Roles may restrict individual browse_* tools.",
-    ),
-  enabledNamespaces: z
-    .array(z.string())
-    .optional()
-    .describe(
-      "Tool name / namespace-prefix allow-list with '!' exclusions; '*' registers all",
-    ),
-  onSpawn: z
-    .custom<DshSpawnDelegate>(
-      (value) => typeof value === "function",
-      "onSpawn must be a function (DshSpawnDelegate)",
-    )
-    .optional()
-    .describe(
-      "Programmatic host seam (not representable in YAML): spawn delegate invoked by a registered provider's external start(). On dsh 0.2.x a rolebox provider declares prepareContinuable, so the host takes the LOCAL activation path, composes the child itself and never calls that start() — this delegate is therefore not consulted for rolebox's own providers. Omitted → start() delegates to the host provider named by spawnProviderName (default 'spawn'); only when that provider is unregistered does it reject DshSpawnNotWiredError.",
-    ),
-  spawnProviderName: z
-    .string()
-    .optional()
-    .describe(
-      "Name of the ctx.subagents provider an external start() delegates real spawning to when no onSpawn delegate is wired (default 'spawn', as registered by @deepseek-ai/dsh-subagent-spawn-in-process). On dsh 0.2.x a rolebox provider takes the LOCAL activation path and never reaches this delegation. A value colliding with a rolebox agent id is refused.",
-    ),
-});
-
-/** Inferred config type — the object passed to `apply(ctx, config)`. */
-export type DshPluginConfig = z.infer<typeof Config>;
-
-// ── Structural cordis ctx surface ──────────────────────────────────────────
-
-/** The dsh tool registry seam this plugin consumes (contract §3.1). */
-export interface DshToolsRegistry extends DshGraphWorkerRegistry {
-  /**
-   * Register a tool definition. Returns the disposer that removes it.
-   * @param definition - A compiled tool definition (DshToolDefinition).
-   */
-  register(definition: DshToolDefinition): () => void;
-  /**
-   * OPTIONAL structural read mirroring the host registry's public lookup:
-   * `ToolRuntime.get(name, scope?)` returns the definition the viewing scope
-   * sees, or `undefined` when no layer defines that name (contract §3.1,
-   * dsh `packages/core/tools/src/index.ts`). This is the COLLISION PROBE: the
-   * plugin reads it before registering and falls back to an `rb_`-prefixed
-   * name when a host composition already took the canonical one.
-   *
-   * Optional by design: a host or test double without it means "no probing",
-   * so rolebox keeps registering the canonical names directly — exactly the
-   * pre-collision behavior.
-   */
-  get?(name: string): unknown;
-}
-
-/**
- * Minimal structural surface of the cordis `Context` this plugin consumes.
- * Mirrors the documented cordis context (§2.5 — property reads resolve
- * services, `on` subscribes to events) plus the three injected dsh services.
- * The real dsh host supplies the full Context; tests inject a fake double.
- */
-export interface DshPluginContext {
-  /** dsh tools service (`ToolRuntime`, contract §3.1). */
-  tools: DshToolsRegistry;
-  /** dsh session service (`SessionStore`, contract §4.1). */
-  sessions: DshSessionStoreLike;
-  /**
-   * dsh subagent service (`SubagentRuntime`, contract §4.3). Typed as the
-   * dispatch superset (adds `startActivation`) because this plugin both syncs
-   * agents into the catalog (via {@link DshAgentRegistrar}) and dispatches graph
-   * nodes / loop rounds through `ctx.subagents.startActivation` (via
-   * {@link DshDispatchAdapter}).
-   *
-   * `listChildren` / `listDescendants` are optional because listing is one consumer's
-   * optional capability, not part of the dispatch contract: the outcome run
-   * path's execution query correlates a dispatch effect with the subagent run
-   * it created through the run's durable label, and a dsh build (or a test
-   * double) without the listing is answered `unknown` rather than failing to
-   * load. Published rc3 provides `listChildren`; current source hosts provide
-   * `listDescendants`, whose rows are filtered to this parent's direct children
-   * (`docs/dsh-plugin-contract.md` §4.3).
-   */
-  subagents: DshOutcomeSubagentRuntime;
-  /**
-   * The dsh system-prompt registry service (`@deepseek-ai/dsh-system-prompt`,
-   * structural subset — see {@link DshSystemPromptRegistry}). Present only in
-   * full profiles; headless profiles have no model-facing prompt assembly, so
-   * the property is absent and the plugin degrades gracefully (see
-   * {@link probeSystemPrompt}). Never injected via the `inject` roster — an
-   * optional service must not gate plugin activation.
-   */
-  systemPrompt?: unknown;
-  /**
-   * The dsh live-agent registry service (`@deepseek-ai/dsh-agent` `AgentRegistry`,
-   * structural subset — see {@link DshAgentRegistryLike}). Present only in full
-   * profiles where the agent-loop bundle rows are mounted; headless / minimal
-   * profiles have no live agent registry, so the property is absent and graph
-   * notify degrades gracefully (see {@link probeAgentRegistry}). Never
-   * injected via the `inject` roster — an optional service must not gate plugin
-   * activation.
-   */
-  agents?: unknown;
-  /**
-   * The dsh llm service (`@deepseek-ai/dsh-llm` `LlmRuntime`, structural subset
-   * — see {@link DshLlmRuntimeLike}). Always mounted in a full profile; probed
-   * optionally by {@link probeLlmRoutes} so the agent registrar can degrade a
-   * split model whose provider route has no registered adapter to a model-only
-   * override instead of failing the spawn with `NO_ADAPTER`. Never injected via
-   * the `inject` roster — an optional service must not gate plugin activation.
-   */
-  llm?: unknown;
-  /**
-   * The dsh skill-registry service (`@deepseek-ai/dsh-skill` `ctx.skills`,
-   * structural subset — see {@link DshSkillRegistryLike}). Present whenever the
-   * profile mounts the `dsh-skill` registry row that resolves model- and
-   * user-facing skills; headless / minimal profiles without it have the
-   * property absent and rolebox's lazy skill provider is simply not registered
-   * (see {@link probeSkillRegistry}). Never injected via the `inject` roster —
-   * an optional service must not gate plugin activation.
-   */
-  skills?: unknown;
-  /**
-   * The host's durable image-attachment service (`@deepseek-ai/dsh-attachment`
-   * `AttachmentStore`, structural subset — see {@link DshAttachmentService}).
-   * dsh `ContentBlock`s reference a stored image instead of carrying bytes, so
-   * the dsh tool factory needs this service to turn a canonical base64
-   * attachment into a real `ImageBlock`; without it the compiled tools keep
-   * their text-only output. Present only in a profile that mounts the
-   * attachment store, so the property is absent on a headless / test-double
-   * host and the plugin degrades instead of failing to load (see
-   * {@link probeAttachments}). Never injected via the `inject` roster — an
-   * optional service must not gate plugin activation.
-   */
-  attachments?: unknown;
-  /**
-   * Resolve a cordis service by name (optional-service seam). The dsh host
-   * context resolves any registered service; this plugin probes for
-   * `"webServer"` (present only when the web profile is active) and skips
-   * gracefully when it is absent — headless profiles have no web server.
-   */
-  get(name: string): unknown;
-  inject?: DshWorkerExecutorContext["inject"];
-  plugin?(plugin: typeof workbenchPresetPlugin): unknown;
-  /** Subscribe to a cordis/dsh event (contract §2.5). */
-  on(event: string, listener: (...args: unknown[]) => unknown, options?: boolean | { prepend?: boolean }): (() => void) | void;
-  /** Emit a cordis/dsh event. */
-  emit(event: string, ...args: unknown[]): void;
-}
-
-// ── Disposer / stats ───────────────────────────────────────────────────────
-
-/** Bootstrap + wiring statistics exposed on the returned disposer. */
-export interface DshPluginStats {
-  /** Roles discovered on disk. */
-  discovered: number;
-  /** Roles successfully resolved. */
-  resolved: number;
-  /** Roles that failed resolution. */
-  skipped: number;
-  /** Tools registered into `ctx.tools` (after the namespace filter). */
-  registeredTools: number;
-  /** Agents registered into `ctx.subagents` (roles + subagents). */
-  registeredAgents: number;
-  /** The resolved roles (post `defaultRole` promotion). */
-  resolvedRoles: ResolvedRole[];
-  /**
-   * Dispatch mode — always `"dsh"` on this platform. The graph engine and
-   * loop mode dispatch subagent sessions through the dsh subagent seam
-   * (`ctx.subagents.startActivation` / the dsh session service) instead of the
-   * opencode SDK client (see {@link DshDispatchAdapter}).
-   */
-  dispatchMode: "dsh";
-  /**
-   * Whether the loop coordinator was wired to the dsh dispatch adapter.
-   * `false` would indicate a wiring failure (apply still degrades to
-   * graph-only orchestration).
-   */
-  loopWired: boolean;
-  /**
-   * Whether the `/rolebox` role-switch routes were registered on dsh's host
-   * web server. `true` only when the optional `webServer` service was present
-   * on the ctx (the web profile) AND registration succeeded; headless
-   * profiles have no web server, so this stays `false` and the plugin keeps
-   * running. The role-switch surface shares ONE `/rolebox` prefix
-   * registration with the monitor surface (see `monitorRouteRegistered`) —
-   * the real host webserver rejects duplicate prefix routes.
-   */
-  webRouteRegistered: boolean;
-  /**
-   * Whether the `/rolebox` monitor routes (`/status`, `/metrics`) were
-   * registered on dsh's host web server. Mirrors `webRouteRegistered` — the
-   * role-switch and monitor surfaces are composed into a single `/rolebox`
-   * prefix registration, so both flags are set from the same registration
-   * outcome. `true` only when the optional `webServer` service was present
-   * AND registration succeeded; headless profiles stay `false` and the
-   * plugin keeps running.
-   */
-  monitorRouteRegistered: boolean;
-  /**
-   * Whether the `/rolebox/logs` log-view route was registered on dsh's host
-   * web server. This is a SEPARATE prefix registration from the composed
-   * `/rolebox` one `monitorRouteRegistered` reports: `/rolebox/logs` is a
-   * different `(kind, path)` pair, so the host's duplicate check does not
-   * fire, and longest-prefix resolution gives it every request under the logs
-   * prefix while the composed route keeps every other `/rolebox/*` request.
-   * The two registrations are guarded independently — a failure of either logs
-   * a warning and leaves the other surface (and the plugin) running. `true`
-   * only when the optional `webServer` service was present AND registration
-   * succeeded; headless profiles stay `false`.
-   */
-  logsRouteRegistered: boolean;
-  /**
-   * Whether graph-notify was wired on the dsh path. `true` only when the
-   * optional live-agent registry (`ctx.agents`) was present at boot, so the
-   * session adapter's `prompt()` can route graph `<system-reminder>` reminders
-   * into the target session's agent. When `false` (minimal/headless profiles
-   * with no `ctx.agents`) the graph engine still assembles with a `graphNotify`
-   * config, but `prompt()` degrades to its no-op and the F6 notifier marks the
-   * degraded reminder instead of delivering one.
-   */
-  graphNotifyWired: boolean;
-  /** Durable peer teams are available only with resumable agents and role prompts. */
-  teamWired: boolean;
-}
-
-/**
- * The fiber disposer returned by `apply()` (cordis convention, contract §8
- * appendix: "return () => {...}; // fiber disposer"). Also carries the
- * `stats` from this boot so callers/tests can observe the bootstrap outcome.
- */
-export interface DshPluginDisposer {
-  /** Clean up tool registrations, hook listeners, and agent registrations. */
-  (): void | Promise<void>;
-  /** Bootstrap + wiring statistics for this apply() run. */
-  stats: DshPluginStats;
-  activateRole: DshRoleSwitcher["activate"];
-  getActiveRole: DshRoleSwitcher["getActive"];
-  getLoopPhases(): readonly LoopPhase[];
-  /** Await asynchronous team-session shutdown after invoking the disposer. */
-  whenDisposed(): Promise<void>;
-  /**
-   * In-process role-reload seam: replace the role-snapshot tools
-   * (`asset_search` / `asset_inspect` / `asset_validate` / `reference_search` /
-   * `load_reference`) and `load_role_skill`
-   * with a fresh generation built from `roles`. Disposes the previously
-   * registered generation FIRST — the host registry frees each global tool
-   * name synchronously, so re-registering the same names cannot collide —
-   * then compiles and registers the new snapshot, honoring the
-   * `enabledNamespaces` filter. Safe to call repeatedly; the fiber disposer
-   * releases the last retained generation.
-   * @param roles - the re-resolved roles the new snapshot binds to.
-   * @returns the number of tools registered for this generation.
-   */
-  registerRoleSnapshotTools(roles: ResolvedRole[]): number;
-}
-
-// ── Helpers ────────────────────────────────────────────────────────────────
-
-function resolveDirs(config: DshPluginConfig): RoleboxDirectories {
-  const dirs = resolveRoleboxDirectories({
-    platformId: "dsh",
-    workingDir: process.cwd(),
-  });
-  return {
-    ...dirs,
-    roleboxDir: config.roleboxDir ?? dirs.roleboxDir,
-    globalSkillsDir: config.skillsDir ?? dirs.globalSkillsDir,
-  };
-}
 
 // ── apply ──────────────────────────────────────────────────────────────────
 
@@ -594,10 +233,9 @@ function resolveDirs(config: DshPluginConfig): RoleboxDirectories {
  *      `enabledNamespaces`.
  *   5. Rolebox host hooks are NOT installed on DSH: the shared HookService /
  *      hook pipeline needs core dispatch/notification services that this DSH
- *      entry does not compose, so the former empty `DshHookProvider(ctx, {})`
- *      construction was removed. Custom `hooks.custom`, `tool.execute.*` and
- *      `chat.message` hooks do not fire on DSH (documented in hook-provider.ts
- *      and the config skill handoff).
+ *      entry does not compose, and there is no DSH hook-provider adapter.
+ *      Custom `hooks.custom`, `tool.execute.*` and `chat.message` hooks do not
+ *      fire on DSH.
  *   6. Log discovered/resolved/skipped counts mirroring `src/index.ts`.
  *
  * @param ctx    - The cordis context (structural; the injected dsh services).
@@ -614,7 +252,7 @@ export async function apply(
   const log = createSubLogger("dsh-plugin");
 
   // 1. Resolve directories (dsh platform paths + config overrides).
-  const dirs = resolveDirs(config);
+  const dirs = resolveDshPluginDirectories(config);
   log.info("dsh plugin starting", {
     roleboxDir: dirs.roleboxDir,
     globalSkillsDir: dirs.globalSkillsDir,
@@ -787,8 +425,8 @@ export async function apply(
   const memoryRecall = createDshMemoryRecall({ context: contextOptions });
   // Spawn-time context injection: rolebox's `system-transform` hook (which
   // injects the role's dynamic context — available functions, memory — into
-  // the agent prompt) has no dsh extension point and is a documented no-op
-  // (hook-provider.ts:178). Its counterpart here materializes the ACTIVE
+  // the agent prompt) has no dsh extension point. Its counterpart here
+  // materializes the ACTIVE
   // role's context block at spawn time — the available-functions block first
   // (mirroring src/hooks/system-transform.ts:77-85) — so a spawned agent's
   // effective prompt carries the rolebox context alongside the role prompt.
@@ -808,10 +446,10 @@ export async function apply(
   };
   // Provider-route safety path: probe the mounted dsh llm service per call and
   // hand the registrar a live route list, so a split definition model whose
-  // provider has no registered adapter degrades to a model-only override (one
-  // warning) instead of failing the spawn with NO_ADAPTER. Re-probing supports
-  // late-mounted llm services; `undefined` means the service is absent and the
-  // split is emitted unchanged.
+  // provider has no registered adapter degrades to a model-only override with
+  // a warning on each composition instead of failing the spawn with
+  // NO_ADAPTER. Re-probing supports late-mounted llm services; `undefined`
+  // means the service is absent and the split is emitted unchanged.
   const providerRoutes: DshProviderRouteProbe = () => {
     const llm = probeLlmRoutes(ctx);
     return llm ? llm.listProviders().map((entry) => entry.id) : undefined;
@@ -855,7 +493,7 @@ export async function apply(
   // through the switcher (web UI or host route) persists to the workspace
   // sidecar and is read back by the registrar / prompt adapter.
   //
-  // Skill-catalog refresh seam (subtask 7). The lazy skill provider registered
+  // Skill-catalog refresh seam. The lazy skill provider registered
   // below retains its registration `control`; `refreshSkillCatalog` is the
   // single hook that invalidates the dsh `ctx.skills` catalog when the set of
   // candidate roles changes. It is wired to BOTH drivers:
@@ -887,39 +525,6 @@ export async function apply(
       else if (ctx.tools.setRoot) ctx.emit("tools/change");
     },
   });
-
-  // Resolve the CURRENT agent options for a team candidate role.
-  //
-  // The role's own model comes from `role.yaml` through the registrar's spawn
-  // composition; the host's default model is the fallback for a role that
-  // declares none (headless hosts have no model picker). `resolveTeamAgentOptions`
-  // owns the pairing rules, so a role whose provider route was unregistered is
-  // never routed to the default provider with a foreign model id.
-  //
-  // `undefined` means "not a team candidate"; a candidate with no usable
-  // provider/model returns `{ agentOptions: undefined }` so callers can explain
-  // the difference between a missing role and a missing model.
-  const fallbackWarned = new Set<string>();
-  function resolveTeamRole(roleId: string): { agentOptions?: TeamAgentOptions } | undefined {
-    const role = resolvedRoles.find(candidate => candidate.id === roleId);
-    if (!role) return undefined;
-    const composed = registrar.composeSpawnRequest(roleId, {
-      prompt: [], parent: undefined, signal: new AbortController().signal,
-    }).agentOptions;
-    const resolved = resolveTeamAgentOptions({ roleModel: role.config.model, composed, fallback: readHostAgentDefaults(ctx) });
-    if (resolved.usedFallback && !fallbackWarned.has(roleId)) {
-      fallbackWarned.add(roleId);
-      log.warn("Team role runs on the host default model", { role: roleId });
-    }
-    return { agentOptions: resolved.agentOptions };
-  }
-  // A team member is only useful if its session can actually run a turn; `add`
-  // refuses the role instead of recording a member that can never start.
-  function memberProblem(roleId: string): string | undefined {
-    const role = resolveTeamRole(roleId);
-    if (role?.agentOptions?.provider && role.agentOptions.model) return undefined;
-    return `Role "${roleId}" has no usable provider/model; set model in its role.yaml or configure a host default model.`;
-  }
 
   // Apply explicit role restrictions through the host registry guard.
   const disposeRoleToolGuard = installDshRoleToolGuard({
@@ -994,7 +599,7 @@ export async function apply(
    * refetches on EVERY frame, and the route's coalescing keeps only the last
    * reason in a window, so no consumer may route on it.
    */
-  let notifyRoleboxChanged: (reason: "loop" | "graph" | "file" | "log") => void = () => { };
+  const roleboxChanges = createRoleboxChangeBus();
   const webServer = probeWebServer(ctx);
   if (!webServer) {
     log.warn(
@@ -1043,7 +648,6 @@ export async function apply(
         roleFunctionsMap,
         discoveryRolePrompt,
         roles: () => resolvedRoles,
-        directory: dirs.roleboxDir,
         isGraphWorker: context => workerBoundary?.isWorker(context.agent ?? undefined) ?? false,
         computerContext: context => {
           const agent = context.agent ?? context.scope;
@@ -1133,7 +737,7 @@ export async function apply(
 
   // 4. Compile + register tools (dsh session adapter drives the session tools).
   //
-  // graph-notify injection seam (subtask: DSH graphNotify assembly). The dsh
+  // graph-notify injection seam. The dsh
   // SessionStore has NO `prompt` — the opencode/Pi `sessionClient.prompt` way
   // of delivering graph `<system-reminder>` reminders has no SessionStore
   // equivalent. dsh's per-session message delivery lives on the live `Agent`
@@ -1144,7 +748,7 @@ export async function apply(
   // member (`steer`, then `followup`; rc.6 runtime-types.d.ts:115-123) and
   // falling back to `inject` (:124-132), which queues model-facing context
   // WITHOUT waking an idle driver; when the registry is absent the adapter
-  // keeps its documented no-op and the graph engine's F6 notifier logs the
+  // keeps its documented no-op and the graph notification source logs the
   // degraded reminder — never a crash, never gating boot.
   // The optional host grouping (`ctx.get("workspaceRegistry")`) and
   // agent-composition (`ctx.get("agentPresets")`) seams are resolved PER CALL
@@ -1172,7 +776,7 @@ export async function apply(
     memoryContext: (exec, name) => memoryContext.forTool(exec.agent ?? {}, name),
   });
 
-  // ── dsh dispatch path (subtask 8) ────────────────────────────────────────
+  // ── dsh loop dispatch path ───────────────────────────────────────────────
   //
   // The dsh platform's "dispatch manager" for LOOP worker rounds: routes loop
   // rounds through the dsh services instead of the opencode SDK client —
@@ -1201,12 +805,12 @@ export async function apply(
   // ── The outcome run path's host layer ────────────────────────────────────
   //
   // A declared graph is dispatched by the host capability layer
-  // (`src/graph/host/outcome-host.ts`), not by a legacy engine:
+  // (`src/graph/host/outcome-host.ts`), not through a separate dispatch engine:
   //   - `DshOutcomeDelivery` starts one dsh subagent run per attempt and
   //     observes its terminal result (the attempt's credential travels in that
   //     worker's prompt — the one channel it belongs to);
   //   - the `OutcomeHost` holds the credential vault, the durable execution
-  //     index, the invocation identity (D9) and the completion bridge that
+  //     index, the invocation identity and the completion bridge that
   //     settles a finished attempt through `settleNatural`. The vault keeps the
   //     `durableCredentialStore: "none"` default: this host cannot
   //     substantiate a platform-isolated store, so no durable artifact holds a
@@ -1271,7 +875,7 @@ export async function apply(
     isGraphWorkerSession,
     workerTaskToolName,
     effectiveGraphAgent: (sessionID) => effectiveRoleForSession(sessionID) ?? "",
-    notifyRoleboxChanged: (reason) => notifyRoleboxChanged(reason),
+    notifyRoleboxChanged: (reason) => roleboxChanges.notify(reason),
     log,
   });
   const graphRuntimes = new Map<string, ReturnType<typeof openDshGraphRuntime>>();
@@ -1317,200 +921,22 @@ export async function apply(
       error: error instanceof Error ? error.message : String(error),
     });
   }
-  let agentLoop: { createAgent?: unknown; resume?: unknown } | undefined;
-  try {
-    agentLoop = ctx.get("agentLoop") as typeof agentLoop;
-  } catch (error) {
-    log.warn("optional agentLoop service probe failed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  const currentTeamAgents = () =>
-    currentAgentRegistry() as DshTeamSessionAdapterOptions["agents"] | undefined;
-  const persistence = sessionPersistence as { open?: unknown; inspect?: unknown } | undefined;
-  const teamAgentsAtBoot = currentTeamAgents();
-  // Durable team tools are registered conditionally at boot; a service that
-  // mounts later cannot add them retroactively, so this remains a boot gate.
-  const teamWired = rolePromptWired && typeof ctx.tools.guard === "function" && typeof ctx.sessions.flush === "function" &&
-    typeof teamAgentsAtBoot?.create === "function" && typeof teamAgentsAtBoot?.resume === "function" &&
-    typeof agentLoop?.createAgent === "function" && typeof agentLoop?.resume === "function" &&
-    (typeof persistence?.open === "function" || typeof persistence?.inspect === "function");
-  if (!teamWired) {
-    log.warn(
-      "Durable DSH team sessions disabled — required host capabilities were not mounted at boot",
-      {
-        rolePromptWired,
-        toolGuard: typeof ctx.tools.guard === "function",
-        sessionsFlush: typeof ctx.sessions.flush === "function",
-        agents: typeof teamAgentsAtBoot?.create === "function" && typeof teamAgentsAtBoot?.resume === "function",
-        agentLoop: typeof agentLoop?.createAgent === "function" && typeof agentLoop?.resume === "function",
-        sessionPersistence: typeof persistence?.open === "function" || typeof persistence?.inspect === "function",
-      },
-    );
-  }
-  let teamStopping = false;
-  let teamReady = false;
+  const teamWiring = createDshTeamWiring({
+    ctx,
+    log,
+    registrar,
+    resolvedRoles,
+    activeRole,
+    activeRoleStore,
+    actingRole,
+    refreshSkillCatalog,
+    contextOptions,
+    workerBoundary,
+    currentAgentRegistry,
+    rolePromptWired,
+    sessionPersistence,
+  });
   let teamShutdown = Promise.resolve();
-  const teamRuntimes = new Map<string, { runtime: TeamRuntime; session: DshTeamSessionAdapter }>();
-  const teamSubscriptions: Array<() => void> = [];
-  function teamRuntime(directory: string) {
-    if (teamStopping) throw new Error("Team runtime is shutting down");
-    const teamAgents = currentTeamAgents();
-    if (!teamWired || !teamAgents) throw new Error("This DSH host cannot run durable team sessions");
-    if (!isAbsolute(directory)) throw new Error("Team tools require an absolute session workspace");
-    const workspace = realpathSync(directory);
-    let entry = teamRuntimes.get(workspace);
-    if (!entry) {
-      const session = new DshTeamSessionAdapter({
-        directory: workspace,
-        sessions: ctx.sessions,
-        agents: teamAgents,
-        bindRole: (sessionId, roleId) => {
-          activeRole.set(sessionId, roleId);
-          activeRoleStore.saveSync(activeRole.snapshot());
-          // A peer's role is bound BEFORE its session is published, so the
-          // switcher's restore listener leaves it untouched (the binding is
-          // already in force). Refresh the candidate role set here instead, or
-          // the peer's skills would be missing from the shared catalog.
-          refreshSkillCatalog();
-        },
-        roleOf: sessionId => activeRole.has(sessionId) ? actingRole(sessionId) : undefined,
-        resolveRole: roleId => resolveTeamRole(roleId),
-        readExecutionEvents: id => readDshExecutionEvents(ctx.sessions, sessionPersistence, id),
-        // A peer is created through the agent factory, which skips the gateway
-        // session.create accounting; attach it to the Workspace that owns this
-        // adapter's (already realpath'd) directory. The host service is resolved
-        // PER CALL, never once at apply: an optional service may mount after
-        // this plugin composes (a startup-time probe silently left peers outside
-        // every workspace). Best effort: the adapter logs and swallows a host
-        // rejection.
-        attachWorkspace: async (sessionId: string) => {
-          const registry = probeWorkspaceRegistry(ctx);
-          if (!registry) return;
-          const owner = await registry.resolveByPath(workspace);
-          await owner?.attachSession(sessionId);
-        },
-        // Look up the service per call because the preset registry can mount after Rolebox.
-        composePeer: async (presetId, phase) => {
-          const presets = probeAgentPresets(ctx);
-          if (!presets) return undefined;
-          let id: string;
-          try {
-            id = (await presets.resolve(presetId)).id;
-          } catch (error) {
-            if (presetId === undefined) throw error;
-            const detail = error instanceof Error ? error.message : String(error);
-            if (phase === "create") throw new Error(`Cannot resolve inherited team preset ${presetId}: ${detail}`, { cause: error });
-            log.warn("dsh team agent preset unavailable; using the host default", { agentPreset: presetId,
-              error: detail });
-            id = (await presets.resolve()).id;
-          }
-          return { presetId: id, mount: async (agentCtx: unknown) => { await presets.mount(agentCtx, id); } };
-        },
-      });
-      const runtime = new TeamRuntime({ directory: workspace, platformId: "dsh", session,
-        roles: () => resolvedRoles, canPollStatus: true, memberProblem,
-        creatorPreset: sessionId => {
-          const live = currentAgentRegistry()?.get(sessionId);
-          const composed = dshAgentPreset({ agent: live });
-          if (composed) return composed;
-          const owner = live?.session ?? ctx.sessions.get(sessionId);
-          if (!owner) return undefined;
-          const presets = probeAgentPresets(ctx);
-          if (presets?.presetForSession) return presets.presetForSession(owner) ?? undefined;
-          // Older registries expose the selection through session events and the header.
-          const selection = readDshSessionEvents(owner).findLast(event => event.type === "agent-preset/selected")?.data;
-          const recorded = selection && typeof selection === "object" && "agentPreset" in selection
-            ? selection.agentPreset : owner.header?.agentPreset;
-          return typeof recorded === "string" && recorded.length > 0 ? recorded : undefined;
-        },
-        // A session switched to another role must not keep acting for its team
-        // member; the reconciler pauses the team instead of recording its turns.
-        // A cold peer with no selection may recover its descriptor's role;
-        // an explicit selection or clear still belongs to the user.
-        memberAuthorized: member => !member.sessionId || session.memberAuthorized(member.sessionId, member.roleId) });
-      entry = { runtime, session };
-      teamRuntimes.set(workspace, entry);
-      if (teamReady) runtime.start();
-      // Repair peers created before the host recorded their workspace (or by a
-      // host that never did). Entries are cached per workspace, so this runs
-      // once per workspace — on team_create and on boot recovery. Never
-      // awaited: a grouping repair must not delay or fail team tooling.
-      void runtime.adoptSessions().catch(error =>
-        log.warn("dsh team workspace repair failed", { error: error instanceof Error ? error.message : String(error) }));
-    }
-    return entry.runtime;
-  }
-  /** Common caller checks for every team tool: lifecycle, session identity, worker boundary. */
-  function teamCaller(context: CanonicalToolContext, toolName: string): { roleId: string; directory: string } {
-    if (teamStopping) throw new Error("Team runtime is shutting down");
-    if (!teamReady) throw new Error("Team runtime is still initializing");
-    const live = currentAgentRegistry()?.get(context.sessionID);
-    const session = ctx.sessions.get(context.sessionID) ?? live?.session;
-    if (!session) throw new Error("Team tools require a known DSH session");
-    const agent = live ?? { id: context.sessionID, session };
-    if (workerBoundary?.isWorker(agent)) throw new Error("Graph workers cannot use team tools");
-    const resolved = resolveDshSessionContext(contextOptions, agent);
-    if (resolved.role?.config.tools?.[toolName] === false) throw new Error(`Tool ${toolName} is disabled for the active role`);
-    if (!resolved.directory) throw new Error("Team tools require a session workspace");
-    return { roleId: resolved.roleId, directory: resolved.directory };
-  }
-  function teamContext(context: CanonicalToolContext, toolName: string): CanonicalToolContext {
-    const resolved = teamCaller(context, toolName);
-    if (!resolvedRoles.some(role => role.id === resolved.roleId)) throw new Error(
-      "Team tools require an active top-level role; select one for this session, or configure rolebox.activeRole for headless hosts");
-    return { ...context, agent: resolved.roleId, directory: resolved.directory, worktree: resolved.directory };
-  }
-  // Role discovery is useful BEFORE a role is selected (a headless host cannot
-  // pick one otherwise), so `team_list_roles` uses this narrower gate: the same
-  // lifecycle, session, worker and tool-permission checks, minus the active-role
-  // requirement.
-  function teamDiscoveryContext(context: CanonicalToolContext, toolName: string): CanonicalToolContext {
-    const resolved = teamCaller(context, toolName);
-    return { ...context, agent: resolved.roleId || context.agent, directory: resolved.directory, worktree: resolved.directory };
-  }
-  // `team_list_roles` is the one discovery tool; every other team tool keeps the
-  // full active-role requirement.
-  const teamContexts: Record<string, (context: CanonicalToolContext, toolName: string) => CanonicalToolContext> = {
-    team_list_roles: teamDiscoveryContext,
-  };
-  const teamTools: Record<string, CanonicalToolDef> = teamWired ? Object.fromEntries(
-    Object.entries(createTeamTools(context => teamRuntime(context.directory))).map(([name, tool]) => [name, {
-      ...tool, execute: (args, context) => tool.execute(args, (teamContexts[name] ?? teamContext)(context, name)),
-    } satisfies CanonicalToolDef]),
-  ) : {};
-  const restoreTeamWorkspace = (directory: string | undefined) => {
-    if (!teamWired || teamStopping || !directory || !isAbsolute(directory) || !existsSync(join(directory, ".rolebox", "team"))) return;
-    try { teamRuntime(directory); }
-    catch (error) { log.warn("dsh team recovery failed", { error: error instanceof Error ? error.message : String(error) }); }
-  };
-  if (teamWired) {
-    restoreTeamWorkspace(process.cwd());
-    for (const session of ctx.sessions.list()) {
-      restoreTeamWorkspace(resolveDshSessionContext(contextOptions, { id: session.id, session }).directory);
-    }
-    const created = ctx.on("session/created", (...args) => {
-      const session = args[0] as ReturnType<DshSessionStoreLike["get"]>;
-      if (session) restoreTeamWorkspace(resolveDshSessionContext(contextOptions, { id: session.id, session }).directory);
-    });
-    if (created) teamSubscriptions.push(created);
-    const events = ctx.on("session/event", (...args) => {
-      const session = args[0] as ReturnType<DshSessionStoreLike["get"]>;
-      const event = args[1] as { type?: string } | undefined;
-      if (!session || !event?.type || teamStopping || !teamReady) return;
-      if (event.type === "working-directory/change") {
-        restoreTeamWorkspace(resolveDshSessionContext(contextOptions, { id: session.id, session }).directory);
-      }
-      const type = event.type === "turn/start" ? "session.status" : event.type === "turn/end" ? "session.idle" : "session.updated";
-      for (const { runtime } of teamRuntimes.values()) {
-        void runtime.handleEvent({ type, rawType: event.type, properties: { sessionID: session.id,
-          ...(type === "session.status" ? { status: { type: "busy" } } : {}) } }).catch(error => {
-          log.warn("dsh team event handling failed", { error: error instanceof Error ? error.message : String(error) });
-        });
-      }
-    });
-    if (events) teamSubscriptions.push(events);
-  }
   function graphRuntime(directory: string) {
     if (!isAbsolute(directory)) throw new Error("Graph tools require an absolute session workspace");
     const workspace = realpathSync(directory);
@@ -1562,18 +988,11 @@ export async function apply(
   // connected, each costs a function call and nothing else.
   // Both watchers only feed the web console SSE channel; when the optional
   // webServer is absent (headless profile) they are not armed at all.
-  if (webServer) {
-    routeDisposers.push(
-      watchRoleboxState(process.cwd(), () => {
-        notifyRoleboxChanged("file");
-      }),
-    );
-    routeDisposers.push(
-      watchLogSource(undefined, () => {
-        notifyRoleboxChanged("log");
-      }),
-    );
-  }
+  armDshWebWatchers({
+    webServer,
+    changes: roleboxChanges,
+    disposers: routeDisposers,
+  });
 
   // Loop mode: the loop coordinator drives worker rounds through the SAME
   // dsh dispatch adapter (dispatchRound/getRoundResult/cancelRound map to
@@ -1592,237 +1011,57 @@ export async function apply(
       void loopStore.save(loops);
       // The coordinator persists on EVERY state transition, which makes this
       // the loop producer's own change signal — no polling, no extra hook.
-      notifyRoleboxChanged("loop");
+      roleboxChanges.notify("loop");
     },
   });
   const loopTools = createLoopTools(loopCoordinator, sessionAdapter);
 
-  // Optional collision probe: the host registry's public lookup, bound once
-  // (the host resolves `get` through its scope machinery, so it is read from
-  // the registry, never detached from it). Absent on a double that does not
-  // expose it — "no probing", i.e. the old direct registration path.
-  const probeToolName: ((toolName: string) => unknown) | undefined =
-    typeof ctx.tools.get === "function"
-      ? (toolName: string) => ctx.tools.get?.(toolName)
-      : undefined;
-
-  // Role-snapshot registration seam (in-process role reload). The tools
-  // whose behavior is bound to the resolved-role snapshot are registered as
-  // ONE disposable generation: a reload disposes the previous generation and
-  // registers a fresh one from the re-resolved roles. Disposal MUST precede
-  // registration — the host registry keys global tools by name and rejects a
-  // duplicate (packages/core/tools/src/index.ts ToolRuntime.register →
-  // packages/core/scope/src/store.ts NamedEntries.insert, which throws when
-  // the name is already present); the disposer returned by register() runs
-  // that insert's undo SYNCHRONOUSLY, so each name is free before the new
-  // definition is registered.
-  const roleSnapshotDisposers: Array<() => void> = [];
-  // Compiled keys the namespace filter dropped — recorded by BOTH registration
-  // paths below (this role-snapshot generation and the main boot loop), so the
-  // boot log's `filteredTools` reports every tool a narrowed profile actually
-  // left unregistered instead of only the main-loop ones.
-  const filteredTools = new Set<string>();
-  const registerRoleSnapshotTools = (roles: ResolvedRole[]): number => {
-    for (const dispose of roleSnapshotDisposers.splice(0)) {
-      try {
-        dispose();
-      } catch (err) {
-        log.debug("role-snapshot tool disposer failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-    const getEffectiveAgent = (sessionID?: string) => {
+  // Tool registration (namespace/family filters, collision planning, the
+  // reloadable role-snapshot generation) is owned by `entry/tool-registration.ts`.
+  const toolRegistration = createDshToolRegistration({
+    tools: ctx.tools,
+    log,
+    enabledNamespaces: config.enabledNamespaces,
+    computerUseEnabled,
+    browseUseEnabled,
+    canonicalToolNames,
+    publishedToolNames,
+    factory,
+    getEffectiveAgent: (sessionID) => {
       if (!sessionID) return undefined;
       const agent = currentAgentRegistry()?.get(sessionID) ?? { id: sessionID, session: ctx.sessions.get(sessionID) };
       return resolveDshSessionContext(contextOptions, agent).requestedRoleId ?? undefined;
-    };
-    const compiled = factory.compileAll({
-      ...buildRoleSnapshotTools(roles, getEffectiveAgent),
-      ...bindRoleVisibility({ load_role_skill: createLoadRoleSkillTool(roles) }, roles, getEffectiveAgent),
-    });
-    let registered = 0;
-    for (const [key, def] of Object.entries(compiled)) {
-      // Order: the family gates FIRST (computer use, then browse use), then the
-      // namespace filter (CANONICAL names), then the collision probe. Each gate
-      // is checked independently of — and before — `enabledNamespaces`, because
-      // a profile that declares `["*"]` matches those namespace prefixes like
-      // any other and must never turn screen control or browsing on. Only the
-      // resolved gates can, and a refused name is reported exactly like a
-      // namespace-filter drop.
-      if (!isComputerUseRegistrationAllowed(key, computerUseEnabled)) {
-        filteredTools.add(key);
-        continue;
-      }
-      if (!isBrowseUseRegistrationAllowed(key, browseUseEnabled)) {
-        filteredTools.add(key);
-        continue;
-      }
-      if (!isNamespaceEnabled(key, config.enabledNamespaces)) {
-        filteredTools.add(key);
-        continue;
-      }
-      // compileAll() is typed `Record<string, unknown>` (the IToolFactory port
-      // contract); the compiled objects are structurally DshToolDefinition.
-      const plan = resolveToolForRegistration(
-        key,
-        def as DshToolDefinition,
-        probeToolName,
-        log,
-      );
-      // A tool the host already owns under BOTH names is skipped, never a
-      // boot failure — and never counted as a FILTER drop: `filteredTools`
-      // reports the namespace filter's decisions only.
-      if (plan.action === "skip") continue;
-      const dispose = ctx.tools.register(plan.definition);
-      const actual = plan.definition.name;
-      canonicalToolNames.set(actual, key);
-      publishedToolNames.set(key, actual);
-      roleSnapshotDisposers.push(() => {
-        dispose();
-        canonicalToolNames.delete(actual);
-        publishedToolNames.delete(key);
-      });
-      registered++;
-    }
-    return registered;
-  };
+    },
+  });
+  const registerRoleSnapshotTools = toolRegistration.registerRoleSnapshotTools;
 
   // Optional host webServer seam — register the composed `/rolebox` prefix
-  // route on dsh's own web server. The role-switch surface (`/roles*`) and
-  // the monitor surface (`/status`, `/metrics`) are composed into a SINGLE
-  // registration — the real host webserver rejects a second `prefix /rolebox`
-  // `register()` (`webserver: duplicate prefix route "/rolebox"`,
-  // `@deepseek-ai/dsh-host-webserver` lib/index.js:54-55) — with the monitor
-  // route owning `/status` + `/metrics` and delegating the `/roles*`
-  // sub-paths to the role-switch handler via its `delegate` option. A
-  // registration failure logs a warning and degrades (the plugin keeps
-  // running without the web surface); the route disposer is collected into
-  // the fiber disposer below.
-  if (webServer) {
-    try {
-      // In-process, NON-DESTRUCTIVE role-reload seam. Built from the SAME
-      // instances the boot path created:
-      //   - `dirs` — the directories the runtime was booted from;
-      //   - `resolvedRoles` — the mutable array `initializeRoleboxRuntime`
-      //     returned, i.e. the exact reference the skill-provider factory
-      //     captured (`roles: resolvedRoles`) and the boot role-snapshot
-      //     generation reads;
-      //   - `roleFunctionsMap` — the shared map the system-prompt adapter
-      //     reads at render time;
-      //   - `registrar` — the EXISTING DshAgentRegistrar (its `sync` is
-      //     diff/idempotent, so re-syncing unchanged agents is a no-op).
-      // The reloader mutates those containers IN PLACE, so every captured
-      // consumer observes the re-resolved roles without re-registration.
-      //
-      // `refreshSkills` is `refreshSkillCatalog` (invalidate the LIVE
-      // provider registration) and that is sufficient: DshSkillProvider
-      // resolves `deps.roles` at `list()` time and that dependency IS the
-      // array refilled by the reloader, so a fresh factory + re-register would
-      // only churn the registration and orphan the captured `skillProvider`.
-      // The reloader itself re-applies the project default role on the new
-      // set.
-      const roleboxReloader = new DshRoleboxReloader({
-        directories: dirs,
-        resolvedRoles,
-        roleFunctionsMap,
-        registrar,
-        refreshRoleSnapshotTools: registerRoleSnapshotTools,
-        refreshSkills: refreshSkillCatalog,
-        ...(config.defaultRole ? { defaultRole: config.defaultRole } : {}),
-      });
-      const roleSwitchRoute = new DshRoleSwitchWebRoute(
-        roleSwitcher,
-        ctx.sessions,
-        { reload: () => roleboxReloader.reload() },
-      );
-      // Composer draft suggester. The optional llm service is re-probed per
-      // request so a late-mounted service is observed; absent still degrades to
-      // `disabled/llm-unavailable` on the route instead of failing the boot.
-      if (!probeLlm(ctx)) {
-        log.debug(
-          "No host llm service on ctx — copilot draft suggestions disabled until mounted",
-        );
-      }
-      const suggestRoute = new DshCopilotSuggestWebRoute(
-        createCopilotSuggester({
-          roles: resolvedRoles,
-          activeRole: actingRole,
-          defaultRoleId: config.activeRole,
-          sessionClient: sessionAdapter,
-          llmProvider: () => probeLlm(ctx),
-          projectFragment: projectCopilotFragment,
-          globalFragment: globalCopilotFragment,
-        }),
-      );
-      const monitorRoute = new DshRoleboxMonitorWebRoute(
-        roleSwitcher,
-        ctx.sessions,
-        loopCoordinator,
-        process.cwd(),
-        {
-          // ONE `/rolebox` prefix registration for every host surface. The
-          // suggester owns its exact path for every method (so a non-POST
-          // reaches its 405); every other request falls through to the
-          // role-switch handler.
-          delegate: (req, res) => {
-            if (suggestRoute.owns(req)) return suggestRoute.handle(req, res);
-            return roleSwitchRoute.handle(req, res);
-          },
-          readEngineGraphs: (workspaceDir, sessionId) =>
-            readLiveEngineGraphs(stateDirFor(workspaceDir), sessionId),
-          metricsSnapshot: () => metrics.snapshot(),
-        },
-      );
-      // From here on, every producer's signal reaches the SSE channel. Set
-      // before `register` so no change can be missed between the two.
-      notifyRoleboxChanged = (reason) => monitorRoute.notifyChanged(reason);
-      const dispose = monitorRoute.register(webServer);
-      routeDisposers.push(dispose);
-      webRouteRegistered = true;
-      monitorRouteRegistered = true;
-      log.info("Rolebox routes registered on host web server", {
-        prefix: ROLE_SWITCH_ROUTE_PREFIX,
-        surfaces: "role-switch + monitor + copilot draft",
-      });
-    } catch (err) {
-      log.warn("Rolebox route registration failed — degrading", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-
-    // The log view (`GET /rolebox/logs`) is its OWN prefix registration,
-    // immediately beside the composed one above and on a SEPARATE try/catch:
-    // `/rolebox/logs` is a different `(kind, path)` pair, so the host's
-    // duplicate check does not fire and longest-prefix resolution hands it
-    // every request under the logs prefix while the composed route keeps every
-    // other `/rolebox/*` request. The guards are independent because the
-    // surfaces are independent — a log route that cannot register must not
-    // disturb the role-switch/monitor registration (and vice versa): either
-    // failure logs a warning and the plugin keeps running.
-    try {
-      // No `logDir` / `logFile`: the route then reads wherever the logging
-      // kernel writes (the writer's own resolution chain — `ROLEBOX_LOG_FILE`,
-      // then `ROLEBOX_LOG_DIR`, then the workspace `.rolebox/logs` fallback),
-      // exactly as `rolebox logs` does. The source is never taken from a
-      // request, so an HTTP caller cannot point the reader elsewhere.
-      const logsRoute = new DshRoleboxLogsWebRoute();
-      routeDisposers.push(logsRoute.register(webServer));
-      logsRouteRegistered = true;
-      log.info("Rolebox logs route registered on host web server", {
-        prefix: ROLEBOX_LOGS_ROUTE_PREFIX,
-        surface: "log view (read-only GET)",
-      });
-    } catch (err) {
-      log.warn("Rolebox logs route registration failed — degrading", {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  } else {
-    log.debug(
-      "No host web server service on ctx — skipping /rolebox route registration",
-    );
-  }
+  // route (role-switch + monitor + copilot draft) and the separate
+  // `/rolebox/logs` prefix route; a registration failure logs a warning and
+  // degrades (the plugin keeps running without that surface).
+  const webRegistration = registerDshWebSurfaces({
+    ctx,
+    webServer,
+    config,
+    dirs,
+    log,
+    resolvedRoles,
+    roleFunctionsMap,
+    registrar,
+    registerRoleSnapshotTools,
+    refreshSkillCatalog,
+    roleSwitcher,
+    actingRole,
+    sessionAdapter,
+    projectCopilotFragment,
+    globalCopilotFragment,
+    loopCoordinator,
+    changes: roleboxChanges,
+    disposers: routeDisposers,
+  });
+  webRouteRegistered = webRegistration.webRouteRegistered;
+  monitorRouteRegistered = webRegistration.monitorRouteRegistered;
+  logsRouteRegistered = webRegistration.logsRouteRegistered;
 
   // Global definitions route through the caller's session workspace. Worker
   // tool filters and the execution guard apply before the bound host tools.
@@ -1853,7 +1092,7 @@ export async function apply(
       getEffectiveAgent: effectiveRoleForSession,
       isWorkerSession: isGraphWorkerSession,
       outcomeGraphTools: graphTools,
-      teamTools,
+      teamTools: teamWiring.tools,
       directory: process.cwd(),
       extraTools: { ...createDshSessionTools(sessionAdapter), ...lsp.tools },
       capabilities: dshCapabilities(),
@@ -1889,57 +1128,14 @@ export async function apply(
     },
   ];
   let registeredTools = 0;
-  for (const [key, def] of Object.entries(compiled)) {
-    // The role-snapshot tools are registered as their own disposition-managed
-    // generation below — never here, or the host's duplicate-name rejection
-    // would throw on boot.
-    if (key in ROLE_SNAPSHOT_TOOL_KEYS) continue;
-    // Order: the computer-use gate FIRST, then the namespace filter (CANONICAL
-    // names), then the collision probe — the same order as the role-snapshot
-    // path above, and for the same reason: `enabledNamespaces: ["*"]` must not
-    // be able to enable the computer_ namespace.
-    if (!isComputerUseRegistrationAllowed(key, computerUseEnabled)) {
-      filteredTools.add(key);
-      continue;
-    }
-    // Order: the browse gate sits beside the computer gate and BEFORE the
-    // namespace filter — `enabledNamespaces: ["*"]` must never be able to
-    // enable the browse_ namespace either. A name the gate refused is reported
-    // exactly like a namespace-filter drop.
-    if (!isBrowseUseRegistrationAllowed(key, browseUseEnabled)) {
-      filteredTools.add(key);
-      continue;
-    }
-    if (!isNamespaceEnabled(key, config.enabledNamespaces)) {
-      filteredTools.add(key);
-      continue;
-    }
-    // compileAll() is typed `Record<string, unknown>` (the IToolFactory port
-    // contract); the compiled objects are structurally DshToolDefinition.
-    const plan = resolveToolForRegistration(
-      key,
-      def as DshToolDefinition,
-      probeToolName,
-      log,
-    );
-    // Same skip rule as the role-snapshot path: a name the host owns under
-    // both the canonical and the prefixed form is left unregistered, and the
-    // skip is NOT a namespace-filter drop.
-    if (plan.action === "skip") continue;
-    const dispose = ctx.tools.register(plan.definition);
-    canonicalToolNames.set(plan.definition.name, key);
-    publishedToolNames.set(key, plan.definition.name);
-    toolDisposers.push(dispose);
-    registeredTools++;
-  }
+  registeredTools += toolRegistration.registerBootTools(compiled);
   // Initial generation: the same snapshot tools, registered through the reload
   // seam so a later re-registration replaces them cleanly.
   registeredTools += registerRoleSnapshotTools(resolvedRoles);
 
-  // 5. Host hooks are deliberately NOT installed on DSH. Constructing an
-  // empty DshHookProvider wired no callbacks and left inert listeners on the
-  // host bus; until the shared HookService/hook pipeline is composed on this
-  // entry, rolebox hook declarations do not run here.
+  // 5. Host hooks are deliberately NOT installed on DSH. Until the shared
+  // HookService/hook pipeline is composed on this entry, rolebox hook
+  // declarations do not run here and no hook-provider listeners are mounted.
 
   // 5a. Loop-state recovery (mirrors the opencode/pi entry): reconcile
   // persisted loops against the dsh dispatch registry and re-subscribe
@@ -1975,7 +1171,7 @@ export async function apply(
     registeredAgents,
     computerUse: computerUseEnabled,
     browseUse: browseUseEnabled,
-    filteredTools: [...filteredTools].sort(),
+    filteredTools: [...toolRegistration.filteredTools].sort(),
   });
   if (discovered === 0) {
     log.info("No roles found in rolebox directory");
@@ -2009,17 +1205,13 @@ export async function apply(
 
   // Fiber disposer (cordis convention) + stats for callers/tests.
   const disposer = (() => {
-    if (teamStopping) return teamShutdown;
-    teamStopping = true;
+    if (teamWiring.isStopping()) return teamShutdown;
+    teamWiring.markStopping();
     for (const stop of lspSubscriptions) stop?.();
-    for (const stop of teamSubscriptions) stop();
-    teamSubscriptions.length = 0;
-    teamShutdown = Promise.allSettled([lsp.dispose(), disposeTerminalSessions(), ...[...teamRuntimes.values()].map(async entry => {
-      try { await entry.runtime.dispose(); }
-      finally { await entry.session.dispose(); }
-    })]).then(async results => {
-      teamRuntimes.clear();
-      if (teamWired) await activeRole.flush();
+    teamWiring.stopSubscriptions();
+    teamShutdown = Promise.allSettled([lsp.dispose(), disposeTerminalSessions(), ...teamWiring.disposeRuntimes()]).then(async results => {
+      teamWiring.clearRuntimes();
+      if (teamWiring.wired) await activeRole.flush();
       const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
       if (errors.length) throw new AggregateError(errors, "DSH plugin shutdown did not complete");
     });
@@ -2108,17 +1300,10 @@ export async function apply(
         });
       }
     }
+    toolRegistration.disposeBootTools();
     // The retained role-snapshot generation (the reload seam spawns a new
     // one per call, so release whichever generation is current).
-    for (const dispose of roleSnapshotDisposers) {
-      try {
-        dispose();
-      } catch (err) {
-        log.debug("role-snapshot tool disposer failed", {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
+    toolRegistration.disposeRoleSnapshotTools();
     // Best-effort agent-catalog cleanup (dsh providers are removed via the
     // registrar's unregister → disposer chain).
     registrar
@@ -2142,7 +1327,7 @@ export async function apply(
     loopWired: true,
     webRouteRegistered,
     graphNotifyWired,
-    teamWired,
+    teamWired: teamWiring.wired,
     monitorRouteRegistered,
     logsRouteRegistered,
   };
@@ -2151,8 +1336,7 @@ export async function apply(
   disposer.getActiveRole = roleSwitcher.getActive.bind(roleSwitcher);
   disposer.getLoopPhases = () => [...loopCoordinator.getAllLoopStates().values()].map(loop => loop.phase);
   disposer.whenDisposed = () => teamShutdown;
-  teamReady = true;
-  for (const { runtime } of teamRuntimes.values()) runtime.start();
+  teamWiring.markReady();
   ctx.plugin?.(workbenchPresetPlugin);
   return disposer;
 }

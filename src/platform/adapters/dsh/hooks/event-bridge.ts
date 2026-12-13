@@ -15,9 +15,9 @@
  *     `skills/change` (unfiltered catalog-invalidation notification)
  *
  * `tools/pre-execute` / `tools/post-execute` are deliberately NOT bridged
- * here — those are the tool lifecycle extension points owned by
- * DshHookProvider (hook-provider.ts), which maps rolebox `tool-before` /
- * `tool-after` onto them.
+ * here. Rolebox's DSH entry does not install a hook provider or compose the
+ * shared HookService/hook pipeline, so rolebox `tool-before` / `tool-after` /
+ * `chat-message` hook declarations do not run on DSH.
  *
  * `session/event` carries per-event `SessionEvent` payloads whose own `type`
  * field (e.g. `user/message`, `turn/end`, `todo/write`) refines the canonical
@@ -392,9 +392,12 @@ export class DshEventBridge implements IEventBridge {
   ): void {
     const disposer = ctx.on(dshEvent, (...args) => {
       const raw = describe(...args);
+      // The subscribed event's own type wins over any `type` key inside the
+      // payload properties; plain-form normalize treats `type` as the
+      // discriminator, never as a property.
       const canonical = this.normalize({
-        type: raw.type ?? dshEvent,
         ...raw.properties,
+        type: raw.type ?? dshEvent,
       });
       // Dispatch is async (handlers may be async); never throw into cordis.
       this.emit(canonical).catch((err) => {

@@ -441,6 +441,37 @@ describe.each(["presentation switch", "scoped executor"])("dsh worker capability
     finally { f.boundary.dispose(); }
   });
 
+  it("reports a missing worker catalog through the capability tool instead of a TypeError", async () => {
+    const f = fixture({ toolPresentation: { mode: "discover" } });
+    f.registry.schemas = () => undefined as never;
+    try {
+      await f.start();
+      const result = await f.call("graph_worker_tools", { action: "list" });
+      expect(JSON.stringify(result)).toContain("Worker tool catalog is unavailable");
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("rejects a non-array additionalContexts result with a clear error", async () => {
+    const f = fixture({ inheritedTools: ["mcp_docs_lookup"], toolPresentation: { mode: "discover" } });
+    f.registry.schemas = () => [{ name: "mcp_docs_lookup", description: "lookup", parameters: {} }];
+    try {
+      await f.start();
+      f.registry.execute = async () => ({ additionalContexts: "not-an-array" });
+      const result = await f.call("graph_worker_tools", { action: "call", name: "mcp_docs_lookup", arguments: {} });
+      expect(JSON.stringify(result)).toContain("additionalContexts must be an array");
+    } finally { f.boundary.dispose(); }
+  });
+
+  it("serializes an unserializable worker result into a string output fallback", async () => {
+    const f = fixture({ inheritedTools: ["custom_search"], toolPresentation: { mode: "discover" } });
+    f.registry.schemas = () => [{ name: "custom_search", description: 1n as never, parameters: {} }];
+    try {
+      await f.start();
+      const result = await f.call("graph_worker_tools", { action: "list" });
+      expect(result).toMatchObject({ output: "[unserializable result]" });
+    } finally { f.boundary.dispose(); }
+  });
+
   it("forwards cancellation to the ordinary registry execution", async () => {
     const f = fixture({ declaredTools: ["mcp_docs_*"], toolPresentation: { mode: "discover" } });
     try {

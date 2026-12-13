@@ -27,7 +27,7 @@
  */
 
 /** Event type of a model-visible user-role message. */
-export const USER_MESSAGE_EVENT = "user/message";
+const USER_MESSAGE_EVENT = "user/message";
 
 /** One structural session event (a fake log omits `seq`). */
 export interface DshSessionPromptEvent {
@@ -98,7 +98,7 @@ export function latestPayloadPrompt(
 }
 
 /** True when a message's `source.kind` is `user`. */
-export function isUserAuthored(message: unknown): boolean {
+function isUserAuthored(message: unknown): boolean {
   if (typeof message !== "object" || message === null) return false;
   const source = "source" in message ? message.source : undefined;
   if (typeof source !== "object" || source === null) return false;
@@ -106,7 +106,7 @@ export function isUserAuthored(message: unknown): boolean {
 }
 
 /** Join a message's text content blocks. */
-export function messageText(message: unknown): string {
+function messageText(message: unknown): string {
   if (typeof message !== "object" || message === null) return "";
   const content = "content" in message ? message.content : undefined;
   if (!Array.isArray(content)) return "";

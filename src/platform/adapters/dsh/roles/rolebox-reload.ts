@@ -104,7 +104,7 @@ export interface DshRoleboxReloaderOptions {
    */
   registrar: IAgentRegistrar;
   /**
-   * Role-snapshot tool refresh seam (subtask 3): disposes the previously
+   * Role-snapshot tool refresh seam: disposes the previously
    * registered generation of `asset_search` / `asset_inspect` /
    * `asset_validate` / `reference_search` / `load_reference` / `load_role_skill`
    * and registers a fresh one built
@@ -121,7 +121,7 @@ export interface DshRoleboxReloaderOptions {
   refreshSkills: () => void;
   /**
    * Optional project-level default role, re-promoted after each reload
-   * (mirrors `dsh-plugin.ts:948-951`).
+   * (mirrors `src/entries/dsh.ts`).
    */
   defaultRole?: string;
 }
@@ -215,6 +215,7 @@ export class DshRoleboxReloader {
     const previousModelResolver = snapshotModelResolver();
     let agentsSyncAttempted = false;
     let swapAttempted = false;
+    let snapshotToolsRefreshAttempted = false;
 
     try {
       // 1. Re-initialize the model resolver so edits to the platform config take
@@ -271,7 +272,7 @@ export class DshRoleboxReloader {
       invalidateAssetIndex();
 
       // 7. Re-apply the project default role, mirroring the boot promotion
-      //    (dsh-plugin.ts:948-951) on the freshly resolved set.
+      //    (`src/entries/dsh.ts`) on the freshly resolved set.
       if (this.defaultRole) {
         applyProjectConfig(this.resolvedRoles, { defaultRole: this.defaultRole });
       }
@@ -279,6 +280,7 @@ export class DshRoleboxReloader {
       // 8. dsh substitute for restartService("dispatch-service") (:367-372):
       //    dispose + re-register the role-snapshot tool generation, then
       //    refresh the skill catalog. There is no dispatch service on dsh.
+      snapshotToolsRefreshAttempted = true;
       this.refreshRoleSnapshotTools(this.resolvedRoles);
       this.refreshSkills();
 
@@ -294,17 +296,19 @@ export class DshRoleboxReloader {
       if (swapAttempted) {
         this.restore(previousRoles, previousFunctions, previousOpenRegistry);
       }
-      // The role-snapshot generation might already have been rebuilt from the
-      // NEW roles — its asset closure is captured at build time, so it must be
-      // rebuilt again from the restored array to stay consistent. Best effort:
-      // if the seam failed once, a second failure is logged, never rethrown
-      // over the original error.
-      try {
-        this.refreshRoleSnapshotTools(this.resolvedRoles);
-      } catch (rebuildErr) {
-        log.warn("role-snapshot rollback failed", {
-          error: rebuildErr instanceof Error ? rebuildErr.message : String(rebuildErr),
-        });
+      // Only when this attempt reached the tool refresh does the role-snapshot
+      // generation need rebuilding from the restored array (its asset closure
+      // is captured at build time). A failure before step 8 leaves the previous
+      // generation untouched. Best effort: if the seam failed once, a second
+      // failure is logged, never rethrown over the original error.
+      if (snapshotToolsRefreshAttempted) {
+        try {
+          this.refreshRoleSnapshotTools(this.resolvedRoles);
+        } catch (rebuildErr) {
+          log.warn("role-snapshot rollback failed", {
+            error: rebuildErr instanceof Error ? rebuildErr.message : String(rebuildErr),
+          });
+        }
       }
       if (agentsSyncAttempted) {
         try {

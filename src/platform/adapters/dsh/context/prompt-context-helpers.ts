@@ -10,12 +10,27 @@
 import type { DshContextAgent, DshContextOptions } from "./session-context.ts";
 import type { DshSystemPromptContext } from "./system-prompt.ts";
 
-/** Resolve the session id from a dsh prompt context. */
+/**
+ * Resolve the session id from a dsh prompt context, skipping empty strings.
+ *
+ * Every prompt contribution (role/context/focus/memory/recall) uses this one
+ * rule: the explicit dsh `sessionID`, then the explicit rolebox `sessionId`,
+ * then `agent.id` (the real harness context carries `{ agent, scope }` with
+ * the agent as session). An empty string never shadows a later spelling.
+ */
 export function promptSessionId(ctx: DshSystemPromptContext): string | undefined {
   if (typeof ctx.sessionID === "string" && ctx.sessionID) return ctx.sessionID;
   if (typeof ctx.sessionId === "string" && ctx.sessionId) return ctx.sessionId;
   if (typeof ctx.agent?.id === "string" && ctx.agent.id) return ctx.agent.id;
   return undefined;
+}
+
+/**
+ * Compatibility alias for {@link promptSessionId}; kept for existing importers
+ * now that the system-prompt adapter shares the same resolution rule.
+ */
+export function explicitPromptSessionId(ctx: DshSystemPromptContext): string | undefined {
+  return promptSessionId(ctx);
 }
 
 /**
@@ -26,6 +41,19 @@ export function promptAgent(ctx: DshSystemPromptContext, sessionId: string): Dsh
   const candidate = ctx.agent ?? ctx.scope;
   if (typeof candidate === "object" && candidate !== null) return candidate as DshContextAgent;
   return { id: sessionId };
+}
+
+/** Session id plus resolved agent for a prompt context, or undefined without one. */
+export interface DshPromptScope {
+  readonly sessionId: string;
+  readonly agent: DshContextAgent;
+}
+
+/** Resolve the session id and agent together using the tolerant prompt rules. */
+export function promptScope(ctx: DshSystemPromptContext): DshPromptScope | undefined {
+  const sessionId = promptSessionId(ctx);
+  if (!sessionId) return undefined;
+  return { sessionId, agent: promptAgent(ctx, sessionId) };
 }
 
 /** Resolve the host's session object, tolerating a resolver that throws. */

@@ -48,4 +48,29 @@ describe("DSH role tool rules", () => {
     guard?.();
     expect(dispose).toHaveBeenCalledOnce();
   });
+
+  it("refuses the call (fail closed) when role-policy resolution throws", () => {
+    const cases: Array<{ contextOf?: () => never | { role?: undefined }; canonicalToolNameOf?: () => never }> = [
+      { contextOf: () => { throw new Error("role lookup failed"); } },
+      { contextOf: () => ({ role: undefined }), canonicalToolNameOf: () => { throw new Error("alias lookup failed"); } },
+    ];
+    for (const override of cases) {
+      let evaluate!: (execution: DshToolGuardExecution) => string | undefined;
+      const dispose = vi.fn();
+      const guard = installDshRoleToolGuard({
+        tools: { guard(callback) { evaluate = callback; return dispose; } },
+        contextOf: override.contextOf ?? (() => ({ role: undefined })),
+        canonicalToolNameOf: override.canonicalToolNameOf,
+      });
+      try {
+        expect(() => evaluate({ name: "bash", agent: { session: { id: "director" } } })).not.toThrow();
+        const reason = evaluate({ name: "bash", agent: { session: { id: "director" } } });
+        expect(reason).toContain('"bash"');
+        expect(reason).toContain("fail closed");
+      } finally {
+        guard?.();
+        expect(dispose).toHaveBeenCalledOnce();
+      }
+    }
+  });
 });

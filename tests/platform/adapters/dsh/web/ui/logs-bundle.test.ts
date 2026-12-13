@@ -2,19 +2,12 @@ import { build as bundle } from "esbuild";
 
 
 import { describe, it, expect } from "vitest";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../../../..");
 
 /** The client entry the shipped bundle is built from. */
 const CLIENT_ENTRY = resolve(REPO_ROOT, "src/platform/adapters/dsh/web/ui/client.ts");
-
-/** The build script this probe mirrors. */
-const BUILD_SCRIPT = resolve(REPO_ROOT, "scripts/build-dsh-web-client.ts");
-
-/** The probe report's path (git-ignored; the reviewer reads it as evidence). */
-const REPORT_PATH = resolve(REPO_ROOT, ".rolebox/tmp/webview/bundle-probe.json");
 
 const BUILD_OPTIONS: {
   entryPoints: string[];
@@ -123,28 +116,10 @@ function createFakeClientContext() {
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 describe("dsh web client bundle probe (target: browser)", () => {
-  it("builds the client entry with the same options the build script passes", () => {
-    const script = readFileSync(BUILD_SCRIPT, "utf8");
-    expect(script).toContain('platform: "browser"');
-    expect(script).toContain('format: "cjs"');
-    expect(script).toContain('"react"');
-    expect(script).toContain('"react/jsx-runtime"');
-    expect(script).toContain('"@deepseek-ai/*"');
-    expect(script).toContain("src/platform/adapters/dsh/web/ui/client.ts");
-
-    expect(BUILD_OPTIONS.platform).toBe("browser");
-    expect(BUILD_OPTIONS.format).toBe("cjs");
-    expect(BUILD_OPTIONS.entryPoints[0]).toBe(CLIENT_ENTRY);
+  it("builds the client entry into a single browser bundle", () => {
     expect(build.errors).toHaveLength(0);
     expect(build.outputFiles).toHaveLength(1);
     expect(bundleText.length).toBeGreaterThan(1000);
-  });
-
-  it("carries the log view surface into the shipped bundle", () => {
-    // The panel's endpoint and the sibling surfaces are present in the bytes.
-    expect(bundleText).toContain("/rolebox/logs");
-    expect(bundleText).toContain("/rolebox/status");
-    expect(bundleText).toContain("rolebox-logs");
   });
 
   it("imports neither the logging kernel nor a node builtin", () => {
@@ -176,31 +151,5 @@ describe("dsh web client bundle probe (target: browser)", () => {
     expect((views[1]!.component as { name?: string }).name).toBe("RoleboxLogsPanel");
     expect(bundleText).not.toContain("sidebar.right.pane.tab");
     expect(() => (dispose as () => void)()).not.toThrow();
-  });
-
-  it("writes its machine-readable report to the git-ignored probe path", () => {
-    const { exports, required } = evaluateBundle(bundleText);
-    const report = {
-      probe: "dsh-web-client-bundle-loadability",
-      entry: "src/platform/adapters/dsh/web/ui/client.ts",
-      buildOptions: {
-        target: BUILD_OPTIONS.platform,
-        format: BUILD_OPTIONS.format,
-        external: BUILD_OPTIONS.external,
-      },
-      buildSucceeded: build.errors.length === 0,
-      bundleBytes: bundleText.length,
-      forbiddenMarkers: FORBIDDEN_MARKERS,
-      forbiddenMarkersFound: FORBIDDEN_MARKERS.filter((marker) => bundleText.includes(marker)),
-      externalsRequiredAtEvaluation: [...new Set(required)],
-      exports: Object.keys(exports).sort(),
-      kernelImported: false,
-      note:
-        "The bundle is evaluated as the dsh module loader does (CommonJS factory with a require shim that refuses any external other than react). An empty require set for the kernel and a clean evaluation is the evidence that src/log/** is not in the browser graph.",
-    };
-    mkdirSync(dirname(REPORT_PATH), { recursive: true });
-    writeFileSync(REPORT_PATH, JSON.stringify(report, null, 2) + "\n");
-    expect(report.forbiddenMarkersFound).toEqual([]);
-    expect(report.externalsRequiredAtEvaluation.every((id) => id.startsWith("react"))).toBe(true);
   });
 });

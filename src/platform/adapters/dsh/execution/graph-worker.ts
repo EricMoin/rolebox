@@ -8,6 +8,7 @@ import type { DshWorkerExecutorFactory } from "./worker-executor.ts";
 import { readDshSessionEvents } from "../session/session-events.ts";
 import { installDshOutcomeSubmissionRepair } from "./outcome-submission-repair.ts";
 import { setBoundedMap } from "../../../collections.ts";
+import { createSubLogger, formatError } from "../../../../logger.ts";
 import {
   DSH_GRAPH_WORKER_GRANT,
   DSH_GRAPH_WORKER_TOOLS,
@@ -16,7 +17,6 @@ import {
   createWorkerGrantPredicates,
   dshWorkerTaskToolAllowed,
   message,
-  nativeResultContent,
   nativeResultFailed,
   workerGuardRefusal,
   workerGuidance,
@@ -51,12 +51,41 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   createExecutor?: DshWorkerExecutorFactory,
   rolePromptOf?: (agent: DshWorkerAgent, startup: DshWorkerStartupTools) => string,
   publishedToolNames?: ReadonlyMap<string, string>) {
+  const log = createSubLogger("dsh-graph-worker");
   const labels = new Map<string, DshWorkerStartupTools>();
   const prepared = new WeakMap<DshWorkerAgent, DshWorkerState>();
   const workerSessions = new Set<string>();
   const starting = new AsyncLocalStorage<{ active: boolean; tools: DshWorkerStartupTools }>();
   const calls = new AsyncLocalStorage<DshWorkerCall>();
+  /** Boundary-lifetime disposers (guard, subscriptions, repair). */
   const disposers: (() => void)[] = [];
+  /** Per-agent disposers released when the agent is disposed or the boundary closes. */
+  const agentResources = new Map<DshWorkerAgent, { sessionId?: string; disposers: (() => void)[] }>();
+  const releaseDisposers = (items: readonly (() => void)[]): void => {
+    for (const dispose of [...items].reverse()) {
+      try {
+        dispose();
+      } catch (error) {
+        log.debug("dsh graph worker disposer failed", { error: formatError(error) });
+      }
+    }
+  };
+  const releaseAgent = (agent: DshWorkerAgent): void => {
+    const owned = agentResources.get(agent);
+    if (!owned) return;
+    agentResources.delete(agent);
+    prepared.delete(agent);
+    if (owned.sessionId) workerSessions.delete(owned.sessionId);
+    releaseDisposers(owned.disposers.splice(0));
+  };
+  const adoptOwned = (agent: DshWorkerAgent, owned: readonly (() => void)[]): void => {
+    const existing = agentResources.get(agent);
+    if (existing) {
+      existing.disposers.push(...owned);
+      return;
+    }
+    agentResources.set(agent, { sessionId: agent.session?.id ?? agent.id, disposers: [...owned] });
+  };
   const descriptorStartup = (agent?: DshWorkerAgent): DshWorkerStartupTools | undefined => {
     const descriptor = readDshSessionEvents(agent?.session).findLast(event => event.type === "subagent/descriptor");
     const data = descriptor?.data;
@@ -132,6 +161,7 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
     checkAvailability,
     visibleToWorker,
     calls,
+    adoptOwned,
     nextSubcall: () => ++subcall,
   };
   const prepare = (agent?: DshWorkerAgent, admitted = false, startup: DshWorkerStartupTools = {}) =>
@@ -169,6 +199,18 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
   if (stop) disposers.push(stop);
   const repair = installDshOutcomeSubmissionRepair(subscribe, isWorker);
   if (repair) disposers.push(repair);
+  const disposed = subscribe("agent/disposed", (...args) => {
+    const payload = args[0];
+    const agent = payload !== null && typeof payload === "object" && "agent" in payload
+      ? (payload as { agent?: DshWorkerAgent }).agent : undefined;
+    if (!agent) return;
+    try {
+      releaseAgent(agent);
+    } catch (error) {
+      log.debug("dsh graph worker agent release failed", { error: formatError(error) });
+    }
+  });
+  if (disposed) disposers.push(disposed);
   return {
     isWorker,
     toolGrantOf: grantOf,
@@ -191,7 +233,8 @@ export function installDshGraphWorkerBoundary(host: DshGraphWorkerGrantHost, too
     },
     prepare,
     dispose() {
-      for (const dispose of disposers.splice(0).reverse()) dispose();
+      for (const agent of [...agentResources.keys()]) releaseAgent(agent);
+      releaseDisposers(disposers.splice(0));
       labels.clear(); workerSessions.clear(); starting.disable(); calls.disable();
     },
   };

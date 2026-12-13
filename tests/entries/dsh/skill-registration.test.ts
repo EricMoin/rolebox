@@ -313,7 +313,8 @@ describe("dsh plugin skill registration (a)-(c)", () => {
     expect(definition!.content).toBe(DIRECTOR_SKILL_BODY);
     expect(definition!.path).toBe(skillPath);
 
-    disposer();
+    await disposer();
+    await disposer.whenDisposed();
   });
 });
 
@@ -338,7 +339,8 @@ describe("dsh plugin skill registration (d) graceful degradation", () => {
     expect(disposer.stats.resolved).toBeGreaterThanOrEqual(1);
     expect(disposer.stats.registeredTools).toBeGreaterThanOrEqual(1);
 
-    disposer();
+    await disposer();
+    await disposer.whenDisposed();
   });
 });
 
@@ -355,7 +357,8 @@ describe("dsh plugin skill registration (e) teardown", () => {
     expect(skillRegistrations).toHaveLength(1);
     expect(skillRegistrations[0].disposeCalls).toBe(0);
 
-    disposer();
+    await disposer();
+    await disposer.whenDisposed();
 
     expect(skillRegistrations[0].disposeCalls).toBe(1);
   });

@@ -44,7 +44,7 @@ import type {
 import { DshAgentRegistrar } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import { createActiveRoleRef } from "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts";
 import { MemoryStore } from "../../../../../src/memory/store.ts";
-import type { MemoryEntry } from "../../../../../src/memory/types.ts";
+import type { MemoryCategory, MemoryEntry, MemoryRelevance } from "../../../../../src/memory/types.ts";
 import type { ResolvedRole } from "../../../../../src/types.ts";
 
 const SESSION = "abcdefgh-session";
@@ -165,8 +165,8 @@ describe("DSH session focus", () => {
     sessionId?: string;
     title?: string;
     tags?: string[];
-    category?: string;
-    relevance?: string;
+    category?: MemoryCategory;
+    relevance?: MemoryRelevance;
   } = {}): string {
     const scope = overrides.scope ?? "workspace_role";
     const store = MemoryStore.open(root);
@@ -404,7 +404,6 @@ describe("DSH session focus", () => {
       throw new Error("store unavailable");
     });
     try {
-      expect(() => f.render()).not.toThrow();
       expect(f.render()).toBe("");
     } finally {
       open.mockRestore();
@@ -477,6 +476,61 @@ describe("DSH session focus", () => {
     expect(entryCount()).toBe(1);
   });
 
+  it("finds the current session's focus entry beyond the initial search page", () => {
+    const f = fixture();
+    f.active.set(SESSION, "role-a");
+    f.setSession(session(SESSION, root));
+    const store = MemoryStore.open(root);
+    try {
+      for (let i = 0; i < 60; i++) {
+        const decoySession = `decoy-${i}`;
+        store.write({
+          scope: "workspace_role",
+          role_id: "role-a",
+          category: "note",
+          title: `Session focus — ${decoySession}`,
+          content: "Session focus session focus session focus session focus",
+          tags: ["session-focus"],
+          relevance: "high",
+          session_id: decoySession,
+          source_sessions: [decoySession],
+        });
+      }
+      store.write({
+        scope: "workspace_role",
+        role_id: "role-a",
+        category: "note",
+        title: "Session focus — target",
+        content: "Goal: current session survives paging.",
+        tags: ["session-focus"],
+        relevance: "high",
+        session_id: SESSION,
+        source_sessions: [SESSION],
+      });
+    } finally {
+      store.close();
+    }
+
+    const rendered = f.render();
+    expect(rendered).toContain("Goal: current session survives paging.");
+    expect(rendered).not.toContain("write the single session-focus memory entry");
+  });
+
+  it("renders '' instead of a duplicate-create recipe when focus search fails", () => {
+    const f = fixture();
+    f.active.set(SESSION, "role-a");
+    f.setSession(session(SESSION, root));
+    seedFocus({ content: "Existing focus content." });
+    const search = vi.spyOn(MemoryStore.prototype, "search").mockImplementation(() => {
+      throw new Error("fts unavailable");
+    });
+    try {
+      expect(f.render()).toBe("");
+    } finally {
+      search.mockRestore();
+    }
+  });
+
   it("registers rolebox:focus through the prompt adapter", () => {
     const f = fixture();
     f.active.set(SESSION, "role-a");
@@ -490,7 +544,6 @@ describe("DSH session focus", () => {
       }),
       activeRole: f.active,
       roleFunctionsMap: new Map(),
-      directory: root,
       focusContext: context => f.focus.render(context),
     });
     adapter.register({

@@ -2,184 +2,28 @@ import { beforeEach as resetBeforeEach } from "vitest";
 
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-
-// ── Stateful react double + tree harness ───────────────────────────────────
-
-interface VNode {
-  type: unknown;
-  props: Record<string, unknown>;
-}
-
-/** Per-mount hook slots (the mini-React "fiber"). */
-interface RenderState {
-  states: unknown[];
-  effects: Array<{ deps: readonly unknown[] | undefined; cleanup: (() => void) | undefined }>;
-  pending: Array<{
-    slot: number;
-    effect: () => void | (() => void);
-    deps: readonly unknown[] | undefined;
-  }>;
-}
-
-let renderState: RenderState | null = null;
-let currentComponent: ((props: unknown) => unknown) | null = null;
-let currentProps: unknown = null;
-let hookIndex = 0;
-let rendering = false;
-let dirty = false;
-let tree: VNode | null = null;
-
-/** `useState` — one state slot per hook call, synchronous re-render on change. */
-function useState<S>(initial: S | (() => S)): [S, (value: S | ((previous: S) => S)) => void] {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) {
-    rs.states.push(typeof initial === "function" ? (initial as () => S)() : initial);
-  }
-  return [
-    rs.states[slot] as S,
-    (value) => {
-      const next =
-        typeof value === "function"
-          ? (value as (previous: S) => S)(rs.states[slot] as S)
-          : value;
-      if (Object.is(next, rs.states[slot])) return;
-      rs.states[slot] = next;
-      if (rendering) {
-        dirty = true;
-        return;
-      }
-      renderNow();
-    },
-  ];
-}
-
-/** `useEffect` — runs after the commit; re-runs on dependency change (with cleanup). */
-function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  const prev = rs.effects[slot];
-  const prevDeps = prev?.deps;
-  const changed =
-    prev === undefined ||
-    deps === undefined ||
-    prevDeps === undefined ||
-    deps.length !== prevDeps.length ||
-    deps.some((dep, index) => !Object.is(dep, prevDeps[index]));
-  if (changed) rs.pending.push({ slot, effect, deps });
-}
-
-function renderNow(): void {
-  if (currentComponent === null || renderState === null) return;
-  rendering = true;
-  hookIndex = 0;
-  try {
-    tree = currentComponent(currentProps) as VNode;
-  } finally {
-    rendering = false;
-  }
-  const due = renderState.pending.splice(0);
-  for (const { slot, effect, deps } of due) {
-    const prev = renderState.effects[slot];
-    if (prev?.cleanup) prev.cleanup();
-    renderState.effects[slot] = { deps, cleanup: undefined };
-    const cleanup = effect();
-    renderState.effects[slot] = {
-      deps,
-      cleanup: typeof cleanup === "function" ? cleanup : undefined,
-    };
-  }
-  if (dirty) {
-    dirty = false;
-    renderNow();
-  }
-}
-
-/** Mount the component (fresh hook slots) and run its mount effects. */
-function mount(component: (props: unknown) => unknown, props: unknown): void {
-  currentComponent = component;
-  currentProps = props;
-  renderState = { states: [], effects: [], pending: [] };
-  dirty = false;
-  renderNow();
-}
-
-// ── Tree query helpers ─────────────────────────────────────────────────────
-
-function childNodes(node: VNode): Array<VNode | string | number> {
-  const children = node.props.children;
-  if (children === undefined || children === null || typeof children === "boolean") return [];
-  if (Array.isArray(children)) {
-    return children
-      .flat(Infinity)
-      .filter(
-        (entry) => entry !== null && entry !== undefined && typeof entry !== "boolean",
-      ) as Array<VNode | string | number>;
-  }
-  return [children as VNode | string | number];
-}
-
-function walk(node: unknown, visit: (vnode: VNode) => void): void {
-  if (node === null || node === undefined || typeof node === "boolean") return;
-  if (typeof node === "string" || typeof node === "number") return;
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return;
-  visit(vnode);
-  for (const child of childNodes(vnode)) walk(child, visit);
-}
-
-function allNodes(): VNode[] {
-  const out: VNode[] = [];
-  walk(tree, (node) => out.push(node));
-  return out;
-}
-
-function byClass(cls: string): VNode[] {
-  return allNodes().filter((node) => {
-    const className = node.props.className;
-    return typeof className === "string" && className.split(" ").includes(cls);
-  });
-}
-
-/** Class query scoped to one subtree. */
-function within(scope: VNode, cls: string): VNode[] {
-  const out: VNode[] = [];
-  walk(scope, (node) => {
-    const className = node.props.className;
-    if (typeof className === "string" && className.split(" ").includes(cls)) out.push(node);
-  });
-  return out;
-}
-
-function textOf(node: unknown): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  const vnode = node as VNode;
-  if (typeof vnode !== "object" || vnode.type === undefined || vnode.props === undefined) return "";
-  return childNodes(vnode).map(textOf).join("");
-}
-
-function click(node: VNode): void {
-  const onClick = node.props.onClick;
-  if (typeof onClick === "function") (onClick as () => void)();
-}
+import {
+  allNodes,
+  byClass,
+  childNodes,
+  click,
+  installReactHarness,
+  mount,
+  rerender,
+  textOf,
+  withinClass as within,
+  type VNode,
+} from "../../../../../helpers/dsh-web-ui-harness.ts";
+import {
+  assertPanelCssContract,
+  assertSkeletonPulseCss,
+  expectCssExcludes,
+  reducedMotionSection,
+} from "../../../../../helpers/dsh-web-css-posture.ts";
 
 // ── Module mocks (must precede the panel import) ───────────────────────────
 
-const FRAGMENT = Symbol.for("react.fragment");
-const jsx = (type: unknown, props: Record<string, unknown>): VNode => ({ type, props });
-
-/** `useRef` — a per-slot mutable cell. */
-function useRef<T>(initial: T): { current: T } {
-  const rs = renderState!;
-  const slot = hookIndex++;
-  if (rs.states.length <= slot) rs.states.push({ current: initial });
-  return rs.states[slot] as { current: T };
-}
-
-vi.doMock("react", () => ({ useState, useEffect, useRef, createElement: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
-vi.doMock("react/jsx-dev-runtime", () => ({ jsx, jsxs: jsx, jsxDEV: jsx, Fragment: FRAGMENT }));
+installReactHarness();
 
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
@@ -383,15 +227,6 @@ async function releaseHeld(): Promise<void> {
 const T0 = 1_791_450_000_000;
 
 const SESSION = "session-8e7a9623-1f59-4f02-b929-5ef95615a6aa";
-
-/**
- * Re-render the mounted panel with new props, the way the framework does when
- * the seat hands the body a different session.
- */
-function rerender(props: Record<string, unknown>): void {
-  currentProps = props;
-  renderNow();
-}
 
 /**
  * Mount the panel with a fresh document. The fetch queue is the TEST's (set it
@@ -1199,41 +1034,28 @@ describe("RoleboxLogsPanel", () => {
 
     it("ships namespaced rules with only --dsw-* tokens", () => {
       const cssText = css.logsCss;
-      // Every class the component names exists in the sheet.
-      for (const cls of Object.values(css.logsClass)) {
-        expect(cssText).toContain("." + cls);
-      }
-      // Every bare var() reference is a dsw design token.
-      const allVars = [...cssText.matchAll(/var\((--[a-z0-9-]+)\)/g)].map((match) => match[1]!);
-      expect(allVars.filter((token) => !token.startsWith("--dsw-"))).toEqual([]);
-      // Every private token CONSUMPTION carries a comma and a fallback.
-      const bareRoleboxVars = [...cssText.matchAll(/var\((--rolebox-[a-z0-9-]+)\)/g)].map(
-        (match) => match[1]!,
-      );
-      expect(bareRoleboxVars).toEqual([]);
+      // Every class the component names exists; every bare var() is a dsw
+      // design token; private tokens are consumed only with a fallback.
+      assertPanelCssContract({
+        cssText,
+        classNames: Object.values(css.logsClass),
+        forbidBareRoleboxVars: true,
+      });
       // No decorative edge stripes: the level is a chip and a tint, never a bar.
-      expect(cssText).not.toContain("border-left");
-      expect(cssText).not.toContain("border-inline-start");
+      expectCssExcludes(cssText, ["border-left", "border-inline-start"]);
       // One motion curve: the host's.
       expect(cssText.match(/--rolebox-logs-ease[a-z-]*:/g)).toEqual(["--rolebox-logs-ease:"]);
 
       // The list's first-read skeleton uses the host fill + opacity pulse.
-      expect(cssText).toContain("background: var(--dsw-alias-bg-skeleton)");
-      expect(cssText).toContain(
-        "animation: rolebox-logs-skeleton-pulse 2s cubic-bezier(0.36, 0, 0.64, 1) infinite",
-      );
-      expect(cssText).toContain("@keyframes rolebox-logs-skeleton-pulse");
-      expect(cssText).toContain("opacity: 0.6");
-      const reduced = cssText.slice(cssText.indexOf("@media (prefers-reduced-motion: reduce)"));
+      assertSkeletonPulseCss({ cssText, animationName: "rolebox-logs-skeleton-pulse" });
+      const reduced = reducedMotionSection(cssText);
       expect(reduced).toContain(".rolebox-logs-skeleton-time");
       expect(reduced).toContain("animation: none");
       expect(reduced).not.toContain("display: none");
 
       // No stale hand-rolled loading implementation remains.
-      expect(cssText).not.toContain("rolebox-logs-spinner");
+      expectCssExcludes(cssText, ["rolebox-logs-spinner", "700ms", "animation-delay"]);
       expect(cssText).not.toMatch(/@keyframes rolebox-logs-spin\b/);
-      expect(cssText).not.toContain("700ms");
-      expect(cssText).not.toContain("animation-delay");
     });
 
     it("announces state changes only and keeps timestamps outside the live region", async () => {

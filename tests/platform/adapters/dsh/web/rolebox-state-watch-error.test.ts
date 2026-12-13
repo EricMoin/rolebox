@@ -1,6 +1,3 @@
-import { beforeEach as resetBeforeEach } from "vitest";
-
-
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -12,7 +9,7 @@ const realFs = await import("node:fs");
 /**
  * What `fs.watch` hands back, reduced to what this module touches: an
  * EventEmitter — so an `'error'` event with no listener is THROWN, exactly as on
- * the real class — with the `close()` the disposer must call.
+ * the real class — with the `close()` the disposer/error recovery must call.
  */
 class FakeWatcher extends EventEmitter {
   closeCalls = 0;
@@ -29,9 +26,6 @@ const watchedTargets: string[] = [];
 
 vi.doMock("node:fs", () => ({
   ...realFs,
-  // The real fs.watch registers its observer as the watcher's own `change`
-  // listener; mirroring that is what lets a case drive the module's debounce by
-  // hand after an `'error'` has been absorbed.
   watch: (target: string, _options: unknown, listener?: () => void) => {
     watchedTargets.push(target);
     const watcher = new FakeWatcher();
@@ -50,19 +44,14 @@ const { WATCH_DEBOUNCE_MS, watchRoleboxState } = await import(
 /** A fresh REAL workspace whose state root exists, as the watcher requires. */
 function tempWorkspace(): { dir: string; stateDir: string } {
   const dir = realFs.mkdtempSync(join(tmpdir(), "rolebox-watch-error-"));
-  const stateDir = join(dir, ".rolebox", "state");
-  realFs.mkdirSync(stateDir, { recursive: true });
-  return { dir, stateDir };
-}
-
-/** Resolve `true` once `check` holds, or `false` after `ms` — a bounded wait. */
-async function waitUntil(check: () => boolean, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    if (check()) return true;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  try {
+    const stateDir = join(dir, ".rolebox", "state");
+    realFs.mkdirSync(stateDir, { recursive: true });
+    return { dir, stateDir };
+  } catch (error) {
+    realFs.rmSync(dir, { recursive: true, force: true });
+    throw error;
   }
-  return check();
 }
 
 beforeEach(() => {
@@ -70,66 +59,112 @@ beforeEach(() => {
   watchedTargets.length = 0;
 });
 
-describe("watchRoleboxState — a watcher 'error' event is absorbed", () => {
-  it("does not throw when every watcher it armed emits 'error'", () => {
+describe("watchRoleboxState — a watcher 'error' event recovers the file edge", () => {
+  it("closes the dead watcher, re-arms the same target, and keeps signalling", async () => {
     const { dir, stateDir } = tempWorkspace();
-    realFs.mkdirSync(join(stateDir, "progress"), { recursive: true });
-    const dispose = watchRoleboxState(dir, () => {});
-    try {
-      // Both existing subdirectories were armed; the guard under test therefore
-      // covers every watcher the module holds, not just the first.
-      expect(watchedTargets).toEqual([stateDir, join(stateDir, "progress")]);
-      expect(createdWatchers).toHaveLength(2);
-
-      for (const watcher of createdWatchers) {
-        // THE DEFECT: with no `'error'` listener this call THROWS in the process
-        // that holds the watcher instead of failing quietly.
-        expect(() => watcher.emit("error", new Error("EPERM: watch failed"))).not.toThrow();
-      }
-    } finally {
-      dispose();
-      realFs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps delivering the debounced signal after an absorbed 'error'", async () => {
-    const { dir } = tempWorkspace();
     let signals = 0;
-    const dispose = watchRoleboxState(dir, () => {
-      signals += 1;
-    });
+    let dispose: (() => void) | undefined;
+    vi.useFakeTimers();
     try {
-      const watcher = createdWatchers.at(0);
-      if (watcher === undefined) throw new Error("watchRoleboxState armed no watcher");
-      watcher.emit("error", new Error("ENOSPC: watch budget exhausted"));
+      dispose = watchRoleboxState(dir, () => {
+        signals += 1;
+      });
+      expect(watchedTargets).toEqual([stateDir]);
+      expect(createdWatchers).toHaveLength(1);
+      const dead = createdWatchers[0]!;
 
-      // A raw event after the failure: the module's own schedule callback is
-      // still bound, so the console keeps its file-system edge instead of losing
-      // it to the error.
-      watcher.emit("change", "change", "engine-a.json");
-      expect(await waitUntil(() => signals > 0, WATCH_DEBOUNCE_MS + 1_500)).toBe(true);
-      expect(signals).toBe(1);
-    } finally {
-      dispose();
-      realFs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("still closes every watcher it armed, once, on disposal", () => {
-    const { dir, stateDir } = tempWorkspace();
-    realFs.mkdirSync(join(stateDir, "checkpoints"), { recursive: true });
-    const dispose = watchRoleboxState(dir, () => {});
-    try {
+      // An unlistened 'error' would throw out of the process; recovery must
+      // absorb it, close the dead handle and re-arm the target.
+      expect(() => dead.emit("error", new Error("EPERM: watch failed"))).not.toThrow();
+      expect(dead.closeCalls).toBe(1);
+      expect(watchedTargets).toEqual([stateDir, stateDir]);
       expect(createdWatchers).toHaveLength(2);
+
+      const replacement = createdWatchers[1]!;
+      replacement.emit("change", "change", "engine-a.json");
+      expect(signals).toBe(0);
+      await vi.advanceTimersByTimeAsync(WATCH_DEBOUNCE_MS - 1);
+      expect(signals).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signals).toBe(1);
+
       dispose();
       dispose(); // idempotent, as the disposer's contract states
-      for (const watcher of createdWatchers) {
+      expect(dead.closeCalls).toBe(1);
+      expect(replacement.closeCalls).toBe(1);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      dispose?.();
+      realFs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("absorbs errors from every initially armed watcher without throwing", () => {
+    const { dir, stateDir } = tempWorkspace();
+    let dispose: (() => void) | undefined;
+    try {
+      realFs.mkdirSync(join(stateDir, "progress"), { recursive: true });
+      dispose = watchRoleboxState(dir, () => {});
+      expect(watchedTargets).toEqual([stateDir, join(stateDir, "progress")]);
+      expect(createdWatchers).toHaveLength(2);
+      const initial = [...createdWatchers];
+
+      for (const watcher of initial) {
+        expect(() => watcher.emit("error", new Error("ENOSPC: watch budget exhausted"))).not.toThrow();
         expect(watcher.closeCalls).toBe(1);
       }
+      // Each error re-armed its target.
+      expect(createdWatchers).toHaveLength(4);
+      expect(watchedTargets).toEqual([
+        stateDir,
+        join(stateDir, "progress"),
+        stateDir,
+        join(stateDir, "progress"),
+      ]);
     } finally {
+      dispose?.();
+      realFs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("re-arms the nearest existing ancestor when the watched state root disappeared", () => {
+    const { dir, stateDir } = tempWorkspace();
+    let dispose: (() => void) | undefined;
+    try {
+      dispose = watchRoleboxState(dir, () => {});
+      const rootWatcher = createdWatchers[0]!;
+      expect(watchedTargets).toEqual([stateDir]);
+
+      realFs.rmSync(stateDir, { recursive: true, force: true });
+      expect(() => rootWatcher.emit("error", new Error("EPERM: directory removed"))).not.toThrow();
+
+      expect(rootWatcher.closeCalls).toBe(1);
+      expect(watchedTargets).toEqual([stateDir, join(dir, ".rolebox")]);
+      expect(createdWatchers).toHaveLength(2);
+    } finally {
+      dispose?.();
+      realFs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not re-arm after disposal when a late 'error' arrives", () => {
+    const { dir, stateDir } = tempWorkspace();
+    let dispose: (() => void) | undefined;
+    try {
+      dispose = watchRoleboxState(dir, () => {});
+      const watcher = createdWatchers[0]!;
+      dispose();
+      expect(watcher.closeCalls).toBe(1);
+      expect(watchedTargets).toEqual([stateDir]);
+
+      expect(() => watcher.emit("error", new Error("late error"))).not.toThrow();
+      expect(watcher.closeCalls).toBe(1);
+      expect(createdWatchers).toHaveLength(1);
+      expect(watchedTargets).toEqual([stateDir]);
+    } finally {
+      dispose?.();
       realFs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
-
-resetBeforeEach(() => vi.resetModules());

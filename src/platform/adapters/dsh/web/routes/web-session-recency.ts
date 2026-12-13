@@ -2,7 +2,7 @@
 
 import type { DshSessionLike } from "../../session/session.ts";
 import { sessionEvents } from "../../session/session-events.ts";
-import { isRecord } from "./web-route-http.ts";
+import { isRecord } from "./web-route-contract.ts";
 
 /**
  * Latest event timestamp for a session (best-effort, `0` when unknown).

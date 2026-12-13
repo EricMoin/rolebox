@@ -220,4 +220,28 @@ describe("DSH browse workflow", () => {
     // …but the child's own exact denial does.
     expect(result).not.toContain("browse_click");
   });
+  it("renders '' instead of throwing when a host resolver fails", () => {
+    const failures: Array<Partial<DshContextOptions>> = [
+      { tools: () => { throw new Error("tools unavailable"); } },
+      { roles: () => { throw new Error("roles unavailable"); } },
+      { activeRole: () => { throw new Error("active role unavailable"); } },
+      { session: () => { throw new Error("session unavailable"); } },
+      { names: () => { throw new Error("names unavailable"); } },
+      { primaryDiscovery: () => { throw new Error("discovery unavailable"); } },
+      { worker: () => { throw new Error("worker unavailable"); } },
+    ];
+    for (const override of failures) {
+      const f = fixture();
+      Object.assign(f.options, override);
+      expect(() => f.render({ id: "s" })).not.toThrow();
+      expect(f.render({ id: "s" })).toBe("");
+    }
+  });
+});
+
+describe("workflow-context module surface", () => {
+  it("keeps the tool-selection helper internal to the module", async () => {
+    const module = await import("../../../../../src/platform/adapters/dsh/context/workflow-context.ts");
+    expect(Object.keys(module)).toEqual(["resolveDshWorkflowPresentation"]);
+  });
 });

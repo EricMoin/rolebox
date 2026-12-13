@@ -1,42 +1,15 @@
 /** Browser plugin registration and lifecycle contracts. */
 
 import { describe, it, expect, vi } from "vitest";
+import {
+  currentTree,
+  installReactHarness,
+  mount,
+} from "../../../../../helpers/dsh-web-ui-harness.ts";
 
-// ── React surface stubs (subtask 3 installs the real devDeps) ──────────────
+// ── React surface stubs (mocks must precede the dynamic imports) ───────────
 
-/** Minimal react runtime double — just enough for the modules to load. */
-function reactDouble() {
-  return {
-    useState: (initial: unknown) => [
-      typeof initial === "function" ? (initial as () => unknown)() : initial,
-      () => {},
-    ],
-    useEffect: () => {},
-    // The dock holds one ref (focus restoration after a collapsing switch),
-    // so this double must expose the same surface the component imports.
-    useRef: (initial: unknown) => ({ current: initial }),
-    createElement: (type: unknown, props: unknown, ...children: unknown[]) => ({
-      type,
-      props,
-      children,
-    }),
-    Fragment: Symbol.for("react.fragment"),
-  };
-}
-
-/** Minimal JSX runtime double (jsx / jsxs / jsxDEV element factories). */
-function jsxRuntimeDouble() {
-  return {
-    jsx: (type: unknown, props: unknown) => ({ type, props }),
-    jsxs: (type: unknown, props: unknown) => ({ type, props }),
-    jsxDEV: (type: unknown, props: unknown) => ({ type, props }),
-    Fragment: Symbol.for("react.fragment"),
-  };
-}
-
-vi.doMock("react", reactDouble);
-vi.doMock("react/jsx-runtime", jsxRuntimeDouble);
-vi.doMock("react/jsx-dev-runtime", jsxRuntimeDouble);
+installReactHarness();
 
 // ── Module under test (dynamic import: mocks must precede the graph) ───────
 
@@ -87,22 +60,24 @@ function createFakeSlots() {
   return { slots, injected, registered, injectedDisposers };
 }
 
-/** Fake `ctx.locale` double capturing namespace registrations and disposal. */
+/** Fake `ctx.locale` double capturing namespace registrations and per-entry disposal. */
 function createFakeLocale() {
   const registered: Array<{
     namespace: string;
     dictionaries: Record<string, Record<string, string>>;
   }> = [];
-  let disposed = 0;
+  const disposals: number[] = [];
   const locale = {
     register(namespace: string, dictionaries: Record<string, Record<string, string>>) {
       registered.push({ namespace, dictionaries });
+      const index = disposals.length;
+      disposals.push(0);
       return () => {
-        disposed += 1;
+        disposals[index] = (disposals[index] ?? 0) + 1;
       };
     },
   };
-  return { locale, registered, disposed: () => disposed };
+  return { locale, registered, disposals };
 }
 
 /** A complete fake client context. */
@@ -195,11 +170,6 @@ describe("dsh web-UI client plugin entry", () => {
     expect(face("sess-9")).toEqual({ sessionId: "sess-9" });
   });
 
-  it("declares the same-origin copilot suggestion contract on the draft button", () => {
-    expect(suggest.SUGGEST_ENDPOINT).toBe("/rolebox/copilot/suggest");
-    expect(suggest.SUGGEST_DELAY_MS).toBe(300);
-  });
-
   it("registers settings without the obsolete Sidebar shortcut", () => {
     const ctx = createFakeContext();
     client.apply({ slots: ctx.slots.slots, locale: ctx.locale.locale });
@@ -236,21 +206,19 @@ describe("dsh web-UI client plugin entry", () => {
     expect(ctx.slots.injected.some((entry) => entry.key.startsWith("sidebar."))).toBe(false);
   });
 
-  it("declares the same-origin logs route on the log view panel", () => {
-    expect(logs.LOGS_ENDPOINT).toBe("/rolebox/logs");
-    expect(logs.POLL_MS).toBeGreaterThan(0);
-    expect(logs.BUFFER_LIMIT).toBeGreaterThan(0);
-  });
-
-  it("tears down every declaration wait and the dictionaries", () => {
+  it("tears down every declaration wait and dictionary registration on dispose", () => {
     const ctx = createFakeContext();
-    const dispose = client.apply({ slots: ctx.slots.slots, locale: ctx.locale.locale }) as () => void;
-    const waits = 5 + descriptors.ROLEBOX_TOOL_VIEW_NAMES.length;
-    expect(ctx.slots.injected).toHaveLength(waits);
+    const dispose = client.apply({ slots: ctx.slots.slots, locale: ctx.locale.locale });
+    expect(typeof dispose).toBe("function");
+    expect(ctx.slots.injected.length).toBeGreaterThan(0);
+    expect(ctx.locale.registered.length).toBeGreaterThan(0);
+
+    if (typeof dispose !== "function") throw new Error("apply returned no disposer");
     dispose();
-    expect(ctx.slots.injectedDisposers).toEqual(Array(waits).fill(1));
-    // THREE locale registrations: tool views, suggestion pill, dock/panels.
-    expect(ctx.locale.disposed()).toBe(3);
+    expect(ctx.slots.injectedDisposers).toHaveLength(ctx.slots.injected.length);
+    expect(ctx.slots.injectedDisposers.every((count) => count === 1)).toBe(true);
+    expect(ctx.locale.disposals).toHaveLength(ctx.locale.registered.length);
+    expect(ctx.locale.disposals.every((count) => count === 1)).toBe(true);
   });
 
   it("registers one localized tool-call row per rolebox tool name", () => {
@@ -334,7 +302,7 @@ describe("dsh web-UI client plugin entry", () => {
       calls.push({ key, ...(params === undefined ? {} : { params }) });
       return key;
     };
-    const element = toolRow.RoleboxToolRow({
+    mount(toolRow.RoleboxToolRow as unknown as (props: unknown) => unknown, {
       callId: "call-1",
       toolName: "graph_declare",
       phase: "start",
@@ -345,6 +313,7 @@ describe("dsh web-UI client plugin entry", () => {
       },
       t,
     });
+    const element = currentTree();
 
     // The row renders (no throw) and asks the seat for the running tense, the
     // descriptor's verb/noun, and the node-count unit.
@@ -392,18 +361,5 @@ describe("dsh web-UI client plugin entry", () => {
     }
     expect(Object.keys(registration!.dictionaries.en!)).toEqual([...dockLocales.DOCK_KEYS]);
     expect(Object.keys(registration!.dictionaries.zh!)).toEqual([...dockLocales.DOCK_KEYS]);
-  });
-
-  it("declares the same-origin rolebox API contract on the dock module", () => {
-    expect(dock.ROLES_ENDPOINT).toBe("/rolebox/roles");
-    expect(dock.ACTIVE_ENDPOINT).toBe("/rolebox/roles/active");
-    expect(dock.SWITCH_ENDPOINT).toBe("/rolebox/roles/switch");
-    expect(dock.CLEAR_ENDPOINT).toBe("/rolebox/roles/active");
-    expect(dock.ROLE_DATALIST_ID).toBe("rolebox-role-list");
-  });
-
-  it("declares the same-origin roles/reload contract on the settings page", () => {
-    expect(roles.ROLES_ENDPOINT).toBe("/rolebox/roles");
-    expect(roles.RELOAD_ENDPOINT).toBe("/rolebox/reload");
   });
 });

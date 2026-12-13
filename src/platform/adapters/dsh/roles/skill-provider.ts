@@ -38,7 +38,7 @@
  * Those roles and graph workers use the role-scoped `load_role_skill` loader.
  * The active set is read through the
  * injected per-session {@link DshActiveRoleSnapshot} (the rolebox dsh
- * `ActiveRoleRef`, `role-switcher.ts:131`, satisfies it structurally). The
+ * `ActiveRoleRef` from `role-switcher.ts` satisfies it structurally). The
  * provider contract exposes no session id (`index.d.ts:88-93`), so the union
  * over every recorded session plus the default role is the honest
  * workspace-wide answer.
@@ -188,7 +188,7 @@ export interface DshSkillProviderLike {
 }
 
 /**
- * Structural subset of the dsh rolebox `ActiveRoleRef` (`role-switcher.ts:131`)
+ * Structural subset of the dsh rolebox `ActiveRoleRef` (`role-switcher.ts`)
  * the provider reads to resolve the active role set. Only `snapshot()` is
  * consumed; the concrete `ActiveRoleRef` satisfies this shape.
  */
@@ -217,14 +217,18 @@ export interface DshSkillProviderDeps {
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-/** Narrow an opaque locator back to the `ResolvedSkill` handed out by `list()`. */
-function asResolvedSkill(locator: unknown): ResolvedSkill | undefined {
-  if (locator === null || typeof locator !== "object") return undefined;
-  const candidate = locator as { name?: unknown; filePath?: unknown; description?: unknown };
-  if (typeof candidate.name !== "string" || typeof candidate.filePath !== "string") {
-    return undefined;
-  }
-  return locator as ResolvedSkill;
+type DshSkillLocator = Pick<ResolvedSkill, "name" | "filePath">;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Narrow an opaque locator to the only fields this provider consumes. */
+function asSkillLocator(locator: unknown): DshSkillLocator | undefined {
+  if (!isRecord(locator)) return undefined;
+  const { name, filePath } = locator;
+  if (typeof name !== "string" || typeof filePath !== "string") return undefined;
+  return { name, filePath };
 }
 
 // ── Provider ───────────────────────────────────────────────────────────────
@@ -235,12 +239,18 @@ function asResolvedSkill(locator: unknown): ResolvedSkill | undefined {
  * Construct through {@link createDshSkillProviderFactory}: the factory form
  * is exactly what `ctx.skills.registerProvider(create)` requires, and it
  * captures the registration `control` so {@link invalidate} can request a
- * catalog refresh after a role switch (subtask 7).
+ * catalog refresh after a role switch.
  */
 export class DshSkillProvider implements DshSkillProviderLike {
   readonly name = ROLEBOX_SKILL_PROVIDER;
 
   private readonly deps: DshSkillProviderDeps;
+  /**
+   * Original resolved skills behind the candidates this provider published.
+   * `get()` loads the full body from this entry instead of trusting the opaque
+   * locator returned by a caller, which narrows only to name/filePath.
+   */
+  private readonly skillsByCandidate = new WeakMap<DshSkillCandidate, ResolvedSkill>();
   private control: DshSkillProviderControl | undefined;
 
   /**
@@ -295,7 +305,7 @@ export class DshSkillProvider implements DshSkillProviderLike {
     try {
       roles = await this.resolveCandidateRoles();
     } catch (err) {
-      log.warn("role lookup failed — advertising no skills", formatError(err));
+      log.warn("role lookup failed — advertising no skills", { error: formatError(err) });
       return [];
     }
     if (signal?.aborted) return [];
@@ -323,13 +333,14 @@ export class DshSkillProvider implements DshSkillProviderLike {
     const signal = options?.signal;
     if (signal?.aborted) return undefined;
 
-    const locator = asResolvedSkill(candidate?.locator);
+    const locator = asSkillLocator(candidate?.locator);
     if (!locator) return undefined;
     const published = (await this.list(options)).find(entry =>
       entry.name === candidate.name && entry.name === locator.name && entry.path === locator.filePath,
     );
-    const skill = asResolvedSkill(published?.locator);
-    if (!published || !skill || signal?.aborted) return undefined;
+    if (!published || signal?.aborted) return undefined;
+    const skill = this.skillsByCandidate.get(published);
+    if (!skill) return undefined;
 
     let content: string;
     try {
@@ -377,7 +388,7 @@ export class DshSkillProvider implements DshSkillProviderLike {
           if (entry && typeof entry.roleId === "string") ids.add(entry.roleId);
         }
       } catch (err) {
-        log.debug("active-role snapshot failed; using default role only", formatError(err));
+        log.debug("active-role snapshot failed; using default role only", { error: formatError(err) });
       }
     }
     if (this.deps.defaultRoleId) ids.add(this.deps.defaultRoleId);
@@ -432,7 +443,7 @@ export class DshSkillProvider implements DshSkillProviderLike {
       }
       if (signal?.aborted) return;
 
-      out.push({
+      const candidate: DshSkillCandidate = {
         name,
         // dsh rejects an empty description (`index.js:457`); fall back to the
         // name so a real skill stays loadable instead of poisoning the catalog.
@@ -444,7 +455,9 @@ export class DshSkillProvider implements DshSkillProviderLike {
         rank: ROLEBOX_SKILL_RANK,
         locator: skill,
         path: skill.filePath,
-      });
+      };
+      this.skillsByCandidate.set(candidate, skill);
+      out.push(candidate);
     }
   }
 }

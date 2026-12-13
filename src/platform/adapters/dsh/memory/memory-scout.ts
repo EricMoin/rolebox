@@ -514,6 +514,8 @@ async function extractQueries(
   input.signal.addEventListener("abort", forwardTurnAbort, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let iterator: AsyncIterator<unknown> | undefined;
+  const iteratorState = { closed: false };
   try {
     let stream: AsyncIterable<unknown>;
     try {
@@ -533,9 +535,14 @@ async function extractQueries(
     } catch {
       return { ok: false, reason: "stream-error" };
     }
+    try {
+      iterator = stream[Symbol.asyncIterator]();
+    } catch {
+      return { ok: false, reason: "stream-error" };
+    }
     // The rejection stays observed here: a provider that ignores the abort may
     // still fail after the deadline has already returned.
-    const collected = collectResponseText(stream, controller.signal).then(
+    const collected = collectResponseText(iterator, controller.signal, iteratorState).then(
       (text) => ({ text }),
       () => ({ failed: true as const }),
     );
@@ -556,6 +563,30 @@ async function extractQueries(
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     input.signal.removeEventListener("abort", forwardTurnAbort);
+    // A provider may ignore the abort signal, leaving collectResponseText
+    // parked on iterator.next() after the deadline won. Close the iterator
+    // here without awaiting it so cleanup cannot delay the hard deadline.
+    if (iterator) closeIterator(iterator, iteratorState);
+  }
+}
+
+/**
+ * Close a stream iterator at most once without letting a slow or throwing
+ * `return()` delay the caller or replace its result. A provider that ignores
+ * the abort still gets the standard async-iterator close signal, releasing
+ * any underlying connection it chooses to manage.
+ */
+function closeIterator(
+  iterator: AsyncIterator<unknown>,
+  state: { closed: boolean },
+): void {
+  if (state.closed) return;
+  state.closed = true;
+  try {
+    const pending = iterator.return?.();
+    if (pending) void pending.catch(() => {});
+  } catch {
+    // Cleanup is best effort; never let it replace the timeout/miss reason.
   }
 }
 
@@ -564,28 +595,50 @@ async function extractQueries(
  *
  * The signal is checked before every chunk and once more after the loop, so a
  * late chunk is never parsed. Text deltas are joined; a block-end chunk is
- * only the fallback for a provider that emits no delta text.
+ * only the fallback for a provider that emits no delta text. The iterator is
+ * owned by {@link extractQueries}, which closes it on deadline/abort even
+ * while `next()` is still pending.
  *
- * @param stream - The provider's chunk stream.
+ * @param iterator - The provider stream's async iterator.
  * @param signal - The deadline/turn signal.
+ * @param state - Shared closed flag so the iterator is closed at most once.
  * @returns The collected text, or `undefined` once the deadline expired.
  */
 async function collectResponseText(
-  stream: AsyncIterable<unknown>,
+  iterator: AsyncIterator<unknown>,
   signal: AbortSignal,
+  state: { closed: boolean },
 ): Promise<string | undefined> {
   let deltas = "";
   let blocks = "";
-  for await (const chunk of stream) {
-    if (signal.aborted) return undefined;
+  for (;;) {
+    const step = await iterator.next();
+    if (signal.aborted) {
+      closeIterator(iterator, state);
+      return undefined;
+    }
+    if (step.done) {
+      state.closed = true;
+      break;
+    }
+    const chunk = step.value;
     const delta = deltaText(chunk);
     if (delta !== undefined && delta.length > 0) {
       deltas += delta;
-      if (deltas.length >= MAX_RESPONSE_CHARS) return deltas.slice(0, MAX_RESPONSE_CHARS);
+      if (deltas.length >= MAX_RESPONSE_CHARS) {
+        closeIterator(iterator, state);
+        return deltas.slice(0, MAX_RESPONSE_CHARS);
+      }
       continue;
     }
     const block = blockEndText(chunk);
-    if (block !== undefined) blocks += block;
+    if (block !== undefined && block.length > 0) {
+      blocks += block;
+      if (blocks.length >= MAX_RESPONSE_CHARS) {
+        closeIterator(iterator, state);
+        return blocks.slice(0, MAX_RESPONSE_CHARS);
+      }
+    }
   }
   if (signal.aborted) return undefined;
   const text = deltas.length > 0 ? deltas : blocks;
@@ -724,5 +777,6 @@ function isContextAgent(value: unknown): value is DshContextAgent {
 function isAbortSignal(value: unknown): value is AbortSignal {
   return isRecord(value) &&
     typeof value.aborted === "boolean" &&
-    typeof value.addEventListener === "function";
+    typeof value.addEventListener === "function" &&
+    typeof value.removeEventListener === "function";
 }

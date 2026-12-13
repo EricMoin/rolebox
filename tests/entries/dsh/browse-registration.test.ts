@@ -133,7 +133,7 @@ async function boot(ctx: DshPluginContext, config: DshPluginConfig): Promise<Dsh
   const tracked = Object.assign(
     () => {
       pendingDisposers.delete(tracked);
-      boot();
+      return boot();
     },
     boot,
   ) as DshPluginDisposer;
@@ -154,15 +154,16 @@ beforeEach(() => {
   process.chdir(workspaceDir);
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const disposer of [...pendingDisposers]) {
+    pendingDisposers.delete(disposer);
     try {
-      disposer();
+      await disposer();
+      await disposer.whenDisposed();
     } catch {
       // a failing teardown must not mask the assertion that failed first
     }
   }
-  pendingDisposers.clear();
   process.chdir(priorCwd);
   if (priorConfigDir === undefined) delete process.env.ROLEBOX_CONFIG_DIR;
   else process.env.ROLEBOX_CONFIG_DIR = priorConfigDir;
@@ -318,45 +319,51 @@ describe("dsh browse-use gate — registration", () => {
       roleboxDir: tmpDir,
       browseUse: true,
     } as DshPluginConfig);
-    // At least one guard per family (computer + browse); the plugin's worker
-    // boundary installs its own as well.
-    expect(guards.length).toBeGreaterThanOrEqual(2);
-    expect(disposeSpy).not.toHaveBeenCalled();
+    try {
+      // At least one guard per family (computer + browse); the plugin's worker
+      // boundary installs its own as well.
+      expect(guards.length).toBeGreaterThanOrEqual(2);
+      expect(disposeSpy).not.toHaveBeenCalled();
 
-    await disposer();
-    expect(guards).toHaveLength(0);
-    expect(disposeSpy).toHaveBeenCalledTimes(1);
-    disposeSpy.mockRestore();
+      await disposer();
+      expect(guards).toHaveLength(0);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      disposeSpy.mockRestore();
+    }
   });
 
   it("reports the resolved browse gate in the boot log", async () => {
     writeRoleYaml("tester", SIMPLE_ROLE);
     const lines: string[] = [];
-    getRootLogger().attachTransport(entry => {
+    const detach = getRootLogger().attachTransport(entry => {
       try {
         lines.push(JSON.stringify(entry));
       } catch {
         // an unserializable entry is not the boot report
       }
     });
+    try {
+      const { ctx } = createFakeCtx();
+      const disposer = await boot(ctx, {
+        roleboxDir: tmpDir,
+        browseUse: true,
+      } as DshPluginConfig);
 
-    const { ctx } = createFakeCtx();
-    const disposer = await boot(ctx, {
-      roleboxDir: tmpDir,
-      browseUse: true,
-    } as DshPluginConfig);
-
-    const gate = lines.find(line => line.includes("Browse use gate resolved"));
-    expect(gate).toBeDefined();
-    expect(gate).toContain('"setting":"browseUse"');
-    expect(gate).toContain('"enabled":true');
-    expect(gate).toContain('"driverAvailable":true');
-    const policy = lines.find(line => line.includes("Browse use policy"));
-    expect(policy).toBeDefined();
-    const bootReport = lines.filter(line => line.includes("Plugin initialized"))
-      .map(line => JSON.parse(line) as Record<string, unknown>);
-    const fields = bootReport.at(-1)?.["1"] as Record<string, unknown> | undefined;
-    expect(fields?.browseUse).toBe(true);
-    disposer();
+      const gate = lines.find(line => line.includes("Browse use gate resolved"));
+      expect(gate).toBeDefined();
+      expect(gate).toContain('"setting":"browseUse"');
+      expect(gate).toContain('"enabled":true');
+      expect(gate).toContain('"driverAvailable":true');
+      const policy = lines.find(line => line.includes("Browse use policy"));
+      expect(policy).toBeDefined();
+      const bootReport = lines.filter(line => line.includes("Plugin initialized"))
+        .map(line => JSON.parse(line) as Record<string, unknown>);
+      const fields = bootReport.at(-1)?.["1"] as Record<string, unknown> | undefined;
+      expect(fields?.browseUse).toBe(true);
+      await disposer();
+    } finally {
+      detach();
+    }
   });
 });

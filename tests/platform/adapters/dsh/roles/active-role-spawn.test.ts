@@ -4,7 +4,7 @@
  * session CHANGES the prompt/system prompt of agents spawned for that
  * session, and that clearing the role restores the base behavior.
  *
- * Root cause this guards against (subtask 1): `DshRoleSwitcher.activate()`
+ * Root cause this guards against: `DshRoleSwitcher.activate()`
  * wrote the per-session active role into the holder, but the holder was only
  * read by `GET /rolebox/roles/active` — no message/spawn path consulted it,
  * so switching a role in the web UI had no effect on the conversation. The
@@ -31,9 +31,7 @@
  * @module
  */
 
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { afterEach, describe, it, expect } from "vitest";
 import { RoleMode } from "../../../../../src/constants.ts";
 import { DshAgentRegistrar } from "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts";
 import type {
@@ -54,6 +52,12 @@ import type {
 import { DshDispatchAdapter } from "../../../../../src/platform/adapters/dsh/execution/dispatch.ts";
 import type { DshSubagentDispatchRuntime } from "../../../../../src/platform/adapters/dsh/execution/dispatch.ts";
 import type { AgentDefinition } from "../../../../../src/platform/types.ts";
+import { createTempWorkspaces } from "../../../../helpers/temp-workspace.ts";
+
+const workspaces = createTempWorkspaces();
+afterEach(async () => {
+  await workspaces.disposeAll();
+});
 
 // ── Fakes (platform-test convention) ────────────────────────────────────────
 
@@ -249,6 +253,7 @@ async function createFixture(
   const { ctx, listeners } = createFakeCtx();
   const { subagents, activations: spawned } = createFakeSubagents();
   const activeRole = createActiveRoleRef();
+  const directory = workspaces.create({ prefix: "dsh-active-role-spawn-" }).dir;
   const registrar = new DshAgentRegistrar({
     subagents,
     activeRole,
@@ -260,7 +265,7 @@ async function createFixture(
   const switcher = new DshRoleSwitcher({ registrar, store, ctx, activeRole });
   const dispatch = new DshDispatchAdapter({
     subagents,
-    directory: process.cwd(),
+    directory,
     // THE PRODUCTION CALL-SITE COMPOSER: a loop round's role prompt, context
     // and model are resolved here, not by the provider's dead start().
     composeRequest: (agent, request) => registrar.composeSpawnRequest(agent, request),
@@ -666,36 +671,5 @@ describe("dsh dispatch threads the session id onto the spawn request", () => {
     const text = promptText(spawned[0].request.prompt);
     expect(text).toContain("You are ALPHA, the active role.");
     expect(text).toContain("round prompt");
-  });
-});
-
-// ── Import boundary ─────────────────────────────────────────────────────────
-
-describe("dsh active-role seam import boundary", () => {
-  const FILES = [
-    resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/agent-registrar.ts"),
-    resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/execution/dispatch.ts"),
-    resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts"),
-  ];
-
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
-    }
-    return specifiers;
-  }
-
-  it("the dsh adapter sources stay free of @opencode-ai / @deepseek-ai imports", () => {
-    for (const file of FILES) {
-      const specifiers = extractImportSpecifiers(readFileSync(file, "utf-8"));
-      const forbidden = specifiers.filter(
-        (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-      );
-      expect(forbidden, `${file} imports platform SDK packages`).toEqual([]);
-    }
   });
 });

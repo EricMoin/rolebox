@@ -17,6 +17,7 @@ import type { ResolvedFunction, ResolvedRole } from "../../../../types.ts";
 import type { DshAgentRegistrar } from "../roles/agent-registrar.ts";
 import type { ActiveRoleRef } from "../roles/role-switcher.ts";
 import { usesDshRoleToolDiscovery, discoveryRoleFunctions } from "../preset-discovery.ts";
+import { promptSessionId } from "./prompt-context-helpers.ts";
 
 // ── Structural dsh types (@deepseek-ai/dsh-system-prompt, contract §3.1) ────
 
@@ -52,12 +53,7 @@ export type DshSystemPromptSection = {
 };
 
 /** A named, ordered context contribution (same shape as a section). */
-export type DshSystemPromptContextEntry = {
-  name: string;
-  order: number;
-  text: (ctx: DshSystemPromptContext) => string;
-  interpolate?: boolean;
-};
+export type DshSystemPromptContextEntry = DshSystemPromptSection;
 
 /**
  * The dsh system-prompt registry seam this adapter registers into
@@ -100,8 +96,6 @@ export interface DshSystemPromptAdapterOptions {
   activeRole: Pick<ActiveRoleRef, "get">;
   /** Role id → resolved functions (the module-level `roleFunctionsMap`). */
   roleFunctionsMap: Map<string, ResolvedFunction[]>;
-  /** Compatibility field; memory resolves its workspace from the live session. */
-  directory: string;
 }
 
 /**
@@ -115,7 +109,6 @@ export class DshSystemPromptAdapter {
   private readonly registrar: DshAgentRegistrar;
   private readonly activeRole: Pick<ActiveRoleRef, "get">;
   private readonly roleFunctionsMap: Map<string, ResolvedFunction[]>;
-  private readonly directory: string;
   private readonly isGraphWorker?: (ctx: DshSystemPromptContext) => boolean;
   private readonly discoveryRolePrompt?: DshSystemPromptAdapterOptions["discoveryRolePrompt"];
   private readonly roles?: DshSystemPromptAdapterOptions["roles"];
@@ -135,7 +128,6 @@ export class DshSystemPromptAdapter {
     this.registrar = options.registrar;
     this.activeRole = options.activeRole;
     this.roleFunctionsMap = options.roleFunctionsMap;
-    this.directory = options.directory;
     this.isGraphWorker = options.isGraphWorker;
     this.discoveryRolePrompt = options.discoveryRolePrompt;
     this.roles = options.roles;
@@ -167,63 +159,57 @@ export class DshSystemPromptAdapter {
     // does not replace), so a second register() must clear its own names
     // before re-inserting them.
     this.dispose();
-    this.disposers.push(
-      registry.section({
+    const addDisposer = (disposer: () => void): void => {
+      this.disposers.push(disposer);
+    };
+    const addContext = (entry: DshSystemPromptContextEntry): void => {
+      addDisposer(registry.context(entry));
+    };
+    try {
+      // Each returned disposer is collected immediately: if a later registry
+      // call throws, the earlier contribution must still be releasable.
+      addDisposer(registry.section({
         name: "rolebox:role",
         order: 50,
         text: (ctx) => this.isGraphWorker?.(ctx) ? "" : resolveActiveRolePrompt(ctx, this.registrar, this.activeRole,
           usesDshRoleToolDiscovery(ctx) ? this.discoveryRolePrompt : undefined),
-      }),
-      registry.context({
+      }));
+      addContext({
         name: "rolebox:context",
         order: 0,
         text: (ctx) => {
-          const sessionId = resolveSessionId(ctx);
+          const sessionId = promptSessionId(ctx);
           if (!sessionId || this.isGraphWorker?.(ctx)) return "";
           const roleId = this.activeRole.get(sessionId);
           return roleId ? renderDshRoleFunctions(ctx, roleId, this.roleFunctionsMap, this.roles?.() ?? []) : "";
         },
-      }),
-    );
-    if (this.recallContext) {
-      this.disposers.push(registry.context({
-        name: "rolebox:recall",
-        order: 5,
-        interpolate: false,
-        text: this.recallContext,
-      }));
-    }
-    if (this.memoryContext) {
-      this.disposers.push(registry.context({
-        name: "rolebox:memory",
-        order: 10,
-        interpolate: false,
-        text: this.memoryContext,
-      }));
-    }
-    if (this.focusContext) {
-      this.disposers.push(registry.context({
-        name: "rolebox:focus",
-        order: 15,
-        interpolate: false,
-        text: this.focusContext,
-      }));
-    }
-    if (this.computerContext) {
-      this.disposers.push(registry.context({
-        name: "rolebox:computer",
-        order: 20,
-        interpolate: false,
-        text: this.computerContext,
-      }));
-    }
-    if (this.browseContext) {
-      this.disposers.push(registry.context({
-        name: "rolebox:browse",
-        order: 30,
-        interpolate: false,
-        text: this.browseContext,
-      }));
+      });
+      const optionalContexts: ReadonlyArray<{
+        name: string;
+        order: number;
+        text?: (ctx: DshSystemPromptContext) => string;
+      }> = [
+        { name: "rolebox:recall", order: 5, text: this.recallContext },
+        { name: "rolebox:memory", order: 10, text: this.memoryContext },
+        { name: "rolebox:focus", order: 15, text: this.focusContext },
+        { name: "rolebox:computer", order: 20, text: this.computerContext },
+        { name: "rolebox:browse", order: 30, text: this.browseContext },
+      ];
+      for (const entry of optionalContexts) {
+        const text = entry.text;
+        if (!text) continue;
+        addContext({
+          name: entry.name,
+          order: entry.order,
+          interpolate: false,
+          text,
+        });
+      }
+    } catch (error) {
+      // Roll back every contribution registered by this attempt so no section
+      // is left orphaned and a later register() starts from a clean slate.
+      this.dispose();
+      throw error;
     }
   }
 
@@ -248,31 +234,16 @@ export class DshSystemPromptAdapter {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /**
- * Resolve the session id from a provider context.
- *
- * Acceptance order: the explicit dsh spelling (`sessionID`), the rolebox
- * spelling (`sessionId`), then — matching the REAL harness assembly context
- * (`{ agent, scope }` from `@deepseek-ai/dsh-agent`'s `assembleContextFor`,
- * where the model-facing agent IS the session) — the agent's own `id`.
- */
-function resolveSessionId(ctx: DshSystemPromptContext): string | undefined {
-  if (typeof ctx.sessionID === "string") return ctx.sessionID;
-  if (typeof ctx.sessionId === "string") return ctx.sessionId;
-  if (typeof ctx.agent?.id === "string") return ctx.agent.id;
-  return undefined;
-}
-
-/**
  * Resolve the ACTIVE role's full systemPrompt for a provider context.
  *
  * Resolution chain — every missing link yields `''`, which the registry's
  * `renderPrompt` drops:
- *   1. `ctx.agent?.id` — there IS a model-facing agent on the context
- *   2. a session id on the context — dsh `sessionID`, rolebox `sessionId`,
- *      or (the real harness context `{ agent, scope }`, where the agent is
- *      the session) the agent's own `id`
- *   3. `activeRole.get(sessionId)` — a role is active for that session
- *   4. `registrar.getRegisteredAgents()` lookup — the active id resolves to
+ *   1. a session id on the context — resolved by {@link promptSessionId}
+ *      (dsh `sessionID`, rolebox `sessionId`, or `agent.id`, the real harness
+ *      context where the agent is the session). No separate agent gate: an
+ *      explicit session id renders the same role selection as `rolebox:context`.
+ *   2. `activeRole.get(sessionId)` — a role is active for that session
+ *   3. `registrar.getRegisteredAgents()` lookup — the active id resolves to
  *      a registered definition
  *
  * @returns The active role definition's full `systemPrompt`, or `''` when
@@ -284,8 +255,7 @@ function resolveActiveRolePrompt(
   activeRole: Pick<ActiveRoleRef, "get">,
   discoveryRolePrompt?: DshSystemPromptAdapterOptions["discoveryRolePrompt"],
 ): string {
-  if (!ctx.agent?.id) return "";
-  const sessionId = resolveSessionId(ctx);
+  const sessionId = promptSessionId(ctx);
   if (!sessionId) return "";
   const activeId = activeRole.get(sessionId);
   if (!activeId) return "";

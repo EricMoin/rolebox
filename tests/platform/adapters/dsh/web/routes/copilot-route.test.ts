@@ -10,8 +10,14 @@
  * @module
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  MockReq,
+  MockRes,
+  invoke as invokeHandler,
+  json,
+} from "../../../../../helpers/dsh-web-route-harness.ts";
 import {
   COPILOT_SUGGEST_MAX_BODY_BYTES,
   COPILOT_SUGGEST_ROUTE_PATH,
@@ -21,115 +27,6 @@ import type {
   CopilotSuggestOutcome,
   CopilotSuggester,
 } from "../../../../../../src/platform/adapters/dsh/web/copilot-suggest.ts";
-
-// ── Mock req/res (no node:http server is created) ───────────────────────────
-
-/** Minimal IncomingMessage double: url/method + data/end/close listeners. */
-class MockReq {
-  url: string;
-  method: string;
-  complete = false;
-  private listeners = new Map<string, Array<(chunk?: unknown) => void>>();
-
-  constructor(method: string, url: string) {
-    this.method = method;
-    this.url = url;
-  }
-
-  on(event: string, cb: (chunk?: unknown) => void) {
-    const arr = this.listeners.get(event) ?? [];
-    arr.push(cb);
-    this.listeners.set(event, arr);
-    return this;
-  }
-
-  off(event: string, cb: (chunk?: unknown) => void) {
-    this.listeners.set(
-      event,
-      (this.listeners.get(event) ?? []).filter((candidate) => candidate !== cb),
-    );
-    return this;
-  }
-
-  /** Emit a body chunk to registered `data` listeners. */
-  push(chunk: string | Buffer): void {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    for (const cb of this.listeners.get("data") ?? []) cb(buf);
-  }
-
-  /** Emit `end` as a normally completed request. */
-  finish(): void {
-    this.complete = true;
-    for (const cb of this.listeners.get("end") ?? []) cb();
-  }
-
-  /** Emit `close` as a client that went away mid-request. */
-  disconnect(): void {
-    this.complete = false;
-    for (const cb of this.listeners.get("close") ?? []) cb();
-  }
-}
-
-/** Minimal ServerResponse double: records status/headers/body. */
-class MockRes {
-  statusCode = 0;
-  headers: Record<string, string> = {};
-  body = "";
-  headersSent = false;
-  writableEnded = false;
-  destroyed = false;
-  private listeners = new Map<string, Array<() => void>>();
-
-  on(event: string, cb: () => void) {
-    const arr = this.listeners.get(event) ?? [];
-    arr.push(cb);
-    this.listeners.set(event, arr);
-    return this;
-  }
-
-  off(event: string, cb: () => void) {
-    this.listeners.set(
-      event,
-      (this.listeners.get(event) ?? []).filter((candidate) => candidate !== cb),
-    );
-    return this;
-  }
-
-  writeHead(status: number, headers: Record<string, string>) {
-    this.statusCode = status;
-    this.headers = headers;
-    this.headersSent = true;
-    return this;
-  }
-
-  end(text = "") {
-    this.body = text;
-    this.writableEnded = true;
-    return this;
-  }
-}
-
-/** Invoke one composed handler with a mock req/res and await completion. */
-async function invokeHandler(
-  handler: (
-    req: IncomingMessage,
-    res: ServerResponse,
-  ) => void | Promise<void>,
-  method: string,
-  path: string,
-  body?: string,
-): Promise<{ status: number; headers: Record<string, string>; text: string }> {
-  const req = new MockReq(method, path);
-  const res = new MockRes();
-  const pending = handler(
-    req as unknown as IncomingMessage,
-    res as unknown as ServerResponse,
-  );
-  if (body !== undefined) req.push(body);
-  req.finish();
-  await pending;
-  return { status: res.statusCode, headers: res.headers, text: res.body };
-}
 
 /** Invoke the route directly with a mock req/res and await completion. */
 async function invoke(
@@ -144,10 +41,6 @@ async function invoke(
     path,
     body,
   );
-}
-
-function json<T = unknown>(result: { text: string }): T {
-  return JSON.parse(result.text) as T;
 }
 
 /** Suggester double returning one fixed outcome. */
@@ -524,7 +417,7 @@ describe("DshCopilotSuggestWebRoute — cancellation", () => {
     );
     req.push(JSON.stringify({ session: "s1" }));
     req.finish();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await vi.waitFor(() => expect(seenSignal).toBeDefined());
 
     expect(seenSignal?.aborted).toBe(false);
     req.disconnect();
@@ -533,5 +426,48 @@ describe("DshCopilotSuggestWebRoute — cancellation", () => {
 
     expect(res.statusCode).toBe(200);
     expect(json({ text: res.body })).toEqual({ ok: true, status: "none" });
+  });
+
+  it("removes the response close listener when the response exposes removeListener only", async () => {
+    const closeListeners = new Set<() => void>();
+    const res = {
+      statusCode: 0,
+      headers: {} as Record<string, string>,
+      body: "",
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      writeHead(status: number, headers: Record<string, string>) {
+        this.statusCode = status;
+        this.headers = headers;
+        this.headersSent = true;
+        return this;
+      },
+      end(text = "") {
+        this.body = text;
+        this.writableEnded = true;
+        return this;
+      },
+      on(event: string, listener: () => void) {
+        if (event === "close") closeListeners.add(listener);
+        return this;
+      },
+      removeListener(event: string, listener: () => void) {
+        if (event === "close") closeListeners.delete(listener);
+        return this;
+      },
+    };
+
+    const req = new MockReq("POST", COPILOT_SUGGEST_ROUTE_PATH);
+    const pending = makeRoute().handle(
+      req as unknown as IncomingMessage,
+      res as unknown as ServerResponse,
+    );
+    req.push(JSON.stringify({ session: "s1" }));
+    req.finish();
+    await pending;
+
+    expect(res.statusCode).toBe(200);
+    expect(closeListeners.size).toBe(0);
   });
 });

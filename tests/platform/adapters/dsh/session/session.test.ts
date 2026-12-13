@@ -702,6 +702,21 @@ describe("DshSessionAdapter", () => {
     expect(part.tool).toBe("unknown");
   });
 
+  it("preserves an unpaired tool-role message role instead of mapping it to user", async () => {
+    const session = makeSession({
+      id: "orphan-tool-role",
+      messages: [
+        { id: "m1", role: "user", content: [{ type: "text", text: "go" }] },
+        { id: "m2", role: "tool", toolCallId: "missing-call", isError: false, content: [{ type: "text", text: "orphan output" }] },
+        { id: "m3", role: "system", content: [{ type: "text", text: "host system note" }] },
+      ] as never[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+    const messages = await adapter.messages("orphan-tool-role");
+    expect(messages.map(message => message.info.role)).toEqual(["user", "tool", "system"]);
+    expect(messages[1]!.parts[0]).toMatchObject({ type: "text", text: "orphan output" });
+  });
+
   it("messages() honors the limit option", async () => {
     const store = makeStore([makeBaseSession()]);
     const adapter = new DshSessionAdapter(store);
@@ -769,6 +784,86 @@ describe("DshSessionAdapter", () => {
     expect(await adapter.todo("bare")).toEqual([]);
   });
 
+  it("todo() returns the latest whole-list snapshot instead of concatenating history", async () => {
+    const session = makeSession({
+      id: "multi",
+      events: [
+        {
+          id: "multi",
+          seq: 0,
+          type: "todo/write",
+          time: 1000,
+          data: { todos: [{ content: "Write tests", status: "pending", priority: "high", id: "t1" }] },
+        },
+        {
+          id: "multi",
+          seq: 1,
+          type: "todo/write",
+          time: 2000,
+          data: {
+            todos: [
+              { content: "Write tests", status: "completed", priority: "high", id: "t1" },
+              { content: "Ship fix", status: "in_progress", priority: "medium", id: "t2" },
+            ],
+          },
+        },
+      ] as DshSessionEventLike[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+
+    const todos = await adapter.todo("multi");
+    expect(todos.map((todo) => [todo.id, todo.status])).toEqual([
+      ["t1", "completed"],
+      ["t2", "in_progress"],
+    ]);
+  });
+
+  it("todo() skips a malformed newest snapshot and uses the previous valid one", async () => {
+    const session = makeSession({
+      id: "malformed",
+      events: [
+        {
+          id: "malformed",
+          seq: 0,
+          type: "todo/write",
+          time: 1000,
+          data: { todos: [{ content: "Still valid", status: "pending", priority: "low", id: "v1" }] },
+        },
+        {
+          id: "malformed",
+          seq: 1,
+          type: "todo/write",
+          time: 2000,
+          data: { todos: "not-an-array" },
+        },
+      ] as DshSessionEventLike[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+
+    expect((await adapter.todo("malformed")).map((todo) => todo.id)).toEqual(["v1"]);
+  });
+
+  it("todo() assigns stable fallback ids to items without an id", async () => {
+    const session = makeSession({
+      id: "fallback",
+      events: [
+        {
+          id: "fallback",
+          seq: 0,
+          type: "todo/write",
+          time: 1000,
+          data: { todos: [{ content: "One", status: "pending" }, { content: "Two", status: "pending" }] },
+        },
+      ] as DshSessionEventLike[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+
+    const first = await adapter.todo("fallback");
+    const second = await adapter.todo("fallback");
+    expect(first.map((todo) => todo.id)).toEqual(["todo-0", "todo-1"]);
+    expect(second.map((todo) => todo.id)).toEqual(first.map((todo) => todo.id));
+  });
+
   it("diff() parses file diffs from tool-result output", async () => {
     const adapter = new DshSessionAdapter(makeStore([makeBaseSession()]));
 
@@ -822,6 +917,119 @@ describe("DshSessionAdapter", () => {
     expect(diffs[0].file).toBe("nested.ts");
     expect(diffs[0].additions).toBe(2);
     expect(diffs[0].deletions).toBe(3);
+  });
+
+  it("diff() keeps the newest diff per file instead of the earliest", async () => {
+    const diffText = (file: string, after: string, additions: number, deletions: number) =>
+      JSON.stringify([{ file, before: "v0", after, additions, deletions }]);
+    const session = makeSession({
+      id: "snapshots",
+      events: [
+        {
+          id: "snapshots",
+          seq: 0,
+          type: "tool/result",
+          time: 1000,
+          data: {
+            message: {
+              id: "r1",
+              content: [{ type: "text", text: diffText("a.ts", "v1", 1, 0) }],
+            },
+          },
+        },
+        {
+          id: "snapshots",
+          seq: 1,
+          type: "tool/result",
+          time: 2000,
+          data: {
+            message: {
+              id: "r2",
+              content: [{ type: "text", text: diffText("a.ts", "v2", 2, 1) }],
+            },
+          },
+        },
+      ] as DshSessionEventLike[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+
+    expect(await adapter.diff("snapshots")).toEqual([
+      { file: "a.ts", before: "v0", after: "v2", additions: 2, deletions: 1 },
+    ]);
+  });
+
+  it("diff() stops at the messageID boundary and returns [] for an unknown id", async () => {
+    const diffText = (entries: Array<{ file: string; before: string; after: string; additions: number; deletions: number }>) =>
+      JSON.stringify(entries);
+    const session = makeSession({
+      id: "bounded",
+      events: [
+        {
+          id: "bounded",
+          seq: 0,
+          type: "user/message",
+          time: 500,
+          data: { id: "u1", role: "user", content: [{ type: "text", text: "edit files" }] },
+        },
+        {
+          id: "bounded",
+          seq: 1,
+          type: "tool/result",
+          time: 1000,
+          data: {
+            message: {
+              id: "r1",
+              content: [
+                { type: "text", text: diffText([{ file: "a.ts", before: "v0", after: "v1", additions: 1, deletions: 0 }]) },
+              ],
+            },
+          },
+        },
+        {
+          id: "bounded",
+          seq: 2,
+          type: "tool/result",
+          time: 2000,
+          data: {
+            message: {
+              id: "r2",
+              content: [
+                {
+                  type: "text",
+                  text: diffText([
+                    { file: "a.ts", before: "v1", after: "v2", additions: 2, deletions: 1 },
+                    { file: "b.ts", before: "", after: "new", additions: 1, deletions: 0 },
+                  ]),
+                },
+              ],
+            },
+          },
+        },
+        {
+          id: "bounded",
+          seq: 3,
+          type: "assistant/message",
+          time: 3000,
+          data: { message: { id: "m3", role: "assistant", content: [{ type: "text", text: "done" }] } },
+        },
+      ] as DshSessionEventLike[],
+    });
+    const adapter = new DshSessionAdapter(makeStore([session]));
+
+    expect(await adapter.diff("bounded", { messageID: "r1" })).toEqual([
+      { file: "a.ts", before: "v0", after: "v1", additions: 1, deletions: 0 },
+    ]);
+    expect(await adapter.diff("bounded", { messageID: "r2" })).toEqual([
+      { file: "a.ts", before: "v1", after: "v2", additions: 2, deletions: 1 },
+      { file: "b.ts", before: "", after: "new", additions: 1, deletions: 0 },
+    ]);
+    expect(await adapter.diff("bounded", { messageID: "u1" })).toEqual([]);
+    expect(await adapter.diff("bounded", { messageID: "missing" })).toEqual([]);
+    // Without a boundary the same newest-per-file snapshot is returned.
+    expect(await adapter.diff("bounded")).toEqual([
+      { file: "a.ts", before: "v1", after: "v2", additions: 2, deletions: 1 },
+      { file: "b.ts", before: "", after: "new", additions: 1, deletions: 0 },
+    ]);
   });
 
   it("status() derives idle/busy from the event log", async () => {

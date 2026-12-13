@@ -25,43 +25,27 @@
 
 import { workerTaskToolAllowed } from "../../../../graph/host/tool-binding.ts";
 import { isAbsolute } from "node:path";
-import type { MemoryEntry } from "../../../../memory/types.ts";
-import { MemoryStore } from "../../../../memory/store.ts";
 import { memoryToolEnabled } from "../../../../memory/tool-policy.ts";
 import { createSubLogger, formatError } from "../../../../logger.ts";
 import { resolveDshSessionContext, type DshContextOptions } from "../context/session-context.ts";
 import { readDshSessionEvents } from "./session-events.ts";
 import type { DshSystemPromptContext } from "../context/system-prompt.ts";
 import {
-  FOCUS_TAG,
-  FOCUS_TITLE,
-  isSessionFocusEntry,
-} from "../memory/focus-entry.ts";
-import {
-  promptAgent,
-  promptSessionId,
+  promptScope,
   registeredTools,
   sessionOf,
   toolAliases,
   toolName,
 } from "../context/prompt-context-helpers.ts";
+import { readFocusEntry } from "./session-focus-store.ts";
+import {
+  contentBudget,
+  lastCompactionTime,
+  renderCreateBlock,
+  renderEntryBlock,
+} from "./session-focus-render.ts";
 
 const log = createSubLogger("dsh-session-focus");
-
-/** Content budget for the rendered entry, in code points. */
-const DEFAULT_MAX_CHARS = 4000;
-
-/** Marker appended when the entry content exceeds the budget. */
-const TRUNCATION_MARKER = "\n\n… (truncated)";
-
-/** dsh's session-id prefix; it carries no identity by itself. */
-const SESSION_ID_PREFIX = "session-";
-
-/** Number of session-id characters used in the entry title. */
-const SHORT_SESSION_CHARS = 8;
-
-/** dsh session event carrying a completed compaction summary. */
-const COMPACTION_SUMMARY_EVENT = "compaction/summary";
 
 /**
  * Construction options for {@link createDshSessionFocus}.
@@ -119,9 +103,9 @@ export function createDshSessionFocus(options: DshSessionFocusOptions): DshSessi
  */
 function renderFocus(options: DshSessionFocusOptions, ctx: DshSystemPromptContext): string {
   try {
-    const sessionId = promptSessionId(ctx);
-    if (!sessionId) return "";
-    const agent = promptAgent(ctx, sessionId);
+    const scope = promptScope(ctx);
+    if (!scope) return "";
+    const { sessionId, agent } = scope;
     const resolved = resolveDshSessionContext(options.context, agent);
     const role = resolved.role;
     if (role?.config.memory?.session_focus === false) return "";
@@ -165,162 +149,4 @@ function renderFocus(options: DshSessionFocusOptions, ctx: DshSystemPromptContex
     });
     return "";
   }
-}
-
-/**
- * Render the block for an existing session-focus entry — its current content
- * bounded to `maxChars`, plus the update instruction when the agent holds
- * `memory_update`.
- *
- * @param input - The entry, the budget and the tool availability.
- * @returns The block, or `''` for an empty entry the agent cannot update.
- */
-function renderEntryBlock(input: {
-  entry: MemoryEntry;
-  maxChars: number;
-  canUpdate: boolean;
-  updateTool: string;
-  compactionTime: number | undefined;
-}): string {
-  const content = input.entry.content.trim();
-  const stale = input.compactionTime !== undefined && updatedAtMs(input.entry) < input.compactionTime;
-  const compactionAt = input.compactionTime === undefined ? "" : new Date(input.compactionTime).toISOString();
-  if (!content) {
-    // The entry exists but holds no content yet: name it so the agent fills
-    // this one instead of creating a duplicate.
-    if (!input.canUpdate) return "";
-    const fill = `current goal; key facts and decisions; constraints and preferences; what needs attention now; open threads — concise, never the compaction summary or a transcript.`;
-    return [
-      "## Session focus",
-      "",
-      stale
-        ? `Earlier history was compacted at ${compactionAt}; before continuing, fill the empty session-focus entry \`${input.entry.id}\` with ${input.updateTool}(id=${input.entry.id}): ${fill}`
-        : `The session-focus entry \`${input.entry.id}\` is empty. Fill it with ${input.updateTool}(id=${input.entry.id}): ${fill}`,
-    ].join("\n");
-  }
-
-  const block = ["## Session focus", "", truncateContent(content, input.maxChars)];
-  if (input.canUpdate) {
-    block.push(
-      "",
-      stale
-        ? `Earlier history was compacted at ${compactionAt}; before continuing refresh this entry with ${input.updateTool}(id=${input.entry.id}) — keep what is still true, add what the compacted context still requires, drop resolved items; never paste the summary or transcript.`
-        : `Update it with ${input.updateTool}(id=${input.entry.id}) when the goal, constraints or what needs attention changes.`,
-    );
-  }
-  return block.join("\n");
-}
-
-/**
- * Render the create recipe shown while the session has no focus entry. A
- * compaction in the session log makes it urgent; otherwise it is stated as a
- * standing convention.
- *
- * @param input - Write tool name, session id, scope and compaction time.
- * @returns The block.
- */
-function renderCreateBlock(input: {
-  writeTool: string;
-  sessionId: string;
-  scope: "workspace_role" | "workspace";
-  compactionTime: number | undefined;
-}): string {
-  const recipe = `write the single session-focus memory entry with ${input.writeTool}: title "${FOCUS_TITLE} — ${shortSession(input.sessionId)}", tags ["${FOCUS_TAG}"], category "note", relevance "high", scope "${input.scope}". Content: current goal; key facts and decisions; constraints and preferences; what needs attention now; open threads. Keep it concise — never the compaction summary or a transcript.`;
-  return [
-    "## Session focus",
-    "",
-    input.compactionTime === undefined
-      ? `When this task has a goal, constraints or items worth carrying across compaction, ${recipe}`
-      : `Earlier history was compacted at ${new Date(input.compactionTime).toISOString()}; before continuing, ${recipe}`,
-  ].join("\n");
-}
-
-// ── Session log ─────────────────────────────────────────────────────────────
-
-/**
- * Time (epoch ms) of the LAST `compaction/summary` event carrying a finite
- * time. The event's `data` (the summary) is never read.
- *
- * @param events - The session's event log.
- * @returns The epoch-ms time, or `undefined` when the session never compacted.
- */
-function lastCompactionTime(events: readonly { type: string; data?: unknown }[]): number | undefined {
-  let latest: number | undefined;
-  for (const event of events) {
-    if (event.type !== COMPACTION_SUMMARY_EVENT) continue;
-    const time = "time" in event ? event.time : undefined;
-    if (typeof time === "number" && Number.isFinite(time)) latest = time;
-  }
-  return latest;
-}
-
-/**
- * Find the most recently updated session-focus entry for a session, as
- * visible to the acting role. The store is opened and closed synchronously
- * (prompt assembly cannot await); a failure propagates to the fail-soft
- * renderer.
- *
- * @param directory - Absolute workspace directory.
- * @param sessionId - The dsh session the entry belongs to.
- * @param roleId - Acting role id; `''` restricts reads to workspace entries.
- * @returns The entry, or `undefined`.
- */
-function readFocusEntry(directory: string, sessionId: string, roleId: string): MemoryEntry | undefined {
-  const store = MemoryStore.open(directory);
-  try {
-    const query = { query: FOCUS_TITLE, roleId, limit: 50 };
-    const entries = store.search({ ...query, scope: "workspace" });
-    if (roleId) entries.push(...store.search({ ...query, scope: "workspace_role" }));
-    let best: MemoryEntry | undefined;
-    let bestUpdated = Number.NEGATIVE_INFINITY;
-    for (const entry of entries) {
-      if (entry.session_id !== sessionId) continue;
-      if (!isSessionFocusEntry(entry)) continue;
-      if (best !== undefined && updatedAtMs(entry) <= bestUpdated) continue;
-      best = entry;
-      bestUpdated = updatedAtMs(entry);
-    }
-    return best;
-  } finally {
-    store.close();
-  }
-}
-
-/** Parse an entry's `updated_at`, treating an unparseable stamp as oldest. */
-function updatedAtMs(entry: MemoryEntry): number {
-  const parsed = Date.parse(entry.updated_at);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-// ── Helpers ─────────────────────────────────────────────────────────────────
-
-/** Clamp the configured content budget to a positive integer. */
-function contentBudget(maxChars: number | undefined): number {
-  return maxChars !== undefined && Number.isFinite(maxChars) && maxChars > 0
-    ? Math.floor(maxChars)
-    : DEFAULT_MAX_CHARS;
-}
-
-/** Truncate by code points and mark the cut. */
-function truncateContent(content: string, maxChars: number): string {
-  const points = Array.from(content);
-  if (points.length <= maxChars) return content;
-  return points.slice(0, maxChars).join("") + TRUNCATION_MARKER;
-}
-
-/**
- * Short session label used in the entry title.
- *
- * dsh session ids are `session-<uuid>` and the prefix alone is eight
- * characters, so slicing the raw id would make every create recipe read
- * `Session focus — session-` and no title unique. The prefix is stripped
- * first; only an id that is nothing but the prefix falls back to its raw
- * first characters.
- */
-function shortSession(sessionId: string): string {
-  const stripped = sessionId.startsWith(SESSION_ID_PREFIX)
-    ? sessionId.slice(SESSION_ID_PREFIX.length)
-    : sessionId;
-  const source = stripped.length > 0 ? stripped : sessionId;
-  return Array.from(source).slice(0, SHORT_SESSION_CHARS).join("");
 }

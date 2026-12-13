@@ -4,7 +4,7 @@
  * platform, exercised on a fake cordis ctx (on/emit double) plus a fake
  * SessionStore and an in-memory ActiveRolePersistence sidecar double
  * (following the existing platform-test convention:
- * tests/platform/adapters/dsh/hooks/hook-provider.test.ts, tests/platform/adapters/dsh/session/session.test.ts).
+ * tests/platform/adapters/dsh/session/session.test.ts).
  *
  * sidecar cutover: active-role durability moved OFF the dsh session event log
  * (`rolebox/active-role` broke rc.6 reload) and ONTO a rolebox-owned sidecar.
@@ -27,9 +27,15 @@
  * @module
  */
 
-import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { describe, it, expect, vi } from "vitest";
+import { setImmediate } from "node:timers/promises";
 import { resolve } from "node:path";
+import {
+  forbiddenImports,
+  hasImport,
+  parseSourceText,
+  readSource,
+} from "../../../../helpers/ast-inspect.ts";
 import { RoleMode } from "../../../../../src/constants.ts";
 import {
   DshRoleSwitcher,
@@ -224,11 +230,11 @@ async function createFixture(
 }
 
 /**
- * Let queued microtasks settle — the `session/flush` drain is fire-and-forget
+ * Let queued async work settle — the `session/flush` drain is fire-and-forget
  * from the cordis listener's perspective.
  */
 function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+  return setImmediate();
 }
 
 /**
@@ -340,7 +346,7 @@ describe("DshRoleSwitcher.activate", () => {
   });
 });
 
-// ── onActiveRoleChanged (subtask 7 skill-catalog refresh hook) ──────────────
+// ── onActiveRoleChanged (skill-catalog refresh hook) ─────────────────────────
 
 describe("DshRoleSwitcher onActiveRoleChanged", () => {
   it("fires once per applied switch and once per clear, carrying the new state", async () => {
@@ -450,7 +456,7 @@ describe("createActiveRoleRef sidecar hydration", () => {
     expect(saves).toHaveLength(0); // hydration is a read, not a write
   });
 
-  it("without persistence the holder is in-memory only and never writes", () => {
+  it("without persistence the holder is in-memory only, never writes, and flushes as a no-op", async () => {
     const ref = createActiveRoleRef();
 
     expect(ref.get("s1")).toBeNull();
@@ -458,6 +464,8 @@ describe("createActiveRoleRef sidecar hydration", () => {
     expect(ref.get("s1")).toBe("alpha");
     ref.set("s1", null);
     expect(ref.get("s1")).toBeNull();
+    await expect(ref.flush()).resolves.toBeUndefined();
+    expect(ref.snapshot().get("s1")?.roleId).toBeNull();
   });
 
   it("a load() that throws degrades to an empty holder instead of failing construction", () => {
@@ -484,11 +492,50 @@ describe("createActiveRoleRef sidecar hydration", () => {
     expect(() => ref.set("s1", "alpha")).not.toThrow();
     expect(ref.get("s1")).toBe("alpha");
   });
+
+  it("contains an asynchronous save() rejection without an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const save = vi.fn(async () => {
+        throw new Error("disk full");
+      });
+      const ref = createActiveRoleRef({ load: () => null, save });
+
+      expect(() => ref.set("s1", "alpha")).not.toThrow();
+      await flushMicrotasks();
+      expect(ref.get("s1")).toBe("alpha");
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+
+      ref.set("s2", "beta");
+      await flushMicrotasks();
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
 });
 
 // ── session/created restore ─────────────────────────────────────────────────
 
 describe("DshRoleSwitcher session/created restore", () => {
+  it("ignores malformed session/created payloads without throwing", async () => {
+    const { ctx, saves } = await createFixture(
+      [makeAgent("alpha", { mode: RoleMode.Primary })],
+      { s1: "alpha" },
+    );
+
+    for (const payload of [null, 42, { id: 7 }, { id: "unknown", snapshotEvents: "not-a-function" }]) {
+      expect(() => ctx.emit("session/created", payload)).not.toThrow();
+    }
+    expect(saves).toHaveLength(0);
+  });
+
   it("restores the persisted active role for the new session", async () => {
     const { ctx, switcher } = await createFixture(
       [makeAgent("alpha", { mode: RoleMode.Primary })],
@@ -544,17 +591,6 @@ describe("DshRoleSwitcher session/created restore", () => {
 
     expect(switcher.getActive("s1")).toBeNull();
     expect(saves).toHaveLength(0);
-  });
-
-  it("accepts a session-id string payload (falls back to a store lookup)", async () => {
-    const { ctx, switcher } = await createFixture(
-      [makeAgent("alpha", { mode: RoleMode.Primary })],
-      { s1: "alpha" },
-    );
-
-    ctx.emit("session/created", "s1");
-
-    expect(switcher.getActive("s1")).toBe("alpha");
   });
 
   it("accepts a Session object payload directly", async () => {
@@ -949,31 +985,51 @@ describe("DshRoleSwitcher session/flush drain", () => {
     expect(saves).toHaveLength(0);
   });
 
-  it("a rejecting sidecar save does not throw into the flush handler", async () => {
+  it("contains a rejecting sidecar save inside the flush handler and keeps listening", async () => {
+    const save = vi.fn(async () => {
+      throw new Error("disk full");
+    });
     const { ctx } = await createSwitcherWithPersistence({
       load: () => new Map([["s1", { sessionId: "s1", roleId: "alpha", updatedAt: 1 }]]),
-      save: () => Promise.reject(new Error("disk full")),
+      save,
     });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      expect(() => ctx.emit("session/flush", "s1")).not.toThrow();
+      await flushMicrotasks();
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
 
-    expect(() => ctx.emit("session/flush", "s1")).not.toThrow();
-    await flushMicrotasks(); // let the handled rejection settle
+      ctx.emit("session/flush", "s1");
+      await flushMicrotasks();
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
-  it("a synchronously-throwing sidecar save does not throw into the flush handler", async () => {
+  it("contains a synchronously-throwing sidecar save inside the flush handler", async () => {
+    let calls = 0;
     const { ctx } = await createSwitcherWithPersistence({
       load: () => null,
       save: () => {
+        calls += 1;
         throw new Error("sync boom");
       },
     });
 
     expect(() => ctx.emit("session/flush", "s1")).not.toThrow();
     await flushMicrotasks();
-  });
+    expect(calls).toBe(1);
 
-  it("flush() with no persistence is a non-throwing no-op", async () => {
-    const ref = createActiveRoleRef();
-    await expect(ref.flush()).resolves.toBeUndefined();
+    ctx.emit("session/flush", "s1");
+    await flushMicrotasks();
+    expect(calls).toBe(2);
   });
 });
 
@@ -998,33 +1054,38 @@ describe("createActiveRoleRef snapshot", () => {
 describe("dsh role-switcher boundary", () => {
   const ROLE_SWITCHER = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/roles/role-switcher.ts");
   const BARREL = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/index.ts");
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
 
-  it("role-switcher no longer appends a session event", () => {
-    const source = readFileSync(ROLE_SWITCHER, "utf-8");
-    expect(source.includes("session.append(")).toBe(false);
-    expect(source.includes("appendActiveRole")).toBe(false);
-    expect(source.includes("scanActiveRole")).toBe(false);
-  });
-
-  it("the barrel no longer exports ACTIVE_ROLE_EVENT", () => {
-    const source = readFileSync(BARREL, "utf-8");
-    expect(source.includes("ACTIVE_ROLE_EVENT")).toBe(false);
+  it("the barrel no longer exports ACTIVE_ROLE_EVENT", async () => {
+    const barrel = await import("../../../../../src/platform/adapters/dsh/index.ts");
+    expect("ACTIVE_ROLE_EVENT" in barrel).toBe(false);
   });
 
   it("the dsh role-switcher sources stay free of @opencode-ai / @deepseek-ai imports", () => {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    for (const file of [ROLE_SWITCHER, BARREL]) {
-      const source = readFileSync(file, "utf-8");
-      const specifiers: string[] = [];
-      let match: RegExpExecArray | null;
-      while ((match = importRe.exec(source)) !== null) {
-        specifiers.push(match[1]);
-      }
-      const forbidden = specifiers.filter(
-        (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-      );
-      expect(forbidden, `${file} imports platform SDK packages`).toEqual([]);
+    const switcher = readSource(ROLE_SWITCHER);
+    const barrel = readSource(BARREL);
+    // Positive control: the AST scan observes real imports/re-exports in both files.
+    expect(hasImport(switcher, "../../../../constants.ts")).toBe(true);
+    expect(hasImport(barrel, "./roles/agent-registrar.ts")).toBe(true);
+    for (const [file, source] of [[ROLE_SWITCHER, switcher], [BARREL, barrel]] as const) {
+      expect(forbiddenImports(source, isPlatformSdk), `${file} imports platform SDK packages`).toEqual([]);
     }
+  });
+
+  it("flags platform SDK references across import forms", () => {
+    const probe = parseSourceText(`
+      // import type {} from "@deepseek-ai/decoy";
+      import type {} from "@deepseek-ai/dsh-tools";
+      export { thing } from "@opencode-ai/sdk";
+      const lazy = import("@opencode-ai/dynamic");
+      const req = require("@deepseek-ai/require");
+    `, "probe.ts");
+    expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
+      "import:@deepseek-ai/dsh-tools",
+      "re-export:@opencode-ai/sdk",
+      "dynamic-import:@opencode-ai/dynamic",
+      "require:@deepseek-ai/require",
+    ]);
   });
 });

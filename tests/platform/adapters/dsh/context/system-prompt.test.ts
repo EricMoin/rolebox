@@ -29,8 +29,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import {
+  forbiddenImports,
+  hasImport,
+  parseSourceText,
+  readSource,
+} from "../../../../helpers/ast-inspect.ts";
 import { FunctionSource } from "../../../../../src/constants.ts";
 import { DshSystemPromptAdapter } from "../../../../../src/platform/adapters/dsh/context/system-prompt.ts";
 import type {
@@ -156,7 +161,6 @@ function createFixture(agents: AgentDefinition[], isGraphWorker?: (context: DshS
           activeRole,
           roleFunctionsMap,
           roles: () => roles,
-          directory: process.cwd(),
           isGraphWorker,
           discoveryRolePrompt,
         }),
@@ -203,6 +207,35 @@ describe("DshSystemPromptAdapter.register", () => {
     expect(typeof contexts[0].text).toBe("function");
   });
 
+  it("registers supplied optional context providers in declared order", async () => {
+    const fixture = createFixture([makeAgent("tester")]);
+    await fixture.registrar.register([makeAgent("tester")]);
+    const adapter = new DshSystemPromptAdapter({
+      registrar: fixture.registrar,
+      activeRole: fixture.activeRole,
+      roleFunctionsMap: fixture.roleFunctionsMap,
+      roles: () => fixture.roles,
+      recallContext: () => "recall",
+      memoryContext: () => "memory",
+      focusContext: () => "focus",
+      computerContext: () => "computer",
+      browseContext: () => "browse",
+    });
+    const { registry, contexts } = createFakeRegistry();
+    adapter.register(registry);
+    expect(contexts.map(context => [context.name, context.order, context.interpolate]))
+      .toEqual([
+        ["rolebox:context", 0, undefined],
+        ["rolebox:recall", 5, false],
+        ["rolebox:memory", 10, false],
+        ["rolebox:focus", 15, false],
+        ["rolebox:computer", 20, false],
+        ["rolebox:browse", 30, false],
+      ]);
+    adapter.dispose();
+    expect(contexts).toHaveLength(0);
+  });
+
   it("register() twice on the same adapter is idempotent — no throw, one entry per name", async () => {
     const fixture = createFixture([makeAgent("tester")]);
     const { activeRole, adapter } = await fixture.build();
@@ -228,20 +261,24 @@ describe("DshSystemPromptAdapter.register", () => {
     );
   });
 
-  it("the throwing fake proves the old replace-assumption is gone", async () => {
+  it("rolls back an earlier contribution when a later registration throws, allowing a retry", async () => {
     const fixture = createFixture([makeAgent("tester")]);
     const { adapter } = await fixture.build();
-    const { registry, sections } = createFakeRegistry();
+    const { registry, sections, contexts, disposed } = createFakeRegistry();
+    const blocker = registry.context({ name: "rolebox:context", order: 0, text: () => "" });
 
-    adapter.register(registry);
-    expect(sections).toHaveLength(1);
+    expect(() => adapter.register(registry)).toThrow(/rolebox:context.*already registered/);
+    // The section registered before the throwing context call was rolled back.
+    expect(sections).toHaveLength(0);
+    expect(disposed).toContainEqual({ kind: "section", name: "rolebox:role" });
 
-    // A bare duplicate registration of the same name (no adapter disposal)
-    // throws — the real rc.6 registry does NOT replace on a duplicate.
-    expect(() =>
-      registry.section({ name: "rolebox:role", order: 50, text: () => "" }),
-    ).toThrow(/rolebox:role.*already registered/);
+    blocker();
+    expect(() => adapter.register(registry)).not.toThrow();
+    expect(sections.map(section => section.name)).toEqual(["rolebox:role"]);
+    expect(contexts.map(context => context.name)).toEqual(["rolebox:context"]);
+    adapter.dispose();
   });
+
 });
 
 // ── Section text provider ───────────────────────────────────────────────────
@@ -285,6 +322,23 @@ describe("DshSystemPromptAdapter section provider", () => {
     expect(sections[0].text({ agent: { id: "s1" }, sessionId: "s1" })).toBe(
       "You are the TESTER.",
     );
+  });
+
+  it("resolves explicit session ids without an agent and skips empty sessionID", async () => {
+    const fixture = createFixture([makeAgent("tester", { systemPrompt: "You are the TESTER." })]);
+    const { activeRole, adapter } = await fixture.build();
+    fixture.roleFunctionsMap.set("tester", [makeFunction("fn-a", "first function")]);
+    activeRole.set("s1", "tester");
+    const { registry, sections, contexts } = createFakeRegistry();
+    adapter.register(registry);
+
+    // Same session-id rule as rolebox:context: an explicit id renders even
+    // when the context carries no agent.id.
+    expect(sections[0].text({ sessionID: "s1" })).toBe("You are the TESTER.");
+    expect(contexts[0].text({ sessionID: "s1" })).toContain("### fn-a");
+    // An empty sessionID no longer shadows a later spelling.
+    expect(sections[0].text({ sessionID: "", sessionId: "s1" })).toBe("You are the TESTER.");
+    expect(contexts[0].text({ sessionID: "", sessionId: "s1" })).toContain("### fn-a");
   });
 
   it("re-evaluates live: clearing the active role returns '' again, no re-registration", async () => {
@@ -444,23 +498,29 @@ describe("DshSystemPromptAdapter.dispose", () => {
 
 describe("dsh-system-prompt import hygiene", () => {
   const FILE = resolve(import.meta.dirname, "../../../../../src/platform/adapters/dsh/context/system-prompt.ts");
-
-  function extractImportSpecifiers(source: string): string[] {
-    const importRe =
-      /import\s+(?:type\s+)?(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+["']([^"']+)["']/g;
-    const specifiers: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = importRe.exec(source)) !== null) {
-      specifiers.push(match[1]);
-    }
-    return specifiers;
-  }
+  const isPlatformSdk = (specifier: string): boolean =>
+    specifier.includes("@opencode-ai/") || specifier.includes("@deepseek-ai/");
 
   it("contains no @opencode-ai or @deepseek-ai imports", () => {
-    const specifiers = extractImportSpecifiers(readFileSync(FILE, "utf-8"));
-    const forbidden = specifiers.filter(
-      (s) => s.includes("@opencode-ai/") || s.includes("@deepseek-ai/"),
-    );
-    expect(forbidden, `${FILE} imports platform SDK packages`).toEqual([]);
+    const source = readSource(FILE);
+    // Positive control: the AST scan observes real imports in this module.
+    expect(hasImport(source, "./prompt-context-helpers.ts")).toBe(true);
+    expect(forbiddenImports(source, isPlatformSdk), `${FILE} imports platform SDK packages`).toEqual([]);
+  });
+
+  it("flags platform SDK references in imports, re-exports, dynamic imports and requires", () => {
+    const probe = parseSourceText(`
+      // import type {} from "@deepseek-ai/decoy";
+      import type {} from "@deepseek-ai/dsh-tools";
+      export { thing } from "@opencode-ai/sdk";
+      const lazy = import("@opencode-ai/dynamic");
+      const req = require("@deepseek-ai/require");
+    `, "probe.ts");
+    expect(forbiddenImports(probe, isPlatformSdk).map((ref) => `${ref.kind}:${ref.specifier}`)).toEqual([
+      "import:@deepseek-ai/dsh-tools",
+      "re-export:@opencode-ai/sdk",
+      "dynamic-import:@opencode-ai/dynamic",
+      "require:@deepseek-ai/require",
+    ]);
   });
 });

@@ -242,6 +242,42 @@ describe("dsh browse-use guard — per-role enforcement", () => {
     policy.dispose();
   });
 
+  it("FAILS CLOSED when a resolver throws inside the guard", () => {
+    const evaluateThrowing = (
+      overrides: Partial<Parameters<typeof installDshBrowseUsePolicy>[0]>,
+    ): string | undefined => {
+      const double = guardDouble();
+      const policy = installDshBrowseUsePolicy({
+        tools: double.registry,
+        enabled: true,
+        activeRoleOf: () => "tester",
+        roles: () => [makeRole("tester", { "browse_*": false })],
+        ...overrides,
+      });
+      try {
+        let reason: string | undefined;
+        expect(() => {
+          reason = double.evaluate({ name: "browse_open", agent: { id: "a", session: { id: "s" } } });
+        }).not.toThrow();
+        return reason;
+      } finally {
+        policy.dispose();
+      }
+    };
+    for (const reason of [
+      evaluateThrowing({ roles: () => { throw new Error("catalog unavailable"); } }),
+      evaluateThrowing({ activeRoleOf: () => { throw new Error("session lookup unavailable"); } }),
+      evaluateThrowing({
+        roleOfExecution: () => { throw new Error("role lookup unavailable"); },
+        roles: () => NO_ROLES,
+      }),
+      evaluateThrowing({ canonicalToolNameOf: () => { throw new Error("alias lookup unavailable"); } }),
+    ]) {
+      expect(reason).toContain('"browse_open"');
+      expect(reason).toContain("fail closed");
+    }
+  });
+
   it("runs beside the computer guard without shadowing it", () => {
     const double = guardDouble();
     const browse = installDshBrowseUsePolicy({

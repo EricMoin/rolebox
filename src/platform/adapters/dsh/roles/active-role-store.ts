@@ -7,7 +7,7 @@
  * reload — see `role-switcher.ts`) into a rolebox-owned file under
  * `.rolebox/state`. The file is named `activerole-<dirHash>.json`, matching the
  * canonical state-file naming in `src/utils/state-paths.ts` and the sibling
- * stores ({@link FunctionRuntimeStore} `fnstate-`, {@link LoopStore} `loops-`).
+ * stores (FunctionRuntimeStore `fnstate-`, LoopStore `loops-`).
  *
  * Shape: `{ version: 1; sessions: [{ sessionId, roleId, updatedAt }] }`.
  * `roleId: null` records an explicit clear back to the base agent (distinct
@@ -31,13 +31,18 @@
  *     event loop while spinning, so the async holder can never be resumed to
  *     release, and both end up writing from stale reads. The lock is therefore
  *     held for microseconds and always released in a `finally`.
+ *   - the lock file records its owner token. Releasing (or breaking) a lock
+ *     only removes the file after verifying/isolating the exact file it
+ *     judged: a stale lock is atomically renamed to a unique quarantine name
+ *     before deletion, and a fresh lock that raced into that rename is put
+ *     back rather than deleted; the releasing writer verifies its token first.
  *   - the wait is **bounded**, because one caller is a shutdown path: async
  *     writes retry every 10ms for ~2s, `saveSync` spins up to ~250ms (only ever
  *     waiting on another PROCESS, now that a same-process holder cannot be
  *     preempted mid-write), and a lock file older than 10s belongs to a writer
- *     that is not coming back, so it is taken over (unlink, then retry). A
- *     caller that exhausts its wait proceeds unlocked rather than dropping its
- *     data; the merge narrows that window to one read.
+ *     that is not coming back, so it is taken over (rename to quarantine, then
+ *     retry). A caller that exhausts its wait proceeds unlocked rather than
+ *     dropping its data; the merge narrows that window to one read.
  *   - the write itself is **one atomic replace**: a unique temp sibling is
  *     renamed over the target, so a concurrent reader sees the old file or the
  *     new one and never a moment with no file. The shared `atomicWriteSync`
@@ -63,64 +68,48 @@
  *     handler and evicts only lazily via TTL/cap at load time.
  *
  * The store is workspace-scoped: the caller passes the workspace directory.
- * This module does NOT import `@deepseek-ai/*` (or `@opencode-ai/*`).
+ * This module (and its split helpers ./active-role-types.ts,
+ * ./active-role-file.ts, ./active-role-lock.ts, ./active-role-prune.ts) does
+ * NOT import `@deepseek-ai/*` (or `@opencode-ai/*`).
  *
  * @module
  */
 
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { uniqueTmpPath } from "../../../../function/fs-util.ts";
 import { shortHash } from "../../../../utils/state-paths.ts";
-import { createSubLogger } from "../../../../logger.ts";
+import { createSubLogger, formatError } from "../../../../logger.ts";
+import {
+  breakStaleLockFile,
+  releaseLockFile,
+  tryLockFile,
+  type HeldLock,
+} from "./active-role-lock.ts";
+import {
+  readActiveRoleFile,
+  replaceActiveRoleFileSync,
+  serializeActiveRoleFile,
+} from "./active-role-file.ts";
+import { applySessionCap, pruneActiveRoleEntries } from "./active-role-prune.ts";
+import {
+  DEFAULT_ACTIVE_ROLE_MAX_SESSIONS,
+  DEFAULT_ACTIVE_ROLE_TTL_MS,
+  type ActiveRoleEntry,
+  type ActiveRoleStoreOptions,
+} from "./active-role-types.ts";
+
+export {
+  ACTIVE_ROLE_STORE_VERSION,
+  ACTIVE_ROLE_STORE_MIN_VERSION,
+  DEFAULT_ACTIVE_ROLE_MAX_SESSIONS,
+  DEFAULT_ACTIVE_ROLE_TTL_MS,
+} from "./active-role-types.ts";
+export type { ActiveRoleEntry, ActiveRoleStoreOptions } from "./active-role-types.ts";
 
 const log = createSubLogger("active-role-store");
 
-/** Current on-disk schema version written by {@link ActiveRoleStore}. */
-export const ACTIVE_ROLE_STORE_VERSION = 1;
-
-/** Oldest on-disk schema version this store can migrate forward from. */
-export const ACTIVE_ROLE_STORE_MIN_VERSION = 0;
-
-/** Default prune TTL — sessions untouched for longer are dropped (30 days). */
-export const DEFAULT_ACTIVE_ROLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-/** Default prune cap — the newest N sessions are retained. */
-export const DEFAULT_ACTIVE_ROLE_MAX_SESSIONS = 200;
-
-/**
- * One persisted active-role selection, keyed by `sessionId` in the in-memory
- * map and stored inline in the file's `sessions` array.
- */
-export interface ActiveRoleEntry {
-  /** The dsh session id this selection applies to. */
-  sessionId: string;
-  /** Active role id, or `null` for an explicit clear back to the base agent. */
-  roleId: string | null;
-  /** Epoch ms of the last write for this session (used by {@link ActiveRoleStore.prune}). */
-  updatedAt: number;
-}
-
-/** On-disk envelope. `version` is intentionally widened for migration reads. */
-interface FileShape {
-  version: number;
-  sessions: ActiveRoleEntry[];
-}
-
 /** Suffix of the cross-process write lock guarding a state file. */
 const LOCK_SUFFIX = ".lock";
-
-/** A lock file older than this belongs to a writer that is not coming back. */
-const LOCK_STALE_MS = 10_000;
 
 /** Retry interval while an async write waits for the cross-process lock. */
 const LOCK_RETRY_MS = 10;
@@ -140,121 +129,6 @@ const LOCK_ASYNC_TIMEOUT_MS = 2_000;
 const LOCK_SYNC_TIMEOUT_MS = 250;
 
 /**
- * Parse a persisted envelope tolerantly — the one reader used by both
- * {@link ActiveRoleStore.load} and the merge in each write.
- *
- * Answers `null` when nothing usable can be read: malformed JSON, no
- * `sessions` array, or a version outside `[MIN, CURRENT]`. Rows without a
- * string `sessionId` are skipped; a missing/non-string `roleId` becomes `null`
- * and a missing/invalid `updatedAt` becomes `0`, which is what lets a version-0
- * file migrate forward instead of being rejected.
- */
-function parseFile(raw: string): Map<string, ActiveRoleEntry> | null {
-  let parsed: FileShape;
-  try {
-    parsed = JSON.parse(raw) as FileShape;
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(parsed?.sessions)) return null;
-  const version = parsed.version;
-  if (
-    typeof version !== "number" ||
-    !Number.isInteger(version) ||
-    version < ACTIVE_ROLE_STORE_MIN_VERSION ||
-    version > ACTIVE_ROLE_STORE_VERSION
-  ) {
-    return null;
-  }
-
-  const out = new Map<string, ActiveRoleEntry>();
-  for (const entry of parsed.sessions) {
-    if (typeof entry?.sessionId !== "string") continue;
-    const roleId = typeof entry.roleId === "string" ? entry.roleId : null;
-    const updatedAt =
-      typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
-        ? entry.updatedAt
-        : 0;
-    out.set(entry.sessionId, { sessionId: entry.sessionId, roleId, updatedAt });
-  }
-  if (version < ACTIVE_ROLE_STORE_VERSION) {
-    log.info("Migrated active-role store", {
-      fromVersion: version,
-      toVersion: ACTIVE_ROLE_STORE_VERSION,
-      sessions: out.size,
-    });
-  }
-  return out;
-}
-
-/**
- * Rename `temporary` over `target`, replacing it in one step.
- *
- * POSIX rename replaces an existing file atomically. Windows refuses a rename
- * onto an existing file, so only for `EEXIST`/`EPERM` does the old target get
- * unlinked first — a fallback that keeps Windows working without giving POSIX
- * the no-file window.
- */
-function renameOver(temporary: string, target: string): void {
-  try {
-    renameSync(temporary, target);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code !== "EEXIST" && code !== "EPERM") throw err;
-    try {
-      unlinkSync(target);
-    } catch {
-      // Already gone: the rename below is then the plain POSIX case.
-    }
-    renameSync(temporary, target);
-  }
-}
-
-/**
- * Atomically replace `target` with `content`: write a unique sibling temp file,
- * then rename it over the target. Nothing is unlinked before the rename, so a
- * concurrent reader always sees a complete file.
- *
- * Deliberately synchronous, and used by BOTH save paths: the locked critical
- * section then contains no `await`, so a sibling `saveSync` in this same process
- * cannot block the event loop under a holder that is waiting to be resumed — it
- * would spin out its budget and then write unlocked from a stale view.
- */
-function replaceFileSync(target: string, content: string): void {
-  mkdirSync(dirname(target), { recursive: true });
-  const temporary = uniqueTmpPath(target);
-  try {
-    writeFileSync(temporary, content, "utf-8");
-    renameOver(temporary, target);
-  } catch (err) {
-    // Best-effort cleanup so a failed write never leaves an orphan `.tmp`
-    try { unlinkSync(temporary); } catch {}
-    throw err;
-  }
-}
-
-/**
- * Options controlling {@link ActiveRoleStore.prune} and
- * {@link ActiveRoleStore.load}.
- */
-export interface ActiveRoleStoreOptions {
-  /** TTL in ms; entries older than this are pruned. Defaults to 30 days. */
-  ttlMs?: number;
-  /** Maximum sessions retained. Defaults to 200. */
-  maxSessions?: number;
-  /**
-   * Live-session census — the session ids that still exist in the harness
-   * (`ctx.sessions.list()` mapped to ids). May be a snapshot or a provider so
-   * a caller can read the census fresh at load time. When supplied, a stale
-   * entry whose session is still present is retained (a disposed session that
-   * is still reloadable is not deleted); an entry is evicted only when it is
-   * absent from the census AND older than the TTL. Omit it to fall back to
-   * TTL-only eviction.
-   */
-  liveSessionIds?: Iterable<string> | (() => Iterable<string>);
-}
-
-/**
  * Workspace-scoped store for dsh active-role selections.
  *
  * Construct with the workspace directory; all instances for the same physical
@@ -265,7 +139,7 @@ export class ActiveRoleStore {
   private readonly dirHash: string;
   private readonly ttlMs: number;
   private readonly maxSessions: number;
-  /** Census provider configured at construction; see {@link ActiveRoleStoreOptions.liveSessionIds}. */
+  /** Census provider configured at construction; see ActiveRoleStoreOptions.liveSessionIds. */
   private readonly liveSessionIds?: Iterable<string> | (() => Iterable<string>);
 
   /** Serializes async saves so a later write never interleaves an earlier one. */
@@ -293,20 +167,6 @@ export class ActiveRoleStore {
     return `${this.statePath()}${LOCK_SUFFIX}`;
   }
 
-  /** Serialize the in-memory map into the versioned envelope. */
-  private toFile(sessions: Map<string, ActiveRoleEntry>): string {
-    const entries = [...sessions.values()].map((e) => ({
-      sessionId: e.sessionId,
-      roleId: e.roleId,
-      updatedAt: e.updatedAt,
-    }));
-    return JSON.stringify(
-      { version: ACTIVE_ROLE_STORE_VERSION, sessions: entries } satisfies FileShape,
-      null,
-      2,
-    );
-  }
-
   /**
    * Persist `sessions`, merged over whatever another process has already
    * written.
@@ -325,21 +185,12 @@ export class ActiveRoleStore {
   }
 
   private async _doSave(sessions: Map<string, ActiveRoleEntry>): Promise<void> {
-    const target = this.statePath();
     try {
-      // The lock lives beside the target, so the directory must exist first.
-      mkdirSync(dirname(target), { recursive: true });
-      const lockPath = this.lockPath();
-      const locked = await this.acquireLock(lockPath);
-      try {
-        // Synchronous on purpose: no `await` between the merge read and the
-        // replace, so nothing in this process can interleave with the write.
-        replaceFileSync(target, this.toFile(this.mergeWithDisk(sessions)));
-      } finally {
-        if (locked) this.releaseLock(lockPath);
-      }
+      const { target, lockPath } = this.prepareWriteTarget();
+      const lock = await this.acquireLock(lockPath);
+      this.replaceUnderLock(target, sessions, lock);
     } catch (err) {
-      log.warn("ActiveRoleStore._doSave failed", err);
+      log.warn("ActiveRoleStore._doSave failed", { error: formatError(err) });
     }
   }
 
@@ -349,19 +200,35 @@ export class ActiveRoleStore {
    * Best-effort; failures are logged.
    */
   saveSync(sessions: Map<string, ActiveRoleEntry>): void {
-    const target = this.statePath();
     try {
-      // The lock lives beside the target, so the directory must exist first.
-      mkdirSync(dirname(target), { recursive: true });
-      const lockPath = this.lockPath();
-      const locked = this.acquireLockSync(lockPath);
-      try {
-        replaceFileSync(target, this.toFile(this.mergeWithDisk(sessions)));
-      } finally {
-        if (locked) this.releaseLock(lockPath);
-      }
+      const { target, lockPath } = this.prepareWriteTarget();
+      const lock = this.acquireLockSync(lockPath);
+      this.replaceUnderLock(target, sessions, lock);
     } catch (err) {
-      log.warn("ActiveRoleStore.saveSync failed", err);
+      log.warn("ActiveRoleStore.saveSync failed", { error: formatError(err) });
+    }
+  }
+
+  /** Ensure the state directory exists and return the target + lock paths. */
+  private prepareWriteTarget(): { target: string; lockPath: string } {
+    const target = this.statePath();
+    // The lock lives beside the target, so the directory must exist first.
+    mkdirSync(dirname(target), { recursive: true });
+    return { target, lockPath: this.lockPath() };
+  }
+
+  /** Replace the merged state under an optional lock, releasing it afterward. */
+  private replaceUnderLock(
+    target: string,
+    sessions: Map<string, ActiveRoleEntry>,
+    lock: HeldLock | undefined,
+  ): void {
+    try {
+      // Synchronous on purpose: no `await` between the merge read and the
+      // replace, so nothing in this process can interleave with the write.
+      replaceActiveRoleFileSync(target, serializeActiveRoleFile(this.mergeWithDisk(sessions)));
+    } finally {
+      if (lock) releaseLockFile(lock);
     }
   }
 
@@ -394,70 +261,28 @@ export class ActiveRoleStore {
       if (existing !== undefined && existing.updatedAt > entry.updatedAt) continue;
       merged.set(sessionId, entry);
     }
-    this.applyCap(merged, this.maxSessions);
+    applySessionCap(merged, this.maxSessions);
     return merged;
-  }
-
-  /**
-   * Try once to take the cross-process lock.
-   *
-   * `wx` is the whole mutex: the open fails with `EEXIST` exactly when the lock
-   * file exists. Answers `"held"` on success, `"busy"` when another writer
-   * holds it, and `"failed"` for anything else (permissions, a missing
-   * directory), which the caller treats as "write unlocked, best effort".
-   */
-  private tryLock(lockPath: string): "held" | "busy" | "failed" {
-    try {
-      closeSync(openSync(lockPath, "wx", 0o600));
-      return "held";
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST") return "busy";
-      log.warn("ActiveRoleStore could not create its lock", err);
-      return "failed";
-    }
-  }
-
-  /**
-   * Take over a lock whose mtime is older than {@link LOCK_STALE_MS} — the
-   * writer that made it is not coming back to release it — and report whether
-   * the caller should retry immediately. A lock that vanished between the
-   * failed create and this stat is also a retry, not a wait.
-   */
-  private breakStaleLock(lockPath: string): boolean {
-    let age: number;
-    try {
-      age = Date.now() - statSync(lockPath).mtimeMs;
-    } catch {
-      return true;
-    }
-    if (age <= LOCK_STALE_MS) return false;
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // Another writer broke it first; either way the next create decides.
-    }
-    return true;
   }
 
   /**
    * Wait for the cross-process lock, retrying every {@link LOCK_RETRY_MS} for
    * at most {@link LOCK_ASYNC_TIMEOUT_MS}.
    *
-   * @returns Whether the lock is held. On timeout the caller proceeds unlocked:
-   *   dropping the save would lose the caller's own entry, while the unlocked
-   *   merge-write still preserves everything it read.
+   * @returns The held lock, or `undefined` when the caller proceeds unlocked.
+   *   On timeout dropping the save would lose the caller's own entry, while
+   *   the unlocked merge-write still preserves everything it read.
    */
-  private async acquireLock(lockPath: string): Promise<boolean> {
+  private async acquireLock(lockPath: string): Promise<HeldLock | undefined> {
     const deadline = Date.now() + LOCK_ASYNC_TIMEOUT_MS;
     for (;;) {
-      const attempt = this.tryLock(lockPath);
-      if (attempt === "held") return true;
-      if (attempt === "failed") return false;
-      if (this.breakStaleLock(lockPath)) continue;
+      const attempt = tryLockFile(lockPath, log);
+      if (attempt.kind === "held") return attempt.lock;
+      if (attempt.kind === "failed") return undefined;
+      if (breakStaleLockFile(lockPath)) continue;
       if (Date.now() >= deadline) {
         log.warn("ActiveRoleStore lock wait timed out; writing unlocked", { lockPath });
-        return false;
+        return undefined;
       }
       await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
     }
@@ -466,29 +291,20 @@ export class ActiveRoleStore {
   /**
    * Synchronous counterpart of {@link acquireLock}: a bounded busy spin, so a
    * wedged sibling process cannot hold a flush or shutdown path open. Answers
-   * `false` after {@link LOCK_SYNC_TIMEOUT_MS}, and the caller proceeds
+   * `undefined` after {@link LOCK_SYNC_TIMEOUT_MS}, and the caller proceeds
    * unlocked for the reason given there.
    */
-  private acquireLockSync(lockPath: string): boolean {
+  private acquireLockSync(lockPath: string): HeldLock | undefined {
     const deadline = Date.now() + LOCK_SYNC_TIMEOUT_MS;
     for (;;) {
-      const attempt = this.tryLock(lockPath);
-      if (attempt === "held") return true;
-      if (attempt === "failed") return false;
-      if (this.breakStaleLock(lockPath)) continue;
+      const attempt = tryLockFile(lockPath, log);
+      if (attempt.kind === "held") return attempt.lock;
+      if (attempt.kind === "failed") return undefined;
+      if (breakStaleLockFile(lockPath)) continue;
       if (Date.now() >= deadline) {
         log.warn("ActiveRoleStore lock spin timed out; writing unlocked", { lockPath });
-        return false;
+        return undefined;
       }
-    }
-  }
-
-  /** Release the cross-process lock; one that cannot be removed is left to the stale rule. */
-  private releaseLock(lockPath: string): void {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // A lock file that outlives its write is broken by the stale rule.
     }
   }
 
@@ -519,40 +335,13 @@ export class ActiveRoleStore {
 
   /**
    * Read the state file tolerantly and answer its entries, or `null` when
-   * nothing usable was read (see {@link parseFile}). Shared by {@link load}
-   * and the merge inside every write, so a write can never interpret the file
-   * differently from a read. Takes no lock: the write side replaces the file
-   * atomically, so an unlocked read always sees a whole file.
+   * nothing usable was read. Shared by {@link load} and the merge inside every
+   * write, so a write can never interpret the file differently from a read.
+   * Takes no lock: the write side replaces the file atomically, so an unlocked
+   * read always sees a whole file.
    */
   private readEntries(): Map<string, ActiveRoleEntry> | null {
-    let raw: string;
-    try {
-      raw = readFileSync(this.statePath(), "utf-8");
-    } catch {
-      return null;
-    }
-    return parseFile(raw);
-  }
-
-  /**
-   * Resolve the live-session census for a prune call: the per-call override
-   * wins over the constructor default, and a provider is invoked fresh.
-   * Returns `undefined` when no census is configured (TTL-only eviction).
-   */
-  private resolveLiveIds(
-    options: ActiveRoleStoreOptions,
-  ): ReadonlySet<string> | undefined {
-    const configured = options.liveSessionIds ?? this.liveSessionIds;
-    if (configured === undefined) return undefined;
-    let ids: Iterable<string>;
-    try {
-      ids = typeof configured === "function" ? configured() : configured;
-    } catch (err) {
-      // A throwing census provider must not fail a load — fall back to TTL-only.
-      log.warn("live-session census provider failed; pruning by TTL only", err);
-      return undefined;
-    }
-    return ids instanceof Set ? ids : new Set(ids);
+    return readActiveRoleFile(this.statePath(), log);
   }
 
   /**
@@ -580,42 +369,11 @@ export class ActiveRoleStore {
     sessions: Map<string, ActiveRoleEntry>,
     options: ActiveRoleStoreOptions = {},
   ): Map<string, ActiveRoleEntry> {
-    const ttlMs = options.ttlMs ?? this.ttlMs;
-    const maxSessions = options.maxSessions ?? this.maxSessions;
-    const live = this.resolveLiveIds(options);
-    const now = Date.now();
-
-    for (const [sessionId, entry] of sessions) {
-      // Age unknown (migrated row) → keep; the cap still bounds growth.
-      if (entry.updatedAt <= 0) continue;
-      if (now - entry.updatedAt <= ttlMs) continue;
-      // Stale. With a census, a session that still exists is retained; without
-      // one, TTL alone evicts (the pre-census behaviour).
-      if (live !== undefined && live.has(sessionId)) continue;
-      sessions.delete(sessionId);
-    }
-
-    this.applyCap(sessions, maxSessions);
-
-    return sessions;
-  }
-
-  /**
-   * Bound a map at `maxSessions`, keeping the newest entries by `updatedAt`
-   * (ties broken by `sessionId`, so the result is deterministic). Shared by
-   * {@link prune} and the write-time merge, which must not let a merge grow the
-   * file past the same cap a load enforces.
-   */
-  private applyCap(
-    sessions: Map<string, ActiveRoleEntry>,
-    maxSessions: number,
-  ): void {
-    if (sessions.size <= maxSessions) return;
-    const sorted = [...sessions.values()].sort(
-      (a, b) => b.updatedAt - a.updatedAt || a.sessionId.localeCompare(b.sessionId),
+    return pruneActiveRoleEntries(
+      sessions,
+      options,
+      { ttlMs: this.ttlMs, maxSessions: this.maxSessions, liveSessionIds: this.liveSessionIds },
+      log,
     );
-    for (let i = Math.max(0, maxSessions); i < sorted.length; i++) {
-      sessions.delete(sorted[i].sessionId);
-    }
   }
 }

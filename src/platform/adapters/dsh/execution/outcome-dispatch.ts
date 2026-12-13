@@ -1,9 +1,3 @@
-import {
-  observeDshExecutionEvents,
-  readDshLastTurnDeclaration,
-  type DshTurnDeclarationReading,
-} from "./graph-observation.ts";
-import type { DshSessionEventLike } from "../session/session.ts";
 /**
  * dsh platform — the OUTCOME run path's dispatch delivery
  *
@@ -35,7 +29,7 @@ import type { DshSessionEventLike } from "../session/session.ts";
  * - the worker's prompt is the plan's own prompt plus the attempt handoff
  *   (`src/graph/host/delivery.ts`), which is the ONE channel the bearer
  *   credential travels over — and, when the attempt consumes upstream results,
- *   the INPUT VIEW the host materialized (D7): the producing node, its accepted
+ *   the INPUT VIEW the host materialized: the producing node, its accepted
  *   outcome, the producing attempt, the accepted data and the paths of the real
  *   files the worker reads. The view arrives WITH the delivery, materialized by
  *   the host adapter before this seam is called, so this adapter never reads a
@@ -55,10 +49,10 @@ import type { DshSessionEventLike } from "../session/session.ts";
  * "the execution did not start" fact the synchronous-throw path records, so a
  * restart asks the host and gets `absent` instead of guessing.
  *
- * THE PLATFORM PORTS (P2 part 2). The delivery also carries the three platform
- * answers the host layer asks for:
+ * THE PLATFORM PORTS. The delivery also carries the platform answers the host
+ * layer asks for:
  *
- * - {@link DshOutcomeDelivery.executionQuery} — the execution query (P2 item 5):
+ * - {@link DshOutcomeDelivery.executionQuery} — the execution query:
  *   the create call CARRIES the stable key
  *   (`graphId + "/dispatch:" + attemptId`) as the documented start-request
  *   `label`, and the host's child or descendant catalog is asked for the
@@ -68,16 +62,15 @@ import type { DshSessionEventLike } from "../session/session.ts";
  *   port's `prime` phase before the run path's synchronous window, and a child
  *   that is not found answers `unknown` — never `absent`, because a
  *   live-preferred listing cannot prove non-existence;
- * - {@link DshOutcomeDelivery.observeExecution} — the terminal-state read (P2
- *   item 6). dsh has no durable outcome read, so this answers `unknown` with
- *   that reason and the boot sweep reports the execution as explicitly
- *   unsettled;
- * - {@link DshOutcomeDelivery.watchCompletion} — the re-subscribe half (F4),
+ * - {@link DshOutcomeDelivery.observeExecution} — the terminal-state read.
+ *   dsh has no durable outcome read, so this answers `unknown` with that
+ *   reason and the boot sweep reports the execution as explicitly unsettled;
+ * - {@link DshOutcomeDelivery.watchCompletion} — the re-subscribe half,
  *   which answers `unsupported`: a run's `result` promise belongs to the
  *   process that started it, so a restarted process cannot re-establish the
  *   announcement.
  *
- * THE CANCEL PORT (P3). {@link DshOutcomeDelivery.cancelExecution} is what a
+ * THE CANCEL PORT. {@link DshOutcomeDelivery.cancelExecution} is what a
  * trusted cancel command reaches the platform through, and it is deliberately
  * conservative about what it calls CONFIRMED:
  *
@@ -101,282 +94,77 @@ import type { DshSessionEventLike } from "../session/session.ts";
  *   unauthorized interrupt. Since the structural host seam types `authority` as
  *   `unknown` and `interrupt()` returns void, this still claims nothing beyond
  *   "the interrupt was issued".
+ *
+ * The query/observation/reading ports live in `outcome-query-port.ts`, the
+ * completion watch port in `outcome-watch-port.ts` and the cancel port in
+ * `outcome-cancel-port.ts`; this module remains the facade for every public
+ * export.
  */
 
 import type {
   OutcomeDispatchEffectKey,
   OutcomeDispatchRequest,
-  OutcomeExecutionLookup,
-  OutcomeExecutionProbe,
   OutcomeExecutionQuery,
 } from "../../../../graph/outcome/dispatch-effects.ts";
 import { dispatchIdempotencyKeyOf } from "../../../../graph/outcome/dispatch-effects.ts";
 import type {
-  OutcomeExecutionCancelAnswer,
-  OutcomeExecutionCancelProbe,
   OutcomeExecutionCancellation,
 } from "../../../../graph/outcome/cancel.ts";
 import type {
-  DshSubagentDispatchRuntime,
-  DshSubagentResult,
-  DshSpawnRequestComposer,
-} from "./dispatch.ts";
-import { DshParentUnresolvedError } from "./dispatch.ts";
-import type { DshContentBlock, DshSubagentRun, DshSubagentStartRequest } from "../roles/agent-registrar.ts";
+  DshContentBlock,
+  DshSubagentRun,
+  DshSubagentStartRequest,
+} from "../roles/agent-registrar.ts";
 import { activationToRun } from "../roles/agent-registrar.ts";
+import { DshParentUnresolvedError } from "./dispatch.ts";
 import type { HostDispatchInvocation } from "../../../../graph/host/dispatch-host.ts";
-import type { HostExecutionIdentity } from "../../../../graph/host/execution-index.ts";
 import type {
   HostCompletionWatchPort,
   HostDerivedOutcome,
   HostDerivedOutcomePort,
-  HostExecutionObservation,
   HostExecutionObservationPort,
 } from "../../../../graph/host/outcome-host.ts";
 import { buildAttemptDeliveryPrompt } from "../../../../graph/host/delivery.ts";
-import { dshWorkerTaskToolAllowed } from "./graph-worker-helpers.ts";
 import type { DeliveredInputView } from "../../../../graph/host/input-view.ts";
 import { createSubLogger } from "../../../../logger.ts";
 import { setBoundedMap } from "../../../collections.ts";
-
-const DEFAULT_MAX_RETAINED_EXECUTIONS = 500;
-const DEFAULT_MAX_CHILD_LISTINGS = 200;
 import { errorText } from "../../../../utils/error-text.ts";
-
-/** Direct-child catalog fields used to correlate graph workers. */
-export interface DshSubagentChildRow {
-  readonly kind?: string;
-  readonly id: string;
-  readonly label?: string;
-  readonly activity?: string;
-  readonly mode?: string;
-}
-
-/** Current descendant catalog fields needed to select the declaring parent's children. */
-export interface DshSubagentDescendantRow extends DshSubagentChildRow {
-  readonly kind: "child" | "diagnostic";
-  readonly parentId: string;
-  readonly depth: number;
-}
-
-function isGraphWorkerChild(child: DshSubagentChildRow): boolean {
-  // rc3 startActivation publishes local workers as continuable children.
-  return child.mode === "one-shot" || child.mode === "continuable" ||
-    (child.mode === undefined && child.kind === "child");
-}
-
-/**
- * The listing half of the dsh subagent service (legacy `listChildren` or
- * current `listDescendants`). Declared here as an OPTIONAL extension rather than on the
- * shared dispatch surface because it is the query port's need alone: a runtime
- * double for the delivery path does not have to provide it, and a runtime
- * without it answers `unknown` instead of correlating.
- */
-export interface DshSubagentCatalogLike {
-  listChildren?(
-    parentSessionId: string,
-    signal?: AbortSignal,
-  ): Promise<readonly DshSubagentChildRow[]>;
-  listDescendants?(
-    rootSessionId: string,
-    signal?: AbortSignal,
-  ): Promise<readonly DshSubagentDescendantRow[]>;
-  /**
-   * Interrupt one CHILD SESSION — the addressable cancellation surface of the
-   * dsh subagent runtime (contract §4.3:
-   * `interrupt(targetSessionId, authority): void`).
-   *
-   * OPTIONAL, like the listing above, because it belongs to the cancel port's
-   * needs alone. THE RETURN TYPE IS THE POINT: `void`. An interrupt says "the
-   * request was issued" and nothing about the run ending, so a caller can never
-   * read a confirmation out of it. Rolebox passes the live declaring ancestor
-   * as `{ kind: "ancestor", agent: liveParentAgent }`; the argument stays typed
-   * `unknown` structurally because the contract extract does not publish a
-   * shape for it. A missing live parent yields `unsupported`; a runtime that
-   * validates the authority and rejects it also surfaces as `unsupported`
-   * rather than as a cancellation.
-   */
-  interrupt?(targetSessionId: string, authority: unknown): void;
-}
-
-/** The dsh subagent surface the outcome dispatch adapter consumes. */
-export type DshOutcomeSubagentRuntime = DshSubagentDispatchRuntime &
-  DshSubagentCatalogLike;
-
-/** What the platform observed about one attempt. */
-export type DshOutcomeSettlement =
-  | { readonly kind: "completed"; readonly request: OutcomeDispatchRequest }
-  | {
-    readonly kind: "failed";
-    readonly request: OutcomeDispatchRequest;
-    readonly reason: string;
-  };
-
-export interface DshOutcomeDeliveryOptions {
-  /** Cap on retained terminal/derived executions (default 500). */
-  readonly maxRetainedExecutions?: number;
-  /** Cap on cached child-session listings (default 200). */
-  readonly maxChildListings?: number;
-  readonly readExecutionEvents?: (id: string) => Promise<readonly DshSessionEventLike[] | undefined>;
-  /**
-   * Build execution guidance for the dispatch message, without role content.
-   * The dsh entry registers the role separately in the child's system section.
-   * A host that omits this starts with the bare attempt-delivery prompt.
-   */
-  readonly workerExecutionPrompt?: (
-    request: OutcomeDispatchRequest,
-    inputView: DeliveredInputView | undefined,
-  ) => string | undefined;
-  /**
-   * Optional call-site spawn composer ({@link DshSpawnRequestComposer}) — the
-   * dsh entry wires it to `DshAgentRegistrar.composeSpawnRequest` so a graph
-   * worker still receives its role's model override. `workerExecutionPrompt`
-   * suppresses the role prepend and parent session context in this message.
-   */
-  readonly composeRequest?: DshSpawnRequestComposer;
-  readonly startWorker?: (label: string, start: () => Promise<DshSubagentRun>, request: OutcomeDispatchRequest) => Promise<DshSubagentRun>;
-  readonly subscribeExecutionEvents?: (id: string, listener: (events: readonly DshSessionEventLike[]) => void) => (() => void);
-  /** `ctx.subagents` — the dsh subagent runtime. */
-  readonly subagents: DshOutcomeSubagentRuntime;
-  /**
-   * Resolve the live parent `Agent` for the graph's invoking session, exactly
-   * as the legacy dsh dispatch path did (probe `ctx.agents`).
-   */
-  readonly parentResolver?: (sessionId: string) => unknown;
-  /** Reports one attempt's terminal observation (completion or failure). */
-  readonly onSettled: (settlement: DshOutcomeSettlement) => void;
-  /**
-   * Reports a start that failed asynchronously, with the stable effect key so
-   * the host can release the claim it took before delivery.
-   */
-  readonly onStartFailed: (
-    request: OutcomeDispatchRequest,
-    effect: OutcomeDispatchEffectKey,
-    reason: string,
-  ) => void;
-  /**
-   * Reports the dsh subagent run the platform actually created, as soon as its
-   * id is known. This is the host fact that turns the execution registry's
-   * `creating` row into `created`; a host that omits it leaves the effect
-   * `unknown` after a restart — reported as unsettled, never re-dispatched.
-   */
-  readonly onStarted?: (
-    request: OutcomeDispatchRequest,
-    effect: OutcomeDispatchEffectKey,
-    execution: HostExecutionIdentity,
-  ) => void;
-  /**
-   * How long a cancellation may wait for the platform's OWN confirmation — the
-   * run's `result` promise reporting `stopReason === "aborted"` — before the
-   * port answers `requested` instead. Defaults to
-   * {@link DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS}. The bound exists because "the
-   * dispose call returned" is not "the run ended": a run that outlives the bound
-   * stays VISIBLE and unsettled, and the next host window asks again.
-   */
-  readonly cancelConfirmTimeoutMs?: number;
-  /** Optional logger name override. */
-  readonly loggerName?: string;
-}
-
-/** Select registered, authorized task candidates, retaining the worker entry points. */
-export function resolveDshWorkerToolAllowList(options: {
-  readonly baseline: readonly string[];
-  readonly declared?: readonly string[] | undefined;
-  readonly inherited?: readonly string[];
-  readonly candidates: readonly string[];
-  readonly isRegistered: (name: string) => boolean;
-}): readonly string[] {
-  const registered = (name: string): boolean => {
-    try {
-      return options.isRegistered(name) === true;
-    } catch {
-      return false;
-    }
-  };
-  const allow = new Set<string>();
-  for (const name of options.baseline) {
-    if (registered(name)) allow.add(name);
-  }
-  for (const name of options.candidates) {
-    if (allow.has(name)) continue;
-    if (dshWorkerTaskToolAllowed(name, options.inherited) && registered(name)) allow.add(name);
-  }
-  return Object.freeze([...allow]);
-}
+import {
+  DEFAULT_MAX_CHILD_LISTINGS,
+  DEFAULT_MAX_RETAINED_EXECUTIONS,
+  observeRunOutcome,
+  settlementFromOutcome,
+  type DshLiveRun,
+  type DshOutcomeDeliveryOptions,
+  type DshRunObservation,
+  type DshSubagentChildRow,
+} from "./outcome-dispatch-contracts.ts";
+import { createCancelExecutionPort } from "./outcome-cancel-port.ts";
+import { createOutcomeQueryPorts } from "./outcome-query-port.ts";
+import { createCompletionWatchPort, stopCompletionWatchers } from "./outcome-watch-port.ts";
+export type {
+  DshOutcomeDeliveryOptions,
+  DshOutcomeSettlement,
+  DshOutcomeSubagentRuntime,
+  DshSubagentCatalogLike,
+  DshSubagentChildRow,
+  DshSubagentDescendantRow,
+} from "./outcome-dispatch-contracts.ts";
 
 /**
- * The default confirmation bound for a cancellation (P3): two seconds is long
- * enough for an in-process abort to settle a run and short enough that a
- * control command never appears to hang on a platform that cannot confirm.
+ * The dsh delivery seam. One instance is STATELESS about invocations: the
+ * session a run is composed under arrives with each delivery as the host's own
+ * attribution of the graph's declaring invocation.
  */
-const DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS = 2_000;
-
-/** What one dsh run's own result promise reported — the abort confirmation. */
-interface DshRunObservation {
-  /** The run's stop reason, when its result promise resolved. */
-  readonly stopReason?: DshSubagentResult["stopReason"];
-  /** Why the result promise rejected, when it did. */
-  readonly failure?: string;
-}
-
-/**
- * ONE RUN THIS PROCESS STARTED, kept for the cancel port (P3).
- *
- * A dsh run is addressable only through the handle `start()` returned, so a
- * cancellation is possible exactly while this process holds that handle. The
- * observation is the SAME result promise the delivery already awaits: its
- * `stopReason` is the platform's confirmation that the run ended, and nothing
- * else in this adapter's reach says so.
- */
-interface DshLiveRun {
-  readonly controller: AbortController;
-  readonly run: DshSubagentRun;
-  readonly observed: Promise<DshRunObservation>;
-}
-
-/**
- * The dsh delivery seam. One instance per host process, and STATELESS about
- * invocations: the session a run is composed under arrives with each delivery
- * as the host's own attribution of the graph's declaring invocation.
- */
-/**
- * One total last-turn reading, projected onto the HOST's own port vocabulary
- * (DEFECT 2).
- *
- * The mapping is total and LOSSLESS in both directions: a `declared` reading
- * carries the outcome id, the payload and the evidence references the WORKER
- * named — this adapter neither chooses nor completes any of them — and every
- * negative reading (`absent`, `ambiguous`, `malformed`) carries the reader's own
- * reason, so the host reports what happened instead of settling. Nothing here
- * can invent a reading: the input is the pure reader's closed answer.
- */
-function derivedOutcomeOfReading(reading: DshTurnDeclarationReading): HostDerivedOutcome {
-  if (reading.kind !== "declared") return Object.freeze(reading);
-  const declaration = reading.declaration;
-  return Object.freeze({
-    kind: "declared" as const,
-    outcomeId: declaration.outcomeId,
-    ...(declaration.data === undefined ? {} : { data: declaration.data }),
-    ...(declaration.evidenceRefs === undefined
-      ? {}
-      : { evidenceRefs: declaration.evidenceRefs }),
-    derivation: Object.freeze({
-      eventIndex: declaration.derivation.eventIndex,
-      turnIndex: declaration.derivation.turnIndex,
-    }),
-  });
-}
-
-/** One `unknown` execution answer, with the platform's own reason. */
-function unknownAnswer(reason: string): OutcomeExecutionLookup {
-  return Object.freeze({ kind: "unknown" as const, reason });
-}
-
 export class DshOutcomeDelivery {
   private readonly log;
+  private readonly maxRetainedExecutions: number;
+  private readonly maxChildListings: number;
+  private closed = false;
+  private readonly watchers = new Set<() => void>();
   /**
    * The child listings this process has read, per parent session, keyed by the
-   * parent the create was composed under (F3).
+   * parent the create was composed under.
    *
    * The query port primes it before the run path's synchronous window; lookup
    * reads it and nothing else. A parent with no listing has not been asked (or
@@ -385,8 +173,8 @@ export class DshOutcomeDelivery {
    */
   private readonly childListings = new Map<string, readonly DshSubagentChildRow[]>();
   /**
-   * THE OWN LAST-TURN READINGS THIS PROCESS HAS TAKEN (DEFECT 2), keyed by the
-   * platform's own execution id.
+   * The own last-turn readings this process has taken, keyed by the platform's
+   * own execution id.
    *
    * A reading is recorded exactly where the adapter already reads a child's
    * session events AND the terminal observation is `completed` (the execution
@@ -398,422 +186,107 @@ export class DshOutcomeDelivery {
    * credential, and it is dropped with the adapter.
    */
   private readonly derivedOutcomes = new Map<string, HostDerivedOutcome>();
-  /**
-   * THE RUNS THIS PROCESS STARTED, keyed by the platform's own execution id
-   * (P3 cancel). A dsh run is addressable only through the handle its `start()`
-   * returned, so this map is exactly the set of executions a cancellation can
-   * reach from here; a run started by a PREVIOUS process is not in it, and the
-   * port says so instead of pretending otherwise. An entry is removed the moment
-   * the run's result promise settles.
-   */
-  private closed = false;
-  private readonly watchers = new Set<() => void>();
-  close(): void {
-    this.closed = true;
-    for (const stop of this.watchers) stop();
-    this.watchers.clear();
-    this.childListings.clear();
-    this.derivedOutcomes.clear();
-    this.terminalRuns.clear();
-    this.liveRuns.clear();
-  }
+  /** Terminal observations recorded by primed reads, completion watches or local run results. */
   private readonly terminalRuns = new Map<string, DshRunObservation>();
+  /**
+   * The runs this process started, keyed by the platform's own execution id. A
+   * dsh run is addressable only through the handle its `start()` returned, so
+   * this map is exactly the set of executions a cancellation can reach from
+   * here; a run started by a PREVIOUS process is not in it, and the port says
+   * so instead of pretending otherwise. An entry is removed the moment the
+   * run's result promise settles.
+   */
   private readonly liveRuns = new Map<string, DshLiveRun>();
-  private readonly maxRetainedExecutions: number;
-  private readonly maxChildListings: number;
+
+  /**
+   * THE PLATFORM EXECUTION QUERY PORT — see `outcome-query-port.ts`.
+   * Built in the constructor after the shared state maps exist.
+   */
+  readonly executionQuery: OutcomeExecutionQuery;
+  /** Terminal-state read port — see `outcome-query-port.ts`. */
+  readonly observeExecution: HostExecutionObservationPort;
+  /** Last-turn reading port — see `outcome-query-port.ts`. */
+  readonly derivedOutcomeOf: HostDerivedOutcomePort;
+  /** Completion watch port — see `outcome-watch-port.ts`. */
+  readonly watchCompletion: HostCompletionWatchPort;
+  /** The frozen cancel port; initialized in the constructor after `log`. */
+  readonly cancelExecution: OutcomeExecutionCancellation;
 
   constructor(private readonly opts: DshOutcomeDeliveryOptions) {
     this.log = createSubLogger(opts.loggerName ?? "dsh-outcome-dispatch");
     this.maxRetainedExecutions = opts.maxRetainedExecutions ?? DEFAULT_MAX_RETAINED_EXECUTIONS;
     this.maxChildListings = opts.maxChildListings ?? DEFAULT_MAX_CHILD_LISTINGS;
+    const queryPorts = createOutcomeQueryPorts({
+      opts,
+      log: this.log,
+      isClosed: () => this.closed,
+      childListings: this.childListings,
+      derivedOutcomes: this.derivedOutcomes,
+      terminalRuns: this.terminalRuns,
+      liveRuns: this.liveRuns,
+      maxRetainedExecutions: this.maxRetainedExecutions,
+      maxChildListings: this.maxChildListings,
+    });
+    this.executionQuery = queryPorts.executionQuery;
+    this.observeExecution = queryPorts.observeExecution;
+    this.derivedOutcomeOf = queryPorts.derivedOutcomeOf;
+    this.watchCompletion = createCompletionWatchPort({
+      opts,
+      log: this.log,
+      isClosed: () => this.closed,
+      terminalRuns: this.terminalRuns,
+      derivedOutcomes: this.derivedOutcomes,
+      watchers: this.watchers,
+      maxRetainedExecutions: this.maxRetainedExecutions,
+    });
+    this.cancelExecution = createCancelExecutionPort({
+      opts,
+      liveRuns: this.liveRuns,
+      log: this.log,
+    });
   }
 
-  private childListing(): DshSubagentCatalogLike["listChildren"] {
-    const subagents = this.opts.subagents;
-    if (subagents.listChildren !== undefined) return subagents.listChildren.bind(subagents);
-    const listDescendants = subagents.listDescendants;
-    if (listDescendants === undefined) return undefined;
-    return async (parentSessionId, signal) =>
-      (await listDescendants.call(subagents, parentSessionId, signal)).filter(
-        row => row.kind === "child" && row.parentId === parentSessionId && row.depth === 1,
-      );
-  }
-
-  /**
-   * THE PLATFORM EXECUTION QUERY PORT (P2 item 5 / F3).
-   *
-   * `prime` reads confirmed child executions directly and lists parents only
-   * for dispatches without a confirmed binding, so the answers are
-   * ready before the run path asks. `lookup` then correlates a probe with a
-   * child by the DURABLE LABEL the create carried
-   * ({@link dispatchIdempotencyKeyOf}), which is the one string both sides
-   * derive from the stable effect identity.
-   *
-   * WHAT IT ANSWERS, AND WHAT IT REFUSES TO. A child carrying that label IS the
-   * execution: `created`, naming the child session id, which the dsh contract
-   * makes equal to the subagent run id the delivery would have confirmed. Two
-   * children with the label are AMBIGUOUS, and no child means `unknown` — never
-   * `absent`. dsh's listing is live-preferred (without session persistence a
-   * child that finished while no process was listening is not listed), so a
-   * missing child cannot prove the execution never existed, and only a proof may
-   * release a create right.
-   */
-  readonly executionQuery: OutcomeExecutionQuery = Object.freeze({
-    lookup: (probe: OutcomeExecutionProbe): OutcomeExecutionLookup => {
-      const listing = this.childListing();
-      if (listing === undefined) {
-        return unknownAnswer(
-          "this dsh build exposes neither ctx.subagents.listChildren nor listDescendants, so a subagent run cannot " +
-          "be correlated with the dispatch effect that created it",
-        );
-      }
-      const parentSessionId = probe.invocation?.sessionId;
-      if (parentSessionId === undefined || parentSessionId.length === 0) {
-        return unknownAnswer(
-          "the graph's declaring invocation is not recorded (or names no session), so there " +
-          "is no parent whose children could be listed for effect " +
-          JSON.stringify(probe.effect.effectId),
-        );
-      }
-      const children = this.childListings.get(parentSessionId);
-      if (children === undefined) {
-        return unknownAnswer(
-          "no child listing has been read for the declaring invocation in this process — the " +
-          "platform query port is primed by the host's own recovery window before the run " +
-          "path asks, and an unprimed question is never answered on a guess",
-        );
-      }
-      const label = dispatchIdempotencyKeyOf(probe.effect);
-      const matches = children.filter(
-        (child) => isGraphWorkerChild(child) && child.label === label,
-      );
-      if (matches.length === 1) {
-        const child = matches[0];
-        if (child !== undefined) {
-          return Object.freeze({
-            kind: "created" as const,
-            execution: Object.freeze({ executionId: child.id }),
-          });
-        }
-      }
-      if (matches.length > 1) {
-        return unknownAnswer(
-          "more than one child of session " +
-          JSON.stringify(parentSessionId) +
-          " carries the stable label " +
-          JSON.stringify(label) +
-          " — an ambiguous correlation cannot say which execution belongs to effect " +
-          JSON.stringify(probe.effect.effectId),
-        );
-      }
-      return unknownAnswer(
-        "no listed child of session " +
-        JSON.stringify(parentSessionId) +
-        " carries the stable label " +
-        JSON.stringify(label) +
-        " — dsh's listing is live-preferred (a child that finished while no process was " +
-        "listening, or one in a profile without session persistence, is not listed), so " +
-        "this is NOT a proof that no execution exists and the effect stays blocked",
-      );
-    },
-    prime: async (probes: readonly OutcomeExecutionProbe[]): Promise<void> => {
-      const parents = new Set<string>();
-      for (const probe of probes) {
-        if (probe.execution !== undefined) {
-          await this.readExecutionObservation(probe.execution.executionId, dispatchIdempotencyKeyOf(probe.effect));
-          continue;
-        }
-        const parentSessionId = probe.invocation?.sessionId;
-        if (parentSessionId !== undefined && parentSessionId.length > 0) {
-          parents.add(parentSessionId);
-        }
-      }
-      const listing = this.childListing();
-      if (listing === undefined) return;
-      for (const parentSessionId of parents) {
-        try {
-          const children = await listing.call(this.opts.subagents, parentSessionId);
-          setBoundedMap(this.childListings, parentSessionId, Object.freeze([...children]), this.maxChildListings);
-          const labels = new Set(probes
-            .filter(probe => probe.execution === undefined && probe.invocation?.sessionId === parentSessionId)
-            .map(probe => dispatchIdempotencyKeyOf(probe.effect)));
-          for (const child of children) {
-            if (!isGraphWorkerChild(child) || !child.label || !labels.has(child.label)) continue;
-            await this.readExecutionObservation(child.id, child.label);
-          }
-        } catch (error) {
-          // An unreadable listing is NOT an empty one: the parent's reading is
-          // dropped, so its probes answer unknown and stay blocked.
-          this.childListings.delete(parentSessionId);
-          this.log.warn("dsh outcome dispatch: child listing failed", {
-            parentSessionId,
-            error: errorText(error),
-          });
-        }
-      }
-    },
-  });
-
-  private async readExecutionObservation(executionId: string, label: string): Promise<void> {
-    if (this.opts.readExecutionEvents === undefined) return;
-    this.terminalRuns.delete(executionId);
-    this.derivedOutcomes.delete(executionId);
-    try {
-      const events = await this.opts.readExecutionEvents(executionId);
-      if (events === undefined) return;
-      const observation = observeDshExecutionEvents(events, label);
-      const reading = observation.kind === "completed"
-        ? derivedOutcomeOfReading(readDshLastTurnDeclaration(events, label))
-        : undefined;
-      if (observation.kind === "completed") setBoundedMap(this.terminalRuns, executionId, { stopReason: "completed" }, this.maxRetainedExecutions);
-      if (observation.kind === "failed") setBoundedMap(this.terminalRuns, executionId, { failure: observation.reason }, this.maxRetainedExecutions);
-      if (reading !== undefined) setBoundedMap(this.derivedOutcomes, executionId, reading, this.maxRetainedExecutions);
-    } catch (error) {
-      this.log.warn("dsh outcome dispatch: execution events unreadable", { executionId, error: errorText(error) });
-    }
-  }
-
-  /** Terminal reads come from execution events or local run results; missing evidence stays unknown. */
-  readonly observeExecution: HostExecutionObservationPort = (execution) => {
-    const observed = this.terminalRuns.get(execution.executionId);
-    if (observed !== undefined) {
-      return observed.stopReason === "completed" ? { kind: "completed" } : {
-        kind: "failed", reason: observed.failure ?? "dsh execution ended: " + observed.stopReason,
-      };
-    }
-    if (this.liveRuns.has(execution.executionId)) return { kind: "running" };
-    return { kind: "unknown", reason: "The dsh runtime has no durable outcome read for this execution" };
-  };
-
-  /**
-   * THE PLATFORM'S LAST-TURN READING PORT (DEFECT 2).
-   *
-   * The host's second question about a finished execution: what did the
-   * WORKER'S OWN LAST TURN declare? This adapter answers from the readings it
-   * has actually taken ({@link DshOutcomeDelivery.derivedOutcomes}) — the same
-   * events it read to observe the end, run through the pure
-   * `readDshLastTurnDeclaration` reader — and it answers `unavailable` when it
-   * has taken none for that execution in this process. It NEVER fabricates a
-   * reading: no events, no declaration, and no default outcome id exists here.
-   *
-   * The answer is a reading, not a settlement: the host hands a `declared` one
-   * to the runtime, which authenticates it against the host's own confirmed
-   * execution and lets the PLAN decide whether that outcome exists and passes
-   * its declared gates.
-   */
-  readonly derivedOutcomeOf: HostDerivedOutcomePort = (execution) =>
-    this.derivedOutcomes.get(execution.executionId) ?? {
-      kind: "unavailable",
-      reason:
-        "no last-turn reading has been taken for this execution in this process",
-    };
-
-  /**
-   * THE PLATFORM COMPLETION WATCH PORT (F4) — unsupported on dsh.
-   *
-   * A dsh subagent run's terminal announcement is its `result` promise, held by
-   * the process that called `start`. There is no durable subscription a
-   * restarted process could re-establish — `ctx.subagents` exposes no "tell me
-   * when this run ends" for a child this process did not start — so this port
-   * says so, and the host REPORTS the executions it cannot keep observing
-   * instead of pretending they are covered.
-   */
-  readonly watchCompletion: HostCompletionWatchPort = (entry, onEnded) => {
-    if (!this.opts.subscribeExecutionEvents) return "unsupported";
-    const label = dispatchIdempotencyKeyOf({ graphId: entry.graphId, attemptId: entry.attemptId, effectId: "dispatch:" + entry.attemptId });
-    const stop = this.opts.subscribeExecutionEvents(entry.executionId, events => {
-      if (this.closed) return;
-      // THE WATCH PATH IS FAIL-SAFE, EXACTLY AS THE PRIME PATH IS (Totality 2).
-      // An announced end whose events cannot be READ is not an end this adapter
-      // may act on: the exception is contained HERE, because a subscription
-      // callback is called by the platform and an escaping throw has no catcher
-      // on this path. Nothing is recorded — no terminal run, no reading — so the
-      // host keeps reporting the execution unsettled, and the subscription stays
-      // armed so a later, readable announcement can still be observed.
-      let observation: HostExecutionObservation;
-      let reading: HostDerivedOutcome | undefined;
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    stopCompletionWatchers(this.watchers, this.log);
+    const liveRuns = [...this.liveRuns.values()];
+    this.liveRuns.clear();
+    for (const live of liveRuns) {
       try {
-        observation = observeDshExecutionEvents(events, label);
-        if (observation.kind !== "completed" && observation.kind !== "failed") return;
-        // THE SAME READING, TAKEN FROM THE ANNOUNCED END'S OWN EVENTS (DEFECT 2):
-        // the watch is the other point where this adapter holds the child's
-        // session, and a completed end is what makes a declaration readable.
-        // BOTH reads happen BEFORE any state changes, so a throw can leave no
-        // half-recorded execution behind.
-        reading = observation.kind === "completed"
-          ? derivedOutcomeOfReading(readDshLastTurnDeclaration(events, label))
-          : undefined;
+        live.controller.abort("dsh outcome delivery closed");
       } catch (error) {
-        this.log.warn("dsh outcome dispatch: announced execution events unreadable", {
-          executionId: entry.executionId,
+        this.log.warn("dsh outcome dispatch: aborting a live run on close failed", {
           error: errorText(error),
         });
-        return;
       }
-      setBoundedMap(this.terminalRuns, entry.executionId, observation.kind === "completed" ? { stopReason: "completed" } : { failure: observation.reason }, this.maxRetainedExecutions);
-      if (reading !== undefined) setBoundedMap(this.derivedOutcomes, entry.executionId, reading, this.maxRetainedExecutions);
-      stop(); this.watchers.delete(stop);
-      onEnded();
-    });
-    this.watchers.add(stop);
-    return "watching";
-  };
-
-  /**
-   * THE PLATFORM CANCEL PORT (P3).
-   *
-   * TWO PATHS, AND NEITHER OF THEM CLAIMS MORE THAN DSH SUBSTANTIATES:
-   *
-   * 1. THIS PROCESS STARTED THE EXECUTION. `run.dispose()` is the abort surface
-   *    the contract documents, and the start request's own `AbortSignal` is the
-   *    caller-owned cancellation it was composed with; both are applied. The
-   *    CONFIRMATION is the run's `result` promise resolving with
-   *    `stopReason === "aborted"`, awaited for
-   *    {@link DshOutcomeDeliveryOptions.cancelConfirmTimeoutMs}. Confirmed only
-   *    when the platform actually reported that end; otherwise `requested` —
-   *    the dispose was issued and nothing substantiated the run ending.
-   * 2. ANOTHER PROCESS STARTED IT. No handle exists here. dsh's addressable
-   *    surface is `SubagentRuntime.interrupt(targetSessionId, authority)`,
-   *    which returns `void` (contract §4.3), so it can only ever answer
-   *    `requested` — and only when the runtime exposes it at all. The target is
-   *    the execution id the HOST recorded, which the dsh contract makes equal to
-   *    the published child session id; the `authority` argument is the live
-   *    declaring ancestor resolved from the invocation session
-   *    (`{ kind: "ancestor", agent: liveParentAgent }`). Without that live
-   *    parent the call is not issued and the answer is `unsupported`.
-   *
-   * A probe that names no execution is `unsupported`: there is nothing to
-   * address. So is a runtime whose `interrupt` throws — the failure is reported
-   * without quoting the run's own text.
-   */
-  readonly cancelExecution: OutcomeExecutionCancellation = Object.freeze({
-    cancel: async (probe: OutcomeExecutionCancelProbe): Promise<OutcomeExecutionCancelAnswer> => {
-      const executionId = probe.execution?.executionId;
-      if (executionId === undefined || executionId.length === 0) {
-        return Object.freeze({
-          kind: "unsupported" as const,
-          reason:
-            "the host holds no confirmed dsh execution for attempt " +
-            JSON.stringify(probe.effect.attemptId) +
-            " (a create whose confirmation never arrived names no run, and a dsh run is " +
-            "addressable only by the id its start() returned), so there is nothing to cancel — " +
-            "the execution stays visible and is NOT reported as cancelled",
-        });
-      }
-      const live = this.liveRuns.get(executionId);
-      if (live !== undefined) {
-        let disposed = true;
-        try {
-          live.controller.abort(
-            "cancelled by a trusted graph control command",
-          );
-        } catch (error) {
-          disposed = false;
-          this.log.warn("dsh outcome cancel: aborting the start signal failed", {
-            executionId,
-            error: errorText(error),
-          });
-        }
-        try {
-          await live.run.dispose();
-        } catch (error) {
-          disposed = false;
-          this.log.warn("dsh outcome cancel: disposing the run failed", {
-            executionId,
-            error: errorText(error),
-          });
-        }
-        const aborted = await this.awaitRunAbort(live.observed);
-        if (aborted) {
-          return Object.freeze({
-            kind: "confirmed" as const,
-            reason:
-              "the dsh subagent run " +
-              JSON.stringify(executionId) +
-              " reported stopReason 'aborted' after its run handle was disposed, which is the " +
-              "platform's own confirmation that the execution ended",
-          });
-        }
-        return Object.freeze({
-          kind: "requested" as const,
-          reason:
-            (disposed
-              ? "the dsh run handle of execution "
-              : "cancelling dsh execution ") +
-            JSON.stringify(executionId) +
-            (disposed ? " was aborted and disposed" : " failed") +
-            ", but the run's result promise has not reported its end within " +
-            String(this.cancelConfirmTimeoutMs()) +
-            " ms — the request was issued and dsh CONFIRMED NOTHING, so the execution stays " +
-            "visible and unsettled",
-        });
-      }
-      const interrupt = this.opts.subagents.interrupt;
-      if (interrupt === undefined) {
-        return Object.freeze({
-          kind: "unsupported" as const,
-          reason:
-            "execution " +
-            JSON.stringify(executionId) +
-            " was not started by this process (no live run handle) and this dsh build exposes " +
-            "no SubagentRuntime.interrupt, so the run cannot be addressed for cancellation — it " +
-            "stays visible and is NOT reported as cancelled",
-        });
-      }
-      try {
-        // Recovered workers remain scoped to the live declaring ancestor.
-        const parent = probe.invocation?.sessionId === undefined ? undefined : this.opts.parentResolver?.(probe.invocation.sessionId);
-        if (!parent) return { kind: "unsupported", reason: "The owning parent agent is not available to authorize interruption" };
-        interrupt.call(this.opts.subagents, executionId, { kind: "ancestor", agent: parent });
-      } catch (error) {
-        return Object.freeze({
-          kind: "unsupported" as const,
-          reason:
-            "the dsh interrupt() call for child session " +
-            JSON.stringify(executionId) +
-            " threw, so the cancellation was NOT issued (" +
-            errorText(error) +
-            ") — the execution stays visible",
-        });
-      }
-      return Object.freeze({
-        kind: "requested" as const,
-        reason:
-          "the dsh interrupt() was issued for child session " +
-          JSON.stringify(executionId) +
-          " (the execution the host recorded), but SubagentRuntime.interrupt returns void and " +
-          "this process holds no run handle to observe, so the platform substantiated nothing — " +
-          "the execution stays visible and unsettled until a later window confirms it",
-      });
-    },
-  });
-
-  /** The configured confirmation bound, in milliseconds. */
-  private cancelConfirmTimeoutMs(): number {
-    const configured = this.opts.cancelConfirmTimeoutMs;
-    return configured === undefined || configured < 0
-      ? DEFAULT_CANCEL_CONFIRM_TIMEOUT_MS
-      : configured;
+      this.disposeRunSafely(live.run, "close");
+    }
+    this.childListings.clear();
+    this.derivedOutcomes.clear();
+    this.terminalRuns.clear();
   }
 
-  /**
-   * Wait, for a bounded time, for the run's own result promise to report an
-   * ABORT. `true` means the platform confirmed the run ended aborted; the
-   * bound expiring is `false` — a request, never a confirmation.
-   */
-  private async awaitRunAbort(observed: Promise<DshRunObservation>): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Best-effort run disposal for close/start-race paths; never throws. */
+  private disposeRunSafely(run: DshSubagentRun, executionId: string): void {
     try {
-      const outcome = await Promise.race([
-        observed,
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), this.cancelConfirmTimeoutMs());
-        }),
-      ]);
-      if (outcome === undefined) return false;
-      return outcome.stopReason === "aborted";
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      if ((run as unknown) === null || typeof run !== "object") return;
+      if (typeof run.dispose !== "function") return;
+      const result: unknown = run.dispose();
+      if (result !== null && (typeof result === "object" || typeof result === "function")
+        && typeof (result as { then?: unknown }).then === "function") {
+        void Promise.resolve(result).catch((error) => {
+          this.log.warn("dsh outcome dispatch: disposing a live run failed", {
+            executionId,
+            error: errorText(error),
+          });
+        });
+      }
+    } catch (error) {
+      this.log.warn("dsh outcome dispatch: disposing a live run failed", {
+        executionId,
+        error: errorText(error),
+      });
     }
   }
 
@@ -831,6 +304,9 @@ export class DshOutcomeDelivery {
     invocation?: HostDispatchInvocation,
     inputView?: DeliveredInputView,
   ): void => {
+    if (this.closed) {
+      throw new Error("dsh outcome dispatch: delivery is closed; refusing to start a new run");
+    }
     const agent = request.agent;
     if (this.opts.subagents.getProvider) {
       const provider = this.opts.subagents.getProvider(agent);
@@ -878,8 +354,9 @@ export class DshOutcomeDelivery {
       ...baseRequest,
       ...(workerExecutionPrompt === undefined ? {} : { prompt: [{ type: "text", text: workerExecutionPrompt } as DshContentBlock, ...baseRequest.prompt] }),
     };
-    // The start itself is a promise; the delivery contract is synchronous. A
-    // rejection is reported as a failed start (nothing was observed running).
+    // The start itself is a promise; the delivery contract is synchronous.
+    // Synchronous throws and promise rejections are both reported as a failed
+    // start through onStartFailed (nothing was observed running).
     const start = () => this.opts.subagents.startActivation({
       ...startRequest,
       provider: agent,
@@ -893,73 +370,91 @@ export class DshOutcomeDelivery {
       // session-persistence service that `delivery: "parent"` requires.
       delivery: "caller",
     }).then(activationToRun);
-    void Promise.resolve(this.opts.startWorker ? this.opts.startWorker(dispatchIdempotencyKeyOf(effect), start, request) : start()).then(
-      (run) => {
-        // The platform named the execution, so the host can record the fact it
-        // created. Reported before the result is observed: a completion that
-        // arrives immediately still finds a `created` row.
-        try {
-          this.opts.onStarted?.(request, effect, { executionId: run.id });
-        } catch (err) {
-          this.log.warn("dsh outcome dispatch: onStarted continuation failed", {
-            graphId: request.graphId,
-            attemptId: request.attemptId,
-            executionId: run.id,
-            error: errorText(err),
-          });
-        }
-        // THE RUN IS ADDRESSABLE HERE FROM NOW ON (P3 cancel). The observation
-        // is the SAME result promise the delivery reports from, so the abort
-        // confirmation the cancel port reads and the completion/failure report
-        // below can never disagree: one platform fact, read once.
-        const observed: Promise<DshRunObservation> = Promise.resolve(run.result).then(
-          (result: DshSubagentResult) =>
-            Object.freeze({ stopReason: result.stopReason }),
-          (err: unknown) => Object.freeze({ failure: errorText(err) }),
-        );
-        this.liveRuns.set(run.id, { controller, run, observed });
-        void observed
-          .then((outcome) => {
-            setBoundedMap(this.terminalRuns, run.id, outcome, this.maxRetainedExecutions);
-            this.liveRuns.delete(run.id);
-            if (this.closed) return;
-            this.opts.onSettled(
-              outcome.stopReason === "completed"
-                ? { kind: "completed", request }
-                : {
-                  kind: "failed",
-                  request,
-                  reason:
-                    outcome.failure === undefined
-                      ? "the dsh subagent run ended with stopReason " +
-                      JSON.stringify(outcome.stopReason)
-                      : "the subagent run result rejected: " + outcome.failure,
-                },
-            );
-          })
-          .catch((err: unknown) => {
-            this.log.warn("dsh outcome dispatch: onSettled continuation failed", {
-              graphId: request.graphId,
-              attemptId: request.attemptId,
-              executionId: run.id,
-              error: errorText(err),
-            });
-          });
-      },
-      (err: unknown) => {
-        this.log.warn("dsh outcome dispatch: subagent start rejected", {
-          graphId: request.graphId,
-          attemptId: request.attemptId,
-          error: errorText(err),
-        });
-        this.opts.onStartFailed(request, effect, errorText(err));
-      },
-    ).catch((err: unknown) => {
-      this.log.warn("dsh outcome dispatch: start continuation failed", {
+    const reportStartFailed = (
+      err: unknown,
+      message = "dsh outcome dispatch: subagent start rejected",
+    ): void => {
+      this.log.warn(message, {
         graphId: request.graphId,
         attemptId: request.attemptId,
         error: errorText(err),
       });
-    });
+      if (this.closed) return;
+      try {
+        this.opts.onStartFailed(request, effect, errorText(err));
+      } catch (callbackError) {
+        this.log.warn("dsh outcome dispatch: onStartFailed continuation failed", {
+          graphId: request.graphId,
+          attemptId: request.attemptId,
+          error: errorText(callbackError),
+        });
+      }
+    };
+    void Promise.resolve()
+      .then(() => this.opts.startWorker
+        ? this.opts.startWorker(dispatchIdempotencyKeyOf(effect), start, request)
+        : start())
+      .then(
+        (run) => {
+          let executionId = "unknown";
+          try {
+            executionId = run.id;
+            if (this.closed) {
+              this.disposeRunSafely(run, executionId);
+              return;
+            }
+            // The platform named the execution, so the host can record the fact it
+            // created. Reported before the result is observed: a completion that
+            // arrives immediately still finds a `created` row.
+            try {
+              this.opts.onStarted?.(request, effect, { executionId });
+            } catch (err) {
+              this.log.warn("dsh outcome dispatch: onStarted continuation failed", {
+                graphId: request.graphId,
+                attemptId: request.attemptId,
+                executionId,
+                error: errorText(err),
+              });
+            }
+            if (this.closed) {
+              this.disposeRunSafely(run, executionId);
+              return;
+            }
+            // THE RUN IS ADDRESSABLE HERE FROM NOW ON. The observation
+            // is the SAME result promise the delivery reports from, so the abort
+            // confirmation the cancel port reads and the completion/failure report
+            // below can never disagree: one platform fact, read once.
+            const observed: Promise<DshRunObservation> = observeRunOutcome(run);
+            this.liveRuns.set(executionId, { controller, run, observed });
+            void observed
+              .then((outcome) => {
+                if (this.closed) return;
+                setBoundedMap(this.terminalRuns, executionId, outcome, this.maxRetainedExecutions);
+                this.liveRuns.delete(executionId);
+                this.opts.onSettled(settlementFromOutcome(outcome, request));
+              })
+              .catch((err: unknown) => {
+                this.log.warn("dsh outcome dispatch: onSettled continuation failed", {
+                  graphId: request.graphId,
+                  attemptId: request.attemptId,
+                  executionId,
+                  error: errorText(err),
+                });
+              });
+          } catch (err) {
+            // A started handle that cannot be named/observed leaves nothing
+            // addressable: dispose it best-effort and report the start failure.
+            this.disposeRunSafely(run, executionId);
+            reportStartFailed(err, "dsh outcome dispatch: subagent start failed");
+          }
+        },
+        (err: unknown) => reportStartFailed(err),
+      ).catch((err: unknown) => {
+        this.log.warn("dsh outcome dispatch: start continuation failed", {
+          graphId: request.graphId,
+          attemptId: request.attemptId,
+          error: errorText(err),
+        });
+      });
   };
 }
