@@ -44,6 +44,11 @@ export interface TurnEndPipelineContext {
   artifacts: ArtifactStore;
   /** Hook-owned session→agent registry (sessionAgentRegistry). */
   sessionAgentRegistry: Map<string, string>;
+  /**
+   * Whether the current turn started with a genuine user message — forwarded
+   * to the builtin source's condition environment (`user_approval()`).
+   */
+  userMessagedThisTurn: boolean;
 }
 
 // ── Public API ────────────────────────────────────────────────────────
@@ -69,5 +74,6 @@ export async function runTurnEndPipeline(
     workspaceDir: deps.dir,
     sessionAgentRegistry: ctx.sessionAgentRegistry,
     session: deps.session,
+    userMessagedThisTurn: ctx.userMessagedThisTurn,
   });
 }

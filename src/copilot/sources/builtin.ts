@@ -46,6 +46,12 @@ export interface BuiltinContinuationContext {
   sessionAgentRegistry: Map<string, string>;
   /** Platform session client used to inject the continuation reminder. */
   session: ISessionClient;
+  /**
+   * Whether the current turn started with a genuine user message (not an
+   * auto-continue or synthetic reminder) — feeds CondEnv.userMessagedThisTurn
+   * so `continue_until: user_approval()` sees the real turn.
+   */
+  userMessagedThisTurn: boolean;
 }
 
 /** A declarative/handler evaluation outcome: complete means the function is done. */
@@ -89,7 +95,7 @@ function evaluateDeclarativeContinuation(
     state: st,
     artifacts: ctx.artifacts,
     requiredEvidence: fn.requires_evidence ?? [],
-    userMessagedThisTurn: false,
+    userMessagedThisTurn: ctx.userMessagedThisTurn,
     workspaceDir: ctx.workspaceDir,
   };
   if (evaluateCondition(fn.continue_until, env)) return { kind: "complete" };

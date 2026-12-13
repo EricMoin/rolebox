@@ -20,17 +20,21 @@ import {
   readCopilotFragmentFromYamlFile,
 } from "../../src/copilot/config-sources.ts";
 import { getRootLogger } from "../../src/logger.ts";
+import { projectConfigPath } from "../../src/loader/config-file.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+const detachTransports: Array<() => void> = [];
 
 /** Capture warnings emitted on the `copilot-config` channel. */
 function captureWarnings(): string[] {
   const warnings: string[] = [];
-  getRootLogger().attachTransport((entry) => {
+  const detach = getRootLogger().attachTransport((entry) => {
     if (entry.channel !== "copilot-config" || entry.level !== "warn") return;
     const message = entry["0"];
     if (typeof message === "string") warnings.push(message);
   });
+  if (typeof detach === "function") detachTransports.push(detach);
   return warnings;
 }
 
@@ -41,6 +45,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const detach of detachTransports.splice(0)) detach();
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -58,6 +63,9 @@ describe("config-sources — paths", () => {
     expect(PROJECT_CONFIG_RELATIVE_PATH).toBe(join(".rolebox", "config.json"));
     expect(projectCopilotConfigPath("/path/to/project")).toBe(
       join("/path/to/project", ".rolebox", "config.json"),
+    );
+    expect(projectCopilotConfigPath("/path/to/project")).toBe(
+      projectConfigPath("/path/to/project"),
     );
   });
 
@@ -118,6 +126,16 @@ describe("readCopilotFragmentFromJsonFile", () => {
     expect(existsSync(path)).toBe(false);
     expect(existsSync(join(tmpDir, "missing"))).toBe(false);
     expect(warnings).toEqual([]);
+  });
+
+  it("warns on a non-directory parent (ENOTDIR) instead of treating it as missing", () => {
+    const warnings = captureWarnings();
+    const parentFile = fixture("plain-file", "not a directory");
+    const path = join(parentFile, "config.json");
+
+    expect(readCopilotFragmentFromJsonFile(path)).toBeUndefined();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("Failed to read copilot config");
   });
 
   it("warns and returns undefined for malformed JSON", () => {
@@ -189,7 +207,7 @@ describe("readCopilotFragmentFromYamlFile", () => {
     });
   });
 
-  it("returns undefined when the file has no copilot key", () => {
+  it("returns undefined when the YAML file has no copilot key", () => {
     const warnings = captureWarnings();
     const path = fixture("config.yaml", "registries: []\n");
 
@@ -197,7 +215,7 @@ describe("readCopilotFragmentFromYamlFile", () => {
     expect(warnings).toEqual([]);
   });
 
-  it("returns undefined for a missing file without creating it", () => {
+  it("returns undefined for a missing YAML file without creating it", () => {
     const warnings = captureWarnings();
     const path = join(tmpDir, "missing", "config.yaml");
 
@@ -215,7 +233,7 @@ describe("readCopilotFragmentFromYamlFile", () => {
     expect(warnings[0]).toContain("Failed to parse copilot config");
   });
 
-  it("warns and returns undefined for a non-object document", () => {
+  it("warns and returns undefined for a non-object YAML document", () => {
     for (const contents of ["just-a-string\n", "null\n", "- one\n- two\n"]) {
       const warnings = captureWarnings();
       const path = fixture("config.yaml", contents);
@@ -226,7 +244,7 @@ describe("readCopilotFragmentFromYamlFile", () => {
     }
   });
 
-  it("warns and returns undefined for a non-object copilot value", () => {
+  it("warns and returns undefined for a non-object YAML copilot value", () => {
     const warnings = captureWarnings();
     const path = fixture("config.yaml", "copilot: nope\n");
 

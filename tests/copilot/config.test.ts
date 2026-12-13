@@ -24,19 +24,26 @@ const DRAFT_DEFAULTS = {
   transcript_max_chars: 24_000,
 } as const;
 
+const detachTransports: Array<() => void> = [];
+
 /**
  * Capture warnings emitted on the `copilot-config` channel. The transport is
  * attached to the root logger the module-level sub-logger inherits from.
  */
 function captureWarnings(): string[] {
   const warnings: string[] = [];
-  getRootLogger().attachTransport((entry) => {
+  const detach = getRootLogger().attachTransport((entry) => {
     if (entry.channel !== "copilot-config" || entry.level !== "warn") return;
     const message = entry["0"];
     if (typeof message === "string") warnings.push(message);
   });
+  if (typeof detach === "function") detachTransports.push(detach);
   return warnings;
 }
+
+afterEach(() => {
+  for (const detach of detachTransports.splice(0)) detach();
+});
 
 // ── Defaults when the block is absent / empty ────────────────────────
 

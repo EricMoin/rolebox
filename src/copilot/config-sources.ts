@@ -15,25 +15,28 @@
  * treated as absent as well, so a broken project/global file can never fail the
  * boot; reading never creates or modifies a file. Only the top-level `copilot`
  * key is read — every other key in the file belongs to another subsystem.
+ * Path and decoding/validation primitives are shared with the other config
+ * consumers through `loader/config-file.ts`.
  *
  * @module
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { load as parseYaml } from "js-yaml";
 import { getConfigPath } from "../cli/config.ts";
+import {
+  isConfigRecord,
+  projectConfigPath,
+  readConfigFile,
+  type ConfigFormat,
+} from "../loader/config-file.ts";
 import { createSubLogger } from "../logger.ts";
 import type { Logger } from "../logger.ts";
 import type { ILogObj } from "../logger.ts";
-import { isObject } from "../notifications/config-parsers.ts";
 import { parseCopilotDraftFragment } from "./config.ts";
 import type { CopilotDraftFragment } from "./types.ts";
 
 const log: Logger<ILogObj> = createSubLogger("copilot-config");
 
-/** Workspace-relative path of the project config file. */
-export const PROJECT_CONFIG_RELATIVE_PATH = join(".rolebox", "config.json");
+export { PROJECT_CONFIG_RELATIVE_PATH } from "../loader/config-file.ts";
 
 // ── Paths ───────────────────────────────────────────────────────────
 
@@ -45,7 +48,7 @@ export const PROJECT_CONFIG_RELATIVE_PATH = join(".rolebox", "config.json");
  * @returns The project config file path.
  */
 export function projectCopilotConfigPath(workspace: string): string {
-  return join(workspace, PROJECT_CONFIG_RELATIVE_PATH);
+  return projectConfigPath(workspace);
 }
 
 /**
@@ -73,7 +76,7 @@ export function globalCopilotConfigPath(): string {
 export function readCopilotFragmentFromJsonFile(
   path: string,
 ): CopilotDraftFragment | undefined {
-  return readCopilotFragment(path, JSON.parse);
+  return readCopilotFragment(path, "json");
 }
 
 /**
@@ -89,61 +92,48 @@ export function readCopilotFragmentFromJsonFile(
 export function readCopilotFragmentFromYamlFile(
   path: string,
 ): CopilotDraftFragment | undefined {
-  return readCopilotFragment(path, parseYaml);
-}
-
-/** One missing-file check that never masks a real read failure. */
-function isNotFound(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === "ENOENT"
-  );
+  return readCopilotFragment(path, "yaml");
 }
 
 /**
- * Read + parse one file source. The `parse` seam keeps the JSON and YAML
- * readers identical apart from their decoder.
+ * Read + parse one file source through the shared config-file decoder while
+ * keeping the copilot-specific warnings and key extraction.
  */
 function readCopilotFragment(
   path: string,
-  parse: (source: string) => unknown,
+  format: ConfigFormat,
 ): CopilotDraftFragment | undefined {
-  let source: string;
-  try {
-    source = readFileSync(path, "utf-8");
-  } catch (error) {
-    // A missing file is the normal unconfigured case; don't warn for it.
-    if (!isNotFound(error)) {
+  // Preserve the copilot reader's narrower missing-file classification:
+  // ENOENT is the normal unconfigured case; other read errors (including
+  // ENOTDIR from a non-directory parent) still warn like before.
+  const document = readConfigFile(path, format, { absentErrorCodes: ["ENOENT"] });
+  if (document.kind === "absent") return undefined;
+  if (document.kind === "invalid") {
+    if (document.stage === "read") {
       log.warn(`Failed to read copilot config from ${path}`, {
-        error: String(error),
+        error: String(document.error),
+      });
+    } else {
+      log.warn(`Failed to parse copilot config from ${path}`, {
+        error: String(document.error),
       });
     }
     return undefined;
   }
 
-  let parsed: unknown;
-  try {
-    parsed = parse(source);
-  } catch (error) {
-    log.warn(`Failed to parse copilot config from ${path}`, {
-      error: String(error),
-    });
-    return undefined;
-  }
-
-  if (!isObject(parsed)) {
+  const parsed = document.value;
+  if (!isConfigRecord(parsed)) {
     log.warn(`Copilot config in ${path} is not an object; ignoring`);
     return undefined;
   }
   if (!Object.hasOwn(parsed, "copilot")) return undefined;
-  if (!isObject(parsed.copilot)) {
+  const copilot = parsed.copilot;
+  if (!isConfigRecord(copilot)) {
     log.warn(
-      `Invalid "copilot" value in ${path}; expected object, got ${typeof parsed.copilot}`,
+      `Invalid "copilot" value in ${path}; expected object, got ${typeof copilot}`,
     );
     return undefined;
   }
 
-  return parseCopilotDraftFragment(parsed.copilot);
+  return parseCopilotDraftFragment(copilot);
 }

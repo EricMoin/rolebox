@@ -1,19 +1,7 @@
-import { describe, it, expect, afterAll, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import type { ISessionClient } from "../../src/platform/ports/session-client.ts";
 import type { Message, Part, ToolPart } from "../../src/session/types.ts";
-
-const prevTimeout = process.env.ROLEBOX_CLIENT_TIMEOUT_MS;
-process.env.ROLEBOX_CLIENT_TIMEOUT_MS = "80";
-
-const { assembleTranscript } = await import("../../src/copilot/transcript.ts");
-
-afterAll(() => {
-  if (prevTimeout !== undefined) {
-    process.env.ROLEBOX_CLIENT_TIMEOUT_MS = prevTimeout;
-  } else {
-    delete process.env.ROLEBOX_CLIENT_TIMEOUT_MS;
-  }
-});
+import { assembleTranscript } from "../../src/copilot/transcript.ts";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -330,12 +318,16 @@ describe("assembleTranscript", () => {
       expect(result).toBeNull();
     });
 
-    it("returns null when messages times out (ROLEBOX_CLIENT_TIMEOUT_MS override)", async () => {
-      const client = clientWith(() => new Promise<Message[]>(() => {})); // never settles
-
-      const result = await assembleTranscript(client, "sess-1", opts());
-
-      expect(result).toBeNull();
+    it("returns null when messages times out", async () => {
+      vi.useFakeTimers();
+      try {
+        const client = clientWith(() => new Promise<Message[]>(() => {})); // never settles
+        const pending = assembleTranscript(client, "sess-1", opts());
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await pending).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

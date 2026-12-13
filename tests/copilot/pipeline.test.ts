@@ -53,6 +53,7 @@ function makeCtx(
     lastText: "assistant finished describing the plan",
     artifacts: new ArtifactStore(DIR),
     sessionAgentRegistry: new Map([[SID, ROLE]]),
+    userMessagedThisTurn: false,
     ...overrides,
   };
 }
@@ -215,6 +216,7 @@ describe("builtin-only turn-end pipeline", () => {
       workspaceDir: DIR,
       sessionAgentRegistry: new Map([[OTHER_SID, ROLE]]),
       session: directClient,
+      userMessagedThisTurn: false,
     });
 
     expect(pipelineResult).toBe(true);
@@ -285,5 +287,35 @@ describe("builtin continuation gates", () => {
     expect(result).toBe(false);
     expect(state.phase).toBe("gated");
     expect(client.prompt).not.toHaveBeenCalled();
+  });
+
+  // ── user_approval() in continue_until must see the real user-turn context ──
+
+  it("completes when continue_until user_approval() is true on a genuine user turn", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn({ continue_until: "user_approval()" })],
+      userMessagedThisTurn: true,
+    }));
+
+    expect(result).toBe(false);
+    expect(client.prompt).not.toHaveBeenCalled();
+    expect(functionRuntime.get(SID, "plan")?.phase).toBe("complete");
+  });
+
+  it("continues when continue_until user_approval() is false for an auto-continue turn", async () => {
+    const client = makeClient();
+    activatePlan(SID);
+    const result = await runTurnEndPipeline(makeDeps(client), SID, makeCtx({
+      activeSet: new Set(["plan"]),
+      allFns: [makeContinueFn({ continue_until: "user_approval()" })],
+      userMessagedThisTurn: false,
+    }));
+
+    expect(result).toBe(true);
+    expect(client.prompt).toHaveBeenCalledOnce();
+    expect(functionRuntime.get(SID, "plan")?.phase).toBe("active");
   });
 });
