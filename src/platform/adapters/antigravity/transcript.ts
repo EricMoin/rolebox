@@ -46,7 +46,14 @@ export function resolveAntigravityTranscriptPath(
 
   const roots = options.appDataDirs ?? defaultAppDataDirs();
   for (const root of roots) {
-    const candidate = join(root, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+    const candidate = join(
+      root,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
     if (existsSync(candidate)) return candidate;
   }
   return null;
@@ -99,18 +106,24 @@ function inferRole(entry: Record<string, unknown>): string {
   return "assistant";
 }
 
-function extractToolCalls(entry: Record<string, unknown>): Record<string, unknown>[] {
+type TranscriptToolCall = Record<string, unknown> & { name: string };
+
+function asTranscriptToolCall(item: unknown): TranscriptToolCall | null {
+  const record = asRecord(item);
+  if (!record) return null;
+  const name = record.name;
+  return typeof name === "string" ? { ...record, name } : null;
+}
+
+function extractToolCalls(entry: Record<string, unknown>): TranscriptToolCall[] {
   const list = entry.tool_calls ?? entry.toolCalls;
   if (Array.isArray(list)) {
     return list
-      .map((item) => asRecord(item))
-      .filter((item): item is Record<string, unknown> => item !== null && typeof item.name === "string");
+      .map((item) => asTranscriptToolCall(item))
+      .filter((item): item is TranscriptToolCall => item !== null);
   }
-  const single = asRecord(entry.toolCall ?? entry.tool_call);
-  if (single && typeof single.name === "string") {
-    return [single];
-  }
-  return [];
+  const single = asTranscriptToolCall(entry.toolCall ?? entry.tool_call);
+  return single ? [single] : [];
 }
 
 /**
@@ -175,7 +188,7 @@ export function readAntigravityTranscript(
     const toolCalls = extractToolCalls(entry);
     for (let i = 0; i < toolCalls.length; i++) {
       const toolCall = toolCalls[i]!;
-      const toolName = toolCall.name as string;
+      const toolName = toolCall.name;
       const suffix = toolCalls.length === 1 ? "" : `-${i}`;
       const output =
         typeof toolCall.output === "string"

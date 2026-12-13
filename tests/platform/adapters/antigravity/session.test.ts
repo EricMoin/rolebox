@@ -24,81 +24,90 @@ afterEach(() => {
   rmSync(stateDir, { recursive: true, force: true });
 });
 
+interface ConversationFixture {
+  readonly sessions: AntigravitySessionAdapter;
+  readonly calls: Array<{ url: string; headers: Record<string, string>; body: unknown }>;
+}
+
+function makeConversationFixture(): ConversationFixture {
+  const calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+  const fakeFetch: FetchLike = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : {};
+    calls.push({ url, headers: init?.headers ?? {}, body });
+    if (url.endsWith("/ListConversations")) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return JSON.stringify({
+            conversations: [
+              {
+                id: "conv-1",
+                metadata: { createTime: "2026-12-01T10:00:00Z", projectId: "proj-1" },
+                annotations: { title: "Refactor auth" },
+                state: { runState: "RUN_STATE_IDLE", updateTime: "2026-12-01T10:05:00Z" },
+              },
+            ],
+          });
+        },
+      };
+    }
+    if (url.endsWith("/GetConversation")) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return JSON.stringify({
+            id: "conv-1",
+            metadata: { createTime: "2026-12-01T10:00:00Z", projectId: "proj-1" },
+            annotations: { title: "Refactor auth" },
+            state: { runState: "RUN_STATE_RUNNING", updateTime: "2026-12-01T10:06:00Z" },
+          });
+        },
+      };
+    }
+    if (url.endsWith("/CreateConversation")) {
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return JSON.stringify({
+            conversation: {
+              id: "conv-new",
+              metadata: { createTime: "2026-12-01T10:10:00Z", projectId: "proj-1" },
+              annotations: { title: (body as { title?: string }).title },
+              state: { runState: "RUN_STATE_IDLE" },
+            },
+          });
+        },
+      };
+    }
+    return { ok: false, status: 404, statusText: "Not Found", async text() { return "not found"; } };
+  };
+
+  const client = new AntigravityConversationClient({
+    address: "127.0.0.1:5387",
+    csrfToken: "test-csrf",
+    projectId: "proj-1",
+    fetch: fakeFetch,
+  });
+  const store = new AntigravitySessionStateStore({ stateDir });
+  const sessions = new AntigravitySessionAdapter({
+    directory: "/path/to/workspace",
+    roles: [],
+    client,
+    stateStore: store,
+    appDataDirs: [appDataDir],
+  });
+  return { sessions, calls };
+}
+
 describe("AntigravityConversationClient & AntigravitySessionAdapter", () => {
   it("sends Connect HTTP+JSON requests with required headers and maps conversations", async () => {
-    const calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
-    const fakeFetch: FetchLike = async (url, init) => {
-      const body = init?.body ? JSON.parse(init.body) : {};
-      calls.push({ url, headers: init?.headers ?? {}, body });
-      if (url.endsWith("/ListConversations")) {
-        return {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          async text() {
-            return JSON.stringify({
-              conversations: [
-                {
-                  id: "conv-1",
-                  metadata: { createTime: "2026-12-01T10:00:00Z", projectId: "proj-1" },
-                  annotations: { title: "Refactor auth" },
-                  state: { runState: "RUN_STATE_IDLE", updateTime: "2026-12-01T10:05:00Z" },
-                },
-              ],
-            });
-          },
-        };
-      }
-      if (url.endsWith("/GetConversation")) {
-        return {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          async text() {
-            return JSON.stringify({
-              id: "conv-1",
-              metadata: { createTime: "2026-12-01T10:00:00Z", projectId: "proj-1" },
-              annotations: { title: "Refactor auth" },
-              state: { runState: "RUN_STATE_RUNNING", updateTime: "2026-12-01T10:06:00Z" },
-            });
-          },
-        };
-      }
-      if (url.endsWith("/CreateConversation")) {
-        return {
-          ok: true,
-          status: 200,
-          statusText: "OK",
-          async text() {
-            return JSON.stringify({
-              conversation: {
-                id: "conv-new",
-                metadata: { createTime: "2026-12-01T10:10:00Z", projectId: "proj-1" },
-                annotations: { title: (body as { title?: string }).title },
-                state: { runState: "RUN_STATE_IDLE" },
-              },
-            });
-          },
-        };
-      }
-      return { ok: false, status: 404, statusText: "Not Found", async text() { return "not found"; } };
-    };
-
-    const client = new AntigravityConversationClient({
-      address: "127.0.0.1:5387",
-      csrfToken: "test-csrf",
-      projectId: "proj-1",
-      fetch: fakeFetch,
-    });
-    const store = new AntigravitySessionStateStore({ stateDir });
-    const sessions = new AntigravitySessionAdapter({
-      directory: "/path/to/workspace",
-      roles: [],
-      client,
-      stateStore: store,
-      appDataDirs: [appDataDir],
-    });
-
+    const { sessions, calls } = makeConversationFixture();
     const list = await sessions.list();
     expect(list).toHaveLength(1);
     expect(list[0]).toMatchObject({
@@ -112,14 +121,23 @@ describe("AntigravityConversationClient & AntigravitySessionAdapter", () => {
       "Connect-Protocol-Version": "1",
       "x-antigravity-csrf-token": "test-csrf",
     });
+  });
 
+  it("maps conversation status and observeActivity readings", async () => {
+    const { sessions } = makeConversationFixture();
     expect(await sessions.status("conv-1")).toEqual({ type: "busy" });
     expect(await sessions.observeActivity("conv-1")).toBe("running");
+  });
 
+  it("creates a conversation and records the selected agent", async () => {
+    const { sessions } = makeConversationFixture();
     const created = await sessions.create({ directory: "/path/to/workspace", agent: "reviewer" });
     expect(created?.id).toBe("conv-new");
     expect(sessions.agentOf("conv-new")).toBe("reviewer");
+  });
 
+  it("degrades unsupported ConversationService RPCs honestly", async () => {
+    const { sessions } = makeConversationFixture();
     // Honest degradations for unsupported ConversationService RPCs.
     expect(await sessions.fork("conv-1")).toBeNull();
     expect(await sessions.abort("conv-1")).toBe(false);
@@ -253,7 +271,7 @@ describe("AntigravityConversationClient & AntigravitySessionAdapter", () => {
     }
   });
 
-  it("tolerates an initial RUN_STATE_IDLE poll before transitioning to running, and fails on fatal HTTP errors", async () => {
+  it("tolerates an initial RUN_STATE_IDLE poll before transitioning to running", async () => {
     let pollCount = 0;
     const states = ["RUN_STATE_IDLE", "RUN_STATE_RUNNING", "RUN_STATE_IDLE"];
     const fakeFetch: FetchLike = async (url) => {
@@ -308,8 +326,9 @@ describe("AntigravityConversationClient & AntigravitySessionAdapter", () => {
     } finally {
       sessions.close();
     }
+  });
 
-    // Fatal HTTP 401 fails the worker instead of polling forever.
+  it("fails the worker on a fatal HTTP error instead of polling forever", async () => {
     const fatalFetch: FetchLike = async (url) => {
       if (url.endsWith("/CreateConversation")) {
         return {

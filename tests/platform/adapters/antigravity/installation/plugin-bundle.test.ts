@@ -16,7 +16,9 @@ import {
   removeAntigravityPluginBundle,
   quoteHookArg,
   formatHookCommand,
+  antigravitySkillsLinkWarning,
 } from "../../../../../src/platform/adapters/antigravity/installation/plugin-bundle.ts";
+import { ensureSkillsLink } from "../../../../../src/platform/adapters/shared/installation-files.ts";
 
 const PACKAGE_ROOT = resolve(import.meta.dirname, "../../../../..");
 
@@ -113,6 +115,12 @@ describe("Antigravity plugin bundle writer", () => {
     writeAntigravityPluginBundle(opts);
     expect(lstatSync(second.skillsLinkPath).isSymbolicLink()).toBe(false);
     expect(readFileSync(join(second.skillsLinkPath, "custom.txt"), "utf-8")).toBe("keep");
+    const preserved = ensureSkillsLink(second.skillsLinkPath, join(configDir, "skills"));
+    expect(preserved).toBe("preserved-non-symlink");
+    const warning = antigravitySkillsLinkWarning(second.skillsLinkPath, preserved);
+    expect(warning).toContain(second.skillsLinkPath);
+    expect(warning).toContain("rolebox sync antigravity");
+    expect(antigravitySkillsLinkWarning(second.skillsLinkPath, "linked")).toBeUndefined();
   });
 
   it("removes the plugin bundle cleanly", () => {

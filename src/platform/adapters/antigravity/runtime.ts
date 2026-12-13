@@ -12,18 +12,16 @@ import { BrowseSessionManager } from "../../../browse/session.ts";
 import { BROWSE_DEFAULT_VIEWPORT } from "../../../browse/tool-helpers.ts";
 import { buildCanonicalTools } from "../../tool-assembly.ts";
 import { antigravityCapabilities } from "../../capabilities.ts";
+import { createSubLogger } from "../../../logger.ts";
 import type { CanonicalToolDef } from "../../types.ts";
 import { AntigravityGraphHost } from "./graph/graph-host.ts";
 import { AntigravitySessionAdapter, type AntigravitySessionOptions } from "./session.ts";
 import { createAntigravityRoleTools } from "./role-tools.ts";
-import { antigravityRoleToolAllowed } from "./tool-policy.ts";
+import { ANTIGRAVITY_POLICY_EXEMPT_TOOLS, antigravityRoleToolAllowed } from "./tool-policy.ts";
 
-const RUNTIME_POLICY_EXEMPT = new Set([
-  "graph_submit_outcome",
-  "role_list",
-  "role_current",
-  "role_switch",
-]);
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
 
 export interface AntigravityRuntimeOptions {
   directory: string;
@@ -39,6 +37,7 @@ export interface AntigravityRuntimeOptions {
 }
 
 export function createAntigravityRuntime(options: AntigravityRuntimeOptions) {
+  const log = createSubLogger("antigravity-runtime");
   const sessions = new AntigravitySessionAdapter({
     directory: options.directory,
     roles: options.roles,
@@ -100,7 +99,7 @@ export function createAntigravityRuntime(options: AntigravityRuntimeOptions) {
         ...tool,
         execute: async (input, context) => {
           if (
-            !RUNTIME_POLICY_EXEMPT.has(name) &&
+            !ANTIGRAVITY_POLICY_EXEMPT_TOOLS.has(name) &&
             !antigravityRoleToolAllowed(options.roles, context.agent, name)
           ) {
             return {
@@ -119,9 +118,27 @@ export function createAntigravityRuntime(options: AntigravityRuntimeOptions) {
     sessions,
     graph,
     close() {
-      graph.close();
-      sessions.close();
-      void browseManager?.dispose().catch(() => {});
+      const failures: string[] = [];
+      try {
+        graph.close();
+      } catch (error) {
+        failures.push(`graph: ${errorMessage(error)}`);
+      }
+      try {
+        sessions.close();
+      } catch (error) {
+        failures.push(`sessions: ${errorMessage(error)}`);
+      }
+      if (browseManager) {
+        void browseManager.dispose().catch((error: unknown) => {
+          log.warn("Antigravity browse manager dispose failed", {
+            error: errorMessage(error),
+          });
+        });
+      }
+      if (failures.length > 0) {
+        log.warn("Antigravity runtime close encountered errors", { failures: failures.join("; ") });
+      }
     },
   };
 }

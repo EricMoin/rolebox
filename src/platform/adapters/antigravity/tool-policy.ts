@@ -81,21 +81,24 @@ export const ANTIGRAVITY_NATIVE_TOOL_ALIASES: Record<AntigravityNativeTool, read
  * Reverse alias map from Antigravity native tool names (including IDE/CLI tool
  * names observed in `PreToolUse` hooks) to rolebox canonical alias groups.
  */
-const NATIVE_TO_ROLEBOX_ALIASES: Record<string, readonly string[]> = {
-  read_file: READ_ALIASES,
-  view_file: READ_ALIASES,
-  grep_search: READ_ALIASES,
-  find_by_name: READ_ALIASES,
-  list_dir: READ_ALIASES,
-  edit_file: EDIT_ALIASES,
-  replace_file_content: EDIT_ALIASES,
-  multi_replace_file_content: EDIT_ALIASES,
-  write_file: WRITE_ALIASES,
-  write_to_file: WRITE_ALIASES,
-  run_command: COMMAND_ALIASES,
-  manage_task: MANAGE_TASK_ALIASES,
-  search_web: SEARCH_WEB_ALIASES,
-};
+const NATIVE_TO_ROLEBOX_ALIASES: ReadonlyMap<string, readonly string[]> = new Map<
+  string,
+  readonly string[]
+>([
+  ["read_file", READ_ALIASES],
+  ["view_file", READ_ALIASES],
+  ["grep_search", READ_ALIASES],
+  ["find_by_name", READ_ALIASES],
+  ["list_dir", READ_ALIASES],
+  ["edit_file", EDIT_ALIASES],
+  ["replace_file_content", EDIT_ALIASES],
+  ["multi_replace_file_content", EDIT_ALIASES],
+  ["write_file", WRITE_ALIASES],
+  ["write_to_file", WRITE_ALIASES],
+  ["run_command", COMMAND_ALIASES],
+  ["manage_task", MANAGE_TASK_ALIASES],
+  ["search_web", SEARCH_WEB_ALIASES],
+]);
 
 const ANTIGRAVITY_EXTRA_NATIVE_TOOLS: ReadonlySet<string> = new Set([
   "call_mcp_tool",
@@ -122,6 +125,17 @@ export const ALL_ANTIGRAVITY_NATIVE_ALIASES: ReadonlySet<string> = new Set(
 
 const MCP_PREFIXES = ["mcp_rolebox_rolebox_", "mcp_rolebox_", "rolebox__", "rolebox:"] as const;
 
+/**
+ * Tools that remain callable even under restrictive role policies so a session
+ * can always inspect or switch roles and submit declared graph outcomes.
+ */
+export const ANTIGRAVITY_POLICY_EXEMPT_TOOLS: ReadonlySet<string> = new Set([
+  "graph_submit_outcome",
+  "role_list",
+  "role_current",
+  "role_switch",
+]);
+
 /** Strip optional Antigravity MCP server/plugin prefixes from a tool name. */
 export function normalizeAntigravityToolName(name: string): string {
   for (const prefix of MCP_PREFIXES) {
@@ -139,7 +153,7 @@ export function isRoleboxMcpServerName(serverName: string): boolean {
 
 /** Whether a raw `PreToolUse` tool name refers to a built-in Antigravity native tool. */
 export function isAntigravityNativeToolName(name: string): boolean {
-  return name in NATIVE_TO_ROLEBOX_ALIASES || ANTIGRAVITY_EXTRA_NATIVE_TOOLS.has(name);
+  return NATIVE_TO_ROLEBOX_ALIASES.has(name) || ANTIGRAVITY_EXTRA_NATIVE_TOOLS.has(name);
 }
 
 /** Whether a raw `PreToolUse` tool name carries a rolebox MCP prefix. */
@@ -161,7 +175,8 @@ export function antigravityConfigToolAllowed(
   toolName: string,
 ): boolean {
   const normalized = normalizeAntigravityToolName(toolName);
-  const candidates = NATIVE_TO_ROLEBOX_ALIASES[normalized] ?? [normalized];
+  const mapped = NATIVE_TO_ROLEBOX_ALIASES.get(normalized);
+  const candidates = Array.isArray(mapped) ? mapped : [normalized];
   const deny = config.permission?.deny ?? [];
 
   for (const candidate of candidates) {
@@ -174,13 +189,14 @@ export function antigravityConfigToolAllowed(
   if (!tools) return true;
 
   // 1. Exact rule on the normalized tool name itself takes highest precedence.
-  if (tools[normalized] !== undefined) {
+  if (Object.hasOwn(tools, normalized)) {
     return tools[normalized] === true;
   }
 
   // 2. Exact rule on any mapped alias (denial wins on conflict across aliases).
   let hasExplicitAllow = false;
   for (const candidate of candidates) {
+    if (!Object.hasOwn(tools, candidate)) continue;
     if (tools[candidate] === false) return false;
     if (tools[candidate] === true) hasExplicitAllow = true;
   }

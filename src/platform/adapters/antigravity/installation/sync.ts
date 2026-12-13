@@ -8,11 +8,13 @@
  * custom-agent `.md` files plus role skill symlinks.
  */
 
+import { join } from "node:path";
 import {
+  antigravitySkillsLinkWarning,
   resolveAntigravityPackageRoot,
   writeAntigravityPluginBundle,
 } from "./plugin-bundle.ts";
-import { readPackageVersion } from "../../shared/installation-files.ts";
+import { ensureSkillsLink, readPackageVersion } from "../../shared/installation-files.ts";
 import { syncAntigravityAgents } from "./agents.ts";
 import { antigravityPlatformPaths } from "../../../paths.ts";
 import { initializeRoleboxRuntime, resolveRoleboxDirectories } from "../../../factory.ts";
@@ -67,6 +69,11 @@ export async function syncAntigravityTarget(
   for (const warning of antigravityEntryWarnings(bundle)) {
     options.report(warning, "warn");
   }
+  // The bundle paths are a stable return shape; re-check the skills link here
+  // so a preserved real directory/file is surfaced as a warning during sync.
+  const skillsStatus = ensureSkillsLink(bundle.skillsLinkPath, join(paths.configDir, "skills"));
+  const skillsWarning = antigravitySkillsLinkWarning(bundle.skillsLinkPath, skillsStatus);
+  if (skillsWarning !== undefined) options.report(skillsWarning, "warn");
 
   options.report(`Antigravity plugin: wrote bundle at ${bundle.pluginDir}`);
 

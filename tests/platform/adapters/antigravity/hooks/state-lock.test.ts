@@ -8,11 +8,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { AntigravitySessionStateStore } from "../../../../../src/platform/adapters/antigravity/hooks/state.ts";
+import {
+  AntigravitySessionStateStore,
+  AntigravityStateLockError,
+} from "../../../../../src/platform/adapters/antigravity/hooks/state.ts";
 
 let stateDir: string;
 
@@ -29,12 +32,11 @@ function lockPath(conversationId: string): string {
 }
 
 async function waitFor(predicate: () => boolean, label: string, timeoutMs = 4000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, 10));
+  try {
+    await expect.poll(predicate, { timeout: timeoutMs, interval: 10 }).toBe(true);
+  } catch (error) {
+    throw new Error(`timed out waiting for ${label}`, { cause: error });
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 describe("AntigravitySessionStateStore cross-process lock (H-5)", () => {
@@ -62,8 +64,10 @@ describe("AntigravitySessionStateStore cross-process lock (H-5)", () => {
     const script = [
       'import { writeFileSync } from "node:fs";',
       `import { AntigravitySessionStateStore } from ${JSON.stringify(moduleUrl)};`,
-      'writeFileSync(process.env.MARKER, "ready");',
       'const store = new AntigravitySessionStateStore({ stateDir: process.env.STATE_DIR });',
+      // The marker is written immediately before update(): once the parent
+      // observes it, the child is entering the locked read-modify-write.
+      'writeFileSync(process.env.MARKER, "attempting-lock");',
       'store.update("conv-lock", { workspaceDir: "/workspace-from-child" });',
       'writeFileSync(process.env.RESULT, "done");',
     ].join("\n");
@@ -78,9 +82,9 @@ describe("AntigravitySessionStateStore cross-process lock (H-5)", () => {
       stdio: "ignore",
     });
     try {
-      await waitFor(() => existsSync(marker), "child ready marker");
-      // The child is now waiting on the held lock; it must not have written yet.
-      await new Promise((resolveSleep) => setTimeout(resolveSleep, 60));
+      await waitFor(() => existsSync(marker), "child attempting-lock marker");
+      // Once the child has entered update() while the lock is held it cannot
+      // complete the write (the lock open uses O_EXCL and retries).
       expect(existsSync(resultFile)).toBe(false);
 
       unlinkSync(lock);
@@ -97,6 +101,49 @@ describe("AntigravitySessionStateStore cross-process lock (H-5)", () => {
       if (!child.killed) child.kill("SIGKILL");
       if (existsSync(lock)) unlinkSync(lock);
     }
+  });
+
+  it("fails closed with AntigravityStateLockError instead of writing unlocked when the lock stays held", () => {
+    const store = new AntigravitySessionStateStore({ stateDir, lockWaitMs: 40 });
+    store.update("conv-timeout", { activeRoleId: "role-a", injectedRoleId: null });
+    const lock = lockPath("conv-timeout");
+    writeFileSync(lock, "another-owner\n", { mode: 0o600 });
+
+    expect(() => store.update("conv-timeout", { workspaceDir: "/must-not-write" })).toThrow(
+      AntigravityStateLockError,
+    );
+    expect(store.read("conv-timeout")).toMatchObject({
+      activeRoleId: "role-a",
+      injectedRoleId: null,
+    });
+    expect(store.read("conv-timeout")?.workspaceDir).toBeUndefined();
+    expect(existsSync(lock)).toBe(true);
+  });
+
+  it("retries immediately after reclaiming a stale lock even with a zero wait budget", () => {
+    const store = new AntigravitySessionStateStore({ stateDir, lockWaitMs: 0 });
+    store.update("conv-stale-zero", { activeRoleId: "role-a", injectedRoleId: null });
+    const lock = lockPath("conv-stale-zero");
+    writeFileSync(lock, "", { mode: 0o600 });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    const updated = store.update("conv-stale-zero", { workspaceDir: "/after-stale-zero" });
+    expect(updated.activeRoleId).toBe("role-a");
+    expect(updated.workspaceDir).toBe("/after-stale-zero");
+    expect(existsSync(lock)).toBe(false);
+    expect(readdirSync(stateDir).filter((name) => name.includes(".stale."))).toEqual([]);
+  });
+
+  it("still fails closed on an active fresh lock with a zero wait budget", () => {
+    const store = new AntigravitySessionStateStore({ stateDir, lockWaitMs: 0 });
+    store.update("conv-active-zero", { activeRoleId: "role-a", injectedRoleId: null });
+    const lock = lockPath("conv-active-zero");
+    writeFileSync(lock, "another-owner\n", { mode: 0o600 });
+    expect(() => store.update("conv-active-zero", { workspaceDir: "/no" })).toThrow(
+      AntigravityStateLockError,
+    );
+    expect(existsSync(lock)).toBe(true);
   });
 
   it("takes over a stale lock and completes the update", () => {

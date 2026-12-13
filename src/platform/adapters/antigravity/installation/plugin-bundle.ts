@@ -29,6 +29,7 @@ import {
   resolvePackageRoot,
   writeJsonFile,
 } from "../../shared/installation-files.ts";
+import type { SkillsLinkStatus } from "../../shared/installation-files.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -273,6 +274,20 @@ export function writeAntigravityPluginBundle(
   ensureSkillsLink(paths.skillsLinkPath, join(opts.configDir, "skills"));
 
   return paths;
+}
+
+/**
+ * Explain a preserved non-symlink skills entry so sync can warn instead of
+ * reporting a healthy bundle whose plugin `skills/` is not linked to rolebox's
+ * shared skills directory.
+ */
+export function antigravitySkillsLinkWarning(
+  linkPath: string,
+  status: SkillsLinkStatus,
+): string | undefined {
+  if (status !== "preserved-non-symlink") return undefined;
+  return `Warning: the Antigravity plugin skills link ${linkPath} could not be created because a non-symlink entry already exists there; ` +
+    "rolebox left it untouched and Antigravity may not see rolebox skills. Remove or relocate it and re-run `rolebox sync antigravity`.";
 }
 
 /** Remove `{configDir}/plugins/rolebox`. Returns whether the directory existed. */

@@ -37,6 +37,55 @@ function makeRole(overrides: Partial<ResolvedRole> & { id: string }): ResolvedRo
   };
 }
 
+function reviewerRole(): ResolvedRole {
+  return makeRole({
+    id: "reviewer",
+    config: {
+      name: "Reviewer",
+      description: "Reviews pull requests.",
+      prompt: "Review thoroughly.",
+      mode: "primary",
+      model: "antigravity/pro",
+      tools: { "*": false, read: true, web_search: true },
+      temperature: 0.2,
+    },
+    prompt: "Review thoroughly.",
+    subagents: [
+      {
+        id: "reviewer--researcher",
+        parentId: "reviewer",
+        inheritedFrom: {},
+        config: {
+          name: "Researcher",
+          description: "Private child researcher.",
+          prompt: "Research privately.",
+          model: "flash",
+        },
+        prompt: "Research privately.",
+        skills: [],
+        functions: [],
+        references: [],
+        subagents: [],
+      },
+    ],
+  });
+}
+
+function specialistRole(): ResolvedRole {
+  return makeRole({
+    id: "helper",
+    config: {
+      name: "Helper",
+      description: "Subagent-only helper.",
+      prompt: "Assist tasks.",
+      mode: "subagent",
+      model: "example-provider/custom-model",
+      permission: { deny: ["bash", "write*"] },
+    },
+    prompt: "Assist tasks.",
+  });
+}
+
 beforeEach(() => {
   configDir = mkdtempSync(join(tmpdir(), "rolebox-agy-agents-cfg-"));
   projectDir = mkdtempSync(join(tmpdir(), "rolebox-agy-agents-proj-"));
@@ -56,50 +105,8 @@ describe("Antigravity native agent generation and sync", () => {
   });
 
   it("maps model tiers, modes, native tool policies, and excludes private children from native export", () => {
-    const reviewer = makeRole({
-      id: "reviewer",
-      config: {
-        name: "Reviewer",
-        description: "Reviews pull requests.",
-        prompt: "Review thoroughly.",
-        mode: "primary",
-        model: "antigravity/pro",
-        tools: { "*": false, read: true, web_search: true },
-        temperature: 0.2,
-      },
-      prompt: "Review thoroughly.",
-      subagents: [
-        {
-          id: "reviewer--researcher",
-          parentId: "reviewer",
-          inheritedFrom: {},
-          config: {
-            name: "Researcher",
-            description: "Private child researcher.",
-            prompt: "Research privately.",
-            model: "flash",
-          },
-          prompt: "Research privately.",
-          skills: [],
-          functions: [],
-          references: [],
-          subagents: [],
-        },
-      ],
-    });
-
-    const specialist = makeRole({
-      id: "helper",
-      config: {
-        name: "Helper",
-        description: "Subagent-only helper.",
-        prompt: "Assist tasks.",
-        mode: "subagent",
-        model: "example-provider/custom-model",
-        permission: { deny: ["bash", "write*"] },
-      },
-      prompt: "Assist tasks.",
-    });
+    const reviewer = reviewerRole();
+    const specialist = specialistRole();
 
     const { agents, warnings } = collectAntigravityAgentDescriptors([reviewer, specialist]);
     expect(agents.map((a) => a.roleId)).toEqual(["reviewer", "reviewer--researcher", "helper"]);
@@ -119,11 +126,23 @@ describe("Antigravity native agent generation and sync", () => {
 
     expect(warnings.some((w) => w.includes("temperature/top_p"))).toBe(true);
     expect(warnings.some((w) => w.includes("not an Antigravity tier"))).toBe(true);
+  });
 
+  it("renders Antigravity agent markdown with mapped frontmatter and managed marker", () => {
+    const { agents } = collectAntigravityAgentDescriptors([
+      reviewerRole(),
+      specialistRole(),
+    ]);
+    const revDesc = agents.find((a) => a.roleId === "reviewer")!;
     const rendered = renderAntigravityAgent(revDesc);
     expect(rendered).toContain("name: rolebox--reviewer");
     expect(rendered).toContain("model: pro");
     expect(rendered).toContain("<!-- rolebox-managed -->");
+  });
+
+  it("syncs only public roles into the global agents directory and re-syncs as a no-op", () => {
+    const reviewer = reviewerRole();
+    const specialist = specialistRole();
 
     // Global sync writes only public roles into plugins/rolebox/agents/.
     const synced = syncAntigravityAgents([reviewer, specialist], { configDir });
@@ -137,6 +156,15 @@ describe("Antigravity native agent generation and sync", () => {
     const resynced = syncAntigravityAgents([reviewer, specialist], { configDir });
     expect(resynced.written).toBe(0);
     expect(resynced.removed).toBe(0);
+  });
+
+  it("prunes unchanged managed files when a role is removed", () => {
+    const reviewer = reviewerRole();
+    const specialist = specialistRole();
+    const initial = syncAntigravityAgents([reviewer, specialist], { configDir });
+    if (initial.written !== 2) {
+      throw new Error("fixture: initial sync did not write the two public agents");
+    }
 
     // Removing a role cleans up its unchanged managed file.
     const pruned = syncAntigravityAgents([reviewer], { configDir });

@@ -117,6 +117,24 @@ export class AntigravityHttpError extends Error {
   }
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function unwrapConversationResponse(response: unknown): AntigravityConversation | null {
+  const record = asRecord(response);
+  if (!record) return null;
+  const wrapped = asRecord(record.conversation);
+  if (wrapped && typeof wrapped.id === "string" && wrapped.id.length > 0) {
+    return wrapped as unknown as AntigravityConversation;
+  }
+  if (typeof record.id === "string" && record.id.length > 0) {
+    return record as unknown as AntigravityConversation;
+  }
+  return null;
+}
+
 export class AntigravityConversationClient {
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly explicitAddress?: string;
@@ -130,8 +148,16 @@ export class AntigravityConversationClient {
     this.explicitAddress = options.address;
     this.explicitCsrfToken = options.csrfToken;
     this.explicitProjectId = options.projectId;
-    this.fetchImpl = options.fetch ?? (globalThis.fetch as unknown as FetchLike);
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+    const fetchImpl: FetchLike | undefined = options.fetch ?? globalThis.fetch;
+    if (typeof fetchImpl !== "function") {
+      throw new Error("Antigravity ConversationService client requires a fetch implementation");
+    }
+    this.fetchImpl = fetchImpl;
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error("Antigravity ConversationService timeoutMs must be a positive finite number");
+    }
+    this.timeoutMs = timeoutMs;
   }
 
   get address(): string | undefined {
@@ -157,7 +183,11 @@ export class AntigravityConversationClient {
     return this.address !== undefined && this.csrfToken !== undefined;
   }
 
-  private async rpc<T>(method: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  private async rpc(
+    method: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
     const address = this.address;
     const token = this.csrfToken;
     if (!address || !token) {
@@ -168,7 +198,10 @@ export class AntigravityConversationClient {
 
     const url = `http://${address}/product.v1.ConversationService/${method}`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("ConversationService request timed out")), this.timeoutMs);
+    const timer = setTimeout(
+      () => controller.abort(new Error("ConversationService request timed out")),
+      this.timeoutMs,
+    );
     timer.unref();
 
     const onAbort = () => controller.abort(signal?.reason);
@@ -193,7 +226,7 @@ export class AntigravityConversationClient {
       if (!response.ok) {
         throw new AntigravityHttpError(method, response.status, response.statusText, raw);
       }
-      return (raw ? JSON.parse(raw) : {}) as T;
+      return raw ? JSON.parse(raw) : {};
     } finally {
       clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -213,15 +246,12 @@ export class AntigravityConversationClient {
     if (request.model) payload.model = request.model;
     if (request.prompt && request.prompt.length > 0) payload.prompt = request.prompt;
 
-    const response = await this.rpc<{ conversation?: AntigravityConversation }>(
-      "CreateConversation",
-      payload,
-      signal,
-    );
-    if (!response.conversation?.id) {
+    const response = await this.rpc("CreateConversation", payload, signal);
+    const conversation = unwrapConversationResponse(response);
+    if (!conversation?.id) {
       throw new Error("Antigravity ConversationService/CreateConversation returned no conversation ID");
     }
-    return response.conversation;
+    return conversation;
   }
 
   async listConversations(
@@ -238,14 +268,23 @@ export class AntigravityConversationClient {
     if (request.tags !== undefined) payload.tags = request.tags;
     if (request.includeArchived !== undefined) payload.includeArchived = request.includeArchived;
 
-    const response = await this.rpc<{
-      conversations?: AntigravityConversation[];
-      nextPageToken?: string;
-    }>("ListConversations", payload, signal);
-
+    const rawResponse = await this.rpc("ListConversations", payload, signal);
+    const response = asRecord(rawResponse);
+    const conversations: AntigravityConversation[] = [];
+    if (response && Array.isArray(response.conversations)) {
+      for (const item of response.conversations) {
+        const conversation = asRecord(item);
+        if (!conversation || typeof conversation.id !== "string" || conversation.id.length === 0) {
+          continue;
+        }
+        conversations.push(conversation as unknown as AntigravityConversation);
+      }
+    }
     return {
-      conversations: Array.isArray(response.conversations) ? response.conversations : [],
-      ...(typeof response.nextPageToken === "string" && response.nextPageToken.length > 0
+      conversations,
+      ...(response &&
+      typeof response.nextPageToken === "string" &&
+      response.nextPageToken.length > 0
         ? { nextPageToken: response.nextPageToken }
         : {}),
     };
@@ -255,16 +294,8 @@ export class AntigravityConversationClient {
     conversationId: string,
     signal?: AbortSignal,
   ): Promise<AntigravityConversation | null> {
-    const response = await this.rpc<
-      AntigravityConversation | { conversation?: AntigravityConversation }
-    >("GetConversation", { conversationId }, signal);
-    if ("conversation" in response && response.conversation?.id) {
-      return response.conversation;
-    }
-    if ("id" in response && typeof response.id === "string" && response.id.length > 0) {
-      return response as AntigravityConversation;
-    }
-    return null;
+    const response = await this.rpc("GetConversation", { conversationId }, signal);
+    return unwrapConversationResponse(response);
   }
 
   async updateConversation(
@@ -272,16 +303,12 @@ export class AntigravityConversationClient {
     annotations: AntigravityConversationAnnotations,
     signal?: AbortSignal,
   ): Promise<AntigravityConversation | null> {
-    const response = await this.rpc<
-      AntigravityConversation | { conversation?: AntigravityConversation }
-    >("UpdateConversation", { conversationId, annotations }, signal);
-    if ("conversation" in response && response.conversation?.id) {
-      return response.conversation;
-    }
-    if ("id" in response && typeof response.id === "string" && response.id.length > 0) {
-      return response as AntigravityConversation;
-    }
-    return null;
+    const response = await this.rpc(
+      "UpdateConversation",
+      { conversationId, annotations },
+      signal,
+    );
+    return unwrapConversationResponse(response);
   }
 
   async deleteConversation(conversationId: string, signal?: AbortSignal): Promise<void> {

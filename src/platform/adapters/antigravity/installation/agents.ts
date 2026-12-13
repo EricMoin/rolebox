@@ -286,11 +286,14 @@ export function syncAntigravityAgents(
   };
 
   if (desired.length === 0 && previous.length === 0) return result;
-  if (pathExists(agentDir) && (!lstatSync(agentDir).isDirectory() || lstatSync(agentDir).isSymbolicLink())) {
-    result.warnings.push(
-      "Antigravity agents directory is not a regular directory; native agent files were preserved.",
-    );
-    return result;
+  if (pathExists(agentDir)) {
+    const agentDirStat = lstatSync(agentDir);
+    if (!agentDirStat.isDirectory() || agentDirStat.isSymbolicLink()) {
+      result.warnings.push(
+        "Antigravity agents directory is not a regular directory; native agent files were preserved.",
+      );
+      return result;
+    }
   }
 
   mkdirSync(agentDir, { recursive: true });

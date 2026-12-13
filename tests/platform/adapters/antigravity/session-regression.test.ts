@@ -9,6 +9,7 @@
  *   - M-13: structured HTTP errors and logged read degradation.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -18,7 +19,10 @@ import {
   type FetchLike,
 } from "../../../../src/platform/adapters/antigravity/conversation-client.ts";
 import { AntigravitySessionAdapter } from "../../../../src/platform/adapters/antigravity/session.ts";
-import { AntigravitySessionStateStore } from "../../../../src/platform/adapters/antigravity/hooks/state.ts";
+import {
+  AntigravitySessionStateStore,
+  AntigravityStateLockError,
+} from "../../../../src/platform/adapters/antigravity/hooks/state.ts";
 import { handleAntigravityHook } from "../../../../src/platform/adapters/antigravity/hooks/handler.ts";
 import { readAntigravityTranscript } from "../../../../src/platform/adapters/antigravity/transcript.ts";
 
@@ -66,25 +70,26 @@ function makeAdapter(fetchImpl: FetchLike, options: Record<string, unknown> = {}
 }
 
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 200; i += 1) {
-    if (predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  try {
+    await expect.poll(predicate, { timeout: 2000, interval: 10 }).toBe(true);
+  } catch (error) {
+    throw new Error(`timed out waiting for ${label}`, { cause: error });
   }
-  throw new Error(`timed out waiting for ${label}`);
 }
 
 describe("Antigravity polling (H-4)", () => {
-  it("serializes polls, never overlaps in-flight GetConversation calls, and evicts settled workers after retention", async () => {
+  it("serializes polls and never overlaps in-flight GetConversation calls", async () => {
     let active = 0;
     let maxActive = 0;
     let polls = 0;
+    const firstPoll = Promise.withResolvers<void>();
     const fetchImpl: FetchLike = async (url) => {
       if (url.endsWith("/CreateConversation")) {
         return okResponse({ conversation: { id: "worker-serial", state: { runState: "RUN_STATE_RUNNING" } } });
       }
       active++;
       maxActive = Math.max(maxActive, active);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (polls === 0) await firstPoll.promise;
       active--;
       polls++;
       return okResponse({
@@ -92,6 +97,7 @@ describe("Antigravity polling (H-4)", () => {
         state: { runState: polls >= 2 ? "RUN_STATE_IDLE" : "RUN_STATE_RUNNING" },
       });
     };
+    vi.useFakeTimers();
     const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 5, managedRetentionMs: 15 });
     try {
       await sessions.createWorkerConversation({
@@ -99,18 +105,58 @@ describe("Antigravity polling (H-4)", () => {
         agent: "worker",
         promptText: "Run",
       });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(active).toBe(1);
+      // Advancing several poll intervals while one call is in flight must not
+      // schedule an overlapping GetConversation.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(active).toBe(1);
+      expect(maxActive).toBe(1);
+      expect(polls).toBe(0);
+
+      firstPoll.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5);
       await sessions.wait("worker-serial");
       expect(maxActive).toBe(1);
       expect(sessions.executionState("worker-serial")).toEqual({ kind: "completed" });
-
-      await waitFor(
-        () => sessions.executionState("worker-serial").kind === "unknown",
-        "managed worker eviction",
-      );
     } finally {
+      vi.useRealTimers();
       sessions.close();
     }
-    expect((sessions as any).managed.size).toBe(0);
+  });
+
+  it("evicts settled workers after the managed retention window", async () => {
+    let polls = 0;
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/CreateConversation")) {
+        return okResponse({ conversation: { id: "worker-retention", state: { runState: "RUN_STATE_RUNNING" } } });
+      }
+      return okResponse({
+        id: "worker-retention",
+        state: { runState: polls++ >= 1 ? "RUN_STATE_IDLE" : "RUN_STATE_RUNNING" },
+      });
+    };
+    vi.useFakeTimers();
+    const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 5, managedRetentionMs: 15 });
+    try {
+      await sessions.createWorkerConversation({
+        directory: "/workspace",
+        agent: "worker",
+        promptText: "Run",
+      });
+      const waiting = sessions.wait("worker-retention");
+      await vi.advanceTimersByTimeAsync(5);
+      await vi.advanceTimersByTimeAsync(5);
+      await waiting;
+      expect(sessions.executionState("worker-retention")).toEqual({ kind: "completed" });
+
+      await vi.advanceTimersByTimeAsync(15);
+      expect(sessions.executionState("worker-retention").kind).toBe("unknown");
+    } finally {
+      vi.useRealTimers();
+      sessions.close();
+    }
   });
 
   it("requires a grace window of IDLE polls before settling when RUNNING was never observed", async () => {
@@ -120,6 +166,7 @@ describe("Antigravity polling (H-4)", () => {
       }
       return okResponse({ id: "worker-idle", state: { runState: "RUN_STATE_IDLE" } });
     };
+    vi.useFakeTimers();
     const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 40 });
     try {
       await sessions.createWorkerConversation({
@@ -127,23 +174,70 @@ describe("Antigravity polling (H-4)", () => {
         agent: "worker",
         promptText: "Run",
       });
-      // Two quick IDLE polls (~80-100ms) must not settle prematurely.
-      await new Promise((resolve) => setTimeout(resolve, 110));
+      // Two quick IDLE polls must not settle prematurely.
+      await vi.advanceTimersByTimeAsync(80);
       expect(sessions.executionState("worker-idle")).toEqual({ kind: "running" });
-      const completed = await Promise.race([
-        sessions.wait("worker-idle").then(() => true),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
-      ]);
-      expect(completed).toBe(true);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(sessions.executionState("worker-idle")).toEqual({ kind: "running" });
+      const waiting = sessions.wait("worker-idle");
+      await vi.advanceTimersByTimeAsync(80);
+      await waiting;
       expect(sessions.executionState("worker-idle")).toEqual({ kind: "completed" });
     } finally {
+      vi.useRealTimers();
       sessions.close();
     }
   });
 });
 
-describe("Antigravity worker launch token lifetime (AP-03)", () => {
-  it("accepts a late SessionStart after createWorkerConversation resolves and binds the confirmed worker", async () => {
+describe("Antigravity unknown run state polling bounds", () => {
+  it("fails a managed worker after bounded missing or unknown runState polls", async () => {
+    for (const [index, runState] of [undefined, "RUN_STATE_FUTURE"].entries()) {
+      vi.useFakeTimers();
+      const id = `worker-unknown-${index}`;
+      let polls = 0;
+      const fetchImpl: FetchLike = async (url) => {
+        if (url.endsWith("/CreateConversation")) {
+          return okResponse({ conversation: { id, state: { runState: "RUN_STATE_RUNNING" } } });
+        }
+        if (url.endsWith("/GetConversation")) {
+          polls++;
+          return okResponse({ id, state: runState === undefined ? {} : { runState } });
+        }
+        return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+      };
+      const sessions = makeAdapter(fetchImpl, {
+        pollIntervalMs: 5,
+        maxConsecutivePollErrors: 3,
+      });
+      try {
+        await sessions.createWorkerConversation({
+          directory: "/workspace",
+          agent: "worker",
+          promptText: "Run",
+        });
+        const waiting = sessions.wait(id);
+        // Three 5ms poll intervals: the threshold is reached on the third poll.
+        await vi.advanceTimersByTimeAsync(10);
+        expect(polls).toBe(2);
+        expect(sessions.executionState(id).kind).toBe("running");
+        await vi.advanceTimersByTimeAsync(5);
+        await waiting;
+        const reading = sessions.executionState(id);
+        expect(reading.kind).toBe("failed");
+        expect(reading.reason).toContain("unknown run state");
+        expect(polls).toBe(3);
+      } finally {
+        sessions.close();
+        vi.useRealTimers();
+      }
+    }
+  });
+});
+
+describe("Antigravity worker conversation cleanup", () => {
+  it("discards an unbound worker conversation and clears token/confirmation state", async () => {
+    const calls: string[] = [];
     let createdPrompt = "";
     const fetchImpl: FetchLike = async (url, init) => {
       const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
@@ -151,28 +245,159 @@ describe("Antigravity worker launch token lifetime (AP-03)", () => {
         const promptItems = Array.isArray(body.prompt) ? body.prompt : [];
         createdPrompt = typeof promptItems[0]?.text === "string" ? promptItems[0].text : "";
         return okResponse({
-          conversation: { id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } },
+          conversation: { id: "worker-discard", state: { runState: "RUN_STATE_RUNNING" } },
         });
       }
+      if (url.endsWith("/DeleteConversation")) {
+        calls.push("delete");
+        return okResponse({});
+      }
       if (url.endsWith("/GetConversation")) {
-        return okResponse({ id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } });
+        return okResponse({ id: "worker-discard", state: { runState: "RUN_STATE_RUNNING" } });
       }
       return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
     };
     const stateStore = new AntigravitySessionStateStore({ stateDir });
     const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
     try {
-      const worker = await sessions.createWorkerConversation({
+      await sessions.createWorkerConversation({
         directory: "/workspace",
         agent: "worker",
-        promptText: "do the work",
+        promptText: "do work",
         workerGraph: {
-          graphId: "graph-1",
-          nodeId: "node-1",
-          attemptId: "attempt-1",
-          effectId: "effect-1",
+          graphId: "g-discard",
+          nodeId: "n1",
+          attemptId: "n1#1",
+          effectId: "dispatch:n1#1",
         },
       });
+      const marker = /rolebox-worker-launch:([a-f0-9-]+)/i.exec(createdPrompt)?.[1];
+      expect(marker).toBeTruthy();
+      expect(stateStore.inspectWorkerLaunch(marker!).kind).toBe("pending");
+      expect(stateStore.readConfirmedWorker("g-discard", "n1#1")).not.toBeNull();
+
+      await sessions.discardWorkerConversation("worker-discard", "binding refused");
+      expect(calls).toContain("delete");
+      expect(stateStore.inspectWorkerLaunch(marker!).kind).toBe("absent");
+      expect(stateStore.readConfirmedWorker("g-discard", "n1#1")).toBeNull();
+      expect(stateStore.read("worker-discard")).toMatchObject({
+        isWorker: true,
+        activeRoleId: null,
+        injectedRoleId: null,
+        launchRejectedReason: "binding refused",
+      });
+      expect(sessions.executionState("worker-discard").kind).toBe("unknown");
+      expect(readdirSync(stateDir).filter((name) => name.startsWith("worker-launch-"))).toEqual([]);
+    } finally {
+      sessions.close();
+    }
+  });
+
+  it("cleans up the remote conversation and launch token when post-create persistence fails", async () => {
+    const calls: string[] = [];
+    const conversationId = "worker-state-fail";
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/CreateConversation")) {
+        return okResponse({
+          conversation: { id: conversationId, state: { runState: "RUN_STATE_RUNNING" } },
+        });
+      }
+      if (url.endsWith("/DeleteConversation")) {
+        calls.push("delete");
+        return okResponse({});
+      }
+      return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+    };
+    const stateStore = new AntigravitySessionStateStore({ stateDir, lockWaitMs: 25 });
+    const lock = join(
+      stateDir,
+      `${createHash("sha256").update(conversationId).digest("hex")}.json.lock`,
+    );
+    writeFileSync(lock, "other-owner\n", { mode: 0o600 });
+    const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
+    try {
+      await expect(
+        sessions.createWorkerConversation({
+          directory: "/workspace",
+          agent: "worker",
+          promptText: "do work",
+        }),
+      ).rejects.toBeInstanceOf(AntigravityStateLockError);
+      expect(calls).toContain("delete");
+      expect(readdirSync(stateDir).filter((name) => name.startsWith("worker-launch-"))).toEqual([]);
+      expect(sessions.executionState(conversationId).kind).toBe("unknown");
+    } finally {
+      sessions.close();
+    }
+  });
+});
+
+describe("AntigravityConversationClient response validation", () => {
+  it("validates timeoutMs and treats malformed JSON response shapes as null", async () => {
+    expect(
+      () =>
+        new AntigravityConversationClient({
+          address: "127.0.0.1:5387",
+          csrfToken: "csrf",
+          fetch: async () => okResponse(null),
+          timeoutMs: 0,
+        }),
+    ).toThrow(/positive finite/);
+
+    const client = makeClient(async () => okResponse(null));
+    expect(await client.getConversation("conv-null")).toBeNull();
+    expect(await client.updateConversation("conv-null", { title: "x" })).toBeNull();
+    expect(await client.listConversations()).toEqual({ conversations: [] });
+    await expect(client.createConversation()).rejects.toThrow(/returned no conversation ID/);
+  });
+});
+
+async function createLateWorker(): Promise<{
+  readonly sessions: AntigravitySessionAdapter;
+  readonly stateStore: AntigravitySessionStateStore;
+  readonly worker: { readonly id: string };
+  readonly createdPrompt: string;
+}> {
+  let createdPrompt = "";
+  const fetchImpl: FetchLike = async (url, init) => {
+    const body = init?.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+    if (url.endsWith("/CreateConversation")) {
+      const promptItems = Array.isArray(body.prompt) ? body.prompt : [];
+      createdPrompt = typeof promptItems[0]?.text === "string" ? promptItems[0].text : "";
+      return okResponse({
+        conversation: { id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } },
+      });
+    }
+    if (url.endsWith("/GetConversation")) {
+      return okResponse({ id: "worker-late", state: { runState: "RUN_STATE_RUNNING" } });
+    }
+    return { ok: false, status: 404, statusText: "Not Found", async text() { return ""; } };
+  };
+  const stateStore = new AntigravitySessionStateStore({ stateDir });
+  const sessions = makeAdapter(fetchImpl, { pollIntervalMs: 10_000, stateStore });
+  try {
+    const worker = await sessions.createWorkerConversation({
+      directory: "/workspace",
+      agent: "worker",
+      promptText: "do the work",
+      workerGraph: {
+        graphId: "graph-1",
+        nodeId: "node-1",
+        attemptId: "attempt-1",
+        effectId: "effect-1",
+      },
+    });
+    return { sessions, stateStore, worker, createdPrompt };
+  } catch (error) {
+    sessions.close();
+    throw error;
+  }
+}
+
+describe("Antigravity worker launch token lifetime (AP-03)", () => {
+  it("keeps the launch token pending and records the confirmed worker after createWorkerConversation resolves", async () => {
+    const { sessions, stateStore, worker, createdPrompt } = await createLateWorker();
+    try {
       const marker = /rolebox-worker-launch:([a-f0-9-]+)/i.exec(createdPrompt)?.[1];
       expect(marker).toBeTruthy();
       // The token must survive after CreateConversation resolves, waiting for
@@ -187,6 +412,16 @@ describe("Antigravity worker launch token lifetime (AP-03)", () => {
         conversationId: worker.id,
         workspaceDir: "/workspace",
       });
+    } finally {
+      sessions.close();
+    }
+  });
+
+  it("binds a late SessionStart to the confirmed worker and allows its graph hook calls", async () => {
+    const { sessions, stateStore, createdPrompt } = await createLateWorker();
+    try {
+      const marker = /rolebox-worker-launch:([a-f0-9-]+)/i.exec(createdPrompt)?.[1];
+      expect(marker).toBeTruthy();
 
       // The child's SessionStart hook arrives after createWorkerConversation resolved.
       const sessionStart = await handleAntigravityHook(

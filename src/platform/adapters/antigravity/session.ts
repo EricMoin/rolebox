@@ -54,6 +54,7 @@ interface ManagedWorker {
   initialUpdateTime?: string;
   idlePollsBeforeRunning: number;
   consecutiveErrors: number;
+  unknownStatePolls: number;
   outcome?: "completed" | "failed";
   failureReason?: string;
   waiters: Set<() => void>;
@@ -66,6 +67,21 @@ function parseIsoMs(value?: string): number {
   if (!value) return 0;
   const ms = Date.parse(value);
   return Number.isNaN(ms) ? 0 : ms;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function clearWorkerTimers(worker: ManagedWorker): void {
+  if (worker.timer) {
+    clearTimeout(worker.timer);
+    worker.timer = undefined;
+  }
+  if (worker.retentionTimer) {
+    clearTimeout(worker.retentionTimer);
+    worker.retentionTimer = undefined;
+  }
 }
 
 function toSessionInfo(
@@ -97,8 +113,8 @@ function isFatalPollError(error: unknown): boolean {
     return error.status === 401 || error.status === 403 || error.status === 404;
   }
   if (typeof error === "object" && error !== null) {
-    const status = (error as { status?: unknown; httpStatus?: unknown }).status
-      ?? (error as { httpStatus?: unknown }).httpStatus;
+    const record = error as { status?: unknown; httpStatus?: unknown };
+    const status = record.status ?? record.httpStatus;
     if (typeof status === "number") return status === 401 || status === 403 || status === 404;
   }
   return false;
@@ -122,6 +138,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
    * merges these entries into `children()` instead of silently dropping it.
    */
   private readonly localChildSessions = new Map<string, SessionInfo>();
+  private readonly workerLaunchTokens = new Map<string, string>();
   private closed = false;
 
   constructor(options: AntigravitySessionOptions) {
@@ -203,6 +220,12 @@ export class AntigravitySessionAdapter implements ISessionClient {
     });
   }
 
+  private resolveAgentModel(agentId: string | undefined): string | undefined {
+    if (!agentId) return undefined;
+    const role = findGraphWorkerRole(this.roles, agentId);
+    return role ? mapAntigravityModelTier(role.id, role.config.model, []) : undefined;
+  }
+
   async list(directory?: string): Promise<SessionInfo[]> {
     if (!this.client.configured) return [];
     try {
@@ -214,7 +237,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
       return conversations.map((conv) => toSessionInfo(conv, dir));
     } catch (error) {
       this._log.debug("Antigravity session list failed", {
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return [];
     }
@@ -229,7 +252,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
     } catch (error) {
       this._log.debug("Antigravity session get failed", {
         id,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return null;
     }
@@ -264,7 +287,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
     } catch (error) {
       this._log.debug("Antigravity child session list failed", {
         parentId: id,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return local;
     }
@@ -298,7 +321,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
     } catch (error) {
       this._log.debug("Antigravity session status failed", {
         id,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return null;
     }
@@ -316,7 +339,7 @@ export class AntigravitySessionAdapter implements ISessionClient {
     } catch (error) {
       this._log.debug("Antigravity session activity probe failed", {
         id,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return "unknown";
     }
@@ -328,26 +351,35 @@ export class AntigravitySessionAdapter implements ISessionClient {
     agentPreset?: string;
     parentID?: string;
   }): Promise<SessionInfo | null> {
-    if (!this.client.configured) return null;
+    if (!this.client.configured || this.closed) return null;
     // `agentPreset` has no Antigravity ConversationService counterpart; the
     // host preset cannot be mounted on a direct conversation create.
-    const role = options.agent ? findGraphWorkerRole(this.roles, options.agent) : undefined;
-    const model = role ? mapAntigravityModelTier(role.id, role.config.model, []) : undefined;
+    const model = this.resolveAgentModel(options.agent);
     const conv = await this.client.createConversation({
       title: options.agent ? `rolebox: ${options.agent}` : "rolebox",
       tags: ["rolebox", ...(options.agent ? [`role:${options.agent}`] : [])],
       ...(model && model !== "inherit" ? { model } : {}),
     });
-    if (options.agent) {
-      this.stateStore.update(conv.id, {
-        activeRoleId: options.agent,
-        injectedRoleId: null,
-        workspaceDir: options.directory,
-      });
+    if (this.closed) {
+      await this.deleteConversationBestEffort(conv.id);
+      return null;
     }
-    const info = toSessionInfo(conv, options.directory, options.parentID);
-    this.rememberLocalChild(info, options.parentID);
-    return info;
+    try {
+      if (options.agent) {
+        this.stateStore.update(conv.id, {
+          activeRoleId: options.agent,
+          injectedRoleId: null,
+          workspaceDir: options.directory,
+        });
+      }
+      const info = toSessionInfo(conv, options.directory, options.parentID);
+      this.rememberLocalChild(info, options.parentID);
+      return info;
+    } catch (error) {
+      this.stateStore.delete(conv.id);
+      await this.deleteConversationBestEffort(conv.id);
+      throw error;
+    }
   }
 
   /**
@@ -371,8 +403,10 @@ export class AntigravitySessionAdapter implements ISessionClient {
     workerGraph?: AntigravityWorkerGraphBinding;
     launchTtlMs?: number;
   }): Promise<SessionInfo> {
-    const role = findGraphWorkerRole(this.roles, options.agent);
-    const model = role ? mapAntigravityModelTier(role.id, role.config.model, []) : undefined;
+    if (this.closed) {
+      throw new Error("Antigravity session adapter closed before creating worker conversation");
+    }
+    const model = this.resolveAgentModel(options.agent);
 
     // Register the launch token before CreateConversation so SessionStart
     // recognizes this worker even if it fires before CreateConversation returns.
@@ -401,44 +435,147 @@ export class AntigravitySessionAdapter implements ISessionClient {
       throw error;
     }
 
-    if (this.closed) {
-      this.stateStore.clearWorkerLaunch(launchToken);
-      throw new Error("Antigravity session adapter closed while creating worker conversation");
-    }
-
-    this.stateStore.update(conv.id, {
-      activeRoleId: options.agent,
-      // Prompt is embedded in the initial delivery so SessionStart / PreInvocation do not duplicate it.
-      injectedRoleId: options.agent,
-      isWorker: true,
-      workspaceDir: options.directory,
-      ...(options.workerGraph ? { workerGraph: options.workerGraph } : {}),
-    });
-    if (options.workerGraph) {
-      this.stateStore.recordConfirmedWorker({
-        ...options.workerGraph,
-        conversationId: conv.id,
+    this.workerLaunchTokens.set(conv.id, launchToken);
+    try {
+      if (this.closed) {
+        throw new Error("Antigravity session adapter closed while creating worker conversation");
+      }
+      this.stateStore.update(conv.id, {
+        activeRoleId: options.agent,
+        // Prompt is embedded in the initial delivery so SessionStart / PreInvocation do not duplicate it.
+        injectedRoleId: options.agent,
+        isWorker: true,
         workspaceDir: options.directory,
-        confirmedAt: Date.now(),
+        ...(options.workerGraph ? { workerGraph: options.workerGraph } : {}),
+      });
+      if (options.workerGraph) {
+        this.stateStore.recordConfirmedWorker({
+          ...options.workerGraph,
+          conversationId: conv.id,
+          workspaceDir: options.directory,
+          confirmedAt: Date.now(),
+        });
+      }
+
+      const worker: ManagedWorker = {
+        conversationId: conv.id,
+        role: options.agent,
+        parentID: options.parentID,
+        sawRunning: conv.state?.runState === "RUN_STATE_RUNNING",
+        initialUpdateTime: conv.state?.updateTime,
+        idlePollsBeforeRunning: 0,
+        consecutiveErrors: 0,
+        unknownStatePolls: 0,
+        waiters: new Set(),
+      };
+      this.managed.set(conv.id, worker);
+      this.startPolling(worker);
+
+      const info = toSessionInfo(conv, options.directory, options.parentID);
+      this.rememberLocalChild(info, options.parentID);
+      return info;
+    } catch (error) {
+      const reason = "Antigravity worker conversation creation failed and was discarded";
+      this.stateStore.clearWorkerLaunch(launchToken);
+      this.workerLaunchTokens.delete(conv.id);
+      this.detachManagedWorker(conv.id, reason);
+      this.localChildSessions.delete(conv.id);
+      if (options.workerGraph) {
+        this.stateStore.clearConfirmedWorker(options.workerGraph.graphId, options.workerGraph.attemptId);
+        this.stateStore.clearWorkerTerminal(options.workerGraph.graphId, options.workerGraph.attemptId);
+      }
+      try {
+        this.stateStore.update(conv.id, {
+          activeRoleId: null,
+          injectedRoleId: null,
+          isWorker: true,
+          launchRejectedReason: reason,
+          workspaceDir: options.directory,
+          ...(options.workerGraph ? { workerGraph: options.workerGraph } : {}),
+        });
+      } catch (stateError) {
+        this._log.warn("Antigravity failed to mark failed worker creation rejected", {
+          conversationId: conv.id,
+          error: errorMessage(stateError),
+        });
+      }
+      await this.deleteConversationBestEffort(conv.id);
+      throw error;
+    }
+  }
+
+  /**
+   * Tear down a worker conversation that was created but could not be bound or
+   * delivered. Stops local polling, clears launch/confirmation bookkeeping,
+   * records a fail-closed rejected state (in case the remote conversation
+   * survives deletion), and best-effort deletes the remote conversation.
+   */
+  async discardWorkerConversation(conversationId: string, reason: string): Promise<void> {
+    const launchToken = this.workerLaunchTokens.get(conversationId);
+    if (launchToken) {
+      this.stateStore.clearWorkerLaunch(launchToken);
+      this.workerLaunchTokens.delete(conversationId);
+    }
+    this.detachManagedWorker(conversationId, reason);
+    this.localChildSessions.delete(conversationId);
+    const state = this.stateStore.read(conversationId);
+    const binding = state?.workerGraph;
+    if (binding) {
+      this.stateStore.clearConfirmedWorker(binding.graphId, binding.attemptId);
+      this.stateStore.clearWorkerTerminal(binding.graphId, binding.attemptId);
+    }
+    let stateError: unknown;
+    try {
+      this.stateStore.update(conversationId, {
+        activeRoleId: null,
+        injectedRoleId: null,
+        isWorker: true,
+        launchRejectedReason: reason,
+        workspaceDir: state?.workspaceDir ?? this.directory,
+      });
+    } catch (error) {
+      stateError = error;
+      this._log.warn("Antigravity failed to mark discarded worker conversation rejected", {
+        conversationId,
+        error: errorMessage(error),
       });
     }
+    await this.deleteConversationBestEffort(conversationId);
+    if (stateError !== undefined) throw stateError;
+  }
 
-    const worker: ManagedWorker = {
-      conversationId: conv.id,
-      role: options.agent,
-      parentID: options.parentID,
-      sawRunning: conv.state?.runState === "RUN_STATE_RUNNING",
-      initialUpdateTime: conv.state?.updateTime,
-      idlePollsBeforeRunning: 0,
-      consecutiveErrors: 0,
-      waiters: new Set(),
-    };
-    this.managed.set(conv.id, worker);
-    this.startPolling(worker);
+  /** Clear an unused launch token once its worker is no longer waiting for a late hook. */
+  clearWorkerLaunchForConversation(conversationId: string): void {
+    const launchToken = this.workerLaunchTokens.get(conversationId);
+    if (!launchToken) return;
+    this.stateStore.clearWorkerLaunch(launchToken);
+    this.workerLaunchTokens.delete(conversationId);
+  }
 
-    const info = toSessionInfo(conv, options.directory, options.parentID);
-    this.rememberLocalChild(info, options.parentID);
-    return info;
+  private detachManagedWorker(conversationId: string, failureReason: string): void {
+    const worker = this.managed.get(conversationId);
+    if (!worker) return;
+    clearWorkerTimers(worker);
+    if (worker.outcome === undefined) {
+      worker.outcome = "failed";
+      worker.failureReason = failureReason;
+      worker.settledAt = Date.now();
+    }
+    for (const resolve of worker.waiters) resolve();
+    worker.waiters.clear();
+    this.managed.delete(conversationId);
+  }
+
+  private async deleteConversationBestEffort(conversationId: string): Promise<void> {
+    if (!this.client.configured) return;
+    try {
+      await this.client.deleteConversation(conversationId);
+    } catch (error) {
+      this._log.debug("Antigravity conversation cleanup delete failed", {
+        conversationId,
+        error: errorMessage(error),
+      });
+    }
   }
 
   executionState(id: string): { kind: "running" | "completed" | "failed" | "unknown"; reason?: string } {
@@ -479,18 +616,16 @@ export class AntigravitySessionAdapter implements ISessionClient {
     if (this.closed) return;
     this.closed = true;
     for (const worker of this.managed.values()) {
-      if (worker.timer) {
-        clearTimeout(worker.timer);
-        worker.timer = undefined;
-      }
-      if (worker.retentionTimer) {
-        clearTimeout(worker.retentionTimer);
-        worker.retentionTimer = undefined;
-      }
+      clearWorkerTimers(worker);
       for (const resolve of worker.waiters) resolve();
       worker.waiters.clear();
     }
     this.managed.clear();
+    for (const token of this.workerLaunchTokens.values()) {
+      this.stateStore.clearWorkerLaunch(token);
+    }
+    this.workerLaunchTokens.clear();
+    this.localChildSessions.clear();
   }
 
   private startPolling(worker: ManagedWorker): void {
@@ -517,24 +652,46 @@ export class AntigravitySessionAdapter implements ISessionClient {
         if (runState === "RUN_STATE_RUNNING") {
           worker.sawRunning = true;
           worker.idlePollsBeforeRunning = 0;
+          worker.unknownStatePolls = 0;
         } else if (runState === "RUN_STATE_IDLE") {
+          worker.unknownStatePolls = 0;
           const updateChanged =
             conv.state?.updateTime !== undefined &&
             conv.state.updateTime !== worker.initialUpdateTime;
           // Without an observed RUNNING or update change, require a small
           // grace window so lagging IDLE responses cannot settle early.
-          if (worker.sawRunning || updateChanged || ++worker.idlePollsBeforeRunning >= IDLE_POLLS_BEFORE_RUNNING) {
+          if (
+            worker.sawRunning ||
+            updateChanged ||
+            ++worker.idlePollsBeforeRunning >= IDLE_POLLS_BEFORE_RUNNING
+          ) {
             this.settleWorker(worker, "completed");
             return;
           }
         } else if (runState === "RUN_STATE_CANCELLING") {
           this.settleWorker(worker, "failed", "Antigravity worker conversation was cancelled");
           return;
+        } else {
+          worker.unknownStatePolls++;
+          const threshold = Math.max(1, this.maxConsecutivePollErrors);
+          if (worker.unknownStatePolls >= threshold) {
+            const label =
+              typeof runState === "string" && runState.trim().length > 0
+                ? runState.trim()
+                : "(missing)";
+            this.settleWorker(
+              worker,
+              "failed",
+              `Antigravity worker reported an unknown run state '${label}' for ` +
+                `${worker.unknownStatePolls} consecutive polls`,
+            );
+            return;
+          }
         }
       } catch (err) {
         if (this.closed || worker.outcome !== undefined) return;
         worker.consecutiveErrors++;
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         if (isFatalPollError(err) || worker.consecutiveErrors >= this.maxConsecutivePollErrors) {
           this.settleWorker(
             worker,
@@ -559,16 +716,14 @@ export class AntigravitySessionAdapter implements ISessionClient {
     worker.outcome = outcome;
     worker.failureReason = failureReason;
     worker.settledAt = Date.now();
-    if (worker.timer) {
-      clearTimeout(worker.timer);
-      worker.timer = undefined;
-    }
+    clearWorkerTimers(worker);
     for (const resolve of worker.waiters) resolve();
     worker.waiters.clear();
     if (!this.closed && this.managedRetentionMs >= 0) {
       worker.retentionTimer = setTimeout(() => {
         if (this.managed.get(worker.conversationId) === worker) {
           this.managed.delete(worker.conversationId);
+          this.workerLaunchTokens.delete(worker.conversationId);
         }
       }, this.managedRetentionMs);
       worker.retentionTimer.unref?.();

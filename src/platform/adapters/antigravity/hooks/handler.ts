@@ -23,9 +23,9 @@ import { resolveRoleboxDirectories } from "../../../factory.ts";
 import { findGraphWorkerRole } from "../../../../prompt/graph-worker.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../../../types.ts";
 import {
+  ANTIGRAVITY_POLICY_EXEMPT_TOOLS,
   antigravityRoleToolAllowed,
   hasAntigravityMcpPrefix,
-  isAntigravityNativeToolName,
   isRoleboxMcpServerName,
   normalizeAntigravityToolName,
 } from "../tool-policy.ts";
@@ -176,19 +176,31 @@ export interface AntigravityHookHandlerOptions {
  */
 const PRE_TOOL_ALLOW: AntigravityHookOutput = { decision: "allow" };
 
-/** Tools that remain usable so a session can always inspect or switch roles or submit graph outcomes. */
-const POLICY_EXEMPT_TOOLS = new Set([
-  "graph_submit_outcome",
-  "role_list",
-  "role_current",
-  "role_switch",
-]);
-
 interface ResolvedPreToolTarget {
   displayName: string;
   policyName: string;
   normalized: string;
   isRoleboxMcp: boolean;
+}
+
+function trimmedField(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asHookToolCall(value: unknown): AntigravityHookToolCall | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const name = typeof record.name === "string" && record.name.length > 0 ? record.name : undefined;
+  if (!name) return undefined;
+  const args =
+    typeof record.args === "object" && record.args !== null && !Array.isArray(record.args)
+      ? (record.args as Record<string, unknown>)
+      : undefined;
+  return {
+    ...(typeof record.id === "string" ? { id: record.id } : {}),
+    name,
+    ...(args ? { args } : {}),
+  };
 }
 
 /**
@@ -228,20 +240,11 @@ function resolvePreToolTarget(toolCall: AntigravityHookToolCall): ResolvedPreToo
     };
   }
 
-  if (isAntigravityNativeToolName(rawName)) {
-    return {
-      displayName: rawName,
-      policyName: rawName,
-      normalized: rawName,
-      isRoleboxMcp: false,
-    };
-  }
-
   return {
     displayName: rawName,
     policyName: rawName,
     normalized: rawName,
-    isRoleboxMcp: true,
+    isRoleboxMcp: false,
   };
 }
 
@@ -249,8 +252,11 @@ function resolveWorkspaceDir(input: AntigravityHookInput): string {
   if (typeof input.cwd === "string" && input.cwd.trim().length > 0) {
     return input.cwd.trim();
   }
-  if (Array.isArray(input.workspacePaths) && typeof input.workspacePaths[0] === "string" && input.workspacePaths[0].trim().length > 0) {
-    return input.workspacePaths[0].trim();
+  const firstWorkspacePath = Array.isArray(input.workspacePaths)
+    ? input.workspacePaths[0]
+    : undefined;
+  if (typeof firstWorkspacePath === "string" && firstWorkspacePath.trim().length > 0) {
+    return firstWorkspacePath.trim();
   }
   return process.cwd();
 }
@@ -343,9 +349,20 @@ export async function handleAntigravityHook(
   input: AntigravityHookInput,
   options: AntigravityHookHandlerOptions = {},
 ): Promise<AntigravityHookOutput> {
-  const event = input.hookEventName?.trim();
-  const conversationId = input.conversationId?.trim();
+  const raw = input as unknown as Record<string, unknown>;
+  const event = trimmedField(raw.hookEventName);
   if (!event) return {};
+  const rawConversationId = raw.conversationId;
+  if (
+    rawConversationId !== undefined &&
+    rawConversationId !== null &&
+    typeof rawConversationId !== "string"
+  ) {
+    return event === "PreToolUse"
+      ? { decision: "deny", reason: "Invalid conversationId in PreToolUse hook payload." }
+      : {};
+  }
+  const conversationId = trimmedField(rawConversationId);
   if (!conversationId) return event === "PreToolUse" ? PRE_TOOL_ALLOW : {};
 
   const store = options.stateStore ?? new AntigravitySessionStateStore();
@@ -405,11 +422,8 @@ export async function handleAntigravityHook(
     case "PreInvocation": {
       recordHookMetadataIfChanged(store, conversationId, workspaceDir, input);
       const existing = store.read(conversationId);
-      if (
-        !existing?.isWorker &&
-        correlatePendingWorkerLaunch(store, conversationId, workspaceDir, input) !== "none"
-      ) {
-        return {};
+      if (!existing?.isWorker) {
+        correlatePendingWorkerLaunch(store, conversationId, workspaceDir, input);
       }
       const state = store.read(conversationId);
       if (state?.launchRejectedReason) {
@@ -442,9 +456,15 @@ export async function handleAntigravityHook(
     }
 
     case "PreToolUse": {
-      const toolCall = input.toolCall;
-      const toolName = toolCall?.name;
-      if (!toolCall || typeof toolName !== "string" || toolName.length === 0) {
+      const rawToolCall = raw.toolCall;
+      const toolCall = asHookToolCall(rawToolCall);
+      if (rawToolCall !== undefined && rawToolCall !== null && !toolCall) {
+        return {
+          decision: "deny",
+          reason: "Invalid toolCall in PreToolUse hook payload.",
+        };
+      }
+      if (!toolCall) {
         return PRE_TOOL_ALLOW;
       }
 
@@ -475,7 +495,7 @@ export async function handleAntigravityHook(
       };
 
       if (!state?.activeRoleId) return allowWithBridge();
-      if (POLICY_EXEMPT_TOOLS.has(target.normalized)) return allowWithBridge();
+      if (ANTIGRAVITY_POLICY_EXEMPT_TOOLS.has(target.normalized)) return allowWithBridge();
 
       const roles = await loadRoles(effectiveWorkspaceDir);
       if (antigravityRoleToolAllowed(roles, state.activeRoleId, target.policyName)) {
@@ -492,13 +512,14 @@ export async function handleAntigravityHook(
 
     case "PostToolUse": {
       recordHookMetadataIfChanged(store, conversationId, workspaceDir, input);
-      if (input.toolCall?.name === "invoke_subagent" && !input.error?.trim()) {
-        for (const token of extractWorkerLaunchTokensFromInvokeSubagent(input.toolCall.args)) {
+      const toolCall = asHookToolCall(raw.toolCall);
+      if (toolCall?.name === "invoke_subagent" && !trimmedField(raw.error)) {
+        for (const token of extractWorkerLaunchTokensFromInvokeSubagent(toolCall.args)) {
           store.markWorkerLaunchDispatched(token);
         }
       }
-      if (input.toolCall && typeof input.toolCall.name === "string" && input.toolCall.name.length > 0) {
-        const target = resolvePreToolTarget(input.toolCall);
+      if (toolCall) {
+        const target = resolvePreToolTarget(toolCall);
         if (target.isRoleboxMcp) {
           store.clearPendingToolCall(conversationId, target.normalized);
         }
@@ -512,8 +533,8 @@ export async function handleAntigravityHook(
 
     case "Stop": {
       const state = store.read(conversationId);
-      const errorText = input.error?.trim() ?? "";
-      const terminationReason = input.terminationReason?.trim() ?? "";
+      const errorText = trimmedField(raw.error);
+      const terminationReason = trimmedField(raw.terminationReason);
       const isNormalStop = !errorText && (!terminationReason || terminationReason === "NO_TOOL_CALL");
 
       // 1. If a one-shot continuation is queued on a normal non-continuing stop,

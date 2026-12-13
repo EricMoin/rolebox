@@ -43,6 +43,22 @@ const builderRole: ResolvedRole = {
   subagents: [],
 };
 
+const specialPolicyRole: ResolvedRole = {
+  id: "special-policy",
+  config: {
+    name: "Special Policy",
+    description: "Restricts prototype-named external tools.",
+    prompt: "Use only allowed tools.",
+    permission: { deny: ["toString", "__proto__"] },
+    tools: { constructor: false },
+  },
+  prompt: "Use only allowed tools.",
+  skills: [],
+  functions: [],
+  references: [],
+  subagents: [],
+};
+
 const loadRoles = async () => [reviewerRole, builderRole];
 
 beforeEach(() => {
@@ -56,14 +72,25 @@ afterEach(() => {
   rmSync(stateDir, { recursive: true, force: true });
 });
 
+function writeDefaultRoleConfig(roleId = "reviewer"): void {
+  mkdirSync(join(workspaceDir, ".rolebox"), { recursive: true });
+  writeFileSync(
+    join(workspaceDir, ".rolebox", "config.json"),
+    JSON.stringify({ defaultRole: roleId }),
+    "utf-8",
+  );
+}
+
+async function handleHook(
+  input: Parameters<typeof handleAntigravityHook>[0],
+  roles = loadRoles,
+) {
+  return handleAntigravityHook(input, { stateStore: store, loadRoles: roles });
+}
+
 describe("Antigravity lifecycle hook handler", () => {
   it("activates project defaultRole on SessionStart and injects its prompt", async () => {
-    mkdirSync(join(workspaceDir, ".rolebox"), { recursive: true });
-    writeFileSync(
-      join(workspaceDir, ".rolebox", "config.json"),
-      JSON.stringify({ defaultRole: "reviewer" }),
-      "utf-8",
-    );
+    writeDefaultRoleConfig();
 
     const out = await handleAntigravityHook(
       {
@@ -111,92 +138,77 @@ describe("Antigravity lifecycle hook handler", () => {
     expect(second).toEqual({});
   });
 
-  it("enforces PreToolUse denials for native and prefixed MCP tools and returns decision allow for permitted calls", async () => {
+  it("returns an explicit allow decision for PreToolUse when no role or conversation is present", async () => {
     // No active role still returns explicit decision: "allow" (omitting decision denies in Antigravity).
-    const noRoleAllow = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-no-role",
-        cwd: workspaceDir,
-        toolCall: { id: "t0", name: "read_file" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const noRoleAllow = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-no-role",
+      cwd: workspaceDir,
+      toolCall: { id: "t0", name: "read_file" },
+    });
     expect(noRoleAllow).toEqual({ decision: "allow" });
 
     // Missing conversationId on PreToolUse also degrades to explicit decision: "allow".
-    const missingConvAllow = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        cwd: workspaceDir,
-        toolCall: { id: "t0b", name: "update_focus" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const missingConvAllow = await handleHook({
+      hookEventName: "PreToolUse",
+      cwd: workspaceDir,
+      toolCall: { id: "t0b", name: "update_focus" },
+    });
     expect(missingConvAllow).toEqual({ decision: "allow" });
+  });
 
+  it("denies restricted native command/edit tools and prefixed rolebox MCP tools", async () => {
     store.update("conv-3", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
 
     // Native run_command maps to bash: false -> denied.
-    const deniedCmd = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-3",
-        cwd: workspaceDir,
-        toolCall: { id: "t1", name: "run_command", args: { CommandLine: "ls" } },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const deniedCmd = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-3",
+      cwd: workspaceDir,
+      toolCall: { id: "t1", name: "run_command", args: { CommandLine: "ls" } },
+    });
     expect(deniedCmd).toMatchObject({ decision: "deny" });
 
     // Native edit_file maps to edit: false -> denied.
-    const deniedEdit = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-3",
-        cwd: workspaceDir,
-        toolCall: { id: "t2", name: "edit_file" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const deniedEdit = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-3",
+      cwd: workspaceDir,
+      toolCall: { id: "t2", name: "edit_file" },
+    });
     expect(deniedEdit).toMatchObject({ decision: "deny" });
 
     // Prefixed MCP tool matching permission.deny wildcard -> denied (both mcp_rolebox_ and mcp_rolebox_rolebox_).
     for (const prefixed of ["mcp_rolebox_browse_open", "mcp_rolebox_rolebox_browse_open"]) {
-      const deniedBrowse = await handleAntigravityHook(
-        {
-          hookEventName: "PreToolUse",
-          conversationId: "conv-3",
-          cwd: workspaceDir,
-          toolCall: { id: "t3", name: prefixed },
-        },
-        { stateStore: store, loadRoles },
-      );
-      expect(deniedBrowse).toMatchObject({ decision: "deny" });
-    }
-
-    // Allowed native tool returns explicit decision: "allow" (delegates to default policy without auto-approving).
-    const allowedRead = await handleAntigravityHook(
-      {
+      const deniedBrowse = await handleHook({
         hookEventName: "PreToolUse",
         conversationId: "conv-3",
         cwd: workspaceDir,
-        toolCall: { id: "t4", name: "read_file" },
-      },
-      { stateStore: store, loadRoles },
-    );
+        toolCall: { id: "t3", name: prefixed },
+      });
+      expect(deniedBrowse).toMatchObject({ decision: "deny" });
+    }
+  });
+
+  it("allows permitted native tools and the exempt role_switch tool", async () => {
+    store.update("conv-3", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
+
+    // Allowed native tool returns explicit decision: "allow" (delegates to default policy without auto-approving).
+    const allowedRead = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-3",
+      cwd: workspaceDir,
+      toolCall: { id: "t4", name: "read_file" },
+    });
     expect(allowedRead).toEqual({ decision: "allow" });
 
     // Exempt role_switch tool remains allowed so the session can switch roles.
-    const allowedSwitch = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-3",
-        cwd: workspaceDir,
-        toolCall: { id: "t5", name: "mcp_rolebox_role_switch" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const allowedSwitch = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-3",
+      cwd: workspaceDir,
+      toolCall: { id: "t5", name: "mcp_rolebox_role_switch" },
+    });
     expect(allowedSwitch).toEqual({ decision: "allow" });
   });
 
@@ -249,12 +261,7 @@ describe("Antigravity lifecycle hook handler", () => {
   });
 
   it("does not duplicate prompt on SessionStart for already-injected workers and correlates pending launch tokens", async () => {
-    mkdirSync(join(workspaceDir, ".rolebox"), { recursive: true });
-    writeFileSync(
-      join(workspaceDir, ".rolebox", "config.json"),
-      JSON.stringify({ defaultRole: "reviewer" }),
-      "utf-8",
-    );
+    writeDefaultRoleConfig();
 
     // Case 1: worker state already written before SessionStart -> no duplicate injection.
     store.update("worker-already-written", {
@@ -295,138 +302,122 @@ describe("Antigravity lifecycle hook handler", () => {
     expect(store.latestWorkspaceConversation(workspaceDir)).toBeNull();
   });
 
-  it("enforces PreToolUse denials for IDE/CLI native tool names and records pending attribution for MCP tools", async () => {
+  it("denies IDE/CLI native write and edit tool names for a restricted role", async () => {
     store.update("conv-ide", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
 
     // IDE/CLI write & edit variants map to write: false / edit: false -> denied.
     for (const nativeTool of ["write_to_file", "replace_file_content", "multi_replace_file_content"]) {
-      const res = await handleAntigravityHook(
-        {
-          hookEventName: "PreToolUse",
-          conversationId: "conv-ide",
-          cwd: workspaceDir,
-          toolCall: { name: nativeTool },
-        },
-        { stateStore: store, loadRoles },
-      );
-      expect(res, `expected ${nativeTool} to be denied`).toMatchObject({ decision: "deny" });
-    }
-
-    // Native tools (including built-in UI tools) do not queue pending MCP attribution.
-    const focusHook = await handleAntigravityHook(
-      {
+      const res = await handleHook({
         hookEventName: "PreToolUse",
         conversationId: "conv-ide",
         cwd: workspaceDir,
-        toolCall: { name: "update_focus", args: { focus: "Testing" } },
-      },
-      { stateStore: store, loadRoles },
-    );
+        toolCall: { name: nativeTool },
+      });
+      expect(res, `expected ${nativeTool} to be denied`).toMatchObject({ decision: "deny" });
+    }
+  });
+
+  it("does not queue pending attribution for native tools", async () => {
+    store.update("conv-ide", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
+
+    // Native tools (including built-in UI tools) do not queue pending MCP attribution.
+    const focusHook = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: { name: "update_focus", args: { focus: "Testing" } },
+    });
     expect(focusHook).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "write_to_file")).toBeNull();
     expect(store.consumePendingToolCall(workspaceDir, "update_focus")).toBeNull();
+  });
+
+  it("queues host-trusted attribution for rolebox MCP calls and unwraps call_mcp_tool", async () => {
+    store.update("conv-ide", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
 
     // Prefixed MCP tool queues host-trusted conversationId for the shared MCP server.
-    const switchHook = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: { name: "mcp_rolebox_role_switch" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const switchHook = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: { name: "mcp_rolebox_role_switch" },
+    });
     expect(switchHook).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "role_switch")).toBe("conv-ide");
 
     // Lazy call_mcp_tool targeting rolebox_rolebox unwraps ToolName for attribution and policy.
-    const lazySwitch = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: {
-          name: "call_mcp_tool",
-          args: { ServerName: "rolebox_rolebox", ToolName: "role_switch", Arguments: { role: "builder" } },
-        },
+    const lazySwitch = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "rolebox_rolebox", ToolName: "role_switch", Arguments: { role: "builder" } },
       },
-      { stateStore: store, loadRoles },
-    );
+    });
     expect(lazySwitch).toEqual({ decision: "allow" });
     // Even when a global plugin MCP server consumes from a different cwd (plugin root),
     // the fallback matches the pending rolebox tool call.
     expect(store.consumePendingToolCall("/tmp/other-plugin-cwd", "role_switch")).toBe("conv-ide");
 
-    const lazyDeniedBrowse = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: {
-          name: "call_mcp_tool",
-          args: { ServerName: "rolebox_rolebox", ToolName: "browse_open", Arguments: { url: "https://example.com" } },
-        },
+    const lazyDeniedBrowse = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "rolebox_rolebox", ToolName: "browse_open", Arguments: { url: "https://example.com" } },
       },
-      { stateStore: store, loadRoles },
-    );
+    });
     expect(lazyDeniedBrowse).toMatchObject({ decision: "deny" });
     expect((lazyDeniedBrowse as { reason?: string }).reason).toContain("browse_open");
+    // Denied rolebox MCP calls MUST NOT enqueue pending attribution.
+    expect(store.consumePendingToolCall(workspaceDir, "browse_open")).toBeNull();
+  });
+
+  it("ignores non-rolebox MCP calls and clears pending attribution on PostToolUse", async () => {
+    store.update("conv-ide", { activeRoleId: "reviewer", injectedRoleId: "reviewer", workspaceDir });
 
     // Non-rolebox call_mcp_tool does not pollute rolebox's pending attribution queue.
-    const otherMcp = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: {
-          name: "call_mcp_tool",
-          args: { ServerName: "other_server", ToolName: "role_switch", Arguments: {} },
-        },
+    const otherMcp = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "other_server", ToolName: "role_switch", Arguments: {} },
       },
-      { stateStore: store, loadRoles },
-    );
+    });
     expect(otherMcp).toEqual({ decision: "allow" });
     expect(store.consumePendingToolCall(workspaceDir, "role_switch")).toBeNull();
 
-    // Denied rolebox MCP calls MUST NOT enqueue pending attribution, and PostToolUse clears stale entries.
-    expect(store.consumePendingToolCall(workspaceDir, "browse_open")).toBeNull();
-    await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: {
-          name: "call_mcp_tool",
-          args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
-        },
+    // PostToolUse clears stale pending attribution entries.
+    await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
       },
-      { stateStore: store, loadRoles },
-    );
-    await handleAntigravityHook(
-      {
-        hookEventName: "PostToolUse",
-        conversationId: "conv-ide",
-        cwd: workspaceDir,
-        toolCall: {
-          name: "call_mcp_tool",
-          args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
-        },
-        error: "cancelled",
+    });
+    await handleHook({
+      hookEventName: "PostToolUse",
+      conversationId: "conv-ide",
+      cwd: workspaceDir,
+      toolCall: {
+        name: "call_mcp_tool",
+        args: { ServerName: "rolebox_rolebox", ToolName: "graph_status", Arguments: {} },
       },
-      { stateStore: store, loadRoles },
-    );
+      error: "cancelled",
+    });
     expect(store.consumePendingToolCall(workspaceDir, "graph_status")).toBeNull();
   });
 
-  it("guards worker Stop terminal recording against intermediate/duplicate Stops and fails closed on expired launch tokens", async () => {
-    mkdirSync(join(workspaceDir, ".rolebox"), { recursive: true });
-    writeFileSync(
-      join(workspaceDir, ".rolebox", "config.json"),
-      JSON.stringify({ defaultRole: "reviewer" }),
-      "utf-8",
-    );
+  it("fails closed on an expired worker launch token across SessionStart, PreInvocation and PreToolUse", async () => {
+    writeDefaultRoleConfig();
 
-    // 1. Expired launch token fails closed: defaultRole cannot hijack it, PreInvocation terminates, PreToolUse denies.
+    // Expired launch token fails closed: defaultRole cannot hijack it, PreInvocation terminates, PreToolUse denies.
     const expiredToken = store.registerWorkerLaunch(
       "builder",
       workspaceDir,
@@ -434,38 +425,37 @@ describe("Antigravity lifecycle hook handler", () => {
       Date.now() - 10_000,
       { graphId: "g-exp", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
     );
-    await handleAntigravityHook(
-      {
-        hookEventName: "SessionStart",
-        conversationId: "conv-expired-worker",
-        cwd: workspaceDir,
-        lastUserInput: `${formatWorkerLaunchMarker(expiredToken)}\nDo work.`,
-      },
-      { stateStore: store, loadRoles },
-    );
+    await handleHook({
+      hookEventName: "SessionStart",
+      conversationId: "conv-expired-worker",
+      cwd: workspaceDir,
+      lastUserInput: `${formatWorkerLaunchMarker(expiredToken)}\nDo work.`,
+    });
     const expiredState = store.read("conv-expired-worker");
     expect(expiredState?.isWorker).toBe(true);
     expect(expiredState?.activeRoleId).toBeNull();
     expect(expiredState?.launchRejectedReason).toContain("expired");
 
-    const preInvRejected = await handleAntigravityHook(
-      { hookEventName: "PreInvocation", conversationId: "conv-expired-worker", cwd: workspaceDir },
-      { stateStore: store, loadRoles },
-    );
+    const preInvRejected = await handleHook({
+      hookEventName: "PreInvocation",
+      conversationId: "conv-expired-worker",
+      cwd: workspaceDir,
+    });
     expect(preInvRejected).toMatchObject({ terminationBehavior: "terminate" });
 
-    const preToolRejected = await handleAntigravityHook(
-      {
-        hookEventName: "PreToolUse",
-        conversationId: "conv-expired-worker",
-        cwd: workspaceDir,
-        toolCall: { name: "read_file" },
-      },
-      { stateStore: store, loadRoles },
-    );
+    const preToolRejected = await handleHook({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-expired-worker",
+      cwd: workspaceDir,
+      toolCall: { name: "read_file" },
+    });
     expect(preToolRejected).toMatchObject({ decision: "deny" });
+  });
 
-    // 2. Intermediate Stops (pendingContinuation, continuationActive: true, fullyIdle: false) do not record terminal.
+  it("does not record terminal state for intermediate or in-progress worker Stops", async () => {
+    writeDefaultRoleConfig();
+
+    // Intermediate Stops (pendingContinuation, continuationActive: true, fullyIdle: false) do not record terminal.
     const validToken = store.registerWorkerLaunch(
       "builder",
       workspaceDir,
@@ -473,81 +463,192 @@ describe("Antigravity lifecycle hook handler", () => {
       Date.now(),
       { graphId: "g-stop", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
     );
-    await handleAntigravityHook(
-      {
-        hookEventName: "SessionStart",
-        conversationId: "conv-stop-worker",
-        cwd: workspaceDir,
-        lastUserInput: `${formatWorkerLaunchMarker(validToken)}\nWork.`,
-      },
-      { stateStore: store, loadRoles },
-    );
+    await handleHook({
+      hookEventName: "SessionStart",
+      conversationId: "conv-stop-worker",
+      cwd: workspaceDir,
+      lastUserInput: `${formatWorkerLaunchMarker(validToken)}\nWork.`,
+    });
     store.update("conv-stop-worker", { pendingContinuation: "Keep going" });
 
-    const contOut = await handleAntigravityHook(
-      {
-        hookEventName: "Stop",
-        conversationId: "conv-stop-worker",
-        terminationReason: "NO_TOOL_CALL",
-        fullyIdle: true,
-        continuationActive: false,
-      },
-      { stateStore: store, loadRoles },
-    );
+    const contOut = await handleHook({
+      hookEventName: "Stop",
+      conversationId: "conv-stop-worker",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
     expect(contOut).toEqual({ decision: "continue", reason: "Keep going" });
     expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
 
     // continuationActive: true guard must not prematurely finalize.
-    await handleAntigravityHook(
-      {
-        hookEventName: "Stop",
-        conversationId: "conv-stop-worker",
-        terminationReason: "NO_TOOL_CALL",
-        fullyIdle: true,
-        continuationActive: true,
-      },
-      { stateStore: store, loadRoles },
-    );
+    await handleHook({
+      hookEventName: "Stop",
+      conversationId: "conv-stop-worker",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: true,
+    });
     expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
 
     // fullyIdle: false must not prematurely finalize.
-    await handleAntigravityHook(
-      {
-        hookEventName: "Stop",
-        conversationId: "conv-stop-worker",
-        terminationReason: "NO_TOOL_CALL",
-        fullyIdle: false,
-        continuationActive: false,
-      },
-      { stateStore: store, loadRoles },
-    );
+    await handleHook({
+      hookEventName: "Stop",
+      conversationId: "conv-stop-worker",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: false,
+      continuationActive: false,
+    });
     expect(store.readWorkerTerminal("g-stop", "n1#1")).toBeNull();
+  });
+
+  it("records completed worker terminal state once on final Stop and treats duplicate Stops as idempotent", async () => {
+    writeDefaultRoleConfig();
+    const validToken = store.registerWorkerLaunch(
+      "builder",
+      workspaceDir,
+      60_000,
+      Date.now(),
+      { graphId: "g-stop", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
+    );
+    await handleHook({
+      hookEventName: "SessionStart",
+      conversationId: "conv-stop-worker",
+      cwd: workspaceDir,
+      lastUserInput: `${formatWorkerLaunchMarker(validToken)}\nWork.`,
+    });
 
     // Final normal Stop records completed once; duplicate Stop is idempotent.
-    await handleAntigravityHook(
-      {
-        hookEventName: "Stop",
-        conversationId: "conv-stop-worker",
-        terminationReason: "NO_TOOL_CALL",
-        fullyIdle: true,
-        continuationActive: false,
-      },
-      { stateStore: store, loadRoles },
-    );
+    await handleHook({
+      hookEventName: "Stop",
+      conversationId: "conv-stop-worker",
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      continuationActive: false,
+    });
     const recorded = store.readWorkerTerminal("g-stop", "n1#1");
     expect(recorded).toMatchObject({ outcome: "completed", conversationId: "conv-stop-worker" });
 
-    await handleAntigravityHook(
+    await handleHook({
+      hookEventName: "Stop",
+      conversationId: "conv-stop-worker",
+      terminationReason: "ERROR",
+      error: "late duplicate stop",
+      fullyIdle: true,
+      continuationActive: false,
+    });
+    expect(store.readWorkerTerminal("g-stop", "n1#1")?.outcome).toBe("completed");
+  });
+
+  it("terminates a rejected worker on the first PreInvocation even without a prior SessionStart", async () => {
+    writeDefaultRoleConfig();
+    const expiredToken = store.registerWorkerLaunch(
+      "builder",
+      workspaceDir,
+      1,
+      Date.now() - 10_000,
+      { graphId: "g-preinv", nodeId: "n1", attemptId: "n1#1", effectId: "dispatch:n1#1" },
+    );
+
+    const rejected = await handleAntigravityHook(
       {
-        hookEventName: "Stop",
-        conversationId: "conv-stop-worker",
-        terminationReason: "ERROR",
-        error: "late duplicate stop",
-        fullyIdle: true,
-        continuationActive: false,
+        hookEventName: "PreInvocation",
+        conversationId: "conv-preinv-rejected",
+        cwd: workspaceDir,
+        lastUserInput: `${formatWorkerLaunchMarker(expiredToken)}\nDo work.`,
       },
       { stateStore: store, loadRoles },
     );
-    expect(store.readWorkerTerminal("g-stop", "n1#1")?.outcome).toBe("completed");
+    expect(rejected).toMatchObject({
+      terminationBehavior: "terminate",
+      injectSteps: [{ errorMessage: { userMessage: expect.stringContaining("expired") } }],
+    });
+    expect(store.read("conv-preinv-rejected")).toMatchObject({
+      isWorker: true,
+      activeRoleId: null,
+    });
+    expect(store.read("conv-preinv-rejected")?.launchRejectedReason).toContain("expired");
+  });
+
+  it("enforces special prototype-named tool policies without throwing and does not queue unknown tools", async () => {
+    store.update("conv-special", {
+      activeRoleId: "special-policy",
+      injectedRoleId: "special-policy",
+      workspaceDir,
+    });
+    const loadSpecial = async () => [specialPolicyRole];
+
+    for (const name of ["toString", "__proto__", "constructor"]) {
+      const denied = await handleAntigravityHook(
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "conv-special",
+          cwd: workspaceDir,
+          toolCall: { name },
+        },
+        { stateStore: store, loadRoles: loadSpecial },
+      );
+      expect(denied, name).toMatchObject({ decision: "deny" });
+    }
+
+    const allowed = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-special",
+        cwd: workspaceDir,
+        toolCall: { name: "valueOf" },
+      },
+      { stateStore: store, loadRoles: loadSpecial },
+    );
+    expect(allowed).toEqual({ decision: "allow" });
+    expect(store.consumePendingToolCall(workspaceDir, "valueOf")).toBeNull();
+  });
+
+  it("fails closed on malformed PreToolUse fields and tolerates malformed non-tool fields", async () => {
+    const badConversation = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: 42 as never,
+        cwd: workspaceDir,
+        toolCall: { name: "read_file" },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(badConversation).toMatchObject({ decision: "deny" });
+
+    const badToolCall = await handleAntigravityHook(
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-malformed",
+        cwd: workspaceDir,
+        toolCall: "not-an-object" as never,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(badToolCall).toMatchObject({ decision: "deny" });
+
+    const postToolUse = await handleAntigravityHook(
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-malformed",
+        cwd: workspaceDir,
+        error: 123 as never,
+        toolCall: { name: "read_file", args: 42 as never },
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(postToolUse).toEqual({});
+
+    const stop = await handleAntigravityHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-malformed",
+        cwd: workspaceDir,
+        error: 123 as never,
+        terminationReason: false as never,
+      },
+      { stateStore: store, loadRoles },
+    );
+    expect(stop).toEqual({});
   });
 });
