@@ -12,6 +12,17 @@
  */
 
 import { debugLog } from "./debug-log.ts";
+import {
+  GLOBAL_SWEEP_INTERVAL_MS,
+  IDLE_DEBOUNCE_MS,
+  WATCHDOG_INTERVAL_MS,
+} from "../config.ts";
+import {
+  ManagedInterval,
+  cancelKeyedTimeout,
+  clearKeyedTimeouts,
+  scheduleKeyedTimeout,
+} from "./timer-utils.ts";
 
 export interface TaskWatchdogDeps {
   /** Called when a task's reconcile watchdog fires. */
@@ -23,12 +34,17 @@ export interface TaskWatchdogDeps {
 }
 
 export interface TaskWatchdogConfig {
-  /** Per-task reconcile watchdog interval (ms). */
+  /** Per-task reconcile watchdog interval (ms); non-positive/non-finite falls back to the default. */
   watchdogIntervalMs: number;
-  /** Global sweep interval (ms). */
+  /** Global sweep interval (ms); non-positive/non-finite falls back to the default. */
   globalSweepIntervalMs: number;
-  /** Idle debounce delay (ms). */
+  /** Idle debounce delay (ms); non-positive/non-finite falls back to the default. */
   idleDebounceMs: number;
+}
+
+/** Use `value` only when it is a positive finite interval, else `fallback`. */
+function positiveIntervalOr(value: number, fallback: number): number {
+  return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
 export class TaskWatchdogManager {
@@ -43,15 +59,21 @@ export class TaskWatchdogManager {
   private pendingDebounce = new Set<string>();
   /** Registered task IDs. */
   private registeredTasks = new Set<string>();
+  /** Tasks whose callback is currently executing (per-task re-entrancy guard). */
+  private inFlightTasks = new Set<string>();
 
-  /** Global sweep interval handle. */
-  private sweepInterval: ReturnType<typeof setInterval> | null = null;
+  /** Global sweep interval. */
+  private sweepInterval: ManagedInterval | null = null;
   /** Track whether dispose() was called to prevent re-entry. */
   private disposed = false;
 
   constructor(deps: TaskWatchdogDeps, config: TaskWatchdogConfig) {
     this.deps = deps;
-    this.config = config;
+    this.config = {
+      watchdogIntervalMs: positiveIntervalOr(config.watchdogIntervalMs, WATCHDOG_INTERVAL_MS),
+      globalSweepIntervalMs: positiveIntervalOr(config.globalSweepIntervalMs, GLOBAL_SWEEP_INTERVAL_MS),
+      idleDebounceMs: positiveIntervalOr(config.idleDebounceMs, IDLE_DEBOUNCE_MS),
+    };
   }
 
   // ── Public API ──────────────────────────────────────────────────────
@@ -103,15 +125,11 @@ export class TaskWatchdogManager {
 
     this._clearDebounce(taskId);
 
-    const handle = setTimeout(() => {
-      this.debounceTimers.delete(taskId);
+    scheduleKeyedTimeout(this.debounceTimers, taskId, this.config.idleDebounceMs, () => {
       this.pendingDebounce.delete(taskId);
-      void this._runSafe(() => this.deps.onDebounceElapsed(taskId));
-    }, this.config.idleDebounceMs);
-
-    this.debounceTimers.set(taskId, handle);
+      void this._runGuarded(taskId, () => this.deps.onDebounceElapsed(taskId));
+    });
     this.pendingDebounce.add(taskId);
-    if (handle && typeof handle === "object" && "unref" in handle) (handle as any).unref();
   }
 
   /** Cancel a task's debounce timer (task resumed). No-op if none. */
@@ -130,16 +148,10 @@ export class TaskWatchdogManager {
     this.disposed = true;
 
     // Clear all per-task watchdogs
-    for (const handle of this.watchdogTimers.values()) {
-      clearTimeout(handle);
-    }
-    this.watchdogTimers.clear();
+    clearKeyedTimeouts(this.watchdogTimers);
 
     // Clear all debounce timers
-    for (const handle of this.debounceTimers.values()) {
-      clearTimeout(handle);
-    }
-    this.debounceTimers.clear();
+    clearKeyedTimeouts(this.debounceTimers);
     this.pendingDebounce.clear();
 
     // Stop global sweep
@@ -147,6 +159,7 @@ export class TaskWatchdogManager {
 
     // Clear task registry
     this.registeredTasks.clear();
+    this.inFlightTasks.clear();
   }
 
   // ── Test hooks (do not call in production code) ──────────────────────
@@ -154,7 +167,7 @@ export class TaskWatchdogManager {
   /** Directly fire the reconcile callback for a task, emulating a watchdog timeout. */
   triggerWatchdog(taskId: string): void | Promise<void> {
     if (this.disposed || !this.registeredTasks.has(taskId)) return;
-    return this._runSafe(() => this.deps.onReconcile(taskId));
+    return this._runGuarded(taskId, () => this.deps.onReconcile(taskId));
   }
 
   /** Directly fire the sweep callback for all registered tasks. */
@@ -162,7 +175,7 @@ export class TaskWatchdogManager {
     if (this.disposed) return;
     const promises: Array<Promise<void>> = [];
     for (const taskId of this.registeredTasks) {
-      promises.push(this._runSafe(() => this.deps.onSweep(taskId)));
+      promises.push(this._runGuarded(taskId, () => this.deps.onSweep(taskId)));
     }
     if (promises.length === 0) return;
     return Promise.all(promises).then(() => {});
@@ -174,7 +187,7 @@ export class TaskWatchdogManager {
     if (!this.pendingDebounce.has(taskId)) return;
     this.pendingDebounce.delete(taskId);
     this._clearDebounce(taskId);
-    return this._runSafe(() => this.deps.onDebounceElapsed(taskId));
+    return this._runGuarded(taskId, () => this.deps.onDebounceElapsed(taskId));
   }
 
   /** Return a snapshot of currently-registered task IDs (for test assertions). */
@@ -188,67 +201,97 @@ export class TaskWatchdogManager {
   private _startWatchdog(taskId: string): void {
     if (this.disposed) return;
 
-    const handle = setTimeout(() => {
-      this.watchdogTimers.delete(taskId);
-      void this._runSafe(() => this.deps.onReconcile(taskId));
+    scheduleKeyedTimeout(this.watchdogTimers, taskId, this.config.watchdogIntervalMs, () => {
+      void this._runGuarded(taskId, () => this.deps.onReconcile(taskId));
       // Re-set if still registered
       if (this.registeredTasks.has(taskId) && !this.disposed) {
         this._startWatchdog(taskId);
       }
-    }, this.config.watchdogIntervalMs);
-
-    this.watchdogTimers.set(taskId, handle);
-    if (handle && typeof handle === "object" && "unref" in handle) (handle as any).unref();
+    });
   }
 
   /** Clear a task's watchdog timer. */
   private _clearWatchdog(taskId: string): void {
-    const handle = this.watchdogTimers.get(taskId);
-    if (handle !== undefined) {
-      clearTimeout(handle);
-      this.watchdogTimers.delete(taskId);
-    }
+    cancelKeyedTimeout(this.watchdogTimers, taskId);
   }
 
   /** Clear a task's debounce timer and remove from pending set. */
   private _clearDebounce(taskId: string): void {
-    const handle = this.debounceTimers.get(taskId);
-    if (handle !== undefined) {
-      clearTimeout(handle);
-      this.debounceTimers.delete(taskId);
-    }
+    cancelKeyedTimeout(this.debounceTimers, taskId);
     this.pendingDebounce.delete(taskId);
   }
 
-  /** Start the global sweep setInterval. */
+  /** Start the global sweep interval. */
   private _startGlobalSweep(): void {
     if (this.sweepInterval !== null || this.disposed) return;
 
-    this.sweepInterval = setInterval(() => {
-      if (this.disposed) return;
-      for (const taskId of this.registeredTasks) {
-        void this._runSafe(() => this.deps.onSweep(taskId));
-      }
-    }, this.config.globalSweepIntervalMs);
-    if (this.sweepInterval && typeof this.sweepInterval === "object" && "unref" in this.sweepInterval) {
-      (this.sweepInterval as any).unref();
-    }
+    this.sweepInterval = new ManagedInterval({
+      intervalMs: this.config.globalSweepIntervalMs,
+      onTick: () => {
+        for (const taskId of this.registeredTasks) {
+          void this._runGuarded(taskId, () => this.deps.onSweep(taskId));
+        }
+      },
+      onError: (err) => this._logError("sweep", err),
+    });
+    this.sweepInterval.start();
   }
 
-  /** Stop the global sweep setInterval. */
+  /** Stop the global sweep interval. */
   private _stopGlobalSweep(): void {
     if (this.sweepInterval !== null) {
-      clearInterval(this.sweepInterval);
+      this.sweepInterval.dispose();
       this.sweepInterval = null;
     }
   }
 
-  /** Wrap a callback to catch and silence errors (prevents unhandled rejections in timers). */
-  private async _runSafe(fn: () => void | Promise<void>): Promise<void> {
-    try {
-      await fn();
-    } catch (err) {
-      debugLog("watchdog", "*", `error: ${err instanceof Error ? err.message : String(err)}`);
+  /**
+   * Run a per-task callback at most once at a time for a given task.
+   * Errors never escape; overlapping invocations are skipped and logged.
+   */
+  private _runGuarded(taskId: string, fn: () => void | Promise<void>): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.inFlightTasks.has(taskId)) {
+      debugLog("watchdog", taskId, "callback skipped — previous invocation still in flight");
+      return Promise.resolve();
     }
+    this.inFlightTasks.add(taskId);
+    const finish = () => {
+      this.inFlightTasks.delete(taskId);
+    };
+
+    let result: void | Promise<void>;
+    try {
+      result = fn();
+    } catch (err) {
+      finish();
+      this._logError(taskId, err);
+      return Promise.resolve();
+    }
+
+    if (isPromiseLike(result)) {
+      return Promise.resolve(result)
+        .then(
+          () => undefined,
+          (err: unknown) => {
+            this._logError(taskId, err);
+          },
+        )
+        .finally(finish);
+    }
+    finish();
+    return Promise.resolve();
   }
+
+  private _logError(_taskId: string, err: unknown): void {
+    debugLog("watchdog", "*", `error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<void> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }

@@ -1,4 +1,5 @@
 import type { ISessionClient } from "../../platform/ports/session-client.ts";
+import type { TaskResultResponse } from "../completion/result-materializer.ts";
 import type {
   DispatchInput,
   DispatchTask,
@@ -6,14 +7,20 @@ import type {
 } from "../types.ts";
 import {
   DEFAULT_CONFIG,
+  DEFAULT_BUDGET_SAMPLE_INTERVAL_MS,
   WATCHDOG_INTERVAL_MS,
   GLOBAL_SWEEP_INTERVAL_MS,
   IDLE_DEBOUNCE_MS,
+  hasBudgetLimits,
 } from "../config.ts";
 import { TaskWatchdogManager } from "./watchdog.ts";
 import { createNotificationState, notifyParent, type NotificationState } from "../notification.ts";
 import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
-import { addToParentIndex, pruneCompletedSyncSessions } from "./lifecycle-shared.ts";
+import {
+  addToParentIndex,
+  rebuildInflightTracking,
+  type TaskTerminatedListener,
+} from "./lifecycle-shared.ts";
 import { SessionMonitor } from "../completion/session-monitor.ts";
 import { MetricsPersister } from "../persistence/metrics-persister.ts";
 import { BudgetTracker } from "../budget/budget-tracker.ts";
@@ -24,9 +31,8 @@ import { metrics } from "../persistence/metrics.ts";
 import { TaskLifecycleManager } from "./task-lifecycle.ts";
 import { CompletionOrchestrator, type CompletionOrchestratorDeps } from "../completion/completion-orchestrator.ts";
 import { FileSystemCheckpointStore } from "../checkpoint/checkpoint-store.ts";
-import { DEFAULT_CHECKPOINT_TTL_MS } from "../config.ts";
 import { InMemoryProgressStore } from "../progress/progress-store.ts";
-import { clearEmittedThresholds } from "../progress/progress-tools.ts";
+import { clearKeyedTimeouts } from "./timer-utils.ts";
 export { extractSessionErrorMessage } from "./error-utils.ts";
 
 export class DispatchManager {
@@ -44,7 +50,6 @@ export class DispatchManager {
   private store: TaskStateStore;
   private checkpointStore: FileSystemCheckpointStore;
 
-  private _cancelQueue: Map<string, () => void> = new Map();
   private _syncControllers: Map<string, AbortController> = new Map();
   /** Maps completed sync task IDs to their opencode session IDs for continuation support. */
   private completedSyncSessions = new Map<string, string>();
@@ -53,9 +58,9 @@ export class DispatchManager {
   /** Parent-session owner for retained completed-sync continuations. */
   private completedSyncOwners = new Map<string, string>();
   private subagentModelKey: Map<string, string>;
-  /** Role-scoped dispatch configs (subtask 3) — resolved per subagent role in lifecycle. */
+  /** Role-scoped dispatch configs — resolved per subagent role in lifecycle. */
   private roleConfigs: ReadonlyMap<string, DispatchManagerConfig>;
-  /** Subagent → role key map (subtask 3) — role-scoped overrides for model keys. */
+  /** Subagent → role key map — role-scoped config resolution for model keys. */
   private subagentRoleKey: Map<string, string>;
   private sessionMonitor: SessionMonitor;
   private metricsPersister: MetricsPersister;
@@ -64,7 +69,7 @@ export class DispatchManager {
   private _deferredIdleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private _directory: string;
   private progressStore: InMemoryProgressStore;
-  private taskTerminatedListeners = new Map<string, Set<Function>>();
+  private taskTerminatedListeners = new Map<string, Set<TaskTerminatedListener>>();
   /** Parent→taskIds index for O(1) getTasksByParent lookups. */
   private parentTasksIndex: Map<string, Set<string>> = new Map();
   /** Inflight running task count per parentSessionId — replaces O(n) scan in getInflightCount. */
@@ -87,10 +92,11 @@ export class DispatchManager {
     subagentModelKey?: Map<string, string>,
     roleConfigs?: ReadonlyMap<string, DispatchManagerConfig>,
     subagentRoleKey?: Map<string, string>,
+    storeDirectory?: string,
   ) {
     this.client = client;
     this.config = { ...DEFAULT_CONFIG, ...config };
-    this._directory = process.cwd();
+    this._directory = storeDirectory ?? process.cwd();
     this.store = new TaskStateStore(this._directory);
     this.subagentModelKey = subagentModelKey ?? new Map();
     this.roleConfigs = roleConfigs ?? new Map();
@@ -144,12 +150,12 @@ export class DispatchManager {
       pendingNotifications: this.pendingNotifications,
       sessionMonitor: this.sessionMonitor,
       budgetTracker: this.budgetTracker,
-      store: this.store,
-      metricsPersister: this.metricsPersister,
-      directory: this._directory,
-      checkpointStore: this.checkpointStore,
       progressStore: this.progressStore,
-      clearEmittedThresholds: (taskId: string) => clearEmittedThresholds(taskId),
+      roleConfig: {
+        resolveConfigForAgent: (agentId: string) => this.getEffectiveConfigForAgent(agentId),
+        hasAnyBudgetLimits: () => this.hasConfiguredBudgetLimits(),
+        getBudgetSampleIntervalMs: () => this.getEffectiveBudgetSampleIntervalMs(),
+      },
       getInflightCount: (parentSessionId: string) => this.getInflightCount(parentSessionId),
       sendNotification: (task: DispatchTask, remainingTasks: number, resultText?: string) =>
         this.notifyCompletion(task, remainingTasks, resultText),
@@ -158,7 +164,12 @@ export class DispatchManager {
       inflightByParent: this.inflightByParent,
       oldestStartedAtByParent: this.oldestStartedAtByParent,
     };
-    this.orchestrator = new CompletionOrchestrator(orchestratorDeps);
+    this.orchestrator = new CompletionOrchestrator(orchestratorDeps, {
+      store: this.store,
+      metricsPersister: this.metricsPersister,
+      directory: this._directory,
+      checkpointStore: this.checkpointStore,
+    });
 
     // Create TaskLifecycleManager — from this point onward, watchdog callbacks see a real lifecycle
     this.lifecycle = new TaskLifecycleManager({
@@ -169,7 +180,6 @@ export class DispatchManager {
       config: this.config,
       budgetTracker: this.budgetTracker,
       notificationState: this.notificationState,
-      cancelQueue: this._cancelQueue,
       syncControllers: this._syncControllers,
       completedSyncSessions: this.completedSyncSessions,
       completedSyncSessionsSetAt: this.completedSyncSessionsSetAt,
@@ -182,8 +192,8 @@ export class DispatchManager {
       deferredIdleTimers: this._deferredIdleTimers,
       cleanedUpTasks: this.cleanedUpTasks,
       subagentModelKey: this.subagentModelKey,
-      // Role-scoped maps (subtask 3) — default to empty Maps when not supplied,
-      // keeping resolveDispatchingRole on the legacy plain-model-key path.
+      // Role-scoped maps — default to empty Maps when not supplied,
+      // keeping resolveDispatchingRole on the plain-model-key path.
       subagentRoleKey: this.subagentRoleKey,
       roleConfigs: this.roleConfigs,
       directory: this._directory,
@@ -194,7 +204,6 @@ export class DispatchManager {
       sendNotification: (task: DispatchTask, remainingTasks: number, resultText?: string) =>
         this.notifyCompletion(task, remainingTasks, resultText),
       progressStore: this.progressStore,
-      clearEmittedThresholds: (taskId: string) => clearEmittedThresholds(taskId),
       deleteTaskCheckpoint: (taskId: string) => this.checkpointStore.deleteCheckpoint(taskId),
       taskTerminatedListeners: this.taskTerminatedListeners,
       parentTasksIndex: this.parentTasksIndex,
@@ -252,16 +261,7 @@ export class DispatchManager {
     return this.lifecycle.rejectTask(taskId, reason);
   }
 
-  async getResult(
-    taskId: string,
-  ): Promise<{
-    kind: "ok" | "expired" | "not_found" | "fetch_error";
-    text: string;
-    resultText: string;
-    hadFence: boolean;
-    totalChars: number;
-    error?: string;
-  }> {
+  async getResult(taskId: string): Promise<TaskResultResponse> {
     return this.lifecycle.getResult(taskId);
   }
 
@@ -281,25 +281,20 @@ export class DispatchManager {
 
   flushPersistSync(): void {
     this.orchestrator.flushPersistSync();
+    // Stop and flush the progress pipeline too — leaving its sweeper armed
+    // while the orchestrator pipelines are stopped is a half-stopped state.
+    this.progressStore.stopSweeper();
+    this.progressStore.flushSync();
   }
 
   async dispose(): Promise<void> {
     for (const timers of [this.cleanupTimers, this.sidecarGCTimers, this._deferredIdleTimers]) {
-      for (const timer of timers.values()) clearTimeout(timer);
-      timers.clear();
+      clearKeyedTimeouts(timers);
     }
     this.orchestrator.dispose();
     this.progressStore.stopSweeper();
     this.progressStore.dispose();
-    const budgetDispose = (this.budgetTracker as unknown as { dispose?: () => void }).dispose;
-    if (budgetDispose) budgetDispose.call(this.budgetTracker);
-    pruneCompletedSyncSessions(
-      this.completedSyncSessions,
-      this.completedSyncSessionsSetAt,
-      undefined,
-      undefined,
-      this.completedSyncOwners,
-    );
+    this.budgetTracker.dispose();
     this.completedSyncSessions.clear();
     this.completedSyncSessionsSetAt.clear();
     this.completedSyncOwners.clear();
@@ -325,6 +320,16 @@ export class DispatchManager {
     return this.orchestrator.isRunning() && this.progressStore.isSweeping();
   }
 
+  /** True while the config-gated budget sampler interval is armed. */
+  isBudgetSamplerArmed(): boolean {
+    return this.orchestrator.isBudgetSamplerArmed();
+  }
+
+  /** Stop the periodic budget sampler without touching the outbox sweeper. */
+  stopBudgetSampler(): void {
+    this.orchestrator.stopBudgetSampler();
+  }
+
   async recover(): Promise<void> {
     await this.orchestrator.recover();
     // Rebuild indexes and inflight counters from recovered tasks (one-time O(n)).
@@ -332,19 +337,11 @@ export class DispatchManager {
     for (const [taskId, task] of this.tasks) {
       addToParentIndex(this.parentTasksIndex, task.parentSessionId, taskId);
     }
-    this.inflightByParent.clear();
-    this.oldestStartedAtByParent.clear();
-    for (const task of this.tasks.values()) {
-      if (task.status === "running") {
-        const pid = task.parentSessionId;
-        this.inflightByParent.set(pid, (this.inflightByParent.get(pid) ?? 0) + 1);
-        const startedAt = task.startedAt.getTime();
-        const currOldest = this.oldestStartedAtByParent.get(pid);
-        if (currOldest === undefined || startedAt < currOldest) {
-          this.oldestStartedAtByParent.set(pid, startedAt);
-        }
-      }
-    }
+    rebuildInflightTracking({
+      tasks: this.tasks,
+      inflightByParent: this.inflightByParent,
+      oldestStartedAtByParent: this.oldestStartedAtByParent,
+    });
   }
 
   // ── Notification ──────────────────────────────────────────────
@@ -419,8 +416,21 @@ export class DispatchManager {
   }
 
   async handleSessionDeleted(sessionId: string): Promise<void> {
-    this.budgetTracker.removeRequest(sessionId);
+    // Session-level usage belongs to the deleted session itself. Request-level
+    // usage is keyed by the PARENT session: clearing it here for a child
+    // session is a no-op for the key, while clearing the parent request when
+    // the deleted session is itself a parent (or a nested task that owns
+    // child requests) reclaims the entry correctly. Child deletion must never
+    // reset the parent's request budget.
+    const isTaskSession = this.sessionToTask.has(sessionId) ||
+      [...this.tasks.values()].some((t) => t.sessionId === sessionId);
+    const isParentSession = [...this.tasks.values()].some(
+      (t) => t.parentSessionId === sessionId,
+    );
     this.budgetTracker.removeSession(sessionId);
+    if (!isTaskSession || isParentSession) {
+      this.budgetTracker.removeRequest(sessionId);
+    }
     sessionSignalLedger.clearSession(sessionId);
     return this.lifecycle.handleSessionDeleted(sessionId);
   }
@@ -494,7 +504,7 @@ export class DispatchManager {
       set = new Set();
       this.taskTerminatedListeners.set(taskId, set);
     }
-    set.add(callback as Function);
+    set.add(callback);
 
     // Immediate-fire guard: if the task is already terminal, the normal
     // notifyTerminated path can never fire because it runs only when the
@@ -504,15 +514,20 @@ export class DispatchManager {
     if (task && (task.status === "completed" || task.status === "error" || task.status === "cancelled" || task.status === "timeout")) {
       // Remove from listener set immediately (fire-once — prevent double-fire
       // in case notifyTerminated somehow runs, though it won't for an already-terminal task)
-      set.delete(callback as Function);
+      set.delete(callback);
       if (set.size === 0) {
         this.taskTerminatedListeners.delete(taskId);
       }
       queueMicrotask(() => {
         try {
           callback(taskId, task.status);
-        } catch {
-          // Swallow — same policy as notifyTerminated
+        } catch (err) {
+          // Never let a misbehaving listener crash dispatch; keep it observable.
+          debugLog(
+            "lifecycle",
+            taskId,
+            `terminated listener failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       });
     }
@@ -524,15 +539,15 @@ export class DispatchManager {
   removeTaskTerminatedListener(taskId: string, callback: (taskId: string, status: string) => void): void {
     const set = this.taskTerminatedListeners.get(taskId);
     if (!set) return;
-    set.delete(callback as Function);
+    set.delete(callback);
     if (set.size === 0) {
       this.taskTerminatedListeners.delete(taskId);
     }
   }
 
-  // ── Bridge methods (accessed by tests via (manager as any)) ──
-  // See manager-bridge.ts for documentation. These one-liners delegate
-  // to lifecycle/orchestrator internals for test access.
+  // ── Internal bridge methods (used by focused tests) ──
+  // These one-liners delegate to lifecycle/orchestrator internals without
+  // widening the manager's public API.
 
   get _dirty(): boolean { return this.orchestrator._dirty; }
   get _persistTimer(): ReturnType<typeof setTimeout> | undefined { return this.orchestrator._persistTimer; }
@@ -563,18 +578,59 @@ export class DispatchManager {
     // reference at construction, so rebinding the manager's fields alone would
     // leave effectiveConfigFor reading stale role mappings.
     this.lifecycle.setDispatchConfigs(roleConfigs, subagentRoleKey);
+    // Hot reload can add/remove/change budget limits or the sampling interval;
+    // re-arm the sampler so the new role configs take effect immediately.
+    this.orchestrator.restartBudgetSampler();
   }
 
   setStoreDirectory(directory: string): void {
     this._directory = directory;
+    // Release any lock (and its heartbeat interval) held by the previous
+    // store before replacing it; otherwise the old lock file stays refreshed
+    // by a live process indefinitely.
+    this.store.unlock();
     this.store = new TaskStateStore(directory);
     this.metricsPersister = new MetricsPersister(directory);
     this.progressStore.setDirectory(directory);
     this.checkpointStore = new FileSystemCheckpointStore(directory);
+    this.budgetTracker.setDirectory(directory);
     this.lifecycle.setDirectory(directory);
     this.orchestrator.setStore(this.store);
     this.orchestrator.setMetricsPersister(this.metricsPersister);
+    this.orchestrator.setCheckpointStore(this.checkpointStore);
     this.orchestrator.setDirectory(directory);
+  }
+
+  /** Resolve the effective (role-scoped) dispatch config for a dispatched agent. */
+  getEffectiveConfigForAgent(agentId: string): DispatchManagerConfig {
+    const roleId = this.subagentRoleKey.get(agentId) ??
+      (this.roleConfigs.has(agentId) ? agentId : undefined);
+    return (roleId !== undefined ? this.roleConfigs.get(roleId) : undefined) ?? this.config;
+  }
+
+  /** True when the manager config or any role-scoped config declares a budget limit. */
+  hasConfiguredBudgetLimits(): boolean {
+    if (hasBudgetLimits(this.config)) return true;
+    for (const config of this.roleConfigs.values()) {
+      if (hasBudgetLimits(config)) return true;
+    }
+    return false;
+  }
+
+  /** Minimum configured budget sampling interval across manager/role configs. */
+  getEffectiveBudgetSampleIntervalMs(): number {
+    const intervals: number[] = [];
+    if (hasBudgetLimits(this.config)) {
+      intervals.push(this.config.budgetSampleIntervalMs ?? DEFAULT_BUDGET_SAMPLE_INTERVAL_MS);
+    }
+    for (const config of this.roleConfigs.values()) {
+      if (!hasBudgetLimits(config)) continue;
+      intervals.push(config.budgetSampleIntervalMs ?? DEFAULT_BUDGET_SAMPLE_INTERVAL_MS);
+    }
+    if (intervals.length === 0) {
+      return this.config.budgetSampleIntervalMs ?? DEFAULT_BUDGET_SAMPLE_INTERVAL_MS;
+    }
+    return Math.min(...intervals);
   }
 
   setRecoverySnapshotProvider(

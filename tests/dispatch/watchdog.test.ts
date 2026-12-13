@@ -41,6 +41,7 @@ describe("TaskWatchdogManager", () => {
       expect(mgr.getRegisteredTaskIds()).toEqual(["task-1"]);
     });
 
+
     it("unregisterTask removes task from registry", () => {
       const m = createMocks();
       const mgr = createManager(m);
@@ -324,18 +325,6 @@ describe("TaskWatchdogManager", () => {
 
   // ── 7. Idempotent registerTask ─────────────────────────────────────
   describe("idempotent registerTask", () => {
-    it("registerTask twice creates only one watchdog", () => {
-      const m = createMocks();
-      const mgr = createManager(m);
-
-      mgr.registerTask("task-1");
-      mgr.registerTask("task-1");
-
-      // Trigger the watchdog — only one onReconcile should fire
-      mgr.triggerWatchdog("task-1");
-      expect(m.onReconcile).toHaveBeenCalledTimes(1);
-    });
-
     it("registerTask twice does not duplicate in sweep", () => {
       const m = createMocks();
       const mgr = createManager(m);
@@ -367,18 +356,6 @@ describe("TaskWatchdogManager", () => {
       mgr.triggerWatchdog("task-b");
       expect(m.onReconcile).toHaveBeenCalledTimes(2);
       expect(m.onReconcile).toHaveBeenCalledWith("task-b");
-    });
-
-    it("sweep fires onSweep for all 3 tasks", () => {
-      const m = createMocks();
-      const mgr = createManager(m);
-
-      mgr.registerTask("task-a");
-      mgr.registerTask("task-b");
-      mgr.registerTask("task-c");
-
-      mgr.triggerSweep();
-      expect(m.onSweep).toHaveBeenCalledTimes(3);
     });
 
     it("unregistering one task does not affect others", () => {

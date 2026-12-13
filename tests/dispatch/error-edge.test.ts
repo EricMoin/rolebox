@@ -4,7 +4,7 @@
  * Covers: unrecoverable session errors, timeout cascading edge cases,
  * task ID conflicts — additive, no modifications to existing tests.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -37,21 +37,23 @@ describe("extractSessionErrorMessage — unrecoverable error shapes", () => {
     const a: Record<string, unknown> = { name: "Circular" };
     const b: Record<string, unknown> = { name: "Child", parent: a };
     a.child = b;
-    let msg: string;
-    try {
-      msg = extractSessionErrorMessage(a);
-    } catch {
-      msg = "Unknown session error";
-    }
-    expect(msg).not.toContain("[object Object]");
+    expect(() => extractSessionErrorMessage(a)).not.toThrow();
+    expect(extractSessionErrorMessage(a)).toBe("Circular");
+
+    // An anonymous circular object reaches the JSON fallback without throwing
+    // and still yields a non-empty string message.
+    const anonymous: Record<string, unknown> = {};
+    anonymous.self = anonymous;
+    const msg = extractSessionErrorMessage(anonymous);
     expect(typeof msg).toBe("string");
+    expect(msg.length).toBeGreaterThan(0);
   });
 
-  it("handles null by returning String(null)", () => {
+  it("maps null and undefined to the explicit unknown fallback", () => {
     // eslint-disable-next-line no-null/no-null
-    const msg = extractSessionErrorMessage(null);
-    // String(null) === "null", not the default fallback
-    expect(msg).toBe("null");
+    expect(extractSessionErrorMessage(null)).toBe("Unknown session error");
+    expect(extractSessionErrorMessage(undefined)).toBe("Unknown session error");
+    expect(extractSessionErrorMessage("")).toBe("Unknown session error");
   });
 
   it("falls back to error name when data/error property is missing", () => {
@@ -64,11 +66,8 @@ describe("extractSessionErrorMessage — unrecoverable error shapes", () => {
     expect(msg).toBe("RateLimitError");
   });
 
-  it("returns String representation for an empty object (non-default fallback)", () => {
-    const msg = extractSessionErrorMessage({});
-    // JSON.stringify({}) === "{}" does not pass the `json !== "{}"` guard,
-    // so it falls through to String({}) === "[object Object]"
-    expect(msg).toBe("[object Object]");
+  it("does not surface [object Object] for an empty object", () => {
+    expect(extractSessionErrorMessage({})).toBe("Unknown session error");
   });
 });
 
@@ -122,14 +121,24 @@ describe("withTimeout — cascading and boundary edge cases", () => {
   });
 
   it("nested timeouts — outer timeout fires before inner resolves", async () => {
-    const inner = new Promise<void>(() => {});
-    const start = Date.now();
+    vi.useFakeTimers();
     try {
-      await withTimeout(inner, 10, "nested-inner");
-      expect.unreachable("should have timed out");
-    } catch (err) {
+      const inner = withTimeout(new Promise<void>(() => {}), 10_000, "inner");
+      const pending = withTimeout(inner, 10, "outer");
+      const outcome = pending.catch((err: unknown) => err);
+      let settled = false;
+      void outcome.then(() => { settled = true; });
+
+      await vi.advanceTimersByTimeAsync(9);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      const err = await outcome;
       expect(err).toBeInstanceOf(TimeoutError);
-      expect(Date.now() - start).toBeLessThan(5000);
+      expect((err as TimeoutError).message).toContain("outer");
+      expect(vi.getTimerCount()).toBe(1); // inner timer is still pending
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
@@ -140,12 +149,12 @@ describe("TaskStateStore — persistence edge cases", () => {
   let tempDir: string;
   let store: TaskStateStore;
 
-  beforeAll(() => {
+  beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), "dispatch-error-edge-"));
     store = new TaskStateStore(tempDir);
   });
 
-  afterAll(() => {
+  afterEach(() => {
     store.clear();
     rmSync(tempDir, { recursive: true, force: true });
   });
@@ -180,9 +189,8 @@ describe("TaskStateStore — persistence edge cases", () => {
     expect(loaded.tasks.get("dup-key")!.agent).toBe("second");
   });
 
-  it("load returns null for non-existent state file", async () => {
-    const emptyStore = new TaskStateStore("/tmp/nonexistent-dir-dispatch-test");
-    const result = emptyStore.load();
+  it("load returns null for non-existent state file", () => {
+    const result = store.load();
     expect(result).toBeNull();
   });
 

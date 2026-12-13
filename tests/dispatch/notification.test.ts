@@ -43,6 +43,11 @@ function createClient() {
   } as unknown as ISessionClient;
 }
 
+/** Flush pending microtasks without advancing fake timers. */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+}
+
 // ── tests: buildNotificationText ─────────────────────────────────
 
 describe("buildNotificationText", () => {
@@ -221,9 +226,6 @@ describe("notifyParent", () => {
 
     await notifyParent(client, task, 2);
 
-    // Wait for serial queue promise chain to flush
-    await new Promise((r) => setTimeout(r, 10));
-
     expect(client.prompt).toHaveBeenCalledTimes(1);
 
     const callId = (client.prompt as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls[0][0];
@@ -240,8 +242,6 @@ describe("notifyParent", () => {
     const task = createTask({ status: "completed" });
 
     await notifyParent(client, task, 0);
-
-    await new Promise((r) => setTimeout(r, 10));
 
     expect(client.prompt).toHaveBeenCalledTimes(1);
 
@@ -263,8 +263,6 @@ describe("notifyParent", () => {
 
     await notifyParent(client, task, 1);
 
-    await new Promise((r) => setTimeout(r, 10));
-
     expect(client.prompt).toHaveBeenCalledTimes(1);
 
     const callId = (client.prompt as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls[0][0];
@@ -283,8 +281,6 @@ describe("notifyParent", () => {
     const task = createTask({ status: "completed" });
 
     await notifyParent(client, task, 0, undefined, "custom result text");
-
-    await new Promise((r) => setTimeout(r, 10));
 
     expect(client.prompt).toHaveBeenCalledTimes(1);
 
@@ -307,8 +303,6 @@ describe("notifyParent", () => {
 
     const result = await notifyParent(client, task, 0, { maxRetries: 0 });
 
-    await new Promise((r) => setTimeout(r, 10));
-
     // should not have thrown — error is caught internally
     expect(result).toBe(false);
     expect(client.prompt).toHaveBeenCalledTimes(1);
@@ -327,8 +321,6 @@ describe("notifyParent", () => {
     await notifyParent(client, task1, 2);
     await notifyParent(client, task2, 0);
 
-    await new Promise((r) => setTimeout(r, 10));
-
     // Both notifies should have been attempted; second one not blocked by first rejection
     expect(promptAsyncMock).toHaveBeenCalledTimes(2);
   });
@@ -341,16 +333,16 @@ describe("notifyParent", () => {
 
     // Enqueue notification with callback that reads inflight at send time.
     // At enqueue time inflight=2, but by the time doNotify fires inflight=0.
-    notifyParent(client, task, () => inflight);
+    const first = notifyParent(client, task, () => inflight);
 
     // Synchronously drop inflight before any microtask fires.
     inflight = 0;
 
     // Enqueue a second notification to ensure serial queue flushes both.
     const task2 = createTask({ id: "task-2" });
-    notifyParent(client, task2, () => inflight);
+    const second = notifyParent(client, task2, () => inflight);
 
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.all([first, second]);
 
     const calls = (client.prompt as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls;
     expect(calls).toHaveLength(2);
@@ -369,11 +361,11 @@ describe("notifyParent", () => {
     const taskC = createTask({ id: "task-C", description: "third" });
 
     // Fire all three in quick succession (same tick) — same parent session
-    notifyParent(client, taskA, 2);
-    notifyParent(client, taskB, 1);
-    notifyParent(client, taskC, 0);
-
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.all([
+      notifyParent(client, taskA, 2),
+      notifyParent(client, taskB, 1),
+      notifyParent(client, taskC, 0),
+    ]);
 
     expect(promptAsyncMock).toHaveBeenCalledTimes(3);
 
@@ -411,6 +403,7 @@ describe("notifyParent retry and idempotency", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     metrics.reset();
     clearSentFinalNotifies();
@@ -418,6 +411,7 @@ describe("notifyParent retry and idempotency", () => {
   });
 
   it("retries final notification with bounded exponential backoff, succeeds eventually", async () => {
+    vi.useFakeTimers();
     let callCount = 0;
     const promptAsyncMock = vi.fn(async () => {
       callCount++;
@@ -431,21 +425,30 @@ describe("notifyParent retry and idempotency", () => {
 
     const task = createTask({ status: "completed" });
 
-    await notifyParent(client, task, 0, {
+    const pending = notifyParent(client, task, 0, {
       maxRetries: 3,
       baseDelayMs: 10,
       maxDelayMs: 50,
     });
+    await flushMicrotasks();
+    expect(promptAsyncMock).toHaveBeenCalledTimes(1);
 
-    await new Promise((r) => setTimeout(r, 200));
+    await vi.advanceTimersByTimeAsync(10);
+    await flushMicrotasks();
+    expect(promptAsyncMock).toHaveBeenCalledTimes(2);
 
+    await vi.advanceTimersByTimeAsync(20);
+    await flushMicrotasks();
     expect(promptAsyncMock).toHaveBeenCalledTimes(3);
+
+    await expect(pending).resolves.toBe(true);
     expect(metrics.counter("notify_sent_total").peek()).toBe(1);
     expect(metrics.counter("notify_retry_total").peek()).toBe(2);
     expect(metrics.counter("notify_failed_total").peek()).toBe(0);
   });
 
   it("increments notify_failed_total on final give-up after all retries exhausted", async () => {
+    vi.useFakeTimers();
     const promptAsyncMock = vi.fn(async () => {
       throw new Error("persistent error");
     });
@@ -456,14 +459,22 @@ describe("notifyParent retry and idempotency", () => {
 
     const task = createTask({ status: "completed" });
 
-    await notifyParent(client, task, 0, {
+    const pending = notifyParent(client, task, 0, {
       maxRetries: 2,
       baseDelayMs: 10,
       maxDelayMs: 50,
     });
+    await flushMicrotasks();
+    expect(promptAsyncMock).toHaveBeenCalledTimes(1);
 
-    await new Promise((r) => setTimeout(r, 200));
+    await vi.advanceTimersByTimeAsync(10);
+    await flushMicrotasks();
+    expect(promptAsyncMock).toHaveBeenCalledTimes(2);
 
+    await vi.advanceTimersByTimeAsync(20);
+    await flushMicrotasks();
+
+    await expect(pending).resolves.toBe(false);
     expect(promptAsyncMock).toHaveBeenCalledTimes(3);
     expect(metrics.counter("notify_retry_total").peek()).toBe(2);
     expect(metrics.counter("notify_failed_total").peek()).toBe(1);
@@ -484,8 +495,6 @@ describe("notifyParent retry and idempotency", () => {
     await notifyParent(client, task, 0);
     await notifyParent(client, task, 0);
 
-    await new Promise((r) => setTimeout(r, 10));
-
     expect(promptAsyncMock).toHaveBeenCalledTimes(1);
   });
 
@@ -503,8 +512,6 @@ describe("notifyParent retry and idempotency", () => {
     await notifyParent(client, task, 2);
     await notifyParent(client, task, 2);
 
-    await new Promise((r) => setTimeout(r, 10));
-
     expect(promptAsyncMock).toHaveBeenCalledTimes(2);
 
     const calls = (promptAsyncMock as ReturnType<typeof vi.fn<(...args: any[]) => any>>).mock.calls;
@@ -514,12 +521,17 @@ describe("notifyParent retry and idempotency", () => {
 
   it("per-parent ordering preserved when final notification is slow", async () => {
     const order: string[] = [];
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
 
     const promptAsyncMock = vi.fn(async (id: string, opts: any) => {
       const text = opts.parts[0].text;
       if (text.includes("first-task")) {
         order.push("A-start");
-        await new Promise((r) => setTimeout(r, 30));
+        markFirstStarted();
+        await gate;
         order.push("A-end");
       } else if (text.includes("second-task")) {
         order.push("B");
@@ -534,16 +546,20 @@ describe("notifyParent retry and idempotency", () => {
     const taskA = createTask({ id: "task-A", description: "first-task" });
     const taskB = createTask({ id: "task-B", description: "second-task" });
 
-    notifyParent(client, taskA, 0);
-    notifyParent(client, taskB, 0);
+    const first = notifyParent(client, taskA, 0);
+    const second = notifyParent(client, taskB, 0);
+    await firstStarted;
+    expect(order).toEqual(["A-start"]);
 
-    await new Promise((r) => setTimeout(r, 100));
+    releaseFirst();
+    await Promise.all([first, second]);
 
     expect(promptAsyncMock).toHaveBeenCalledTimes(2);
     expect(order).toEqual(["A-start", "A-end", "B"]);
   });
 
   it("uses default retry constants when opts omitted", async () => {
+    vi.useFakeTimers();
     expect(NOTIFY_MAX_RETRIES).toBe(3);
 
     let callCount = 0;
@@ -559,15 +575,31 @@ describe("notifyParent retry and idempotency", () => {
 
     const task = createTask({ status: "completed" });
 
-    notifyParent(client, task, 0);
+    const pending = notifyParent(client, task, 0);
+    await flushMicrotasks();
+    expect(promptAsyncMock).toHaveBeenCalledTimes(1);
 
-    await new Promise((r) => setTimeout(r, 5000));
+    // Default exponential backoff: 500ms, 1000ms, 2000ms.
+    for (const [delayMs, expectedCalls] of [
+      [499, 1],
+      [1, 2],
+      [999, 2],
+      [1, 3],
+      [1999, 3],
+      [1, 4],
+    ] as const) {
+      await vi.advanceTimersByTimeAsync(delayMs);
+      await flushMicrotasks();
+      expect(promptAsyncMock).toHaveBeenCalledTimes(expectedCalls);
+    }
 
+    await expect(pending).resolves.toBe(true);
     expect(promptAsyncMock).toHaveBeenCalledTimes(NOTIFY_MAX_RETRIES + 1);
     expect(metrics.counter("notify_sent_total").peek()).toBe(1);
-  }, 10000);
+  });
 
   it("retry delay obeys maxDelayMs upper bound", async () => {
+    vi.useFakeTimers();
     const timestamps: number[] = [];
     const promptAsyncMock = vi.fn(async () => {
       timestamps.push(Date.now());
@@ -581,27 +613,45 @@ describe("notifyParent retry and idempotency", () => {
 
     const task = createTask({ status: "completed" });
 
-    await notifyParent(client, task, 0, {
+    const pending = notifyParent(client, task, 0, {
       maxRetries: 3,
       baseDelayMs: 100,
       maxDelayMs: 150,
     });
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(1);
 
-    await new Promise((r) => setTimeout(r, 1000));
+    await vi.advanceTimersByTimeAsync(99);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(2);
 
-    expect(timestamps.length).toBe(4);
+    await vi.advanceTimersByTimeAsync(149);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(3);
 
-    if (timestamps.length >= 4) {
-      const d1 = timestamps[1] - timestamps[0];
-      const d2 = timestamps[2] - timestamps[1];
-      const d3 = timestamps[3] - timestamps[2];
-      expect(d1).toBeGreaterThan(50);
-      expect(d2).toBeGreaterThan(100);
-      expect(d3).toBeGreaterThan(100);
+    await vi.advanceTimersByTimeAsync(149);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(timestamps).toHaveLength(4);
+
+    await expect(pending).resolves.toBe(true);
+    const delays = timestamps.slice(1).map((t, i) => t - timestamps[i]);
+    expect(delays).toEqual([100, 150, 150]);
+    for (const delay of delays) {
+      expect(delay).toBeLessThanOrEqual(150);
     }
   });
 
   it("returns false when all retries are exhausted and does NOT add to sentFinalNotifies", async () => {
+    vi.useFakeTimers();
     const promptAsyncMock = vi.fn(async () => {
       throw new Error("persistent failure");
     });
@@ -612,11 +662,17 @@ describe("notifyParent retry and idempotency", () => {
 
     const task = createTask({ id: "bg_fail_test", status: "completed" });
 
-    const result = await notifyParent(client, task, 0, {
+    const pending = notifyParent(client, task, 0, {
       maxRetries: 2,
       baseDelayMs: 10,
       maxDelayMs: 50,
     });
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(10);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(20);
+    await flushMicrotasks();
+    const result = await pending;
 
     expect(result).toBe(false);
     expect(hasFinalNotifyBeenSent(task.id)).toBe(false);
@@ -658,6 +714,8 @@ describe("notifyParent retry and idempotency", () => {
     expect(hasFinalNotifyBeenSent(task.id)).toBe(true);
     expect(promptAsyncMock).toHaveBeenCalledTimes(1);
   });
+});
+
 describe("NotificationState isolation and bounds", () => {
   it("keeps dedup state independent per manager", async () => {
     const client = createClient();
@@ -708,6 +766,4 @@ describe("NotificationState isolation and bounds", () => {
     expect(state.hasSent("task-reopen")).toBe(true);
     state.dispose();
   });
-});
-
 });

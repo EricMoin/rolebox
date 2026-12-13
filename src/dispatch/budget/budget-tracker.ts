@@ -4,6 +4,7 @@ import type { DispatchManagerConfig } from "../config.ts";
 import { atomicWriteSync } from "../../function/fs-util.ts";
 import { shortHash } from "../../utils/state-paths.ts";
 import { createSubLogger } from "../../logger.ts";
+import { unrefTimer } from "../core/timer-utils.ts";
 
 // ── Public types ───────────────────────────────────────────────────────────
 
@@ -23,11 +24,60 @@ export interface BudgetCheckResult {
  * values are treated as "not configured" so a malformed role/env value can
  * never silently disable or invert a cap check.
  */
-function isValidBudgetLimit(value: number | undefined): value is number {
+export function isValidBudgetLimit(value: number | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+/** Render a configured budget limit consistently ("unlimited" when not valid). */
+export function formatBudgetLimit(value: number | undefined): string {
+  return isValidBudgetLimit(value) ? String(value) : "unlimited";
+}
+
+/** Render percentage of a valid limit, or "—" when the limit is not configured/invalid. */
+export function formatBudgetPercent(value: number, limit: number | undefined): string {
+  if (!isValidBudgetLimit(limit)) return "—";
+  return `${((value / limit) * 100).toFixed(1)}%`;
+}
+
+/** Render remaining budget for a valid limit, or "—" when not configured/invalid. */
+export function formatBudgetRemaining(value: number, limit: number | undefined): string {
+  if (!isValidBudgetLimit(limit)) return "—";
+  const remaining = Math.max(0, limit - value);
+  return remaining === 0 ? "0 (exhausted)" : String(remaining);
+}
+
+/** A usage counter must be a finite, non-negative number. */
+function isValidUsageAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Parse one persisted [key, record] entry, or null when malformed. */
+function parseUsageRecord(value: unknown): UsageRecord | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (
+    !isValidUsageAmount(record.inputTokens) ||
+    !isValidUsageAmount(record.outputTokens) ||
+    !isValidUsageAmount(record.cost)
+  ) {
+    return null;
+  }
+  return {
+    inputTokens: record.inputTokens,
+    outputTokens: record.outputTokens,
+    cost: record.cost,
+  };
+}
+
 // ── BudgetTracker ──────────────────────────────────────────────────────────
+
+/** Debounce window for deferred persistence writes. */
+const PERSIST_DEBOUNCE_MS = 200;
+/** Upper bound for exponential retry backoff after a failed persist. */
+const PERSIST_MAX_RETRY_MS = 30_000;
+/** LRU caps bounding long-lived in-memory budget maps. */
+const MAX_TRACKED_REQUESTS = 2_000;
+const MAX_TRACKED_SESSIONS = 5_000;
 
 /**
  * Tracks token and cost budgets across dispatched sessions within a single
@@ -66,6 +116,7 @@ export class BudgetTracker {
   // ── Debounce fields for deferred persistence ────────────────────────
   private _dirty = false;
   private _debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private _flushFailures = 0;
 
   constructor(config: DispatchManagerConfig, directory: string) {
     this.config = config;
@@ -82,6 +133,34 @@ export class BudgetTracker {
   }
 
   /**
+   * Retarget persistence to a different workspace directory.
+   *
+   * Pending dirty state is flushed to the previous location first (best
+   * effort). The in-memory maps are then replaced with state restored from
+   * the new directory so budget usage never leaks across workspaces.
+   */
+  setDirectory(directory: string): void {
+    if (this.directory === directory) return;
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (this._dirty) {
+      const flushed = this._flushDirty();
+      if (!flushed.ok) {
+        this.log.warn("Budget state persist failed while switching directories", flushed.error);
+      }
+    }
+    this._dirty = false;
+    this._flushFailures = 0;
+    this.directory = directory;
+    this.dirHash = shortHash(directory);
+    this.requestUsage.clear();
+    this.sessionUsage.clear();
+    this.restore();
+  }
+
+  /**
    * Record token/cost usage for a dispatched session.
    *
    * @param sessionId       The dispatched session ID
@@ -95,27 +174,51 @@ export class BudgetTracker {
     tokens: { input: number; output: number },
     cost: number,
   ): void {
-    // Update per-session usage (accumulate — multiple samples)
+    if (typeof sessionId !== "string" || sessionId.length === 0 ||
+        typeof parentSessionId !== "string" || parentSessionId.length === 0 ||
+        !isValidUsageAmount(tokens?.input) ||
+        !isValidUsageAmount(tokens?.output) ||
+        !isValidUsageAmount(cost)) {
+      this.log.warn("Ignoring invalid budget usage sample", {
+        taskId: typeof sessionId === "string" ? sessionId.slice(0, 12) : "?",
+      });
+      return;
+    }
     const existingSession = this.sessionUsage.get(sessionId) ?? {
       inputTokens: 0,
       outputTokens: 0,
       cost: 0,
     };
-    existingSession.inputTokens += tokens.input;
-    existingSession.outputTokens += tokens.output;
-    existingSession.cost += cost;
-    this.sessionUsage.set(sessionId, existingSession);
-
-    // Update per-request usage (accumulate)
+    const nextSession: UsageRecord = {
+      inputTokens: existingSession.inputTokens + tokens.input,
+      outputTokens: existingSession.outputTokens + tokens.output,
+      cost: existingSession.cost + cost,
+    };
     const existingRequest = this.requestUsage.get(parentSessionId) ?? {
       inputTokens: 0,
       outputTokens: 0,
       cost: 0,
     };
-    existingRequest.inputTokens += tokens.input;
-    existingRequest.outputTokens += tokens.output;
-    existingRequest.cost += cost;
-    this.requestUsage.set(parentSessionId, existingRequest);
+    const nextRequest: UsageRecord = {
+      inputTokens: existingRequest.inputTokens + tokens.input,
+      outputTokens: existingRequest.outputTokens + tokens.output,
+      cost: existingRequest.cost + cost,
+    };
+    if (
+      !Number.isFinite(nextSession.inputTokens) ||
+      !Number.isFinite(nextSession.outputTokens) ||
+      !Number.isFinite(nextSession.cost) ||
+      !Number.isFinite(nextRequest.inputTokens) ||
+      !Number.isFinite(nextRequest.outputTokens) ||
+      !Number.isFinite(nextRequest.cost)
+    ) {
+      this.log.warn("Ignoring budget usage sample that would overflow counters", {
+        taskId: sessionId.slice(0, 12),
+      });
+      return;
+    }
+    this.setTrackedUsage(this.sessionUsage, sessionId, nextSession, MAX_TRACKED_SESSIONS, "session");
+    this.setTrackedUsage(this.requestUsage, parentSessionId, nextRequest, MAX_TRACKED_REQUESTS, "request");
 
     this.log.debug(
       `recordUsage session=${sessionId.slice(0, 12)} parent=${parentSessionId.slice(0, 12)} ` +
@@ -154,11 +257,14 @@ export class BudgetTracker {
    * parent session. Returns { exceeded: true, reason } if any configured
    * limit is breached.
    */
-  isRequestBudgetExceeded(parentSessionId: string): BudgetCheckResult {
+  isRequestBudgetExceeded(
+    parentSessionId: string,
+    config: DispatchManagerConfig = this.config,
+  ): BudgetCheckResult {
     const usage = this.getRequestUsage(parentSessionId);
-    const maxInput = this.config.maxInputTokensPerRequest;
-    const maxOutput = this.config.maxOutputTokensPerRequest;
-    const maxCost = this.config.maxCostPerRequest;
+    const maxInput = config.maxInputTokensPerRequest;
+    const maxOutput = config.maxOutputTokensPerRequest;
+    const maxCost = config.maxCostPerRequest;
 
     if (isValidBudgetLimit(maxInput) && usage.inputTokens >= maxInput) {
       return {
@@ -189,10 +295,13 @@ export class BudgetTracker {
    * dispatched session. Returns { exceeded: true, reason } if any configured
    * limit is breached.
    */
-  isSessionBudgetExceeded(sessionId: string): BudgetCheckResult {
+  isSessionBudgetExceeded(
+    sessionId: string,
+    config: DispatchManagerConfig = this.config,
+  ): BudgetCheckResult {
     const usage = this.getSessionUsage(sessionId);
-    const maxInput = this.config.maxInputTokensPerSession;
-    const maxCost = this.config.maxCostPerSession;
+    const maxInput = config.maxInputTokensPerSession;
+    const maxCost = config.maxCostPerSession;
 
     if (isValidBudgetLimit(maxInput) && usage.inputTokens >= maxInput) {
       return {
@@ -213,16 +322,24 @@ export class BudgetTracker {
 
   /**
    * Remove tracking data for a completed/cleaned-up session.
+   * Triggers debounced persistence so deleted sessions do not resurrect on
+   * restart.
    */
   removeSession(sessionId: string): void {
-    this.sessionUsage.delete(sessionId);
+    if (this.sessionUsage.delete(sessionId)) {
+      this._debouncedPersist();
+    }
   }
 
   /**
    * Remove tracking data for a completed request (parent session).
+   * Triggers debounced persistence so cleared request budgets do not survive
+   * on disk after the parent session is gone.
    */
   removeRequest(parentSessionId: string): void {
-    this.requestUsage.delete(parentSessionId);
+    if (this.requestUsage.delete(parentSessionId)) {
+      this._debouncedPersist();
+    }
   }
 
   /**
@@ -230,15 +347,19 @@ export class BudgetTracker {
    * token/cost from the parent request's cumulative usage. Used by task-retry
    * with reset_budget=true so the retry does not count the old session's usage.
    *
-   * This is a surgical reset — only the given session is affected; other
-   * concurrent sessions under the same parent are untouched.
+   * Returns a rollback callback restoring the exact pre-reset session/request
+   * records so a failed retry cannot permanently reduce budget accounting.
+   * Only the given session is affected; concurrent siblings are untouched.
    */
-  resetSessionUsage(sessionId: string, parentSessionId: string): void {
+  resetSessionUsage(sessionId: string, parentSessionId: string): () => void {
     const session = this.sessionUsage.get(sessionId);
-    if (!session) return;
+    if (!session) return () => {};
+
+    const sessionSnapshot: UsageRecord = { ...session };
+    const parent = this.requestUsage.get(parentSessionId);
+    const parentSnapshot: UsageRecord | undefined = parent ? { ...parent } : undefined;
 
     // Subtract from parent request's cumulative usage
-    const parent = this.requestUsage.get(parentSessionId);
     if (parent) {
       parent.inputTokens = Math.max(0, parent.inputTokens - session.inputTokens);
       parent.outputTokens = Math.max(0, parent.outputTokens - session.outputTokens);
@@ -259,6 +380,16 @@ export class BudgetTracker {
     );
 
     this._debouncedPersist();
+
+    return () => {
+      this.setTrackedUsage(this.sessionUsage, sessionId, sessionSnapshot, MAX_TRACKED_SESSIONS, "session");
+      if (parentSnapshot) {
+        this.setTrackedUsage(this.requestUsage, parentSessionId, parentSnapshot, MAX_TRACKED_REQUESTS, "request");
+      } else {
+        this.requestUsage.delete(parentSessionId);
+      }
+      this._debouncedPersist();
+    };
   }
 
   /**
@@ -269,8 +400,27 @@ export class BudgetTracker {
     this.sessionUsage.clear();
   }
 
+  /** Insert/refresh a usage record and enforce a bounded LRU map size. */
+  private setTrackedUsage(
+    map: Map<string, UsageRecord>,
+    key: string,
+    value: UsageRecord,
+    maxEntries: number,
+    label: string,
+  ): void {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size <= maxEntries) return;
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) {
+      map.delete(oldest);
+      this.log.warn(`Evicted oldest budget ${label} entry (cap ${maxEntries})`);
+    }
+  }
+
   /**
-   * Dispose the tracker — clears pending debounce timer and resets state.
+   * Dispose the tracker — flushes pending dirty state (best effort), clears
+   * the debounce timer and resets in-memory state.
    * Called during DispatchManager.dispose().
    */
   dispose(): void {
@@ -278,6 +428,14 @@ export class BudgetTracker {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
+    if (this._dirty) {
+      const flushed = this._flushDirty();
+      if (!flushed.ok) {
+        this.log.warn("Budget state persist failed during dispose", flushed.error);
+      }
+    }
+    this._dirty = false;
+    this._flushFailures = 0;
     this.reset();
   }
 
@@ -304,8 +462,9 @@ export class BudgetTracker {
   }
 
   /**
-   * Restore usage Maps from disk. Called from the constructor.
-   * If the file does not exist or is corrupt, starts fresh with empty Maps.
+   * Restore usage Maps from disk. Called from the constructor and
+   * {@link setDirectory}. If the file does not exist or is corrupt, starts
+   * fresh with empty Maps.
    */
   restore(): void {
     let raw: string;
@@ -315,36 +474,104 @@ export class BudgetTracker {
       return;
     }
     try {
-      const parsed = JSON.parse(raw);
-      if (parsed.version !== 1) return;
-      this.requestUsage = new Map(parsed.requestUsage ?? []);
-      this.sessionUsage = new Map(parsed.sessionUsage ?? []);
+      const parsed = JSON.parse(raw) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return;
+      const record = parsed as Record<string, unknown>;
+      if (record.version !== 1) return;
+      this.requestUsage = this.parseUsageMap(record.requestUsage, "requestUsage");
+      this.sessionUsage = this.parseUsageMap(record.sessionUsage, "sessionUsage");
       this.log.debug("restored budget from disk", {
         requestSessions: this.requestUsage.size,
         dispatchSessions: this.sessionUsage.size,
       });
     } catch {
       // Corrupt file — start fresh
+      this.log.warn("Budget state file is corrupt; starting with empty usage");
     }
   }
 
+  /** Parse and validate one persisted usage map, dropping malformed entries. */
+  private parseUsageMap(raw: unknown, label: string): Map<string, UsageRecord> {
+    const result = new Map<string, UsageRecord>();
+    if (raw === undefined) return result;
+    if (!Array.isArray(raw)) {
+      this.log.warn(`Budget state ${label} is not an array; ignoring it`);
+      return result;
+    }
+    let dropped = 0;
+    for (const entry of raw) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || entry[0].length === 0) {
+        dropped++;
+        continue;
+      }
+      const usage = parseUsageRecord(entry[1]);
+      if (!usage) {
+        dropped++;
+        continue;
+      }
+      result.set(entry[0], usage);
+    }
+    if (dropped > 0) {
+      this.log.warn(`Dropped ${dropped} malformed budget ${label} entr${dropped === 1 ? "y" : "ies"}`);
+    }
+    const cap = label === "sessionUsage" ? MAX_TRACKED_SESSIONS : MAX_TRACKED_REQUESTS;
+    while (result.size > cap) {
+      const oldest = result.keys().next().value;
+      if (oldest === undefined) break;
+      result.delete(oldest);
+    }
+    return result;
+  }
+
   /**
-   * Debounced persist: sets dirty flag, restarts 200ms timer.
-   * The timer callback flushes to disk when no new calls arrive within
-   * the 200ms window.
+   * Debounced persist: sets dirty flag, restarts the 200ms timer.
+   * The timer callback flushes to disk when no new calls arrive within the
+   * debounce window. A failed write keeps the dirty flag and retries with
+   * exponential backoff so a disk/permission error can neither terminate the
+   * host from a timer callback nor silently drop usage.
    */
   private _debouncedPersist(): void {
     this._dirty = true;
+    this._flushFailures = 0;
+    this._armPersistTimer(PERSIST_DEBOUNCE_MS);
+  }
+
+  private _armPersistTimer(delayMs: number): void {
     if (this._debounceTimer !== null) {
       clearTimeout(this._debounceTimer);
     }
     this._debounceTimer = setTimeout(() => {
       this._debounceTimer = null;
       if (!this._dirty) return;
-      this._dirty = false;
+      const flushed = this._flushDirty();
+      if (flushed.ok) return;
+      const retryDelay = Math.min(
+        PERSIST_DEBOUNCE_MS * 2 ** Math.min(this._flushFailures - 1, 10),
+        PERSIST_MAX_RETRY_MS,
+      );
+      this.log.warn(
+        `Budget state persist failed; retrying in ${retryDelay}ms (attempt ${this._flushFailures})`,
+        flushed.error,
+      );
+      this._armPersistTimer(retryDelay);
+    }, delayMs);
+    unrefTimer(this._debounceTimer);
+  }
+
+  /** Write dirty state to disk; clears dirty only after a successful write. */
+  private _flushDirty():
+    | { ok: true }
+    | { ok: false; error: unknown } {
+    if (!this._dirty) return { ok: true };
+    try {
       this.persist();
-    }, 200);
-    (this._debounceTimer as unknown as { unref?: () => void }).unref?.();
+      this._dirty = false;
+      this._flushFailures = 0;
+      return { ok: true };
+    } catch (error) {
+      this._flushFailures += 1;
+      return { ok: false, error };
+    }
   }
 
   /**
@@ -354,44 +581,32 @@ export class BudgetTracker {
     const usage = this.getRequestUsage(parentSessionId);
     const lines: string[] = [];
 
-    const limit = (v: number | undefined) =>
-      isValidBudgetLimit(v) ? String(v) : "unlimited";
-
     lines.push("### Budget Status");
     lines.push("");
     lines.push("**Request-level (cumulative across all dispatched sessions):**");
     lines.push(`| Metric | Current | Limit | % Used |`);
     lines.push(`|--------|---------|-------|--------|`);
     lines.push(
-      `| Input Tokens | ${usage.inputTokens} | ${limit(this.config.maxInputTokensPerRequest)} | ` +
-      `${this._pct(usage.inputTokens, this.config.maxInputTokensPerRequest)} |`,
+      `| Input Tokens | ${usage.inputTokens} | ${formatBudgetLimit(this.config.maxInputTokensPerRequest)} | ` +
+      `${formatBudgetPercent(usage.inputTokens, this.config.maxInputTokensPerRequest)} |`,
     );
     lines.push(
-      `| Output Tokens | ${usage.outputTokens} | ${limit(this.config.maxOutputTokensPerRequest)} | ` +
-      `${this._pct(usage.outputTokens, this.config.maxOutputTokensPerRequest)} |`,
+      `| Output Tokens | ${usage.outputTokens} | ${formatBudgetLimit(this.config.maxOutputTokensPerRequest)} | ` +
+      `${formatBudgetPercent(usage.outputTokens, this.config.maxOutputTokensPerRequest)} |`,
     );
     lines.push(
-      `| Cost (USD) | ${usage.cost.toFixed(6)} | ${limit(this.config.maxCostPerRequest)} | ` +
-      `${this._pct(usage.cost, this.config.maxCostPerRequest)} |`,
+      `| Cost (USD) | ${usage.cost.toFixed(6)} | ${formatBudgetLimit(this.config.maxCostPerRequest)} | ` +
+      `${formatBudgetPercent(usage.cost, this.config.maxCostPerRequest)} |`,
     );
     lines.push("");
 
     // Show per-session budgets
-    const sesInLimit = limit(this.config.maxInputTokensPerSession);
-    const sesCostLimit = limit(this.config.maxCostPerSession);
     lines.push("**Per-session limits:**");
     lines.push(`| Session Metric | Limit |`);
     lines.push(`|----------------|-------|`);
-    lines.push(`| Input Tokens | ${sesInLimit} |`);
-    lines.push(`| Cost (USD) | ${sesCostLimit} |`);
+    lines.push(`| Input Tokens | ${formatBudgetLimit(this.config.maxInputTokensPerSession)} |`);
+    lines.push(`| Cost (USD) | ${formatBudgetLimit(this.config.maxCostPerSession)} |`);
 
     return lines.join("\n");
-  }
-
-  /** Format a percentage string, or "—" when the limit is not configured. */
-  private _pct(value: number, limit: number | undefined): string {
-    if (!isValidBudgetLimit(limit)) return "—";
-    const pct = ((value / limit) * 100).toFixed(1);
-    return `${pct}%`;
   }
 }

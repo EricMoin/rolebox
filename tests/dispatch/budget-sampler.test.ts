@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { sampleBudgetUsage } from "../../src/dispatch/budget/budget-sampler.ts";
 import { BudgetTracker } from "../../src/dispatch/budget/budget-tracker.ts";
 import { DEFAULT_CONFIG } from "../../src/dispatch/config.ts";
-import type { CompletionOrchestratorDeps } from "../../src/dispatch/completion/completion-orchestrator.ts";
+import type { BudgetSamplerDeps } from "../../src/dispatch/budget/budget-sampler.ts";
 import type { DispatchTask } from "../../src/dispatch/types.ts";
 
 const dirs: string[] = [];
@@ -42,7 +42,7 @@ function fixture(messages: () => Promise<unknown[]>, configOverrides: Record<str
     client: { messages: vi.fn(messages) },
     config: { ...DEFAULT_CONFIG, ...configOverrides },
     cancelTask,
-  } as unknown as CompletionOrchestratorDeps;
+  } as unknown as BudgetSamplerDeps;
   return { deps, task, tracker, cancelTask };
 }
 
@@ -116,5 +116,40 @@ describe("sampleBudgetUsage", () => {
     resolveMessages([msg(5, 5, 0.5)]);
     await processing;
     expect(tracker.getSessionUsage(task.sessionId).inputTokens).toBe(0);
+  });
+
+  it("evaluates budget limits with the injected role-scoped config", async () => {
+    const { deps, task, cancelTask } = fixture(async () => [msg(10, 0, 0)]);
+    const roleConfig = { ...DEFAULT_CONFIG, maxInputTokensPerRequest: 5 };
+    const roleDeps: BudgetSamplerDeps = {
+      ...deps,
+      roleConfig: {
+        resolveConfigForAgent: vi.fn(() => roleConfig),
+        hasAnyBudgetLimits: vi.fn(() => true),
+        getBudgetSampleIntervalMs: vi.fn(() => 60_000),
+      },
+    };
+    await sampleBudgetUsage(roleDeps);
+    expect(cancelTask).toHaveBeenCalledWith(task.id);
+  });
+
+  it("throttles per-role sampling only when role config callbacks are wired", async () => {
+    const { deps: plainDeps } = fixture(async () => [msg(1, 1, 0)]);
+    await sampleBudgetUsage(plainDeps);
+    await sampleBudgetUsage(plainDeps);
+    expect(plainDeps.client.messages).toHaveBeenCalledTimes(2);
+
+    const { deps: roleDeps } = fixture(async () => [msg(1, 1, 0)]);
+    const withRoleConfig: BudgetSamplerDeps = {
+      ...roleDeps,
+      roleConfig: {
+        resolveConfigForAgent: vi.fn(() => ({ ...DEFAULT_CONFIG, budgetSampleIntervalMs: 60_000 })),
+        hasAnyBudgetLimits: vi.fn(() => false),
+        getBudgetSampleIntervalMs: vi.fn(() => 60_000),
+      },
+    };
+    await sampleBudgetUsage(withRoleConfig);
+    await sampleBudgetUsage(withRoleConfig);
+    expect(withRoleConfig.client.messages).toHaveBeenCalledTimes(1);
   });
 });

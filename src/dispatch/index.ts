@@ -4,7 +4,6 @@ export { SessionMonitor } from "./completion/session-monitor.ts";
 export { TaskWatchdogManager } from "./core/watchdog.ts";
 export { detectCompletion } from "./completion/completion-detector.ts";
 export { buildNotificationText, notifyParent } from "./notification.ts";
-export { clearAllEmittedThresholds } from "./progress/progress-tools.ts";
 export {
   createDispatchTool,
   createDispatchOutputTool,

@@ -1,12 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, it, expect, beforeEach } from "vitest";
 import { createDispatchManager } from "../../src/dispatch/factory.ts";
 import { DEFAULT_CONFIG } from "../../src/dispatch/config.ts";
 import type { DispatchManagerConfig } from "../../src/dispatch/config.ts";
 import { RoleMode } from "../../src/constants.ts";
 import type { ResolvedRole, ResolvedSubAgent } from "../../src/types.ts";
+import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient } from "./helpers.ts";
 
 const savedEnv: Record<string, string | undefined> = {};
@@ -74,18 +72,15 @@ function makeConfigBearingPrimary(id: string): ResolvedRole {
 }
 
 describe("createDispatchManager primary-role selection", () => {
-  const managed: { dispose: () => Promise<void> }[] = [];
+  const harness = useDispatchTestHarness({
+    prefix: "rolebox-factory-",
+    onCleanup: restoreEnvVars,
+  });
   let tmpDir: string;
 
   beforeEach(() => {
     resetEnvVars();
-    tmpDir = mkdtempSync(join(tmpdir(), "rolebox-factory-"));
-  });
-
-  afterEach(async () => {
-    await Promise.all(managed.splice(0).map((m) => m.dispose()));
-    restoreEnvVars();
-    rmSync(tmpDir, { recursive: true, force: true });
+    tmpDir = harness.tempStoreDir();
   });
 
   async function createManager(resolvedRoles: ResolvedRole[]) {
@@ -94,7 +89,7 @@ describe("createDispatchManager primary-role selection", () => {
       resolvedRoles,
       storeDirectory: tmpDir,
     });
-    managed.push(result.manager);
+    harness.trackManager(result.manager);
     return result.manager;
   }
 
@@ -129,8 +124,7 @@ describe("createDispatchManager primary-role selection", () => {
     expect(manager.getConfig().materializeTimeoutMs).toBe(7);
   });
 
-  it("falls back to the first primary when no primary carries a dispatch block", async () => {
-    // No config-bearing primary: historical first-primary behavior must win.
+  it("uses default config when no primary carries a dispatch block", async () => {
     const manager = await createManager([
       makeNoConfigPrimary("ai-designer"),
       makeNoConfigPrimary("emperor"),
@@ -163,7 +157,7 @@ describe("createDispatchManager primary-role selection", () => {
       storeDirectory: tmpDir,
       primaryRole: aiDesigner,
     });
-    managed.push(result.manager);
+    harness.trackManager(result.manager);
 
     // The explicit primary (ai-designer) has no dispatch block → defaults apply.
     expect(result.manager.getConfig().backgroundStaleTimeoutMs).toBe(

@@ -1,6 +1,32 @@
 /**
+ * Dispatch domain types and lifecycle contract.
+ *
+ * ── Task status state machine ─────────────────────────────────────────
+ *
+ *   pending ──► running ──► completed | error | cancelled | timeout
+ *      │           │
+ *      │           ├──► awaiting_approval (non-terminal HITL pause)
+ *      │           │         │
+ *      │           │         ├──► completed  (approveTask)
+ *      │           │         ├──► error      (rejectTask)
+ *      │           │         └──► cancelled  (cancelTask)
+ *      │           │
+ *      │           └──► cancelled (background cancel) / error (fetch-failure escalation)
+ *      ├──► error     (launch failure before a session was established)
+ *      └──► cancelled (cancelled before running)
+ *
+ *   completed | error | timeout ──► running (reopenForContinuation)
+ *
+ * `awaiting_approval` is deliberately NOT terminal: `completedAt` stays
+ * cleared, the watchdog is released for the pause, and terminal listeners do
+ * not fire until approve/reject/cancel resolves the pause. Sync-mode tasks run
+ * through the same pending → running → terminal transitions but are removed
+ * from the manager's task map by the sync executor when the call settles.
+ */
+
+/**
  * Lifecycle status of a dispatched sub-agent task.
- * Reflects current state from creation through completion or failure.
+ * See the module-level state machine contract above.
  */
 export type DispatchTaskStatus =
   | "pending"
@@ -11,14 +37,18 @@ export type DispatchTaskStatus =
   | "cancelled"
   | "timeout";
 
+// ── Task records & result references ───────────────────────────────────
+
 /**
  * Runtime progress snapshot for an in-flight task.
  * Tracks recency of activity and cumulative tool usage.
  */
 export interface TaskProgress {
-  /** Timestamp of the most recent status update or heartbeat */
+  /** Date/time of the most recent status update or heartbeat */
   lastUpdate: Date;
-  /** Total number of tool calls made by the sub-agent so far */
+  /** Tool calls observed in the current run's transcript (refreshed from
+   *  fetched session messages during evaluation, events, sampling, and
+   *  materialization; reset when a task is reopened for continuation). */
   toolCalls: number;
 }
 
@@ -26,9 +56,6 @@ export interface TaskProgress {
  * Reference to materialized (persisted) task output.
  * Carries path + metadata so readers can decide whether to fetch the
  * sidecar without loading the full text into memory.
- *
- * The persisted schema (state file) will also carry an `outbox: string[]`
- * field alongside this ref — see T5.
  */
 export interface MaterializedResultRef {
   /** Absolute path to state/results/{taskId}.txt sidecar file */
@@ -45,22 +72,20 @@ export interface MaterializedResultRef {
 
 /**
  * Full state record for a dispatched task.
- * Created when a parent agent calls task() and updated throughout the
- * task lifecycle by the dispatch manager's polling loop.
- *
- * NOTE: The persisted schema will later gain a top-level `outbox: string[]`
- * field (not per-task) — see T5.
+ * Created when a parent agent dispatches a sub-agent and updated throughout
+ * the lifecycle by the dispatch manager and its event-driven completion
+ * pipeline.
  */
 export interface DispatchTask {
   /** Unique identifier for this task instance */
   id: string;
-  /** The opencode session ID where this sub-agent is running */
+  /** The session ID where this sub-agent runs (empty before session creation) */
   sessionId: string;
   /** Session ID of the parent agent that dispatched this task */
   parentSessionId: string;
   /** Nesting depth: 0 for direct dispatch, 1 for sub-sub-agent, etc. */
   depth: number;
-  /** Current lifecycle status */
+  /** Current lifecycle status (see the module-level state machine contract) */
   status: DispatchTaskStatus;
   /** Sub-agent name (matches the resolved sub-agent ID) */
   agent: string;
@@ -68,11 +93,12 @@ export interface DispatchTask {
   prompt: string;
   /** Optional human-readable description of the task's purpose */
   description?: string;
-  /** ISO timestamp when the task was created */
+  /** Date/time the task was created */
   startedAt: Date;
-  /** ISO timestamp when the task completed, errored, or was cancelled */
+  /** Date/time the task reached a terminal state (completed, error, cancelled,
+   *  timeout); cleared when a non-terminal transition (including reopen) runs. */
   completedAt?: Date;
-  /** Error message when status is "error" */
+  /** Error message when status is "error" (or timeout/cancel detail) */
   error?: string;
   /** Runtime progress metrics */
   progress: TaskProgress;
@@ -90,27 +116,29 @@ export interface DispatchTask {
   mode?: "background" | "sync";
   /** Reference to materialized output once the task completes.
    *  Populated by the completion/harvest pipeline after `result` signal
-   *  is emitted.  Absent until then. */
+   *  is emitted. Absent until then. */
   result?: MaterializedResultRef;
-  /** Priority: lower number = higher priority. Default 0. Tasks with higher
-   *  priority (lower number) acquire concurrency slots before lower-priority ones. */
+  /** Priority hint: lower number = higher priority (default 0). Stored as
+   *  task metadata; no concurrency queue currently schedules on this value. */
   priority: number;
   /**
-   * The real terminating signal emitted by the sub-agent (e.g. `revise_needed`,
-   * `escalate`, `answer`) as recorded in the function runtime signal ledger.
+   * The terminating signal observed for this task's completion (e.g.
+   * `revise_needed`, `escalate`, `answer`) as recorded in the function runtime
+   * signal ledger, defaulting to the synthetic answer signal when the
+   * sub-agent never called `signal()`.
    *
-   * Populated by the completion evaluator when a task finishes normally
-   * (status="completed") and a terminating signal was observed. Absent when
-   * the task completed without an explicit terminating signal (defaults to
-   * `answer`), or on error/timeout/cancelled paths.
+   * Populated by the completion evaluator (and host adapters) when a task
+   * finishes normally; cleared on continuation. Absent on error/timeout/cancelled
+   * paths.
    *
-   * The graph engine's `mapDispatchStatusToSignal` reads this field to emit
-   * the correct signal type instead of unconditionally mapping `completed →
-   * answer`, so loop back-edges (`on_signal(revise_needed)`) activate
-   * correctly.
+   * This is the dispatch-level runtime record of the outcome; it is not
+   * serialized to the state file, so restart-recovered tasks do not carry it.
    */
   terminatingSignal?: { type: string; payload: unknown };
 }
+
+// ── Dispatch inputs & results ──────────────────────────────────────────
+
 /**
  * Input parameters for the dispatch tool (task() call).
  * Maps directly to the tool's argument schema.
@@ -134,11 +162,11 @@ export interface DispatchInput {
   noParentInherit?: boolean;
   /** Internal graph dispatch option, not exposed by the dispatch tool. */
   suppressCompletionNotification?: boolean;
-  /** Priority: lower number = higher priority. Default 0 (normal).
-   *  Higher-priority tasks (lower value) acquire concurrency slots first.
-   *  Within the same priority level, tasks are dequeued in FIFO order. */
+  /** Priority hint: lower number = higher priority (default 0). Stored as
+   *  task metadata; no concurrency queue currently schedules on this value. */
   priority?: number;
 }
+
 /**
  * Result returned by the dispatch tool after submitting a task.
  * Provides the caller with a handle for tracking progress.
@@ -160,6 +188,8 @@ export interface DispatchResult {
  */
 export type { DispatchManagerConfig } from "./config.ts";
 
+// ── Notifications ──────────────────────────────────────────────────────
+
 /**
  * Payload for task lifecycle notifications emitted to the parent agent.
  * Sent when a background task completes or fails.
@@ -173,15 +203,21 @@ export interface NotificationPayload {
   duration: string;
   /** Final task status */
   status: DispatchTaskStatus;
-  /** Number of remaining in-flight or queued background tasks */
+  /** Number of remaining in-flight (running) background tasks */
   remainingTasks: number;
   /** Truncated result text included in the final (remainingTasks=0) notification */
   resultText?: string;
 }
 
-// ─── Dispatch Event-Tracking Types ─────────────────────────────────────────
+// ── Dispatch event-tracking types ──────────────────────────────────────
 
-/** Signal emitted by the completion detector */
+/**
+ * Signal emitted by the pure completion detector.
+ *
+ * `stabilizing` is only produced by the legacy stability-gated mode
+ * (`skipStabilityGating` false); the event-driven evaluator calls the detector
+ * with stability gating skipped, so its narrowed overload cannot emit it.
+ */
 export type CompletionSignal =
   | { type: "completed" }
   | { type: "error"; message: string }
@@ -194,21 +230,28 @@ export interface SessionMessageSnapshot {
   parts: Array<{ type: string; state?: string; text?: string }>;
 }
 
-/** Per-task event-tracking metadata (replaces poll-era TaskPollState). */
+/**
+ * Per-task event-tracking metadata (replaces poll-era TaskPollState).
+ * Owned by the event-driven completion pipeline; reset on reopen as needed.
+ */
 export interface TaskEventState {
+  /** Number of session messages observed in the latest transcript check. */
   lastMessageCount: number;
+  /** Epoch ms of the last observed progress (status/tool/message heartbeat). */
   lastProgressUpdate: number;
+  /** True once output/heartbeat proves the current run produced progress. */
   hasProducedOutput: boolean;
   /** Lower bound for completion detection — only messages after this count are from the current run */
   messageCountAtStart: number;
   /** Timestamp of the last routed event for this task (liveness). */
   lastEventAt: number;
-  /** One-shot re-confirmation guard: set when idle-debounce first signals completion.
-   *  Cleared on re-check if message count changed (model continued).
-   *  Capped at exactly one re-check — no livelock. */
+  /** One-shot idle-debounce re-confirmation marker: the first idle-debounce
+   *  completion signal records the observed message count and re-arms the
+   *  debounce; the next signal completes only if the count is unchanged, else
+   *  the marker is cleared and the task stays running. */
   pendingConfirm?: { messageCount: number; at: number };
-  /** Consecutive fetch failures since last successful progress update.
-   *  Reset to 0 on each successful fetch.  Used by the stale-detection
+  /** Consecutive fetch failures since the last successful transcript fetch.
+   *  Reset to 0 on each successful fetch. Used by the stale-detection
    *  subsystem to distinguish transient blips from genuine hangs. */
   consecutiveFetchFailures: number;
 }

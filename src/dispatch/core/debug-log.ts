@@ -1,5 +1,7 @@
 import { createSubLogger } from "../../logger.ts";
 
+// Any non-empty value (including "0"/"false") is truthy; this matches the
+// documented ROLEBOX_DEBUG semantics in docs/cli.md and the config skill.
 const DEBUG = !!process.env.ROLEBOX_DEBUG;
 const log = createSubLogger("dispatch", DEBUG ? 2 /* debug */ : undefined);
 

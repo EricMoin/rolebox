@@ -1,11 +1,15 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import { InMemoryProgressStore } from "../../src/dispatch/progress/progress-store.ts";
 import type { ProgressEvent } from "../../src/dispatch/types.progress.ts";
-import { DEFAULT_PROGRESS_TTL_MS, MAX_PROGRESS_EVENTS_PER_TASK } from "../../src/dispatch/config.ts";
+import {
+  DEFAULT_PROGRESS_TTL_MS,
+  GLOBAL_SWEEP_INTERVAL_MS,
+  MAX_PROGRESS_EVENTS_PER_TASK,
+} from "../../src/dispatch/config.ts";
 
 /**
  * Helper: create a progress event with a given timestamp offset from now.
@@ -27,14 +31,30 @@ function makeEvent(
   };
 }
 
-function makeStore(): InMemoryProgressStore {
-  const dir = mkdtempSync(join(tmpdir(), "progress-store-test-"));
-  return new InMemoryProgressStore(dir);
+const dirs: string[] = [];
+const stores: InMemoryProgressStore[] = [];
+
+function trackStore(store: InMemoryProgressStore): InMemoryProgressStore {
+  stores.push(store);
+  return store;
 }
 
-const dirs: string[] = [];
+function makeStore(): InMemoryProgressStore {
+  const dir = mkdtempSync(join(tmpdir(), "progress-store-test-"));
+  dirs.push(dir);
+  return trackStore(new InMemoryProgressStore(dir));
+}
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const store of stores.splice(0)) {
+    try {
+      store.dispose();
+    } catch {
+      // best effort teardown
+    }
+  }
   for (const d of dirs) {
     try {
       rmSync(d, { recursive: true, force: true });
@@ -170,9 +190,18 @@ describe("InMemoryProgressStore", () => {
       expect(store.getProgressStream("task_2")).toHaveLength(1);
     });
 
-    it("is idempotent on already-cleared task", () => {
+    it("is idempotent on already-cleared task and leaves other tasks intact", () => {
       const store = makeStore();
+      store.addProgressEvent("task_keep", makeEvent("task_keep", "a", "keep"));
+      store.addProgressEvent("task_clear", makeEvent("task_clear", "b", "clear"));
+      store.clearProgress("task_clear");
+
+      expect(() => store.clearProgress("task_clear")).not.toThrow();
       expect(() => store.clearProgress("nonexistent")).not.toThrow();
+      expect(store.getProgressStream("task_clear")).toEqual([]);
+      expect(store.getProgressStream("nonexistent")).toEqual([]);
+      expect(store.getProgressStream("task_keep")).toHaveLength(1);
+      expect(store.taskCount).toBe(1);
     });
   });
 
@@ -255,7 +284,7 @@ describe("InMemoryProgressStore", () => {
     it("flushes events to disk sync", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-disk-test-"));
       dirs.push(dir);
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
 
       store.addProgressEvent("task_disk", makeEvent("task_disk", "write", "writing to disk"));
       store.flushSync();
@@ -273,7 +302,7 @@ describe("InMemoryProgressStore", () => {
     it("clearProgress removes the task's disk file instead of writing an empty array", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-disk-clear-"));
       dirs.push(dir);
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
 
       store.addProgressEvent("task_clr", makeEvent("task_clr", "a", "before clear"));
       store.flushSync();
@@ -306,7 +335,7 @@ describe("InMemoryProgressStore", () => {
       mkdirSync(progressDir, { recursive: true });
       const ghostPath = join(progressDir, "ghost-task.json");
       writeFileSync(ghostPath, "[]", "utf-8");
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
       const internals = store as any;
       internals.generations.set("ghost-task", 4);
       store.clearProgress("ghost-task");
@@ -318,7 +347,7 @@ describe("InMemoryProgressStore", () => {
     it("no temporary file remains after write", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-tmp-check-"));
       dirs.push(dir);
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
 
       store.addProgressEvent("task_tmp", makeEvent("task_tmp", "x", "no temp"));
       store.flushSync();
@@ -326,7 +355,6 @@ describe("InMemoryProgressStore", () => {
       const progressDir = join(dir, ".rolebox", "state", "progress");
       const leftovers = readdirSync(progressDir).filter((f) => f.endsWith(".tmp"));
       expect(leftovers).toEqual([]);
-      expect(existsSync(join(progressDir, "task_tmp.json.tmp"))).toBe(false);
     });
 
     it("debounced persist timers are unref'd", () => {
@@ -340,7 +368,7 @@ describe("InMemoryProgressStore", () => {
     it("a pending async write cannot recreate a cleared task's file", async () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-race-"));
       dirs.push(dir);
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
       const internals = store as any;
       store.addProgressEvent("task_race", makeEvent("task_race", "x", "first"));
       const stale = internals.writeAtomically("task_race", store.getProgressStream("task_race"));
@@ -359,7 +387,7 @@ describe("InMemoryProgressStore", () => {
       const dirB = mkdtempSync(join(tmpdir(), "progress-dir-b-"));
       dirs.push(dirA, dirB);
 
-      const store = new InMemoryProgressStore(dirA);
+      const store = trackStore(new InMemoryProgressStore(dirA));
       store.addProgressEvent("task_dir", makeEvent("task_dir", "a", "in dir a"));
       store.flushSync();
 
@@ -380,7 +408,7 @@ describe("InMemoryProgressStore", () => {
     it("flushes pending debounced writes and leaves no debounce handle behind", () => {
       const dir = mkdtempSync(join(tmpdir(), "progress-dispose-test-"));
       dirs.push(dir);
-      const store = new InMemoryProgressStore(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
 
       store.addProgressEvent("task_dispose", makeEvent("task_dispose", "write", "pending write"));
       expect((store as any).debounceTimers.size).toBe(1);
@@ -398,20 +426,58 @@ describe("InMemoryProgressStore", () => {
       expect((store as any).debounceTimers.size).toBe(0);
       expect(() => store.dispose()).not.toThrow();
     });
+
+    it("stops the sweeper and clears in-memory state on dispose", () => {
+      const dir = mkdtempSync(join(tmpdir(), "progress-dispose-sweeper-"));
+      dirs.push(dir);
+      const store = trackStore(new InMemoryProgressStore(dir));
+      store.startSweeper();
+      expect(store.isSweeping()).toBe(true);
+      store.addProgressEvent("task_dispose_clear", makeEvent("task_dispose_clear", "x", "clear"));
+
+      store.dispose();
+
+      expect(store.isSweeping()).toBe(false);
+      expect(store.taskCount).toBe(0);
+      expect(store.getProgressStream("task_dispose_clear")).toEqual([]);
+      expect(existsSync(join(dir, ".rolebox", "state", "progress", "task_dispose_clear.json"))).toBe(true);
+    });
   });
 
   describe("sweeper lifecycle", () => {
-    it("startSweeper / stopSweeper do not throw", () => {
-      const store = makeStore();
-      expect(() => store.startSweeper()).not.toThrow();
-      expect(() => store.stopSweeper()).not.toThrow();
-    });
-
-    it("startSweeper is idempotent", () => {
+    it("sweeper cleans expired events on its interval and stops cleanly", () => {
+      vi.useFakeTimers();
       const store = makeStore();
       store.startSweeper();
-      expect(() => store.startSweeper()).not.toThrow();
+      expect(store.isSweeping()).toBe(true);
+      const expired = makeEvent("task_sweep", "old", "expired", -DEFAULT_PROGRESS_TTL_MS - 1_000);
+      store.addProgressEvent("task_sweep", expired);
+      expect(store.getProgressStream("task_sweep")).toHaveLength(1);
+
+      vi.advanceTimersByTime(GLOBAL_SWEEP_INTERVAL_MS);
+      expect(store.getProgressStream("task_sweep")).toEqual([]);
+
       store.stopSweeper();
+      expect(store.isSweeping()).toBe(false);
+      store.addProgressEvent("task_sweep", expired);
+      vi.advanceTimersByTime(GLOBAL_SWEEP_INTERVAL_MS * 2);
+      expect(store.getProgressStream("task_sweep")).toHaveLength(1);
+    });
+
+    it("startSweeper is idempotent — repeated start arms one timer", () => {
+      vi.useFakeTimers();
+      const store = makeStore();
+      const cleanupSpy = vi.spyOn(store, "cleanupExpired");
+      store.startSweeper();
+      store.startSweeper();
+      vi.advanceTimersByTime(GLOBAL_SWEEP_INTERVAL_MS);
+      expect(cleanupSpy).toHaveBeenCalledTimes(1);
+      expect(cleanupSpy).toHaveBeenCalledWith(DEFAULT_PROGRESS_TTL_MS);
+
+      store.stopSweeper();
+      expect(store.isSweeping()).toBe(false);
+      vi.advanceTimersByTime(GLOBAL_SWEEP_INTERVAL_MS * 3);
+      expect(cleanupSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

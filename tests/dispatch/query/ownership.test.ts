@@ -1,8 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { DispatchManager } from "../../../src/dispatch/core/manager.ts";
 import { createDispatchCancelTool, createDispatchOutputTool } from "../../../src/dispatch/tools.ts";
 import { createDispatchStatusTool } from "../../../src/dispatch/query/task-status.ts";
 import {
@@ -14,23 +12,14 @@ import {
   createTaskSearchTool,
 } from "../../../src/dispatch/query/task-tools.ts";
 import type { CanonicalToolContext } from "../../../src/platform/ports/tool-factory.ts";
+import { useDispatchTestHarness } from "../../helpers/dispatch.ts";
 import { createMockClient, parentContext } from "../helpers.ts";
 
-const dirs: string[] = [];
-const managers: DispatchManager[] = [];
-afterEach(async () => {
-  for (const manager of managers.splice(0)) {
-    try { await manager.dispose(); } catch {}
-  }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+const harness = useDispatchTestHarness({ prefix: "task-ownership-" });
 
 function setup() {
-  const dir = mkdtempSync(join(tmpdir(), "task-ownership-"));
-  dirs.push(dir);
-  const manager = new DispatchManager(createMockClient(), { taskTtlMs: 60_000 } as any);
-  manager.setStoreDirectory(dir);
-  managers.push(manager);
+  const manager = harness.newManager(createMockClient(), { taskTtlMs: 60_000 } as any);
+  const dir = harness.storeDirs[harness.storeDirs.length - 1]!;
   const context = (sessionID: string): CanonicalToolContext => ({
     sessionID,
     messageID: "m",

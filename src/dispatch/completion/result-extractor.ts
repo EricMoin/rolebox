@@ -1,5 +1,7 @@
-import { writeFileSync, readFileSync, mkdirSync, unlinkSync, renameSync, statSync, existsSync, readdirSync } from "node:fs";
+import { readFileSync, unlinkSync, statSync, existsSync, readdirSync } from "node:fs";
+import { readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { atomicWriteSync } from "../../function/fs-util.ts";
 
 export const RESULT_FENCE = "result";
 export const DEFAULT_MAX_RESULT_CHARS = 16_000;
@@ -19,6 +21,7 @@ export interface WindowOpts {
 export interface WindowResult {
   text: string;
   truncated: boolean;
+  /** Total character count of the full source text (not just the slice from offset). */
   totalChars: number;
   returnedChars: number;
   nextOffset?: number;
@@ -57,9 +60,16 @@ export function extractResultBlock(fullText: string): ExtractResult {
   return { result: fullText, hadFence: false };
 }
 
+/** Coerce a caller-supplied window count to a non-negative integer. */
+function normalizeCount(value: number, fallback = 0): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.trunc(value));
+}
+
 export function applyWindow(text: string, opts: WindowOpts): WindowResult {
+  const maxChars = normalizeCount(opts.maxChars);
   if (opts.tail) {
-    const start = Math.max(0, text.length - opts.maxChars);
+    const start = Math.max(0, text.length - maxChars);
     const result = text.slice(start);
     return {
       text: result,
@@ -69,26 +79,26 @@ export function applyWindow(text: string, opts: WindowOpts): WindowResult {
     };
   }
 
-  const offset = opts.offset ?? 0;
-  const limit = Math.min(opts.limit ?? opts.maxChars, opts.maxChars);
+  const offset = normalizeCount(opts.offset ?? 0);
+  const requestedLimit = opts.limit === undefined ? maxChars : normalizeCount(opts.limit);
+  const limit = Math.min(requestedLimit, maxChars);
 
-  if (offset >= text.length) {
+  if (offset >= text.length || limit === 0) {
     return {
       text: "",
       truncated: false,
-      totalChars: 0,
+      totalChars: text.length,
       returnedChars: 0,
     };
   }
 
-  const totalFromOffset = text.length - offset;
   const result = text.slice(offset, offset + limit);
-  const truncated = result.length < totalFromOffset;
+  const truncated = offset + result.length < text.length;
 
   return {
     text: result,
     truncated,
-    totalChars: totalFromOffset,
+    totalChars: text.length,
     returnedChars: result.length,
     nextOffset: truncated ? offset + result.length : undefined,
   };
@@ -96,17 +106,11 @@ export function applyWindow(text: string, opts: WindowOpts): WindowResult {
 
 export function spillToFile(taskId: string, fullText: string, dir: string): string {
   const resultsDir = join(dir, ".rolebox", "state", "results");
-  mkdirSync(resultsDir, { recursive: true });
-
   const target = join(resultsDir, `${taskId}.txt`);
-  const tmp = target + ".tmp";
-
-  writeFileSync(tmp, fullText, "utf-8");
-  try {
-    unlinkSync(target);
-  } catch {}
-  renameSync(tmp, target);
-
+  // Atomic unique-tmp + rename-replace: concurrent spills never share a
+  // temp path and readers never observe a missing target window. Failed
+  // writes clean up their temp file inside atomicWriteSync.
+  atomicWriteSync(target, fullText);
   return target;
 }
 
@@ -154,10 +158,12 @@ export function readSidecarWindow(
     if (!existsSync(sidecarPath)) return null;
 
     const fullText = readFileSync(sidecarPath, "utf-8");
+    const safeOffset = normalizeCount(offset);
+    const safeLimit = normalizeCount(limit);
 
-    if (offset >= fullText.length) return "";
+    if (safeOffset >= fullText.length || safeLimit === 0) return "";
 
-    return fullText.slice(offset, offset + limit);
+    return fullText.slice(safeOffset, safeOffset + safeLimit);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw err;
@@ -184,10 +190,11 @@ export function readSidecarTail(
     if (!existsSync(sidecarPath)) return null;
 
     const fullText = readFileSync(sidecarPath, "utf-8");
+    const safeTail = normalizeCount(tailChars);
 
-    if (tailChars >= fullText.length) return fullText;
+    if (safeTail >= fullText.length) return fullText;
 
-    return fullText.slice(fullText.length - tailChars);
+    return fullText.slice(fullText.length - safeTail);
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
     throw err;
@@ -215,30 +222,32 @@ export function applySidecarWindow(
   totalChars: number,
 ): WindowResult | null {
   try {
+    const fullTotal = Number.isFinite(totalChars) && totalChars > 0 ? Math.trunc(totalChars) : 0;
+    const maxChars = normalizeCount(opts.maxChars);
     if (opts.tail) {
-      const tailText = readSidecarTail(sidecarPath, opts.maxChars);
+      const tailText = readSidecarTail(sidecarPath, maxChars);
       if (tailText === null) return null;
       return {
         text: tailText,
-        truncated: tailText.length < totalChars,
-        totalChars,
+        truncated: tailText.length < fullTotal,
+        totalChars: fullTotal,
         returnedChars: tailText.length,
       };
     }
 
-    const offset = opts.offset ?? 0;
-    const limit = Math.min(opts.limit ?? opts.maxChars, opts.maxChars);
+    const offset = normalizeCount(opts.offset ?? 0);
+    const requestedLimit = opts.limit === undefined ? maxChars : normalizeCount(opts.limit);
+    const limit = Math.min(requestedLimit, maxChars);
 
     const windowText = readSidecarWindow(sidecarPath, offset, limit);
     if (windowText === null) return null;
 
-    const totalFromOffset = Math.max(0, totalChars - offset);
-    const truncated = windowText.length < totalFromOffset;
+    const truncated = offset + windowText.length < fullTotal;
 
     return {
       text: windowText,
       truncated,
-      totalChars: totalFromOffset,
+      totalChars: fullTotal,
       returnedChars: windowText.length,
       nextOffset: truncated ? offset + windowText.length : undefined,
     };
@@ -262,9 +271,8 @@ export function resultSidecarPath(taskId: string, dir: string): string {
 }
 
 /**
- * Write result text to a sidecar file atomically.
- * Reuses the atomic-write pattern (`.tmp` + `unlinkSync` + `renameSync`).
- * Creates parent directories as needed.
+ * Write result text to a sidecar file atomically (unique sibling temp +
+ * rename-replace, with failure cleanup). Creates parent directories as needed.
  * Returns the absolute path to the written file.
  */
 export function writeResultSidecar(taskId: string, fullText: string, dir: string): string {
@@ -273,7 +281,9 @@ export function writeResultSidecar(taskId: string, fullText: string, dir: string
 
 /**
  * Read result text from a sidecar file.
- * Returns `null` when the file does not exist (ENOENT) — never throws for missing files.
+ * Returns `null` when the file does not exist (ENOENT). Other I/O errors
+ * (e.g. EACCES/EISDIR) are thrown so callers can surface them as structured
+ * fetch failures instead of silently treating the result as missing.
  */
 export function readResultSidecar(sidecarPath: string): string | null {
   try {
@@ -296,7 +306,8 @@ export const ORPHAN_SIDECAR_RETENTION_MS = 86_400_000; // 24 hours
 /**
  * Scan the result sidecar directory and delete orphan files — sidecar files
  * whose corresponding DispatchTask no longer exists and whose mtime exceeds
- * the retention threshold.
+ * the retention threshold, plus stale `.tmp` files left by failed/crashed
+ * writes.
  *
  * @param dir          Workspace directory (containing .rolebox/state/results/)
  * @param knownTasks   Known active task IDs (from the in-memory tasks map).
@@ -322,17 +333,7 @@ export function cleanupOrphanSidecars(
   let cleaned = 0;
 
   for (const file of files) {
-    if (!file.endsWith(".txt")) continue;
-
-    // Extract taskId from filename (e.g., "task-abc.txt" -> "task-abc")
-    const taskId = file.slice(0, -4);
-
-    // Skip if the task is still active
-    if (knownTasks instanceof Map) {
-      if (knownTasks.has(taskId)) continue;
-    } else {
-      if ((knownTasks as ReadonlySet<string>).has(taskId)) continue;
-    }
+    if (!isOrphanCandidate(file, knownTasks)) continue;
 
     const filePath = join(resultsDir, file);
     let mtimeMs: number;
@@ -354,4 +355,69 @@ export function cleanupOrphanSidecars(
   }
 
   return cleaned;
+}
+
+/**
+ * Async variant of {@link cleanupOrphanSidecars} for periodic sweeper ticks so
+ * scanning a large results directory never blocks the event loop.
+ */
+export async function cleanupOrphanSidecarsAsync(
+  dir: string,
+  knownTasks: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+  retentionMs: number = ORPHAN_SIDECAR_RETENTION_MS,
+): Promise<number> {
+  const resultsDir = join(dir, ".rolebox", "state", "results");
+  let files: string[];
+  try {
+    files = await readdir(resultsDir);
+  } catch {
+    return 0;
+  }
+
+  const now = Date.now();
+  let cleaned = 0;
+
+  for (const file of files) {
+    if (!isOrphanCandidate(file, knownTasks)) continue;
+
+    const filePath = join(resultsDir, file);
+    let mtimeMs: number;
+    try {
+      mtimeMs = (await stat(filePath)).mtimeMs;
+    } catch {
+      continue;
+    }
+
+    if (now - mtimeMs > retentionMs) {
+      try {
+        await unlink(filePath);
+        cleaned++;
+      } catch {
+        // Ignore race conditions
+      }
+    }
+  }
+
+  return cleaned;
+}
+
+/** True when a directory entry is a stale-eligible sidecar or temp file. */
+function isOrphanCandidate(
+  file: string,
+  knownTasks: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+): boolean {
+  const isSidecar = file.endsWith(".txt");
+  const isTemp = file.endsWith(".tmp");
+  if (!isSidecar && !isTemp) return false;
+
+  if (isSidecar) {
+    // Extract taskId from filename (e.g., "task-abc.txt" -> "task-abc")
+    const taskId = file.slice(0, -4);
+    if (knownTasks instanceof Map) {
+      if (knownTasks.has(taskId)) return false;
+    } else if ((knownTasks as ReadonlySet<string>).has(taskId)) {
+      return false;
+    }
+  }
+  return true;
 }

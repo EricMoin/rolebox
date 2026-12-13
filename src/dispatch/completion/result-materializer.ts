@@ -1,13 +1,45 @@
 import type { MaterializedResultRef, SessionMessageSnapshot } from "../types.ts";
 import type { TaskLifecycleDeps } from "../core/lifecycle-shared.ts";
 import {
+  effectiveConfigFor,
   getInflightCount,
+  isTerminalTaskStatus,
   notifyCompletion,
   scheduleSidecarGC,
 } from "../core/lifecycle-shared.ts";
 import { extractResultBlock, readResultSidecar, resultSidecarPath, writeResultSidecar } from "./result-extractor.ts";
 import { withTimeout, TimeoutError } from "../core/with-timeout.ts";
+import { recordObservedTranscript } from "../core/task-observation.ts";
 import { MATERIALIZE_TIMEOUT_MS } from "../config.ts";
+import { debugLog } from "../core/debug-log.ts";
+
+
+/** Read a sidecar file, returning a structured failure for non-ENOENT IO errors. */
+function safeReadSidecar(
+  sidecarPath: string,
+): { ok: true; text: string | null } | { ok: false; error: string } {
+  try {
+    return { ok: true, text: readResultSidecar(sidecarPath) };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, error: `Failed to read result sidecar: ${message}` };
+  }
+}
+
+/**
+ * Structured response returned by getResult and consumed by dispatch tools.
+ * `incomplete` means the task is still active (pending/running/awaiting_approval)
+ * and has no materialized result yet; `expired` is reserved for terminal or
+ * cleaned-up tasks whose result is unavailable.
+ */
+export interface TaskResultResponse {
+  kind: "ok" | "incomplete" | "expired" | "not_found" | "fetch_error";
+  text: string;
+  resultText: string;
+  hadFence: boolean;
+  totalChars: number;
+  error?: string;
+}
 
 /**
  * Get materialized result for a task.
@@ -16,14 +48,7 @@ import { MATERIALIZE_TIMEOUT_MS } from "../config.ts";
 export async function getResult(
   d: TaskLifecycleDeps,
   taskId: string,
-): Promise<{
-  kind: "ok" | "expired" | "not_found" | "fetch_error";
-  text: string;
-  resultText: string;
-  hadFence: boolean;
-  totalChars: number;
-  error?: string;
-}> {
+): Promise<TaskResultResponse> {
   const task = d.tasks.get(taskId);
 
   // Step 1: Check task.result (cache hit)
@@ -38,12 +63,22 @@ export async function getResult(
         error: task.result.fetchError,
       };
     }
-    const sidecarText = readResultSidecar(task.result.sidecarPath);
-    if (sidecarText !== null) {
-      const extracted = extractResultBlock(sidecarText);
+    const read = safeReadSidecar(task.result.sidecarPath);
+    if (!read.ok) {
+      return {
+        kind: "fetch_error",
+        text: "",
+        resultText: "",
+        hadFence: false,
+        totalChars: 0,
+        error: read.error,
+      };
+    }
+    if (read.text !== null) {
+      const extracted = extractResultBlock(read.text);
       return {
         kind: "ok",
-        text: sidecarText,
+        text: read.text,
         resultText: extracted.result,
         hadFence: extracted.hadFence,
         totalChars: task.result.totalChars,
@@ -53,11 +88,27 @@ export async function getResult(
 
   // Step 2: Task completed but no result (lazy backward-compat fetch)
   if (task && task.status === "completed" && !task.result) {
+    const epoch = d.notificationState.epoch(taskId);
     const ref = await materializeResult(d, taskId);
-    task.result = ref;
-    d.persistState();
-
+    if (
+      d.tasks.get(taskId) !== task ||
+      task.status !== "completed" ||
+      d.notificationState.epoch(taskId) !== epoch
+    ) {
+      const currentTask = d.tasks.get(taskId);
+      const active = currentTask !== undefined && !isTerminalTaskStatus(currentTask.status);
+      return {
+        kind: active ? "incomplete" : "expired",
+        text: "",
+        resultText: "",
+        hadFence: false,
+        totalChars: 0,
+        error: "Task state changed while materializing result",
+      };
+    }
     if (ref.fetchError) {
+      // Do not pin a transient lazy-materialization failure onto task.result;
+      // the next read may retry and succeed.
       return {
         kind: "fetch_error",
         text: "",
@@ -67,12 +118,26 @@ export async function getResult(
         error: ref.fetchError,
       };
     }
-    const sidecarText = readResultSidecar(ref.sidecarPath);
-    if (sidecarText !== null) {
-      const extracted = extractResultBlock(sidecarText);
+    task.result = ref;
+    scheduleSidecarGC(d, taskId);
+    d.persistState();
+
+    const read = safeReadSidecar(ref.sidecarPath);
+    if (!read.ok) {
+      return {
+        kind: "fetch_error",
+        text: "",
+        resultText: "",
+        hadFence: false,
+        totalChars: 0,
+        error: read.error,
+      };
+    }
+    if (read.text !== null) {
+      const extracted = extractResultBlock(read.text);
       return {
         kind: "ok",
-        text: sidecarText,
+        text: read.text,
         resultText: extracted.result,
         hadFence: extracted.hadFence,
         totalChars: ref.totalChars,
@@ -83,21 +148,41 @@ export async function getResult(
   // Step 3: Task missing but sidecar exists
   if (!task) {
     const sidecarPath = resultSidecarPath(taskId, d.directory);
-    const sidecarText = readResultSidecar(sidecarPath);
-    if (sidecarText !== null) {
-      const extracted = extractResultBlock(sidecarText);
+    const read = safeReadSidecar(sidecarPath);
+    if (!read.ok) {
+      return {
+        kind: "fetch_error",
+        text: "",
+        resultText: "",
+        hadFence: false,
+        totalChars: 0,
+        error: read.error,
+      };
+    }
+    if (read.text !== null) {
+      const extracted = extractResultBlock(read.text);
       return {
         kind: "ok",
-        text: sidecarText,
+        text: read.text,
         resultText: extracted.result,
         hadFence: extracted.hadFence,
-        totalChars: sidecarText.length,
+        totalChars: read.text.length,
       };
     }
   }
 
   // Step 4: Expired / Not found
   if (task) {
+    if (!isTerminalTaskStatus(task.status)) {
+      return {
+        kind: "incomplete",
+        text: "",
+        resultText: "",
+        hadFence: false,
+        totalChars: 0,
+        error: `Task status is '${task.status}' — result is not available until the task reaches a terminal state`,
+      };
+    }
     return {
       kind: "expired",
       text: "",
@@ -146,15 +231,19 @@ export async function materializeResult(
   }
 
   const boundary = task.messageCountAtStart ?? 0;
+  const agentConfig = effectiveConfigFor(d, task.agent);
 
   try {
     const msgs = await withTimeout(
       d.client.messages(task.sessionId),
-      d.config.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
+      agentConfig.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
       "materializeResult:session.messages",
     );
 
     const allMessages = (msgs ?? []) as SessionMessageSnapshot[];
+    if (d.tasks.get(taskId) === task) {
+      recordObservedTranscript(task, d.eventState.get(taskId), allMessages);
+    }
     const fullText = buildAssistantText(allMessages, boundary);
     const extracted = extractResultBlock(fullText);
     const path = writeResultSidecar(taskId, fullText, d.directory);
@@ -247,10 +336,8 @@ export function buildAssistantText(
     const msg = messages[i];
     if (msg.info.role !== "assistant") continue;
     for (const part of msg.parts) {
-      if (part.type === "text") {
-        textParts.push(
-          (part as { type: "text"; text: string }).text,
-        );
+      if (part.type === "text" && typeof part.text === "string") {
+        textParts.push(part.text);
       }
     }
   }
@@ -267,23 +354,71 @@ export async function materializeAndNotify(
 ): Promise<void> {
   const t = d.tasks.get(taskId);
   if (!t || t.status !== "completed") return;
+  const epoch = d.notificationState.epoch(taskId);
 
-  const ref = await materializeResult(d, taskId);
-  t.result = ref;
-  scheduleSidecarGC(d, taskId);
-  d.persistState();
+  // Materialization and parent notification are independent best-effort
+  // stages: a sidecar/persistence failure must not suppress the parent
+  // notification, and a notification failure must not reject the completion
+  // path (which would be misclassified as a fetch failure upstream).
+  try {
+    const ref = await materializeResult(d, taskId);
+    // The task may have been reopened while the disk/network work was in
+    // flight. Never attach stale output or notify the old run after reopen.
+    if (
+      d.tasks.get(taskId) !== t ||
+      t.status !== "completed" ||
+      d.notificationState.epoch(taskId) !== epoch
+    ) {
+      debugLog("materialize", taskId, "discarded stale materialization after task reopen");
+      return;
+    }
+    t.result = ref;
+    scheduleSidecarGC(d, taskId);
+    d.persistState();
+  } catch (err) {
+    debugLog(
+      "materialize",
+      taskId,
+      `materialization failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 
   let resultText: string | undefined;
-  if (ref.sidecarPath && !ref.fetchError) {
-    const sidecarText = readResultSidecar(ref.sidecarPath);
-    if (sidecarText !== null) {
-      resultText = extractResultBlock(sidecarText).result;
+  try {
+    if (t.result?.sidecarPath && !t.result.fetchError) {
+      const sidecarText = readResultSidecar(t.result.sidecarPath);
+      if (sidecarText !== null) {
+        resultText = extractResultBlock(sidecarText).result;
+      }
     }
+  } catch (err) {
+    debugLog(
+      "materialize",
+      taskId,
+      `sidecar read failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 
-  const remaining = getInflightCount(d, t.parentSessionId);
-  if (remaining === 0) {
-    d.addToOutbox(taskId);
+  if (
+    d.tasks.get(taskId) !== t ||
+    t.status !== "completed" ||
+    d.notificationState.epoch(taskId) !== epoch
+  ) {
+    debugLog("materialize", taskId, "skipped stale parent notification");
+    return;
   }
-  await notifyCompletion(d, t, remaining, resultText);
+
+  try {
+    const remaining = getInflightCount(d, t.parentSessionId);
+    if (remaining === 0) {
+      d.addToOutbox(taskId);
+    }
+    await notifyCompletion(d, t, remaining, resultText);
+  } catch (err) {
+    debugLog(
+      "materialize",
+      taskId,
+      `parent notification failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
 }

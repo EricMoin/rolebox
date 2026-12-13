@@ -52,18 +52,20 @@ describe("SessionMonitor", () => {
       expect(result).toBe("unknown");
     });
 
-    it("returns unknown for a transient null response", async () => {
-      const client = createMockClient(() => Promise.resolve(null));
+    it("returns unknown (not throw) when a thrown error has a null response field", async () => {
+      const err = Object.assign(new Error("boom"), { response: null });
+      const client = createMockClient(() => Promise.reject(err));
 
       const result = await monitor.verifyExistence(client, SESSION_ID);
       expect(result).toBe("unknown");
     });
 
-    it("returns unknown when session data is unavailable", async () => {
-      const client = createMockClient(() => Promise.resolve(null));
+    it("returns missing when a thrown error carries response.status 404", async () => {
+      const err = Object.assign(new Error("not found"), { response: { status: 404 } });
+      const client = createMockClient(() => Promise.reject(err));
 
       const result = await monitor.verifyExistence(client, SESSION_ID);
-      expect(result).toBe("unknown");
+      expect(result).toBe("missing");
     });
   });
 });

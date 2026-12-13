@@ -12,14 +12,11 @@
  * These tests drive the REAL DispatchManager → launch → startBackgroundTask path
  * with stub ISessionClient.create implementations.
  */
-import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { DispatchManager } from "../../src/dispatch/core/manager.ts";
+import { describe, it, expect } from "vitest";
 import { createMockClient, parentContext } from "./helpers.ts";
 import { SessionCreateRejectedError } from "../../src/platform/types.ts";
 import type { SessionInfo } from "../../src/session/types.ts";
+import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 
 // Zero backoff keeps the retry loop fast in tests.
 const retryConfig = {
@@ -39,25 +36,7 @@ function makeSession(id: string): SessionInfo {
   };
 }
 
-const managed: DispatchManager[] = [];
-const managerTempDirs: string[] = [];
-// DispatchManager defaults its store directory to process.cwd(), so a tracked
-// manager gets a fresh temp store directory instead — otherwise it writes
-// dispatch-<repoHash>.json and its .lock into the repository's own
-// .rolebox/state during a test run.
-function track(m: DispatchManager): DispatchManager {
-  const dir = mkdtempSync(join(tmpdir(), "session-create-retry-isolation-"));
-  managerTempDirs.push(dir);
-  m.setStoreDirectory(dir);
-  managed.push(m);
-  return m;
-}
-afterEach(async () => {
-  await Promise.all(managed.splice(0).map((m) => m.dispose()));
-  for (const dir of managerTempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
+const harness = useDispatchTestHarness({ prefix: "session-create-retry-isolation-" });
 
 describe("session.create bounded retry — transient (thrown) vs rejection (null)", () => {
   it("scenario 1 — throws N times then succeeds → task 'running' after exactly N+1 create calls", async () => {
@@ -69,7 +48,7 @@ describe("session.create bounded retry — transient (thrown) vs rejection (null
         return Promise.resolve(makeSession("s3"));
       },
     });
-    const manager = track(new DispatchManager(client, retryConfig));
+    const manager = harness.newManager(client, retryConfig);
 
     const task = await manager.launch(
       { subagent: "retry-agent", prompt: "x", run_in_background: true },
@@ -89,7 +68,7 @@ describe("session.create bounded retry — transient (thrown) vs rejection (null
         throw new Error("transport: upstream 503");
       },
     });
-    const manager = track(new DispatchManager(client, retryConfig));
+    const manager = harness.newManager(client, retryConfig);
 
     const task = await manager.launch(
       { subagent: "retry-agent", prompt: "x", run_in_background: true },
@@ -111,7 +90,7 @@ describe("session.create bounded retry — transient (thrown) vs rejection (null
         return Promise.resolve(null); // server-side rejection
       },
     });
-    const manager = track(new DispatchManager(client, retryConfig));
+    const manager = harness.newManager(client, retryConfig);
 
     const task = await manager.launch(
       { subagent: "retry-agent", prompt: "x", run_in_background: true },
@@ -138,7 +117,7 @@ describe("session.create bounded retry — transient (thrown) vs rejection (null
         );
       },
     });
-    const manager = track(new DispatchManager(client, retryConfig));
+    const manager = harness.newManager(client, retryConfig);
 
     const task = await manager.launch(
       { subagent: "retry-agent", prompt: "x", run_in_background: true },

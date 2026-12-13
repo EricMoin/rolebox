@@ -129,8 +129,16 @@ describe("FileSystemCheckpointStore", () => {
   });
 
   it("deleteCheckpoint is a no-op when file does not exist", async () => {
-    // Should not throw
-    await store.deleteCheckpoint("never-saved");
+    const other = makeCheckpoint({ task_id: "task-other", checkpoint_id: "cp-other" });
+    await store.saveCheckpoint("task-other", other);
+
+    await expect(store.deleteCheckpoint("never-saved")).resolves.toBeUndefined();
+
+    const neverPath = join(testDir, ".rolebox", "state", "checkpoints", "never-saved.json");
+    expect(existsSync(neverPath)).toBe(false);
+    expect(await store.getLatestCheckpoint("never-saved")).toBeNull();
+    // An unrelated task's checkpoint is untouched.
+    expect((await store.getLatestCheckpoint("task-other"))!.checkpoint_id).toBe("cp-other");
   });
 
   // ── cleanupExpired ───────────────────────────────────────────────
@@ -182,10 +190,13 @@ describe("FileSystemCheckpointStore", () => {
   });
 
   it("cleanupExpired is a no-op when the checkpoint directory does not exist", async () => {
-    // Use a new store with a non-existent directory
-    const emptyStore = new FileSystemCheckpointStore("/tmp/does-not-exist-checkpoint-test");
-    // Should not throw
-    await emptyStore.cleanupExpired(86_400_000);
+    const missingWorkspace = join(testDir, "missing-workspace");
+    const emptyStore = new FileSystemCheckpointStore(missingWorkspace);
+
+    await expect(emptyStore.cleanupExpired(86_400_000)).resolves.toBeUndefined();
+
+    // No checkpoint state is created as a side effect of the no-op cleanup.
+    expect(existsSync(join(missingWorkspace, ".rolebox"))).toBe(false);
   });
 
   it("cleanupExpired keeps all entries when none are expired", async () => {

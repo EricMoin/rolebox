@@ -1,7 +1,7 @@
 /**
  * task-tools.ts — Restored legacy `task_*` compatibility surface.
  *
- * The seven task_* tools were renamed to dispatch_* in commit 18e3f68 and
+ * The legacy task_* tools were renamed to dispatch_* in commit 18e3f68 and
  * later consolidated into the graph execution engine (Phase C). The external
  * test suite still expects the legacy names, so this module restores them as
  * THIN ADAPTERS over the surviving subsystems — it must NOT duplicate logic
@@ -14,8 +14,6 @@
  * restoration pattern.
  */
 
-import { writeFileSync, renameSync, mkdirSync } from "node:fs";
-import { resolve, dirname, relative } from "node:path";
 import { defineTool, type CanonicalToolContext } from "../../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import type { DispatchManager } from "../core/manager.ts";
@@ -26,14 +24,26 @@ import {
   resultSidecarPath,
 } from "../completion/result-extractor.ts";
 import { formatDuration, formatDurationBetween } from "./format-utils.ts";
-import { formatTimestamp } from "../../utils/text-format.ts";
+import { escapeMarkdownTableCell, formatTimestamp } from "../../utils/text-format.ts";
+import {
+  formatBudgetLimit,
+  formatBudgetPercent,
+  formatBudgetRemaining,
+} from "../budget/budget-tracker.ts";
 import { createSubLogger } from "../../logger.ts";
 import { logEvent } from "../../log/index.ts";
+import {
+  WorkspacePathError,
+  resolveWithinRoot,
+  writeFileWithinRoot,
+} from "../../utils/workspace-path.ts";
 
 const log = createSubLogger("task:tools");
 
 /** Dispatch task statuses considered terminal (no longer in-flight). */
 const TERMINAL_STATUSES = new Set(["completed", "error", "cancelled", "timeout"]);
+/** Terminal statuses that reopenForContinuation can actually reopen. */
+const REOPENABLE_STATUSES = new Set(["completed", "error", "timeout"]);
 
 /** Ordered dispatch task statuses used as chronology columns. */
 const STATUS_COLUMNS = [
@@ -56,27 +66,17 @@ function formatDate(date: Date): string {
   return formatTimestamp(date.getTime());
 }
 
-/** Resolve an output path inside the workspace, rejecting path traversal. */
-function resolveWithinWorkspace(
-  context: CanonicalToolContext,
-  exportPath: string,
-): { fullPath: string } | { error: string } {
-  const root = resolve(context.worktree || context.directory || ".");
-  const fullPath = resolve(root, exportPath);
-  const rel = relative(root, fullPath);
-  if (rel.startsWith("..")) {
-    return { error: `Path traversal detected — "${exportPath}" resolves outside the project root` };
+/** Parse an optional ISO date argument, returning a clear error for invalid input. */
+function parseOptionalDate(
+  value: string | undefined,
+  field: "from_date" | "to_date",
+): { ok: true; ms?: number } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true };
+  const ms = new Date(value).getTime();
+  if (Number.isNaN(ms)) {
+    return { ok: false, error: `Invalid ${field}: "${value}" is not a valid ISO 8601 date` };
   }
-  return { fullPath };
-}
-
-/** Atomically write text to a file, creating parent dirs as needed. */
-function writeFileAtomic(fullPath: string, content: string): void {
-  const dir = dirname(fullPath);
-  mkdirSync(dir, { recursive: true });
-  const tmpPath = fullPath + ".tmp";
-  writeFileSync(tmpPath, content, "utf-8");
-  renameSync(tmpPath, fullPath);
+  return { ok: true, ms };
 }
 
 // ── task_search ────────────────────────────────────────────────────────────
@@ -125,6 +125,11 @@ export function createTaskSearchTool(
         return "No dispatch tasks found.";
       }
 
+      const fromParsed = parseOptionalDate(input.from_date, "from_date");
+      if (!fromParsed.ok) return `Error: ${fromParsed.error}`;
+      const toParsed = parseOptionalDate(input.to_date, "to_date");
+      if (!toParsed.ok) return `Error: ${toParsed.error}`;
+
       const query = input.query.toLowerCase();
 
       let filtered = tasks.filter((t) => {
@@ -137,17 +142,13 @@ export function createTaskSearchTool(
       if (input.status) {
         filtered = filtered.filter((t) => t.status === input.status);
       }
-      if (input.from_date) {
-        const fromMs = new Date(input.from_date).getTime();
-        if (!isNaN(fromMs)) {
-          filtered = filtered.filter((t) => t.startedAt.getTime() >= fromMs);
-        }
+      if (fromParsed.ms !== undefined) {
+        const fromMs = fromParsed.ms;
+        filtered = filtered.filter((t) => t.startedAt.getTime() >= fromMs);
       }
-      if (input.to_date) {
-        const toMs = new Date(input.to_date).getTime();
-        if (!isNaN(toMs)) {
-          filtered = filtered.filter((t) => t.startedAt.getTime() <= toMs);
-        }
+      if (toParsed.ms !== undefined) {
+        const toMs = toParsed.ms;
+        filtered = filtered.filter((t) => t.startedAt.getTime() <= toMs);
       }
 
       filtered.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime());
@@ -163,66 +164,69 @@ export function createTaskSearchTool(
         "\n|---|---|---|---|---|---|" +
         (input.include_result ? "---|" : "");
 
-      const rows = await Promise.all(
-        limited.map(async (t) => {
-          const duration = formatDuration(t);
-          const desc = (t.description ?? t.prompt ?? "").slice(0, 60);
-          let row = `| ${t.id} | ${t.agent} | ${t.status} | ${formatDate(t.startedAt)} | ${duration} | ${desc} |`;
-          if (input.include_result) {
-            row += ` ${await getResultPreview(t, directory)} |`;
-          }
-          return row;
-        }),
-      );
+      const rows = limited.map((t) => {
+        const duration = formatDuration(t);
+        const desc = (t.description ?? t.prompt ?? "").slice(0, 60);
+        const cells = [
+          t.id,
+          t.agent,
+          t.status,
+          formatDate(t.startedAt),
+          duration,
+          desc,
+        ].map(escapeMarkdownTableCell);
+        if (input.include_result) {
+          cells.push(escapeMarkdownTableCell(getResultPreview(t, directory)));
+        }
+        return `| ${cells.join(" | ")} |`;
+      });
 
       return `## Task Search Results: "${input.query}"\n\nFound ${filtered.length} matching task(s)${filtered.length > limited.length ? ` (showing first ${limited.length})` : ""}.\n\n${header}\n${rows.join("\n")}`;
     },
   });
 }
 
-async function getResultPreview(task: DispatchTask, directory: string): Promise<string> {
-  try {
-    if (task.result?.sidecarPath) {
-      const text = readResultSidecar(task.result.sidecarPath);
+/** Max preview chars for task_search result column and graph node summaries. */
+function truncatePreview(text: string, maxChars: number): string {
+  const preview = text.slice(0, maxChars);
+  return preview.length === maxChars ? preview + "..." : preview;
+}
+
+/**
+ * Read a task result preview from the recorded sidecar path, falling back to
+ * the workspace-derived path when the recorded file is missing/empty or
+ * unreadable. Degrades to "(no result)" / "(error reading result)".
+ */
+function getResultPreview(task: DispatchTask, directory: string): string {
+  const candidates: string[] = [];
+  if (task.result?.sidecarPath) candidates.push(task.result.sidecarPath);
+  const derived = resultSidecarPath(task.id, directory);
+  if (!candidates.includes(derived)) candidates.push(derived);
+
+  let lastError: unknown;
+  for (const sidecarPath of candidates) {
+    try {
+      const text = readResultSidecar(sidecarPath);
       if (text) {
-        const preview = extractResultBlock(text).result.slice(0, 200);
-        return preview.length === 200 ? preview + "..." : preview;
+        return truncatePreview(extractResultBlock(text).result, 200);
       }
+    } catch (err) {
+      lastError = err;
     }
-    const sidecarPath = resultSidecarPath(task.id, directory);
-    const text = readResultSidecar(sidecarPath);
-    if (text) {
-      const preview = extractResultBlock(text).result.slice(0, 200);
-      return preview.length === 200 ? preview + "..." : preview;
-    }
-    return "(no result)";
-  } catch (err) {
-    logEvent("tools.result-preview-failed", { taskId: task.id, error: String(err) });
+  }
+  if (lastError !== undefined) {
+    logEvent("tools.result-preview-failed", { taskId: task.id, error: String(lastError) });
     return "(error reading result)";
   }
+  return "(no result)";
 }
 
 // ── task_budget ────────────────────────────────────────────────────────────
 
-function fmtLimit(v: number | undefined): string {
-  return v !== undefined ? String(v) : "unlimited";
-}
-
-function pct(value: number, limit: number | undefined): string {
-  if (limit === undefined || limit <= 0) return "—";
-  return `${((value / limit) * 100).toFixed(1)}%`;
-}
-
-function fmtRemaining(value: number, limit: number | undefined): string {
-  if (limit === undefined || limit <= 0) return "—";
-  const remaining = Math.max(0, limit - value);
-  return remaining === 0 ? "0 (exhausted)" : String(remaining);
-}
-
 export function createTaskBudgetTool(dispatchManager: DispatchManager) {
   return defineTool({
     description:
-      "Query budget usage — token/cost consumption, remaining quota, and trigger limits for the current request. Rolebox adds dispatch budget tracking on top of the host's native surface.",
+      "Query budget usage — token/cost consumption, remaining quota, and trigger limits (request- and session-level) for the current session. Rolebox adds dispatch budget tracking on top of the host's native surface.",
     args: {
       session_id: z
         .string()
@@ -253,20 +257,27 @@ export function createTaskBudgetTool(dispatchManager: DispatchManager) {
       lines.push("| Metric | Current | Limit | % Used | Remaining |");
       lines.push("|--------|---------|-------|--------|-----------|");
       lines.push(
-        `| Input Tokens | ${requestUsage.inputTokens} | ${fmtLimit(config.maxInputTokensPerRequest)} | ` +
-          `${pct(requestUsage.inputTokens, config.maxInputTokensPerRequest)} | ` +
-          `${fmtRemaining(requestUsage.inputTokens, config.maxInputTokensPerRequest)} |`,
+        `| Input Tokens | ${requestUsage.inputTokens} | ${formatBudgetLimit(config.maxInputTokensPerRequest)} | ` +
+          `${formatBudgetPercent(requestUsage.inputTokens, config.maxInputTokensPerRequest)} | ` +
+          `${formatBudgetRemaining(requestUsage.inputTokens, config.maxInputTokensPerRequest)} |`,
       );
       lines.push(
-        `| Output Tokens | ${requestUsage.outputTokens} | ${fmtLimit(config.maxOutputTokensPerRequest)} | ` +
-          `${pct(requestUsage.outputTokens, config.maxOutputTokensPerRequest)} | ` +
-          `${fmtRemaining(requestUsage.outputTokens, config.maxOutputTokensPerRequest)} |`,
+        `| Output Tokens | ${requestUsage.outputTokens} | ${formatBudgetLimit(config.maxOutputTokensPerRequest)} | ` +
+          `${formatBudgetPercent(requestUsage.outputTokens, config.maxOutputTokensPerRequest)} | ` +
+          `${formatBudgetRemaining(requestUsage.outputTokens, config.maxOutputTokensPerRequest)} |`,
       );
       lines.push(
-        `| Cost (USD) | ${requestUsage.cost.toFixed(6)} | ${fmtLimit(config.maxCostPerRequest)} | ` +
-          `${pct(requestUsage.cost, config.maxCostPerRequest)} | ` +
-          `${fmtRemaining(requestUsage.cost, config.maxCostPerRequest)} |`,
+        `| Cost (USD) | ${requestUsage.cost.toFixed(6)} | ${formatBudgetLimit(config.maxCostPerRequest)} | ` +
+          `${formatBudgetPercent(requestUsage.cost, config.maxCostPerRequest)} | ` +
+          `${formatBudgetRemaining(requestUsage.cost, config.maxCostPerRequest)} |`,
       );
+      lines.push("");
+      lines.push("### Per-session Limits");
+      lines.push("");
+      lines.push("| Metric | Limit |");
+      lines.push("|--------|-------|");
+      lines.push(`| Input Tokens | ${formatBudgetLimit(config.maxInputTokensPerSession)} |`);
+      lines.push(`| Cost (USD) | ${formatBudgetLimit(config.maxCostPerSession)} |`);
 
       return lines.join("\n");
     },
@@ -277,7 +288,6 @@ export function createTaskBudgetTool(dispatchManager: DispatchManager) {
 
 interface TaskNode {
   task: DispatchTask;
-  depth: number;
   children: TaskNode[];
 }
 
@@ -292,12 +302,14 @@ function buildChildren(
   visited.add(parentSessionId);
 
   const tasks = dispatchManager.getTasksByParent(parentSessionId);
-  if (tasks.length === 0 || currentDepth >= maxDepth) return [];
+  if (tasks.length === 0) return [];
 
   const nodes: TaskNode[] = [];
   for (const task of tasks) {
-    const grandchildren = buildChildren(dispatchManager, task.sessionId, currentDepth + 1, maxDepth, visited);
-    nodes.push({ task, depth: currentDepth, children: grandchildren });
+    const grandchildren = currentDepth < maxDepth
+      ? buildChildren(dispatchManager, task.sessionId, currentDepth + 1, maxDepth, visited)
+      : [];
+    nodes.push({ task, children: grandchildren });
   }
   return nodes;
 }
@@ -378,12 +390,12 @@ function renderNode(
 export function createTaskGraphTool(dispatchManager: DispatchManager) {
   return defineTool({
     description:
-      "Visualise the dispatch task dependency tree. Builds a parent-child tree from DispatchTask parentSessionId/sessionId relations. Shows an indented tree with status, agent, nesting depth, and optional result summaries. When no root is given, renders every top-level (parentless) task forest. Rolebox adds dependency-tree visualisation on top of the host's native task listing.",
+      "Visualise the dispatch task dependency tree. Builds a parent-child tree from DispatchTask parentSessionId/sessionId relations. Shows an indented tree with status, agent, and optional result summaries. When no root is given, renders each task dispatched by the calling session as a root. Rolebox adds dependency-tree visualisation on top of the host's native task listing.",
     args: {
       root_session: z
         .string()
         .optional()
-        .describe("Session ID to use as tree root — shows all tasks dispatched from this session. When omitted, shows all root tasks."),
+        .describe("Session ID to use as tree root — shows all tasks dispatched from this session. When omitted, uses each task dispatched by the calling session as a root."),
       depth: z
         .number()
         .int()
@@ -396,7 +408,7 @@ export function createTaskGraphTool(dispatchManager: DispatchManager) {
         .boolean()
         .optional()
         .default(true)
-        .describe("Include task status, depth, and agent in each node label (default true)"),
+        .describe("Include task status and agent in each node label (default true)"),
     },
     async execute(input, context: CanonicalToolContext) {
       const maxDepth = input.depth ?? 5;
@@ -408,17 +420,14 @@ export function createTaskGraphTool(dispatchManager: DispatchManager) {
       }
       const allowedRoots = new Set([context.sessionID, ...allTasks.map((t) => t.sessionId)]);
 
-      // When no root provided, derive forest roots: tasks whose parent session
-      // is not itself a known task session (i.e. top-level dispatches).
-      const sessionIds = new Set(allTasks.map((t) => t.sessionId));
+      // getTasksByParent already scopes allTasks to this caller's direct
+      // children, so each one is a root of its own subtree.
       const roots =
         input.root_session !== undefined
           ? (allowedRoots.has(input.root_session)
             ? [{ sessionId: input.root_session, label: input.root_session }]
             : [])
-          : allTasks
-              .filter((t) => !sessionIds.has(t.parentSessionId) || t.parentSessionId === context.sessionID)
-              .map((t) => ({ sessionId: t.sessionId, label: t.sessionId }));
+          : allTasks.map((t) => ({ sessionId: t.sessionId, label: t.sessionId }));
 
       if (roots.length === 0) {
         return input.root_session !== undefined
@@ -452,7 +461,7 @@ export function createTaskGraphTool(dispatchManager: DispatchManager) {
 export function createTaskRetryTool(dispatchManager: DispatchManager) {
   return defineTool({
     description:
-      "Retry a failed dispatch task — reopens the original session for continuation via DispatchManager.reopenForContinuation(). Only tasks in a terminal state (completed, error, cancelled, timeout) can be retried. The original session is reused so all prior context is preserved. Rolebox adds task retry on top of the host's native surface.",
+      "Retry a failed dispatch task — reopens the original session for continuation via DispatchManager.reopenForContinuation(). Only tasks in completed, error or timeout state can be retried (cancelled tasks cannot be reopened). The original session is reused so all prior context is preserved. Rolebox adds task retry on top of the host's native surface.",
     args: {
       task_id: z
         .string()
@@ -481,11 +490,16 @@ export function createTaskRetryTool(dispatchManager: DispatchManager) {
       if (!TERMINAL_STATUSES.has(task.status)) {
         return `Task \`${task_id}\` is still ${task.status}. Cancel it first before retrying.`;
       }
+      if (!REOPENABLE_STATUSES.has(task.status)) {
+        return `Task \`${task_id}\` cannot be retried from status '${task.status}'.`;
+      }
 
       const prompt = modify_prompt ? modify_prompt + "\n" + task.prompt : task.prompt;
 
+      const budgetTracker = dispatchManager.getBudgetTracker();
+      let rollbackBudgetReset: (() => void) | undefined;
       if (reset_budget) {
-        dispatchManager.getBudgetTracker().resetSessionUsage(task.sessionId, task.parentSessionId);
+        rollbackBudgetReset = budgetTracker.resetSessionUsage(task.sessionId, task.parentSessionId);
         log.debug(`task_retry id=${task_id}: budget reset for session ${task.sessionId.slice(0, 12)}`);
       }
 
@@ -509,8 +523,10 @@ export function createTaskRetryTool(dispatchManager: DispatchManager) {
           tag: "task-retry",
           taskId: task_id,
         });
-        return `Retried task \`${task_id}\` → new task \`${retriedTask.id}\` (status: ${retriedTask.status}, agent: ${retriedTask.agent}). Use task_output \`${retriedTask.id}\` to fetch its result when complete.`;
+        return `Retried task \`${task_id}\` (status: ${retriedTask.status}, agent: ${retriedTask.agent}). Use dispatch_output(\`${retriedTask.id}\`) to fetch its result when complete.`;
       } catch (err) {
+        // A failed retry must not permanently reduce the budget accounting.
+        rollbackBudgetReset?.();
         const message = err instanceof Error ? err.message : String(err);
         logEvent("tools.retry-failed", { taskId: task_id, error: message });
         return `Retry failed for task \`${task_id}\`: ${message}`;
@@ -526,19 +542,12 @@ type GroupByMode = "hour" | "day" | "agent";
 function bucketKey(task: { startedAt: Date; agent: string }, groupBy: GroupByMode): string {
   switch (groupBy) {
     case "hour": {
-      const d = task.startedAt;
-      return (
-        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-` +
-        `${String(d.getDate()).padStart(2, "0")}T${String(d.getHours()).padStart(2, "0")}:00`
-      );
+      // Bucket in UTC to stay consistent with task_search's UTC display.
+      const iso = task.startedAt.toISOString();
+      return `${iso.slice(0, 13)}:00Z`;
     }
-    case "day": {
-      const d = task.startedAt;
-      return (
-        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-` +
-        `${String(d.getDate()).padStart(2, "0")}`
-      );
-    }
+    case "day":
+      return task.startedAt.toISOString().slice(0, 10);
     case "agent":
       return task.agent;
   }
@@ -597,12 +606,15 @@ export function createTaskChronologyTool(manager: DispatchManager) {
         return "No tasks found.";
       }
 
-      const fromDate = input.from_date ? new Date(input.from_date) : undefined;
-      const toDate = input.to_date ? new Date(input.to_date) : undefined;
+      const fromParsed = parseOptionalDate(input.from_date, "from_date");
+      if (!fromParsed.ok) return `Error: ${fromParsed.error}`;
+      const toParsed = parseOptionalDate(input.to_date, "to_date");
+      if (!toParsed.ok) return `Error: ${toParsed.error}`;
 
       const filtered = allTasks.filter((task) => {
-        if (fromDate && task.startedAt < fromDate) return false;
-        if (toDate && task.startedAt > toDate) return false;
+        const startedAt = task.startedAt.getTime();
+        if (fromParsed.ms !== undefined && startedAt < fromParsed.ms) return false;
+        if (toParsed.ms !== undefined && startedAt > toParsed.ms) return false;
         return true;
       });
 
@@ -669,10 +681,35 @@ export function createTaskExportTool(
         return `Task not found: ${taskId}`;
       }
       const task = manager.getTask(taskId);
-      const result = await manager.getResult(taskId);
+
+      // Validate caller input and path confinement BEFORE any result fetch /
+      // materialization side effects, and reuse the shared symlink-safe root
+      // resolver + atomic writer.
+      const exportPath = input.export_path ?? input.output_path;
+      if (!exportPath) {
+        return "Error: export_path (or output_path) is required to write the export file.";
+      }
+      const root = context.worktree || context.directory || "";
+      let fullPath: string;
+      try {
+        fullPath = resolveWithinRoot(root, exportPath);
+      } catch (err) {
+        const message = err instanceof WorkspacePathError ? err.message : String(err);
+        return `Error: ${message}`;
+      }
+
+      let result: Awaited<ReturnType<DispatchManager["getResult"]>>;
+      try {
+        result = await manager.getResult(taskId);
+      } catch (err) {
+        return `Task result error for ${taskId}: ${err instanceof Error ? err.message : String(err)}`;
+      }
 
       if (result.kind === "not_found") {
         return `Task not found: ${taskId}`;
+      }
+      if (result.kind === "incomplete") {
+        return `Task result unavailable for ${taskId}: ${result.error ?? "task is still running"}`;
       }
       if (result.kind === "expired") {
         return `Task result expired: ${taskId}`;
@@ -681,17 +718,12 @@ export function createTaskExportTool(
         return `Task result fetch error: ${result.error}`;
       }
 
-      const exportPath = input.export_path ?? input.output_path;
-      if (!exportPath) {
-        return "Error: export_path (or output_path) is required to write the export file.";
-      }
-
       const meta: {
         id: string;
-        agent: string;
+        agent: string | undefined;
         description: string | undefined;
-        status: string;
-        startedAt: Date;
+        status: string | undefined;
+        startedAt: Date | undefined;
         completedAt: Date | undefined;
         prompt: string | undefined;
       } = task
@@ -706,10 +738,10 @@ export function createTaskExportTool(
           }
         : {
             id: taskId,
-            agent: "unknown",
+            agent: undefined,
             description: undefined,
-            status: "completed",
-            startedAt: new Date(0),
+            status: undefined,
+            startedAt: undefined,
             completedAt: undefined,
             prompt: undefined,
           };
@@ -721,10 +753,10 @@ export function createTaskExportTool(
         content = JSON.stringify(
           {
             task_id: meta.id,
-            agent: meta.agent,
+            agent: meta.agent ?? null,
             description: meta.description ?? null,
-            status: meta.status,
-            started_at: meta.startedAt.toISOString(),
+            status: meta.status ?? null,
+            started_at: meta.startedAt?.toISOString() ?? null,
             completed_at: meta.completedAt?.toISOString() ?? null,
             prompt: input.include_prompt ? (meta.prompt ?? null) : null,
             result: resultContent,
@@ -733,18 +765,19 @@ export function createTaskExportTool(
           2,
         );
       } else {
-        const duration = meta.completedAt
-          ? formatDurationBetween(meta.startedAt, meta.completedAt)
-          : "N/A";
+        const duration =
+          meta.startedAt && meta.completedAt
+            ? formatDurationBetween(meta.startedAt, meta.completedAt)
+            : "N/A";
 
         const lines: string[] = [];
         lines.push("# Task Export");
         lines.push("");
         lines.push(`- **Task ID:** ${meta.id}`);
-        lines.push(`- **Agent:** ${meta.agent}`);
+        lines.push(`- **Agent:** ${meta.agent ?? "unknown"}`);
         lines.push(`- **Description:** ${meta.description || "N/A"}`);
-        lines.push(`- **Status:** ${meta.status}`);
-        lines.push(`- **Started:** ${meta.startedAt.toISOString()}`);
+        lines.push(`- **Status:** ${meta.status ?? "unknown"}`);
+        lines.push(`- **Started:** ${meta.startedAt?.toISOString() ?? "N/A"}`);
         lines.push(`- **Completed:** ${meta.completedAt?.toISOString() || "N/A"}`);
         lines.push(`- **Duration:** ${duration}`);
         lines.push("");
@@ -762,13 +795,14 @@ export function createTaskExportTool(
         content = lines.join("\n");
       }
 
-      const resolved = resolveWithinWorkspace(context, exportPath);
-      if ("error" in resolved) {
-        return `Error: ${resolved.error}`;
+      try {
+        fullPath = writeFileWithinRoot(root, exportPath, content);
+      } catch (err) {
+        const message = err instanceof WorkspacePathError ? err.message : String(err);
+        return `Error writing export for task ${taskId}: ${message}`;
       }
-      writeFileAtomic(resolved.fullPath, content);
 
-      return `Exported task ${taskId} to ${resolved.fullPath} (${content.length} chars, ${input.format} format)`;
+      return `Exported task ${taskId} to ${fullPath} (${content.length} chars, ${input.format} format)`;
     },
   });
 }
@@ -779,7 +813,7 @@ export function createTaskExportTool(
  * Build the restored legacy `task_*` tool surface.
  *
  * Thin adapters over the surviving subsystems (dispatch manager, budget,
- * checkpoint, concurrency, graph status queries). Consumed via `taskToolsOverride`
+ * result extraction, and query formatting). Consumed via `taskToolsOverride`
  * in buildCanonicalTools (see src/platform/tool-assembly.ts and
  * src/core/services/tool-service.ts).
  */

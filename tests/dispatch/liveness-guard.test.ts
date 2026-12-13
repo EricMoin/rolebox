@@ -13,22 +13,25 @@
  *     preserved and the task transitions to `error`.
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { DispatchManager } from "../../src/dispatch/core/manager.ts";
+import { createDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient, parentContext } from "./helpers.ts";
+
+const harness = createDispatchTestHarness({ prefix: "dispatch-liveness-guard-" });
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await harness.disposeAll();
+});
 
 describe("completion-evaluator liveness guard", () => {
   const fastConfig = {
     staleTimeoutMs: 500,
-    taskTtlMs: 100,
+    taskTtlMs: 60_000,
   };
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
 
   /** Launch a background task and pin it to a controlled session in running state. */
   async function launchPinnedRunningTask(client: ReturnType<typeof createMockClient>, sessionId: string) {
-    const manager = new DispatchManager(client as never, fastConfig);
+    const manager = harness.newManager(client as never, fastConfig);
     const mgr = manager as any;
 
     const task = await manager.launch(

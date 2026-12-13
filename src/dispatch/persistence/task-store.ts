@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { uniqueTmpPath } from "../../function/fs-util.ts";
+import { renameWithReplacementSync, uniqueTmpPath } from "../../function/fs-util.ts";
 import { createSubLogger } from "../../logger.ts";
 import { shortHash } from "../../utils/state-paths.ts";
 import { acquireStateLock } from "../concurrency/state-lock.ts";
@@ -72,8 +72,10 @@ export class TaskStateStore {
 
   /**
    * Persist the current task map to disk asynchronously.
-   * Uses atomic write: write to .tmp, unlink existing, rename.
-   * Never throws — logs a warning on failure and degrades gracefully.
+   * Uses atomic write: write to a unique sibling .tmp then rename-replace.
+   * Never throws — logs a warning on failure and returns false so callers can
+   * retain dirty state and retry. Read-only degraded mode is a successful
+   * no-op (true) because another process owns the state file.
    *
    * Serialization lock ensures only one write is in-flight at a time;
    * concurrent callers queue up behind the previous save.
@@ -82,15 +84,16 @@ export class TaskStateStore {
     tasks: Map<string, DispatchTask>,
     outbox?: Set<string>,
     eventState?: Map<string, TaskEventState>,
-  ): Promise<void> {
-    if (this._readOnly) return;
+  ): Promise<boolean> {
+    if (this._readOnly) return true;
     const seq = ++this._writeSeq;
     // Chain onto the previous save to serialize writes
-    this._saveLock = this._saveLock.then(
+    const operation = this._saveLock.then(
       () => this._doSave(tasks, outbox, eventState, seq),
       () => this._doSave(tasks, outbox, eventState, seq),
     );
-    return this._saveLock;
+    this._saveLock = operation.then(() => {}, () => {});
+    return operation;
   }
 
   private async _doSave(
@@ -98,7 +101,7 @@ export class TaskStateStore {
     outbox: Set<string> | undefined,
     eventState: Map<string, TaskEventState> | undefined,
     seq: number,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let tmp: string | undefined;
     try {
       const json = this.serialize(tasks, outbox, eventState);
@@ -110,27 +113,29 @@ export class TaskStateStore {
       // Unique sibling temp so an in-flight async save can never collide with
       // a concurrent saveSync() or another writer using the same path.
       tmp = uniqueTmpPath(statePath);
-      await writeFile(tmp, json, "utf-8");
+      await writeFile(tmp, json, { encoding: "utf-8", flag: "wx" });
 
       // A newer synchronous save (process exit) already landed — discard this
       // older snapshot instead of overwriting it.
       if (seq < this._committedSeq) {
         try { unlinkSync(tmp); } catch {}
         tmp = undefined;
-        return;
+        return true;
       }
 
-      // Atomic replace: rename-over the destination. POSIX rename is atomic,
-      // so a concurrent reader never observes an ENOENT window and a crash
-      // never leaves the target missing.
-      renameSync(tmp, statePath);
+      // Atomic replace: rename-over the destination with the Windows EPERM/
+      // EEXIST fallback. POSIX rename is atomic, so a concurrent reader never
+      // observes an ENOENT window and a crash never leaves the target missing.
+      renameWithReplacementSync(tmp, statePath);
       tmp = undefined;
       this._committedSeq = Math.max(this._committedSeq, seq);
+      return true;
     } catch (err) {
       if (tmp) {
         try { unlinkSync(tmp); } catch {}
       }
       log.warn("Failed to persist dispatch state", err);
+      return false;
     }
   }
 
@@ -143,9 +148,17 @@ export class TaskStateStore {
    * - File has unexpected schema version — logged as warning
    *
    * On success, returns tasks map with ISO strings deserialized to Dates,
-   * plus the outbox string array (empty for v1-v3 or when absent).
+   * the outbox string array (empty for v1-v3 or when absent), event state,
+   * and `migrated` (true when the file was an older schema upgraded in memory).
+   * Loading is a pure read: callers that loaded a migrated file persist the
+   * current schema explicitly after recovery settles.
    */
-  load(): { tasks: Map<string, DispatchTask>; outbox: string[]; eventState: Map<string, TaskEventState> } | null {
+  load(): {
+    tasks: Map<string, DispatchTask>;
+    outbox: string[];
+    eventState: Map<string, TaskEventState>;
+    migrated: boolean;
+  } | null {
     let raw: string;
     try {
       raw = readFileSync(this.getStatePath(), "utf-8");
@@ -211,7 +224,7 @@ export class TaskStateStore {
           continuationOf: version === 1 ? undefined : st.continuationOf,
           messageCountAtStart: version === 1 ? 0 : st.messageCountAtStart,
           timeoutMs: version === 1 || version === 2 ? undefined : st.timeoutMs,
-          mode: version === 1 || version === 2 ? "background" : (st.mode as "background" | "sync" | undefined),
+          mode: version === 1 || version === 2 ? "background" : st.mode,
           depth: st.depth ?? 0,
           priority: st.priority ?? 0,
           result: (version === 4 || version === 5) && st.result
@@ -226,13 +239,9 @@ export class TaskStateStore {
         });
       }
 
-      // Re-save in the current schema after migration, preserving outbox and
-      // event state so a crash during recovery does not drop pending state.
-      if (version !== 5) {
-        void this.save(map, new Set(outbox), eventState);
-      }
-
-      return { tasks: map, outbox, eventState };
+      // Loading never writes: the caller persists the upgraded schema once
+      // recovery settles, avoiding fire-and-forget writes racing recovery.
+      return { tasks: map, outbox, eventState, migrated: version !== 5 };
     } catch (err) {
       log.warn("Corrupt dispatch state file content, starting fresh", err);
       return null;
@@ -261,8 +270,8 @@ export class TaskStateStore {
     tasks: Map<string, DispatchTask>,
     outbox?: Set<string>,
     eventState?: Map<string, TaskEventState>,
-  ): void {
-    if (this._readOnly) return;
+  ): boolean {
+    if (this._readOnly) return true;
     let tmp: string | undefined;
     const seq = ++this._writeSeq;
     try {
@@ -275,14 +284,16 @@ export class TaskStateStore {
       tmp = uniqueTmpPath(statePath);
       writeFileSync(tmp, json, { encoding: "utf-8", flag: "wx" });
       // Atomic replace: rename-over the destination (see _doSave note above).
-      renameSync(tmp, statePath);
+      renameWithReplacementSync(tmp, statePath);
       tmp = undefined;
       this._committedSeq = Math.max(this._committedSeq, seq);
+      return true;
     } catch (err) {
       if (tmp) {
         try { unlinkSync(tmp); } catch {}
       }
       log.warn("Failed to persist dispatch state (sync)", err);
+      return false;
     }
   }
 

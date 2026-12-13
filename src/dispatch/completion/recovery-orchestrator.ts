@@ -1,13 +1,22 @@
 import type { CompletionOrchestratorDeps } from "./completion-orchestrator.ts";
-import type { DispatchTask } from "../types.ts";
+import type { OrchestratorRuntime } from "./orchestrator-runtime.ts";
+import type { DispatchManagerConfig, DispatchTask } from "../types.ts";
+import { effectiveConfigForAgent } from "./orchestrator-config.ts";
 import { DISPATCH_RECOVERY_MARKER } from "../notification.ts";
 import { debugLog } from "../core/debug-log.ts";
+import { scheduleKeyedTimeout } from "../core/timer-utils.ts";
 import { metrics } from "../persistence/metrics.ts";
 import { buildReminder } from "../../prompt/reminder.ts";
-import { addToParentIndex, removeFromParentIndex } from "../core/lifecycle-shared.ts";
+import {
+  addToParentIndex,
+  removeFromParentIndex,
+  rebuildInflightTracking,
+  transitionTask,
+} from "../core/lifecycle-shared.ts";
 
 export async function recoverOrchestrator(
   deps: CompletionOrchestratorDeps,
+  runtime: OrchestratorRuntime,
   isRecovered: () => boolean,
   setRecovered: () => void,
   scheduleCleanupCb: (taskId: string) => void,
@@ -17,11 +26,11 @@ export async function recoverOrchestrator(
   if (isRecovered()) return;
   setRecovered();
 
-  if (!deps.store.tryLock()) {
+  if (!runtime.store.tryLock()) {
     debugLog("recover", "*", "Could not acquire state lock, operating in read-only recover mode");
   }
 
-  restoreState(deps);
+  const migrated = restoreState(deps, runtime);
 
   const runningTasks: DispatchTask[] = [];
   const toRemove: string[] = [];
@@ -38,9 +47,18 @@ export async function recoverOrchestrator(
       }
       case "running": {
         if (task.mode === "sync") {
-          task.status = "error";
-          task.error = "Sync task interrupted by restart";
-          task.completedAt = new Date();
+          const moved = transitionTask(
+            deps,
+            taskId,
+            ["running"],
+            "error",
+            { error: "Sync task interrupted by restart" },
+          );
+          if (!moved) {
+            task.status = "error";
+            task.error = "Sync task interrupted by restart";
+            task.completedAt = new Date();
+          }
           scheduleCleanupFromRecovery(deps, task, scheduleCleanupCb, cleanupTaskCb);
           debugLog("recover", taskId, "sync task interrupted by restart — marked error, NOT notified");
         } else {
@@ -74,6 +92,7 @@ export async function recoverOrchestrator(
     void notifyLostPendingTasks(deps, parentSessionId, lostTasks);
   }
 
+  const failedRunning: TaskLifecycleFailure[] = [];
   for (const task of runningTasks) {
     try {
       const result = await deps.client.get(task.sessionId);
@@ -89,31 +108,79 @@ export async function recoverOrchestrator(
           consecutiveFetchFailures: 0,
         });
       } else {
-        task.status = "error";
-        task.error = "Session lost after process restart — You can re-dispatch with dispatch(...)";
-        task.completedAt = new Date();
-        void deps.sendNotification(task, deps.getInflightCount(task.parentSessionId));
-        scheduleCleanupCb(task.id);
+        failedRunning.push({
+          task,
+          error: "Session lost after process restart — You can re-dispatch with dispatch(...)",
+        });
         debugLog("recover", task.id, "session gone after restart");
       }
     } catch {
-      task.status = "error";
-      task.error = "Session verification failed after restart — You can re-dispatch with dispatch(...)";
-      task.completedAt = new Date();
-      void deps.sendNotification(task, deps.getInflightCount(task.parentSessionId));
-      scheduleCleanupCb(task.id);
+      failedRunning.push({
+        task,
+        error: "Session verification failed after restart — You can re-dispatch with dispatch(...)",
+      });
     }
   }
 
-  if (toRemove.length > 0 || runningTasks.length > 0) {
+  // Mark failed recovered tasks terminal before rebuilding inflight indexes so
+  // their terminal notifications see the authoritative remaining count of the
+  // alive siblings (not the empty pre-rebuild map).
+  for (const failure of failedRunning) {
+    const moved = transitionTask(
+      deps,
+      failure.task.id,
+      ["running"],
+      "error",
+      { error: failure.error },
+    );
+    if (!moved) {
+      failure.task.status = "error";
+      failure.task.error = failure.error;
+      failure.task.completedAt = new Date();
+    }
+  }
+  rebuildInflightTracking(deps);
+
+  for (const failure of failedRunning) {
+    const task = failure.task;
+    const remaining = deps.getInflightCount(task.parentSessionId);
+    if (remaining === 0) {
+      deps.notifyOutbox.add(task.id);
+    }
+    void deps.sendNotification(task, remaining).catch((err) => {
+      debugLog(
+        "recover",
+        task.id,
+        `terminal notification failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    scheduleCleanupFromRecovery(deps, task, scheduleCleanupCb, cleanupTaskCb);
+  }
+
+  if (migrated || toRemove.length > 0 || runningTasks.length > 0) {
     persistStateCb();
   }
 }
 
-function restoreState(deps: CompletionOrchestratorDeps): void {
-  const loaded = deps.store.load();
-  if (!loaded) return;
-  const { tasks: loadedTasks, outbox, eventState: loadedEventState } = loaded;
+interface TaskLifecycleFailure {
+  task: DispatchTask;
+  error: string;
+}
+
+function configForTask(
+  deps: CompletionOrchestratorDeps,
+  task: DispatchTask,
+): DispatchManagerConfig {
+  return effectiveConfigForAgent(deps, task.agent);
+}
+
+function restoreState(
+  deps: CompletionOrchestratorDeps,
+  runtime: OrchestratorRuntime,
+): boolean {
+  const loaded = runtime.store.load();
+  if (!loaded) return false;
+  const { tasks: loadedTasks, outbox, eventState: loadedEventState, migrated } = loaded;
   for (const [taskId, task] of loadedTasks) {
     deps.tasks.set(taskId, task);
     addToParentIndex(deps.parentTasksIndex, task.parentSessionId, taskId);
@@ -124,6 +191,7 @@ function restoreState(deps: CompletionOrchestratorDeps): void {
   for (const [taskId, es] of loadedEventState) {
     deps.eventState.set(taskId, es);
   }
+  return migrated;
 }
 
 async function notifyLostPendingTasks(
@@ -167,17 +235,13 @@ function scheduleCleanupFromRecovery(
     return;
   }
   const elapsed = Date.now() - new Date(task.completedAt).getTime();
-  const remaining = Math.max(deps.config.taskTtlMs - elapsed, 0);
+  const ttlMs = configForTask(deps, task).taskTtlMs ?? deps.config.taskTtlMs;
+  const remaining = Math.max(ttlMs - elapsed, 0);
   if (remaining === 0) {
     cleanupTaskCb(task.id);
     return;
   }
-  const existing = deps.cleanupTimers.get(task.id);
-  if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
-    deps.cleanupTimers.delete(task.id);
+  scheduleKeyedTimeout(deps.cleanupTimers, task.id, remaining, () => {
     cleanupTaskCb(task.id);
-  }, remaining);
-  (timer as unknown as { unref?: () => void }).unref?.();
-  deps.cleanupTimers.set(task.id, timer);
+  });
 }

@@ -1,13 +1,40 @@
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { uniqueTmpPath } from "../../function/fs-util.ts";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import {
+  renameWithReplacement,
+  renameWithReplacementSync,
+  uniqueTmpPath,
+} from "../../function/fs-util.ts";
 import type { ProgressEvent, ProgressStore } from "../types.progress.ts";
+import {
+  ManagedInterval,
+  cancelKeyedTimeout,
+  clearKeyedTimeouts,
+  scheduleKeyedTimeout,
+} from "../core/timer-utils.ts";
+import { debugLog } from "../core/debug-log.ts";
 import {
   DEFAULT_PROGRESS_TTL_MS,
   MAX_PROGRESS_EVENTS_PER_TASK,
   GLOBAL_SWEEP_INTERVAL_MS,
 } from "../config.ts";
+
+/**
+ * Encode a public task ID into a single safe filename component.
+ *
+ * Plain identifiers (`A-Z a-z 0-9 _ -`) keep the historical filename layout;
+ * anything else (path separators, dots, control characters, unicode) is
+ * percent-encoded so a caller-supplied task ID can never escape the progress
+ * directory.
+ */
+function encodeTaskIdForFile(taskId: string): string {
+  if (/^[A-Za-z0-9_-]+$/.test(taskId)) return taskId;
+  return encodeURIComponent(taskId).replace(
+    /[.!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
 
 /**
  * In-memory progress event store with optional disk spill for crash recovery.
@@ -31,7 +58,7 @@ export class InMemoryProgressStore implements ProgressStore {
   private readonly DEBOUNCE_MS = 5_000;
 
   /** Optional periodic sweeper timer. */
-  private _sweeperTimer: ReturnType<typeof setInterval> | undefined;
+  private sweeper: ManagedInterval | undefined;
 
   constructor(directory: string) {
     this.directory = directory;
@@ -113,41 +140,48 @@ export class InMemoryProgressStore implements ProgressStore {
    * Uses the global sweep interval from config.
    */
   startSweeper(): void {
-    if (this._sweeperTimer) return;
-    this._sweeperTimer = setInterval(() => {
-      this.cleanupExpired(DEFAULT_PROGRESS_TTL_MS);
-    }, GLOBAL_SWEEP_INTERVAL_MS);
-    if (this._sweeperTimer && typeof this._sweeperTimer === "object" && "unref" in this._sweeperTimer) {
-      (this._sweeperTimer as any).unref();
-    }
+    if (this.sweeper) return;
+    const sweeper = new ManagedInterval({
+      intervalMs: GLOBAL_SWEEP_INTERVAL_MS,
+      onTick: () => {
+        this.cleanupExpired(DEFAULT_PROGRESS_TTL_MS);
+      },
+      onError: (err) => {
+        debugLog("progress", "*", `sweeper failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    });
+    sweeper.start();
+    this.sweeper = sweeper;
   }
 
   /** Stop the periodic sweeper. */
   stopSweeper(): void {
-    if (this._sweeperTimer) {
-      clearInterval(this._sweeperTimer);
-      this._sweeperTimer = undefined;
+    if (this.sweeper) {
+      this.sweeper.stop();
+      this.sweeper = undefined;
     }
   }
 
   /** True while the periodic cleanup sweeper timer is armed. */
   isSweeping(): boolean {
-    return this._sweeperTimer !== undefined;
+    return this.sweeper?.isActive() ?? false;
   }
 
   // ── Test accessors ───────────────────────────────────────────────
 
   /**
-   * Teardown: flush every pending debounced write through flushSync(), then
-   * cancel any remaining debounce handle. After this returns no debounced
-   * write can fire — the store is inert until a new event is added.
+   * Teardown: stop the periodic sweeper, flush every pending debounced write
+   * through flushSync(), cancel remaining debounce handles, and clear
+   * in-memory bookkeeping. After this returns no debounced or sweeper write
+   * can fire — the store is inert until a new event is added.
    */
   dispose(): void {
+    this.stopSweeper();
     this.flushSync();
-    for (const timer of this.debounceTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.debounceTimers.clear();
+    clearKeyedTimeouts(this.debounceTimers);
+    this.store.clear();
+    this.generations.clear();
+    this.inFlightWrites.clear();
   }
 
   /** Exposed for testing: force-flush all pending debounced writes synchronously. */
@@ -171,7 +205,7 @@ export class InMemoryProgressStore implements ProgressStore {
   // ── Private helpers ──────────────────────────────────────────────
 
   private getProgressPath(taskId: string): string {
-    return join(this.directory, ".rolebox", "state", "progress", `${taskId}.json`);
+    return join(this.directory, ".rolebox", "state", "progress", `${encodeTaskIdForFile(taskId)}.json`);
   }
 
   private bumpGeneration(taskId: string): number {
@@ -202,23 +236,15 @@ export class InMemoryProgressStore implements ProgressStore {
   }
 
   private schedulePersist(taskId: string): void {
-    this.cancelPersist(taskId);
-    const timer = setTimeout(() => {
-      this.debounceTimers.delete(taskId);
+    scheduleKeyedTimeout(this.debounceTimers, taskId, this.DEBOUNCE_MS, () => {
       this.persistTask(taskId).catch(() => {
         // Non-critical — disk spill is best-effort
       });
-    }, this.DEBOUNCE_MS);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    this.debounceTimers.set(taskId, timer);
+    });
   }
 
   private cancelPersist(taskId: string): void {
-    const timer = this.debounceTimers.get(taskId);
-    if (timer) {
-      clearTimeout(timer);
-      this.debounceTimers.delete(taskId);
-    }
+    cancelKeyedTimeout(this.debounceTimers, taskId);
   }
 
   private async persistTask(taskId: string): Promise<void> {
@@ -233,22 +259,23 @@ export class InMemoryProgressStore implements ProgressStore {
 
   private async writeAtomically(taskId: string, events: ProgressEvent[]): Promise<void> {
     const path = this.getProgressPath(taskId);
-    const dir = join(path, "..");
-    mkdirSync(dir, { recursive: true });
-
+    const dir = dirname(path);
+    // Capture generation and mark the write in-flight synchronously, before
+    // the first await, so a concurrent clear/update always invalidates it.
     this.beginAsyncWrite(taskId);
     const generation = this.generations.get(taskId) ?? 0;
     const json = JSON.stringify(events);
     const tmp = uniqueTmpPath(path);
     try {
-      await writeFile(tmp, json, "utf-8");
+      await mkdir(dir, { recursive: true });
+      await writeFile(tmp, json, { encoding: "utf-8", flag: "wx" });
       if (generation !== (this.generations.get(taskId) ?? 0)) {
-        try { unlinkSync(tmp); } catch {}
+        await unlink(tmp).catch(() => {});
         return;
       }
-      renameSync(tmp, path);
+      await renameWithReplacement(tmp, path);
     } catch (err) {
-      try { unlinkSync(tmp); } catch {}
+      await unlink(tmp).catch(() => {});
       throw err;
     } finally {
       this.endAsyncWrite(taskId);
@@ -257,14 +284,14 @@ export class InMemoryProgressStore implements ProgressStore {
 
   private writeAtomicallySync(taskId: string, events: ProgressEvent[]): void {
     const path = this.getProgressPath(taskId);
-    const dir = join(path, "..");
+    const dir = dirname(path);
     mkdirSync(dir, { recursive: true });
 
     const json = JSON.stringify(events);
     const tmp = uniqueTmpPath(path);
     try {
       writeFileSync(tmp, json, { encoding: "utf-8", flag: "wx" });
-      renameSync(tmp, path);
+      renameWithReplacementSync(tmp, path);
     } catch (err) {
       try { unlinkSync(tmp); } catch {}
       throw err;

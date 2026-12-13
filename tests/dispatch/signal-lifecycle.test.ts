@@ -1,27 +1,13 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { describe, expect, it } from "vitest";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import { sessionSignalLedger } from "../../src/signal/session-signal-ledger.ts";
+import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient, parentContext } from "./helpers.ts";
 
-const dirs: string[] = [];
-const managers: DispatchManager[] = [];
-afterEach(async () => {
-  for (const manager of managers.splice(0)) {
-    try { await manager.dispose(); } catch {}
-  }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+const harness = useDispatchTestHarness({ prefix: "dispatch-signal-lifecycle-" });
 
 function makeManager(): DispatchManager {
-  const dir = mkdtempSync(join(tmpdir(), "dispatch-signal-lifecycle-"));
-  dirs.push(dir);
-  const manager = new DispatchManager(createMockClient(), { taskTtlMs: 60_000 } as never);
-  manager.setStoreDirectory(dir);
-  managers.push(manager);
-  return manager;
+  return harness.newManager(createMockClient(), { taskTtlMs: 60_000 } as never);
 }
 
 describe("signal ledger lifecycle cleanup", () => {

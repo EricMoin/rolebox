@@ -45,26 +45,6 @@ describe("detectCompletion", () => {
     expect(result).toEqual({ type: "completed" });
   });
 
-  it("returns completed with skipStabilityGating", () => {
-    const result = detectCompletion(
-      [msg({ finish: "end_turn" })],
-      idle(),
-      eventState(),
-      true,
-    );
-    expect(result).toEqual({ type: "completed" });
-  });
-
-  it("returns completed with skipStabilityGating", () => {
-    const result = detectCompletion(
-      [msg({ finish: "end_turn" })],
-      idle(),
-      eventState(),
-      true,
-    );
-    expect(result).toEqual({ type: "completed" });
-  });
-
   // ── Session Status Gates ──────────────────────────────────────────
 
   it("treats absent session status as idle-equivalent: completed with output + skipStabilityGating (regression: task hung, parent never notified)", () => {
@@ -411,25 +391,6 @@ describe("detectCompletion", () => {
     expect(result).toEqual({ type: "stabilizing" });
   });
 
-  it("returns stabilizing when skipStabilityGating is not passed", () => {
-    const result = detectCompletion(
-      [msg({ finish: "end_turn" })],
-      idle(),
-      eventState(),
-    );
-    expect(result).toEqual({ type: "stabilizing" });
-  });
-
-  it("returns completed when skipStabilityGating is explicitly true", () => {
-    const result = detectCompletion(
-      [msg({ finish: "end_turn" })],
-      idle(),
-      eventState(),
-      true,
-    );
-    expect(result).toEqual({ type: "completed" });
-  });
-
   // ── Multi-message Scenarios ────────────────────────────────────────
 
   it("uses the last assistant message when multiple exist with skipStabilityGating", () => {
@@ -521,6 +482,33 @@ describe("extractAssistantError", () => {
 
   it("converts booleans to strings", () => {
     expect(extractAssistantError(true)).toBe("true");
+  });
+
+  it("extracts opencode-style { name, data: { message } } payloads via the shared normalizer", () => {
+    expect(
+      extractAssistantError({
+        name: "ProviderError",
+        data: { message: "context length exceeded" },
+      }),
+    ).toBe("ProviderError: context length exceeded");
+  });
+
+  it("falls back to a non-empty message for an Error with an empty message", () => {
+    const named = new Error("");
+    named.name = "AbortError";
+    expect(extractAssistantError(named)).toBe("AbortError");
+    expect(extractAssistantError(new Error("")).length).toBeGreaterThan(0);
+  });
+
+  it("does not throw on circular objects", () => {
+    const circular: Record<string, unknown> = { code: 500 };
+    circular.self = circular;
+    let message = "";
+    expect(() => {
+      message = extractAssistantError(circular);
+    }).not.toThrow();
+    expect(typeof message).toBe("string");
+    expect(message.length).toBeGreaterThan(0);
   });
 });
 

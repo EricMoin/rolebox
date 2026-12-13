@@ -44,7 +44,7 @@ export interface SerializedDispatchTask {
   continuationOf?: string;
   messageCountAtStart?: number;
   timeoutMs?: number;
-  mode?: string;
+  mode?: "background" | "sync";
   depth?: number;
   priority?: number;
   result?: SerializedMaterializedResultRef;

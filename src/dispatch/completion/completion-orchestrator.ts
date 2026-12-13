@@ -2,18 +2,29 @@ import type { ISessionClient } from "../../platform/ports/session-client.ts";
 import type {
   DispatchTask,
   DispatchTaskStatus,
-  DispatchManagerConfig,
   TaskEventState,
 } from "../types.ts";
-import { OUTBOX_SWEEP_INTERVAL_MS } from "../config.ts";
+import {
+  DEFAULT_CHECKPOINT_TTL_MS,
+  OUTBOX_SWEEP_INTERVAL_MS,
+} from "../config.ts";
 import { TaskWatchdogManager } from "../core/watchdog.ts";
 import { SessionMonitor } from "./session-monitor.ts";
 import { MetricsPersister } from "../persistence/metrics-persister.ts";
 import { BudgetTracker } from "../budget/budget-tracker.ts";
-import { TaskStateStore } from "../persistence/task-store.ts";
+import type { TaskStateStore } from "../persistence/task-store.ts";
 import type { NotificationState } from "../notification.ts";
-import { extractResultBlock, readResultSidecar, cleanupOrphanSidecars } from "./result-extractor.ts";
+import {
+  ORPHAN_SIDECAR_RETENTION_MS,
+  extractResultBlock,
+  readResultSidecar,
+  cleanupOrphanSidecarsAsync,
+} from "./result-extractor.ts";
 import { debugLog } from "../core/debug-log.ts";
+import {
+  ManagedInterval,
+  clearKeyedTimeouts,
+} from "../core/timer-utils.ts";
 import { startBudgetSampler } from "../budget/budget-sampler.ts";
 import { transitionTask, pruneCompletedSyncSessions } from "../core/lifecycle-shared.ts";
 import {
@@ -22,83 +33,79 @@ import {
   persistState as persistStateFn,
   addToOutbox as addToOutboxFn,
   flushPersist as flushPersistFn,
-  flushPersistSync as flushPersistSyncFn,
+  flushStateSync as flushStateSyncFn,
 } from "../persistence/persist-helpers.ts";
 import { recoverOrchestrator } from "./recovery-orchestrator.ts";
 import type { CheckpointStore } from "../types.checkpoint.ts";
 import type { ProgressStore } from "../types.progress.ts";
 import type { ParentTasksIndex } from "../core/lifecycle-shared.ts";
+import {
+  OrchestratorRuntime,
+  type OrchestratorResources,
+} from "./orchestrator-runtime.ts";
+import {
+  hasConfiguredBudgetLimits,
+  type OrchestratorConfigDeps,
+  type OrchestratorRoleConfigDeps,
+} from "./orchestrator-config.ts";
 
+export interface CompletionOrchestratorDeps extends OrchestratorConfigDeps {
+  /** Live role-scoped config/budget lookups (always wired by DispatchManager). */
+  roleConfig: OrchestratorRoleConfigDeps;
 
-export interface CompletionOrchestratorDeps {
+  // ── Shared state maps owned by DispatchManager ──────────────────
+  /** Live task records shared with lifecycle/cancellation. */
   tasks: Map<string, DispatchTask>;
+  /** Per-task evaluation bookkeeping (observations/fetch failures). */
   eventState: Map<string, TaskEventState>;
+  /** Task session → task id routing index. */
+  sessionToTask: Map<string, string>;
+  /** Task IDs whose terminal notification awaits outbox delivery. */
+  notifyOutbox: Set<string>;
+  /** Per-task cleanup (TTL) timers. */
+  cleanupTimers: Map<string, ReturnType<typeof setTimeout>>;
+  /** Per-task sidecar result GC timers. */
+  sidecarGCTimers: Map<string, ReturnType<typeof setTimeout>>;
+  /** Cleaned-up task ids → cleanup timestamp (bounded history). */
+  cleanedUpTasks: Map<string, number>;
+  /** Parent-session ownership for cleaned-up tasks (session isolation). */
+  cleanedUpTaskOwners: Map<string, string>;
+  /** Per-task deferred idle-debounce timers. */
+  deferredIdleTimers: Map<string, ReturnType<typeof setTimeout>>;
+  /** Task IDs currently inside a parent-notification call. */
+  pendingNotifications: Set<string>;
+  /** Retained completed-sync continuations and their eviction bookkeeping. */
+  completedSyncSessions: Map<string, string>;
+  completedSyncSessionsSetAt: Map<string, number>;
+  completedSyncOwners: Map<string, string>;
+  /** Parent → task IDs index shared with lifecycle for O(1) queries. */
+  parentTasksIndex: ParentTasksIndex;
+  /** Inflight running task count per parentSessionId (shared with lifecycle). */
+  inflightByParent: Map<string, number>;
+  /** Oldest running-task startedAt per parentSessionId (shared with lifecycle). */
+  oldestStartedAtByParent: Map<string, number>;
+
+  // ── Collaborators ──────────────────────────────────────────────
   client: ISessionClient;
   watchdog: TaskWatchdogManager;
-  config: DispatchManagerConfig;
-  sessionToTask: Map<string, string>;
-  notifyOutbox: Set<string>;
-  cleanupTimers: Map<string, ReturnType<typeof setTimeout>>;
-  sidecarGCTimers: Map<string, ReturnType<typeof setTimeout>>;
-  cleanedUpTasks: Map<string, number>;
-  deferredIdleTimers: Map<string, ReturnType<typeof setTimeout>>;
-  pendingNotifications: Set<string>;
   sessionMonitor: SessionMonitor;
   budgetTracker: BudgetTracker;
   notificationState: NotificationState;
-  store: TaskStateStore;
-  metricsPersister: MetricsPersister;
-  directory: string;
-  checkpointStore: CheckpointStore;
   progressStore: ProgressStore;
-  clearEmittedThresholds: (taskId: string) => void;
 
-  /** Internal mutable state shared with persist-helpers. */
-  _dirtyInternal?: boolean;
-  _persistTimerInternal?: ReturnType<typeof setTimeout> | undefined;
-  /** Timer handle set by budget sampler — cleared in flushPersistSync. */
-  _budgetSamplerTimer?: ReturnType<typeof setInterval> | undefined;
-  /** Timer handle set by sweeper — cleared in flushPersistSync. */
-  _sweeperTimerInternal?: ReturnType<typeof setInterval> | undefined;
-  /** Transition function injected by the orchestrator for recovery use. */
-  _transition?: (
-    taskId: string,
-    from: DispatchTaskStatus[],
-    to: DispatchTaskStatus,
-    fields?: Partial<Pick<DispatchTask, "error" | "completedAt">>,
-  ) => boolean;
-
+  // ── Callbacks ──────────────────────────────────────────────────
   /** Callback to get inflight count for the sweeper. */
   getInflightCount: (parentSessionId: string) => number;
   /** Callback for sending completion notifications (routes through DispatchManager.notifyCompletion). */
   sendNotification: (task: DispatchTask, remainingTasks: number, resultText?: string) => Promise<boolean>;
   /** Callback to cancel a task from the budget sampler. */
   cancelTask: (taskId: string) => Promise<boolean>;
-  /** Parent→taskIds index for O(1) getTasksByParent lookups. */
-  parentTasksIndex: ParentTasksIndex;
-  /** Inflight running task count per parentSessionId — shared with TaskLifecycleDeps for O(1) getInflightCount. */
-  inflightByParent: Map<string, number>;
-  /** Oldest startedAt timestamp per parentSessionId — shared with TaskLifecycleDeps for O(1) getOldestInflightChildStartedAt. */
-  oldestStartedAtByParent: Map<string, number>;
-  /** Completed sync-session continuation map + timestamps (pruned on the sweeper tick). */
-  completedSyncSessions: Map<string, string>;
-  completedSyncSessionsSetAt: Map<string, number>;
-  completedSyncOwners: Map<string, string>;
-  /** Parent-session ownership for cleaned-up tasks (bounded with cleanedUpTasks). */
-  cleanedUpTaskOwners: Map<string, string>;
 }
 
 /**
- * Owns all completion-orchestration responsibilities that were formerly
- * private methods of DispatchManager: persistence, sweeper, budget sampler,
- * recovery, and the shared-state cleanup / transition primitives.
- *
- * All Map/Set references are shared with the owning DispatchManager and
- * TaskLifecycleManager — mutations are visible across all three.
- */
-/**
- * Bridge interface for private methods/fields accessed by DispatchManager via `(this.orchestrator as any)`.
- * Provides type-safe access without exposing the full internal API.
+ * Internal bridge surface exposed by CompletionOrchestrator for the
+ * DispatchManager facade and focused tests. Mutable persistence state lives in
+ * OrchestratorRuntime; retargetable resources are updated through the setters.
  */
 export interface OrchestratorBridge {
   readonly _dirty: boolean;
@@ -112,44 +119,57 @@ export interface OrchestratorBridge {
   ): boolean;
   setStore(store: TaskStateStore): void;
   setMetricsPersister(persister: MetricsPersister): void;
+  setCheckpointStore(store: CheckpointStore): void;
   setDirectory(directory: string): void;
 }
 
+/**
+ * Owns all completion-orchestration responsibilities that were formerly
+ * private methods of DispatchManager: persistence, sweeper, budget sampler,
+ * recovery, and the shared-state cleanup / transition primitives.
+ *
+ * Stable shared Map/Set references live on `CompletionOrchestratorDeps`;
+ * mutable resources and persistence/timer state live in the private
+ * `OrchestratorRuntime`.
+ */
 export class CompletionOrchestrator implements OrchestratorBridge {
   private d: CompletionOrchestratorDeps;
+  private runtime: OrchestratorRuntime;
   private _recovered = false;
+  private sweeper: ManagedInterval | undefined;
+  private budgetSampler: ManagedInterval | undefined;
 
-  get _dirty(): boolean { return !!this.d._dirtyInternal; }
+  get _dirty(): boolean { return this.runtime.dirty; }
 
-  get _persistTimer(): ReturnType<typeof setTimeout> | undefined { return this.d._persistTimerInternal; }
-  get sweeperTimer(): ReturnType<typeof setInterval> | undefined { return this.d._sweeperTimerInternal; }
+  get _persistTimer(): ReturnType<typeof setTimeout> | undefined {
+    return this.runtime.persistTimer;
+  }
 
-  constructor(deps: CompletionOrchestratorDeps) {
+  get sweeperTimer(): ReturnType<typeof setInterval> | undefined {
+    return this.sweeper?.timerHandle;
+  }
+
+  /** Current checkpoint store (retargeted together with the manager). */
+  get checkpointStore(): CheckpointStore {
+    return this.runtime.checkpointStore;
+  }
+
+  /** Current workspace state directory used by the sweeper/sidecar GC. */
+  get directory(): string {
+    return this.runtime.directory;
+  }
+
+  constructor(deps: CompletionOrchestratorDeps, resources: OrchestratorResources) {
     this.d = deps;
-    // Initialize internal mutable state on deps so extracted modules can access them
-    this.d._dirtyInternal = false;
-    this.d._persistTimerInternal = undefined;
-    this.d._budgetSamplerTimer = undefined;
-    this.d._sweeperTimerInternal = undefined;
-    // Bind transition for recovery orchestrator
-    this.d._transition = this.transition.bind(this);
+    this.runtime = new OrchestratorRuntime(resources);
   }
 
   // ── Dispose ───────────────────────────────────────────────────
 
   dispose(): void {
-    if (this.d._sweeperTimerInternal) {
-      clearInterval(this.d._sweeperTimerInternal);
-      this.d._sweeperTimerInternal = undefined;
-    }
-    if (this.d._budgetSamplerTimer) {
-      clearInterval(this.d._budgetSamplerTimer);
-      this.d._budgetSamplerTimer = undefined;
-    }
-    if (this.d._persistTimerInternal) {
-      clearTimeout(this.d._persistTimerInternal);
-      this.d._persistTimerInternal = undefined;
-    }
+    this.stopSweeper();
+    this.stopBudgetSampler();
+    this.runtime.cancelPersistTimer();
   }
 
   /**
@@ -162,104 +182,159 @@ export class CompletionOrchestrator implements OrchestratorBridge {
    */
   isRunning(): boolean {
     return (
-      this.d._sweeperTimerInternal !== undefined &&
+      this.isSweeperArmed() &&
       (!this.hasBudgetLimits() || this.isBudgetSamplerArmed())
     );
   }
 
-  /** True while the budget sampler timer is armed. */
-  isBudgetSamplerArmed(): boolean {
-    return this.d._budgetSamplerTimer !== undefined;
+  private isSweeperArmed(): boolean {
+    return this.sweeper?.isActive() ?? false;
   }
 
-  /** True when any of the five budget limits is configured (mirrors startBudgetSampler's gate). */
+  /** True while the budget sampler timer is armed. */
+  isBudgetSamplerArmed(): boolean {
+    return this.budgetSampler?.isActive() ?? false;
+  }
+
+  /** True when any of the five budget limits is configured (manager or role-scoped). */
   hasBudgetLimits(): boolean {
-    return (
-      this.d.config.maxInputTokensPerRequest !== undefined ||
-      this.d.config.maxOutputTokensPerRequest !== undefined ||
-      this.d.config.maxCostPerRequest !== undefined ||
-      this.d.config.maxInputTokensPerSession !== undefined ||
-      this.d.config.maxCostPerSession !== undefined
-    );
+    return hasConfiguredBudgetLimits(this.d);
   }
 
   // ── Cleanup ────────────────────────────────────────────────────
 
   cleanupTask(taskId: string): void {
-    cleanupTaskFn(this.d, taskId);
+    cleanupTaskFn(this.d, this.runtime, taskId);
   }
 
   scheduleCleanup(taskId: string): void {
-    scheduleCleanupFn(this.d, taskId);
+    scheduleCleanupFn(this.d, this.runtime, taskId);
   }
 
   // ── Persistence ────────────────────────────────────────────────
 
   persistState(): void {
-    persistStateFn(this.d);
+    persistStateFn(this.d, this.runtime);
   }
 
   addToOutbox(taskId: string): void {
-    addToOutboxFn(this.d, taskId);
+    addToOutboxFn(this.d, this.runtime, taskId);
   }
 
   async flushPersist(): Promise<void> {
-    await flushPersistFn(this.d);
+    await flushPersistFn(this.d, this.runtime);
   }
 
   flushPersistSync(): void {
-    flushPersistSyncFn(this.d);
+    flushStateSyncFn(this.d, this.runtime);
+    this.stopBudgetSampler();
+    this.stopSweeper();
+    clearKeyedTimeouts(this.d.sidecarGCTimers);
+    clearKeyedTimeouts(this.d.deferredIdleTimers);
+    clearKeyedTimeouts(this.d.cleanupTimers);
+    this.d.watchdog.dispose();
   }
 
   // ── Sweeper ────────────────────────────────────────────────────
 
   startSweeper(): void {
+    if (this.isSweeperArmed()) return;
     const interval = this.d.config.outboxSweepIntervalMs ?? OUTBOX_SWEEP_INTERVAL_MS;
-    this.d._sweeperTimerInternal = setInterval(async () => {
-      // Periodic sync-session continuation TTL eviction (long-lived hosts).
-      pruneCompletedSyncSessions(
-        this.d.completedSyncSessions,
-        this.d.completedSyncSessionsSetAt,
-        undefined,
-        undefined,
-        this.d.completedSyncOwners,
-      );
-      // Fire-and-forget periodic checkpoint cleanup (never blocks outbox processing)
-      this.d.checkpointStore.cleanupExpired(this.d.config.taskTtlMs ?? 1_800_000).catch(() => {});
-      // Fire-and-forget periodic orphan sidecar cleanup
-      cleanupOrphanSidecars(
-        this.d.directory,
-        this.d.tasks as unknown as ReadonlyMap<string, unknown>,
-        this.d.config.resultRetentionMs ?? 86_400_000,
-      );
-      for (const taskId of this.d.notifyOutbox) {
-        const task = this.d.tasks.get(taskId);
-        if (!task || this.d.notificationState.hasSent(taskId)) {
-          this.d.notifyOutbox.delete(taskId);
-          continue;
-        }
-        let sweeperResultText: string | undefined;
-        if (task.result?.sidecarPath && !task.result.fetchError) {
+    const sweeper = new ManagedInterval({
+      intervalMs: interval,
+      onTick: () => this.runSweeperTick(),
+      onSkip: () => debugLog("sweeper", "*", "tick skipped — previous tick still in flight"),
+      onError: (err) => {
+        debugLog("sweeper", "*", `sweeper tick failed: ${err instanceof Error ? err.message : String(err)}`);
+      },
+    });
+    sweeper.start();
+    this.sweeper = sweeper;
+  }
+
+  private stopSweeper(): void {
+    if (this.sweeper) {
+      this.sweeper.dispose();
+      this.sweeper = undefined;
+    }
+  }
+
+  private async runSweeperTick(): Promise<void> {
+    // Periodic sync-session continuation TTL eviction (long-lived hosts).
+    pruneCompletedSyncSessions(
+      this.d.completedSyncSessions,
+      this.d.completedSyncSessionsSetAt,
+      undefined,
+      undefined,
+      this.d.completedSyncOwners,
+    );
+    // Fire-and-forget periodic checkpoint cleanup (never blocks outbox processing).
+    // Checkpoints have their own 24h TTL; task TTL must not silently delete them.
+    this.runtime.checkpointStore.cleanupExpired(DEFAULT_CHECKPOINT_TTL_MS).catch((err) => {
+      debugLog("sweeper", "*", `checkpoint cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    // Start the async orphan sidecar scan concurrently so a large results
+    // directory neither blocks the event loop nor delays outbox processing.
+    const orphanCleanup = cleanupOrphanSidecarsAsync(
+      this.runtime.directory,
+      this.d.tasks,
+      this.d.config.resultRetentionMs ?? ORPHAN_SIDECAR_RETENTION_MS,
+    ).catch((err) => {
+      debugLog("sweeper", "*", `orphan sidecar cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+      return 0;
+    });
+    let outboxChanged = false;
+    for (const taskId of this.d.notifyOutbox) {
+      const task = this.d.tasks.get(taskId);
+      if (!task || this.d.notificationState.hasSent(taskId)) {
+        this.d.notifyOutbox.delete(taskId);
+        outboxChanged = true;
+        continue;
+      }
+      let sweeperResultText: string | undefined;
+      if (task.result?.sidecarPath && !task.result.fetchError) {
+        try {
           const sidecarText = readResultSidecar(task.result.sidecarPath);
           if (sidecarText !== null) {
             sweeperResultText = extractResultBlock(sidecarText).result;
           }
+        } catch (err) {
+          debugLog("sweeper", taskId, `sidecar read failed: ${err instanceof Error ? err.message : String(err)}`);
         }
+      }
+      try {
         const sent = await this.d.sendNotification(task, 0, sweeperResultText);
         if (sent) {
           this.d.notifyOutbox.delete(taskId);
+          outboxChanged = true;
         }
+      } catch (err) {
+        debugLog("sweeper", taskId, `outbox notify failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-    }, interval);
-    if (this.d._sweeperTimerInternal && typeof this.d._sweeperTimerInternal === "object" && "unref" in this.d._sweeperTimerInternal) {
-      (this.d._sweeperTimerInternal as any).unref?.();
+    }
+    await orphanCleanup;
+    if (outboxChanged) {
+      this.persistState();
     }
   }
 
   // ── Budget sampler ─────────────────────────────────────────────
 
   startBudgetSampler(): void {
-    this.d._budgetSamplerTimer = startBudgetSampler(this.d) ?? undefined;
+    this.budgetSampler = startBudgetSampler(this.d);
+  }
+
+  stopBudgetSampler(): void {
+    if (this.budgetSampler) {
+      this.budgetSampler.dispose();
+      this.budgetSampler = undefined;
+    }
+  }
+
+  /** Stop and re-arm the budget sampler using the current config gates. */
+  restartBudgetSampler(): void {
+    this.stopBudgetSampler();
+    this.startBudgetSampler();
   }
 
   // ── Recovery ───────────────────────────────────────────────────
@@ -267,6 +342,7 @@ export class CompletionOrchestrator implements OrchestratorBridge {
   async recover(): Promise<void> {
     await recoverOrchestrator(
       this.d,
+      this.runtime,
       () => this._recovered,
       () => { this._recovered = true; },
       (taskId) => this.scheduleCleanup(taskId),
@@ -286,17 +362,21 @@ export class CompletionOrchestrator implements OrchestratorBridge {
     return transitionTask(this.d, taskId, from, to, fields);
   }
 
-  // ── Bridge setter methods (mutate deps from DispatchManager) ──
+  // ── Bridge setter methods (mutate runtime resources from DispatchManager) ──
 
   setStore(store: TaskStateStore): void {
-    this.d.store = store;
+    this.runtime.setStore(store);
   }
 
   setMetricsPersister(persister: MetricsPersister): void {
-    this.d.metricsPersister = persister;
+    this.runtime.setMetricsPersister(persister);
+  }
+
+  setCheckpointStore(store: CheckpointStore): void {
+    this.runtime.setCheckpointStore(store);
   }
 
   setDirectory(directory: string): void {
-    this.d.directory = directory;
+    this.runtime.setDirectory(directory);
   }
 }

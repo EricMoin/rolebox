@@ -105,6 +105,17 @@ describe("buildAssistantText", () => {
     expect(buildAssistantText(messages, 0)).toBe("");
   });
 
+  it("ignores non-string text values in the fallback concatenation", () => {
+    const messages = [
+      assistant([
+        { type: "text" },
+        { type: "text", text: 42 as unknown as string },
+      ]),
+    ];
+
+    expect(buildAssistantText(messages, 0)).toBe("");
+  });
+
   it("returns '' when the boundary is past the end of the messages", () => {
     const messages = [assistant([{ type: "text", text: "answer" }])];
 

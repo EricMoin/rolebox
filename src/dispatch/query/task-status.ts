@@ -4,6 +4,7 @@ import type { DispatchManager } from "../core/manager.ts";
 import { formatDuration, formatAge } from "./format-utils.ts";
 import type { CanonicalToolDef } from "../../platform/types.ts";
 import type { DispatchTaskStatus } from "../types.ts";
+import { escapeMarkdownTableCell } from "../../utils/text-format.ts";
 
 // ─── Status glyphs ──────────────────────────────────────────────────────────
 
@@ -95,10 +96,21 @@ function getSessionSummary(manager: DispatchManager, sessionID: string): string 
         ? String(es.consecutiveFetchFailures)
         : "0";
     const desc = (task.description || task.prompt || "").slice(0, 40);
+    const cells = [
+      glyph(task.status),
+      `\`${task.id.slice(0, 16)}…\``,
+      task.agent,
+      task.status,
+      formatDuration(task),
+      String(task.depth ?? 0),
+      desc,
+      lastActivity,
+      String(toolCalls),
+      hasOutput,
+      consecFailures,
+    ].map(escapeMarkdownTableCell);
 
-    lines.push(
-      `| ${glyph(task.status)} | \`${task.id.slice(0, 16)}…\` | ${task.agent} | ${task.status} | ${formatDuration(task)} | ${task.depth ?? 0} | ${desc} | ${lastActivity} | ${toolCalls} | ${hasOutput} | ${consecFailures} |`,
-    );
+    lines.push(`| ${cells.join(" | ")} |`);
   }
 
   lines.push("");
@@ -106,7 +118,7 @@ function getSessionSummary(manager: DispatchManager, sessionID: string): string 
   lines.push(`- ▸ running   ● pending   ✓ completed   ⏸ awaiting_approval   ✗ error   ◇ timeout   ⊘ cancelled`);
   lines.push(`- \`Last Activity\`: time since last progress update (from eventState)`);
   lines.push(
-    `- \`Calls\`: total tool calls made by the sub-agent so far`,
+    `- \`Calls\`: tool calls observed in the latest transcript check`,
   );
   lines.push(
     `- \`Output?\`: has the sub-agent produced any output yet?`,
@@ -208,14 +220,22 @@ function getDetailedStatus(manager: DispatchManager, taskId: string): string {
         lines.push(`- **Fetch Error**: ${task.result.fetchError}`);
       }
       lines.push(`- **Materialized At**: ${task.result.materializedAt}`);
-    } else {
+    } else if (task.status === "completed") {
       lines.push(
         "_(result not yet materialized — completing/harvesting in progress)_",
+      );
+    } else {
+      lines.push(
+        `_(no result — task ended with status \`${task.status}\`)_`,
       );
     }
     lines.push("");
     lines.push(
       `Use \`dispatch_output(task_id="${task.id}")\` to retrieve the full result.`,
+    );
+  } else if (task.status === "awaiting_approval") {
+    lines.push(
+      `Task is paused awaiting approval. Use \`approve_task(task_id="${task.id}")\`, \`reject_task(task_id="${task.id}", reason="...")\`, or \`dispatch_cancel\` to resolve it.`,
     );
   } else {
     lines.push(

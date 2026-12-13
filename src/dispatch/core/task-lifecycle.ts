@@ -8,41 +8,30 @@ import { getInflightCount, computeDepth, leaveRunning } from "./lifecycle-shared
 import { launch as launcherLaunch, reopenForContinuation as launcherReopen } from "./task-launcher.ts";
 import { executeSync as syncExecute } from "./sync-executor.ts";
 import { cancelTask as cancellationCancel } from "./task-cancellation.ts";
-import { getResult as materializerGetResult, materializeResult as materializerMaterialize, materializeAndNotify as materializerNotify } from "../completion/result-materializer.ts";
 import {
-  evaluateAndComplete as evaluatorEvaluate,
+  getResult as materializerGetResult,
+  materializeResult as materializerMaterialize,
+  materializeAndNotify as materializerNotify,
+  type TaskResultResponse,
+} from "../completion/result-materializer.ts";
+import { evaluateAndComplete as evaluatorEvaluate } from "../completion/completion-evaluator.ts";
+import {
   handleSessionIdle as evaluatorHandleIdle,
   handleSessionStatus as evaluatorHandleStatus,
   handleMessageUpdated as evaluatorHandleMsg,
   handleSessionError as evaluatorHandleErrEvent,
   handleSessionDeleted as evaluatorHandleDeleted,
+} from "../completion/session-events.ts";
+import {
   handleTaskCompleted as evaluatorHandleCompleted,
   handleTaskError as evaluatorHandleTaskErr,
   handleTaskTimeout as evaluatorHandleTimeout,
   approveTask as evaluatorApproveTask,
   rejectTask as evaluatorRejectTask,
-} from "../completion/completion-evaluator.ts";
-
-/**
- * Bridge interface for methods accessed by DispatchManager via `(this.lifecycle as any)`.
- */
-export interface LifecycleBridge {
-  handleTaskCompleted(taskId: string): Promise<void>;
-  handleTaskError(taskId: string, error: string): void;
-  handleTaskTimeout(taskId: string, reason: string): void;
-  materializeResult(taskId: string): Promise<MaterializedResultRef>;
-  materializeAndNotify(taskId: string): Promise<void>;
-  computeDepth(parentSessionId: string): number;
-  setDirectory(directory: string): void;
-  /** Replace the role-scoped config maps read by effectiveConfigFor at runtime (hot-reload). */
-  setDispatchConfigs(
-    roleConfigs: ReadonlyMap<string, DispatchManagerConfig>,
-    subagentRoleKey: Map<string, string>,
-  ): void;
-}
+} from "../completion/task-outcomes.ts";
 
 /** Thin facade that delegates to focused sub-modules. */
-export class TaskLifecycleManager implements LifecycleBridge {
+export class TaskLifecycleManager {
   private d: TaskLifecycleDeps;
 
   constructor(deps: TaskLifecycleDeps) {
@@ -65,7 +54,7 @@ export class TaskLifecycleManager implements LifecycleBridge {
     return cancellationCancel(this.d, taskId);
   }
 
-  async getResult(taskId: string): Promise<{ kind: "ok" | "expired" | "not_found" | "fetch_error"; text: string; resultText: string; hadFence: boolean; totalChars: number; error?: string }> {
+  async getResult(taskId: string): Promise<TaskResultResponse> {
     return materializerGetResult(this.d, taskId);
   }
 

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDispatchMetricsTool } from "../../src/dispatch/tools.ts";
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 const roots: string[] = [];
 const originalExport = process.env.ROLEBOX_METRICS_EXPORT;

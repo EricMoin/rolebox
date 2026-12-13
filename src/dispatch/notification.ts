@@ -62,6 +62,13 @@ export const GRAPH_BLOCKED_MARKER = "[GRAPH BLOCKED]";
  * recognizes it as a non-user turn and does NOT reset the auto-continue counter.
  */
 export const PENDING_APPROVALS_MARKER = "[PENDING APPROVALS]";
+/**
+ * Marker for the HITL approval-required reminder injected into a parent
+ * session when a dispatched task pauses in awaiting_approval. Included in
+ * {@link DISPATCH_NOTIFICATION_MARKERS} so the chat.message hook classifies it
+ * as a synthetic dispatch notification rather than a genuine user turn.
+ */
+export const HITL_APPROVAL_MARKER = "[HITL APPROVAL REQUIRED]";
 
 export const DISPATCH_NOTIFICATION_MARKERS = [
   DISPATCH_COMPLETION_MARKER,
@@ -71,6 +78,7 @@ export const DISPATCH_NOTIFICATION_MARKERS = [
   GRAPH_COMPLETE_MARKER,
   GRAPH_BLOCKED_MARKER,
   PENDING_APPROVALS_MARKER,
+  HITL_APPROVAL_MARKER,
 ] as const;
 
 export function isDispatchNotification(text: string): boolean {
@@ -112,6 +120,15 @@ export class NotificationState {
     this.sentFinalNotifies.delete(taskId);
     const next = this.epoch(taskId) + 1;
     this.epochs.set(taskId, next);
+  }
+
+  /**
+   * Drop all per-task state once the task record itself is cleaned up.
+   * Reopening uses forget() instead so a fresh notification epoch survives.
+   */
+  deleteTask(taskId: string): void {
+    this.sentFinalNotifies.delete(taskId);
+    this.epochs.delete(taskId);
   }
 
   /**
@@ -210,9 +227,14 @@ export function enqueueNotify(
 export function buildNotificationText(payload: NotificationPayload): string {
   const label = payload.description || payload.taskId;
   const duration = payload.duration;
+  const isTaskFailure =
+    payload.status === "error" || payload.status === "cancelled" || payload.status === "timeout";
 
   if (payload.remainingTasks > 0) {
-    // Intermediate: single task completed, more remain
+    // Intermediate: single task finished, more remain. Failure tasks are sent
+    // as actionable final-style reminders (noReply:false, deduped) because the
+    // task itself will not notify again; say what happened instead of
+    // promising another future notification for this task.
     return buildReminder({
       marker: DISPATCH_COMPLETION_MARKER,
       fields: [
@@ -221,7 +243,9 @@ export function buildNotificationText(payload: NotificationPayload): string {
         { label: "dur", value: duration },
         { label: "status", value: payload.status },
       ],
-      action: `${payload.remainingTasks} task(s) still in progress. You'll be notified when all complete.`,
+      action: isTaskFailure
+        ? `Task ended with status '${payload.status}'. ${payload.remainingTasks} task(s) still in progress.`
+        : `${payload.remainingTasks} task(s) still in progress. You'll be notified when all complete.`,
     });
   }
 
@@ -230,6 +254,9 @@ export function buildNotificationText(payload: NotificationPayload): string {
     { label: "task", value: label },
     { label: "dur", value: duration },
   ];
+  if (isTaskFailure) {
+    fields.push({ label: "status", value: payload.status });
+  }
 
   if (payload.resultText) {
     const MAX_INLINE_CHARS = 4000;
@@ -248,7 +275,9 @@ export function buildNotificationText(payload: NotificationPayload): string {
   return buildReminder({
     marker: DISPATCH_ALL_COMPLETE_MARKER,
     fields,
-    action: "All background tasks have finished. You may continue.",
+    action: isTaskFailure
+      ? `All background tasks have finished. Task ${payload.taskId} ended with status '${payload.status}'.`
+      : "All background tasks have finished. You may continue.",
   });
 }
 

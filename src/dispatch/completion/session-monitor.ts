@@ -12,21 +12,6 @@
 
 import type { ISessionClient } from "../../platform/ports/session-client.ts";
 
-// ── Public Types ───────────────────────────────────────────────────────
-
-/**
- * Result of a session existence check.
- *
- * Retained for backward compatibility — the `active` / `gone` / `uncertain` /
- * `present_idle` variants were previously produced by the now-removed
- * `checkSession()` method. External consumers may still reference this type.
- */
-export interface SessionMonitorResult {
-  type: "active" | "gone" | "uncertain" | "present_idle";
-  /** The raw status object from the map when present, undefined when absent */
-  status?: { type: string };
-}
-
 // ── SessionMonitor ─────────────────────────────────────────────────────
 
 export class SessionMonitor {
@@ -72,10 +57,7 @@ export class SessionMonitor {
 // ── Internal Helpers ───────────────────────────────────────────────────
 
 /**
- * Check whether an error value represents a 404 / not-found response.
- *
- * Supports both thrown errors (caught in try/catch) and structured
- * error objects returned in the `{ error }` property of the SDK result.
+ * Check whether a thrown error value represents a 404 / not-found response.
  */
 function _isNotFoundError(err: unknown): boolean {
   if (err === null || err === undefined) return false;
@@ -85,9 +67,9 @@ function _isNotFoundError(err: unknown): boolean {
 
   if (typeof obj.status === "number" && obj.status === 404) return true;
 
-  const resp = obj.response as Record<string, unknown> | undefined;
-  if (resp !== undefined && typeof resp === "object") {
-    if (typeof resp.status === "number" && resp.status === 404) return true;
+  const resp = obj.response;
+  if (resp !== null && typeof resp === "object" && "status" in resp && resp.status === 404) {
+    return true;
   }
 
   if (typeof obj.name === "string" && /not.?found/i.test(obj.name)) return true;

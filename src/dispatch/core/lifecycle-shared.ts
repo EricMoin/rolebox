@@ -3,8 +3,13 @@ import type { DispatchTask, DispatchTaskStatus } from "../types.ts";
 import { metrics } from "../persistence/metrics.ts";
 import { resultSidecarPath } from "../completion/result-extractor.ts";
 import type { ProgressStore } from "../types.progress.ts";
-import { clearEmittedThresholds } from "../progress/progress-tools.ts";
-import { COMPLETED_SYNC_TTL_MS, type DispatchManagerConfig } from "../config.ts";
+import { cancelKeyedTimeout, scheduleKeyedTimeout } from "./timer-utils.ts";
+import {
+  COMPLETED_SYNC_TTL_MS,
+  RESULT_RETENTION_MS,
+  TASK_TTL_MS,
+  type DispatchManagerConfig,
+} from "../config.ts";
 import type { BudgetTracker } from "../budget/budget-tracker.ts";
 import type { NotificationState } from "../notification.ts";
 import { debugLog } from "./debug-log.ts";
@@ -51,7 +56,6 @@ export interface TaskLifecycleDeps {
   config: DispatchManagerConfig;
   budgetTracker: BudgetTracker;
   notificationState: NotificationState;
-  cancelQueue: Map<string, () => void>;
   syncControllers: Map<string, AbortController>;
   completedSyncSessions: Map<string, string>;
   completedSyncSessionsSetAt: Map<string, number>;
@@ -78,12 +82,10 @@ export interface TaskLifecycleDeps {
   addToOutbox: (taskId: string) => void;
   sendNotification: (task: DispatchTask, remainingTasks: number, resultText?: string) => Promise<boolean>;
   progressStore: ProgressStore;
-  /** Clear per-task emitted milestone thresholds (from progress-tools.ts). */
-  clearEmittedThresholds: (taskId: string) => void;
   /** Delete on-disk checkpoint data for a task (fire-and-forget). */
   deleteTaskCheckpoint: (taskId: string) => Promise<void>;
   /** Per-task terminated listeners (fire-once: auto-cleared after notify). */
-  taskTerminatedListeners: Map<string, Set<Function>>;
+  taskTerminatedListeners: Map<string, Set<TaskTerminatedListener>>;
   /** Parent→taskIds index for O(1) getTasksByParent lookups. */
   parentTasksIndex: ParentTasksIndex;
   /** Inflight running task count per parentSessionId — replaces O(n) scan in getInflightCount. */
@@ -101,9 +103,9 @@ export interface TaskLifecycleDeps {
  * applies — the legacy plain-model-key path.
  */
 export function resolveDispatchingRole(d: TaskLifecycleDeps, agentId: string): string | undefined {
-  const roleId = d.subagentRoleKey.get(agentId);
+  const roleId = d.subagentRoleKey?.get(agentId);
   if (roleId !== undefined) return roleId;
-  if (d.roleConfigs.has(agentId)) return agentId;
+  if (d.roleConfigs?.has(agentId)) return agentId;
   return undefined;
 }
 
@@ -112,7 +114,17 @@ export function resolveDispatchingRole(d: TaskLifecycleDeps, agentId: string): s
  * role's merged config when a role resolves, otherwise the manager's base config.
  */
 export function effectiveConfigFor(d: TaskLifecycleDeps, agentId: string): DispatchManagerConfig {
-  return d.roleConfigs.get(resolveDispatchingRole(d, agentId) ?? "") ?? d.config;
+  const roleId = resolveDispatchingRole(d, agentId);
+  if (roleId !== undefined) {
+    const roleCfg = d.roleConfigs?.get(roleId);
+    if (roleCfg !== undefined) return roleCfg;
+  }
+  return d.config;
+}
+
+/** Resolve the effective dispatch config for an existing task's agent. */
+export function taskConfig(d: TaskLifecycleDeps, task: DispatchTask | undefined): DispatchManagerConfig {
+  return task ? effectiveConfigFor(d, task.agent) : d.config;
 }
 
 /** Compute the nesting depth for a task dispatched from the given parent session. */
@@ -190,6 +202,47 @@ function trackLeavingRunning(state: InflightTrackingState, task: DispatchTask): 
   releaseRunningGauge(task);
 }
 
+/** Task statuses that represent a terminal state. */
+export const TERMINAL_TASK_STATUSES: readonly DispatchTaskStatus[] = [
+  "completed",
+  "error",
+  "cancelled",
+  "timeout",
+];
+
+export function isTerminalTaskStatus(status: DispatchTaskStatus): boolean {
+  return (
+    status === "completed" ||
+    status === "error" ||
+    status === "cancelled" ||
+    status === "timeout"
+  );
+}
+
+/**
+ * Recompute the per-parent inflight counters from the current task map.
+ * Used after recovery restores persisted tasks (and after dead sessions are
+ * excluded) so notifications sent during recovery see the authoritative
+ * remaining count instead of the empty pre-rebuild map.
+ */
+export function rebuildInflightTracking(state: InflightTrackingState): void {
+  state.inflightByParent.clear();
+  state.oldestStartedAtByParent.clear();
+  for (const task of state.tasks.values()) {
+    if (task.status !== "running") continue;
+    const pid = task.parentSessionId;
+    state.inflightByParent.set(pid, (state.inflightByParent.get(pid) ?? 0) + 1);
+    const startedAt = task.startedAt.getTime();
+    const currOldest = state.oldestStartedAtByParent.get(pid);
+    if (currOldest === undefined || startedAt < currOldest) {
+      state.oldestStartedAtByParent.set(pid, startedAt);
+    }
+    // Recovered running tasks were not created via transitionTask(), so
+    // account for them in the process-wide inflight gauge as well.
+    markRunningGauge(task);
+  }
+}
+
 /**
  * Shared compare-and-swap status transition implementation used by both the
  * lifecycle facade and the completion orchestrator.
@@ -207,7 +260,13 @@ export function transitionTask(
   if (!from.includes(t.status)) return false;
   const wasRunning = t.status === "running";
   t.status = to;
-  t.completedAt = fields && "completedAt" in fields ? fields.completedAt : new Date();
+  if (fields && "completedAt" in fields) {
+    t.completedAt = fields.completedAt;
+  } else if (isTerminalTaskStatus(to)) {
+    t.completedAt = new Date();
+  } else {
+    t.completedAt = undefined;
+  }
   if (fields?.error !== undefined) t.error = fields.error;
   if (to === "running" && !wasRunning) {
     trackEnteringRunning(state, t);
@@ -236,10 +295,6 @@ export function getInflightCount(d: TaskLifecycleDeps, parentSessionId: string):
   return d.inflightByParent.get(parentSessionId) ?? 0;
 }
 
-function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-  (timer as unknown as { unref?: () => void }).unref?.();
-}
-
 /** Maximum cleanup deferrals while waiting for a pending notification. */
 export const MAX_CLEANUP_DEFERRALS = 20;
 
@@ -259,11 +314,7 @@ export interface TaskCleanupSchedule {
  * reschedule timers forever.
  */
 export function scheduleTaskCleanup(deps: TaskCleanupSchedule, attempt = 0): void {
-  const existing = deps.cleanupTimers.get(deps.taskId);
-  if (existing) clearTimeout(existing);
-
-  const timer = setTimeout(() => {
-    deps.cleanupTimers.delete(deps.taskId);
+  scheduleKeyedTimeout(deps.cleanupTimers, deps.taskId, deps.ttlMs, () => {
     if (deps.pendingNotifications.has(deps.taskId) || deps.notifyOutbox.has(deps.taskId)) {
       if (attempt + 1 >= MAX_CLEANUP_DEFERRALS) {
         debugLog("cleanup", deps.taskId, `notification still pending after ${MAX_CLEANUP_DEFERRALS} deferrals — cleaning up task record`);
@@ -274,16 +325,16 @@ export function scheduleTaskCleanup(deps: TaskCleanupSchedule, attempt = 0): voi
       return;
     }
     deps.onCleanup(deps.taskId);
-  }, deps.ttlMs);
-  unrefTimer(timer);
-  deps.cleanupTimers.set(deps.taskId, timer);
+  });
 }
 
 /** Schedule cleanup of a task (via the cleanupTask callback). */
 export function scheduleCleanup(d: TaskLifecycleDeps, taskId: string): void {
+  const t = d.tasks.get(taskId);
+  const config = taskConfig(d, t);
   scheduleTaskCleanup({
     taskId,
-    ttlMs: d.config.taskTtlMs,
+    ttlMs: config.taskTtlMs ?? d.config.taskTtlMs ?? TASK_TTL_MS,
     cleanupTimers: d.cleanupTimers,
     pendingNotifications: d.pendingNotifications,
     notifyOutbox: d.notifyOutbox,
@@ -296,17 +347,17 @@ export function scheduleSidecarGC(d: TaskLifecycleDeps, taskId: string): void {
   const t = d.tasks.get(taskId);
   if (!t?.result) return;
 
-  const existing = d.sidecarGCTimers.get(taskId);
-  if (existing) clearTimeout(existing);
-
-  const retention = d.config.resultRetentionMs ?? 3_600_000;
-  const timer = setTimeout(() => {
-    d.sidecarGCTimers.delete(taskId);
-    const path = resultSidecarPath(taskId, d.directory);
-    try { unlinkSync(path); } catch {}
-  }, retention);
-  unrefTimer(timer);
-  d.sidecarGCTimers.set(taskId, timer);
+  const materializedAt = t.result.materializedAt;
+  const sidecarPath = t.result.sidecarPath || resultSidecarPath(taskId, d.directory);
+  const retention = taskConfig(d, t).resultRetentionMs ?? RESULT_RETENTION_MS;
+  scheduleKeyedTimeout(d.sidecarGCTimers, taskId, retention, () => {
+    // Ignore a stale timer if the task materialized a newer result (for
+    // example after reopen) before this timer fired. Timers are cleared on
+    // reopen as well; this guards any residual reschedule race.
+    const current = d.tasks.get(taskId);
+    if (current && current.result?.materializedAt !== materializedAt) return;
+    try { unlinkSync(sidecarPath); } catch {}
+  });
 }
 
 /** Notify parent about task completion. */
@@ -325,26 +376,32 @@ export async function notifyCompletion(
 }
 
 /** Schedule cleanup for a task that has finished running. */
-export function leaveRunning(d: TaskLifecycleDeps, taskId: string): void {
+export function leaveRunning(
+  d: TaskLifecycleDeps,
+  taskId: string,
+  opts: { persist?: boolean; scheduleCleanup?: boolean } = {},
+): void {
   const t = d.tasks.get(taskId);
   if (!t) return;
-  const timer = d.deferredIdleTimers.get(taskId);
-  if (timer) {
-    clearTimeout(timer);
-    d.deferredIdleTimers.delete(taskId);
-  }
+  cancelKeyedTimeout(d.deferredIdleTimers, taskId);
   releaseRunningGauge(t);
-  d.persistState();
-  scheduleCleanup(d, taskId);
-  clearEmittedThresholds(taskId);
+  if (opts.persist ?? true) d.persistState();
+  if (opts.scheduleCleanup ?? true) scheduleCleanup(d, taskId);
 }
+
+/** Callback invoked once when a task enters a terminal state. */
+export type TaskTerminatedListener = (taskId: string, status: DispatchTaskStatus) => void;
 
 /** Notify terminated listeners for a task (fire-once — auto-clears after notification).
 
  * Must be called AFTER the task status has been transitioned to its terminal value.
  * Callbacks receive (taskId, status). */
 
-export function notifyTerminated(d: TaskLifecycleDeps, taskId: string, status: string): void {
+export function notifyTerminated(
+  d: TaskLifecycleDeps,
+  taskId: string,
+  status: DispatchTaskStatus,
+): void {
   const t = d.tasks.get(taskId);
   if (!t) return;
   const listeners = d.taskTerminatedListeners.get(taskId);
@@ -352,9 +409,14 @@ export function notifyTerminated(d: TaskLifecycleDeps, taskId: string, status: s
 
   for (const cb of listeners) {
     try {
-      (cb as (taskId: string, status: string) => void)(taskId, status);
-    } catch {
-      // Swallow listener errors — never crash dispatch on a misbehaving listener
+      cb(taskId, status);
+    } catch (err) {
+      // Never crash dispatch on a misbehaving listener, but keep it observable.
+      debugLog(
+        "lifecycle",
+        taskId,
+        `terminated listener failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
   d.taskTerminatedListeners.delete(taskId);

@@ -163,7 +163,10 @@ describe("dispatch slice event vocabulary", () => {
 });
 
 describe("the dispatch slice's events come from the modules that own them", () => {
-  it("reports a blocked checkpoint rewrite from cleanupExpired", async () => {
+  // chmod-based failure injection requires a non-root POSIX filesystem.
+  it.skipIf(
+    process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0),
+  )("reports a blocked checkpoint rewrite from cleanupExpired", async () => {
     const dir = mkdtempSync(join(tmpdir(), "dispatch-log-events-"));
     try {
       const store = new FileSystemCheckpointStore(dir);
@@ -206,8 +209,6 @@ describe("the dispatch slice's events come from the modules that own them", () =
     const task = makeTask();
 
     expect(await notifyParent(client, task, 0, { maxRetries: 0, baseDelayMs: 1, maxDelayMs: 1 })).toBe(false);
-    // The send runs inside the per-parent queue; let the chain settle.
-    await new Promise((resolve) => setTimeout(resolve, 10));
 
     const record = memory.records().find((item) => item.code === "notify.parent-notify-failed");
     expect(record?.level).toBe("warn");

@@ -163,6 +163,26 @@ describe("acquireStateLock", () => {
     expect(existsSync(path + ".lock")).toBe(false);
   });
 
+  it("reclaims lock data with a non-positive or non-integer pid as corrupt", () => {
+    for (const badPid of [0, -5, 1.5]) {
+      const path = makePath();
+      const lockFile = path + ".lock";
+      writeFileSync(
+        lockFile,
+        JSON.stringify({ pid: badPid, startedAt: Date.now(), lastHeartbeat: Date.now() }),
+        "utf-8",
+      );
+
+      const lock = acquireStateLock(path);
+      expect(lock.ok, `pid=${badPid}`).toBe(true);
+
+      const parsed = JSON.parse(readFileSync(lockFile, "utf-8"));
+      expect(parsed.pid).toBe(process.pid);
+      lock.release();
+      expect(existsSync(lockFile)).toBe(false);
+    }
+  });
+
   it("non-ESRCH error from process.kill (EPERM simulation) — unverifiable pid falls through to staleness check", () => {
     const path = makePath();
     // A recycled/alive pid whose state we cannot verify (EPERM).

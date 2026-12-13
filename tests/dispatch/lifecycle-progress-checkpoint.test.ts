@@ -1,15 +1,14 @@
 /**
- * Lifecycle tests: verify progress events, checkpoints, and milestone
- * thresholds are properly cleaned up on task completion / error / cleanup.
+ * Lifecycle tests: verify progress events and checkpoints are properly
+ * cleaned up on task completion / error / cleanup.
  */
-import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { describe, it, expect } from "vitest";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
+import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient, parentContext } from "./helpers.ts";
-import { clearAllEmittedThresholds } from "../../src/dispatch/progress/progress-tools.ts";
 import type { CheckpointData } from "../../src/dispatch/types.checkpoint.ts";
 import type { ProgressEvent } from "../../src/dispatch/types.progress.ts";
 
@@ -44,33 +43,27 @@ function makeCheckpointData(taskId: string): CheckpointData {
 
 // ── Test Lifecycle ──────────────────────────────────────────────────────
 
+const harness = useDispatchTestHarness({ prefix: "lifecycle-" });
+
 describe("lifecycle progress and checkpoint cleanup", () => {
   let testDir: string;
 
-  afterEach(() => {
-    // clearEmittedThresholds(taskId) is per-task; the suite teardown wants the
-    // whole module-level map reset (a no-arg call was never a valid signature).
-    clearAllEmittedThresholds();
-    if (testDir) {
-      try {
-        rmSync(testDir, { recursive: true, force: true });
-      } catch {
-        // already cleaned up
-      }
-    }
-  });
+  function createManager(client: ReturnType<typeof createMockClient>): DispatchManager {
+    const manager = harness.newManager(client, {
+      taskTtlMs: 60_000,
+    });
+    testDir = harness.storeDirs[harness.storeDirs.length - 1]!;
+    return manager;
+  }
 
   // ── Progress cleared on completion ─────────────────────────────
 
   it("completing a task clears its progress events", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-progress-clear-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -100,15 +93,11 @@ describe("lifecycle progress and checkpoint cleanup", () => {
   // ── Final 100% event emitted on completion ─────────────────────
 
   it("emits a final 100% progress event before clearing on completion", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-final-event-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
-    manager.setStoreDirectory(testDir);
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -153,14 +142,11 @@ describe("lifecycle progress and checkpoint cleanup", () => {
   // ── Checkpoints survive on error/timeout ───────────────────────
 
   it("erroring a task does NOT clear checkpoints (they survive for retry)", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-checkpoint-survive-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -189,14 +175,11 @@ describe("lifecycle progress and checkpoint cleanup", () => {
   });
 
   it("timeout does NOT clear checkpoints (they survive for retry)", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-checkpoint-timeout-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -222,14 +205,11 @@ describe("lifecycle progress and checkpoint cleanup", () => {
   // ── Explicit cleanup removes checkpoints ──────────────────────
 
   it("explicit cleanup removes checkpoints", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-cleanup-checkpoint-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -256,14 +236,11 @@ describe("lifecycle progress and checkpoint cleanup", () => {
   });
 
   it("explicit cleanup clears progress events", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-cleanup-progress-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task = await manager.launch(
       {
@@ -286,77 +263,14 @@ describe("lifecycle progress and checkpoint cleanup", () => {
     expect(progressStore.getProgressStream(task.id)).toEqual([]);
   });
 
-  // ── Milestone thresholds cleared for completed tasks ───────────
-
-  it("milestone thresholds are cleared for completed tasks", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-milestones-"));
-    const client = createMockClient({
-      sessionMessages: () => Promise.resolve([]),
-      sessionStatus: () => Promise.resolve({ type: "idle" }),
-    });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
-
-    const task = await manager.launch(
-      {
-        subagent: "helper",
-        prompt: "test milestones",
-        run_in_background: true,
-      },
-      parentContext(),
-    );
-
-    const progressStore = manager.getProgressStore();
-
-    // Add a 25% progress event (this should trigger milestone tracking)
-    progressStore.addProgressEvent(task.id, makeProgressEvent(task.id, "stage1", "First stage", 25));
-
-    // Now complete the task — should clear thresholds
-    manager.handleTaskCompleted(task.id);
-
-    // If thresholds are cleared, a FRESH task should be able to emit 25% milestones again
-    // We verify by starting a new task and checking its milestones work
-    const task2 = await manager.launch(
-      {
-        subagent: "helper",
-        prompt: "test milestones fresh",
-        run_in_background: true,
-      },
-      parentContext({ sessionID: "parent-2" }),
-    );
-
-    // Spy on addProgressEvent for the new task to check milestone tracking
-    const origAdd2 = progressStore.addProgressEvent.bind(progressStore);
-    let milestoneDetected = false;
-    progressStore.addProgressEvent = ((tid: string, evt: ProgressEvent) => {
-      // If milestone thresholds are properly cleared, a 25% event should trigger
-      // consider themselves as new milestones, meaning dispatch_progress tool
-      // would handle them correctly. We verify via the fact that addProgressEvent works.
-      origAdd2(tid, evt);
-    }) as typeof progressStore.addProgressEvent;
-
-    // Add a 25% event for the new task — it should work fine
-    progressStore.addProgressEvent(task2.id, makeProgressEvent(task2.id, "stage1", "fresh stage", 25));
-    const stream2 = progressStore.getProgressStream(task2.id);
-    expect(stream2).toHaveLength(1);
-    expect(stream2[0].percentage).toBe(25);
-
-    // Restore
-    progressStore.addProgressEvent = origAdd2;
-  });
-
   // ── Cleanup does not affect other tasks ─────────────────────────
 
   it("cleaning up one task does not affect progress of another", async () => {
-    testDir = mkdtempSync(join(tmpdir(), "lifecycle-isolation-"));
     const client = createMockClient({
       sessionMessages: () => Promise.resolve([]),
       sessionStatus: () => Promise.resolve({ type: "idle" }),
     });
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    });
+    const manager = createManager(client);
 
     const task1 = await manager.launch(
       {

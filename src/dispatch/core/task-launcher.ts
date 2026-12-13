@@ -3,19 +3,20 @@ import type { TaskLifecycleDeps } from "./lifecycle-shared.ts";
 import {
   computeDepth,
   transition,
-  scheduleCleanup,
-  notifyTerminated,
-  leaveRunning,
   addToParentIndex,
-  getInflightCount,
-  notifyCompletion,
+  effectiveConfigFor,
 } from "./lifecycle-shared.ts";
+import { finalizeTerminalTask } from "./task-finalizer.ts";
 import { infoLog, debugLog } from "./debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
-import { notifyParent } from "../notification.ts";
 import { withTimeout } from "./with-timeout.ts";
-import { MATERIALIZE_TIMEOUT_MS } from "../config.ts";
+import {
+  DEFAULT_CREATE_RETRY_ATTEMPTS,
+  DEFAULT_CREATE_RETRY_BACKOFF_MS,
+  MATERIALIZE_TIMEOUT_MS,
+} from "../config.ts";
 import { sessionSignalLedger } from "../../signal/session-signal-ledger.ts";
+import { cancelKeyedTimeout, scheduleUnrefTimeout } from "./timer-utils.ts";
 import {
   SessionCreateRejectedError,
   isSessionCreateRejected,
@@ -72,9 +73,10 @@ export async function startBackgroundTask(
   if (!task) return;
 
   let didMarkRunning = false;
+  const agentConfig = effectiveConfigFor(d, input.subagent);
 
   try {
-    const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+    const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID, agentConfig);
     if (budgetCheck.exceeded) {
       throw new Error(`Request budget exhausted: ${budgetCheck.reason}`);
     }
@@ -95,8 +97,8 @@ export async function startBackgroundTask(
       agent: input.subagent,
       ...(input.noParentInherit ? {} : { parentID: parentContext.sessionID }),
     });
-    const totalAttempts = d.config.createRetryAttempts ?? 3;
-    const backoffMs = d.config.createRetryBackoffMs ?? 250;
+    const totalAttempts = agentConfig.createRetryAttempts ?? DEFAULT_CREATE_RETRY_ATTEMPTS;
+    const backoffMs = agentConfig.createRetryBackoffMs ?? DEFAULT_CREATE_RETRY_BACKOFF_MS;
 
     let session: SessionInfo | null = null;
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
@@ -112,7 +114,9 @@ export async function startBackgroundTask(
         if (isSessionCreateRejected(err)) throw err;
         if (attempt < totalAttempts) {
           debugLog("launch", taskId, `session.create threw (transient) attempt=${attempt}/${totalAttempts} — retrying: ${err instanceof Error ? err.message : String(err)}`);
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          await new Promise<void>((resolve) => {
+            scheduleUnrefTimeout(backoffMs, resolve);
+          });
           continue;
         }
         debugLog("launch", taskId, `session.create exhausted after ${totalAttempts} attempts`);
@@ -160,13 +164,17 @@ export async function startBackgroundTask(
 
       if (!promptResult) {
         // Spawn failed — sub-agent process never started
-        transition(d, taskId, ["running"], "error", { error: "Failed to spawn sub-agent process" });
         debugLog("launch", taskId, `SPAWN-FAILED: prompt returned null for agent=${input.subagent}`);
-        d.sessionToTask.delete(task.sessionId);
-        leaveRunning(d, taskId);
-        notifyTerminated(d, taskId, "error");
-        try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
-        void notifyParent(d.client, task, 0, { maxRetries: 0, state: d.notificationState });
+        if (d.sessionToTask.get(task.sessionId) === taskId) {
+          d.sessionToTask.delete(task.sessionId);
+        }
+        finalizeTerminalTask(d, taskId, {
+          from: ["running"],
+          to: "error",
+          error: "Failed to spawn sub-agent process",
+          abortSession: true,
+          notifyParent: true,
+        });
         return;
       }
 
@@ -177,19 +185,23 @@ export async function startBackgroundTask(
     const message = err instanceof Error ? err.message : String(err);
     debugLog("launch", taskId, `ERROR: ${message}`);
     if (didMarkRunning) {
-      const moved = transition(d, taskId, ["running"], "error", { error: message });
-      d.sessionToTask.delete(task.sessionId);
-      if (moved) {
-        leaveRunning(d, taskId);
-        notifyTerminated(d, taskId, "error");
+      if (d.sessionToTask.get(task.sessionId) === taskId) {
+        d.sessionToTask.delete(task.sessionId);
       }
-      try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
-      void notifyParent(d.client, task, 0, { maxRetries: 0, state: d.notificationState });
+      finalizeTerminalTask(d, taskId, {
+        from: ["running"],
+        to: "error",
+        error: message,
+        abortSession: true,
+        notifyParent: true,
+      });
     } else {
-      task.status = "error";
-      task.error = message;
-      scheduleCleanup(d, taskId);
-      notifyTerminated(d, taskId, "error");
+      finalizeTerminalTask(d, taskId, {
+        from: ["pending"],
+        to: "error",
+        error: message,
+        notifyParent: true,
+      });
     }
   }
 }
@@ -216,15 +228,19 @@ export async function reopenForContinuation(
   if (task.status !== "completed" && task.status !== "error" && task.status !== "timeout") {
     throw new Error(`Task '${taskId}' cannot be reopened from status '${task.status}'`);
   }
+  if (!task.sessionId) {
+    throw new Error(`Task '${taskId}' has no session to continue`);
+  }
 
-  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+  const agentConfig = effectiveConfigFor(d, input.subagent);
+  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID, agentConfig);
   if (budgetCheck.exceeded) {
     throw new Error(`Request budget exhausted: ${budgetCheck.reason}`);
   }
 
   const msgs = await withTimeout(
     d.client.messages(task.sessionId),
-    d.config.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
+    agentConfig.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
     "reopen:session.messages",
   );
   const messageCountAtStart = (msgs ?? []).length;
@@ -259,22 +275,21 @@ export async function reopenForContinuation(
     clearTimeout(previousCleanup);
     d.cleanupTimers.delete(taskId);
   }
+  // A reopened run invalidates the previous result's sidecar GC timer.
+  cancelKeyedTimeout(d.sidecarGCTimers, taskId);
 
   debugLog("reopen", taskId, `continuing ${task.agent} on session ${task.sessionId} (msgCount=${messageCountAtStart})`);
 
-  const es = d.eventState.get(taskId) ?? {
+  // Start the fresh run from a clean event state: stale pendingConfirm,
+  // fetch-failure counters and observed message count must not carry over.
+  d.eventState.set(taskId, {
     lastMessageCount: 0,
     lastProgressUpdate: Date.now(),
     hasProducedOutput: false,
-    messageCountAtStart: 0,
+    messageCountAtStart,
     lastEventAt: Date.now(),
     consecutiveFetchFailures: 0,
-  };
-  es.messageCountAtStart = messageCountAtStart;
-  es.lastProgressUpdate = Date.now();
-  es.hasProducedOutput = false;
-  es.lastEventAt = Date.now();
-  d.eventState.set(taskId, es);
+  });
 
   d.watchdog.cancelDebounce(taskId);
   d.watchdog.unregisterTask(taskId);
@@ -290,15 +305,16 @@ export async function reopenForContinuation(
     if (!promptResult) throw new Error("Failed to spawn sub-agent process");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (transition(d, taskId, ["running"], "error", { error: message })) {
-      d.watchdog.unregisterTask(taskId);
-      d.watchdog.cancelDebounce(taskId);
-      notifyTerminated(d, taskId, "error");
-      const failed = d.tasks.get(taskId)!;
-      leaveRunning(d, taskId);
-      void notifyCompletion(d, failed, getInflightCount(d, failed.parentSessionId));
+    if (d.sessionToTask.get(task.sessionId) === taskId) {
+      d.sessionToTask.delete(task.sessionId);
     }
-    try { await d.client.abort(task.sessionId); } catch { /* session may already be gone */ }
+    finalizeTerminalTask(d, taskId, {
+      from: ["running"],
+      to: "error",
+      error: message,
+      abortSession: true,
+      notifyParent: true,
+    });
     throw err;
   }
 

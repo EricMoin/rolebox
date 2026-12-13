@@ -1,308 +1,158 @@
-import { describe, it, expect, afterEach } from "vitest";
-import { clearSentFinalNotifies, clearParentQueues } from "../../src/dispatch/notification.ts";
+import { afterEach, describe, expect, it } from "vitest";
+import { DispatchManager } from "../../src/dispatch/core/manager.ts";
+import { clearParentQueues, clearSentFinalNotifies } from "../../src/dispatch/notification.ts";
+import type { DispatchTask } from "../../src/dispatch/types.ts";
+import { createDispatchTestHarness } from "../helpers/dispatch.ts";
+import { createMockClient, makeSessionInfo, parentContext } from "./helpers.ts";
 
-afterEach(() => {
+const harness = createDispatchTestHarness({ prefix: "dispatch-budget-" });
+
+function makeClient() {
+  let nextSession = 0;
+  return createMockClient({
+    sessionCreate: () => Promise.resolve(makeSessionInfo({ id: `ses_budget_${++nextSession}` })),
+  });
+}
+
+function makeManager(client = makeClient()): DispatchManager {
+  return harness.newManager(client, { taskTtlMs: 60_000 });
+}
+
+afterEach(async () => {
   clearSentFinalNotifies();
   clearParentQueues();
+  await harness.disposeAll();
 });
 
-// ── T1: Unbounded background launches from one parent ──────────────
-
-describe("T1: budget cap removed — many background launches from one parent all succeed", () => {
-  it("10 launches from the same parent all reach running/pending (no budget rejection)", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-
-    const ctx = parentContext({ sessionID: "T1-parent" });
+describe("dispatch budget cap removal", () => {
+  it("allows unbounded background launches across parents and after completions", async () => {
+    const manager = makeManager();
+    const ctxA = parentContext({ sessionID: "budget-parent-A" });
+    const ctxB = parentContext({ sessionID: "budget-parent-B" });
+    const launched: DispatchTask[] = [];
 
     for (let i = 0; i < 10; i++) {
-      const t = await manager.launch(
-        { subagent: "helper", prompt: `work${i}`, run_in_background: true },
-        ctx,
-      );
-      expect(["running", "pending"]).toContain(t.status);
-      // No budget error of any kind
-      if (t.error) {
-        expect(t.error).not.toMatch(/budget/i);
-      }
-    }
-  });
-});
-
-// ── T2: Completion does not gate subsequent launches ───────────────
-
-describe("T2: completing tasks does NOT gate further launches", () => {
-  it("after 2 background tasks complete, more launches still succeed", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const mgr = manager as any;
-    const ctx = parentContext({ sessionID: "T2-parent" });
-
-    const t1 = await manager.launch(
-      { subagent: "helper", prompt: "a1", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t1.status);
-
-    const t2 = await manager.launch(
-      { subagent: "helper", prompt: "a2", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t2.status);
-
-    // Force-complete both tasks
-    mgr.transition(t1.id, ["running"], "completed");
-    mgr.leaveRunning(t1.id);
-    mgr.transition(t2.id, ["running"], "completed");
-    mgr.leaveRunning(t2.id);
-
-    // More launches must still succeed — completion never gates a session cap
-    const t3 = await manager.launch(
-      { subagent: "helper", prompt: "a3", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t3.status);
-
-    const t4 = await manager.launch(
-      { subagent: "helper", prompt: "a4", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t4.status);
-  });
-});
-
-// ── T3: session.deleted of the parent does not break launches ──────
-
-describe("T3: launches succeed after session.deleted of the parent", () => {
-  it("handleSessionDeleted(parentSessionId) is a no-op for launch gating", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const ctx = parentContext({ sessionID: "T3-parent" });
-
-    await manager.launch(
-      { subagent: "helper", prompt: "a1", run_in_background: true },
-      ctx,
-    );
-    await manager.launch(
-      { subagent: "helper", prompt: "a2", run_in_background: true },
-      ctx,
-    );
-
-    // session.deleted must not throw and must not gate anything
-    await manager.handleSessionDeleted(ctx.sessionID);
-
-    const t3 = await manager.launch(
-      { subagent: "helper", prompt: "a3", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t3.status);
-  });
-});
-
-// ── T4: session.idle does not gate launches ────────────────────────
-
-describe("T4: launches succeed after session.idle", () => {
-  it("after handleSessionIdle, further launches still succeed", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const ctx = parentContext({ sessionID: "T4-parent" });
-
-    await manager.launch(
-      { subagent: "helper", prompt: "a1", run_in_background: true },
-      ctx,
-    );
-    await manager.launch(
-      { subagent: "helper", prompt: "a2", run_in_background: true },
-      ctx,
-    );
-
-    // Idle event must not reset or gate a session budget
-    await manager.handleSessionIdle(ctx.sessionID);
-
-    const t3 = await manager.launch(
-      { subagent: "helper", prompt: "a3", run_in_background: true },
-      ctx,
-    );
-    expect(["running", "pending"]).toContain(t3.status);
-  });
-});
-
-// ── T5: No session cap — arbitrary launch counts succeed ───────────
-
-describe("T5: unbounded — 20 launches across parents all succeed", () => {
-  it("can launch 20 tasks across 2 parents without any budget rejection", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const ctxA = parentContext({ sessionID: "T5-parent-A" });
-    const ctxB = parentContext({ sessionID: "T5-parent-B" });
-
-    for (let i = 0; i < 10; i++) {
-      const ta = await manager.launch(
+      const a = await manager.launch(
         { subagent: "helper", prompt: `a${i}`, run_in_background: true },
         ctxA,
       );
-      const tb = await manager.launch(
+      const b = await manager.launch(
         { subagent: "helper", prompt: `b${i}`, run_in_background: true },
         ctxB,
       );
-      // Neither parent may be rejected for a session budget
-      expect(ta.status).not.toBe("error");
-      expect(tb.status).not.toBe("error");
-      if (ta.error) {
-        expect(JSON.parse(ta.error!).error).not.toBe("Session budget exhausted");
-      }
-      if (tb.error) {
-        expect(JSON.parse(tb.error!).error).not.toBe("Session budget exhausted");
-      }
+      expect(a.status).toBe("running");
+      expect(a.error).toBeUndefined();
+      expect(b.status).toBe("running");
+      expect(b.error).toBeUndefined();
+      launched.push(a, b);
     }
+    expect(manager.getTasksByParent("budget-parent-A")).toHaveLength(10);
+    expect(manager.getTasksByParent("budget-parent-B")).toHaveLength(10);
+
+    const mgr = manager as any;
+    for (const task of launched.slice(0, 2)) {
+      mgr.transition(task.id, ["running"], "completed");
+      mgr.leaveRunning(task.id);
+    }
+    const afterA = await manager.launch(
+      { subagent: "helper", prompt: "after-a", run_in_background: true },
+      ctxA,
+    );
+    const afterB = await manager.launch(
+      { subagent: "helper", prompt: "after-b", run_in_background: true },
+      ctxB,
+    );
+    expect(afterA.status).toBe("running");
+    expect(afterB.status).toBe("running");
   });
-});
 
-// ── T6: executeSync does not throw on repeated launches ────────────
+  it("parent session deleted/idle events do not gate later launches", async () => {
+    const manager = makeManager();
+    const ctx = parentContext({ sessionID: "budget-parent-events" });
 
-describe("T6: executeSync does not throw on repeated launches", () => {
-  it("after background launches, executeSync runs repeatedly without budget errors", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
+    await manager.launch(
+      { subagent: "helper", prompt: "before-1", run_in_background: true },
+      ctx,
+    );
+    await manager.launch(
+      { subagent: "helper", prompt: "before-2", run_in_background: true },
+      ctx,
+    );
 
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const ctx = parentContext({ sessionID: "T6-parent" });
+    await manager.handleSessionDeleted(ctx.sessionID);
+    const afterDelete = await manager.launch(
+      { subagent: "helper", prompt: "after-delete", run_in_background: true },
+      ctx,
+    );
+    expect(afterDelete.status).toBe("running");
 
-    // Launch background tasks first
+    await manager.handleSessionIdle(ctx.sessionID);
+    const afterIdle = await manager.launch(
+      { subagent: "helper", prompt: "after-idle", run_in_background: true },
+      ctx,
+    );
+    expect(afterIdle.status).toBe("running");
+  });
+
+  it("keeps executeSync and reopenForContinuation working after background launches", async () => {
+    const manager = makeManager();
+    const ctx = parentContext({ sessionID: "budget-parent-sync" });
+
     for (let i = 0; i < 5; i++) {
-      await manager.launch(
+      const task = await manager.launch(
         { subagent: "helper", prompt: `fill${i}`, run_in_background: true },
         ctx,
       );
+      expect(task.status).toBe("running");
     }
 
-    // executeSync must succeed repeatedly — no session budget gate
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       const result = await manager.executeSync(
         { subagent: "helper", prompt: `sync${i}`, run_in_background: false },
         ctx,
       );
       expect(result).toBe("Hello from subagent");
     }
-  });
-});
 
-// ── T7: Continuation (session_id) works unbounded ──────────────────
-
-describe("T7: reopenForContinuation works with unbounded launches", () => {
-  it("reopening a completed task as a continuation succeeds", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const mgr = manager as any;
-    const ctx = parentContext({ sessionID: "T7-parent" });
-
-    const t1 = await manager.launch(
-      { subagent: "helper", prompt: "a1", run_in_background: true },
+    const completed = await manager.launch(
+      { subagent: "helper", prompt: "reopen-me", run_in_background: true },
       ctx,
     );
-
-    // Force t1 to completed so we can reopen it
-    mgr.transition(t1.id, ["running"], "completed");
-
-    // Reopen t1 as a continuation — must succeed, no budget counting involved
+    (manager as any).transition(completed.id, ["running"], "completed");
     const reopened = await manager.reopenForContinuation(
-      t1.id,
+      completed.id,
       { subagent: "helper", prompt: "continue", run_in_background: true },
       ctx,
     );
-    expect(reopened.id).toBe(t1.id);
+    expect(reopened.id).toBe(completed.id);
     expect(reopened.status).toBe("running");
   });
-});
 
-// ── T8: Independent parents launch unbounded ───────────────────────
+  it("allows a real depth-2 background tree without budget rejection", async () => {
+    const manager = makeManager();
+    const root = await manager.launch(
+      { subagent: "helper", prompt: "root", run_in_background: true },
+      parentContext({ sessionID: "budget-depth-root", agent: "helper" }),
+    );
+    expect(root.status).toBe("running");
+    expect(root.depth).toBe(0);
 
-describe("T8: independent parents both launch unbounded", () => {
-  it("parent-A and parent-B each launch many tasks without rejection", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
+    const child = await manager.launch(
+      { subagent: "helper", prompt: "child", run_in_background: true },
+      parentContext({ sessionID: root.sessionId, agent: "helper" }),
+    );
+    expect(child.status).toBe("running");
+    expect(child.depth).toBe(1);
 
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-
-    const ctxA = parentContext({ sessionID: "T8-parent-A" });
-    const ctxB = parentContext({ sessionID: "T8-parent-B" });
-
-    // Parent-A launches 5, parent-B launches 5 — all succeed
-    for (let i = 0; i < 5; i++) {
-      const ta = await manager.launch(
-        { subagent: "helper", prompt: `a${i}`, run_in_background: true },
-        ctxA,
+    const grandchildCtx = parentContext({ sessionID: child.sessionId, agent: "helper" });
+    for (let i = 0; i < 3; i++) {
+      const grandchild = await manager.launch(
+        { subagent: "helper", prompt: `grandchild-${i}`, run_in_background: true },
+        grandchildCtx,
       );
-      expect(["running", "pending"]).toContain(ta.status);
-
-      const tb = await manager.launch(
-        { subagent: "helper", prompt: `b${i}`, run_in_background: true },
-        ctxB,
-      );
-      expect(["running", "pending"]).toContain(tb.status);
-    }
-  });
-});
-
-// ── T9: Deep tree launches unbounded ───────────────────────────────
-
-describe("T9: deep (depth-2) tree launches unbounded", () => {
-  it("a depth-2 tree of 10+ sessions all launch successfully", async () => {
-    const { DispatchManager } = await import("../../src/dispatch/core/manager.ts");
-    const { createMockClient, parentContext } = await import("./helpers.ts");
-
-    const client = createMockClient();
-    const manager = new DispatchManager(client, {
-      taskTtlMs: 100,
-    } as any);
-    const ctx = parentContext({ sessionID: "T9-root" });
-
-    // 10 launches from the root — no budget gate anywhere
-    for (let i = 0; i < 10; i++) {
-      const t = await manager.launch(
-        { subagent: "helper", prompt: `d${i}`, run_in_background: true },
-        ctx,
-      );
-      expect(["running", "pending"]).toContain(t.status);
-      if (t.error) {
-        expect(t.error).not.toMatch(/budget/i);
-      }
+      expect(grandchild.status).toBe("running");
+      expect(grandchild.depth).toBe(2);
+      expect(grandchild.error).toBeUndefined();
     }
   });
 });

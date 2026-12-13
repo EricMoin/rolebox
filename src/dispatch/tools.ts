@@ -3,13 +3,22 @@ import { writeFileWithinRoot } from "../utils/workspace-path.ts";
 import { errorText } from "../utils/error-text.ts";
 import { z } from "zod";
 import type { DispatchManager } from "./core/manager.ts";
-import type { DispatchInput, DispatchTask } from "./types.ts";
+import type { DispatchInput } from "./types.ts";
 import { metrics } from "./persistence/metrics.ts";
 import { DEFAULT_MAX_RESULT_CHARS } from "./completion/result-extractor.ts";
 import { getDataDir } from "../cli/paths.ts";
 import { parentContextFromTool, buildCompletedOutput } from "./tool-helpers.ts";
 import { createDispatchStatusTool } from "./query/task-status.ts";
 import type { CanonicalToolDef } from "../platform/types.ts";
+
+/** Shared rejection text for task-scoped tools. */
+function taskNotFound(taskId: string): string {
+  return `Task '${taskId}' not found.`;
+}
+
+function taskNotAwaitingApproval(taskId: string): string {
+  return `Task '${taskId}' is not awaiting approval.`;
+}
 
 /**
  * dispatch tools — compatibility shims over the DispatchManager.
@@ -99,30 +108,40 @@ export function createDispatchTool(
       };
 
       if (input.run_in_background) {
-        const task = input.session_id
-          ? await manager.reopenForContinuation(input.session_id, dispatchInput, parentCtx)
-          : await manager.launch(dispatchInput, parentCtx);
+        try {
+          const task = input.session_id
+            ? await manager.reopenForContinuation(input.session_id, dispatchInput, parentCtx)
+            : await manager.launch(dispatchInput, parentCtx);
 
-        if (task.status === "error" && task.error) {
+          if (task.status === "error" && task.error) {
+            return [
+              "Background task could not be launched.\n",
+              `Task ID: ${task.id}`,
+              `Description: ${input.description || "N/A"}`,
+              "",
+              `${task.error}`,
+            ].join("\n");
+          }
+
           return [
-            "Background task could not be launched.\n",
+            "Background task launched.\n",
             `Task ID: ${task.id}`,
+            `Session ID: ${task.sessionId}`,
             `Description: ${input.description || "N/A"}`,
             "",
-            `${task.error}`,
+            "You will receive a <system-reminder> notification when this task completes.",
+            "Do NOT call dispatch_output to poll — wait for the notification first.",
+            "Use dispatch_output(task_id=\"" + task.id + "\") only AFTER receiving the <system-reminder>.",
+          ].join("\n");
+        } catch (error) {
+          return [
+            "Background dispatch failed.\n",
+            `Subagent: ${input.subagent}`,
+            `Description: ${input.description || "N/A"}`,
+            "",
+            errorText(error),
           ].join("\n");
         }
-
-        return [
-          "Background task launched.\n",
-          `Task ID: ${task.id}`,
-          `Session ID: ${task.sessionId}`,
-          `Description: ${input.description || "N/A"}`,
-          "",
-          "You will receive a <system-reminder> notification when this task completes.",
-          "Do NOT call dispatch_output to poll — wait for the notification first.",
-          "Use dispatch_output(task_id=\"" + task.id + "\") only AFTER receiving the <system-reminder>.",
-        ].join("\n");
       }
 
       try {
@@ -134,7 +153,7 @@ export function createDispatchTool(
           `Subagent: ${input.subagent}`,
           `Description: ${input.description || "N/A"}`,
           "",
-          `${(error as Error).message}`,
+          errorText(error),
         ].join("\n");
       }
     },
@@ -194,7 +213,7 @@ export function createDispatchOutputTool(manager: DispatchManager): CanonicalToo
             "Task Result Error",
             "",
             `Task ID: ${input.task_id}`,
-            `Error reading result: ${(err as Error).message}`,
+            `Error reading result: ${errorText(err)}`,
           ].join("\n");
         }
         if (result.kind === "expired") {
@@ -212,17 +231,42 @@ export function createDispatchOutputTool(manager: DispatchManager): CanonicalToo
             `No task found with ID: ${input.task_id}`,
           ].join("\n");
         }
-        // fetch_error or sidecar survival — treat as completed with whatever text we have
-        return buildCompletedOutput(
-          { id: input.task_id } as DispatchTask,
-          result,
-          {
-            maxChars: input.max_chars ?? DEFAULT_MAX_RESULT_CHARS,
-            offset: input.offset ?? 0,
-            tail: input.tail,
-          },
-          dir,
-        );
+        if (result.kind === "fetch_error") {
+          return [
+            "Task Result Error",
+            "",
+            `Task ID: ${input.task_id}`,
+            `Error fetching result: ${result.error ?? "unknown error"}`,
+          ].join("\n");
+        }
+        if (result.kind === "incomplete") {
+          return [
+            "Task Incomplete",
+            "",
+            `Task ID: ${input.task_id}`,
+            result.error ?? "Task has not reached a terminal state.",
+          ].join("\n");
+        }
+        // Sidecar survival — render with whatever text we have.
+        try {
+          return buildCompletedOutput(
+            { id: input.task_id },
+            result,
+            {
+              maxChars: input.max_chars ?? DEFAULT_MAX_RESULT_CHARS,
+              offset: input.offset ?? 0,
+              tail: input.tail,
+            },
+            dir,
+          );
+        } catch (err) {
+          return [
+            "Task Result Error",
+            "",
+            `Task ID: ${input.task_id}`,
+            `Error reading result: ${errorText(err)}`,
+          ].join("\n");
+        }
       }
 
       if (task.status === "completed") {
@@ -235,19 +279,48 @@ export function createDispatchOutputTool(manager: DispatchManager): CanonicalToo
             "",
             `Task ID: ${task.id}`,
             `Description: ${task.description ?? "N/A"}`,
-            `Error reading result: ${(err as Error).message}`,
+            `Error reading result: ${errorText(err)}`,
           ].join("\n");
         }
-        return buildCompletedOutput(
-          task,
-          result,
-          {
-            maxChars: input.max_chars ?? DEFAULT_MAX_RESULT_CHARS,
-            offset: input.offset ?? 0,
-            tail: input.tail,
-          },
-          dir,
-        );
+        if (result.kind === "fetch_error") {
+          return [
+            "Task Result Error",
+            "",
+            `Task ID: ${task.id}`,
+            `Description: ${task.description ?? "N/A"}`,
+            `Status: ${task.status}`,
+            `Error fetching result: ${result.error ?? "unknown error"}`,
+          ].join("\n");
+        }
+        if (result.kind !== "ok") {
+          return [
+            "Task Result Error",
+            "",
+            `Task ID: ${task.id}`,
+            `Description: ${task.description ?? "N/A"}`,
+            `Result unavailable: ${result.error ?? result.kind}`,
+          ].join("\n");
+        }
+        try {
+          return buildCompletedOutput(
+            task,
+            result,
+            {
+              maxChars: input.max_chars ?? DEFAULT_MAX_RESULT_CHARS,
+              offset: input.offset ?? 0,
+              tail: input.tail,
+            },
+            dir,
+          );
+        } catch (err) {
+          return [
+            "Task Result Error",
+            "",
+            `Task ID: ${task.id}`,
+            `Description: ${task.description ?? "N/A"}`,
+            `Error rendering result: ${errorText(err)}`,
+          ].join("\n");
+        }
       }
 
       if (
@@ -295,13 +368,66 @@ export function createDispatchCancelTool(manager: DispatchManager): CanonicalToo
     },
     async execute(input, context) {
       if (manager.getTaskOwnership(input.task_id, context.sessionID) !== "owned") {
-        return `Task '${input.task_id}' not found.`;
+        return taskNotFound(input.task_id);
+      }
+      const task = manager.getTask(input.task_id);
+      if (!task) {
+        return taskNotFound(input.task_id);
+      }
+      if (
+        task.status === "completed" ||
+        task.status === "error" ||
+        task.status === "cancelled" ||
+        task.status === "timeout"
+      ) {
+        return `Task '${input.task_id}' is already ${task.status} and cannot be cancelled.`;
       }
       const cancelled = await manager.cancelTask(input.task_id);
       if (!cancelled) {
-        return `Task '${input.task_id}' not found.`;
+        return `Task '${input.task_id}' could not be cancelled (status: ${task.status}).`;
       }
       return `Task '${input.task_id}' cancelled.`;
+    },
+  });
+}
+
+export function createDispatchApproveTool(manager: DispatchManager): CanonicalToolDef {
+  return defineTool({
+    description:
+      "Approve a dispatched task paused in awaiting_approval (HITL). Resolves the task to completed and notifies the parent once.",
+    args: {
+      task_id: z.string().describe("The task ID to approve"),
+    },
+    async execute(input, context) {
+      if (manager.getTaskOwnership(input.task_id, context.sessionID) !== "owned") {
+        return taskNotFound(input.task_id);
+      }
+      const approved = await manager.approveTask(input.task_id);
+      if (!approved) {
+        return taskNotAwaitingApproval(input.task_id);
+      }
+      return `Task '${input.task_id}' approved.`;
+    },
+  });
+}
+
+export function createDispatchRejectTool(manager: DispatchManager): CanonicalToolDef {
+  return defineTool({
+    description:
+      "Reject a dispatched task paused in awaiting_approval (HITL). Resolves the task to error with the provided reason and notifies the parent once.",
+    args: {
+      task_id: z.string().describe("The task ID to reject"),
+      reason: z.string().optional().describe("Reason stored on the task error"),
+    },
+    async execute(input, context) {
+      if (manager.getTaskOwnership(input.task_id, context.sessionID) !== "owned") {
+        return taskNotFound(input.task_id);
+      }
+      const rejected = await manager.rejectTask(input.task_id, input.reason);
+      if (!rejected) {
+        return taskNotAwaitingApproval(input.task_id);
+      }
+      return `Task '${input.task_id}' rejected.`;
     },
   });
 }
@@ -394,7 +520,8 @@ export function createDispatchMetricsTool(): CanonicalToolDef {
 
 /**
  * Aggregate factory returning the full compatibility `dispatch_*` tool set.
- * Keys: dispatch, dispatch_output, dispatch_status, dispatch_cancel, dispatch_metrics.
+ * Keys: dispatch, dispatch_output, dispatch_status, dispatch_cancel, dispatch_metrics,
+ * approve_task, reject_task.
  * These are real CanonicalToolDefs backed by the provided DispatchManager.
  */
 export function createDispatchTools(
@@ -409,5 +536,7 @@ export function createDispatchTools(
     dispatch_status: createDispatchStatusTool(manager),
     dispatch_cancel: createDispatchCancelTool(manager),
     dispatch_metrics: createDispatchMetricsTool(),
+    approve_task: createDispatchApproveTool(manager),
+    reject_task: createDispatchRejectTool(manager),
   };
 }

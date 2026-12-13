@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createDispatchTool } from "../../src/dispatch/tools.ts";
 import type { DispatchManager } from "../../src/dispatch/core/manager.ts";
-import { makeToolContext } from "../asset/helpers.ts";
+import { makeToolContext } from "../helpers/tool-context.ts";
 
 const lineage = new Map([
   ["engineer--worker", { parentFullId: "engineer" }],

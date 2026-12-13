@@ -166,17 +166,6 @@ describe("resolveEnvConfig", () => {
     expect(result.materializeTimeoutMs).toBe(8000);
   });
 
-  it("parses all supported env vars", () => {
-    process.env.ROLEBOX_DISPATCH_BG_STALE_MS = "600000";
-    process.env.ROLEBOX_DISPATCH_MATERIALIZE_TIMEOUT_MS = "20000";
-    process.env.ROLEBOX_DISPATCH_RESULT_RETENTION_MS = "7200000";
-
-    const result = resolveEnvConfig();
-    expect(result.backgroundStaleTimeoutMs).toBe(600000);
-    expect(result.materializeTimeoutMs).toBe(20000);
-    expect(result.resultRetentionMs).toBe(7200000);
-    expect(Object.keys(result).length).toBe(3);
-  });
   it("parses budget limit and sampling environment overrides", () => {
     process.env.ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST = "1000";
     process.env.ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST = "2000";
@@ -245,5 +234,23 @@ describe("mergeConfig", () => {
     mergeConfig(base, roleCfg);
     expect(base.materializeTimeoutMs).toBe(DEFAULT_CONFIG.materializeTimeoutMs);
     expect(roleCfg.materializeTimeoutMs).toBe(99999);
+  });
+
+  it("ignores explicit undefined in override layers instead of erasing base values", () => {
+    const roleCfg = { taskTtlMs: undefined, materializeTimeoutMs: 20000 };
+    const envCfg = { materializeTimeoutMs: undefined, resultRetentionMs: 7200000 };
+    const overrides = { resultRetentionMs: undefined, taskTtlMs: 42000 };
+    const result = mergeConfig(DEFAULT_CONFIG, roleCfg, envCfg, overrides);
+    expect(result.taskTtlMs).toBe(42000);
+    expect(result.materializeTimeoutMs).toBe(20000);
+    expect(result.resultRetentionMs).toBe(7200000);
+  });
+
+  it("applies explicit overrides above env and role layers", () => {
+    const roleCfg = { materializeTimeoutMs: 20000 };
+    const envCfg = { materializeTimeoutMs: 30000 };
+    const overrides = { materializeTimeoutMs: 40000 };
+    const result = mergeConfig(DEFAULT_CONFIG, roleCfg, envCfg, overrides);
+    expect(result.materializeTimeoutMs).toBe(40000);
   });
 });

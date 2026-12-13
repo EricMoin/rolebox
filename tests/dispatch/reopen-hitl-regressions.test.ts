@@ -1,39 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import { sessionSignalLedger } from "../../src/signal/session-signal-ledger.ts";
 import type { Message } from "../../src/session/types.ts";
+import { createDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient, makeIdleStatus, makeMessage, parentContext } from "./helpers.ts";
 
-const dirs: string[] = [];
-const managers: DispatchManager[] = [];
+const harness = createDispatchTestHarness({
+  prefix: "dispatch-regression-",
+  onCleanup: () => sessionSignalLedger.resetAll(),
+});
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const manager of managers.splice(0)) {
-    try { await manager.dispose(); } catch { /* already disposed */ }
-  }
-  sessionSignalLedger.resetAll();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  await harness.disposeAll();
 });
 
 function makeManager(client: ReturnType<typeof createMockClient>): DispatchManager {
-  const dir = mkdtempSync(join(tmpdir(), "dispatch-regression-"));
-  dirs.push(dir);
-  const manager = new DispatchManager(client, { taskTtlMs: 60_000 });
-  manager.setStoreDirectory(dir);
-  managers.push(manager);
-  return manager;
-}
-
-async function waitFor(condition: () => boolean, timeoutMs = 1000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+  return harness.newManager(client, { taskTtlMs: 60_000 });
 }
 
 interface RecordedPrompt {
@@ -77,7 +60,8 @@ describe("reopen notification dedup (RS-01)", () => {
         && p.body.noReply === false
         && (p.body.parts?.[0]?.text ?? "").includes("[ALL BACKGROUND TASKS COMPLETE]"),
     );
-    await waitFor(() => manager.hasFinalNotificationBeenSent(task.id) && finalNotices().length === 1);
+    expect(finalNotices()).toHaveLength(1);
+    expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
     // Completion #1 leaves its outbox entry queued until the sweeper tick.
     expect(internals.notifyOutbox.has(task.id)).toBe(true);
 
@@ -92,8 +76,7 @@ describe("reopen notification dedup (RS-01)", () => {
 
     messages = [...messages, makeMessage("assistant", "second answer")];
     await manager.handleTaskCompleted(task.id);
-    await waitFor(() => manager.hasFinalNotificationBeenSent(task.id) && finalNotices().length === 2);
-
+    expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
     const notices = finalNotices();
     expect(notices).toHaveLength(2);
     expect(notices[1]!.body.parts?.[0]?.text).toContain("<system-reminder>");

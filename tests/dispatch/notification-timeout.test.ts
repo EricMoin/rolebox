@@ -22,10 +22,11 @@ function makeTask(id: string, description: string): DispatchTask {
 
 describe("notifyParent prompt deadline", () => {
   it("times out a never-settling host prompt and keeps the per-parent queue moving", async () => {
+    vi.useFakeTimers();
     const state = createNotificationState();
     const calls: Array<{ id: string; text: string }> = [];
     const client = {
-      prompt: vi.fn((id: string, opts: { parts: Array<{ text?: string }> }) => {
+      prompt: vi.fn((id: string, opts: { parts?: Array<{ text?: string }> }) => {
         const text = opts.parts?.[0]?.text ?? "";
         calls.push({ id, text });
         if (text.includes("never-settling-task")) {
@@ -35,20 +36,26 @@ describe("notifyParent prompt deadline", () => {
       }),
     } as unknown as ISessionClient;
 
-    const hung = makeTask("bg_hung", "never-settling-task");
-    const next = makeTask("bg_next", "next-task");
+    try {
+      const hung = makeTask("bg_hung", "never-settling-task");
+      const next = makeTask("bg_next", "next-task");
 
-    const first = notifyParent(client, hung, 0, { state, maxRetries: 0, promptTimeoutMs: 25 });
-    const second = notifyParent(client, next, 0, { state, promptTimeoutMs: 100 });
+      const first = notifyParent(client, hung, 0, { state, maxRetries: 0, promptTimeoutMs: 25 });
+      const second = notifyParent(client, next, 0, { state, promptTimeoutMs: 100 });
 
-    const [firstResult, secondResult] = await Promise.all([first, second]);
-    expect(firstResult).toBe(false);
-    expect(secondResult).toBe(true);
-    expect(calls).toHaveLength(2);
-    expect(calls[0]!.id).toBe("parent-1");
-    expect(calls[1]!.text).toContain("next-task");
-    expect(state.hasSent(hung.id)).toBe(false);
-    expect(state.hasSent(next.id)).toBe(true);
-    state.dispose();
+      await vi.advanceTimersByTimeAsync(25);
+      const [firstResult, secondResult] = await Promise.all([first, second]);
+      expect(firstResult).toBe(false);
+      expect(secondResult).toBe(true);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.id).toBe("parent-1");
+      expect(calls[1]!.text).toContain("next-task");
+      expect(state.hasSent(hung.id)).toBe(false);
+      expect(state.hasSent(next.id)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      state.dispose();
+      vi.useRealTimers();
+    }
   });
 });

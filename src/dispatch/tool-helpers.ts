@@ -1,13 +1,6 @@
-import type { DispatchTask } from "./types.ts";
-import { applyWindow, applySidecarWindow, extractResultBlock, spillToFile, formatResultEnvelope, DEFAULT_MAX_RESULT_CHARS } from "./completion/result-extractor.ts";
-import { getDataDir } from "../cli/paths.ts";
-import { formatDuration } from "./query/format-utils.ts";
-
-/**
- * Re-exported so existing `./tool-helpers.ts` consumers keep working; the
- * implementation lives in the shared `./query/format-utils.ts`.
- */
-export { formatDuration };
+import type { MaterializedResultRef } from "./types.ts";
+import { applyWindow, applySidecarWindow, spillToFile, formatResultEnvelope } from "./completion/result-extractor.ts";
+import { formatDurationBetween } from "./query/format-utils.ts";
 
 export function parentContextFromTool(context: {
   sessionID: string;
@@ -21,24 +14,46 @@ export function parentContextFromTool(context: {
   };
 }
 
+/**
+ * Display metadata for a completed task result. Fields that may be absent
+ * when only a retained sidecar survives cleanup are optional and omitted from
+ * the rendered header instead of formatting missing timestamps/descriptions.
+ */
+export interface CompletedOutputMeta {
+  id: string;
+  description?: string;
+  startedAt?: Date;
+  completedAt?: Date;
+  sessionId?: string;
+  result?: MaterializedResultRef;
+}
+
 export function buildCompletedOutput(
-  task: DispatchTask,
+  task: CompletedOutputMeta,
   result: { text: string; resultText: string; totalChars: number },
   opts: { maxChars: number; offset?: number; limit?: number; tail?: boolean },
   dir: string,
 ): string {
-  const header = [
+  const headerLines = [
     "Task Result\n",
     `Task ID: ${task.id}`,
-    `Description: ${task.description || "N/A"}`,
-    `Duration: ${formatDuration(task)}`,
-    `Session ID: ${task.sessionId}`,
-    "",
-    "---\n",
-  ].join("\n");
+  ];
+  if (task.description !== undefined) {
+    headerLines.push(`Description: ${task.description || "N/A"}`);
+  }
+  if (task.startedAt !== undefined) {
+    headerLines.push(
+      `Duration: ${formatDurationBetween(task.startedAt, task.completedAt ?? new Date())}`,
+    );
+  }
+  if (task.sessionId !== undefined) {
+    headerLines.push(`Session ID: ${task.sessionId}`);
+  }
+  headerLines.push("", "---\n");
+  const header = headerLines.join("\n");
 
-  // Try sidecar streaming first — reads only the requested window from disk
-  // without loading the entire file into memory.
+  // Prefer the sidecar when present: sidecar windowing reads the full UTF-8
+  // file and slices by character so multi-byte text is never split mid-sequence.
   let windowed: { text: string; truncated: boolean; totalChars: number; returnedChars: number; nextOffset?: number };
   const sidecarPath = task.result?.sidecarPath;
   if (sidecarPath) {
@@ -47,10 +62,10 @@ export function buildCompletedOutput(
       windowed = sidecarResult;
     } else {
       // Sidecar missing or inaccessible — fall back to in-memory windowing
-      windowed = applyWindow(result.text ?? "", opts);
+      windowed = applyWindow(result.text, opts);
     }
   } else {
-    windowed = applyWindow(result.resultText ?? "", opts);
+    windowed = applyWindow(result.resultText, opts);
   }
 
   let spillPath: string | undefined;

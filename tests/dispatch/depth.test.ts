@@ -1,17 +1,17 @@
-import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import { createMockClient } from "./helpers.ts";
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
 import { createPathsMockPayload } from "../helpers/paths-mock.ts";
-import { tmpdir } from "node:os";
 import { vi } from "vitest";
 import { clearSentFinalNotifies, clearParentQueues } from "../../src/dispatch/notification.ts";
 import type { DispatchTask } from "../../src/dispatch/types.ts";
+import { createDispatchTestHarness } from "../helpers/dispatch.ts";
 
-afterEach(() => {
+const harness = createDispatchTestHarness({ prefix: "dispatch-depth-" });
+
+afterEach(async () => {
   clearSentFinalNotifies();
   clearParentQueues();
+  await harness.disposeAll();
 });
 
 // ── T1: computeDepth returns 0/1/2 correctly ────────────────────────
@@ -86,63 +86,46 @@ describe("T2: sync dispatch at depth 1 THROWS", () => {
 // ── T3: sync dispatch at depth 0 ALLOWED ────────────────────────────
 
 describe("T3: sync dispatch at depth 0 ALLOWED", () => {
-  it("does NOT throw depth error when no parent task exists", async () => {
+  it("returns the sync result when no parent task exists (depth guard passes)", async () => {
     const manager = makeDepthManager();
     const ctx = { sessionID: "shallow-session", agent: "shallow-agent", directory: "/tmp" };
 
-    // No mapping exists — computeDepth returns 0
-    // Use session_id to avoid budget gate; expect rejection from other guards
-    // but NOT from the depth guard
-    try {
-      await manager.executeSync(
-        { subagent: "helper", prompt: "work", run_in_background: false, session_id: "reuse-ses" },
-        ctx,
-      );
-      // If we get here, the mock client returned success — depth guard passed
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // Must NOT contain the depth error
-      expect(msg).not.toMatch(/Synchronous dispatch forbidden/);
-    }
+    const result = await manager.executeSync(
+      { subagent: "helper", prompt: "work", run_in_background: false },
+      ctx,
+    );
+
+    expect(result).toBe("Hello from subagent");
   });
 });
 
 // ── T4: background dispatch at any depth allowed ────────────────────
 
 describe("T4: background dispatch at any depth allowed", () => {
-  it("allows background launch at depth 1", async () => {
+  it.each([
+    { parentDepth: 1, sessionId: "mid-session" },
+    { parentDepth: 2, sessionId: "deep2-session" },
+  ])("allows background launch from a depth-$parentDepth parent", async ({ parentDepth, sessionId }) => {
     const manager = makeDepthManager();
     const mgr = manager as any;
-    const ctx = { sessionID: "mid-session", agent: "mid-agent", directory: "/tmp" };
-
-    const midTask = makeDepthTask({ id: "mid-task", depth: 1, sessionId: "mid-session" });
-    mgr.tasks.set("mid-task", midTask);
-    mgr.sessionToTask.set("mid-session", "mid-task");
+    const ctx = { sessionID: sessionId, agent: "parent-agent", directory: "/tmp" };
+    const parentTask = makeDepthTask({
+      id: `parent-task-${parentDepth}`,
+      depth: parentDepth,
+      sessionId,
+    });
+    mgr.tasks.set(parentTask.id, parentTask);
+    mgr.sessionToTask.set(sessionId, parentTask.id);
 
     const task = await manager.launch(
       { subagent: "helper", prompt: "bg-deep", run_in_background: true },
       ctx,
     );
 
-    // Should not be rejected for depth — no depth check exists in launch()
-    expect(task.status).not.toBe("error");
-  });
-
-  it("allows background launch at depth 2", async () => {
-    const manager = makeDepthManager();
-    const mgr = manager as any;
-    const ctx = { sessionID: "deep2-session", agent: "deep2-agent", directory: "/tmp" };
-
-    const deepTask = makeDepthTask({ id: "deep2-task", depth: 2, sessionId: "deep2-session" });
-    mgr.tasks.set("deep2-task", deepTask);
-    mgr.sessionToTask.set("deep2-session", "deep2-task");
-
-    const task = await manager.launch(
-      { subagent: "helper", prompt: "bg-deeper", run_in_background: true },
-      ctx,
-    );
-
-    expect(task.status).not.toBe("error");
+    expect(task.status).toBe("running");
+    expect(task.depth).toBe(parentDepth + 1);
+    expect(task.sessionId).toBeTruthy();
+    expect(task.error).toBeUndefined();
   });
 });
 
@@ -150,10 +133,7 @@ describe("T4: background dispatch at any depth allowed", () => {
 
 describe("T5: depth survives serialize→recover", () => {
   it("preserves depth through save→load round-trip", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "depth-test-"));
-    const cleanup = () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    };
+    const dir = harness.tempStoreDir("depth-test-");
 
     vi.resetModules();
     vi.doMock("../../src/cli/paths", () => createPathsMockPayload({
@@ -173,15 +153,10 @@ describe("T5: depth survives serialize→recover", () => {
     const restored = loaded!.tasks.get("persist-test");
     expect(restored).toBeDefined();
     expect(restored!.depth).toBe(2);
-
-    cleanup();
   });
 
   it("defaults depth to 0 for tasks saved before v5 schema", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "depth-default-test-"));
-    const cleanup = () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    };
+    const dir = harness.tempStoreDir("depth-default-test-");
 
     vi.resetModules();
     vi.doMock("../../src/cli/paths", () => createPathsMockPayload({
@@ -206,20 +181,16 @@ describe("T5: depth survives serialize→recover", () => {
     expect(restored).toBeDefined();
     // Should default to 0
     expect(restored!.depth).toBe(0);
-
-    cleanup();
   });
 });
 
 // ── Helpers ─────────────────────────────────────────────────────────
 
 function makeDepthManager() {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
   const client = createMockClient();
-  return new DispatchManager(client, {
-    maxConcurrent: 10,
-    taskTtlMs: 100,
-  } as any) as InstanceType<typeof DispatchManager>;
+  return harness.newManager(client, {
+    taskTtlMs: 60_000,
+  } as any);
 }
 
 function makeDepthTask(overrides: Partial<DispatchTask> & Record<string, unknown> = {}): DispatchTask {

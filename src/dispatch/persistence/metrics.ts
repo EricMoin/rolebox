@@ -5,8 +5,10 @@
  * observability of the dispatch subsystem. No HTTP server — snapshots are
  * consumed programmatically or exposed via other means (e.g., health check).
  *
- * Gated via ROLEBOX_METRICS env var. When unset or falsy, all methods are
- * NO-OPs and snapshot() returns an empty structure.
+ * Gated via ROLEBOX_METRICS env var. When unset or falsy, non-core counters/
+ * gauges and all histograms are excluded from snapshot(); the core health
+ * counters/gauges listed in CORE_METRIC_NAMES still accumulate and appear in
+ * snapshot() so health checks can report them without metrics enabled.
  */
 
 // ── Histogram bucket boundaries (milliseconds) ───────────────────────
@@ -92,7 +94,7 @@ export class Gauge {
  * A histogram with fixed, named bucket boundaries (milliseconds).
  *
  * Buckets consume bounded memory regardless of observation count:
- * only the 11 predefined buckets are tracked.
+ * only the fixed set in HISTOGRAM_BUCKETS is tracked.
  *
  * Labels must be low-cardinality only (agent id, status, concurrency key).
  * Do NOT use high-cardinality labels like taskId or sessionId.
@@ -110,6 +112,8 @@ export class Histogram {
   }
 
   observe(value: number): void {
+    // Non-finite observations would permanently poison sum/count statistics.
+    if (!Number.isFinite(value)) return;
     this._sum += value;
     this._count++;
     for (const boundary of HISTOGRAM_BUCKETS) {
@@ -139,8 +143,8 @@ export class Histogram {
  * distinct metrics under the same name.
  *
  * When `enabled` is false (default: read from ROLEBOX_METRICS env var),
- * all metric creation returns NO-OP wrappers and snapshot() returns an
- * empty structure.
+ * non-core counters/gauges and all histograms stay out of snapshot(); core
+ * health counters/gauges are still cached and reported, with histograms empty.
  */
 export class MetricsRegistry {
   private enabled: boolean;

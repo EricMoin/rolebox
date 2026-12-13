@@ -1,6 +1,7 @@
 import { linkSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createSubLogger } from "../../logger.ts";
 import { uniqueTmpPath } from "../../function/fs-util.ts";
+import { unrefTimer } from "../core/timer-utils.ts";
 
 const log = createSubLogger("state-lock");
 
@@ -24,7 +25,7 @@ export const StaleLockTimeoutMs = 300_000;
 /** How often a held lock refreshes lastHeartbeat (1/3 of the stale timeout). */
 export const HeartbeatIntervalMs = Math.floor(StaleLockTimeoutMs / 3);
 
-interface LockResult {
+export interface LockResult {
   ok: boolean;
   heldByPid?: number;
   release: () => void;
@@ -34,20 +35,26 @@ function readLockData(path: string): LockData | null {
   try {
     const raw = readFileSync(path, "utf-8");
     const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      typeof (parsed as Record<string, unknown>).pid === "number" &&
-      typeof (parsed as Record<string, unknown>).startedAt === "number"
-    ) {
+    if (typeof parsed === "object" && parsed !== null) {
       const record = parsed as Record<string, unknown>;
-      return {
-        pid: record.pid as number,
-        startedAt: record.startedAt as number,
-        lastHeartbeat: typeof record.lastHeartbeat === "number"
-          ? record.lastHeartbeat
-          : record.startedAt as number,
-      };
+      const pid = record.pid;
+      const startedAt = record.startedAt;
+      const lastHeartbeat = record.lastHeartbeat;
+      if (
+        typeof pid === "number" &&
+        Number.isInteger(pid) &&
+        pid > 0 &&
+        typeof startedAt === "number" &&
+        Number.isFinite(startedAt)
+      ) {
+        return {
+          pid,
+          startedAt,
+          lastHeartbeat: typeof lastHeartbeat === "number" && Number.isFinite(lastHeartbeat)
+            ? lastHeartbeat
+            : startedAt,
+        };
+      }
     }
     return null;
   } catch {
@@ -68,14 +75,6 @@ function pidAlive(pid: number): boolean | null {
       ? (err as { code?: unknown }).code
       : undefined;
     if (code === "ESRCH") return false;
-    return null;
-  }
-}
-
-function safePidAlive(pid: number): boolean | null {
-  try {
-    return pidAlive(pid);
-  } catch {
     return null;
   }
 }
@@ -143,6 +142,11 @@ function releaseLock(path: string, ownedPid: number, ownedStartedAt: number): vo
   const existing = readLockData(path);
   if (!existing) return;
   if (existing.pid !== ownedPid || existing.startedAt !== ownedStartedAt) return;
+  // Residual TOCTOU: the identity check and unlink are separate filesystem
+  // operations. If our lock were reclaimed between them (e.g. after a long
+  // EPERM heartbeat stall) and another process acquired it, this unlink could
+  // remove that newer lock. Reclaim requires an explicit guard file, so this
+  // window only exists after abnormal liveness failures.
   try {
     unlinkSync(path);
   } catch {
@@ -154,7 +158,7 @@ function ownedResult(path: string, data: LockData): LockResult {
   const refresh = setInterval(() => {
     refreshHeartbeat(path, data.pid, data.startedAt);
   }, HeartbeatIntervalMs);
-  (refresh as unknown as { unref?: () => void }).unref?.();
+  unrefTimer(refresh);
 
   let released = false;
   return {
@@ -191,9 +195,9 @@ function reclaimLock(
   if (!guard) {
     const existingGuard = readLockData(guardFile);
     const stale = !existingGuard
-      || safePidAlive(existingGuard.pid) === false
+      || pidAlive(existingGuard.pid) === false
       || (existingGuard.pid !== process.pid
-        && safePidAlive(existingGuard.pid) === null
+        && pidAlive(existingGuard.pid) === null
         && Date.now() - existingGuard.lastHeartbeat > StaleLockTimeoutMs);
     if (stale) {
       // Best-effort removal of an abandoned reclaim guard; the next acquirer
@@ -256,7 +260,7 @@ function acquireInternal(statePath: string): LockResult {
       continue;
     }
 
-    const alive = safePidAlive(existing.pid);
+    const alive = pidAlive(existing.pid);
     if (alive === true) {
       // Never steal a lock from a live process — heartbeats keep active
       // long-running hosts fresh, and age alone is not proof of abandonment.
@@ -267,7 +271,7 @@ function acquireInternal(statePath: string): LockResult {
     if (alive === false) {
       log.warn(`Reclaiming lock held by dead pid ${existing.pid}: "${statePath}"`);
       const outcome = reclaimLock(lp, (current) =>
-        current === null || (sameLock(current, existing!) && safePidAlive(current.pid) === false));
+        current === null || (sameLock(current, existing!) && pidAlive(current.pid) === false));
       if (outcome === "busy") return denied(existing.pid);
       continue;
     }
@@ -277,7 +281,7 @@ function acquireInternal(statePath: string): LockResult {
       log.warn(`Stale unverifiable lock reclaimed: "${statePath}" held by pid ${existing.pid} for >${StaleLockTimeoutMs}ms`);
       const outcome = reclaimLock(lp, (current) =>
         current === null || (sameLock(current, existing!) &&
-          safePidAlive(current.pid) === null &&
+          pidAlive(current.pid) === null &&
           Date.now() - current.lastHeartbeat > StaleLockTimeoutMs));
       if (outcome === "busy") return denied(existing.pid);
       continue;

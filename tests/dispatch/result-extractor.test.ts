@@ -13,8 +13,6 @@ import {
   resultSidecarExists,
   cleanupOrphanSidecars,
   ORPHAN_SIDECAR_RETENTION_MS,
-  RESULT_FENCE,
-  DEFAULT_MAX_RESULT_CHARS,
 } from "../../src/dispatch/completion/result-extractor.ts";
 import * as fs from "node:fs";
 import { join, isAbsolute } from "node:path";
@@ -139,9 +137,32 @@ describe("applyWindow", () => {
     const r = applyWindow(lorem, { maxChars: 20, offset: 7, limit: 10 });
     expect(r.text).toBe(lorem.slice(7, 7 + 10));
     expect(r.returnedChars).toBe(10);
-    expect(r.totalChars).toBe(lorem.length - 7);
+    expect(r.totalChars).toBe(lorem.length);
     expect(r.nextOffset).toBe(17);
     expect(r.truncated).toBe(true);
+  });
+
+  it("reports the full text length as totalChars even past the end", () => {
+    const pastEnd = applyWindow(lorem, { maxChars: 50, offset: 9999 });
+    expect(pastEnd.totalChars).toBe(lorem.length);
+    expect(pastEnd.text).toBe("");
+
+    const empty = applyWindow("", { maxChars: 50, offset: 10 });
+    expect(empty.totalChars).toBe(0);
+    expect(empty.text).toBe("");
+  });
+
+  it("clamps negative offsets and limits instead of using negative slice indices", () => {
+    const negativeOffset = applyWindow(lorem, { maxChars: 5, offset: -10 });
+    expect(negativeOffset.text).toBe(lorem.slice(0, 5));
+    expect(negativeOffset.totalChars).toBe(lorem.length);
+    expect(negativeOffset.nextOffset).toBe(5);
+
+    const negativeLimit = applyWindow(lorem, { maxChars: 20, offset: 0, limit: -5 });
+    expect(negativeLimit.text).toBe("");
+    expect(negativeLimit.returnedChars).toBe(0);
+    expect(negativeLimit.truncated).toBe(false);
+    expect(negativeLimit.nextOffset).toBeUndefined();
   });
 
   it("caps returned chars to maxChars even when limit > maxChars", () => {
@@ -173,6 +194,7 @@ describe("applyWindow", () => {
     expect(r.returnedChars).toBe(0);
     expect(r.truncated).toBe(false);
     expect(r.nextOffset).toBeUndefined();
+    expect(r.totalChars).toBe(lorem.length);
   });
 
   it("offset defaults to 0, limit defaults to maxChars", () => {
@@ -371,7 +393,7 @@ describe("readSidecarWindow", () => {
   });
 
   it("returns null for missing sidecar file", () => {
-    const result = readSidecarWindow("/nonexistent/path.txt", 0, 100);
+    const result = readSidecarWindow(join(testDir, "missing.txt"), 0, 100);
     expect(result).toBeNull();
   });
 
@@ -450,7 +472,7 @@ describe("readSidecarTail", () => {
   });
 
   it("returns null for missing file", () => {
-    const result = readSidecarTail("/nonexistent.txt", 100);
+    const result = readSidecarTail(join(testDir, "missing.txt"), 100);
     expect(result).toBeNull();
   });
 
@@ -507,7 +529,7 @@ describe("applySidecarWindow", () => {
     expect(result!.text).toBe("fghij");
     expect(result!.returnedChars).toBe(5);
     expect(result!.truncated).toBe(true);
-    expect(result!.totalChars).toBe(content.length - 5);
+    expect(result!.totalChars).toBe(content.length);
     expect(result!.nextOffset).toBe(10);
   });
 
@@ -535,7 +557,7 @@ describe("applySidecarWindow", () => {
   });
 
   it("returns null for missing sidecar", () => {
-    const result = applySidecarWindow("/nonexistent.txt", { maxChars: 100 }, 1000);
+    const result = applySidecarWindow(join(testDir, "missing.txt"), { maxChars: 100 }, 1000);
     expect(result).toBeNull();
   });
 
@@ -548,7 +570,7 @@ describe("applySidecarWindow", () => {
     expect(result!.text).toBe("");
     expect(result!.returnedChars).toBe(0);
     expect(result!.truncated).toBe(false);
-    expect(result!.totalChars).toBe(0);
+    expect(result!.totalChars).toBe(content.length);
   });
 
   it("streams a window from a large (500KB+) sidecar", () => {
@@ -598,18 +620,6 @@ describe("resultSidecarExists", () => {
     expect(resultSidecarExists(path)).toBe(true);
     fs.unlinkSync(path);
     expect(resultSidecarExists(path)).toBe(false);
-  });
-});
-
-// ── Constants ────────────────────────────────────────────────────────
-
-describe("constants", () => {
-  it("RESULT_FENCE equals 'result'", () => {
-    expect(RESULT_FENCE).toBe("result");
-  });
-
-  it("DEFAULT_MAX_RESULT_CHARS equals 16000", () => {
-    expect(DEFAULT_MAX_RESULT_CHARS).toBe(16000);
   });
 });
 
@@ -677,13 +687,15 @@ describe("cleanupOrphanSidecars", () => {
   });
 
   it("is a no-op when results directory does not exist", () => {
+    const missingWorkspace = join(testDir, "missing-workspace");
     const cleaned = cleanupOrphanSidecars(
-      "/tmp/nonexistent-dir-orphan-test",
+      missingWorkspace,
       new Set<string>(),
       ORPHAN_SIDECAR_RETENTION_MS,
     );
 
     expect(cleaned).toBe(0);
+    expect(fs.existsSync(join(missingWorkspace, ".rolebox"))).toBe(false);
   });
 
   it("handles mixed: deletes old orphans, preserves active and recent", () => {

@@ -6,14 +6,22 @@ import type { ResolvedRole } from "../../types.ts";
 import { MemoryStore } from "../../memory/store.ts";
 import { createSubLogger } from "../../logger.ts";
 import { isAbsolute } from "node:path";
+import { withTimeout } from "../core/with-timeout.ts";
 
 const log = createSubLogger("context-assemble");
+
+/** Per-call deadline for session listing/message reads during assembly. */
+export const SESSION_SEARCH_TIMEOUT_MS = 5_000;
 
 interface ContextAssembleDeps {
   dispatchManager: DispatchManager;
   sessionClient: ISessionClient;
   resolvedRoles: ResolvedRole[];
   directory: string;
+}
+
+function partText(part: { type: string; text?: unknown }): string | undefined {
+  return part.type === "text" && typeof part.text === "string" ? part.text : undefined;
 }
 
 export function createContextAssembleTool(deps: ContextAssembleDeps) {
@@ -47,6 +55,13 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
 
       const topic = input.topic;
       const topicLower = topic.toLowerCase();
+      const failures: Array<{ source: string; message: string }> = [];
+      const recordFailure = (source: string, err: unknown): void => {
+        failures.push({
+          source,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      };
 
       // ── Source 1: Memory ──────────────────────────────────────────────────
       let memorySection = "";
@@ -69,6 +84,7 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
           }
         } catch (err) {
           log.warn("memory search failed", { topic, error: String(err) });
+          recordFailure("memory", err);
           memorySection = "### Memory Matches\n- _(search failed)_";
         }
       }
@@ -77,12 +93,11 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
       let taskSection = "";
       if (activeSources.includes("task")) {
         try {
-          const allTasks = typeof (deps.dispatchManager as any).getAllTasks === "function"
-            ? (deps.dispatchManager as any).getAllTasks()
+          const allTasks = typeof deps.dispatchManager.getAllTasks === "function"
+            ? deps.dispatchManager.getAllTasks()
             : [];
-
           const matchingTasks = allTasks
-            .filter((t: any) => {
+            .filter((t) => {
               const searchText = [
                 t.prompt ?? "",
                 t.description ?? "",
@@ -90,19 +105,20 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
               ].join(" ").toLowerCase();
               return searchText.includes(topicLower);
             })
-            .sort((a: any, b: any) => b.startedAt.getTime() - a.startedAt.getTime())
+            .sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())
             .slice(0, 5);
 
           if (matchingTasks.length > 0) {
             taskSection = "### Task Matches\n" +
               matchingTasks
-                .map((t: any) =>
+                .map((t) =>
                   `- **${t.id}** (${t.agent}, ${t.status}): ${(t.description || t.prompt || "").slice(0, 150)}`,
                 )
                 .join("\n");
           }
         } catch (err) {
           log.warn("task search failed", { topic, error: String(err) });
+          recordFailure("task", err);
           taskSection = "### Task Matches\n- _(search failed)_";
         }
       }
@@ -150,6 +166,7 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
           }
         } catch (err) {
           log.warn("asset search failed", { topic, error: String(err) });
+          recordFailure("asset", err);
           assetSection = "### Asset Matches\n- _(search failed)_";
         }
       }
@@ -158,53 +175,89 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
       let sessionSection = "";
       if (activeSources.includes("session")) {
         try {
-          const sessions = await deps.sessionClient.list(deps.directory);
+          const sessions = await withTimeout(
+            deps.sessionClient.list(deps.directory),
+            SESSION_SEARCH_TIMEOUT_MS,
+            "context-assemble:session.list",
+          );
           const recentSessions = sessions.slice(0, 5);
           const sessionMatches: string[] = [];
+          let sessionFailures = 0;
+          let firstSessionError: unknown;
 
           for (const sess of recentSessions) {
-            if (sess.title && sess.title.toLowerCase().includes(topicLower)) {
-              sessionMatches.push(`- Session: ${sess.title} (${sess.id})`);
-              continue;
-            }
+            try {
+              if (sess.title && sess.title.toLowerCase().includes(topicLower)) {
+                sessionMatches.push(`- Session: ${sess.title} (${sess.id})`);
+                if (sessionMatches.length >= 5) break;
+                continue;
+              }
 
-            // Search messages content
-            const msgs = await deps.sessionClient.messages(sess.id, {
-              directory: deps.directory,
-              limit: 20,
-            });
-
-            for (const msg of msgs) {
-              for (const part of msg.parts) {
-                if (part.type === "text" && (part as any).text) {
-                  const text = (part as any).text as string;
-                  if (text.toLowerCase().includes(topicLower)) {
-                    const snippet = text.slice(0, 150);
-                    sessionMatches.push(
-                      `- Session: ${sess.title || sess.id} — "${snippet}..."`,
-                    );
+              // Search message content — record at most one summary match per session.
+              const msgs = await withTimeout(
+                deps.sessionClient.messages(sess.id, {
+                  directory: deps.directory,
+                  limit: 20,
+                }),
+                SESSION_SEARCH_TIMEOUT_MS,
+                `context-assemble:session.messages:${sess.id}`,
+              );
+              let matchedText: string | undefined;
+              for (const msg of msgs) {
+                for (const part of msg.parts) {
+                  const text = partText(part);
+                  if (text !== undefined && text.toLowerCase().includes(topicLower)) {
+                    matchedText = text;
                     break;
                   }
                 }
+                if (matchedText !== undefined) break;
               }
-              if (sessionMatches.length >= 5) break;
+              if (matchedText !== undefined) {
+                const snippet = matchedText.slice(0, 150);
+                sessionMatches.push(
+                  `- Session: ${sess.title || sess.id} — "${snippet}..."`,
+                );
+                if (sessionMatches.length >= 5) break;
+              }
+            } catch (err) {
+              // One unreadable/timed-out session must not discard matches
+              // already collected from other sessions.
+              sessionFailures++;
+              firstSessionError ??= err;
+              log.warn("session search failed for session", {
+                sessionId: sess.id,
+                topic,
+                error: String(err),
+              });
             }
-            if (sessionMatches.length >= 5) break;
           }
 
           if (sessionMatches.length > 0) {
             sessionSection = "### Session Matches\n" + sessionMatches.join("\n");
+            if (sessionFailures > 0) {
+              sessionSection += `\n- _(${sessionFailures} session(s) skipped due to read errors)_`;
+            }
+          } else if (sessionFailures > 0) {
+            throw firstSessionError;
           }
         } catch (err) {
           log.warn("session search failed", { topic, error: String(err) });
+          recordFailure("session", err);
           sessionSection = "### Session Matches\n- _(search failed)_";
         }
       }
 
       // ── Truncate each section to budget ───────────────────────────────────
+      const truncateMarker = "\n\n_(truncated to fit token budget)_";
       const truncate = (text: string, maxChars: number): string => {
         if (text.length <= maxChars) return text;
-        return text.slice(0, maxChars) + "\n\n_(truncated to fit token budget)_";
+        if (maxChars <= 0) return "";
+        const marker = truncateMarker.length <= maxChars
+          ? truncateMarker
+          : truncateMarker.slice(0, maxChars);
+        const bodyBudget = Math.max(0, maxChars - marker.length);
+        return text.slice(0, bodyBudget) + marker;
       };
 
       memorySection = truncate(memorySection, charsPerSource);
@@ -216,7 +269,16 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
       const allEmpty = [memorySection, taskSection, assetSection, sessionSection]
         .every((s) => s.length === 0 || s.includes("_(search failed)_"));
 
+      if (failures.length === activeSources.length) {
+        const details = failures.map((f) => `${f.source}: ${f.message}`).join("; ");
+        return `Context assembly failed for '${topic}' — all ${activeSources.length} source(s) failed: ${details}`;
+      }
+
       if (allEmpty) {
+        if (failures.length > 0) {
+          const details = failures.map((f) => `${f.source}: ${f.message}`).join("; ");
+          return `No matches found for '${topic}' in the successful sources; failed sources: ${details}`;
+        }
         return `No matches found for '${topic}' across any source.`;
       }
 
@@ -227,6 +289,9 @@ export function createContextAssembleTool(deps: ContextAssembleDeps) {
         `**Topic:** ${topic}`,
         `**Budget:** ${maxTokens} tokens (${activeSources.length} sources, ~${budgetPerSource} tokens each)`,
         `**Sources:** ${activeSources.join(", ")}`,
+        ...(failures.length > 0
+          ? [`**Failed sources:** ${failures.map((f) => `${f.source} (${f.message})`).join("; ")}`]
+          : []),
         "",
         "---",
         "",

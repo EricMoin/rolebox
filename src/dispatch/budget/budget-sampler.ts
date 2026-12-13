@@ -1,8 +1,39 @@
-import type { CompletionOrchestratorDeps } from "../completion/completion-orchestrator.ts";
-import { DEFAULT_BUDGET_SAMPLE_INTERVAL_MS, MATERIALIZE_TIMEOUT_MS } from "../config.ts";
+import type { ISessionClient } from "../../platform/ports/session-client.ts";
+import type { DispatchTask, TaskEventState } from "../types.ts";
+import type { BudgetTracker } from "./budget-tracker.ts";
+import type { OrchestratorConfigDeps } from "../completion/orchestrator-config.ts";
+import {
+  effectiveBudgetSampleIntervalMs,
+  effectiveConfigForAgent,
+  hasConfiguredBudgetLimits,
+} from "../completion/orchestrator-config.ts";
+import {
+  DEFAULT_BUDGET_SAMPLE_INTERVAL_MS,
+  MATERIALIZE_TIMEOUT_MS,
+} from "../config.ts";
 import { debugLog, infoLog } from "../core/debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
 import { withTimeout } from "../core/with-timeout.ts";
+import { recordObservedTranscript } from "../core/task-observation.ts";
+import { ExclusiveRunner, ManagedInterval } from "../core/timer-utils.ts";
+
+/**
+ * Minimal dependency surface consumed by the periodic budget sampler.
+ * `CompletionOrchestratorDeps` structurally satisfies this interface.
+ */
+export interface BudgetSamplerDeps extends OrchestratorConfigDeps {
+  /** Live task records (running tasks are sampled). */
+  tasks: ReadonlyMap<string, DispatchTask>;
+  /** Session → task id routing map shared with the orchestrator. */
+  sessionToTask: ReadonlyMap<string, string>;
+  /** Per-task evaluation state updated from observed transcripts (optional in focused tests). */
+  eventState?: ReadonlyMap<string, TaskEventState>;
+  budgetTracker: BudgetTracker;
+  /** Only transcript reads are needed from the session client. */
+  client: Pick<ISessionClient, "messages">;
+  /** Cancel a task when a session budget limit is exceeded. */
+  cancelTask: (taskId: string) => Promise<boolean>;
+}
 
 interface UsageSnapshot {
   input: number;
@@ -11,41 +42,39 @@ interface UsageSnapshot {
 }
 
 interface SamplerState {
-  /** True while a sample pass is running — overlapping timer ticks are skipped. */
-  inFlight: boolean;
+  /** Guards against overlapping sample passes (timer ticks and direct calls). */
+  guard: ExclusiveRunner;
   /** Last observed cumulative usage per dispatched session (not delta already recorded). */
   observed: Map<string, UsageSnapshot>;
+  /** Last time a session was sampled (per-role sampling interval throttle). */
+  lastSampledAt: Map<string, number>;
 }
 
-const samplerStates = new WeakMap<CompletionOrchestratorDeps, SamplerState>();
+const samplerStates = new WeakMap<BudgetSamplerDeps, SamplerState>();
 
-function stateFor(deps: CompletionOrchestratorDeps): SamplerState {
+function stateFor(deps: BudgetSamplerDeps): SamplerState {
   let state = samplerStates.get(deps);
   if (!state) {
-    state = { inFlight: false, observed: new Map() };
+    state = { guard: new ExclusiveRunner(), observed: new Map(), lastSampledAt: new Map() };
     samplerStates.set(deps, state);
   }
   return state;
 }
 
-export function startBudgetSampler(deps: CompletionOrchestratorDeps): ReturnType<typeof setInterval> | undefined {
-  const interval = deps.config.budgetSampleIntervalMs ?? DEFAULT_BUDGET_SAMPLE_INTERVAL_MS;
+export function startBudgetSampler(deps: BudgetSamplerDeps): ManagedInterval | undefined {
+  const interval = effectiveBudgetSampleIntervalMs(deps);
+  if (!hasConfiguredBudgetLimits(deps)) return undefined;
 
-  const hasBudgetLimits =
-    deps.config.maxInputTokensPerRequest !== undefined ||
-    deps.config.maxOutputTokensPerRequest !== undefined ||
-    deps.config.maxCostPerRequest !== undefined ||
-    deps.config.maxInputTokensPerSession !== undefined ||
-    deps.config.maxCostPerSession !== undefined;
-
-  if (!hasBudgetLimits) return undefined;
-
-  const handle = setInterval(() => {
-    // sampleBudgetUsage serializes passes with its own in-flight guard.
-    void sampleBudgetUsage(deps);
-  }, interval);
-  if (handle && typeof handle === "object" && "unref" in handle) (handle as any).unref();
-  return handle;
+  const timer = new ManagedInterval({
+    intervalMs: interval,
+    onTick: () => sampleBudgetUsage(deps),
+    onSkip: () => debugLog("budget", "*", "sampler tick skipped — previous pass still in flight"),
+    onError: (err) => {
+      debugLog("budget", "*", `sampler pass failed: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+  timer.start();
+  return timer;
 }
 
 /**
@@ -56,23 +85,29 @@ export function startBudgetSampler(deps: CompletionOrchestratorDeps): ReturnType
  * Overlapping calls for the same manager deps are skipped while a pass is in
  * flight: `client.messages()` may take longer than the sample interval.
  */
-export async function sampleBudgetUsage(deps: CompletionOrchestratorDeps): Promise<void> {
+export async function sampleBudgetUsage(deps: BudgetSamplerDeps): Promise<void> {
   const state = stateFor(deps);
-  if (state.inFlight) {
+  if (!state.guard.tryStart()) {
     debugLog("budget", "*", "sampler tick skipped — previous pass still in flight");
     return;
   }
-  state.inFlight = true;
   const activeSessions = new Set<string>();
   try {
     for (const [sessionId, taskId] of [...deps.sessionToTask]) {
       const task = deps.tasks.get(taskId);
       if (!task || task.status !== "running") continue;
+      const taskConfig = effectiveConfigForAgent(deps, task.agent);
+      const interval = taskConfig.budgetSampleIntervalMs ?? DEFAULT_BUDGET_SAMPLE_INTERVAL_MS;
+      const lastSampled = state.lastSampledAt.get(sessionId);
+      if (deps.roleConfig && lastSampled !== undefined && Date.now() - lastSampled < interval) {
+        activeSessions.add(sessionId);
+        continue;
+      }
 
       try {
         const messages = await withTimeout(
           deps.client.messages(sessionId),
-          deps.config.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
+          taskConfig.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS,
           "budgetSampler:session.messages",
         );
 
@@ -80,11 +115,15 @@ export async function sampleBudgetUsage(deps: CompletionOrchestratorDeps): Promi
         const current = deps.tasks.get(taskId);
         if (!current || current.status !== "running") continue;
         activeSessions.add(sessionId);
+        state.lastSampledAt.set(sessionId, Date.now());
         if (!messages || messages.length === 0) continue;
+        recordObservedTranscript(current, deps.eventState?.get(taskId), messages);
 
         const cumulative: UsageSnapshot = { input: 0, output: 0, cost: 0 };
         for (const msg of messages) {
-          const info = msg.info as { cost?: number; tokens?: { input?: number; output?: number; reasoning?: number; cache?: number } };
+          // Budget accounting counts input/output tokens and cost only; cache
+          // and reasoning token fields are intentionally outside this scope.
+          const info = msg.info as { cost?: number; tokens?: { input?: number; output?: number } };
           if (info.tokens) {
             cumulative.input += info.tokens.input ?? 0;
             cumulative.output += info.tokens.output ?? 0;
@@ -122,7 +161,7 @@ export async function sampleBudgetUsage(deps: CompletionOrchestratorDeps): Promi
           }
         }
 
-        const requestCheck = deps.budgetTracker.isRequestBudgetExceeded(current.parentSessionId);
+        const requestCheck = deps.budgetTracker.isRequestBudgetExceeded(current.parentSessionId, taskConfig);
         if (requestCheck.exceeded) {
           const reason = requestCheck.reason ?? "Request budget exceeded";
           const cancelled = await cancelParentTasks(deps, current.parentSessionId, reason);
@@ -133,7 +172,7 @@ export async function sampleBudgetUsage(deps: CompletionOrchestratorDeps): Promi
           continue;
         }
 
-        const sessionCheck = deps.budgetTracker.isSessionBudgetExceeded(sessionId);
+        const sessionCheck = deps.budgetTracker.isSessionBudgetExceeded(sessionId, taskConfig);
         if (sessionCheck.exceeded) {
           infoLog("budget", taskId, `session budget exceeded — cancelling: ${sessionCheck.reason}`);
           metrics.counter("dispatch_rejected_total", { reason: "session-budget-exceeded" }).inc();
@@ -151,13 +190,18 @@ export async function sampleBudgetUsage(deps: CompletionOrchestratorDeps): Promi
         state.observed.delete(sessionId);
       }
     }
+    for (const sessionId of [...state.lastSampledAt.keys()]) {
+      if (!activeSessions.has(sessionId)) {
+        state.lastSampledAt.delete(sessionId);
+      }
+    }
   } finally {
-    state.inFlight = false;
+    state.guard.finish();
   }
 }
 
 async function cancelParentTasks(
-  deps: CompletionOrchestratorDeps,
+  deps: BudgetSamplerDeps,
   parentSessionId: string,
   reason: string,
 ): Promise<number> {

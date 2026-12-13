@@ -21,9 +21,10 @@ import {
 } from "node:fs";
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { uniqueTmpPath } from "../../function/fs-util.ts";
+import { renameWithReplacementSync, uniqueTmpPath } from "../../function/fs-util.ts";
 
 import { logEvent } from "../../log/index.ts";
+import { createSubLogger } from "../../logger.ts";
 import type { CheckpointData, CheckpointStore } from "../types.checkpoint.ts";
 
 /** Maximum checkpoints retained per task. Older entries are evicted (FIFO). */
@@ -31,6 +32,7 @@ export const MAX_CHECKPOINTS_PER_TASK = 100;
 
 /** Serialize checkpoint file read-modify-write operations per task file. */
 const checkpointLocks = new Map<string, Promise<void>>();
+const log = createSubLogger("dispatch:checkpoint");
 
 function withCheckpointLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
   const previous = checkpointLocks.get(filePath);
@@ -54,6 +56,70 @@ function withCheckpointLock<T>(filePath: string, fn: () => Promise<T>): Promise<
   return run;
 }
 
+
+function isErrnoCode(err: unknown, code: string): boolean {
+  return typeof err === "object" && err !== null && (err as NodeJS.ErrnoException).code === code;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+/** Runtime validator for one checkpoint record read from disk. */
+function isCheckpointData(value: unknown): value is CheckpointData {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.task_id !== "string" ||
+    typeof record.checkpoint_id !== "string" ||
+    typeof record.phase !== "string" ||
+    !isStringArray(record.completed_items) ||
+    !isStringArray(record.remaining_items) ||
+    typeof record.created_at !== "string" ||
+    Number.isNaN(new Date(record.created_at).getTime()) ||
+    typeof record.ttl_ms !== "number" ||
+    !Number.isFinite(record.ttl_ms)
+  ) {
+    return false;
+  }
+  if (record.metadata !== undefined) {
+    if (typeof record.metadata !== "object" || record.metadata === null || Array.isArray(record.metadata)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type ParsedCheckpointFile =
+  | { ok: true; entries: CheckpointData[]; rawCount: number; dropped: number }
+  | { ok: false };
+
+/** Parse a checkpoint JSON array, filtering entries with invalid structure. */
+function parseCheckpointFile(raw: string): ParsedCheckpointFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false };
+  }
+  if (!Array.isArray(parsed)) return { ok: false };
+  const entries: CheckpointData[] = [];
+  for (const item of parsed) {
+    if (isCheckpointData(item)) entries.push(item);
+  }
+  return {
+    ok: true,
+    entries,
+    rawCount: parsed.length,
+    dropped: parsed.length - entries.length,
+  };
+}
+
+/** True for a synchronous Enoent error. */
+function isEnoent(err: unknown): boolean {
+  return isErrnoCode(err, "ENOENT");
+}
+
 // ── FileSystemCheckpointStore ──────────────────────────────────────────────
 
 export class FileSystemCheckpointStore implements CheckpointStore {
@@ -74,6 +140,9 @@ export class FileSystemCheckpointStore implements CheckpointStore {
    * atomically (tmp file + rename).
    */
   async saveCheckpoint(taskId: string, data: CheckpointData): Promise<void> {
+    if (!isCheckpointData(data)) {
+      throw new TypeError(`Invalid checkpoint data for task '${taskId}'`);
+    }
     const dir = this.getCheckpointsDir();
     mkdirSync(dir, { recursive: true });
 
@@ -81,15 +150,35 @@ export class FileSystemCheckpointStore implements CheckpointStore {
     await withCheckpointLock(filePath, async () => {
       let entries: CheckpointData[] = [];
 
-      // Read existing entries if the file exists
+      // Read existing entries. Only a missing file starts fresh; other IO
+      // errors propagate instead of silently overwriting unknown data.
       try {
         const raw = await readFile(filePath, "utf-8");
-        entries = JSON.parse(raw) as CheckpointData[];
-        if (!Array.isArray(entries)) {
+        const parsed = parseCheckpointFile(raw);
+        if (!parsed.ok) {
+          // Isolate a structurally corrupt file instead of clobbering it.
+          const quarantinePath = `${filePath}.corrupt-${Date.now()}`;
+          try {
+            renameSync(filePath, quarantinePath);
+          } catch (err) {
+            throw new Error(
+              `Checkpoint file '${filePath}' is corrupt and could not be isolated: ${String(err)}`,
+            );
+          }
+          log.warn("Isolated corrupt checkpoint file", { taskId, quarantinePath });
           entries = [];
+        } else {
+          entries = parsed.entries;
+          if (parsed.dropped > 0) {
+            log.warn("Dropped invalid checkpoint entries", {
+              taskId,
+              dropped: parsed.dropped,
+              rawCount: parsed.rawCount,
+            });
+          }
         }
-      } catch {
-        // File does not exist or is corrupt — start fresh
+      } catch (err) {
+        if (!isEnoent(err)) throw err;
         entries = [];
       }
 
@@ -102,8 +191,8 @@ export class FileSystemCheckpointStore implements CheckpointStore {
       // Atomic unique-tmp write; rename replaces the target without a window.
       const tmp = uniqueTmpPath(filePath);
       try {
-        await writeFile(tmp, JSON.stringify(entries, null, 2), "utf-8");
-        renameSync(tmp, filePath);
+        await writeFile(tmp, JSON.stringify(entries, null, 2), { encoding: "utf-8", flag: "wx" });
+        renameWithReplacementSync(tmp, filePath);
       } catch (err) {
         try { unlinkSync(tmp); } catch { /* best effort */ }
         throw err;
@@ -139,23 +228,25 @@ export class FileSystemCheckpointStore implements CheckpointStore {
 
   /**
    * Delete the checkpoint file for a task.
-   * No-op if the file does not exist.
+   * No-op if the file does not exist; other filesystem failures propagate.
    */
   async deleteCheckpoint(taskId: string): Promise<void> {
     const filePath = this.getCheckpointPath(taskId);
     await withCheckpointLock(filePath, async () => {
       try {
         unlinkSync(filePath);
-      } catch {
+      } catch (err) {
+        if (!isEnoent(err)) throw err;
         // File does not exist — ignore
       }
     });
   }
 
   /**
-   * Scan all checkpoint files, remove entries whose (created_at + ttl_ms)
-   * is in the past relative to `now`, rewrite files that have remaining
-   * entries, and delete files that become empty.
+   * Scan all checkpoint files, remove entries whose `created_at` is older
+   * than `now - ttlMs` (the per-entry `ttl_ms` field is not consulted),
+   * rewrite files that have remaining entries, and delete files that become
+   * empty.
    *
    * @param ttlMs  Time-to-live in milliseconds. Entries older than
    *               (now - ttlMs) are removed. When ttlMs <= 0, all are expired.
@@ -175,48 +266,57 @@ export class FileSystemCheckpointStore implements CheckpointStore {
 
     for (const file of checkpointFiles) {
       const filePath = join(dir, file);
-      await withCheckpointLock(filePath, async () => {
-        let entries: CheckpointData[];
-        try {
-          const raw = await readFile(filePath, "utf-8");
-          entries = JSON.parse(raw) as CheckpointData[];
-          if (!Array.isArray(entries)) {
-            entries = [];
-          }
-        } catch {
-          // Corrupt or unreadable — skip
-          return;
-        }
-
-        // Filter out expired entries
-        const valid = entries.filter((e) => {
-          const createdAt = new Date(e.created_at).getTime();
-          return now - createdAt < ttlMs;
-        });
-
-        if (valid.length === 0) {
-          // File is now empty — delete it
+      const taskId = file.slice(0, -".json".length);
+      try {
+        await withCheckpointLock(filePath, async () => {
+          let raw: string;
           try {
-            unlinkSync(filePath);
-          } catch {
-            // Ignore
-          }
-        } else if (valid.length < entries.length) {
-          // Some entries were removed — rewrite atomically.
-          const tmp = uniqueTmpPath(filePath);
-          try {
-            await writeFile(tmp, JSON.stringify(valid, null, 2), "utf-8");
-            renameSync(tmp, filePath);
+            raw = await readFile(filePath, "utf-8");
           } catch (err) {
-            try { unlinkSync(tmp); } catch { /* best effort */ }
-            logEvent("checkpoint.rewrite-failed", {
-              taskId: file.slice(0, -".json".length),
-              error: String(err),
-            });
+            if (!isEnoent(err)) {
+              log.warn("Checkpoint file read failed", { taskId, error: String(err) });
+            }
+            return;
           }
-        }
-        // else: all entries are still valid — no-op
-      });
+          const parsed = parseCheckpointFile(raw);
+          if (!parsed.ok) {
+            log.warn("Skipping corrupt checkpoint file", { taskId });
+            return;
+          }
+
+          // Filter out expired entries (already structurally validated above)
+          const valid = parsed.entries.filter((e) => {
+            const createdAt = new Date(e.created_at).getTime();
+            return now - createdAt < ttlMs;
+          });
+
+          if (valid.length === 0) {
+            // File is now empty — delete it
+            try {
+              unlinkSync(filePath);
+            } catch {
+              // Ignore
+            }
+          } else if (valid.length < parsed.rawCount) {
+            // Some entries were removed or invalid — rewrite atomically.
+            const tmp = uniqueTmpPath(filePath);
+            try {
+              await writeFile(tmp, JSON.stringify(valid, null, 2), { encoding: "utf-8", flag: "wx" });
+              renameWithReplacementSync(tmp, filePath);
+            } catch (err) {
+              try { unlinkSync(tmp); } catch { /* best effort */ }
+              logEvent("checkpoint.rewrite-failed", {
+                taskId,
+                error: String(err),
+              });
+            }
+          }
+          // else: all entries are still valid — no-op
+        });
+      } catch (err) {
+        // One broken file must never abort cleanup of the remaining tasks.
+        log.warn("Checkpoint cleanup failed for one file", { taskId, error: String(err) });
+      }
     }
   }
 
@@ -288,13 +388,27 @@ export class FileSystemCheckpointStore implements CheckpointStore {
    */
   private async _readAll(taskId: string): Promise<CheckpointData[]> {
     const filePath = this.getCheckpointPath(taskId);
+    let raw: string;
     try {
-      const raw = await readFile(filePath, "utf-8");
-      const entries = JSON.parse(raw) as CheckpointData[];
-      if (!Array.isArray(entries)) return [];
-      return entries;
-    } catch {
+      raw = await readFile(filePath, "utf-8");
+    } catch (err) {
+      if (!isEnoent(err)) {
+        log.warn("Checkpoint file read failed", { taskId, error: String(err) });
+      }
       return [];
     }
+    const parsed = parseCheckpointFile(raw);
+    if (!parsed.ok) {
+      log.warn("Skipping corrupt checkpoint file", { taskId });
+      return [];
+    }
+    if (parsed.dropped > 0) {
+      log.warn("Dropped invalid checkpoint entries", {
+        taskId,
+        dropped: parsed.dropped,
+        rawCount: parsed.rawCount,
+      });
+    }
+    return parsed.entries;
   }
 }

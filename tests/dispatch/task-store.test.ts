@@ -44,16 +44,13 @@ function createTestStore(): { store: TaskStateStore; dir: string } {
   return { store, dir };
 }
 
-/** Wait for the fire-and-forget migration save to reach `version`. */
-async function waitForPersistedVersion(path: string, version: number, timeoutMs = 5000): Promise<any> {
-  const deadline = Date.now() + timeoutMs;
-  let parsed: any;
-  do {
-    try { parsed = JSON.parse(readFileSync(path, "utf-8")); } catch { parsed = undefined; }
-    if (parsed?.version === version) return parsed;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  } while (Date.now() < deadline);
-  return parsed ?? JSON.parse(readFileSync(path, "utf-8"));
+type LoadedState = NonNullable<ReturnType<TaskStateStore["load"]>>;
+
+/** Load state and assert a state file was read. */
+function loadState(store: TaskStateStore): LoadedState {
+  const loaded = store.load();
+  expect(loaded).not.toBeNull();
+  return loaded!;
 }
 
 const dirs: string[] = [];
@@ -252,11 +249,11 @@ describe("TaskStateStore", () => {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, JSON.stringify(v1File), "utf-8");
 
-      // Load — should auto-add defaults and re-save as v2
-      const loaded = store.load();
-      expect(loaded).not.toBeNull();
-      expect(loaded!.tasks.size).toBe(1);
-      const t = loaded!.tasks.get("bg_v1task")!;
+      // Load — auto-adds defaults in memory; persistence is the caller's job.
+      const loaded = loadState(store);
+      expect(loaded.migrated).toBe(true);
+      expect(loaded.tasks.size).toBe(1);
+      const t = loaded.tasks.get("bg_v1task")!;
       expect(t.id).toBe("bg_v1task");
       expect(t.status).toBe("running");
       expect(t.progress.toolCalls).toBe(3);
@@ -264,8 +261,11 @@ describe("TaskStateStore", () => {
       expect(t.continuationOf).toBeUndefined();
       expect(t.messageCountAtStart).toBe(0);
 
-      // Wait for the fire-and-forget async v1→v2 migration save to complete
-      const parsed = await waitForPersistedVersion(path, 5);
+      // The load itself must not rewrite the state file.
+      expect(JSON.parse(readFileSync(path, "utf-8")).version).toBe(1);
+
+      await store.save(loaded.tasks, new Set(loaded.outbox), loaded.eventState);
+      const parsed = JSON.parse(readFileSync(path, "utf-8"));
       expect(parsed.version).toBe(5);
       expect(parsed.tasks[0].concurrencyKey).toBeUndefined();
       expect(parsed.tasks[0].messageCountAtStart).toBe(0);
@@ -306,10 +306,11 @@ describe("TaskStateStore", () => {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, JSON.stringify(v1File), "utf-8");
 
-      const loaded = store.load();
-      expect(loaded!.tasks.size).toBe(2);
+      const loaded = loadState(store);
+      expect(loaded.migrated).toBe(true);
+      expect(loaded.tasks.size).toBe(2);
 
-      for (const t of loaded!.tasks.values()) {
+      for (const t of loaded.tasks.values()) {
         expect(t.continuationOf).toBeUndefined();
         expect(t.messageCountAtStart).toBe(0);
       }
@@ -335,7 +336,7 @@ describe("TaskStateStore", () => {
       expect(t.timeoutMs).toBe(120000);
     });
 
-    it("loads a v2 fixture (no mode/timeoutMs) and applies defaults", () => {
+    it("loads a v2 fixture (no mode/timeoutMs) and applies defaults", async () => {
       const { store, dir } = createTestStore();
       dirs.push(dir);
 
@@ -365,15 +366,15 @@ describe("TaskStateStore", () => {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, JSON.stringify(v2File), "utf-8");
 
-      const loaded = store.load();
-      expect(loaded).not.toBeNull();
-      expect(loaded!.tasks.size).toBe(1);
-      const t = loaded!.tasks.get("bg_v2task")!;
+      const loaded = loadState(store);
+      expect(loaded.migrated).toBe(true);
+      expect(loaded.tasks.size).toBe(1);
+      const t = loaded.tasks.get("bg_v2task")!;
       expect(t.mode).toBe("background");
       expect(t.timeoutMs).toBeUndefined();
     });
 
-    it("loads version:3 and version:4 successfully; version:5 returns null", () => {
+    it("loads version:3, version:4, and version:5 state files successfully", async () => {
       const { store, dir } = createTestStore();
       dirs.push(dir);
 
@@ -386,7 +387,7 @@ describe("TaskStateStore", () => {
         JSON.stringify({ version: 3, tasks: [] }),
         "utf-8",
       );
-      expect(store.load()).not.toBeNull();
+      expect(loadState(store).migrated).toBe(true);
 
       // version:4 should load
       writeFileSync(
@@ -394,7 +395,7 @@ describe("TaskStateStore", () => {
         JSON.stringify({ version: 4, tasks: [] }),
         "utf-8",
       );
-      expect(store.load()).not.toBeNull();
+      expect(loadState(store).migrated).toBe(true);
 
       // version:5 should load
       writeFileSync(
@@ -402,7 +403,7 @@ describe("TaskStateStore", () => {
         JSON.stringify({ version: 5, tasks: [] }),
         "utf-8",
       );
-      expect(store.load()).not.toBeNull();
+      expect(loadState(store).migrated).toBe(false);
     });
   });
 
@@ -455,17 +456,28 @@ describe("TaskStateStore", () => {
       // Verify no .tmp file remains
       const sp = stateFilePath(dir);
       expect(existsSync(sp)).toBe(true);
-      expect(existsSync(sp + ".tmp")).toBe(false);
+      const stateDir = join(dir, ".rolebox", "state");
+      expect(readdirSync(stateDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
     });
 
     it("saveSync never throws on write failure", () => {
-      const { store } = createTestStore();
-      // Note: we can't easily make the path unwritable cross-platform without mocking.
-      // Instead, test that saveSync doesn't throw under normal conditions.
-      // The try/catch in the implementation guarantees it never throws.
+      const { store, dir } = createTestStore();
+      dirs.push(dir);
+      // Block state-directory creation cross-platform: `.rolebox` is a regular
+      // file, so mkdirSync(.rolebox/state) fails with ENOTDIR.
+      const blocker = join(dir, ".rolebox");
+      writeFileSync(blocker, "not a directory", "utf-8");
+
       const task = makeTask();
       const tasks = new Map([[task.id, task]]);
-      expect(() => store.saveSync(tasks)).not.toThrow();
+      let result: boolean | undefined;
+      expect(() => {
+        result = store.saveSync(tasks);
+      }).not.toThrow();
+      expect(result).toBe(false);
+      // Nothing was written and the blocker file was not clobbered.
+      expect(existsSync(stateFilePath(dir))).toBe(false);
+      expect(readFileSync(blocker, "utf-8")).toBe("not a directory");
     });
 
     it("saveSync produces a valid state file", () => {
@@ -585,20 +597,22 @@ describe("TaskStateStore", () => {
       mkdirSync(join(path, ".."), { recursive: true });
       writeFileSync(path, JSON.stringify(v3File), "utf-8");
 
-      const loaded = store.load();
-      expect(loaded).not.toBeNull();
-      expect(loaded!.tasks.size).toBe(1);
-      expect(loaded!.outbox).toEqual([]);
+      const loaded = loadState(store);
+      expect(loaded.migrated).toBe(true);
+      expect(loaded.tasks.size).toBe(1);
+      expect(loaded.outbox).toEqual([]);
 
-      const t = loaded!.tasks.get("bg_v3mig")!;
+      const t = loaded.tasks.get("bg_v3mig")!;
       expect(t.id).toBe("bg_v3mig");
       expect(t.mode).toBe("sync");
       expect(t.timeoutMs).toBe(60000);
       // v3 tasks don't have result
       expect(t.result).toBeUndefined();
 
-      // Wait for the fire-and-forget async v3→v4 migration save
-      const parsed = await waitForPersistedVersion(path, 5);
+      // Loading is read-only; caller persists the upgraded schema.
+      expect(JSON.parse(readFileSync(path, "utf-8")).version).toBe(3);
+      await store.save(loaded.tasks, new Set(loaded.outbox), loaded.eventState);
+      const parsed = JSON.parse(readFileSync(path, "utf-8"));
       expect(parsed.version).toBe(5);
       expect(parsed.tasks[0].id).toBe("bg_v3mig");
       expect(parsed.tasks[0].result).toBeUndefined();
@@ -736,9 +750,18 @@ describe("TaskStateStore", () => {
           progress: { lastUpdate: new Date().toISOString(), toolCalls: 1 },
         }],
       }), "utf-8");
-      const loaded = store.load();
-      expect(loaded!.outbox).toEqual(["bg_migrate_outbox"]);
-      const persisted = await waitForPersistedVersion(path, 5);
+      const loaded = loadState(store);
+      expect(loaded.migrated).toBe(true);
+      expect(loaded.outbox).toEqual(["bg_migrate_outbox"]);
+      const saveSpy = vi.spyOn(store, "save");
+      // A second load must also remain side-effect free.
+      loadState(store);
+      expect(saveSpy).not.toHaveBeenCalled();
+      saveSpy.mockRestore();
+      expect(JSON.parse(readFileSync(path, "utf-8")).version).toBe(4);
+
+      await store.save(loaded.tasks, new Set(loaded.outbox), loaded.eventState);
+      const persisted = JSON.parse(readFileSync(path, "utf-8"));
       expect(persisted.version).toBe(5);
       expect(persisted.outbox).toEqual(["bg_migrate_outbox"]);
     });

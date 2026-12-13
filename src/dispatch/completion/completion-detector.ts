@@ -1,5 +1,5 @@
 /**
- * Pure-function completion detector for the global poller.
+ * Pure-function completion detector.
  *
  * Determines whether a dispatched background task session has reached
  * a final state by inspecting the session status and message state.
@@ -19,6 +19,7 @@
  */
 
 import type { CompletionSignal, SessionMessageSnapshot, TaskEventState } from "../types.ts";
+import { extractSessionErrorMessage } from "../core/error-utils.ts";
 
 // ── Public Types ───────────────────────────────────────────────────────
 
@@ -115,6 +116,18 @@ export function hasToolPart(
 
 // ── Core Detection ────────────────────────────────────────────────────
 
+/** Return the last assistant message in chronological order, if any. */
+export function findLastAssistantMessage(
+  messages: readonly SessionMessageSnapshot[],
+): SessionMessageSnapshot | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].info.role === "assistant") {
+      return messages[i];
+    }
+  }
+  return undefined;
+}
+
 /**
  * Evaluate whether a background task session has reached completion.
  *
@@ -129,28 +142,33 @@ export function hasToolPart(
  *   4. No assistant output → not ready
  *   5. Error detection on last assistant message
  *   6. finish matching /tool/i ("tool-calls" / "tool_use" / "toolUse") → not ready
- *   7. Stability gating (MIN_STABILITY_POLLS consecutive idle polls)
+ *   7. Stability gating (unless `skipStabilityGating` is true)
  *
  * @param messages  Chronological message snapshots from the sub-agent session
  * @param sessionStatus  Current session status (type field: "idle", "busy", "retry", etc.)
- * @param pollState  Per-task polling metadata (stable idle count, etc.)
+ * @param _pollState  Retained for call-site compatibility; detection is stateless
+ * @param skipStabilityGating  When true, bypass stability gating (event-driven callers)
  * @returns A structured completion signal
  */
 export function detectCompletion(
   messages: SessionMessageSnapshot[],
   sessionStatus: { type: string } | undefined,
   pollState: TaskEventState,
+  skipStabilityGating: true,
+): Exclude<CompletionSignal, { type: "stabilizing" }>;
+export function detectCompletion(
+  messages: SessionMessageSnapshot[],
+  sessionStatus: { type: string } | undefined,
+  pollState: TaskEventState,
+  skipStabilityGating?: boolean,
+): CompletionSignal;
+export function detectCompletion(
+  messages: SessionMessageSnapshot[],
+  sessionStatus: { type: string } | undefined,
+  _pollState: TaskEventState,
   skipStabilityGating?: boolean,
 ): CompletionSignal {
-  // Find the LAST assistant message (reverse scan). Needed by the
-  // tool-in-flight guard, error detection, and finish-reason checks.
-  let lastAssistant: SessionMessageSnapshot | undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].info.role === "assistant") {
-      lastAssistant = messages[i];
-      break;
-    }
-  }
+  const lastAssistant = findLastAssistantMessage(messages);
 
   // Tool-execution-in-progress guard — evaluated BEFORE the idle/error/
   // completed decisions so a transient error or a stale idle/terminal status
@@ -213,7 +231,9 @@ export function detectCompletion(
  *
  * Handles the common shapes returned by the SDK's error types
  * (strings, Error instances, objects with `.message` or `.error` fields,
- * and arbitrary JSON-able values).
+ * opencode-style `{ name, data: { message } }` payloads, and arbitrary
+ * JSON-able values). Object shapes not handled here fall back to the shared
+ * session-error normalizer instead of duplicating its extraction rules.
  *
  * @param error  The raw error from `SessionMessageSnapshot.info.error`
  * @returns A non-empty error message string
@@ -221,12 +241,22 @@ export function detectCompletion(
 export function extractAssistantError(error: unknown): string {
   if (!error) return "Unknown error";
   if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
+  if (error instanceof Error) return error.message || error.name || "Error";
   if (typeof error === "object" && error !== null) {
     const obj = error as Record<string, unknown>;
-    if (typeof obj.message === "string") return obj.message;
-    if (typeof obj.error === "string") return obj.error;
-    return JSON.stringify(error);
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message;
+    if (typeof obj.error === "string" && obj.error.trim()) return obj.error;
+    const sharedMessage = extractSessionErrorMessage(error);
+    if (sharedMessage && sharedMessage !== "[object Object]" && sharedMessage !== "Unknown session error") {
+      return sharedMessage;
+    }
+    try {
+      const json = JSON.stringify(error);
+      if (json) return json;
+    } catch {
+      // Circular or non-serializable payloads fall through to the fallback.
+    }
+    return "Unknown error";
   }
   return String(error);
 }

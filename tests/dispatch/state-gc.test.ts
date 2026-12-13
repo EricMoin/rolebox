@@ -57,8 +57,10 @@ describe("cleanExpiredState", () => {
   });
 
   it("handles non-existent directory gracefully", async () => {
-    const result = await cleanExpiredState("/tmp/does-not-exist-xyzzy");
+    const missing = join(testDir, "does-not-exist");
+    const result = await cleanExpiredState(missing);
     expect(result.removed).toBe(0);
+    expect(existsSync(missing)).toBe(false);
   });
 
   it("handles empty directory", async () => {
@@ -98,5 +100,35 @@ describe("cleanExpiredState", () => {
     expect(result.removed).toBe(1);
     expect(existsSync(oldFile)).toBe(false);
     expect(existsSync(newFile)).toBe(true);
+  });
+
+  it("ignores non-finite ROLEBOX_STATE_RETENTION_DAYS values", async () => {
+    const file = join(testDir, "dispatch-env111.json");
+    const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+    const previous = process.env.ROLEBOX_STATE_RETENTION_DAYS;
+    try {
+      for (const invalid of ["Infinity", "NaN", "0", "-1"]) {
+        writeFileSync(file, "{}");
+        utimesSync(file, tenDaysAgo, tenDaysAgo);
+        process.env.ROLEBOX_STATE_RETENTION_DAYS = invalid;
+        const result = await cleanExpiredState(testDir);
+        // Falls back to the 7-day default, so the 10-day-old file is removed.
+        expect(result.removed, invalid).toBe(1);
+        expect(existsSync(file), invalid).toBe(false);
+      }
+
+      writeFileSync(file, "{}");
+      utimesSync(file, tenDaysAgo, tenDaysAgo);
+      process.env.ROLEBOX_STATE_RETENTION_DAYS = "30";
+      const kept = await cleanExpiredState(testDir);
+      expect(kept.removed).toBe(0);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.ROLEBOX_STATE_RETENTION_DAYS;
+      } else {
+        process.env.ROLEBOX_STATE_RETENTION_DAYS = previous;
+      }
+    }
   });
 });

@@ -86,6 +86,13 @@ export function buildSubagentLineage(
     rootRoleId: string,
   ): void {
     for (const sub of subagents) {
+      const existing = resolvedSubagents.get(sub.id);
+      if (existing) {
+        log.warn(
+          `duplicate subagent id "${sub.id}" (previous parent "${existing.parentFullId}", ` +
+            `overwriting with parent "${parentFullId}")`,
+        );
+      }
       resolvedSubagents.set(sub.id, { parentFullId });
       const model = sub.config.model ?? parentModel;
       const key = model ? model : "default";
@@ -113,29 +120,44 @@ export function buildSubagentLineage(
 }
 
 /**
+ * Merge one role's effective dispatch config with the shared precedence:
+ * default → role dispatch config → env → explicit overrides.
+ */
+function resolveRoleDispatchConfig(
+  role: ResolvedRole | undefined,
+  envConfig: Partial<DispatchManagerConfig>,
+  configOverrides?: Partial<DispatchManagerConfig>,
+): DispatchManagerConfig {
+  return mergeConfig(DEFAULT_CONFIG, role?.dispatchConfig, envConfig, configOverrides);
+}
+
+/**
  * Build per-role merged dispatch configs for EVERY resolved role.
  *
  * Each role (primary and subagent modes alike) gets an entry: the merged
- * result of default → role dispatch config → env overrides, then
- * configOverrides applied with highest precedence. The manager-wide
- * finalConfig (governed by the effective primary role) is separate and still
- * built inside createDispatchManager — this map feeds role-scoped config
- * resolution (effectiveConfigFor) and per-role concurrency limits.
+ * result of default → role dispatch config → env overrides → configOverrides.
+ * The manager-wide finalConfig (governed by the effective primary role) is
+ * separate and still built inside createDispatchManager — this map feeds
+ * role-scoped config resolution (effectiveConfigFor) and per-role
+ * concurrency limits.
  */
+function buildRoleConfigsWithEnv(
+  resolvedRoles: ResolvedRole[],
+  envConfig: Partial<DispatchManagerConfig>,
+  configOverrides?: Partial<DispatchManagerConfig>,
+): Map<string, DispatchManagerConfig> {
+  const roleConfigs = new Map<string, DispatchManagerConfig>();
+  for (const role of resolvedRoles) {
+    roleConfigs.set(role.id, resolveRoleDispatchConfig(role, envConfig, configOverrides));
+  }
+  return roleConfigs;
+}
+
 export function buildRoleConfigs(
   resolvedRoles: ResolvedRole[],
   configOverrides?: Partial<DispatchManagerConfig>,
 ): Map<string, DispatchManagerConfig> {
-  const roleConfigs = new Map<string, DispatchManagerConfig>();
-  const envConfig = resolveEnvConfig();
-  for (const role of resolvedRoles) {
-    const merged = mergeConfig(DEFAULT_CONFIG, role.dispatchConfig, envConfig);
-    roleConfigs.set(
-      role.id,
-      configOverrides ? { ...merged, ...configOverrides } : merged,
-    );
-  }
-  return roleConfigs;
+  return buildRoleConfigsWithEnv(resolvedRoles, resolveEnvConfig(), configOverrides);
 }
 
 /**
@@ -165,12 +187,13 @@ export async function createDispatchManager(
   const { resolvedSubagents, subagentModelKey, subagentRoleKey } =
     buildSubagentLineage(resolvedRoles);
 
-  // 1b. Build per-role merged dispatch configs (every resolved role gets an
+  // 2. Build per-role merged dispatch configs (every resolved role gets an
   // entry, not just primaries) — feeds role-scoped config resolution and
   // per-role concurrency limits downstream.
-  const roleConfigs = buildRoleConfigs(resolvedRoles, configOverrides);
+  const envConfig = resolveEnvConfig();
+  const roleConfigs = buildRoleConfigsWithEnv(resolvedRoles, envConfig, configOverrides);
 
-  // 2. Determine primary role if not provided.
+  // 3. Determine primary role if not provided.
   const primaries = resolvedRoles.filter(
     (r) => r.config.mode === RoleMode.Primary,
   );
@@ -185,31 +208,29 @@ export async function createDispatchManager(
     } else {
       effectivePrimaryRole = primaries[0];
     }
-  }
-  if (primaries.length > 1) {
-    log.warn(
-      `multiple roles declare mode: primary (${primaries.map((r) => r.id).join(", ")}); ` +
-        `using "${effectivePrimaryRole?.id ?? "none"}" as the dispatch primary`,
-    );
+    if (primaries.length > 1) {
+      log.warn(
+        `multiple roles declare mode: primary (${primaries.map((r) => r.id).join(", ")}); ` +
+          `using "${effectivePrimaryRole?.id ?? "none"}" as the dispatch primary`,
+      );
+    }
   }
 
-  // 3. Merge config with precedence: default → role dispatch config → env → overrides.
-  const mergedConfig = mergeConfig(
-    DEFAULT_CONFIG,
-    effectivePrimaryRole?.dispatchConfig,
-    resolveEnvConfig(),
+  // 4. Merge config with precedence: default → role dispatch config → env → overrides.
+  const finalConfig = resolveRoleDispatchConfig(
+    effectivePrimaryRole,
+    envConfig,
+    configOverrides,
   );
-  const finalConfig = configOverrides
-    ? { ...mergedConfig, ...configOverrides }
-    : mergedConfig;
 
-  // 4. Construct DispatchManager.
+  // 5. Construct DispatchManager.
   const manager = new DispatchManager(
     sessionClient,
     finalConfig,
     subagentModelKey,
     roleConfigs,
     subagentRoleKey,
+    storeDirectory,
   );
 
   // 6. Set store directory and recover.

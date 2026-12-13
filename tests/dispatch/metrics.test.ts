@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   MetricsRegistry,
   Counter,
@@ -149,19 +149,41 @@ describe("Histogram", () => {
       expect(v).toBe(0);
     }
   });
+
+  it("observe() ignores non-finite values without poisoning statistics", () => {
+    const h = new Histogram();
+    h.observe(40);
+    h.observe(Number.NaN);
+    h.observe(Number.POSITIVE_INFINITY);
+    h.observe(Number.NEGATIVE_INFINITY);
+    const snap = h.peek();
+    expect(snap.sum).toBe(40);
+    expect(snap.count).toBe(1);
+    expect(snap.buckets["50"]).toBe(1);
+  });
 });
 
 // ── MetricsRegistry (enabled) ────────────────────────────────────────
 
 describe("MetricsRegistry (enabled)", () => {
-  it("is enabled by default when ROLEBOX_METRICS is set", () => {
-    // The module-level singleton reads process.env at import time.
-    // For direct instances, we pass enabled=true explicitly.
-    const reg = new MetricsRegistry(true);
-    const snap = reg.snapshot();
-    expect(snap.counters).toEqual({});
-    expect(snap.gauges).toEqual({});
-    expect(snap.histograms).toEqual({});
+  it("is enabled by default when ROLEBOX_METRICS is set", async () => {
+    vi.stubEnv("ROLEBOX_METRICS", "1");
+    vi.resetModules();
+    try {
+      const mod = await import("../../src/dispatch/persistence/metrics.ts");
+      // Module-level singleton created with the env var set captures non-core
+      // metrics in its snapshot.
+      mod.metrics.counter("tasks").inc(2);
+      expect(mod.metrics.snapshot().counters["tasks"]).toEqual({ value: 2 });
+
+      // Direct instances read the same env default.
+      const reg = new mod.MetricsRegistry();
+      reg.counter("direct_tasks").inc(3);
+      expect(reg.snapshot().counters["direct_tasks"]).toEqual({ value: 3 });
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
   });
 
   it("counter() returns same instance for same name/labels", () => {

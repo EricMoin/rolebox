@@ -4,6 +4,8 @@ import {
   computeDepth,
   addToParentIndex,
   removeFromParentIndex,
+  transition,
+  effectiveConfigFor,
 } from "./lifecycle-shared.ts";
 import { debugLog } from "./debug-log.ts";
 import { metrics } from "../persistence/metrics.ts";
@@ -24,9 +26,10 @@ export async function executeSync(
   input: DispatchInput,
   parentContext: { sessionID: string; agent: string; directory: string },
 ): Promise<string> {
+  const agentConfig = effectiveConfigFor(d, input.subagent);
   const promptTimeoutMs = input.sync_timeout_ms
-    ?? d.config.syncPromptTimeoutMs
-    ?? d.config.syncTimeoutMs
+    ?? agentConfig.syncPromptTimeoutMs
+    ?? agentConfig.syncTimeoutMs
     ?? SYNC_TIMEOUT_MS;
 
   const callerDepth = computeDepth(d, parentContext.sessionID);
@@ -37,7 +40,7 @@ export async function executeSync(
     }));
   }
 
-  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID);
+  const budgetCheck = d.budgetTracker.isRequestBudgetExceeded(parentContext.sessionID, agentConfig);
   if (budgetCheck.exceeded) {
     throw new Error(JSON.stringify({
       error: `Request budget exhausted: ${budgetCheck.reason}`,
@@ -75,6 +78,9 @@ export async function executeSync(
     }
   }
 
+  const previousSessionTaskId = existingSessionId
+    ? d.sessionToTask.get(existingSessionId)
+    : undefined;
   const taskId = `sync_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
   const task: import("../types.ts").DispatchTask = {
     id: taskId,
@@ -94,19 +100,25 @@ export async function executeSync(
   };
   d.tasks.set(taskId, task);
   addToParentIndex(d.parentTasksIndex, task.parentSessionId, taskId);
+  if (!transition(d, taskId, ["pending"], "running", { completedAt: undefined })) {
+    d.tasks.delete(taskId);
+    removeFromParentIndex(d.parentTasksIndex, task.parentSessionId, taskId);
+    throw new Error("Sync task failed to enter running state");
+  }
 
   const startTime = Date.now();
 
   try {
     metrics.counter("dispatch_total", { agent: input.subagent, mode: "sync" }).inc();
-    metrics.gauge("inflight_tasks").inc();
 
     if (existingSessionId) {
       task.sessionId = existingSessionId;
       d.sessionToTask.set(existingSessionId, taskId);
       debugLog("launch", taskId, `continuing session ${existingSessionId}`);
     } else {
-      const createTimeoutMs = d.config.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS;
+      // session.create shares materializeTimeoutMs as the bounded timeout for
+      // creating the sub-agent session; errors report it explicitly below.
+      const createTimeoutMs = agentConfig.materializeTimeoutMs ?? MATERIALIZE_TIMEOUT_MS;
       let session: Awaited<ReturnType<typeof d.client.create>>;
       try {
         session = await withTimeout(
@@ -133,7 +145,6 @@ export async function executeSync(
         const err = JSON.stringify({
           error: "Failed to create session: empty response",
           phase: "session",
-          timeout_ms: promptTimeoutMs,
         });
         throw new Error(err);
       }
@@ -151,7 +162,13 @@ export async function executeSync(
     const promptTimeout = new Promise<never>((_, rej) => {
       promptTimer = setTimeout(() => {
         controller.abort();
-        void d.client.abort(task.sessionId);
+        void d.client.abort(task.sessionId).catch((abortErr) => {
+          debugLog(
+            "launch",
+            taskId,
+            `sync prompt-timeout abort failed (may already be gone): ${abortErr instanceof Error ? abortErr.message : String(abortErr)}`,
+          );
+        });
         const err = JSON.stringify({
           error: `Prompt timed out after ${promptTimeoutMs}ms`,
           phase: "prompt",
@@ -184,6 +201,7 @@ export async function executeSync(
         .filter((p) => p.type === "text" && typeof p.text === "string")
         .map((p) => p.text as string)
         .join("");
+      transition(d, taskId, ["running"], "completed");
       metrics.counter("dispatch_completed_total", { mode: "sync" }).inc();
       metrics.histogram("task_duration_ms", { mode: "sync" }).observe(Date.now() - startTime);
       return text;
@@ -192,8 +210,20 @@ export async function executeSync(
     }
   } catch (err) {
     metrics.counter("dispatch_error_total", { mode: "sync" }).inc();
+    const current = d.tasks.get(taskId);
+    if (current && (current.status === "running" || current.status === "pending")) {
+      transition(d, taskId, ["pending", "running"], "error", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     throw err;
   } finally {
+    const current = d.tasks.get(taskId);
+    if (current && (current.status === "running" || current.status === "pending")) {
+      transition(d, taskId, ["pending", "running"], "error", {
+        error: "Sync task ended without a terminal status",
+      });
+    }
     if (d.completedSyncSessions.has(taskId)) {
       d.completedSyncSessionsSetAt.set(taskId, Date.now());
     }
@@ -201,10 +231,23 @@ export async function executeSync(
       d.completedSyncSessionsSetAt.set(continuedSyncTaskId, Date.now());
       d.completedSyncOwners.set(continuedSyncTaskId, parentContext.sessionID);
     }
-    metrics.gauge("inflight_tasks").dec();
     d.syncControllers.delete(taskId);
-    d.sessionToTask.delete(task.sessionId);
-    if (task.sessionId) sessionSignalLedger.clearSession(task.sessionId);
+    if (task.sessionId && d.sessionToTask.get(task.sessionId) === taskId) {
+      if (
+        previousSessionTaskId !== undefined &&
+        d.tasks.has(previousSessionTaskId) &&
+        previousSessionTaskId !== taskId
+      ) {
+        d.sessionToTask.set(task.sessionId, previousSessionTaskId);
+      } else {
+        d.sessionToTask.delete(task.sessionId);
+      }
+    }
+    // Only clear the signal ledger for a session this call created. A shared
+    // continuation session is owned by its prior task; its signals must stay.
+    if (task.sessionId && !existingSessionId) {
+      sessionSignalLedger.clearSession(task.sessionId);
+    }
     removeFromParentIndex(d.parentTasksIndex, task.parentSessionId, taskId);
     d.tasks.delete(taskId);
   }

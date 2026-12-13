@@ -5,38 +5,27 @@
 
 // ── Timing constants ────────────────────────────────────────────────
 
-/** Task TTL (30 min): how long completed/failed task records live before cleanup.
- *  LIVE — read by manager.ts:758,1126 */
+/** Task TTL (30 min): how long completed/failed task records live before cleanup. */
 export const TASK_TTL_MS = 1_800_000;
 
-/** Minimum runtime (5 s): a task must exist at least this long before it can be reaped.
- *  LIVE — read by manager.ts:898 */
+/** Minimum runtime (5 s): a task must exist at least this long before it can be reaped. */
 export const MIN_RUNTIME_MS = 5_000;
 
-/** Sync timeout (10 min): max wall-clock time for synchronous executeSync prompts.
- *  LIVE — imported by manager.ts:10 */
+/** Sync timeout (10 min): max wall-clock time for synchronous executeSync prompts. */
 export const SYNC_TIMEOUT_MS = 600_000;
 
 /** Background default stale timeout (15 min): per-task default when no explicit timeout_ms is set.
  *  More aggressive than the old global staleTimeoutMs (45 min) to prevent background tasks from
- *  holding resources too long.
- *  LIVE — imported by manager.ts:10 */
+ *  holding resources too long. */
 export const BACKGROUND_STALE_TIMEOUT_MS = 900_000;
 
-/** Minimum consecutive idle polls before marking a task as stable / complete.
- *  LIVE — referenced by completion-detector.ts:53 (doc comment) */
-export const MIN_STABILITY_POLLS = 2;
-
-/** Per-task reconcile watchdog interval (15 s): max event silence before a one-shot reconcile.
- *  LIVE — imported by manager.ts:10, watchdog.test.ts:4 */
+/** Per-task reconcile watchdog interval (15 s): max event silence before a one-shot reconcile. */
 export const WATCHDOG_INTERVAL_MS = 15_000;
 
-/** Global sweep interval (30 s): safety-net pass over all running tasks for missed events / crash recovery.
- *  LIVE — imported by manager.ts:10, watchdog.test.ts:5 */
+/** Global sweep interval (30 s): safety-net pass over all running tasks for missed events / crash recovery. */
 export const GLOBAL_SWEEP_INTERVAL_MS = 30_000;
 
-/** Idle debounce (1.5 s): wait after a validated session.idle before confirming completion, to absorb between-step idles.
- *  LIVE — imported by manager.ts:10, watchdog.test.ts:6 */
+/** Idle debounce (1.5 s): wait after a validated session.idle before confirming completion, to absorb between-step idles. */
 export const IDLE_DEBOUNCE_MS = 1_500;
 
 /** Max consecutive SDK fetch failures before escalating a running task to error.
@@ -54,14 +43,13 @@ export const DEFAULT_CREATE_RETRY_ATTEMPTS = 3;
  *  LIVE — consumed by task-launcher.ts startBackgroundTask */
 export const DEFAULT_CREATE_RETRY_BACKOFF_MS = 250;
 
-/** Default prompt timeout (ms) for synchronous dispatch.
- *  LIVE — consumed by manager.ts (Task 12) */
+/** Default prompt timeout (ms) for synchronous dispatch. */
 export const DEFAULT_SYNC_PROMPT_TIMEOUT_MS = 600_000;
 
 /** Timeout (ms) for materializing a sub-agent result fetch — default: 10 s */
 export const MATERIALIZE_TIMEOUT_MS = 10_000;
 
-/** Result retention (ms): how long sidecar result files are kept after task cleanup — default: 1 h */
+/** Result retention (ms): how long sidecar result files are kept after result materialization — default: 1 h */
 export const RESULT_RETENTION_MS = 3_600_000;
 
 /** Outbox sweeper initial retry delay (ms) — default: 3 s */
@@ -100,6 +88,22 @@ export const MAX_PROGRESS_EVENTS_PER_TASK = 1_000;
 /** Default TTL for checkpoint data (24 h): how long checkpoints live before cleanup.
  *  LIVE — consumed by CheckpointStore.cleanupExpired */
 export const DEFAULT_CHECKPOINT_TTL_MS = 86_400_000;
+
+
+/**
+ * True when any request- or session-level budget limit is configured.
+ * Shared by the budget sampler, the completion orchestrator, and role-config
+ * wiring so adding a new budget field cannot drift between gates.
+ */
+export function hasBudgetLimits(config: DispatchManagerConfig): boolean {
+  return (
+    config.maxInputTokensPerRequest !== undefined ||
+    config.maxOutputTokensPerRequest !== undefined ||
+    config.maxCostPerRequest !== undefined ||
+    config.maxInputTokensPerSession !== undefined ||
+    config.maxCostPerSession !== undefined
+  );
+}
 
 // ── Configuration interface ─────────────────────────────────────────
 
@@ -149,7 +153,7 @@ export interface DispatchManagerConfig {
 
   /** Timeout (ms) for materializing a sub-agent result fetch — default: 10000 */
   materializeTimeoutMs?: number;
-  /** How long (ms) sidecar result files are kept after task cleanup — default: 3600000 */
+  /** How long (ms) sidecar result files are kept after result materialization — default: 3600000 */
   resultRetentionMs?: number;
   /** Outbox sweeper initial retry delay (ms) — default: 3000 */
   outboxFirstRetryMs?: number;
@@ -192,7 +196,7 @@ export const DEFAULT_CONFIG: DispatchManagerConfig = {
 export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
   const result: Partial<DispatchManagerConfig> = {};
 
-  const intEnv = (key: string): number | undefined => {
+  const parsePositiveNumberEnv = (key: string): number | undefined => {
     const raw = process.env[key];
     if (raw === undefined || raw === "") return undefined;
     const n = Number(raw);
@@ -200,16 +204,24 @@ export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
     return n;
   };
 
-  const bs = intEnv("ROLEBOX_DISPATCH_BG_STALE_MS");
+  const bs = parsePositiveNumberEnv("ROLEBOX_DISPATCH_BG_STALE_MS");
   if (bs !== undefined) result.backgroundStaleTimeoutMs = bs;
 
-  const mt = intEnv("ROLEBOX_DISPATCH_MATERIALIZE_TIMEOUT_MS");
+  const mt = parsePositiveNumberEnv("ROLEBOX_DISPATCH_MATERIALIZE_TIMEOUT_MS");
   if (mt !== undefined) result.materializeTimeoutMs = mt;
 
-  const rr = intEnv("ROLEBOX_DISPATCH_RESULT_RETENTION_MS");
+  const rr = parsePositiveNumberEnv("ROLEBOX_DISPATCH_RESULT_RETENTION_MS");
   if (rr !== undefined) result.resultRetentionMs = rr;
 
-  const budgetEnv: Array<[keyof DispatchManagerConfig, string]> = [
+  type BudgetEnvField =
+    | "maxInputTokensPerRequest"
+    | "maxOutputTokensPerRequest"
+    | "maxCostPerRequest"
+    | "maxInputTokensPerSession"
+    | "maxCostPerSession"
+    | "budgetSampleIntervalMs";
+
+  const budgetEnv: ReadonlyArray<readonly [BudgetEnvField, string]> = [
     ["maxInputTokensPerRequest", "ROLEBOX_DISPATCH_MAX_INPUT_TOKENS_PER_REQUEST"],
     ["maxOutputTokensPerRequest", "ROLEBOX_DISPATCH_MAX_OUTPUT_TOKENS_PER_REQUEST"],
     ["maxCostPerRequest", "ROLEBOX_DISPATCH_MAX_COST_PER_REQUEST"],
@@ -218,10 +230,8 @@ export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
     ["budgetSampleIntervalMs", "ROLEBOX_DISPATCH_BUDGET_SAMPLE_INTERVAL_MS"],
   ];
   for (const [field, envKey] of budgetEnv) {
-    const value = intEnv(envKey);
-    if (value !== undefined) {
-      (result as Record<string, unknown>)[field] = value;
-    }
+    const value = parsePositiveNumberEnv(envKey);
+    if (value !== undefined) result[field] = value;
   }
 
   return result;
@@ -229,22 +239,57 @@ export function resolveEnvConfig(): Partial<DispatchManagerConfig> {
 
 // ── Config merging ──────────────────────────────────────────────────
 
+/** Apply a partial layer onto a complete config, ignoring explicit `undefined` values. */
+function applyConfigLayer(
+  target: DispatchManagerConfig,
+  layer: Partial<DispatchManagerConfig> | undefined,
+): void {
+  if (!layer) return;
+  if (layer.maxInputTokensPerRequest !== undefined) target.maxInputTokensPerRequest = layer.maxInputTokensPerRequest;
+  if (layer.maxOutputTokensPerRequest !== undefined) target.maxOutputTokensPerRequest = layer.maxOutputTokensPerRequest;
+  if (layer.maxCostPerRequest !== undefined) target.maxCostPerRequest = layer.maxCostPerRequest;
+  if (layer.maxInputTokensPerSession !== undefined) target.maxInputTokensPerSession = layer.maxInputTokensPerSession;
+  if (layer.maxCostPerSession !== undefined) target.maxCostPerSession = layer.maxCostPerSession;
+  if (layer.budgetSampleIntervalMs !== undefined) target.budgetSampleIntervalMs = layer.budgetSampleIntervalMs;
+  if (layer.taskTtlMs !== undefined) target.taskTtlMs = layer.taskTtlMs;
+  if (layer.minRuntimeMs !== undefined) target.minRuntimeMs = layer.minRuntimeMs;
+  if (layer.backgroundStaleTimeoutMs !== undefined) target.backgroundStaleTimeoutMs = layer.backgroundStaleTimeoutMs;
+  if (layer.watchdogIntervalMs !== undefined) target.watchdogIntervalMs = layer.watchdogIntervalMs;
+  if (layer.globalSweepIntervalMs !== undefined) target.globalSweepIntervalMs = layer.globalSweepIntervalMs;
+  if (layer.idleDebounceMs !== undefined) target.idleDebounceMs = layer.idleDebounceMs;
+  if (layer.syncTimeoutMs !== undefined) target.syncTimeoutMs = layer.syncTimeoutMs;
+  if (layer.syncPromptTimeoutMs !== undefined) target.syncPromptTimeoutMs = layer.syncPromptTimeoutMs;
+  if (layer.createRetryAttempts !== undefined) target.createRetryAttempts = layer.createRetryAttempts;
+  if (layer.createRetryBackoffMs !== undefined) target.createRetryBackoffMs = layer.createRetryBackoffMs;
+  if (layer.materializeTimeoutMs !== undefined) target.materializeTimeoutMs = layer.materializeTimeoutMs;
+  if (layer.resultRetentionMs !== undefined) target.resultRetentionMs = layer.resultRetentionMs;
+  if (layer.outboxFirstRetryMs !== undefined) target.outboxFirstRetryMs = layer.outboxFirstRetryMs;
+  if (layer.outboxMaxRetryMs !== undefined) target.outboxMaxRetryMs = layer.outboxMaxRetryMs;
+  if (layer.outboxSweepIntervalMs !== undefined) target.outboxSweepIntervalMs = layer.outboxSweepIntervalMs;
+}
+
 /**
- * Merge dispatch configuration with precedence: env > roleConfig > base.
+ * Merge dispatch configuration with precedence:
+ * overrides > env > roleConfig > base.
+ *
+ * Explicit `undefined` entries in any override layer are ignored so they
+ * cannot erase a required base field with a non-value.
  *
  * @param base       Base configuration (e.g. DEFAULT_CONFIG)
  * @param roleCfg    Optional role-level overrides (from role.yaml `dispatch:` block)
  * @param envCfg     Optional environment-level overrides (from resolveEnvConfig())
+ * @param overrides  Optional explicit overrides (highest precedence)
  * @returns          Merged DispatchManagerConfig
  */
 export function mergeConfig(
   base: DispatchManagerConfig,
   roleCfg?: Partial<DispatchManagerConfig>,
   envCfg?: Partial<DispatchManagerConfig>,
+  overrides?: Partial<DispatchManagerConfig>,
 ): DispatchManagerConfig {
-  return {
-    ...base,
-    ...roleCfg,
-    ...envCfg,
-  };
+  const merged: DispatchManagerConfig = { ...base };
+  applyConfigLayer(merged, roleCfg);
+  applyConfigLayer(merged, envCfg);
+  applyConfigLayer(merged, overrides);
+  return merged;
 }

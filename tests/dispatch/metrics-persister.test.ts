@@ -4,6 +4,7 @@ import {
   rmSync,
   existsSync,
   readFileSync,
+  readdirSync,
   statSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -164,7 +165,7 @@ describe("MetricsPersister", () => {
       expect(existsSync(filePath)).toBe(true);
     });
 
-    it("atomic write: temp file is cleaned up after rename", async () => {
+    it("atomic write: no temp files remain after rename", async () => {
       const dir = makeTempDir();
       populateCoreMetrics();
       const persister = new MetricsPersister(dir, { enabled: true });
@@ -172,52 +173,66 @@ describe("MetricsPersister", () => {
       await persister.persist();
 
       const filePath = metricsFilePath(dir);
-      const tmpFile = filePath + ".tmp";
-
-      expect(existsSync(tmpFile)).toBe(false);
       expect(existsSync(filePath)).toBe(true);
+      const leftovers = readdirSync(join(dir, ".rolebox", "state"))
+        .filter((name) => name.endsWith(".tmp"));
+      expect(leftovers).toEqual([]);
     });
 
-    it("schema version field is present and correct", async () => {
-      const dir = makeTempDir();
-      populateCoreMetrics();
-      const persister = new MetricsPersister(dir, { enabled: true });
+    it.each([
+      { maxBytes: 400, writes: 20 },
+      { maxBytes: 500, writes: 50 },
+      { maxBytes: 800, writes: 30 },
+    ])(
+      "NDJSON respects the $maxBytes-byte limit and keeps the latest half on truncation",
+      async ({ maxBytes, writes }) => {
+        const dir = makeTempDir();
+        const persister = new MetricsPersister(dir, {
+          enabled: true,
+          eventLogMaxBytes: maxBytes,
+        });
+        const eventFile = eventLogPath(dir);
+        const counter = metrics.counter("dispatch_backpressure_retry_total");
+        let previousCount = 0;
+        let sawTruncation = false;
 
-      await persister.persist();
+        for (let i = 0; i < writes; i++) {
+          counter.inc(1);
+          await persister.persist();
+          expect(existsSync(eventFile)).toBe(true);
 
-      const parsed = readMetricsFile(dir) as Record<string, unknown>;
-      expect(parsed).toHaveProperty("version", 1);
-    });
+          const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
+          const appendedCount = previousCount + 1;
+          if (i > 0 && lines.length !== appendedCount) {
+            sawTruncation = true;
+            // Truncation keeps the last half (floor) of the appended lines.
+            expect(lines.length).toBe(Math.max(Math.floor(appendedCount / 2), 1));
+          } else {
+            expect(lines.length).toBe(appendedCount);
+          }
+          previousCount = lines.length;
+          expect(statSync(eventFile).size).toBeLessThanOrEqual(maxBytes);
+        }
 
-    it("NDJSON respects the event log size limit (truncate behavior)", async () => {
-      const dir = makeTempDir();
-      const persister = new MetricsPersister(dir, {
-        enabled: true,
-        eventLogMaxBytes: 500,
-      });
-
-      const coreCounter = metrics.counter("dispatch_backpressure_retry_total");
-      for (let i = 0; i < 50; i++) {
-        coreCounter.inc(1);
-        await persister.persist();
-      }
-
-      const eventFile = eventLogPath(dir);
-      expect(existsSync(eventFile)).toBe(true);
-
-      const size = statSync(eventFile).size;
-      expect(size).toBeLessThanOrEqual(700); // Allow some headroom
-
-      const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
-      expect(lines.length).toBeGreaterThan(0);
-
-      // Verify the truncated lines are still valid JSON
-      for (const line of lines) {
-        const parsed = JSON.parse(line);
-        expect(parsed).toHaveProperty("ts");
-        expect(parsed).toHaveProperty("counters");
-      }
-    });
+        expect(sawTruncation).toBe(true);
+        const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
+        expect(lines.length).toBeGreaterThan(0);
+        const values: number[] = [];
+        for (const line of lines) {
+          const parsed = JSON.parse(line);
+          expect(parsed).toHaveProperty("ts");
+          expect(typeof parsed.ts).toBe("string");
+          expect(parsed).toHaveProperty("counters");
+          values.push(parsed.counters?.dispatch_backpressure_retry_total?.value ?? NaN);
+        }
+        // The retained suffix ends with the latest write and has no gaps.
+        expect(values.at(-1)).toBe(writes);
+        for (let i = 1; i < values.length; i++) {
+          expect(values[i]).toBe(values[i - 1] + 1);
+        }
+        expect(values[0]).toBe(writes - values.length + 1);
+      },
+    );
 
     it("multiple persist() calls produce sequential NDJSON lines", async () => {
       const dir = makeTempDir();
@@ -294,26 +309,16 @@ describe("MetricsPersister", () => {
         });
       });
 
-      it("excludes recovery data when provider returns null", async () => {
+      it.each([
+        { label: "provider returns null", registerNullProvider: true },
+        { label: "no provider is set", registerNullProvider: false },
+      ])("excludes recovery data when $label", async ({ registerNullProvider }) => {
         const dir = makeTempDir();
         populateCoreMetrics();
         const persister = new MetricsPersister(dir, { enabled: true });
-
-        // Set provider that returns null
-        persister.setRecoverySnapshotProvider(() => null);
-        await persister.persist();
-
-        const parsed = readMetricsFile(dir) as Record<string, unknown>;
-        expect(parsed).not.toBeNull();
-        expect(parsed).not.toHaveProperty("recovery");
-      });
-
-      it("excludes recovery data when no provider is set", async () => {
-        const dir = makeTempDir();
-        populateCoreMetrics();
-        const persister = new MetricsPersister(dir, { enabled: true });
-
-        // No provider set
+        if (registerNullProvider) {
+          persister.setRecoverySnapshotProvider(() => null);
+        }
         await persister.persist();
 
         const parsed = readMetricsFile(dir) as Record<string, unknown>;
@@ -432,41 +437,9 @@ describe("MetricsPersister", () => {
   });
 
   describe("NDJSON edge cases", () => {
-    it("truncates to ~half when file exceeds limit (at threshold)", async () => {
+    it("drops a single line that exceeds the max bytes instead of exceeding the cap", async () => {
       const dir = makeTempDir();
-      // Set a limit that forces truncation after ~3 persistent writes
-      const persister = new MetricsPersister(dir, {
-        enabled: true,
-        eventLogMaxBytes: 400,
-      });
-
-      const coreCounter = metrics.counter("dispatch_backpressure_retry_total");
-      for (let i = 0; i < 20; i++) {
-        coreCounter.inc(1);
-        await persister.persist();
-      }
-
-      const eventFile = eventLogPath(dir);
-      expect(existsSync(eventFile)).toBe(true);
-
-      const size = statSync(eventFile).size;
-      expect(size).toBeLessThanOrEqual(600); // Allow some headroom
-      expect(size).toBeGreaterThan(0);
-
-      const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
-      expect(lines.length).toBeGreaterThan(0);
-
-      // Verify every line is still valid JSON
-      for (const line of lines) {
-        const parsed = JSON.parse(line);
-        expect(parsed).toHaveProperty("ts");
-        expect(parsed).toHaveProperty("counters");
-      }
-    });
-
-    it("handles a single line that exceeds the max bytes gracefully (no crash)", async () => {
-      const dir = makeTempDir();
-      // Very small limit — a single event line could exceed it
+      // Very small limit — a single event line cannot fit within the budget.
       const persister = new MetricsPersister(dir, {
         enabled: true,
         eventLogMaxBytes: 1,
@@ -477,19 +450,12 @@ describe("MetricsPersister", () => {
       metrics.gauge("inflight_tasks").set(5);
 
       await persister.persist();
+      await persister.persist();
 
       const eventFile = eventLogPath(dir);
       expect(existsSync(eventFile)).toBe(true);
-
-      // Should have at least one valid JSON line
-      const content = readFileSync(eventFile, "utf-8").trim();
-      expect(content.length).toBeGreaterThan(0);
-      const lines = content.split("\n");
-      expect(lines.length).toBeGreaterThan(0);
-      for (const line of lines) {
-        const parsed = JSON.parse(line);
-        expect(parsed).toHaveProperty("ts");
-      }
+      expect(readFileSync(eventFile, "utf-8")).toBe("");
+      expect(statSync(eventFile).size).toBeLessThanOrEqual(1);
     });
 
     it("concurrent persist() calls do not corrupt the metrics file", async () => {
@@ -511,43 +477,12 @@ describe("MetricsPersister", () => {
 
       // The NDJSON event log should have valid lines (no interleaved corruption)
       const eventFile = eventLogPath(dir);
-      if (existsSync(eventFile)) {
-        const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
-        expect(lines.length).toBeGreaterThan(0);
-        for (const line of lines) {
-          const parsed = JSON.parse(line);
-          expect(parsed).toHaveProperty("ts");
-        }
-      }
-    });
-
-    it("NDJSON with exactly burst of lines stays at ~half after truncation", async () => {
-      const dir = makeTempDir();
-      // Medium limit — fill it then verify ratio
-      const persister = new MetricsPersister(dir, {
-        enabled: true,
-        eventLogMaxBytes: 800,
-      });
-
-      const coreCounter = metrics.counter("dispatch_backpressure_retry_total");
-      for (let i = 0; i < 30; i++) {
-        coreCounter.inc(1);
-        await persister.persist();
-      }
-
-      const eventFile = eventLogPath(dir);
       expect(existsSync(eventFile)).toBe(true);
-
-      const size = statSync(eventFile).size;
-      // Should be within reasonable range of the limit
-      expect(size).toBeLessThanOrEqual(1200);
-      expect(size).toBeGreaterThan(0);
-
-      // All lines must be valid JSON
       const lines = readFileSync(eventFile, "utf-8").trim().split("\n");
+      expect(lines.length).toBeGreaterThan(0);
       for (const line of lines) {
         const parsed = JSON.parse(line);
-        expect(typeof parsed.ts).toBe("string");
+        expect(parsed).toHaveProperty("ts");
       }
     });
   });

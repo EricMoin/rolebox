@@ -1,37 +1,21 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { describe, expect, it, vi } from "vitest";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
 import { TaskStateStore } from "../../src/dispatch/persistence/task-store.ts";
-import { COMPLETED_SYNC_TTL_MS } from "../../src/dispatch/config.ts";
+import { COMPLETED_SYNC_TTL_MS, OUTBOX_SWEEP_INTERVAL_MS } from "../../src/dispatch/config.ts";
 import { pruneCompletedSyncSessions } from "../../src/dispatch/core/lifecycle-shared.ts";
 import { metrics } from "../../src/dispatch/persistence/metrics.ts";
 import type { DispatchTask } from "../../src/dispatch/types.ts";
+import { useDispatchTestHarness } from "../helpers/dispatch.ts";
 import { createMockClient, parentContext } from "./helpers.ts";
 
-const dirs: string[] = [];
-const managers: DispatchManager[] = [];
-afterEach(async () => {
-  for (const manager of managers.splice(0)) {
-    try { await manager.dispose(); } catch {}
-  }
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
+const harness = useDispatchTestHarness({ prefix: "dispatch-hardening-" });
 
 function makeManager(config: Record<string, unknown> = {}, client = createMockClient()): DispatchManager {
-  const dir = mkdtempSync(join(tmpdir(), "dispatch-hardening-"));
-  dirs.push(dir);
-  const manager = new DispatchManager(client, { taskTtlMs: 60_000, ...config } as any);
-  manager.setStoreDirectory(dir);
-  managers.push(manager);
-  return manager;
+  return harness.newManager(client, { taskTtlMs: 60_000, ...config } as any);
 }
 
 function tempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "dispatch-state-"));
-  dirs.push(dir);
-  return dir;
+  return harness.tempStoreDir("dispatch-state-");
 }
 
 describe("request-level budget enforcement", () => {
@@ -228,32 +212,24 @@ describe("recovery and periodic state maintenance", () => {
   });
 
   it("evicts expired completed-sync continuations on the sweeper tick", async () => {
-    const callbacks: Array<() => unknown> = [];
-    const original = globalThis.setInterval;
-    globalThis.setInterval = ((fn: () => unknown) => {
-      callbacks.push(fn);
-      return { unref() {} } as unknown as ReturnType<typeof setInterval>;
-    }) as typeof setInterval;
-    let manager: DispatchManager | undefined;
-    try {
-      manager = makeManager();
-      const mgr = manager as any;
-      const sweeper = callbacks[callbacks.length - 1];
-      expect(sweeper).toBeDefined();
-      mgr.completedSyncSessions.set("sync_old", "ses_old");
-      mgr.completedSyncOwners.set("sync_old", "parent");
-      mgr.completedSyncSessionsSetAt.set("sync_old", Date.now() - COMPLETED_SYNC_TTL_MS - 1);
-      mgr.completedSyncSessions.set("sync_new", "ses_new");
-      mgr.completedSyncOwners.set("sync_new", "parent");
-      mgr.completedSyncSessionsSetAt.set("sync_new", Date.now());
-      await sweeper();
-      expect(mgr.completedSyncSessions.has("sync_old")).toBe(false);
-      expect(mgr.completedSyncOwners.has("sync_old")).toBe(false);
-      expect(mgr.completedSyncSessions.get("sync_new")).toBe("ses_new");
-    } finally {
-      globalThis.setInterval = original;
-      if (manager) await manager.dispose();
-    }
+    const intervalSpy = vi.spyOn(globalThis, "setInterval");
+    const manager = makeManager();
+    const sweepCall = (intervalSpy.mock.calls as Array<[unknown, number | undefined]>)
+      .find((call) => call[1] === OUTBOX_SWEEP_INTERVAL_MS);
+    intervalSpy.mockRestore();
+    expect(sweepCall).toBeDefined();
+    const sweeper = sweepCall![0] as () => Promise<void>;
+    const mgr = manager as any;
+    mgr.completedSyncSessions.set("sync_old", "ses_old");
+    mgr.completedSyncOwners.set("sync_old", "parent");
+    mgr.completedSyncSessionsSetAt.set("sync_old", Date.now() - COMPLETED_SYNC_TTL_MS - 1);
+    mgr.completedSyncSessions.set("sync_new", "ses_new");
+    mgr.completedSyncOwners.set("sync_new", "parent");
+    mgr.completedSyncSessionsSetAt.set("sync_new", Date.now());
+    await sweeper();
+    expect(mgr.completedSyncSessions.has("sync_old")).toBe(false);
+    expect(mgr.completedSyncOwners.has("sync_old")).toBe(false);
+    expect(mgr.completedSyncSessions.get("sync_new")).toBe("ses_new");
   });
 });
 

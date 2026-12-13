@@ -18,7 +18,7 @@ const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
  *
  * @param stateDir  Absolute path to the state directory
  * @param retentionMs  How long to keep files (default: 7 days)
- * @returns Number of files removed
+ * @returns Object with the number of files removed
  */
 export async function cleanExpiredState(
   stateDir: string,
@@ -61,12 +61,14 @@ export async function cleanExpiredState(
 
 /**
  * Read retention period from environment variable.
- * ROLEBOX_STATE_RETENTION_DAYS accepts a positive number (days).
+ * ROLEBOX_STATE_RETENTION_DAYS accepts a positive finite number (days);
+ * invalid values (NaN, ±Infinity, <=0) are ignored so GC never silently
+ * becomes ineffective.
  */
 function getRetentionFromEnv(): number | undefined {
   const raw = process.env.ROLEBOX_STATE_RETENTION_DAYS;
   if (raw === undefined || raw === "") return undefined;
   const days = Number(raw);
-  if (Number.isNaN(days) || days <= 0) return undefined;
+  if (!Number.isFinite(days) || days <= 0) return undefined;
   return days * 24 * 60 * 60 * 1000;
 }

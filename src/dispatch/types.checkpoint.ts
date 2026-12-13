@@ -21,7 +21,9 @@ export interface CheckpointData {
   metadata?: Record<string, unknown>;
   /** ISO 8601 timestamp when this checkpoint was created */
   created_at: string;
-  /** Time-to-live in milliseconds — the checkpoint may be garbage-collected after this duration */
+  /** Per-checkpoint time-to-live in milliseconds recorded with the entry.
+   *  Note: `cleanupExpired(ttlMs)` applies its caller-supplied TTL to the whole
+   *  scan and does not consult this per-entry field. */
   ttl_ms: number;
 }
 
@@ -43,11 +45,18 @@ export interface CheckpointStore {
   /** Delete all checkpoints for a given task */
   deleteCheckpoint(taskId: string): Promise<void>;
 
-  /** Remove expired checkpoints whose (created_at + ttl_ms) is in the past */
+  /**
+   * Remove checkpoints whose `created_at` is older than `ttlMs` relative to
+   * now. When `ttlMs <= 0`, all entries are treated as expired. The
+   * per-entry `ttl_ms` field is not consulted.
+   */
   cleanupExpired(ttlMs: number): Promise<void>;
 
-  /** Build a human-readable retry context string from the latest checkpoint.
-   *  Returns null when no checkpoint exists or the task is fully complete. */
+  /**
+   * Build a human-readable retry context string from the latest checkpoint.
+   * Returns null when no checkpoint exists.
+   */
+  buildRetryContext(taskId: string): Promise<string | null>;
 
   /** Check if at least one checkpoint exists for the given task.
    *  Cheaper than calling getLatestCheckpoint when only existence matters. */

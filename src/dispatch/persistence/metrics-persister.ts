@@ -18,7 +18,6 @@ import type { RecoveryMetricsSnapshot } from "../../recovery/types.ts";
 import {
   readFileSync,
   writeFileSync,
-  renameSync,
   unlinkSync,
   statSync,
   mkdirSync,
@@ -26,7 +25,7 @@ import {
 } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { uniqueTmpPath } from "../../function/fs-util.ts";
+import { renameWithReplacementSync, uniqueTmpPath } from "../../function/fs-util.ts";
 
 import { createSubLogger } from "../../logger.ts";
 import { shortHash } from "../../utils/state-paths.ts";
@@ -72,6 +71,8 @@ export class MetricsPersister {
    * file instead of replacing the newer snapshot.
    */
   private writeGeneration = 0;
+  /** True once dispose() performed its terminal flush. */
+  private disposed = false;
 
   constructor(
     directory: string,
@@ -109,6 +110,9 @@ export class MetricsPersister {
    * serialize concurrent writes.
    *
    * NO-OP when metrics gating is disabled (!this.enabled).
+   *
+   * Write failures reject the returned promise (after logging and cleaning up
+   * the temp file) so callers can surface persistence failures.
    */
   async persist(): Promise<void> {
     if (!this.enabled) return;
@@ -137,15 +141,14 @@ export class MetricsPersister {
   }
 
   /**
-   * Dispose the persister: performs a final synchronous flush and cleans up
-   * any pending state.
-   *
-   * Safe to call multiple times.
+   * Terminal disposal: performs one final synchronous flush and marks the
+   * persister disposed. Repeated dispose() calls are no-ops (flushSync() and
+   * persist() remain explicit operations for callers that need them).
    * NO-OP when metrics gating is disabled.
    */
   dispose(): void {
-    if (!this.enabled) return;
-    // Perform final flush
+    if (!this.enabled || this.disposed) return;
+    this.disposed = true;
     this.flushSync();
   }
 
@@ -203,13 +206,13 @@ export class MetricsPersister {
 
       const tmp = uniqueTmpPath(filePath);
       try {
-        await writeFile(tmp, json, "utf-8");
+        await writeFile(tmp, json, { encoding: "utf-8", flag: "wx" });
         if (generation !== this.writeGeneration) {
           try { unlinkSync(tmp); } catch { /* best effort */ }
           return;
         }
         // Atomic replace: rename-over the destination (see task-store pattern).
-        renameSync(tmp, filePath);
+        renameWithReplacementSync(tmp, filePath);
       } catch (err) {
         try { unlinkSync(tmp); } catch { /* best effort */ }
         throw err;
@@ -219,6 +222,7 @@ export class MetricsPersister {
       this._appendEventLogSync();
     } catch (err) {
       log.warn("Metrics persist (async) failed", err);
+      throw err;
     }
   }
 
@@ -234,9 +238,9 @@ export class MetricsPersister {
 
     const tmp = uniqueTmpPath(filePath);
     try {
-      writeFileSync(tmp, json, "utf-8");
+      writeFileSync(tmp, json, { encoding: "utf-8", flag: "wx" });
       // Atomic replace: rename-over the destination (see task-store pattern).
-      renameSync(tmp, filePath);
+      renameWithReplacementSync(tmp, filePath);
     } catch (err) {
       try { unlinkSync(tmp); } catch { /* best effort */ }
       throw err;
@@ -285,22 +289,31 @@ export class MetricsPersister {
   }
 
   /**
-   * Truncate the NDJSON event log file to ~half its lines.
-   * Reads all lines, keeps the last portion, rewrites atomically.
+   * Truncate the NDJSON event log file to ~half its lines, then drop oldest
+   * kept lines until the remaining suffix fits within eventLogMaxBytes. A
+   * single line larger than the limit is dropped (the file becomes empty) so
+   * the budget is a hard bound. Rewrites atomically.
    */
   private _truncateEventLog(eventPath: string): void {
     try {
       const content = readFileSync(eventPath, "utf-8");
       const lines = content.split("\n").filter((l) => l.length > 0);
-      if (lines.length <= 1) return; // Nothing meaningful to trim
+      if (lines.length === 0) return;
 
       const keep = Math.max(Math.floor(lines.length / 2), 1);
-      const trimmed = lines.slice(lines.length - keep).join("\n") + "\n";
+      let kept = lines.slice(lines.length - keep);
+      while (
+        kept.length > 0 &&
+        Buffer.byteLength(kept.join("\n") + "\n", "utf-8") > this.eventLogMaxBytes
+      ) {
+        kept = kept.slice(1);
+      }
+      const trimmed = kept.length > 0 ? kept.join("\n") + "\n" : "";
 
       const tmp = uniqueTmpPath(eventPath);
       try {
-        writeFileSync(tmp, trimmed, "utf-8");
-        renameSync(tmp, eventPath);
+        writeFileSync(tmp, trimmed, { encoding: "utf-8", flag: "wx" });
+        renameWithReplacementSync(tmp, eventPath);
       } catch (err) {
         try { unlinkSync(tmp); } catch { /* best effort */ }
         throw err;

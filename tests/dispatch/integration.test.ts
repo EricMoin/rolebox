@@ -1,114 +1,41 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { detectCompletion } from "../../src/dispatch/completion/completion-detector.ts";
-import type { SessionMessageSnapshot, TaskEventState } from "../../src/dispatch/types.ts";
 import { TASK_TTL_MS } from "../../src/dispatch/config.ts";
 import { clearSentFinalNotifies, clearParentQueues } from "../../src/dispatch/notification.ts";
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
-
-afterEach(() => {
-  clearSentFinalNotifies();
-  clearParentQueues();
-});
+import { createDispatchTestHarness } from "../helpers/dispatch.ts";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 // DispatchManager defaults its store directory to process.cwd(), so a manager
 // built without an explicit directory writes dispatch-<repoHash>.json and its
 // .lock into the repository's own .rolebox/state during a test run. Every
-// manager in this file gets a fresh temp store directory instead, removed
-// after each test.
-const managerTempDirs: string[] = [];
+// manager in this file gets a fresh temp store directory and is disposed after
+// each test before its directory is removed.
+const harness = createDispatchTestHarness({ prefix: "dispatch-integration-isolation-" });
 
 function makeManager(
   ...args: ConstructorParameters<typeof DispatchManager>
 ): DispatchManager {
-  const manager = new DispatchManager(...args);
-  const dir = mkdtempSync(join(tmpdir(), "dispatch-integration-isolation-"));
-  managerTempDirs.push(dir);
-  manager.setStoreDirectory(dir);
-  return manager;
+  return harness.newManager(...args);
 }
 
-afterEach(() => {
-  for (const dir of managerTempDirs.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
-  }
+afterEach(async () => {
+  vi.useRealTimers();
+  clearSentFinalNotifies();
+  clearParentQueues();
+  await harness.disposeAll();
 });
 
-// ── BUG-2: Completion detection uses session-status-first approach ────────
-
-describe("BUG-2: session-idle-first completion (model-agnostic)", () => {
-  it("no finish field + session idle + has output + skipStabilityGating → completed", () => {
-    const msgs: SessionMessageSnapshot[] = [
-      { info: { role: "user", id: "u1" }, parts: [{ type: "text", text: "hello" }] },
-      { info: { role: "assistant", id: "a1" }, parts: [{ type: "text", text: "I have produced text output" }] },
-    ];
-    const status = { type: "idle" };
-    const es: TaskEventState = {
-      lastMessageCount: 0, lastProgressUpdate: Date.now(),
-      hasProducedOutput: true, messageCountAtStart: 0, lastEventAt: Date.now(), consecutiveFetchFailures: 0,
-    };
-
-    const result = detectCompletion(msgs, status, es, true);
-    expect(result.type).toBe("completed");
-  });
-
-  it("finish=end_turn → completed (Claude-style) with skipStabilityGating", () => {
-    const msgs: SessionMessageSnapshot[] = [
-      { info: { role: "user", id: "u1" }, parts: [{ type: "text", text: "hello" }] },
-      { info: { role: "assistant", id: "a1", finish: "end_turn" }, parts: [{ type: "text", text: "Done." }] },
-    ];
-    const status = { type: "idle" };
-    const es: TaskEventState = {
-      lastMessageCount: 0, lastProgressUpdate: Date.now(),
-      hasProducedOutput: true, messageCountAtStart: 0, lastEventAt: Date.now(), consecutiveFetchFailures: 0,
-    };
-
-    const result = detectCompletion(msgs, status, es, true);
-    expect(result.type).toBe("completed");
-  });
-
-  it("finish=stop → completed (OpenAI-style terminal) with skipStabilityGating", () => {
-    const msgs: SessionMessageSnapshot[] = [
-      { info: { role: "assistant", id: "a1", finish: "stop" }, parts: [{ type: "text", text: "Output" }] },
-    ];
-    const status = { type: "idle" };
-    const es: TaskEventState = {
-      lastMessageCount: 0, lastProgressUpdate: Date.now(),
-      hasProducedOutput: true, messageCountAtStart: 0, lastEventAt: Date.now(), consecutiveFetchFailures: 0,
-    };
-
-    const result = detectCompletion(msgs, status, es, true);
-    expect(result.type).toBe("completed");
-  });
-
-  it("finish=tool-calls → not_ready (tools need execution)", () => {
-    const msgs: SessionMessageSnapshot[] = [
-      { info: { role: "assistant", id: "a1", finish: "tool-calls" }, parts: [{ type: "text", text: "Output" }] },
-    ];
-    const status = { type: "idle" };
-    const es: TaskEventState = {
-      lastMessageCount: 0, lastProgressUpdate: Date.now(),
-      hasProducedOutput: true, messageCountAtStart: 0, lastEventAt: Date.now(), consecutiveFetchFailures: 0,
-    };
-
-    const result = detectCompletion(msgs, status, es);
-    expect(result.type).toBe("not_ready");
-  });
-});
+/** Flush pending microtasks without touching real or fake timers. */
+async function flushMicrotasks(turns = 16): Promise<void> {
+  for (let i = 0; i < turns; i++) await Promise.resolve();
+}
 
 // ── BUG-6: TTL at 30 min (was 10 min) ──────────────────────────────────
 
 describe("BUG-6: TTL=30 min", () => {
   it("TASK_TTL_MS equals 1_800_000 (30 min, up from old 600_000)", () => {
     expect(TASK_TTL_MS).toBe(1_800_000);
-  });
-
-  it("TTL is NOT the old 600_000 (10 min)", () => {
-    expect(TASK_TTL_MS).not.toBe(600_000);
   });
 });
 
@@ -370,7 +297,6 @@ describe("integration: FINAL notification idempotency", () => {
     await mgr.notifyCompletion(mgr.tasks.get(t2.id), mgr.getInflightCount(t2.parentSessionId));
     mgr.leaveRunning(t2.id);
 
-    await new Promise((r) => setTimeout(r, 200));
     expect(finalNotifyCount).toBe(1);
     // 4 total promptAsync calls: 2 from launch (background tasks), 2 from notifyCompletion
     expect(allNotifyCalls.length).toBe(4);
@@ -407,7 +333,7 @@ describe("integration: session-gone handling", () => {
     expect(task.status).toBe("error");
     expect(task.error).toBe("boom");
 
-    await new Promise((r) => setTimeout(r, 200));
+    await flushMicrotasks();
     expect(notifyCalls).toBeGreaterThan(beforeNotify);
   });
 });
@@ -441,15 +367,30 @@ describe("integration: no-hang on never-resolving messages", () => {
     mgr.transition(task.id, ["running"], "completed");
     mgr.leaveRunning(task.id);
 
-    const start = Date.now();
-    await mgr.materializeAndNotify(task.id);
-    expect(Date.now() - start).toBeLessThan(2000);
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const materialize = mgr.materializeAndNotify(task.id);
+      let settled = false;
+      void materialize.then(() => { settled = true; });
 
-    const resultStart = Date.now();
-    const result = await manager.getResult(task.id);
-    expect(Date.now() - resultStart).toBeLessThan(500);
-    expect(result.kind).toBe("fetch_error");
-    expect(result.error).toBe("timeout");
+      await vi.advanceTimersByTimeAsync(99);
+      expect(settled).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await materialize;
+      expect(settled).toBe(true);
+      expect(Date.now() - start).toBe(100);
+
+      const result = await manager.getResult(task.id);
+      // The cached fetchError answers immediately without another timeout window.
+      expect(Date.now() - start).toBe(100);
+      expect(result.kind).toBe("fetch_error");
+      expect(result.error).toBe("timeout");
+      expect((client.messages as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -470,15 +411,9 @@ describe("integration: notify-after-materialize ordering", () => {
       },
       sessionMessages: () => {
         callOrder.push("messages");
-        return new Promise((r) =>
-          setTimeout(
-            () =>
-              r([
-                { info: { role: "assistant" }, parts: [{ type: "text", text: "done" }] },
-              ]),
-            50,
-          ),
-        );
+        return Promise.resolve([
+          { info: { role: "assistant" }, parts: [{ type: "text", text: "done" }] },
+        ]);
       },
       sessionStatus: () =>
         Promise.resolve({ type: "idle" }),
@@ -510,8 +445,6 @@ describe("integration: notify-after-materialize ordering", () => {
     await mgr.watchdog.triggerDebounce(task.id);
 
     expect(task.status).toBe("completed");
-
-    await new Promise((r) => setTimeout(r, 500));
 
     const lastMessagesIdx = callOrder.lastIndexOf("messages");
     const lastPromptAsyncIdx = callOrder.lastIndexOf("promptAsync");
@@ -721,17 +654,36 @@ describe("integration: outbox resend", () => {
       mgr.transition(task.id, ["running"], "completed");
       mgr.leaveRunning(task.id);
 
-      await mgr.materializeAndNotify(task.id);
+      vi.useFakeTimers();
+      try {
+        const materialize = mgr.materializeAndNotify(task.id);
+        await flushMicrotasks();
+        expect(mgr.notifyOutbox.has(task.id)).toBe(true);
+        expect(notifyAttemptCount).toBe(1);
 
-      mgr.notifyOutbox.add(task.id);
-      expect(mgr.notifyOutbox.has(task.id)).toBe(true);
-      expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(false);
+        await vi.advanceTimersByTimeAsync(500);
+        await flushMicrotasks();
+        expect(notifyAttemptCount).toBe(2);
 
-      const sent = await mgr.notifyCompletion(task, 0);
-      expect(sent).toBe(true);
-      expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
+        await vi.advanceTimersByTimeAsync(1000);
+        await flushMicrotasks();
+        expect(notifyAttemptCount).toBe(3);
+
+        await vi.advanceTimersByTimeAsync(2000);
+        await flushMicrotasks();
+        await materialize;
+        expect(notifyAttemptCount).toBe(4);
+        expect(mgr.notifyOutbox.has(task.id)).toBe(true);
+        expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(false);
+
+        const sent = await mgr.notifyCompletion(task, 0);
+        expect(sent).toBe(true);
+        expect(notifyAttemptCount).toBe(5);
+        expect(manager.hasFinalNotificationBeenSent(task.id)).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     },
-    15000,
   );
 });
 

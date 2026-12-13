@@ -83,4 +83,29 @@ describe("context_assemble memory visibility", () => {
       expect(open).not.toHaveBeenCalled();
     } finally { open.mockRestore(); }
   });
+
+  it("reports at most one summary match per session when multiple messages match", async () => {
+    const sessionClient = {
+      list: async () => [{ id: "sess-1", title: "Unrelated", directory }],
+      messages: async () => [
+        { info: { id: "m1", sessionID: "sess-1", role: "user", time: { created: 1 } }, parts: [{ type: "text", text: "First cache note" }] },
+        { info: { id: "m2", sessionID: "sess-1", role: "assistant", time: { created: 2 } }, parts: [{ type: "text", text: "Second cache note" }] },
+      ],
+    } as unknown as ISessionClient;
+    const assemble = createContextAssembleTool({
+      dispatchManager: {} as DispatchManager,
+      sessionClient,
+      resolvedRoles: [],
+      directory,
+    });
+
+    const result = String(await assemble.execute(
+      z.object(assemble.args).parse({ topic: "cache", sources: ["session"] }),
+      context(),
+    ));
+    const sessionLines = result.split("\n").filter((line) => line.startsWith("- Session:"));
+    expect(sessionLines).toHaveLength(1);
+    expect(result).toContain("First cache note");
+    expect(result).not.toContain("Second cache note");
+  });
 });
