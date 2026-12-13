@@ -32,11 +32,11 @@
 </p>
 
 <p align="center">
-  <img alt="An animated role switch: the chip opens its role list upward, Filter roles narrows 20 roles to 3 for typescript, and selecting TypeScript Engineer sets the chip to that name with an Active marker" src="assets/gifs/role-switch.gif" width="880">
+  <img alt="A 40 second guided tour of rolebox in dsh: the role picker, the 20-role catalog, a declared two-node graph with one bounded repair loop, a worker settling change done, independent verification showing 4 to 6 passing tests, the Rolebox monitor view with change 25s and review 57s, and rolebox monitor in a terminal" src="assets/gifs/rolebox-tour.gif" width="880">
 </p>
 
 <p align="center">
-  <em>Switching roles from the composer: the chip opens its list upward, typing <code>typescript</code> narrows the 20 loaded roles to 3, and selecting <code>TypeScript Engineer</code> sets the chip to that name with an <code>Active</code> marker while the model seat collapses to the role-pinned indicator. Playback is 1×; the clip is trimmed to 1.9–14.1 s of a 15 s recording and ends on a 2 s hold.</em>
+  <em>A continuous tour over the captures in this README: pick a specialist from the composer, inspect the 20-role catalog, declare a two-node graph with one bounded repair loop, watch worker <code>change</code> settle <code>done</code>, see independent verification take <code>bun test</code> from 4 to 6 passing tests, follow both nodes in the Rolebox view (<code>change</code> 25s, <code>review</code> 57s, repair 0/1), and read the same state from <code>rolebox monitor</code> in a terminal. Captions, highlights and cursor cues are overlays added to the live captures; playback is 8 fps.</em>
 </p>
 
 <p align="center">
@@ -72,7 +72,7 @@ On DSH, roles can collaborate through [persistent peer teams](docs/team-work.md)
 
 ## See it work
 
-Every screenshot and the role-switch clip in this README was captured from a live dsh session on a demo workspace. Each caption states only what that capture shows.
+Every screenshot and the demo clip in this README was captured from a live dsh session on a demo workspace; the clip adds captions, highlights and cursor cues to those captures. Each caption states only what that capture shows.
 
 ### 1 · Every loaded role, on one page
 
@@ -405,7 +405,7 @@ Unrecognized values pass through unchanged with a warning. Full resolution chain
 
 ---
 
-> **Upgrading from 0.x or 1.x?** rolebox 2.x (`package.json` currently reads `2.7.0`) runs work through the **graph outcome protocol**: `graph_declare` persists a version-3 declaration, and a node advances only through an outcome its worker submits with `graph_submit_outcome`. An existing (legacy) declaration must be rewritten for the version-3 grammar and started as a new run. A persisted legacy state body stays readable but is never advanced, and this protocol has no incremental node or edge construction tool. See [docs/graph-outcome-protocol.md](docs/graph-outcome-protocol.md).
+> **Upgrading from 0.x or 1.x?** rolebox 2.x (`package.json` currently reads `2.8.0`) runs work through the **graph outcome protocol**: `graph_declare` persists a version-3 declaration, and a node advances only through an outcome its worker submits with `graph_submit_outcome`. An existing (legacy) declaration must be rewritten for the version-3 grammar and started as a new run. A persisted legacy state body stays readable but is never advanced, and this protocol has no incremental node or edge construction tool. See [docs/graph-outcome-protocol.md](docs/graph-outcome-protocol.md).
 
 ---
 
