@@ -73,7 +73,7 @@ export function createTeamTools(source: TeamRuntime | ((context: CanonicalToolCo
           eventsTotal: matched.length,
           remainingEvents,
           hasMore: remainingEvents > 0,
-          nextAfterSeq: page.length > 0 ? page[page.length - 1]!.seq : afterSeq,
+          nextAfterSeq: page.at(-1)?.seq ?? afterSeq,
         });
       },
     }),

@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { spawnProcess, sleepSync } from "../../scripts/node-process.ts";
+import { spawnProcess } from "../../scripts/node-process.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,21 +158,33 @@ describe("team store", () => {
   });
 
   it("allows only one of two processes to acquire a session shared by two teams", async () => {
-    const { directory, store } = await fixture();
+    const { root, directory, store } = await fixture();
     store.create(withDelivery("team-one", "delivery-one"));
     store.create(withDelivery("team-two", "delivery-two"));
     const children = ["delivery-one", "delivery-two"].map(deliveryId => {
       const source = `
+        import { existsSync, writeFileSync } from "node:fs";
+        import { join } from "node:path";
         import { TeamStore } from ${JSON.stringify(new URL("../../src/team/store.ts", import.meta.url).href)};
-      import { sleepSync } from ${JSON.stringify(new URL("../../scripts/node-process.ts", import.meta.url).href)};
-      import { setTimeout as sleep } from "node:timers/promises";
+        import { sleepSync } from ${JSON.stringify(new URL("../../scripts/node-process.ts", import.meta.url).href)};
+        const barrier = ${JSON.stringify(root)};
+        const id = ${JSON.stringify(deliveryId)};
         const store = new TeamStore(${JSON.stringify(directory)});
-        try { process.stdout.write(String(store.acquireSession("shared-session", ${JSON.stringify(deliveryId)}))); }
-        finally { store.close(); }
+        try {
+          writeFileSync(join(barrier, "ready-" + id), "1");
+          while (!existsSync(join(barrier, "go"))) sleepSync(1);
+          process.stdout.write(String(store.acquireSession("shared-session", id)));
+        } finally { store.close(); }
       `;
       return spawnProcess([process.execPath, "--eval", source], { stdout: "pipe", stderr: "pipe" });
     });
     try {
+      const deadline = Date.now() + 5_000;
+      while (!(existsSync(join(root, "ready-delivery-one")) && existsSync(join(root, "ready-delivery-two")))) {
+        if (Date.now() > deadline) throw new Error("children did not reach the acquisition barrier");
+        await sleep(5);
+      }
+      writeFileSync(join(root, "go"), "1");
       const results = await Promise.all(children.map(async child => ({
         code: await child.exited,
         stdout: await new Response(child.stdout).text(),
@@ -399,4 +411,27 @@ describe("team store", () => {
     expect(readSpy).toHaveBeenCalledTimes(3);
   });
 
+});
+
+describe("team store async callback teardown", () => {
+  it("attaches a rejection handler to inadvertent async updates and rolls back", async () => {
+    const { store } = await fixture();
+    const original = state();
+    store.create(original);
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", listener);
+    try {
+      expect(() => store.update(original.id, async () => {
+        await Promise.resolve();
+        throw new Error("async update boom");
+      })).toThrow("synchronous");
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setTimeout(resolve, 5));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+    expect(store.read(original.id)).toEqual(original);
+  });
 });

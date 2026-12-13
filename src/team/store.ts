@@ -400,7 +400,12 @@ export class TeamStore {
       const state = readState(db, id);
       const result = mutate(state);
       if (result !== null && (typeof result === "object" || typeof result === "function")
-        && typeof (result as { then?: unknown }).then === "function") throw new Error("Team updates must be synchronous");
+        && typeof (result as { then?: unknown }).then === "function") {
+        // Attach a rejection handler before failing the transaction so an
+        // accidental async callback cannot surface as an unhandledRejection.
+        void Promise.resolve(result).catch(() => { /* rejected async update is discarded */ });
+        throw new Error("Team updates must be synchronous");
+      }
       db.run("UPDATE team_state SET state = ? WHERE id = 1", encodeState(state, id));
       db.exec("COMMIT");
       this.listCache.delete(id);

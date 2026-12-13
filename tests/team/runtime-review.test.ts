@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import type { ISessionClient } from "../../src/platform/ports/session-client.ts"
 import type { Message, SessionInfo } from "../../src/platform/types.ts";
 import type { ResolvedRole } from "../../src/types.ts";
 import { TeamRuntime } from "../../src/team/runtime.ts";
+import { TeamStore } from "../../src/team/store.ts";
 
 const roots: string[] = [];
 const runtimes: TeamRuntime[] = [];
@@ -27,6 +28,7 @@ function deferred<T>() {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const runtime of runtimes.splice(0)) await runtime.dispose();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
@@ -282,5 +284,41 @@ describe("team runtime concurrency review", () => {
     expect(recovered.status).toBe("paused");
     await second.resume(actor, team.id);
     expect(second.status(actor, team.id).members.find(item => item.id === member.id)?.delivery).toBeUndefined();
+  });
+});
+
+describe("team runtime dispose cleanup", () => {
+  it("closes the store and releases runtime state when an in-flight pump rejects", async () => {
+    const { runtime } = await fixture();
+    const instance = runtime();
+    const closeSpy = vi.spyOn(TeamStore.prototype, "close");
+    const listSpy = vi.spyOn(TeamStore.prototype, "list")
+      .mockImplementationOnce(() => { throw new Error("pump boom"); });
+    const pumping = instance.tick();
+    await expect(instance.dispose()).resolves.toBeUndefined();
+    await expect(pumping).rejects.toThrow("pump boom");
+    expect(listSpy).toHaveBeenCalled();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the pump settled when the failure handler itself throws", async () => {
+    const { runtime } = await fixture({ create: async () => null });
+    const instance = runtime();
+    const team = instance.create(actor, "Review", "Review failure handler");
+    instance.add(actor, team.id, "designer");
+    wake(instance, team);
+    (instance as unknown as { fail: () => void }).fail = () => {
+      throw new Error("fail boom");
+    };
+    await expect(instance.tick()).resolves.toBeUndefined();
+
+    const afterFirstTick = instance.status(actor, team.id);
+    expect(afterFirstTick.status).toBe("active");
+    expect(afterFirstTick.turns).toBe(1);
+    expect(afterFirstTick.members.find((member) => member.roleId === "designer")?.delivery).toBeDefined();
+    expect(afterFirstTick.events.some((event) => event.type === "member_failed")).toBe(false);
+
+    await expect(instance.tick()).resolves.toBeUndefined();
+    expect(instance.status(actor, team.id)).toEqual(afterFirstTick);
   });
 });
