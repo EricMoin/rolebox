@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -152,15 +152,20 @@ describe.sequential("temp workspace helper", () => {
 });
 
 describe.sequential("useTempWorkspaces automatic afterEach cleanup", () => {
-  it("creates a tracked workspace", () => {
+  beforeEach(() => {
+    // A shuffled run may start with either test. If a workspace was created
+    // by the previous test, the helper's afterEach must have removed it.
+    if (autoWorkspaceDir !== "") expect(existsSync(autoWorkspaceDir)).toBe(false);
     const workspace = autoWorkspaces.create({ prefix: "rolebox-ws-auto-" });
     autoWorkspaceDir = workspace.dir;
     mkdirSync(join(workspace.dir, "nested"), { recursive: true });
+  });
+
+  it("creates a tracked workspace", () => {
     expect(existsSync(autoWorkspaceDir)).toBe(true);
   });
 
-  it("removes the workspace after the previous test's afterEach hook", () => {
-    expect(autoWorkspaceDir).not.toBe("");
-    expect(existsSync(autoWorkspaceDir)).toBe(false);
+  it("removes the workspace between tests", () => {
+    expect(existsSync(autoWorkspaceDir)).toBe(true);
   });
 });

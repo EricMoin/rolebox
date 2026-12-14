@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync } from "node:fs";
 
 import { DispatchManager } from "../../src/dispatch/core/manager.ts";
@@ -31,15 +31,25 @@ let autoStoreDir = "";
 const autoDisposed = vi.fn();
 
 describe.sequential("dispatch test harness auto cleanup", () => {
-  it("tracks a temp store and manager", () => {
+  beforeEach(() => {
+    // A shuffled run may start with either test. If a tracked store exists,
+    // the helper's afterEach must have disposed its manager and removed it
+    // before this test begins.
+    if (autoStoreDir !== "") {
+      expect(existsSync(autoStoreDir)).toBe(false);
+      expect(autoDisposed).toHaveBeenCalledTimes(1);
+    }
+    autoDisposed.mockClear();
     autoStoreDir = autoHarness.tempStoreDir();
     autoHarness.trackManager({ dispose: autoDisposed });
+  });
+
+  it("tracks a temp store and manager", () => {
     expect(existsSync(autoStoreDir)).toBe(true);
   });
 
-  it("disposes the manager and removes the store after the previous test", () => {
-    expect(autoDisposed).toHaveBeenCalledTimes(1);
-    expect(existsSync(autoStoreDir)).toBe(false);
+  it("disposes the manager and removes the store between tests", () => {
+    expect(existsSync(autoStoreDir)).toBe(true);
   });
 });
 
