@@ -7,6 +7,8 @@ import { readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
+import type { BenchmarkJudgeResponse } from "../../src/benchmark/judge.ts";
+import type { BenchmarkCase } from "../../src/benchmark/types.ts";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
 
 const roots: string[] = [];
@@ -18,8 +20,13 @@ async function fixture() {
   return { loaded: await loadBenchmarkSuite(directory), output: join(root, "runs") };
 }
 function completed(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
-  return { protocolVersion: 1, status: "completed", output: "yes", usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" }, durationMs: 1, terminationConfirmed: true,
-    activation: { roleId: request.roleId, provider: request.provider, model: request.model, promptDigest: "a".repeat(64) } };
+  return {
+    protocolVersion: 2, status: "completed", output: "yes",
+    turns: [{ index: 0, output: "yes", chars: 3, truncated: false }], stopReason: "turns_complete",
+    usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
+    durationMs: 1, terminationConfirmed: true,
+    activation: { roleId: request.roleId, provider: request.provider, model: request.model, promptDigest: "a".repeat(64) },
+  };
 }
 
 describe("benchmark run lifecycle", () => {
@@ -83,6 +90,74 @@ describe("benchmark run lifecycle", () => {
     expect(result.record.trials[1].result.status).toBe("cancelled");
     expect(result.record.status).toBe("incomplete");
   });
+  it("runs a judge assertion through the injected transport and stores judge evidence", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bench-run-judge-"));
+    roots.push(root);
+    const directory = await scaffoldBenchmark(join(root, "full-chain"), "full-chain");
+    const loaded = await loadBenchmarkSuite(directory);
+    const judgeCase: BenchmarkCase = {
+      id: "judge-only",
+      prompt: "Explain the change.",
+      assertions: [{ kind: "llm_judge", rubric: "A clear explanation.", minScore: 0.5, includeWorkspace: false }],
+    };
+    loaded.cases = [judgeCase];
+    loaded.suite.run.repetitions = 1;
+    let calls = 0;
+    const response: BenchmarkJudgeResponse = {
+      protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+      verdict: { verdict: "pass", score: 0.9, reason: "Clear.", evidence: ["quote"] },
+      usage: { inputTokens: 12, outputTokens: 6, costUsd: null, source: "host" },
+      outputDigest: "f".repeat(64),
+    };
+    const result = await runBenchmark(loaded, {
+      outputDirectory: join(root, "runs"),
+      execute: async request => ({ ...completed(request), output: "yes",
+        turns: [{ index: 0, output: "yes", chars: 3, truncated: false }] }),
+      judgeTransport: async () => { calls++; return response; },
+    });
+    expect(calls).toBe(1);
+    expect(result.record.judge).toEqual({
+      provider: "example-provider", model: "model-name", timeoutMs: 120_000,
+    });
+    expect(result.record.trials[0]!.grade.assertions[0]).toMatchObject({
+      kind: "llm_judge", passed: true,
+      judge: { verdict: "pass", score: 0.9, usage: { inputTokens: 12, outputTokens: 6 } },
+    });
+    const summary = summarizeBenchmarkRun(result.record);
+    expect(summary.judgeUsage.inputTokens).toEqual({ observed: 12, knownTrials: 1, unknownTrials: 0, complete: true });
+    expect(summary.usage.inputTokens.observed).toBeNull();
+  });
+
+  it("skips the judge transport entirely when a deterministic assertion fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bench-run-judge-skip-"));
+    roots.push(root);
+    const directory = await scaffoldBenchmark(join(root, "full-chain"), "full-chain");
+    const loaded = await loadBenchmarkSuite(directory);
+    loaded.cases = [{
+      id: "judge-skip",
+      prompt: "Reply READY.",
+      assertions: [
+        { kind: "equals", value: "READY" },
+        { kind: "llm_judge", rubric: "A clear explanation.", minScore: 0.5, includeWorkspace: false },
+      ],
+    }];
+    loaded.suite.run.repetitions = 1;
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: join(root, "runs"),
+      execute: async request => ({ ...completed(request), output: "other",
+        turns: [{ index: 0, output: "other", chars: 5, truncated: false }] }),
+      judgeTransport: async () => { calls++; throw new Error("must not run"); },
+    });
+    expect(calls).toBe(0);
+    expect(result.record.trials[0]!.grade.verdict).toBe("fail");
+    expect(result.record.trials[0]!.grade.assertions.map(assertion => [assertion.kind, assertion.passed, assertion.skipped])).toEqual([
+      ["equals", false, undefined],
+      ["llm_judge", false, true],
+    ]);
+    expect(summarizeBenchmarkRun(result.record).judgeUsage.inputTokens.observed).toBeNull();
+  });
+
   it("rejects result directories that would mutate the role being measured", async () => {
     const { loaded } = await fixture();
     await expect(runBenchmark(loaded, { outputDirectory: join(loaded.roleDirectory, "results") })).rejects.toThrow("outside the target role");

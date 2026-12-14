@@ -192,11 +192,12 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
       expect(trial.result.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host" });
       expect(trial.result.terminationConfirmed).toBe(true);
     }
-    expect(await readFile(join(directory, "snapshot", "role", "role.yaml"), "utf8"))
+    expect(await readFile(join(directory, "snapshot", "roles", "role", "role.yaml"), "utf8"))
       .toBe(await readFile(join(suiteDirectory, "role", "role.yaml"), "utf8"));
     const plan = JSON.parse(await readFile(join(directory, "plan.json"), "utf8"));
     expect(plan).toMatchObject({ suiteDigest: run.suiteDigest, roleDigest: run.roleDigest,
-      target: { host: "dsh", roleId: "role", provider: "example-provider", model: "scripted" },
+      primaryRoleId: "role", roles: [{ id: "role", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+      target: { host: "dsh", provider: "example-provider", model: "scripted" },
       run: { repetitions: 2, concurrency: 1, timeoutMs: 5_000 } });
     expect(plan.cases[0].assertions).toEqual([{ kind: "equals", value: "fixture complete" }]);
     expect((await stat(directory)).mode & 0o777).toBe(0o700);
@@ -320,8 +321,8 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
         expect(result.comparison).toMatchObject({ mode: "historical", comparable: true, complete: true, successRateDelta: 0,
           baseline: { runId: initialRun.run.id }, candidate: { runId: runs[index]!.id } });
       }
-      expect(await readFile(join(directories[0]!, "snapshot", "role", "role.yaml"), "utf8")).toBe(firstSource);
-      expect(await readFile(join(directories[1]!, "snapshot", "role", "role.yaml"), "utf8")).toBe(secondSource);
+      expect(await readFile(join(directories[0]!, "snapshot", "roles", "role", "role.yaml"), "utf8")).toBe(firstSource);
+      expect(await readFile(join(directories[1]!, "snapshot", "roles", "role", "role.yaml"), "utf8")).toBe(secondSource);
       const compared = await cli("run", suiteDirectory, "--baseline", "main");
       expect(compared.code, compared.stderr).toBe(0);
       const comparedRun = await persistedRun(compared.stdout);

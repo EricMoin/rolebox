@@ -1,130 +1,41 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { join } from "node:path";
 import type { DshPluginContext, DshPluginDisposer } from "../../entries/dsh.ts";
 import { getDataDir } from "../../cli/paths.ts";
 import { queryGraphs } from "../../graph/query/graph-query.ts";
 import { graphStoreRoot } from "../../graph/store/schema.ts";
 import { isTerminalPhase } from "../../loop/loop-store.ts";
-import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../types.ts";
+import type {
+  BenchmarkStopReason,
+  BenchmarkTurnOutput,
+  BenchmarkWorkerRequest,
+  BenchmarkWorkerResult,
+} from "../types.ts";
+import {
+  BenchmarkHostError,
+  bounded,
+  bootstrapDshHost,
+  doctorDshRuntime,
+  loadConfiguredPlugins,
+  resolveDshRuntime,
+  type DshAgentHandle,
+  type DshAgentLike,
+  type DshHostContext,
+  type DshStreamChunk,
+  type DshStreamOptions,
+  type DshToolExecutionLike,
+  type DshToolResultLike,
+  type Fiber,
+} from "./dsh-runtime.ts";
+import { collectBenchmarkObservations, type ObservationAccessors } from "./dsh-observations.ts";
 
-const corePackages = [
-  "cordis", "dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt",
-  "dsh-tools", "dsh-tool-executor-native", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
-  "dsh-fs-local", "dsh-working-directory", "dsh-session-projection",
-] as const;
+export { doctorDshRuntime, resolveDshRuntime, type DshRuntime } from "./dsh-runtime.ts";
 
-export interface DshRuntime {
-  anchor: string;
-  modules: Record<(typeof corePackages)[number], string>;
-  version: string;
-  workspaceModules?: { policy: string; tools: string };
-}
-
-class DshRuntimeError extends Error {}
-
-export function resolveDshRuntime(moduleRoot?: string, workspaceTools = false): DshRuntime {
-  try {
-    const base = moduleRoot ? createRequire(join(resolve(moduleRoot), "package.json")) : createRequire(import.meta.url);
-    const anchor = base.resolve("@deepseek-ai/dsh-agent-loop");
-    const hostRequire = createRequire(anchor);
-    const modules = Object.fromEntries(corePackages.map(name => {
-      if (name === "dsh-subagent-spawn") {
-        try { return [name, hostRequire.resolve("@deepseek-ai/dsh-subagent-spawn-in-process")]; }
-        catch { return [name, hostRequire.resolve("@deepseek-ai/dsh-subagent-spawn")]; }
-      }
-      return [name, hostRequire.resolve(`@deepseek-ai/${name}`)];
-    })) as DshRuntime["modules"];
-    const packageInfo = JSON.parse(readFileSync(join(dirname(anchor), "../package.json"), "utf8")) as { version?: string };
-    const version = packageInfo.version;
-    if (!version || !/^\d+\.\d+\.\d+/.test(version)) throw new DshRuntimeError("The dsh runtime does not declare a valid version.");
-    for (const name of corePackages.filter(name => name !== "cordis")) {
-      const manifest = JSON.parse(readFileSync(join(dirname(modules[name]), "../package.json"), "utf8")) as { version?: string };
-      if (manifest.version !== version) throw new DshRuntimeError("The resolved dsh packages mix incompatible release versions; configure one complete runtime.");
-    }
-    const declarations = readFileSync(join(dirname(modules["dsh-subagent"]), "types/index.d.ts"), "utf8");
-    if (!/\bstartActivation\s*\(/.test(declarations)) {
-      throw new DshRuntimeError("The dsh runtime lacks the required subagent activation API; update the complete runtime.");
-    }
-    let workspaceModules: DshRuntime["workspaceModules"];
-    if (workspaceTools) {
-      workspaceModules = { policy: hostRequire.resolve("@deepseek-ai/dsh-fs-observation-policy"), tools: hostRequire.resolve("@deepseek-ai/dsh-tool-fs") };
-      for (const module of Object.values(workspaceModules)) {
-        const manifest = JSON.parse(readFileSync(join(dirname(module), "../package.json"), "utf8")) as { version?: string };
-        if (manifest.version !== version) throw new DshRuntimeError("Workspace tools must use the same dsh release as the runtime.");
-      }
-    }
-    return { anchor, modules, version, ...(workspaceModules ? { workspaceModules } : {}) };
-  } catch (error) {
-    if (error instanceof DshRuntimeError) throw error;
-    throw new DshRuntimeError("A complete compatible dsh runtime could not be resolved; configure host.moduleRoot.");
-  }
-}
-
-export function doctorDshRuntime(moduleRoot?: string, workspaceTools = false): { available: boolean; version?: string; diagnostic?: string } {
-  try {
-    return { available: true, version: resolveDshRuntime(moduleRoot, workspaceTools).version };
-  } catch (error) {
-    return { available: false, diagnostic: error instanceof DshRuntimeError ? error.message : "DSH runtime inspection failed." };
-  }
-}
-
-interface Fiber { await(): Promise<unknown>; dispose(): void | Promise<void> }
-interface Agent {
-  id: string;
-  status: string;
-  followup(message: unknown): void;
-  whenIdle(): Promise<void>;
-  cancel(cause: { kind: "user" | "disposed" }): void;
-}
-interface Handle { agent: Agent; dispose(): Promise<void> }
-interface StreamOptions {
-  provider: string;
-  model: string;
-  sessionId?: string;
-  purpose?: string;
-  system?: string;
-  messages?: Array<{ role?: string; content?: unknown }>;
-}
-interface HostContext {
-  plugin(plugin: unknown, config?: unknown): Fiber;
-  provide(name: string, value: unknown): unknown;
-  on(name: "session/event", listener: (session: { id: string }, event: { type: string; data: Record<string, unknown> }) => void): () => void;
-  on(name: "llm/stream", listener: (options: StreamOptions, next: () => AsyncIterable<StreamChunk>) => AsyncIterable<StreamChunk>): () => void;
-  agents: { create(options: unknown): Promise<Handle>; list(): Agent[] };
-  llm: { listProviders(): Array<{ id: string }> };
-}
-interface StreamChunk { type: string; usage?: Record<string, unknown> }
-
-class BenchmarkHostError extends Error {
-  constructor(readonly status: "invalid" | "infra_error", message: string) { super(message); }
-}
-
-function resolvePluginConfig(value: unknown, allowedEnv: ReadonlySet<string>): unknown {
-  if (Array.isArray(value)) return value.map(item => resolvePluginConfig(item, allowedEnv));
-  if (!value || typeof value !== "object") return value;
-  const object = value as Record<string, unknown>;
-  if ("$env" in object) {
-    if (Object.keys(object).length !== 1 || typeof object.$env !== "string" || !allowedEnv.has(object.$env)) {
-      throw new BenchmarkHostError("invalid", "Plugin environment reference must name an explicitly allowed host.env variable.");
-    }
-    const secret = process.env[object.$env];
-    if (secret === undefined) throw new BenchmarkHostError("invalid", "An explicitly requested plugin environment variable is unavailable.");
-    return secret;
-  }
-  return Object.fromEntries(Object.entries(object).map(([key, child]) => [key, resolvePluginConfig(child, allowedEnv)]));
-}
-
-async function bounded<T>(operation: Promise<T>, milliseconds: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([operation, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("DSH_TIMEOUT")), milliseconds);
-    })]);
-  } finally { clearTimeout(timer); }
-}
+const MAX_TURN_OUTPUT = 1_048_576;
+const MAX_TOTAL_TURNS = 7 * 1_048_576;
+const SETTLEMENT_POLL_MS = 200;
+const SETTLEMENT_QUIET_POLLS = 5;
 
 function textContent(content: unknown): string {
   if (typeof content === "string") return content;
@@ -144,9 +55,9 @@ interface DshRunState {
   result: BenchmarkWorkerResult;
   fibers: Fiber[];
   listeners: Array<() => void>;
-  context?: HostContext;
+  context?: DshHostContext;
   rolebox?: DshPluginDisposer;
-  handle?: Handle;
+  handle?: DshAgentHandle;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   timedOut: boolean;
   calls: number;
@@ -157,12 +68,29 @@ interface DshRunState {
   rolePrompt: string;
   activationProblem?: string;
   sessionId: string;
+  turnStarts: number;
+  turnEnds: number;
+  turnText: string;
+  turnOutputs: BenchmarkTurnOutput[];
+  turnOutputBytes: number;
+  stopReason: BenchmarkStopReason;
+  drivenTurns: Set<number>;
+  pendingMessageId?: string;
+  followupSent: boolean;
+  claimedSupported: boolean;
+  fallbackLogged: boolean;
+  observedSessions: Set<string>;
+  currentWaiter?: (reason: string) => void;
+  tools: { total: number; errors: number; byName: Map<string, number> };
+  skills: Set<string>;
+  references: Set<string>;
+  stopWhen?: { contains?: string; regex?: string };
 }
 
-function createDshRunState(): DshRunState {
+function createDshRunState(request: BenchmarkWorkerRequest): DshRunState {
   return {
     result: {
-      protocolVersion: 1, status: "infra_error", output: "",
+      protocolVersion: 2, status: "infra_error", output: "", turns: [], stopReason: "not_started",
       usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
       durationMs: 0, terminationConfirmed: false,
     },
@@ -175,79 +103,31 @@ function createDshRunState(): DshRunState {
     outputTokens: 0,
     rolePrompt: "",
     sessionId: `benchmark-${randomUUID()}`,
+    turnStarts: 0,
+    turnEnds: 0,
+    turnText: "",
+    turnOutputs: [],
+    turnOutputBytes: 0,
+    stopReason: "not_started",
+    drivenTurns: new Set(),
+    followupSent: false,
+    claimedSupported: false,
+    fallbackLogged: false,
+    observedSessions: new Set(),
+    tools: { total: 0, errors: 0, byName: new Map() },
+    skills: new Set(),
+    references: new Set(),
+    ...(request.stopWhen ? { stopWhen: request.stopWhen } : {}),
   };
 }
 
-async function bootstrapDshHost(request: BenchmarkWorkerRequest, run: DshRunState) {
-  const runtime = resolveDshRuntime(request.host.moduleRoot, request.workspaceTask);
-  const packageInfo = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string };
-  run.result.runtime = { dshVersion: runtime.version, roleboxVersion: packageInfo.version };
-  const hostRequire = createRequire(runtime.anchor);
-  const modules = Object.fromEntries(await Promise.all(corePackages.map(async name => [name, await import(pathToFileURL(runtime.modules[name]).href)]))) as Record<string, Record<string, unknown>>;
-  const Context = modules.cordis!.Context as new () => HostContext;
-  const context = new Context();
-  run.context = context;
-  const ctx = context;
-  ctx.provide("loader", {
-    import: (name: string) => import(pathToFileURL(hostRequire.resolve(name)).href),
-  });
-  const mount = (plugin: unknown, config?: unknown): void => { run.fibers.push(ctx.plugin(plugin, config)); };
-  for (const name of ["dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill", "dsh-session-projection"]) mount(modules[name]!.default);
-  mount(modules["dsh-fs-local"]!.default, { cwd: request.workspace });
-  mount(modules["dsh-working-directory"]!.default, { defaultDirectory: request.workspace });
-  mount(modules["dsh-tools"]!.default);
-  mount(modules["dsh-tool-executor-native"]!.default ?? modules["dsh-tool-executor-native"]);
-  if (runtime.workspaceModules) {
-    const policy = await import(pathToFileURL(runtime.workspaceModules.policy).href);
-    const tools = await import(pathToFileURL(runtime.workspaceModules.tools).href);
-    mount(policy.default ?? policy);
-    mount(tools.default ?? tools);
-  }
-  mount(modules["dsh-agent-loop"]!.default, { agents: [], maxParallelToolCalls: 1 });
-  mount(modules["dsh-subagent-spawn"]!.default ?? modules["dsh-subagent-spawn"], { providerName: "spawn" });
-  mount(modules["dsh-tool-skill"]!.default ?? modules["dsh-tool-skill"], {});
-  await bounded(Promise.all(run.fibers.map(fiber => fiber.await())), Math.min(10_000, request.timeoutMs));
-  return { hostRequire, context: ctx, mount };
-}
-
-function verifyPluginSource(modulePath: string, sourceDigest: string | undefined): void {
-  if (sourceDigest === undefined) return;
-  let digest: string;
-  try { digest = createHash("sha256").update(readFileSync(modulePath, "utf8")).digest("hex"); }
-  catch { throw new BenchmarkHostError("invalid", "A benchmark plugin entry could not be checked against its source snapshot."); }
-  if (digest !== sourceDigest) {
-    throw new BenchmarkHostError("invalid", "A benchmark plugin entry changed after its source snapshot was recorded.");
-  }
-}
-
-function resolvePluginModulePath(
-  hostRequire: ReturnType<typeof createRequire>,
-  moduleName: string,
-): string {
-  try { return hostRequire.resolve(moduleName); }
-  catch { throw new BenchmarkHostError("infra_error", "An explicitly configured dsh plugin could not be resolved."); }
-}
-
-async function loadConfiguredPlugins(
-  request: BenchmarkWorkerRequest,
-  hostRequire: ReturnType<typeof createRequire>,
-  mount: (plugin: unknown, config?: unknown) => void,
-): Promise<void> {
-  for (const plugin of request.host.plugins) {
-    const config = resolvePluginConfig(plugin.config, new Set(request.host.env));
-    const modulePath = resolvePluginModulePath(hostRequire, plugin.module);
-    verifyPluginSource(modulePath, plugin.sourceDigest);
-    let imported: Record<string, unknown>;
-    try { imported = await import(pathToFileURL(modulePath).href); }
-    catch { throw new BenchmarkHostError("infra_error", "An explicitly configured dsh plugin could not be loaded."); }
-    verifyPluginSource(modulePath, plugin.sourceDigest);
-    mount(imported.default ?? imported, config);
-  }
+function listener<T extends () => void>(off: T | void): T | undefined {
+  return typeof off === "function" ? off : undefined;
 }
 
 async function activateRoleboxHost(
   request: BenchmarkWorkerRequest,
-  ctx: HostContext,
+  ctx: DshHostContext,
   run: DshRunState,
 ): Promise<void> {
   const entry = await import("../../entries/dsh.ts");
@@ -270,14 +150,40 @@ function handleSessionEvent(
   event: { type: string; data: Record<string, unknown> },
   run: DshRunState,
 ): void {
+  run.observedSessions.add(session.id);
   if (session.id !== run.sessionId) return;
-  if (event.type === "turn/end") {
-    const reason = event.data.reason as { kind?: unknown } | undefined;
-    run.terminal = typeof reason?.kind === "string" ? reason.kind : "unknown";
+  if (event.type === "turn/start") {
+    run.turnStarts += 1;
+    run.turnText = "";
+    const turn = count(event.data.turn);
+    if (turn !== undefined && run.pendingMessageId !== undefined && run.followupSent
+      && !run.claimedSupported && !run.drivenTurns.has(turn)) {
+      // Weaker guarantee, only when the runtime does not declare
+      // `agent/inbox/claimed`: the next turn that starts after our follow-up is
+      // the driven turn. A host that provides the claim event must never reach
+      // this branch, otherwise a team-delivery wake turn could be attributed to
+      // the runner.
+      run.drivenTurns.add(turn);
+      if (!run.fallbackLogged) {
+        run.fallbackLogged = true;
+        console.warn("[benchmark] agent/inbox/claimed is unavailable; falling back to turn/start attribution for the driven episode.");
+      }
+    }
   }
   if (event.type === "assistant/message") {
     const message = event.data.message as { content?: unknown } | undefined;
-    run.result.output = textContent(message?.content);
+    run.turnText = textContent(message?.content);
+  }
+  if (event.type === "turn/end") {
+    run.turnEnds += 1;
+    const reason = event.data.reason as { kind?: unknown } | undefined;
+    const kind = typeof reason?.kind === "string" ? reason.kind : "unknown";
+    const turn = count(event.data.turn);
+    if (turn !== undefined && run.drivenTurns.has(turn) && run.currentWaiter) {
+      const waiter = run.currentWaiter;
+      run.currentWaiter = undefined;
+      waiter(kind);
+    }
   }
 }
 
@@ -294,12 +200,13 @@ function recordStreamUsage(usage: Record<string, unknown>, run: DshRunState): vo
 }
 
 async function* interceptStream(
-  options: StreamOptions,
-  next: () => AsyncIterable<StreamChunk>,
+  options: DshStreamOptions,
+  next: () => AsyncIterable<DshStreamChunk>,
   request: BenchmarkWorkerRequest,
   run: DshRunState,
-): AsyncGenerator<StreamChunk> {
+): AsyncGenerator<DshStreamChunk> {
   run.calls++;
+  if (options.sessionId) run.observedSessions.add(options.sessionId);
   if (options.sessionId === run.sessionId && options.purpose === undefined) {
     const prompt = [options.system ?? "", ...(options.messages ?? [])
       .filter(message => message.role === "system")
@@ -309,8 +216,12 @@ async function* interceptStream(
     } else if (!prompt.includes(run.rolePrompt)) {
       run.activationProblem = "The actual dsh system prompt does not contain the resolved active role prompt.";
     } else if (!run.result.activation) {
-      run.result.activation = { roleId: request.roleId, provider: options.provider, model: options.model,
-        promptDigest: createHash("sha256").update(prompt).digest("hex") };
+      run.result.activation = {
+        roleId: request.roleId,
+        provider: options.provider,
+        model: options.model,
+        promptDigest: createHash("sha256").update(prompt).digest("hex"),
+      };
     }
     if (run.activationProblem) throw new BenchmarkHostError("invalid", run.activationProblem);
   }
@@ -325,20 +236,49 @@ async function* interceptStream(
   }
 }
 
-function attachObservers(ctx: HostContext, request: BenchmarkWorkerRequest, run: DshRunState): void {
-  run.listeners.push(ctx.on("session/event", (session, event) => {
-    handleSessionEvent(session, event, run);
-  }));
-  run.listeners.push(ctx.on("llm/stream", (options, next) =>
-    interceptStream(options, next, request, run)));
+function recordSkillOrReference(exec: DshToolExecutionLike, run: DshRunState): void {
+  const args = exec.arguments;
+  if (!args || typeof args !== "object") return;
+  const name = (args as Record<string, unknown>).name;
+  if (typeof name !== "string" || !name) return;
+  if (exec.name === "skill" || exec.name === "load_role_skill") run.skills.add(name.slice(0, 200));
+  if (exec.name === "load_reference") run.references.add(name.slice(0, 200));
+}
+
+function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, run: DshRunState): void {
+  const session = ctx.on("session/event", (sessionEvent, event) => handleSessionEvent(sessionEvent, event, run));
+  if (session) run.listeners.push(session);
+  const stream = ctx.on("llm/stream", (options, next) => interceptStream(options, next, request, run));
+  if (stream) run.listeners.push(stream);
+  const toolResult = ctx.on("tools/result", (exec, result) => {
+    run.tools.total += 1;
+    if (result.isError) run.tools.errors += 1;
+    const name = exec.name || "unknown";
+    run.tools.byName.set(name, (run.tools.byName.get(name) ?? 0) + 1);
+    const sessionId = exec.agent?.session?.id ?? exec.agent?.id;
+    if (sessionId) run.observedSessions.add(sessionId);
+    recordSkillOrReference(exec, run);
+  });
+  if (toolResult) run.listeners.push(toolResult);
+  const claimed = ctx.on("agent/inbox/claimed", (payload) => {
+    if (payload.agent?.id !== run.sessionId) return;
+    // A claim that does arrive proves availability even if the runtime
+    // declaration could not be read; later turns then rely on it exclusively.
+    run.claimedSupported = true;
+    if (payload.message?.id !== run.pendingMessageId) return;
+    if (typeof payload.turn === "number") run.drivenTurns.add(payload.turn);
+  });
+  if (claimed) run.listeners.push(claimed);
 }
 
 async function createActivatedAgent(
-  ctx: HostContext,
+  ctx: DshHostContext,
   request: BenchmarkWorkerRequest,
   run: DshRunState,
-): Promise<Handle> {
-  const handle = await ctx.agents.create({ sessionId: run.sessionId, meta: { cwd: request.workspace },
+): Promise<DshAgentHandle> {
+  const handle = await ctx.agents.create({
+    sessionId: run.sessionId,
+    meta: { cwd: request.workspace },
     agentOptions: { provider: request.provider, model: request.model },
     setup: (scope: { tools: { presentAs?(mode: string): void } }) => { scope.tools.presentAs?.("native"); },
   });
@@ -351,44 +291,168 @@ async function createActivatedAgent(
   return handle;
 }
 
-function armDeadline(ctx: HostContext, request: BenchmarkWorkerRequest, run: DshRunState): void {
+function armDeadline(ctx: DshHostContext, request: BenchmarkWorkerRequest, run: DshRunState, started: number): void {
   run.deadlineTimer = setTimeout(() => {
     run.timedOut = true;
     for (const agent of ctx.agents.list()) agent.cancel({ kind: "user" });
-  }, request.timeoutMs);
+  }, Math.max(1, request.timeoutMs - (Date.now() - started)));
+}
+
+function stopWhenMatches(run: DshRunState, output: string): boolean {
+  if (run.stopWhen?.contains !== undefined && output.includes(run.stopWhen.contains)) return true;
+  if (run.stopWhen?.regex !== undefined) {
+    try { if (new RegExp(run.stopWhen.regex).test(output)) return true; }
+    catch { /* validated at suite load; ignore a direct malformed request */ }
+  }
+  return false;
+}
+
+function appendTurnOutput(run: DshRunState, index: number, text: string): void {
+  if (run.turnOutputBytes >= MAX_TOTAL_TURNS) return;
+  const remaining = Math.max(0, MAX_TOTAL_TURNS - run.turnOutputBytes);
+  const limit = Math.min(MAX_TURN_OUTPUT, remaining);
+  const truncated = text.length > limit;
+  const output = truncated ? text.slice(0, limit) : text;
+  run.turnOutputBytes += output.length;
+  run.turnOutputs.push({ index, output, chars: output.length, truncated });
+}
+
+async function waitForDrivenTurn(
+  agent: DshAgentLike,
+  messageId: string,
+  prompt: string,
+  run: DshRunState,
+  timeoutMs: number,
+): Promise<{ kind: "turn_end"; reason: string } | { kind: "timeout" }> {
+  const waiter = new Promise<{ kind: "turn_end"; reason: string } | { kind: "timeout" }>((resolve) => {
+    run.currentWaiter = (reason) => resolve({ kind: "turn_end", reason });
+  });
+  const timer = setTimeout(() => {
+    run.timedOut = true;
+    if (run.currentWaiter) {
+      const current = run.currentWaiter;
+      run.currentWaiter = undefined;
+      current("deadline");
+    }
+  }, Math.max(1, timeoutMs));
+  // Marked dispatched before the call: a fallback-only host may start the turn
+  // synchronously enough that turn/start arrives before followup returns.
+  run.followupSent = true;
+  agent.followup({ role: "user", source: { kind: "user" }, id: messageId, content: [{ type: "text", text: prompt }] });
+  const outcome = await waiter;
+  clearTimeout(timer);
+  run.followupSent = false;
+  run.currentWaiter = undefined;
+  return outcome;
+}
+
+async function driveEpisode(
+  agent: DshAgentLike,
+  request: BenchmarkWorkerRequest,
+  run: DshRunState,
+  started: number,
+): Promise<void> {
+  const prompts = request.turns;
+  if (prompts.length === 0) {
+    run.stopReason = "not_started";
+    return;
+  }
+  for (const [index, prompt] of prompts.entries()) {
+    if (run.timedOut) break;
+    const remaining = request.timeoutMs - (Date.now() - started);
+    if (remaining <= 0) {
+      run.timedOut = true;
+      break;
+    }
+    const messageId = randomUUID();
+    run.pendingMessageId = messageId;
+    let outcome: { kind: "turn_end"; reason: string } | { kind: "timeout" };
+    try {
+      outcome = await waitForDrivenTurn(agent, messageId, prompt, run, remaining);
+    } catch {
+      run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+      return;
+    } finally {
+      run.pendingMessageId = undefined;
+    }
+    if (outcome.kind === "timeout" || run.timedOut) {
+      run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+      break;
+    }
+    if (outcome.reason !== "completed") {
+      run.terminal = outcome.reason;
+      run.stopReason = "turn_failed";
+      break;
+    }
+    run.terminal = "completed";
+    appendTurnOutput(run, index, run.turnText);
+    const final = run.turnOutputs.at(-1);
+    if (final && stopWhenMatches(run, final.output)) {
+      run.stopReason = "stop_when";
+      break;
+    }
+    if (index === prompts.length - 1) run.stopReason = "turns_complete";
+    if (run.turnOutputBytes >= MAX_TOTAL_TURNS) {
+      run.stopReason = run.stopReason === "turns_complete" ? "turns_complete" : "turn_failed";
+      break;
+    }
+  }
+  if (run.timedOut) {
+    run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+  } else if (run.stopReason === "not_started" && run.turnOutputs.length > 0) {
+    run.stopReason = "turns_complete";
+  }
 }
 
 interface SettlementObservation {
   graphFailure: boolean;
-  unsuccessfulLoopPhases: string[];
+  loopFailure?: string;
+  teamFailure?: string;
 }
 
 async function observeSettlement(
-  ctx: HostContext,
+  ctx: DshHostContext,
   request: BenchmarkWorkerRequest,
   run: DshRunState,
 ): Promise<SettlementObservation> {
   const rolebox = run.rolebox!;
-  let quietObservations = 0;
+  const accessors = rolebox as ObservationAccessors;
+  let quietPolls = 0;
   let graphFailure = false;
-  let unsuccessfulLoopPhases: string[] = [];
-  while (!run.timedOut && quietObservations < 2) {
+  let loopFailure: string | undefined;
+  while (!run.timedOut && quietPolls < SETTLEMENT_QUIET_POLLS) {
     const inventory = queryGraphs(graphStoreRoot(getDataDir(), request.workspace));
     if (inventory.blocked || inventory.refused.length > 0) {
       throw new BenchmarkHostError("infra_error", "The graph ledger could not establish the trial's terminal state.");
     }
     const graphsSettled = inventory.graphs.every(graph =>
-      ["complete", "stopped"].includes(graph.phase) &&
-      (graph.current?.unsettledEffects.length ?? 0) === 0);
+      ["complete", "stopped"].includes(graph.phase) && (graph.current?.unsettledEffects.length ?? 0) === 0);
     graphFailure = inventory.graphs.some(graph => graph.phase === "stopped");
     const loopPhases = rolebox.getLoopPhases();
     const loopsSettled = loopPhases.every(isTerminalPhase);
-    unsuccessfulLoopPhases = [...new Set(loopPhases.filter(phase => isTerminalPhase(phase) && phase !== "complete"))];
+    const unsuccessful = [...new Set(loopPhases.filter(phase => isTerminalPhase(phase) && phase !== "complete"))];
+    loopFailure = unsuccessful.length ? `The native dsh loop ended in an unsuccessful terminal state (${unsuccessful.join(", ")}).` : undefined;
+    let teamsPending = false;
+    try { teamsPending = accessors.teamPendingWork?.() ?? false; }
+    catch { teamsPending = false; }
     const agentsIdle = ctx.agents.list().every(agent => agent.status === "idle");
-    quietObservations = graphsSettled && loopsSettled && agentsIdle ? quietObservations + 1 : 0;
-    if (quietObservations < 2) await new Promise(resolve => setTimeout(resolve, 25));
+    const quiet = graphsSettled && loopsSettled && !teamsPending && agentsIdle;
+    quietPolls = quiet ? quietPolls + 1 : 0;
+    if (quietPolls < SETTLEMENT_QUIET_POLLS) await new Promise(resolve => setTimeout(resolve, SETTLEMENT_POLL_MS));
   }
-  return { graphFailure, unsuccessfulLoopPhases };
+  if (!run.timedOut) {
+    try { await accessors.whenTurnRuntimeSettled?.(); }
+    catch { /* evidence degradation only */ }
+  }
+  let teamFailure: string | undefined;
+  try {
+    const snapshots = rolebox.getTeamSnapshots?.() ?? [];
+    const paused = snapshots.filter(team => team.status === "paused");
+    if (paused.some(team => team.members.some(member => member.error))) {
+      teamFailure = "A team member failed; the team paused";
+    }
+  } catch { /* evidence degradation only */ }
+  return { graphFailure, ...(loopFailure ? { loopFailure } : {}), ...(teamFailure ? { teamFailure } : {}) };
 }
 
 function applyFinalStatus(
@@ -402,22 +466,31 @@ function applyFinalStatus(
   } else if (run.activationProblem || !result.activation) {
     result.status = "invalid";
     result.diagnostic = run.activationProblem ?? "No verified primary model request was observed.";
-  } else if (observation.unsuccessfulLoopPhases.length > 0) {
+  } else if (observation.loopFailure) {
     result.status = "infra_error";
-    result.diagnostic = `The native dsh loop ended in an unsuccessful terminal state (${observation.unsuccessfulLoopPhases.join(", ")}).`;
+    result.diagnostic = observation.loopFailure;
+  } else if (observation.graphFailure || observation.teamFailure) {
+    result.status = "task_failure";
+    result.diagnostic = observation.teamFailure ?? "A graph run stopped before completing.";
   } else if (run.terminal === "completed") {
-    result.status = observation.graphFailure ? "task_failure" : "completed";
-    if (observation.graphFailure) result.diagnostic = "A graph run stopped before completing.";
+    result.status = "completed";
   } else {
-    result.status = run.terminal === "aborted" ? "cancelled" : ["blocked", "max-tokens"].includes(run.terminal ?? "") ? "task_failure" : "infra_error";
+    result.status = run.terminal === "aborted"
+      ? "cancelled"
+      : ["blocked", "max-tokens"].includes(run.terminal ?? "") ? "task_failure" : "infra_error";
     result.diagnostic = `The primary dsh turn did not complete successfully (${run.terminal ?? "missing terminal event"}).`;
   }
+  result.turns = run.turnOutputs;
+  result.output = run.turnOutputs.at(-1)?.output ?? "";
+  result.stopReason = result.status === "completed"
+    ? (run.stopReason === "turn_failed" || run.stopReason === "not_started" ? "turns_complete" : run.stopReason)
+    : run.turnOutputs.length > 0 ? "turn_failed" : "not_started";
 }
 
 async function teardownDshRun(run: DshRunState): Promise<boolean> {
   let teardownFailed = false;
   const rolebox = run.rolebox;
-  try { rolebox?.(); } catch { teardownFailed = true; }
+  try { await rolebox?.(); } catch { teardownFailed = true; }
   try {
     const agents = run.context?.agents.list() ?? [];
     for (const agent of agents) agent.cancel({ kind: "disposed" });
@@ -427,33 +500,81 @@ async function teardownDshRun(run: DshRunState): Promise<boolean> {
   for (const fiber of run.fibers.reverse()) {
     try { await bounded(Promise.resolve(fiber.dispose()), 1_500); } catch { teardownFailed = true; }
   }
-  for (const detach of run.listeners) { try { detach(); } catch { teardownFailed = true; } }
+  for (const detach of run.listeners) {
+    try { detach(); } catch { teardownFailed = true; }
+  }
   return teardownFailed;
+}
+
+async function collectRunObservations(
+  ctx: DshHostContext,
+  request: BenchmarkWorkerRequest,
+  run: DshRunState,
+): Promise<BenchmarkWorkerResult["observations"]> {
+  return collectBenchmarkObservations({
+    context: ctx,
+    accessors: run.rolebox as unknown as ObservationAccessors,
+    primarySessionId: run.sessionId,
+    primaryRoleId: request.roleId,
+    workspace: request.workspace,
+    turns: { count: run.turnStarts, completed: run.turnEnds },
+    tools: run.tools,
+    skills: run.skills,
+    references: run.references,
+    observedSessionIds: [...run.observedSessions],
+  });
 }
 
 export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Promise<BenchmarkWorkerResult> {
   const started = Date.now();
-  const run = createDshRunState();
+  const run = createDshRunState(request);
+  let booted = false;
   try {
-    const host = await bootstrapDshHost(request, run);
+    const host = await bootstrapDshHost({
+      workspace: request.workspace,
+      ...(request.host.moduleRoot ? { moduleRoot: request.host.moduleRoot } : {}),
+      ...(request.workspaceTask ? { workspaceTools: true } : {}),
+      timeoutMs: request.timeoutMs,
+    });
+    run.fibers = host.fibers;
     const ctx = host.context;
-    await loadConfiguredPlugins(request, host.hostRequire, host.mount);
-    await bounded(Promise.all(run.fibers.map(fiber => fiber.await())), Math.min(10_000, request.timeoutMs));
+    run.context = ctx;
+    run.claimedSupported = host.runtime.capabilities.inboxClaimed;
+    const packageInfo = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string };
+    run.result.runtime = { dshVersion: host.runtime.version, roleboxVersion: packageInfo.version };
+    booted = true;
+    await loadConfiguredPlugins(request.host.plugins, request.host.env, host.hostRequire, host.mount);
+    await host.awaitFibers();
     if (!ctx.llm.listProviders().some(provider => provider.id === request.provider)) {
       throw new BenchmarkHostError("invalid", "The configured provider route has no registered dsh adapter.");
     }
     await activateRoleboxHost(request, ctx, run);
     attachObservers(ctx, request, run);
     const handle = await createActivatedAgent(ctx, request, run);
-    armDeadline(ctx, request, run);
-    handle.agent.followup({ role: "user", source: { kind: "user" }, id: randomUUID(), content: [{ type: "text", text: request.prompt }] });
-    await bounded(handle.agent.whenIdle(), request.timeoutMs + 1_000);
+    armDeadline(ctx, request, run, started);
+    await driveEpisode(handle.agent, request, run, started);
+    const remaining = Math.max(1, request.timeoutMs - (Date.now() - started));
+    try { await bounded(handle.agent.whenIdle(), remaining); }
+    catch { run.timedOut = true; }
     const observation = await observeSettlement(ctx, request, run);
     applyFinalStatus(run.result, run, observation);
+    try {
+      run.result.observations = await collectRunObservations(ctx, request, run);
+    } catch { /* observations are evidence, never an execution failure */ }
   } catch (error) {
     run.result.status = run.timedOut ? "task_timeout" : error instanceof BenchmarkHostError ? error.status : "infra_error";
-    run.result.diagnostic = error instanceof BenchmarkHostError || error instanceof DshRuntimeError
-      ? error.message : "DSH execution failed during runtime initialization or execution.";
+    run.result.diagnostic = error instanceof BenchmarkHostError
+      ? error.message
+      : `DSH execution failed during runtime initialization or execution. ${error instanceof Error ? error.message : String(error)}`;
+    run.result.turns = run.turnOutputs;
+    run.result.output = run.turnOutputs.at(-1)?.output ?? "";
+    run.result.stopReason = run.turnOutputs.length > 0 ? "turn_failed" : "not_started";
+    if (booted && run.rolebox) {
+      try {
+        await run.rolebox.whenTurnRuntimeSettled?.();
+        run.result.observations = await collectRunObservations(run.context!, request, run);
+      } catch { /* evidence degradation only */ }
+    }
   } finally {
     clearTimeout(run.deadlineTimer);
     const teardownFailed = await teardownDshRun(run);
@@ -461,6 +582,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     if (teardownFailed && run.result.status === "completed") {
       run.result.status = "infra_error";
       run.result.diagnostic = "DSH teardown did not confirm that all agents stopped.";
+      run.result.stopReason = "turn_failed";
     }
     if (run.calls > 0 && run.calls === run.accountedCalls) {
       run.result.usage = { inputTokens: run.inputTokens, outputTokens: run.outputTokens, costUsd: null, source: "host" };

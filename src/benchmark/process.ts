@@ -9,13 +9,14 @@ import { parseWorkerResult } from "./process-result.ts";
 import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
+  environmentValueForms,
   isOverriddenEnvironment,
   stopProcessGroup,
   waitForProcessGroupExit,
 } from "./process-control.ts";
 
 const startupAllowanceMs = 10_000;
-const maximumResultBytes = 8 * 1024 * 1024;
+const maximumResultBytes = 16 * 1024 * 1024;
 
 export interface BenchmarkWorkerOptions {
   signal?: AbortSignal;
@@ -24,21 +25,60 @@ export interface BenchmarkWorkerOptions {
 
 function failure(status: BenchmarkWorkerResult["status"], diagnostic: string, started: number,
   terminationConfirmed = true): BenchmarkWorkerResult {
-  return { protocolVersion: 1, status, output: "", diagnostic,
+  return { protocolVersion: 2, status, output: "", turns: [], stopReason: "not_started", diagnostic,
     usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
     durationMs: Date.now() - started, terminationConfirmed };
 }
 
-function redactEnvironmentValues(result: BenchmarkWorkerResult, values: readonly string[]): BenchmarkWorkerResult {
+const redactionDiagnostic =
+  "The worker exposed an explicitly allowed environment value; sensitive content was redacted.";
+const maximumTurnOutput = 1_048_576;
+const maximumTotalTurns = 7 * 1_048_576;
+const maximumOutput = 4_194_304;
+
+function redactText(text: string, values: readonly string[]): string {
+  let redacted = text;
+  for (const value of values) {
+    for (const form of environmentValueForms(value)) redacted = redacted.replaceAll(form, "[redacted]");
+  }
+  return redacted;
+}
+
+function leakedValues(result: BenchmarkWorkerResult, values: readonly string[]): string[] {
   const serialized = JSON.stringify(result);
-  const leaked = values.filter(value => serialized.includes(value) || serialized.includes(JSON.stringify(value).slice(1, -1)));
+  return values.filter(value => environmentValueForms(value).some(form => serialized.includes(form)));
+}
+
+/**
+ * Last line of defense for allowed host env values. A leak invalidates the
+ * trial and every retained text field is redacted (or dropped when redaction
+ * cannot keep the result inside its protocol bounds), so no allowed value ever
+ * reaches a saved record.
+ */
+function redactEnvironmentValues(result: BenchmarkWorkerResult, values: readonly string[]): BenchmarkWorkerResult {
+  const leaked = leakedValues(result, values);
   if (leaked.length === 0) return result;
-  let output = result.output;
-  for (const value of leaked) output = output.replaceAll(value, "[redacted]");
-  if (output.length > 4_194_304) output = "[redacted]";
-  return { protocolVersion: 1, status: "invalid", output, usage: result.usage,
-    durationMs: result.durationMs, terminationConfirmed: result.terminationConfirmed,
-    diagnostic: "The worker exposed an explicitly allowed environment value; sensitive content was redacted." };
+  const turns = result.turns.map(turn => {
+    const output = redactText(turn.output, leaked);
+    return { index: turn.index, output, chars: output.length, truncated: turn.truncated };
+  });
+  const runtime = result.runtime === undefined ? undefined : {
+    dshVersion: redactText(result.runtime.dshVersion, leaked),
+    roleboxVersion: redactText(result.runtime.roleboxVersion, leaked),
+  };
+  const output = turns.at(-1)?.output ?? "";
+  const retained = output.length <= maximumOutput
+    && turns.every(turn => turn.output.length <= maximumTurnOutput)
+    && turns.reduce((total, turn) => total + turn.output.length, 0) <= maximumTotalTurns;
+  return { protocolVersion: 2, status: "invalid",
+    output: retained ? output : "",
+    turns: retained ? turns : [],
+    // An incomplete episode that started a turn must record a turn failure;
+    // otherwise the saved record would reject the redacted result.
+    stopReason: retained && turns.length > 0 ? "turn_failed" : "not_started",
+    ...(retained && runtime ? { runtime } : {}),
+    usage: result.usage, durationMs: result.durationMs, terminationConfirmed: result.terminationConfirmed,
+    diagnostic: redactionDiagnostic };
 }
 
 async function readResult(path: string, request: BenchmarkWorkerRequest): Promise<BenchmarkWorkerResult | undefined> {

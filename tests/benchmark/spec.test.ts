@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dump } from "js-yaml";
@@ -14,7 +14,7 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "rolebox-benchmark-spec-"));
   await mkdir(join(directory, "role"));
   await writeFile(join(directory, "role", "role.yaml"), "name: Example\ndescription: Example role\n");
-  source = { schemaVersion: 1, id: "example", target: { host: "dsh", role: "role", provider: "example-provider", model: "model-name" } };
+  source = { schemaVersion: 2, id: "example", target: { host: "dsh", role: "role", teammates: [], provider: "example-provider", model: "model-name" } };
   await writeFile(join(directory, "cases.jsonl"), JSON.stringify(exampleCase) + "\n");
 });
 
@@ -32,12 +32,33 @@ describe("benchmark suite validation", () => {
     expect(loaded.cases).toEqual([exampleCase]);
     expect(loaded.suite.run).toEqual({ repetitions: 1, concurrency: 1, timeoutMs: 120_000 });
     expect(loaded.suite.host).toEqual({ plugins: [], env: [] });
+    expect(loaded.suite.target.teammates).toEqual([]);
+    expect(loaded.primaryRoleId).toBe("role");
+    expect(loaded.roleDirectories).toEqual([join(directory, "role")]);
+    expect(loaded.upgradedFromV1).toBe(false);
     expect((await loadBenchmarkSuite(join(directory, "suite.yaml"))).digest).toBe(loaded.digest);
+  });
+
+  it("upgrades a v1 suite in memory while preserving every v1 case behavior", async () => {
+    source = { schemaVersion: 1, id: "example", target: { host: "dsh", role: "role", provider: "example-provider", model: "model-name" } };
+    await save();
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.upgradedFromV1).toBe(true);
+    expect(loaded.suite.schemaVersion).toBe(2);
+    expect(loaded.suite.target.teammates).toEqual([]);
+    expect(loaded.suite.judge).toBeUndefined();
+    expect(loaded.suite.graders).toBeUndefined();
+    expect(loaded.cases).toEqual([exampleCase]);
+    expect(loaded.digest).toMatch(/^[a-f0-9]{64}$/);
+    // The v2 spelling of the same behavior shares one digest.
+    source = { schemaVersion: 2, id: "example", target: { host: "dsh", role: "role", teammates: [], provider: "example-provider", model: "model-name" } };
+    await save();
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(loaded.digest);
   });
 
   it("rejects unsupported versions, fields and execution limits", async () => {
     for (const changed of [
-      { schemaVersion: 2 }, { unknown: true }, { run: { concurrency: 0 } },
+      { schemaVersion: 3 }, { unknown: true }, { run: { concurrency: 0 } },
       { run: { timeoutMs: 99 } }, { run: { repetitions: 1.5 } },
       { target: { ...source.target, host: "other" } },
       { host: { plugins: [], unexpected: true } },
@@ -147,8 +168,10 @@ describe("benchmark suite validation", () => {
     await save();
     expect((await loadBenchmarkSuite(directory)).digest).toBe(initial.digest);
     await mkdir(join(directory, "copied"));
-    source.target.role = "../role";
-    source.dataset = "../cases.jsonl";
+    // A complete copy of the suite at a different absolute location keeps the
+    // same digest; the suite may not reference paths outside its own tree.
+    await cp(join(directory, "role"), join(directory, "copied", "role"), { recursive: true });
+    await writeFile(join(directory, "copied", "cases.jsonl"), JSON.stringify(exampleCase) + "\n");
     await writeFile(join(directory, "copied", "suite.yaml"), dump(source));
     expect((await loadBenchmarkSuite(join(directory, "copied"))).digest).toBe(initial.digest);
     source.run = { repetitions: 2 };
@@ -309,5 +332,256 @@ describe("benchmark suite validation", () => {
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("valid UTF-8");
     await writeFile(join(directory, "suite.yaml"), Buffer.from([0xff]));
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("valid UTF-8");
+  });
+});
+
+describe("benchmark suite v2 extensions", () => {
+  async function roleDirectory(name: string, yaml: string): Promise<string> {
+    await mkdir(join(directory, name), { recursive: true });
+    await writeFile(join(directory, name, "role.yaml"), yaml);
+    return `./${name}`;
+  }
+
+  async function saveSuite(overrides: Record<string, unknown> = {}): Promise<void> {
+    source = { ...source, ...overrides };
+    await save();
+  }
+
+  async function saveCase(value: Record<string, unknown>): Promise<void> {
+    await writeFile(join(directory, "cases.jsonl"), `${JSON.stringify({ ...exampleCase, ...value })}\n`);
+  }
+
+  it("loads ordered episode turns and a deterministic stop condition", async () => {
+    await saveSuite();
+    await saveCase({ turns: ["Second turn.", "Third turn."], stopWhen: { contains: "DONE" } });
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.cases[0]!.turns).toEqual(["Second turn.", "Third turn."]);
+    expect(loaded.cases[0]!.stopWhen).toEqual({ contains: "DONE" });
+    await saveCase({ turns: ["Second turn."], stopWhen: { regex: "^DONE$" } });
+    expect((await loadBenchmarkSuite(directory)).cases[0]!.stopWhen).toEqual({ regex: "^DONE$" });
+
+    for (const stopWhen of [{}, { contains: "" }, { regex: "[" }, { contains: "DONE", unknown: true }]) {
+      await saveCase({ stopWhen });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(stopWhen)).rejects.toThrow("Case line 1");
+    }
+    await saveCase({ turns: Array.from({ length: 20 }, () => "turn") });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
+    // 131,072 × 3 exceeds the 256 KiB prompt budget.
+    await saveCase({ prompt: "a".repeat(131_072), turns: ["b".repeat(131_072), "c".repeat(131_072)] });
+    // The zod-level budget refine is reported at the case line (bounded; the
+    // submitted prompt text is never echoed).
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
+  });
+
+  it("compiles regex assertions and rejects invalid patterns or flags at load", async () => {
+    await saveSuite();
+    for (const assertion of [
+      { kind: "regex", pattern: "(" },
+      { kind: "regex", pattern: "a", flags: "g" },
+      { kind: "regex", pattern: "a", flags: "y" },
+      { kind: "regex", pattern: "a", flags: "ii" },
+      { kind: "regex", pattern: "a", flags: "x" },
+    ]) {
+      await saveCase({ assertions: [assertion] });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(assertion)).rejects.toThrow("Case line 1");
+    }
+    await saveCase({ assertions: [{ kind: "regex", pattern: "^a.c$", flags: "ims" }] });
+    expect((await loadBenchmarkSuite(directory)).cases[0]!.assertions[0]).toEqual({ kind: "regex", pattern: "^a.c$", flags: "ims" });
+  });
+
+  it("rejects unsupported JSON Schema keywords and oversized schema documents at load", async () => {
+    await saveSuite();
+    for (const schema of [
+      { $ref: "#/defs/a" },
+      { type: "object", patternProperties: { a: { type: "string" } } },
+      { type: "object", properties: { a: { if: { type: "string" } } } },
+      { type: "string", format: "email" },
+      { type: ["string", "string"] },
+      { type: "unsupported" },
+      { pattern: "[" },
+      { anyOf: [] },
+    ]) {
+      await saveCase({ assertions: [{ kind: "json_schema", schema }] });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(schema)).rejects.toThrow("Case line 1 has an invalid JSON schema");
+    }
+    await saveCase({ assertions: [{ kind: "json_schema", schema: { type: "object", required: ["status"], properties: { status: { enum: ["ok"] } } } }] });
+    expect((await loadBenchmarkSuite(directory)).cases[0]!.assertions[0]!.kind).toBe("json_schema");
+  });
+
+  it("validates observed selectors and exactly one comparator at load", async () => {
+    await saveSuite();
+    for (const assertion of [
+      { kind: "observed", selector: "unknown.root", equals: 1 },
+      { kind: "observed", selector: "turns.count", gte: 1, lte: 2 },
+      { kind: "observed", selector: "turns.count" },
+      { kind: "observed", selector: "__proto__.x", equals: 1 },
+      { kind: "observed", selector: "turns.count", contains: "" },
+      { kind: "observed", selector: `turns.${"x".repeat(200)}`, equals: 1 },
+    ]) {
+      await saveCase({ assertions: [assertion] });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(assertion)).rejects.toThrow("Case line 1");
+    }
+    await saveCase({ assertions: [
+      { kind: "observed", selector: "turns.count", gte: 1 },
+      { kind: "observed", selector: "functions.active", contains: "checkpoint" },
+      { kind: "observed", selector: "hooks.record-tool.failures", lte: 0 },
+    ] });
+    expect((await loadBenchmarkSuite(directory)).cases[0]!.assertions).toHaveLength(3);
+  });
+
+  it("requires an effective judge for llm_judge and bounds the judge assertion count", async () => {
+    await saveSuite();
+    await saveCase({ assertions: [{ kind: "llm_judge", rubric: "Be right.", minScore: 0.5, includeWorkspace: false }] });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("requires an effective judge");
+    const plugin = { module: "example-plugin", config: {} };
+    await saveSuite({ host: { plugins: [plugin], env: [] }, judge: { provider: "judge-provider", model: "judge-model" } });
+    await saveCase({ assertions: Array.from({ length: 5 }, () => ({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false })) });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("llm_judge assertion limit");
+    await saveCase({ assertions: [{ kind: "llm_judge", rubric: "R" }] });
+    expect((await loadBenchmarkSuite(directory)).cases[0]!.assertions[0]).toEqual({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false });
+    await saveCase({ assertions: [{ kind: "llm_judge", rubric: "R", minScore: 1.1, includeWorkspace: false }] });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
+  });
+
+  it("inherits host plugins and env for the judge and revalidates inherited configs", async () => {
+    await mkdir(join(directory, "host"));
+    await writeFile(join(directory, "plugin.ts"), "export default {};");
+    await saveSuite({
+      host: { env: ["EXAMPLE_API_KEY"], plugins: [{ module: "./plugin.ts", config: { apiKey: { $env: "EXAMPLE_API_KEY" } } }] },
+      judge: { provider: "judge-provider", model: "judge-model" },
+    });
+    const inherited = await loadBenchmarkSuite(directory);
+    expect(inherited.judge).toMatchObject({ provider: "judge-provider", model: "judge-model", env: ["EXAMPLE_API_KEY"], timeoutMs: 120_000 });
+    expect(inherited.judge?.plugins).toEqual(inherited.suite.host.plugins);
+    expect(inherited.suite.judge?.plugins).toEqual([]);
+
+    // Explicit non-empty lists override the inherited ones.
+    await writeFile(join(directory, "judge-plugin.mjs"), "export default {};");
+    await saveSuite({
+      host: { env: ["EXAMPLE_API_KEY"], plugins: [{ module: "./plugin.ts", config: { apiKey: { $env: "EXAMPLE_API_KEY" } } }] },
+      judge: { provider: "judge-provider", model: "judge-model", env: ["JUDGE_KEY"], plugins: [{ module: "./judge-plugin.mjs", config: { apiKey: { $env: "JUDGE_KEY" } } }] },
+    });
+    const overridden = await loadBenchmarkSuite(directory);
+    expect(overridden.judge?.env).toEqual(["JUDGE_KEY"]);
+    expect(overridden.judge?.plugins[0]!.module).toBe(join(directory, "judge-plugin.mjs"));
+    expect(overridden.judge?.plugins[0]!.sourceDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(overridden.digest).not.toBe(inherited.digest);
+
+    await saveSuite({
+      host: { env: ["EXAMPLE_API_KEY"], plugins: [{ module: "./plugin.ts", config: { apiKey: { $env: "EXAMPLE_API_KEY" } } }] },
+      judge: { provider: "judge-provider", model: "judge-model", plugins: [{ module: "judge-package", config: { apiKey: { $env: "MISSING_KEY" } } }] },
+    });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("environment variable");
+  });
+
+  it("requires judge provider plugins and validates judge environment names and timeout bounds", async () => {
+    await saveSuite({ judge: { provider: "judge-provider", model: "judge-model" } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("judge requires provider plugins");
+    for (const [judge, message] of [
+      [{ provider: "judge-provider", model: "judge-model", env: ["HOME"] }, "isolation variables"],
+      [{ provider: "judge-provider", model: "judge-model", env: ["A", "A"] }, "duplicate names"],
+      [{ provider: "judge-provider", model: "judge-model", timeoutMs: 999 }, "invalid or unsupported fields"],
+      [{ provider: "judge-provider", model: "judge-model", unknown: true }, "invalid or unsupported fields"],
+    ] as const) {
+      await saveSuite({ host: { plugins: [{ module: "example-plugin", config: {} }], env: [] }, judge });
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(judge)).rejects.toThrow(message);
+    }
+  });
+
+  it("loads up to 16 teammate roles, requires matching models and unique ids", async () => {
+    const teammate = await roleDirectory("reviewer", "name: Reviewer\nprompt: Review.\nmodel: example-provider/model-name\n");
+    await saveSuite({ target: { ...source.target, teammates: [teammate] } });
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.primaryRoleId).toBe("role");
+    expect(loaded.roleDirectories).toEqual([join(directory, "role"), join(directory, "reviewer")]);
+
+    await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review.\n");
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("must declare model");
+    await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review.\nmodel: other-provider/other-model\n");
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("must declare model");
+    await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review.\nmodel: model-name\n");
+    expect((await loadBenchmarkSuite(directory)).suite.target.model).toBe("model-name");
+
+    // A teammate with the primary's basename is a duplicate role id.
+    await mkdir(join(directory, "nested", "role"), { recursive: true });
+    await writeFile(join(directory, "nested", "role", "role.yaml"), "name: Nested\nprompt: Review.\nmodel: model-name\n");
+    await saveSuite({ target: { ...source.target, teammates: ["./nested/role"] } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("unique across the primary and teammates");
+    await saveSuite({ target: { ...source.target, teammates: ["./role"] } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("unique across the primary and teammates");
+
+    // The reserved -- separator and symlinked teammates are rejected.
+    await roleDirectory("bad--id", "name: Bad\nprompt: Review.\nmodel: model-name\n");
+    await saveSuite({ target: { ...source.target, teammates: ["./bad--id"] } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("valid role identifier");
+    await symlink(join(directory, "reviewer"), join(directory, "linked-team"));
+    await saveSuite({ target: { ...source.target, teammates: ["./linked-team"] } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("symlink");
+    await saveSuite({ target: { ...source.target, teammates: Array.from({ length: 17 }, () => "./reviewer") } });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("invalid or unsupported fields");
+  });
+
+  it("loads and strictly validates the offline grader self-test file", async () => {
+    await saveSuite();
+    const grader = (overrides: Record<string, unknown>) => JSON.stringify({
+      id: "g1",
+      assertion: { kind: "equals", value: "READY" },
+      input: { output: "READY" },
+      expect: { passed: true, verdict: "pass" },
+      ...overrides,
+    });
+    await writeFile(join(directory, "graders.jsonl"), `${grader({})}\n`);
+    await saveSuite({ graders: "graders.jsonl" });
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.graders?.tests).toHaveLength(1);
+    expect(loaded.graders?.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(loaded.digest).toMatch(/^[a-f0-9]{64}$/);
+
+    // Editing only grader self-tests must not change the suite digest.
+    await writeFile(join(directory, "graders.jsonl"), `${grader({ id: "g2" })}\n`);
+    const edited = await loadBenchmarkSuite(directory);
+    expect(edited.digest).toBe(loaded.digest);
+    expect(edited.graders?.digest).not.toBe(loaded.graders?.digest);
+
+    for (const overrides of [
+      { expect: { passed: false, verdict: "pass" } },
+      { expect: { passed: false, verdict: "unscored" } },
+      { assertion: { kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }, expect: { passed: true, verdict: "pass" } },
+      { assertion: { kind: "equals", value: "READY" }, expect: { passed: true, verdict: "pass", judge: { kind: "infra" } } },
+    ]) {
+      await writeFile(join(directory, "graders.jsonl"), `${grader(overrides)}\n`);
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(overrides)).rejects.toThrow("Grader line 1");
+    }
+    await writeFile(join(directory, "graders.jsonl"), `${grader({ id: "g1" })}\n${grader({ id: "g1" })}\n`);
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("duplicate ID");
+    await saveSuite({ graders: "missing-graders.jsonl" });
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Grader self-tests could not be read");
+  });
+
+  it("normalizes semantic spellings and keys teammate identity into the suite digest", async () => {
+    const teammate = await roleDirectory("reviewer", "name: Reviewer\nprompt: Review.\nmodel: model-name\n");
+    await saveSuite();
+    const plain = await loadBenchmarkSuite(directory);
+    await saveCase({ turns: [], stopWhen: undefined });
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(plain.digest);
+    await saveCase({ assertions: [{ kind: "regex", pattern: "^READY$", flags: "" }] });
+    const regexNoFlags = await loadBenchmarkSuite(directory);
+    await saveCase({ assertions: [{ kind: "regex", pattern: "^READY$" }] });
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(regexNoFlags.digest);
+
+    await saveSuite({ target: { ...source.target, teammates: [teammate] } });
+    const team = await loadBenchmarkSuite(directory);
+    expect(team.digest).not.toBe(plain.digest);
+    // Teammate file content is the role digest, not the suite digest.
+    await writeFile(join(directory, "reviewer", "guide.md"), "review notes");
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(team.digest);
+    await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review harder.\nmodel: model-name\n");
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(team.digest);
+
+    // Explicit judge configuration participates in the suite digest.
+    await saveSuite({ host: { plugins: [{ module: "example-plugin", config: {} }], env: [] }, judge: { provider: "judge-provider", model: "judge-model" } });
+    const judged = await loadBenchmarkSuite(directory);
+    await saveSuite({ judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 60_000 } });
+    expect((await loadBenchmarkSuite(directory)).digest).not.toBe(judged.digest);
   });
 });

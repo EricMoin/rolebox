@@ -1,0 +1,281 @@
+/**
+ * Minimal cordis DSH host bootstrap shared by benchmark trial workers and the
+ * LLM judge worker.
+ *
+ * The runtime resolution, fixed core package list, session-persistence mount
+ * and plugin loading live here so both children boot byte-for-byte the same
+ * host. The benchmark-specific activation/episode/settlement logic stays in
+ * `dsh.ts`.
+ */
+
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { BenchmarkHostPlugin } from "../types.ts";
+
+export const corePackages = [
+  "cordis", "dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt",
+  "dsh-tools", "dsh-tool-executor-native", "dsh-subagent", "dsh-agent-loop", "dsh-skill", "dsh-tool-skill", "dsh-subagent-spawn",
+  "dsh-fs-local", "dsh-working-directory", "dsh-session-projection", "dsh-session-persistence-jsonl",
+] as const;
+
+export interface DshRuntime {
+  anchor: string;
+  modules: Record<(typeof corePackages)[number], string>;
+  version: string;
+  capabilities: {
+    /** The runtime declares the `agent/inbox/claimed` event. */
+    inboxClaimed: boolean;
+  };
+  workspaceModules?: { policy: string; tools: string };
+}
+
+export class DshRuntimeError extends Error {}
+
+export function resolveDshRuntime(moduleRoot?: string, workspaceTools = false): DshRuntime {
+  try {
+    const base = moduleRoot ? createRequire(join(resolve(moduleRoot), "package.json")) : createRequire(import.meta.url);
+    const anchor = base.resolve("@deepseek-ai/dsh-agent-loop");
+    const hostRequire = createRequire(anchor);
+    const modules = Object.fromEntries(corePackages.map(name => {
+      if (name === "dsh-subagent-spawn") {
+        try { return [name, hostRequire.resolve("@deepseek-ai/dsh-subagent-spawn-in-process")]; }
+        catch { return [name, hostRequire.resolve("@deepseek-ai/dsh-subagent-spawn")]; }
+      }
+      return [name, hostRequire.resolve(`@deepseek-ai/${name}`)];
+    })) as DshRuntime["modules"];
+    const packageInfo = JSON.parse(readFileSync(join(dirname(anchor), "../package.json"), "utf8")) as { version?: string };
+    const version = packageInfo.version;
+    if (!version || !/^\d+\.\d+\.\d+/.test(version)) throw new DshRuntimeError("The dsh runtime does not declare a valid version.");
+    for (const name of corePackages.filter(name => name !== "cordis")) {
+      const manifest = JSON.parse(readFileSync(join(dirname(modules[name]), "../package.json"), "utf8")) as { version?: string };
+      if (manifest.version !== version) throw new DshRuntimeError("The resolved dsh packages mix incompatible release versions; configure one complete runtime.");
+    }
+    const declarations = readFileSync(join(dirname(modules["dsh-subagent"]), "types/index.d.ts"), "utf8");
+    if (!/\bstartActivation\s*\(/.test(declarations)) {
+      throw new DshRuntimeError("The dsh runtime lacks the required subagent activation API; update the complete runtime.");
+    }
+    // The claim event is the only deterministic way to attribute a driven turn.
+    // Read the declaration instead of assuming the pinned release: a minimal or
+    // older runtime keeps the weaker turn/start fallback.
+    let inboxClaimed = false;
+    try {
+      inboxClaimed = /'agent\/inbox\/claimed'/.test(
+        readFileSync(join(dirname(modules["dsh-agent"]), "types/runtime-types.d.ts"), "utf8"),
+      );
+    } catch { /* older runtimes keep the weaker fallback */ }
+    const capabilities = { inboxClaimed };
+    let workspaceModules: DshRuntime["workspaceModules"];
+    if (workspaceTools) {
+      workspaceModules = { policy: hostRequire.resolve("@deepseek-ai/dsh-fs-observation-policy"), tools: hostRequire.resolve("@deepseek-ai/dsh-tool-fs") };
+      for (const module of Object.values(workspaceModules)) {
+        const manifest = JSON.parse(readFileSync(join(dirname(module), "../package.json"), "utf8")) as { version?: string };
+        if (manifest.version !== version) throw new DshRuntimeError("Workspace tools must use the same dsh release as the runtime.");
+      }
+    }
+    return { anchor, modules, version, capabilities, ...(workspaceModules ? { workspaceModules } : {}) };
+  } catch (error) {
+    if (error instanceof DshRuntimeError) throw error;
+    throw new DshRuntimeError("A complete compatible dsh runtime could not be resolved; configure host.moduleRoot.");
+  }
+}
+
+export function doctorDshRuntime(moduleRoot?: string, workspaceTools = false): { available: boolean; version?: string; diagnostic?: string } {
+  try {
+    return { available: true, version: resolveDshRuntime(moduleRoot, workspaceTools).version };
+  } catch (error) {
+    return { available: false, diagnostic: error instanceof DshRuntimeError ? error.message : "DSH runtime inspection failed." };
+  }
+}
+
+export interface Fiber { await(): Promise<unknown>; dispose(): void | Promise<void> }
+
+export interface DshAgentLike {
+  id: string;
+  status: string;
+  followup(message: unknown): void;
+  whenIdle(): Promise<void>;
+  cancel(cause: { kind: "user" | "disposed" }): void;
+}
+
+export interface DshAgentHandle { agent: DshAgentLike; dispose(): Promise<void> }
+
+export interface DshStreamOptions {
+  provider: string;
+  model: string;
+  sessionId?: string;
+  purpose?: string;
+  system?: string;
+  messages?: Array<{ role?: string; content?: unknown }>;
+}
+
+export interface DshStreamChunk { type: string; usage?: Record<string, unknown> }
+
+export interface DshToolExecutionLike {
+  name: string;
+  arguments: unknown;
+  agent?: { id?: string; session?: { id?: string } };
+}
+
+export interface DshToolResultLike {
+  isError: boolean;
+  content?: readonly unknown[];
+}
+
+export interface DshSessionLike { id: string }
+
+export interface DshSessionEventLike {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Structural cordis context consumed by the minimal bench host. The real dsh
+ * host supplies the full Context; the typed overloads cover the events the
+ * trial and judge workers subscribe to.
+ */
+export interface DshHostContext {
+  plugin(plugin: unknown, config?: unknown): Fiber;
+  provide(name: string, value: unknown): unknown;
+  on(event: "session/event", listener: (session: DshSessionLike, event: DshSessionEventLike) => void): () => void;
+  on(event: "llm/stream", listener: (options: DshStreamOptions, next: () => AsyncIterable<DshStreamChunk>) => AsyncIterable<DshStreamChunk>): () => void;
+  on(event: "tools/result", listener: (exec: DshToolExecutionLike, result: DshToolResultLike) => void): () => void;
+  on(event: "tools/pre-execute", listener: (exec: DshToolExecutionLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
+  on(event: "tools/post-execute", listener: (exec: DshToolExecutionLike, result: DshToolResultLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
+  on(event: "agent/pre-step", listener: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void;
+  on(event: "agent/inbox/claimed", listener: (payload: { agent: { id: string }; message: { id: string }; turn: number }) => void): () => void;
+  on(event: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
+  agents: { create(options: unknown): Promise<DshAgentHandle>; list(): DshAgentLike[] };
+  llm: { listProviders(): Array<{ id: string }> };
+  sessions?: { list(): DshSessionLike[] };
+  get?(name: string): unknown;
+  emit?(event: string, ...args: unknown[]): void;
+}
+
+export class BenchmarkHostError extends Error {
+  constructor(readonly status: "invalid" | "infra_error", message: string) { super(message); }
+}
+
+/** Bound a host promise without leaking the timer. */
+export async function bounded<T>(operation: Promise<T>, milliseconds: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("DSH_TIMEOUT")), milliseconds);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
+export function resolvePluginConfig(value: unknown, allowedEnv: ReadonlySet<string>): unknown {
+  if (Array.isArray(value)) return value.map(item => resolvePluginConfig(item, allowedEnv));
+  if (!value || typeof value !== "object") return value;
+  const object = value as Record<string, unknown>;
+  if ("$env" in object) {
+    if (Object.keys(object).length !== 1 || typeof object.$env !== "string" || !allowedEnv.has(object.$env)) {
+      throw new BenchmarkHostError("invalid", "Plugin environment reference must name an explicitly allowed env variable.");
+    }
+    const secret = process.env[object.$env];
+    if (secret === undefined) throw new BenchmarkHostError("invalid", "An explicitly requested plugin environment variable is unavailable.");
+    return secret;
+  }
+  return Object.fromEntries(Object.entries(object).map(([key, child]) => [key, resolvePluginConfig(child, allowedEnv)]));
+}
+
+export function verifyPluginSource(modulePath: string, sourceDigest: string | undefined): void {
+  if (sourceDigest === undefined) return;
+  let digest: string;
+  try { digest = createHash("sha256").update(readFileSync(modulePath, "utf8")).digest("hex"); }
+  catch { throw new BenchmarkHostError("invalid", "A benchmark plugin entry could not be checked against its source snapshot."); }
+  if (digest !== sourceDigest) {
+    throw new BenchmarkHostError("invalid", "A benchmark plugin entry changed after its source snapshot was recorded.");
+  }
+}
+
+export function resolvePluginModulePath(
+  hostRequire: ReturnType<typeof createRequire>,
+  moduleName: string,
+): string {
+  try { return hostRequire.resolve(moduleName); }
+  catch { throw new BenchmarkHostError("infra_error", "An explicitly configured dsh plugin could not be resolved."); }
+}
+
+export async function loadConfiguredPlugins(
+  plugins: readonly BenchmarkHostPlugin[],
+  allowedEnv: readonly string[],
+  hostRequire: ReturnType<typeof createRequire>,
+  mount: (plugin: unknown, config?: unknown) => void,
+): Promise<void> {
+  for (const plugin of plugins) {
+    const config = resolvePluginConfig(plugin.config, new Set(allowedEnv));
+    const modulePath = resolvePluginModulePath(hostRequire, plugin.module);
+    verifyPluginSource(modulePath, plugin.sourceDigest);
+    let imported: Record<string, unknown>;
+    try { imported = await import(pathToFileURL(modulePath).href); }
+    catch { throw new BenchmarkHostError("infra_error", "An explicitly configured dsh plugin could not be loaded."); }
+    verifyPluginSource(modulePath, plugin.sourceDigest);
+    mount(imported.default ?? imported, config);
+  }
+}
+
+export interface DshHostBootstrapOptions {
+  workspace: string;
+  moduleRoot?: string;
+  workspaceTools?: boolean;
+  timeoutMs: number;
+  sessionRoot?: string;
+}
+
+export interface DshHostBootstrap {
+  runtime: DshRuntime;
+  context: DshHostContext;
+  hostRequire: ReturnType<typeof createRequire>;
+  fibers: Fiber[];
+  mount(plugin: unknown, config?: unknown): void;
+  awaitFibers(milliseconds?: number): Promise<void>;
+}
+
+/**
+ * Boot the fixed core host. Session persistence is mounted first (rooted under
+ * the trial workspace), which is what makes durable teams wire.
+ */
+export async function bootstrapDshHost(options: DshHostBootstrapOptions): Promise<DshHostBootstrap> {
+  const runtime = resolveDshRuntime(options.moduleRoot, options.workspaceTools);
+  const hostRequire = createRequire(runtime.anchor);
+  const modules = Object.fromEntries(await Promise.all(corePackages.map(async name => [name, await import(pathToFileURL(runtime.modules[name]).href)]))) as Record<string, Record<string, unknown>>;
+  const Context = modules.cordis!.Context as new () => DshHostContext;
+  const context = new Context();
+  const ctx = context;
+  ctx.provide("loader", {
+    import: (name: string) => import(pathToFileURL(hostRequire.resolve(name)).href),
+  });
+  const fibers: Fiber[] = [];
+  const mount = (plugin: unknown, config?: unknown): void => { fibers.push(ctx.plugin(plugin, config)); };
+  const awaitFibers = async (milliseconds = Math.min(10_000, options.timeoutMs)): Promise<void> => {
+    await bounded(Promise.all(fibers.map(fiber => fiber.await())), milliseconds);
+  };
+
+  mount(modules["dsh-session-persistence-jsonl"]!.default ?? modules["dsh-session-persistence-jsonl"], {
+    root: options.sessionRoot ?? join(options.workspace, ".rolebox", "sessions"),
+    compression: "none",
+  });
+  for (const name of ["dsh-session", "dsh-agent", "dsh-llm", "dsh-system-prompt", "dsh-subagent", "dsh-skill", "dsh-session-projection"]) {
+    mount(modules[name]!.default);
+  }
+  mount(modules["dsh-fs-local"]!.default, { cwd: options.workspace });
+  mount(modules["dsh-working-directory"]!.default, { defaultDirectory: options.workspace });
+  mount(modules["dsh-tools"]!.default);
+  mount(modules["dsh-tool-executor-native"]!.default ?? modules["dsh-tool-executor-native"]);
+  if (runtime.workspaceModules) {
+    const policy = await import(pathToFileURL(runtime.workspaceModules.policy).href);
+    const tools = await import(pathToFileURL(runtime.workspaceModules.tools).href);
+    mount(policy.default ?? policy);
+    mount(tools.default ?? tools);
+  }
+  mount(modules["dsh-agent-loop"]!.default, { agents: [], maxParallelToolCalls: 1 });
+  mount(modules["dsh-subagent-spawn"]!.default ?? modules["dsh-subagent-spawn"], { providerName: "spawn" });
+  mount(modules["dsh-tool-skill"]!.default ?? modules["dsh-tool-skill"], {});
+  await awaitFibers();
+  return { runtime, context: ctx, hostRequire, fibers, mount, awaitFibers };
+}

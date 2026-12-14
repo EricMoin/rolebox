@@ -7,6 +7,7 @@ import { benchmarkRecordDigest } from "../../src/benchmark/compare.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
 import { createDatabaseSync } from "../../src/memory/db-driver.ts";
+import { completedResult, observations, runRecord, trial } from "./fixtures/records.ts";
 
 const roots: string[] = [];
 const stores: BenchmarkBaselineStore[] = [];
@@ -24,20 +25,13 @@ async function fixture(): Promise<{ directory: string; store: BenchmarkBaselineS
 }
 
 function run(id = "run"): BenchmarkRunRecord {
-  return {
-    schemaVersion: 1, id, suiteId: "suite", suiteDigest: "a".repeat(64), roleDigest: "b".repeat(64),
-    startedAt: "2026-01-01T00:00:00.000Z", completedAt: "2026-01-01T00:00:01.000Z", status: "completed",
-    isolation: "trusted-process", plannedTrials: 1, caseIds: ["case"], repetitions: 1,
-    trials: [{
-      id: "0", caseId: "case", repetition: 0,
-      result: {
-        protocolVersion: 1, status: "completed", output: "READY", durationMs: 1, terminationConfirmed: true,
-        activation: { roleId: "role", provider: "example-provider", model: "model-name", promptDigest: "c".repeat(64) },
-        usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
-      },
-      grade: { verdict: "pass", assertions: [{ kind: "equals", passed: true }] },
-    }],
-  };
+  return runRecord([trial("case", 0, true, {
+    id: "0",
+    result: completedResult({ output: "READY", observations: observations() }),
+  })], {
+    id, suiteId: "suite", suiteDigest: "a".repeat(64), caseIds: ["case"], repetitions: 1, plannedTrials: 1,
+    startedAt: "2026-01-01T00:00:00.000Z", completedAt: "2026-01-01T00:00:01.000Z",
+  });
 }
 
 describe("benchmark baseline snapshots", () => {
@@ -88,7 +82,7 @@ describe("benchmark baseline snapshots", () => {
     const { store } = await fixture();
     for (const status of ["task_failure", "task_timeout"] as const) {
       const record = run(status);
-      record.trials[0]!.result.status = status;
+      record.trials[0]!.result = { ...record.trials[0]!.result, status, stopReason: "turn_failed" };
       record.trials[0]!.grade = { verdict: "fail", assertions: [] };
       delete record.trials[0]!.result.activation;
       expect(store.set(status, record).record).toEqual(record);
@@ -118,7 +112,7 @@ describe("benchmark baseline snapshots", () => {
     const incomplete = run(); incomplete.status = "incomplete"; variants.push(incomplete);
     const missing = run(); missing.trials = []; variants.push(missing);
     const unscored = run();
-    unscored.trials[0]!.result.status = "infra_error";
+    unscored.trials[0]!.result = { ...unscored.trials[0]!.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
     unscored.trials[0]!.grade = { verdict: "unscored", assertions: [] };
     variants.push(unscored);
     const unconfirmed = run(); unconfirmed.trials[0]!.result.terminationConfirmed = false; variants.push(unconfirmed);
@@ -132,7 +126,8 @@ describe("benchmark baseline snapshots", () => {
     const { directory, store } = await fixture();
     const original = run();
     const saved = store.set("quality", original);
-    const tampered = run(); tampered.trials[0]!.result.output = "different evidence";
+    const tampered = run();
+    tampered.trials[0]!.result = { ...tampered.trials[0]!.result, output: "different evidence", turns: [{ index: 0, output: "different evidence", chars: 18, truncated: false }] };
     const db = createDatabaseSync(join(directory, "baselines.sqlite"));
     try {
       db.run("UPDATE records SET body = ? WHERE digest = ?", JSON.stringify(tampered), saved.recordDigest);

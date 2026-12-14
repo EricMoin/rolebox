@@ -21,10 +21,14 @@ async function fixture() {
 }
 
 function completed(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
-  return { protocolVersion: 1, status: "completed", output: "Fixed", durationMs: 1, terminationConfirmed: true,
+  return {
+    protocolVersion: 2, status: "completed", output: "Fixed",
+    turns: [{ index: 0, output: "Fixed", chars: 5, truncated: false }], stopReason: "turns_complete",
+    durationMs: 1, terminationConfirmed: true,
     activation: { roleId: request.roleId, provider: request.provider, model: request.model, promptDigest: "a".repeat(64) },
     runtime: { dshVersion: "1.0.0", roleboxVersion: "1.0.0" },
-    usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" } };
+    usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
+  };
 }
 
 describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", () => {
@@ -69,7 +73,7 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
     const error = await runBenchmark(target.loaded, { outputDirectory: target.outputDirectory, execute: async request => completed(request) });
     expect(error.record.status).toBe("incomplete");
     expect(error.record.trials[0]!.result.status).toBe("completed");
-    expect(readBenchmarkRun(error.directory).trials[0]!.grade).toMatchObject({ verdict: "unscored", terminationConfirmed: true });
+    expect(readBenchmarkRun(error.directory).trials[0]!.grade).toMatchObject({ verdict: "unscored" });
     expect(summarizeBenchmarkRun(error.record).successRate).toBeNull();
   });
 
@@ -180,7 +184,7 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
     const target = await fixture();
     target.loaded.cases[0]!.assertions = [{ kind: "command", argv: ["benchmark-executable-does-not-exist"], timeoutMs: 100, expectedExitCode: 0 }];
     for (const status of ["task_timeout", "task_failure"] as const) {
-      const result = await runBenchmark(target.loaded, { outputDirectory: target.outputDirectory, execute: async request => ({ ...completed(request), status }) });
+      const result = await runBenchmark(target.loaded, { outputDirectory: target.outputDirectory, execute: async request => ({ ...completed(request), status, stopReason: "turn_failed" }) });
       expect(readBenchmarkRun(result.directory).trials[0]!.grade).toEqual({ verdict: "fail", assertions: [] });
       expect(result.record.status).toBe("completed");
     }

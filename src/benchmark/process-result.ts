@@ -1,10 +1,22 @@
-import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "./types.ts";
+import type {
+  BenchmarkTurnOutput,
+  BenchmarkWorkerRequest,
+  BenchmarkWorkerResult,
+} from "./types.ts";
+import { parseBenchmarkObservations } from "./observations.ts";
 
 const workerStatuses = new Set(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]);
+const stopReasons = new Set(["turns_complete", "stop_when", "turn_failed", "not_started"]);
+const MAX_TURN_OUTPUT = 1_048_576;
+const MAX_TOTAL_TURNS = 7 * 1_048_576;
+const MAX_OUTPUT = 4_194_304;
+const MAX_DIAGNOSTIC = 65_536;
 
 export interface ParsedWorkerEnvelope {
   readonly status: BenchmarkWorkerResult["status"];
   readonly output: string;
+  readonly turns: BenchmarkTurnOutput[];
+  readonly stopReason: BenchmarkWorkerResult["stopReason"];
   readonly durationMs: number;
   readonly terminationConfirmed: boolean;
   readonly diagnostic: string | undefined;
@@ -35,15 +47,42 @@ function validCount(value: unknown): boolean {
   return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
 }
 
+function parseTurns(value: unknown, status: BenchmarkWorkerResult["status"]): BenchmarkTurnOutput[] | undefined {
+  if (value === undefined) return status === "completed" ? undefined : [];
+  if (!Array.isArray(value) || value.length > 20) return undefined;
+  const turns: BenchmarkTurnOutput[] = [];
+  let total = 0;
+  for (const [index, item] of value.entries()) {
+    if (!isObject(item)) return undefined;
+    if (item.index !== index || typeof item.output !== "string" || typeof item.chars !== "number"
+      || !Number.isSafeInteger(item.chars) || item.chars < 0 || typeof item.truncated !== "boolean") return undefined;
+    if (item.output.length > MAX_TURN_OUTPUT || item.chars !== item.output.length) return undefined;
+    total += item.output.length;
+    if (total > MAX_TOTAL_TURNS) return undefined;
+    turns.push({ index, output: item.output, chars: item.chars, truncated: item.truncated });
+  }
+  return turns;
+}
+
 export function parseWorkerEnvelope(value: unknown): ParsedWorkerEnvelope | undefined {
-  if (!isObject(value) || value.protocolVersion !== 1 || typeof value.status !== "string" ||
-    !workerStatuses.has(value.status) || typeof value.output !== "string" || value.output.length > 4_194_304 ||
-    typeof value.durationMs !== "number" || !Number.isFinite(value.durationMs) || value.durationMs < 0 ||
-    typeof value.terminationConfirmed !== "boolean" ||
-    (value.diagnostic !== undefined && (typeof value.diagnostic !== "string" || value.diagnostic.length > 65_536))) return;
+  if (!isObject(value) || value.protocolVersion !== 2 || typeof value.status !== "string"
+    || !workerStatuses.has(value.status) || typeof value.output !== "string" || value.output.length > MAX_OUTPUT
+    || typeof value.stopReason !== "string" || !stopReasons.has(value.stopReason)
+    || typeof value.durationMs !== "number" || !Number.isFinite(value.durationMs) || value.durationMs < 0
+    || typeof value.terminationConfirmed !== "boolean"
+    || (value.diagnostic !== undefined && (typeof value.diagnostic !== "string" || value.diagnostic.length > MAX_DIAGNOSTIC))) return;
+  const status = value.status as BenchmarkWorkerResult["status"];
+  const turns = parseTurns(value.turns, status);
+  if (!turns) return undefined;
+  if (turns.length > 0 && value.output !== turns.at(-1)!.output) return undefined;
+  if (turns.length === 0 && value.output !== "") return undefined;
+  if (status === "completed" && (turns.length === 0 || value.stopReason === "turn_failed" || value.stopReason === "not_started")) return undefined;
+  if (status !== "completed" && value.stopReason === "turns_complete") return undefined;
   return {
-    status: value.status as BenchmarkWorkerResult["status"],
+    status,
     output: value.output as string,
+    turns,
+    stopReason: value.stopReason as BenchmarkWorkerResult["stopReason"],
     durationMs: value.durationMs as number,
     terminationConfirmed: value.terminationConfirmed as boolean,
     diagnostic: value.diagnostic as string | undefined,
@@ -117,10 +156,17 @@ export function parseWorkerResult(
   if (envelope.status === "completed" && activation.kind === "absent") return undefined;
   const runtime = parseWorkerRuntime(record.runtime);
   if (runtime === undefined) return undefined;
+  let observations: BenchmarkWorkerResult["observations"];
+  if (record.observations !== undefined) {
+    observations = parseBenchmarkObservations(record.observations);
+    if (!observations) return undefined;
+  }
   return {
-    protocolVersion: 1,
+    protocolVersion: 2,
     status: envelope.status,
     output: envelope.output,
+    turns: envelope.turns,
+    stopReason: envelope.stopReason,
     durationMs: envelope.durationMs,
     terminationConfirmed: envelope.terminationConfirmed,
     usage: {
@@ -131,6 +177,7 @@ export function parseWorkerResult(
     },
     ...(activation.kind === "present" ? { activation: activation.activation } : {}),
     ...(runtime.kind === "present" ? { runtime: runtime.runtime } : {}),
+    ...(observations ? { observations } : {}),
     ...(envelope.diagnostic === undefined ? {} : { diagnostic: envelope.diagnostic }),
   };
 }

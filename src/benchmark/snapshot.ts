@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 import { DEFAULT_FUNCTIONS } from "../constants.ts";
+import { compositeRoleDigest } from "./digest.ts";
 
 export interface BenchmarkRoleSnapshot {
   roleId: string;
@@ -12,8 +13,19 @@ export interface BenchmarkRoleSnapshot {
   executableFiles: ReadonlySet<string>;
 }
 
+export interface BenchmarkRoleSnapshotSet {
+  primary: string;
+  /** Sorted by role id; includes the primary. */
+  roles: BenchmarkRoleSnapshot[];
+  /** Composite digest over the sorted per-role digests. */
+  digest: string;
+}
+
 const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_FILES = 2048;
+const KNOWN_HOOK_EVENTS: ReadonlySet<string> = new Set([
+  "chat.message", "tool.execute.before", "tool.execute.after", "system.transform", "event",
+]);
 
 function localPath(base: string, name: string, boundary = base): string {
   const path = resolve(base, name);
@@ -46,7 +58,7 @@ function validateSnapshotRoleHeader(
 ): Record<string, unknown> {
   if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("Invalid benchmark role definition");
   const role = config as Record<string, unknown>;
-  if (JSON.stringify(role).includes("{env:")) throw new Error("Benchmark v1 role snapshots do not support environment substitutions");
+  if (JSON.stringify(role).includes("{env:")) throw new Error("Benchmark role snapshots do not support environment substitutions");
   for (const key of ["open_roles", "opencode_skills", "skills", "functions", "disable_functions", "subagents"]) {
     if (role[key] !== undefined && !Array.isArray(role[key])) throw new Error("Benchmark role list fields must be arrays");
   }
@@ -56,7 +68,7 @@ function validateSnapshotRoleHeader(
   if (isRole && inlineDepth > 0 && typeof role.name === "string" && role.name.includes("--")) {
     throw new Error("Benchmark subagent names must not contain the reserved separator");
   }
-  if (Array.isArray(role.open_roles) && role.open_roles.length > 0) throw new Error("Benchmark v1 requires a self-contained role without open_roles");
+  if (Array.isArray(role.open_roles) && role.open_roles.length > 0) throw new Error("Benchmark roles must be self-contained without open_roles");
   if (Array.isArray(role.opencode_skills) && role.opencode_skills.length > 0) throw new Error("Copy global skills into the benchmark role before running");
   return role;
 }
@@ -75,7 +87,7 @@ function validateSnapshotPromptFile(
     throw new Error("A benchmark role prompt_file is missing from its snapshot");
   }
   const prompt = state.files.get(snapshotFileName(state.root, promptPath))!;
-  if (prompt.includes("{env:")) throw new Error("Benchmark v1 role snapshots do not support environment substitutions");
+  if (prompt.includes("{env:")) throw new Error("Benchmark role snapshots do not support environment substitutions");
 }
 
 function validateSnapshotSkills(
@@ -131,6 +143,47 @@ function validateSnapshotReferences(
   }
 }
 
+/**
+ * Custom hook modules declared under `hooks.custom[]` are part of the snapshot
+ * contract: each module must be a relative path inside the declaring role and
+ * must exist as a regular file in the snapshot.
+ */
+function validateSnapshotHooks(
+  state: SnapshotInspectionState,
+  role: Record<string, unknown>,
+  base: string,
+): void {
+  const hooks = role.hooks;
+  if (hooks === undefined) return;
+  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) throw new Error("Benchmark role hooks must be a mapping");
+  const custom = (hooks as Record<string, unknown>).custom;
+  if (custom === undefined) return;
+  if (!Array.isArray(custom)) throw new Error("Benchmark role hooks.custom must be an array");
+  for (const [index, entry] of custom.entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`Benchmark custom hook ${index + 1} must be an object`);
+    }
+    const hook = entry as Record<string, unknown>;
+    if (typeof hook.name !== "string" || !hook.name.trim()) {
+      throw new Error("Benchmark custom hooks require a name");
+    }
+    if (!Array.isArray(hook.events) || hook.events.length === 0
+      || hook.events.some(event => typeof event !== "string" || !KNOWN_HOOK_EVENTS.has(event))) {
+      throw new Error(`Benchmark custom hook ${hook.name} must declare known events`);
+    }
+    if (typeof hook.module !== "string" || !hook.module.trim()) {
+      throw new Error(`Benchmark custom hook ${hook.name} must declare a module`);
+    }
+    if (isAbsolute(hook.module)) {
+      throw new Error(`Benchmark custom hook ${hook.name} must use a relative module path`);
+    }
+    const modulePath = localPath(base, hook.module, state.root);
+    if (!hasSnapshotFile(state, modulePath)) {
+      throw new Error(`Benchmark custom hook module is missing from the role snapshot: ${hook.name}`);
+    }
+  }
+}
+
 async function inspectSnapshotSubagents(
   state: SnapshotInspectionState,
   role: Record<string, unknown>,
@@ -139,7 +192,7 @@ async function inspectSnapshotSubagents(
   inlineDepth: number,
 ): Promise<void> {
   for (const child of Array.isArray(role.subagents) ? role.subagents : []) {
-    if (typeof child === "string") throw new Error("Benchmark v1 requires inline or role-local file-based subagents");
+    if (typeof child === "string") throw new Error("Benchmark requires inline or role-local file-based subagents");
     const name = child && typeof child === "object" ? (child as Record<string, unknown>).name : undefined;
     const childDirectory = typeof name === "string" ? localPath(join(base, "subagents"), name.toLowerCase().replace(/\s+/g, "-")) : base;
     const namedDirectory = typeof name === "string" ? localPath(join(base, "subagents"), name) : base;
@@ -164,12 +217,31 @@ async function inspectSnapshotConfig(
   validateSnapshotSkills(state, role, base);
   await validateSnapshotFunctions(state, role, base, isRole);
   validateSnapshotReferences(state, role, base);
+  validateSnapshotHooks(state, role, base);
   await inspectSnapshotSubagents(state, role, base, promptBase, inlineDepth);
 }
 
 function parseSnapshotYaml(source: string): unknown {
   try { return yaml.load(source, { schema: yaml.JSON_SCHEMA }); }
   catch { throw new Error("Benchmark role metadata is not valid YAML"); }
+}
+
+/** Read and parse a role's `role.yaml` with the snapshot's own safety rules. */
+export async function readBenchmarkRoleConfig(directory: string): Promise<Record<string, unknown>> {
+  const path = join(resolve(directory), "role.yaml");
+  let info;
+  try { info = await lstat(path); }
+  catch { throw new Error("Benchmark target is missing role.yaml"); }
+  if (info.isSymbolicLink() || !info.isFile()) throw new Error("Benchmark role.yaml must be a regular file");
+  if (info.size > 1_048_576) throw new Error("Benchmark role.yaml exceeds the size limit");
+  const content = await readFile(path);
+  let parsed: unknown;
+  try { parsed = parseSnapshotYaml(content.toString("utf8")); }
+  catch { throw new Error("Benchmark role metadata is not valid YAML"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Benchmark role.yaml must be a mapping");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export async function snapshotBenchmarkRole(directory: string): Promise<BenchmarkRoleSnapshot> {
@@ -183,7 +255,7 @@ export async function snapshotBenchmarkRole(directory: string): Promise<Benchmar
   let bytes = 0;
   async function collect(path: string): Promise<void> {
     const stat = await lstat(path);
-    if (stat.isSymbolicLink()) throw new Error("Benchmark v1 requires role assets without symlinks");
+    if (stat.isSymbolicLink()) throw new Error("Benchmark roles require assets without symlinks");
     if (stat.isDirectory()) {
       for (const name of (await readdir(path)).sort()) {
         if ([".git", "node_modules", ".rolebox"].includes(name)) {
@@ -237,10 +309,38 @@ export async function snapshotBenchmarkRole(directory: string): Promise<Benchmar
   return { roleId, digest: hash.digest("hex"), files, executableFiles };
 }
 
+/** Snapshot the primary and every teammate into one frozen set. */
+export async function snapshotBenchmarkRoles(
+  primaryDirectory: string,
+  teammateDirectories: readonly string[],
+): Promise<BenchmarkRoleSnapshotSet> {
+  const snapshots = [await snapshotBenchmarkRole(primaryDirectory)];
+  for (const teammateDirectory of teammateDirectories) {
+    snapshots.push(await snapshotBenchmarkRole(teammateDirectory));
+  }
+  const ids = new Set<string>();
+  for (const snapshot of snapshots) {
+    if (ids.has(snapshot.roleId)) throw new Error("Benchmark role ids must be unique across the primary and teammates");
+    ids.add(snapshot.roleId);
+  }
+  const primary = snapshots[0]!.roleId;
+  const roles = [...snapshots].sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0));
+  return {
+    primary,
+    roles,
+    digest: compositeRoleDigest(roles.map((role) => ({ id: role.roleId, digest: role.digest }))),
+  };
+}
+
 export async function materializeBenchmarkRole(snapshot: BenchmarkRoleSnapshot, rolesDirectory: string): Promise<void> {
   for (const [name, content] of snapshot.files) {
     const path = join(rolesDirectory, snapshot.roleId, name);
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFile(path, content, { mode: snapshot.executableFiles.has(name) ? 0o500 : 0o400, flag: "wx" });
   }
+}
+
+/** Materialize every role of a snapshot set under `<rolesDirectory>/<roleId>/`. */
+export async function materializeBenchmarkRoles(set: BenchmarkRoleSnapshotSet, rolesDirectory: string): Promise<void> {
+  for (const role of set.roles) await materializeBenchmarkRole(role, rolesDirectory);
 }

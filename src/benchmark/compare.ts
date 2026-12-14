@@ -7,7 +7,10 @@ export interface BenchmarkComparisonSide {
   recordDigest: string;
   suiteId: string;
   suiteDigest: string;
+  primaryRoleId: string;
+  roles: Array<{ id: string; digest: string }>;
   roleDigest: string;
+  judge?: { provider: string; model: string; timeoutMs: number };
   startedAt: string;
   status: BenchmarkRunRecord["status"];
   summary: BenchmarkRunSummary;
@@ -37,7 +40,7 @@ export interface BenchmarkDurationSummary {
 }
 
 export interface BenchmarkComparison {
-  schemaVersion: 1;
+  schemaVersion: 2;
   mode: "historical";
   comparable: boolean;
   compatibility: { status: "comparable" | "incompatible" | "unverified"; reasons: string[] };
@@ -87,8 +90,9 @@ function side(record: BenchmarkRunRecord): BenchmarkComparisonSide {
   }
   return {
     runId: record.id, recordDigest: benchmarkRecordDigest(record), suiteId: record.suiteId,
-    suiteDigest: record.suiteDigest, roleDigest: record.roleDigest, startedAt: record.startedAt,
-    status: record.status, summary,
+    suiteDigest: record.suiteDigest, primaryRoleId: record.primaryRoleId, roles: record.roles,
+    roleDigest: record.roleDigest, ...(record.judge ? { judge: record.judge } : {}),
+    startedAt: record.startedAt, status: record.status, summary,
   };
 }
 
@@ -110,6 +114,10 @@ function compatibility(baseline: BenchmarkRunRecord, candidate: BenchmarkRunReco
     incompatible.push("Suite identity or frozen non-role conditions differ.");
   }
   if (baseline.isolation !== candidate.isolation) incompatible.push("Execution isolation differs.");
+  if (baseline.primaryRoleId !== candidate.primaryRoleId) incompatible.push("Primary roles differ.");
+  const baselineJudge = baseline.judge ? canonical(baseline.judge) : null;
+  const candidateJudge = candidate.judge ? canonical(candidate.judge) : null;
+  if (baselineJudge !== candidateJudge) incompatible.push("Judge configurations differ.");
   if (baseline.repetitions !== candidate.repetitions || baseline.plannedTrials !== candidate.plannedTrials
     || canonical([...baseline.caseIds].sort(compareStrings)) !== canonical([...candidate.caseIds].sort(compareStrings))) {
     incompatible.push("Case plans or repetition counts differ.");
@@ -179,11 +187,16 @@ export function compareBenchmarkRuns(baselineRecord: BenchmarkRunRecord, candida
   if (!complete) warnings.push("At least one run is incomplete. Observed scores and partial usage totals must not be treated as overall comparison results.");
   if (!comparable) warnings.push("Comparison deltas are unavailable until recorded conditions are verified as compatible.");
   if (baseline.roleDigest === candidate.roleDigest) warnings.push("Both runs use the same role digest; differences represent repeated observations of the same role revision.");
+  const baselineRoles = new Set(baseline.roles.map((role) => role.id));
+  const candidateRoles = new Set(candidate.roles.map((role) => role.id));
+  if (baselineRoles.size !== candidateRoles.size || [...baselineRoles].some((id) => !candidateRoles.has(id))) {
+    warnings.push("Participating role ids differ; per-role digests identify the revisions actually observed.");
+  }
   if (baseline.runId === candidate.runId && baseline.recordDigest !== candidate.recordDigest) {
     warnings.push("The same run ID has different record contents; record digests identify the exact observations used here.");
   }
   return {
-    schemaVersion: 1, mode: "historical", comparable, compatibility: conditions, complete, baseline, candidate,
+    schemaVersion: 2, mode: "historical", comparable, compatibility: conditions, complete, baseline, candidate,
     successRateDelta: canCompare ? candidate.summary.successRate! - baseline.summary.successRate! : null,
     cases, usage: { inputTokens: usage("inputTokens"), outputTokens: usage("outputTokens"), costUsd: usage("costUsd") },
     duration: { baseline: beforeDuration, candidate: afterDuration,
@@ -213,7 +226,10 @@ function renderSide(side: BenchmarkComparisonSide, title: string): string {
   const summary = side.summary;
   return `<section><h2>${title}</h2><p>Run <code>${escapeHtml(side.runId)}</code> · ${escapeHtml(side.status)} · ${escapeHtml(side.startedAt)}</p>
 <dl><dt>Suite</dt><dd>${escapeHtml(side.suiteId)}</dd><dt>Record digest</dt><dd><code>${escapeHtml(side.recordDigest)}</code></dd>
-<dt>Suite digest</dt><dd><code>${escapeHtml(side.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(side.roleDigest)}</code></dd>
+<dt>Suite digest</dt><dd><code>${escapeHtml(side.suiteDigest)}</code></dd><dt>Primary role</dt><dd>${escapeHtml(side.primaryRoleId)}</dd>
+<dt>Roles</dt><dd>${side.roles.map((role) => `${escapeHtml(role.id)}${role.id === side.primaryRoleId ? " (primary)" : ""}`).join(", ")}</dd>
+<dt>Role digest</dt><dd><code>${escapeHtml(side.roleDigest)}</code></dd>
+<dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}` : "none"}</dd>
 <dt>Overall success</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " (partial observations)" : ""}</dd>
 <dt>Scored coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials}; ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${escapeHtml(status)}: ${count}`).join("; ")}</dd></dl></section>`;

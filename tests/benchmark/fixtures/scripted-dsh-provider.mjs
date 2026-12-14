@@ -1,10 +1,65 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
 export const inject = ["llm", "agents"];
+
+function shortHash(value) {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
+/** Write an empty authoritative graph ledger so the settlement read is blocked. */
+function blockGraphLedger() {
+  const dataDir = process.env.ROLEBOX_DATA_DIR?.trim() || join(homedir(), ".local", "share", "rolebox");
+  const root = join(dataDir, "host", shortHash(realpathSync.native(process.cwd())));
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, "graph-acceptance-ledger.sqlite"), "");
+}
+
+/** Persist an interrupted loop so the host's recovery path restores a failed loop. */
+function restoreFailedLoop() {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+  const directory = join(dshHome, ".rolebox", "state");
+  mkdirSync(directory, { recursive: true });
+  const state = {
+    originSessionId: "restored-benchmark-session",
+    agent: "fixture",
+    basePrompt: "Restored fixture loop.",
+    mode: "fresh",
+    total: 2,
+    current: 0,
+    phase: "awaiting_worker",
+    cancelRequested: false,
+    startedAt: 1,
+    updatedAt: 1,
+    roundStartedAt: 1,
+    schemaVersion: 1,
+  };
+  writeFileSync(join(directory, `loops-${shortHash(dshHome)}.json`), JSON.stringify({ version: 3, loops: [{ id: "restored-loop", state }] }));
+}
+
+function messageText(messages) {
+  return (messages ?? []).flatMap(message => typeof message.content === "string" ? [message.content] :
+    (message.content ?? []).filter(block => block.type === "text").map(block => block.text)).join("\n");
+}
+
+function teamIdFromMessages(messages) {
+  for (const message of [...(messages ?? [])].reverse()) {
+    if (message.role !== "tool") continue;
+    const text = (message.content ?? []).find(block => block.type === "text")?.text;
+    if (!text) continue;
+    try {
+      const value = JSON.parse(text);
+      if (Array.isArray(value) && value[0]?.id) return value[0].id;
+      if (value && typeof value === "object" && value.ownerSessionId && value.id) return value.id;
+    } catch { /* not a team payload */ }
+  }
+  return undefined;
+}
 
 export async function apply(ctx, config) {
   const hostRequire = createRequire(config.runtimeAnchor);
@@ -48,6 +103,49 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
+      if (config.mode === "graph-stopped") {
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphIdFromPrompt = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphIdFromPrompt && nodeId) {
+          if (!history.includes('"name":"graph_submit_outcome"')) {
+            yield { type: "block-start", index: 0, blockType: "tool-call" };
+            yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_submit_outcome",
+              arguments: JSON.stringify({ graph_id: graphIdFromPrompt, node_id: nodeId, outcome_id: "failed", credential,
+                data: { marker: "produced" } }) } };
+            yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+            yield { type: "finish", reason: { kind: "tool-calls" } };
+            return;
+          }
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "WORKER_DONE" } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          // The stranded node feeds on an outcome the producer never submits,
+          // so the run stops with an unreachable pending node.
+          yield { type: "block-start", index: 0, blockType: "tool-call" };
+          yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_declare",
+            arguments: JSON.stringify({ declaration: { version: 3, name: "benchmark.stopped", nodes: [
+              { id: "produce", agent: "fixture--worker", prompt: "Produce a fixture result.", outcomes: [{ id: "done" }, { id: "failed" }] },
+              { id: "stranded", agent: "fixture--worker", prompt: "This node can never be reached.",
+                inputs: [{ from: "produce", outcome: "done" }], outcomes: [{ id: "done" }] },
+            ], edges: [{ from: "produce", to: "stranded", outcome: "done" }] } }) } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "GRAPH_STOPPED" } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
       if (config.mode === "graph") {
         const history = JSON.stringify(options.messages);
         const text = (options.messages ?? []).flatMap(message => typeof message.content === "string" ? [message.content] :
@@ -83,6 +181,138 @@ export async function apply(ctx, config) {
           return;
         }
       }
+      if (config.mode === "multi-turn") {
+        // DSH forwards one harness context reminder as a second user message;
+        // the driven turn number is therefore user messages minus one.
+        const drivenTurn = Math.max(1, (options.messages ?? []).filter(message => message.role === "user").length - 1);
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: `answer ${drivenTurn}` } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "hook-function") {
+        const history = JSON.stringify(options.messages);
+        if (!history.includes('"name":"read"')) {
+          yield { type: "block-start", index: 0, blockType: "tool-call" };
+          yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "read", arguments: JSON.stringify({ file_path: "note.txt" }) } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: history.includes("benchmark-hook") ? "HOOK_DONE" : "HOOK_MISSING" } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "team-member-error") {
+        const history = JSON.stringify(options.messages);
+        const teamId = teamIdFromMessages(options.messages);
+        const emit = (name, args) => {
+          const out = [];
+          out.push({ type: "block-start", index: 0, blockType: "tool-call" });
+          out.push({ type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name, arguments: JSON.stringify(args) } });
+          out.push({ type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } });
+          out.push({ type: "finish", reason: { kind: "tool-calls" } });
+          return out;
+        };
+        if (!options.sessionId?.startsWith("benchmark-")) {
+          // The managed peer fails its first turn; the team runtime pauses the
+          // team and records the member error that settlement must classify.
+          yield { type: "finish", reason: { kind: "error", failure: { code: "FIXTURE_MEMBER_FAILURE", message: "Scripted peer failure" } } };
+          return;
+        }
+        if (!history.includes('"name":"team_create"')) {
+          for (const event of emit("team_create", { name: "Benchmark team", goal: "Collect one peer message." })) yield event;
+          return;
+        }
+        if (!history.includes('"name":"team_add"')) {
+          for (const event of emit("team_add", { team_id: teamId, role_id: "reviewer" })) yield event;
+          return;
+        }
+        if (!history.includes('"name":"team_send_event"')) {
+          for (const event of emit("team_send_event", { team_id: teamId, kind: "message", content: "Please review." })) yield event;
+          return;
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "TEAM_STARTED" } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "team") {
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const drivenTurn = Math.max(1, (options.messages ?? []).filter(message => message.role === "user").length - 1);
+        const teamId = teamIdFromMessages(options.messages);
+        const emit = (name, args) => {
+          const out = [];
+          out.push({ type: "block-start", index: 0, blockType: "tool-call" });
+          out.push({ type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name, arguments: JSON.stringify(args) } });
+          out.push({ type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } });
+          out.push({ type: "finish", reason: { kind: "tool-calls" } });
+          return out;
+        };
+        if (!options.sessionId?.startsWith("benchmark-")) {
+          // Peer session woken by the creator's message.
+          if (!history.includes('"name":"team_status"')) {
+            for (const event of emit("team_status", {})) yield event;
+            return;
+          }
+          if (!history.includes('"name":"team_send_event"')) {
+            for (const event of emit("team_send_event", { team_id: teamId, kind: "message", content: "PEER_OK" })) yield event;
+            return;
+          }
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "PEER_DONE" } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (!history.includes('"name":"team_create"')) {
+          for (const event of emit("team_create", { name: "Benchmark team", goal: "Collect one peer message." })) yield event;
+          return;
+        }
+        if (!history.includes('"name":"team_add"')) {
+          for (const event of emit("team_add", { team_id: teamId, role_id: "reviewer" })) yield event;
+          return;
+        }
+        if (!history.includes('"name":"team_send_event"')) {
+          for (const event of emit("team_send_event", { team_id: teamId, kind: "message", content: "Please review." })) yield event;
+          return;
+        }
+        if (drivenTurn === 1) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "TEAM_STARTED" } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        const statusCalls = (history.match(/"name":"team_status"/g) ?? []).length;
+        if (statusCalls < drivenTurn) {
+          for (const event of emit("team_status", { team_id: teamId })) yield event;
+          return;
+        }
+        if (text.includes("PEER_OK")) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "TEAM_DONE" } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "TEAM_WAITING" } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "judge" || config.mode === "judge-prose") {
+        const text = config.mode === "judge-prose"
+          ? "I think this response passes the rubric."
+          : "```json\n" + JSON.stringify({ verdict: "pass", score: 0.8, reason: "Fixture judge reason.", evidence: ["fixture evidence"] }) + "\n```";
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
       if (config.mode?.startsWith("child-") && options.sessionId?.startsWith("child-")) {
         await writeFile(join(process.cwd(), "child-started.json"), JSON.stringify({ started: true }));
       }
@@ -114,6 +344,17 @@ export async function apply(ctx, config) {
       if (config.mode !== "missing-usage") yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
       yield { type: "finish", reason: { kind: config.mode === "max-tokens" ? "max-tokens" : "stop" } };
     }
+  }
+  if (config.mode === "loop-failed") restoreFailedLoop();
+  if (config.mode === "blocked-ledger") blockGraphLedger();
+  if (config.mode === "teardown-failure") {
+    // Fault injection for the teardown-confirmation branch: the trial runs
+    // normally, but disposing the primary agent handle rejects.
+    const create = ctx.agents.create.bind(ctx.agents);
+    ctx.agents.create = async (...args) => {
+      const handle = await create(...args);
+      return { ...handle, dispose: async () => { throw new Error("fixture teardown failure"); } };
+    };
   }
   ctx.llm.registerAdapter(["example-provider"], new ScriptedAdapter());
 }

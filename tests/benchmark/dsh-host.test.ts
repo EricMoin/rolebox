@@ -19,7 +19,17 @@ afterEach(async () => { await Promise.all(temporaryRoots.splice(0).map(root => r
 const available = doctorDshRuntime().available;
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
-async function execute(mode: string, options: { model?: string; config?: Record<string, unknown>; allowedEnv?: string[]; sourceDigest?: string; timeoutMs?: number } = {}): Promise<BenchmarkWorkerResult> {
+async function execute(mode: string, options: {
+  model?: string;
+  config?: Record<string, unknown>;
+  allowedEnv?: string[];
+  sourceDigest?: string;
+  timeoutMs?: number;
+  turns?: string[];
+  stopWhen?: { contains?: string; regex?: string };
+  roleLines?: string[];
+  assets?: Record<string, string>;
+} = {}): Promise<BenchmarkWorkerResult> {
   const root = await mkdtemp(join(tmpdir(), "rolebox-benchmark-dsh-"));
   temporaryRoots.push(root);
   const workspace = join(root, "workspace");
@@ -33,16 +43,34 @@ async function execute(mode: string, options: { model?: string; config?: Record<
     "name: Fixture", "description: Isolated benchmark fixture", "prompt: Follow the isolated benchmark role.",
     `model: example-provider/${options.model ?? "scripted"}`, "",
     "skills: [fixture-note]",
+    ...(options.roleLines ?? []),
     ...(mode === "skill" ? [] : ["subagents:", "  - name: Worker", "    description: Isolated fixture worker",
       "    prompt: Complete the assigned graph fixture.", "    model: example-provider/scripted", ""]),
   ].join("\n"));
-  const workerTimeoutMs = options.timeoutMs ?? (mode.includes("timeout") ? 100 : 5_000);
+  for (const [path, content] of Object.entries(options.assets ?? {})) {
+    const target = join(rolesDirectory, "fixture", path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, content);
+    if (path.startsWith("..")) throw new Error("fixture asset escaped its role");
+  }
+  if (mode === "hook-function") await writeFile(join(workspace, "note.txt"), "hook fixture note\n");
+  if (mode === "team" || mode === "team-member-error") {
+    await mkdir(join(rolesDirectory, "reviewer"), { recursive: true });
+    await writeFile(join(rolesDirectory, "reviewer", "role.yaml"), [
+      "name: Reviewer", "description: Team peer fixture",
+      "prompt: Publish one short peer message with PEER_OK.",
+      "model: example-provider/scripted", "",
+    ].join("\n"));
+  }
+  const workerTimeoutMs = options.timeoutMs ?? (mode.includes("timeout") ? 100 : 15_000);
   const request: BenchmarkWorkerRequest = {
-    protocolVersion: 1, workspace, rolesDirectory, roleId: "fixture", provider: "example-provider", model: "scripted",
+    protocolVersion: 2, workspace, rolesDirectory, roleId: "fixture", provider: "example-provider", model: "scripted",
     host: { plugins: [{ module: join(fixtures, "scripted-dsh-provider.mjs"), sourceDigest: options.sourceDigest, config: {
       runtimeAnchor: resolveDshRuntime().anchor, mode, ...options.config,
     } }], env: options.allowedEnv ?? [] },
-    prompt: "Complete the task.", timeoutMs: workerTimeoutMs,
+    turns: options.turns ?? ["Complete the task."],
+    ...(options.stopWhen ? { stopWhen: options.stopWhen } : {}),
+    timeoutMs: workerTimeoutMs,
   };
   const requestPath = join(root, "request.json");
   const resultPath = join(root, "result.json");
@@ -146,12 +174,21 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
-  it("waits for a real two-node graph and the parent's completion followup", async () => {
+  it("waits for a real two-node graph and keeps the driven-episode output frozen", async () => {
     const result = await execute("graph");
     expect(result.status, result.diagnostic).toBe("completed");
-    expect(result.output).toBe("fixture complete");
+    // The graph completion followup arrives on a post-episode wake turn: it is
+    // observed, but the driven episode's output stays frozen.
+    expect(result.output).toBe("Awaiting graph completion");
+    expect(result.turns).toHaveLength(1);
     expect(result.usage.inputTokens).toBeGreaterThanOrEqual(50);
     expect(result.terminationConfirmed).toBe(true);
+    expect(result.observations?.graphs).toHaveLength(1);
+    expect(result.observations?.graphs[0]).toMatchObject({ phase: "complete", attempts: 2 });
+    expect([...result.observations!.graphs[0]!.nodes].sort((left, right) => left.id.localeCompare(right.id))).toEqual([
+      { id: "consume", status: "settled", outcome: "done" },
+      { id: "produce", status: "settled", outcome: "done" },
+    ]);
   }, 45_000);
 
   it("loads a role's named skill through the real native skill tool", async () => {
@@ -161,13 +198,46 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.usage.inputTokens).toBe(20);
   }, 45_000);
 
-  it("does not report success when a real native loop ends in an error", async () => {
+  it("completes a two-round native loop through the acting-role routing fix", async () => {
     const result = await execute("loop");
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.terminationConfirmed).toBe(true);
+    expect(result.usage.inputTokens).toBeGreaterThanOrEqual(40);
+    expect(result.usage.outputTokens).toBeGreaterThanOrEqual(20);
+    expect(result.observations?.loops).toHaveLength(1);
+    expect(result.observations?.loops[0]).toMatchObject({ phase: "complete", failed: false, total: 2, rounds: 2 });
+    expect(result.observations?.loops[0]!.agent).toBe("fixture");
+  }, 45_000);
+
+  it("classifies a stopped graph as a task failure after the run reaches a terminal stop", async () => {
+    const result = await execute("graph-stopped", { timeoutMs: 20_000 });
+    expect(result.status, result.diagnostic).toBe("task_failure");
+    expect(result.diagnostic).toContain("graph run stopped");
+    expect(result.output).toBe("GRAPH_STOPPED");
+    expect(result.turns).toHaveLength(1);
+    expect(result.terminationConfirmed).toBe(true);
+    expect(result.observations?.graphs[0]).toMatchObject({ phase: "stopped" });
+    expect(result.observations?.graphs[0]!.nodes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "produce", status: "settled", outcome: "failed" }),
+      expect.objectContaining({ id: "stranded", status: "pending" }),
+    ]));
+  }, 30_000);
+
+  it("classifies a restored unsuccessful loop as an infrastructure error", async () => {
+    const result = await execute("loop-failed");
     expect(result.status, result.diagnostic).toBe("infra_error");
     expect(result.diagnostic).toContain("native dsh loop");
-    expect(result.diagnostic).toContain("error");
+    expect(result.diagnostic).toContain("interrupted");
     expect(result.terminationConfirmed).toBe(true);
-  }, 45_000);
+    expect(result.observations?.loops[0]).toMatchObject({ phase: "interrupted", failed: true });
+  }, 20_000);
+
+  it("classifies a blocked graph ledger as an infrastructure error", async () => {
+    const result = await execute("blocked-ledger");
+    expect(result.status, result.diagnostic).toBe("infra_error");
+    expect(result.diagnostic).toContain("graph ledger");
+    expect(result.terminationConfirmed).toBe(true);
+  }, 20_000);
 
   it("rejects a conflicting role model before making a model request", async () => {
     const result = await execute("success", { model: "different-model" });
@@ -183,10 +253,14 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
-  it("records the model's output limit as a task failure", async () => {
+  it("records the model's output limit as a task failure without scoring partial text", async () => {
     const result = await execute("max-tokens");
     expect(result.status, result.diagnostic).toBe("task_failure");
-    expect(result.output).toBe("fixture complete");
+    expect(result.output).toBe("");
+    expect(result.turns).toEqual([]);
+    // No completed driven turn exists, so the episode is not_started rather
+    // than turn_failed.
+    expect(result.stopReason).toBe("not_started");
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
@@ -202,10 +276,131 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
+  it("drives an ordered multi-turn episode and stops when the stop condition matches", async () => {
+    const result = await execute("multi-turn", {
+      turns: ["first", "second", "third"],
+      stopWhen: { contains: "answer 2" },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.stopReason).toBe("stop_when");
+    expect(result.turns.map(turn => turn.output)).toEqual(["answer 1", "answer 2"]);
+    expect(result.output).toBe("answer 2");
+    expect(result.usage.inputTokens).toBeGreaterThanOrEqual(20);
+    expect(result.observations?.turns.completed).toBe(2);
+    expect(result.terminationConfirmed).toBe(true);
+  }, 45_000);
+
+  it("completes every turn when no stop condition matches", async () => {
+    const result = await execute("multi-turn", { turns: ["first", "second", "third"] });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.stopReason).toBe("turns_complete");
+    expect(result.turns.map(turn => [turn.index, turn.output])).toEqual([
+      [0, "answer 1"], [1, "answer 2"], [2, "answer 3"],
+    ]);
+    expect(result.output).toBe("answer 3");
+    expect(result.observations?.turns.completed).toBe(3);
+  }, 45_000);
+
+  it("observes a custom hook injection and a function gate/transition", async () => {
+    const result = await execute("hook-function", {
+      roleLines: [
+        "functions: [checkpoint, finish]",
+        "auto_activate: [checkpoint]",
+        "hooks:",
+        "  custom:",
+        "    - name: record-tool",
+        "      events: [tool.execute.after]",
+        "      module: hooks/record.mjs",
+      ],
+      assets: {
+        "functions/checkpoint.md": [
+          "---",
+          "name: checkpoint",
+          "description: Benchmark checkpoint function",
+          "gate: tool_observed(read)",
+          "observe:",
+          "  - on: tool_after",
+          "    tool: read",
+          "    set_evidence: read-done",
+          "transitions:",
+          "  - when: gate",
+          "    activate: [finish]",
+          "---",
+          "",
+          "Keep a checkpoint.",
+        ].join("\n"),
+        "functions/finish.md": [
+          "---",
+          "name: finish",
+          "description: Benchmark finish function",
+          "---",
+          "",
+          "Finish the task.",
+        ].join("\n"),
+        "hooks/record.mjs": [
+          "export function onToolAfter(ctx){ ctx.inject('[benchmark-hook] recorded a tool call') }",
+          "export function onDispose(){}",
+        ].join("\n"),
+      },
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    // The final text is only produced when the hook correction reached a later
+    // prompt AND the read tool result reached the function kernel.
+    expect(result.output).toBe("HOOK_DONE");
+    expect(result.observations?.hooks["record-tool"]).toMatchObject({ roleId: "fixture", invocations: 1, failures: 0 });
+    expect(result.observations?.functions.active).toEqual(["checkpoint", "finish"]);
+    expect(result.observations?.functions.states.checkpoint).toMatchObject({
+      phase: "active", evidence: ["read-done"], tools: ["read"],
+    });
+    expect(result.observations?.functions.states.finish).toMatchObject({ phase: "active" });
+    expect(result.terminationConfirmed).toBe(true);
+  }, 45_000);
+
+  it("runs a durable team across a multi-turn episode and settles after peer delivery", async () => {
+    const result = await execute("team", {
+      turns: [
+        "Create a team, add the reviewer role, and send it a short message. Reply TEAM_STARTED.",
+        "Poll team_status until the reviewer has published PEER_OK, then reply TEAM_DONE.",
+        "If PEER_OK is now visible, reply TEAM_DONE.",
+      ],
+      stopWhen: { contains: "TEAM_DONE" },
+      timeoutMs: 40_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("TEAM_DONE");
+    expect(result.stopReason).toBe("stop_when");
+    expect(result.turns.map(turn => turn.output)).toEqual(["TEAM_STARTED", "TEAM_DONE"]);
+    expect(result.observations?.team).toMatchObject({
+      reported: true, teams: 1, members: 2, peerSessions: 1, peerMessages: 1, errors: 0,
+    });
+    expect(result.observations?.team.turns).toBeGreaterThanOrEqual(2);
+    expect(result.observations?.team.errors).toBe(0);
+    expect(result.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies a paused team with an errored member as a task failure", async () => {
+    const result = await execute("team-member-error", {
+      turns: ["Create a team, add the reviewer role, and send it a short message. Reply TEAM_STARTED."],
+      timeoutMs: 40_000,
+    });
+    expect(result.status, result.diagnostic).toBe("task_failure");
+    expect(result.diagnostic).toContain("team member failed");
+    expect(result.observations?.team).toMatchObject({ reported: true, teams: 1, members: 2, errors: 1 });
+    expect(result.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies a completed trial with an unconfirmed teardown as an infrastructure error", async () => {
+    const result = await execute("teardown-failure");
+    expect(result.status, result.diagnostic).toBe("infra_error");
+    expect(result.diagnostic).toContain("teardown did not confirm");
+    expect(result.terminationConfirmed).toBe(false);
+    expect(result.output).toBe("fixture complete");
+  }, 20_000);
+
   it("rejects environment references outside the explicit allowlist", async () => {
     const result = await execute("success", { config: { response: { $env: "BENCHMARK_FIXTURE_SECRET" } } });
     expect(result.status).toBe("invalid");
-    expect(result.diagnostic).toContain("host.env");
+    expect(result.diagnostic).toContain("explicitly allowed env");
   }, 45_000);
 
   it("rejects a changed plugin entry before activating a role or calling a model", async () => {

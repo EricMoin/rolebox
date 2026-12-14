@@ -1,11 +1,12 @@
 import { defineCommand } from "citty";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { getDataDir } from "../paths.ts";
 import { loadBenchmarkSuite } from "../../benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../benchmark/scaffold.ts";
-import { snapshotBenchmarkRole } from "../../benchmark/snapshot.ts";
+import { readBenchmarkRoleConfig, snapshotBenchmarkRoles } from "../../benchmark/snapshot.ts";
 import { doctorDshRuntime } from "../../benchmark/hosts/dsh.ts";
 import { runBenchmark } from "../../benchmark/runner.ts";
+import { coverageFor, testBenchmarkGraders } from "../../benchmark/grader-tests.ts";
 import { watchBenchmark } from "../../benchmark/watch.ts";
 import { readBenchmarkRun } from "../../benchmark/store.ts";
 import { renderBenchmarkHtml, summarizeBenchmarkRun } from "../../benchmark/report.ts";
@@ -22,16 +23,40 @@ export default defineCommand({
     baseline: baselineCommand,
     init: defineCommand({
       meta: { name: "init", description: "Create a benchmark starter directory" },
-      args: { directory: { ...suiteArg, description: "New benchmark directory" }, template: { type: "enum", options: ["response", "code-fix"], default: "response" } },
+      args: { directory: { ...suiteArg, description: "New benchmark directory" }, template: { type: "enum", options: ["response", "code-fix", "full-chain"], default: "response" } },
       async run({ args }) { console.log(`Created benchmark: ${await scaffoldBenchmark(args.directory!, args.template)}`); },
     }),
     validate: defineCommand({
-      meta: { name: "validate", description: "Check suite, cases and self-contained role assets without executing plugins" },
+      meta: { name: "validate", description: "Check suite, cases, roles, judge and grader self-tests without executing plugins" },
       args: { suite: suiteArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
-        const snapshot = await snapshotBenchmarkRole(loaded.roleDirectory);
-        console.log(JSON.stringify({ valid: true, suite: loaded.suite.id, cases: loaded.cases.length, trials: loaded.cases.length * loaded.suite.run.repetitions, roleDigest: snapshot.digest }, null, 2));
+        const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+        let graders: { tests: number; digest: string; coverage: { complete: boolean } } | null = null;
+        if (loaded.graders) {
+          const coverage = coverageFor(loaded);
+          if (!coverage.complete) {
+            const missing = [
+              ...coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`),
+              ...(coverage.missingJudgeInfra ? ["llm_judge infra or timeout sample"] : []),
+            ];
+            throw new Error(`Grader self-tests are incomplete: ${missing.join(", ")}`);
+          }
+          graders = { tests: loaded.graders.tests.length, digest: loaded.graders.digest, coverage: { complete: coverage.complete } };
+        }
+        console.log(JSON.stringify({
+          valid: true,
+          suite: loaded.suite.id,
+          cases: loaded.cases.length,
+          trials: loaded.cases.length * loaded.suite.run.repetitions,
+          primaryRoleId: loaded.primaryRoleId,
+          roles: snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+          roleDigest: snapshot.digest,
+          upgradedFromV1: loaded.upgradedFromV1,
+          judgeConfigured: loaded.judge !== undefined,
+          judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
+          graders,
+        }, null, 2));
       },
     }),
     doctor: defineCommand({
@@ -39,9 +64,27 @@ export default defineCommand({
       args: { suite: suiteArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
-        await snapshotBenchmarkRole(loaded.roleDirectory);
+        await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
         const result = doctorDshRuntime(loaded.suite.host.moduleRoot, loaded.cases.some(item => !!item.workspace));
-        console.log(JSON.stringify({ ...result, pluginsConfigured: loaded.suite.host.plugins.length > 0, liveExecutionVerified: false }, null, 2));
+        const teammates: Array<{ id: string; model: string | null }> = [];
+        for (const [index, roleDirectory] of loaded.roleDirectories.slice(1).entries()) {
+          let model: string | null = null;
+          try {
+            const config = await readBenchmarkRoleConfig(roleDirectory);
+            model = typeof config.model === "string" ? config.model : null;
+          } catch { model = null; }
+          teammates.push({ id: basename(roleDirectory) || `teammate-${index + 1}`, model });
+        }
+        console.log(JSON.stringify({
+          ...result,
+          pluginsConfigured: loaded.suite.host.plugins.length > 0,
+          judgeConfigured: loaded.judge !== undefined,
+          judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
+          primaryRoleId: loaded.primaryRoleId,
+          teammates,
+          gradersTests: loaded.graders?.tests.length ?? 0,
+          liveExecutionVerified: false,
+        }, null, 2));
         if (!result.available || loaded.suite.host.plugins.length === 0) process.exitCode = 2;
       },
     }),
@@ -97,6 +140,42 @@ export default defineCommand({
           process.off("SIGINT", cancel);
           process.off("SIGTERM", cancel);
         }
+      },
+    }),
+    "test-graders": defineCommand({
+      meta: { name: "test-graders", description: "Run offline grader self-tests; no model calls" },
+      args: {
+        suite: suiteArg,
+        format: { type: "enum", options: ["json", "text"], default: "json" },
+      },
+      async run({ args }) {
+        let loaded;
+        try {
+          loaded = await loadBenchmarkSuite(args.suite!);
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : String(error));
+          process.exitCode = 2;
+          return;
+        }
+        if (!loaded.graders) {
+          console.error("Configure graders in suite.yaml with a graders JSONL file before running self-tests.");
+          process.exitCode = 2;
+          return;
+        }
+        const report = await testBenchmarkGraders(loaded);
+        if (args.format === "text") {
+          for (const test of report.tests) {
+            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}, observed ${test.observed.verdict}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
+          }
+          if (report.coverage.missing.length) {
+            console.log(`Missing coverage: ${report.coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`).join(", ")}`);
+          }
+          if (report.coverage.missingJudgeInfra) console.log("Missing coverage: llm_judge infra or timeout sample");
+          console.log(`Coverage: ${report.coverage.complete ? "complete" : "incomplete"}; ${report.tests.filter((test) => test.matched).length}/${report.tests.length} tests matched`);
+        } else {
+          console.log(JSON.stringify({ suite: report.suite, tests: report.tests, coverage: report.coverage }, null, 2));
+        }
+        process.exitCode = !report.coverage.complete ? 2 : report.tests.some((test) => !test.matched) ? 1 : 0;
       },
     }),
     compare: defineCommand({

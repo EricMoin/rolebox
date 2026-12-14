@@ -1,45 +1,147 @@
 import { z } from "zod";
-import type { BenchmarkGrade, BenchmarkRunRecord, BenchmarkTrial, BenchmarkUsage, BenchmarkWorkerResult } from "./types.ts";
+import { compositeRoleDigest } from "./digest.ts";
+import { benchmarkObservationsSchema } from "./observations.ts";
+import type { JsonValue } from "./json-schema.ts";
+import type {
+  BenchmarkAssertionEvidence,
+  BenchmarkGrade,
+  BenchmarkObservations,
+  BenchmarkRunRecord,
+  BenchmarkTrial,
+  BenchmarkUsage,
+  BenchmarkWorkerResult,
+} from "./types.ts";
 import { safeBenchmarkRelativePath } from "./workspace.ts";
 
 const recordName = z.string().min(1).max(128);
 const quantity = z.number().finite().nonnegative();
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const usageSchema = z.object({
   inputTokens: quantity.int().nullable(), outputTokens: quantity.int().nullable(), costUsd: quantity.nullable(),
   source: z.enum(["host", "unavailable"]),
 }).strict();
 const safePath = z.string().max(4096).refine(safeBenchmarkRelativePath);
-const digest = z.string().regex(/^[0-9a-f]{64}$/);
-const assertionResultSchema = z.object({
-  kind: z.enum(["equals", "contains", "file_exists", "file_equals", "file_contains", "command"]), passed: z.boolean(), path: safePath.optional(),
-  command: z.object({ status: z.enum(["completed", "timeout", "error", "cancelled"]), exitCode: z.number().int().min(0).max(255).nullable(),
-    stdout: z.string().max(16_384), stderr: z.string().max(16_384), durationMs: quantity,
-    terminationConfirmed: z.boolean(), truncated: z.boolean() }).strict().optional(),
+
+const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => z.union([
+  z.string(), z.number().finite(), z.boolean(), z.null(),
+  z.array(jsonValueSchema), z.record(z.string(), jsonValueSchema),
+]));
+
+const boundedJson = (limit: number) => jsonValueSchema.refine(
+  (value) => {
+    try { return JSON.stringify(value).length <= limit; }
+    catch { return false; }
+  },
+  `JSON evidence exceeds ${limit} bytes`,
+);
+
+const judgeEvidenceSchema = z.object({
+  verdict: z.enum(["pass", "fail"]),
+  score: z.number().min(0).max(1),
+  reason: z.string().min(1).max(4_000),
+  evidence: z.array(z.string().max(500)).max(8),
+  usage: usageSchema.optional(),
+  outputDigest: digest,
+  inputTruncated: z.boolean(),
 }).strict();
+
+const assertionResultSchema = z.object({
+  kind: z.enum([
+    "equals", "contains", "regex", "json_schema", "observed", "llm_judge",
+    "file_exists", "file_equals", "file_contains", "command",
+  ]),
+  passed: z.boolean(),
+  skipped: z.boolean().optional(),
+  path: safePath.optional(),
+  detail: z.string().max(4_096).optional(),
+  command: z.object({
+    status: z.enum(["completed", "timeout", "error", "cancelled"]),
+    exitCode: z.number().int().min(0).max(255).nullable(),
+    stdout: z.string().max(16_384),
+    stderr: z.string().max(16_384),
+    durationMs: quantity,
+    terminationConfirmed: z.boolean(),
+    truncated: z.boolean(),
+  }).strict().optional(),
+  observed: z.object({
+    selector: z.string().min(1).max(200),
+    actual: boundedJson(4_096),
+    truncated: z.boolean(),
+  }).strict().optional(),
+  judge: judgeEvidenceSchema.optional(),
+}).strict();
+
 const workspaceSchema = z.object({
   fixtureDigest: digest, resultDigest: digest, artifactDirectory: safePath,
-  changes: z.array(z.object({ path: safePath, kind: z.enum(["added", "modified", "deleted"]),
-    beforeDigest: digest.nullable(), afterDigest: digest.nullable(), beforeText: z.string().max(16_384).nullable(), afterText: z.string().max(16_384).nullable(),
-    beforeExecutable: z.boolean().nullable(), afterExecutable: z.boolean().nullable(), contentOmitted: z.boolean() }).strict()).max(2_000),
+  changes: z.array(z.object({
+    path: safePath, kind: z.enum(["added", "modified", "deleted"]),
+    beforeDigest: digest.nullable(), afterDigest: digest.nullable(),
+    beforeText: z.string().max(16_384).nullable(), afterText: z.string().max(16_384).nullable(),
+    beforeExecutable: z.boolean().nullable(), afterExecutable: z.boolean().nullable(), contentOmitted: z.boolean(),
+  }).strict()).max(2_000),
 }).strict();
+
+const turnSchema = z.object({
+  index: z.number().int().min(0).max(19),
+  output: z.string().max(1_048_576),
+  chars: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+}).strict();
+
+const resultSchema = z.object({
+  protocolVersion: z.literal(2),
+  status: z.enum(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]),
+  output: z.string().max(4_194_304),
+  turns: z.array(turnSchema).max(20),
+  stopReason: z.enum(["turns_complete", "stop_when", "turn_failed", "not_started"]),
+  activation: z.object({
+    roleId: recordName,
+    provider: z.string().min(1).max(4_096),
+    model: z.string().min(1).max(4_096),
+    promptDigest: digest,
+  }).strict().optional(),
+  runtime: z.object({ dshVersion: recordName, roleboxVersion: recordName }).strict().optional(),
+  usage: usageSchema,
+  observations: benchmarkObservationsSchema.optional(),
+  durationMs: quantity,
+  terminationConfirmed: z.boolean(),
+  diagnostic: z.string().max(65_536).optional(),
+}).strict();
+
+const gradeSchema = z.object({
+  verdict: z.enum(["pass", "fail", "unscored"]),
+  assertions: z.array(assertionResultSchema).max(64),
+  error: z.string().min(1).max(4_096).optional(),
+  terminationConfirmed: z.boolean().optional(),
+}).strict();
+
 const runSchema = z.object({
-  schemaVersion: z.literal(1), id: recordName, suiteId: recordName,
-  suiteDigest: z.string().regex(/^[0-9a-f]{64}$/), roleDigest: z.string().regex(/^[0-9a-f]{64}$/),
-  startedAt: z.string().datetime(), completedAt: z.string().datetime().optional(),
-  status: z.enum(["running", "completed", "incomplete"]), isolation: z.literal("trusted-process"),
+  schemaVersion: z.literal(2),
+  id: recordName,
+  suiteId: recordName,
+  suiteDigest: digest,
+  primaryRoleId: recordName,
+  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(17),
+  roleDigest: digest,
+  startedAt: z.string().datetime(),
+  completedAt: z.string().datetime().optional(),
+  status: z.enum(["running", "completed", "incomplete"]),
+  isolation: z.literal("trusted-process"),
   plannedTrials: z.number().int().min(1).max(20_000),
-  caseIds: z.array(recordName).min(1).max(1_000), repetitions: z.number().int().min(1).max(20),
+  caseIds: z.array(recordName).min(1).max(1_000),
+  repetitions: z.number().int().min(1).max(20),
+  judge: z.object({
+    provider: z.string().min(1).max(4_096),
+    model: z.string().min(1).max(4_096),
+    timeoutMs: z.number().int().min(1_000).max(600_000),
+  }).strict().optional(),
+  gradersDigest: digest.optional(),
   trials: z.array(z.object({
-    id: recordName, caseId: recordName, repetition: z.number().int().nonnegative(),
-    result: z.object({
-      protocolVersion: z.literal(1), status: z.enum(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]),
-      output: z.string().max(4_194_304),
-      activation: z.object({ roleId: recordName, provider: z.string().min(1).max(4_096), model: z.string().min(1).max(4_096), promptDigest: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
-      runtime: z.object({ dshVersion: recordName, roleboxVersion: recordName }).strict().optional(),
-      usage: usageSchema, durationMs: quantity, terminationConfirmed: z.boolean(), diagnostic: z.string().max(65_536).optional(),
-    }).strict(),
-    grade: z.object({ verdict: z.enum(["pass", "fail", "unscored"]), assertions: z.array(assertionResultSchema).max(64),
-      error: z.string().min(1).max(4096).optional(), terminationConfirmed: z.boolean().optional() }).strict(),
+    id: recordName,
+    caseId: recordName,
+    repetition: z.number().int().nonnegative(),
+    result: resultSchema,
+    grade: gradeSchema,
     workspace: workspaceSchema.optional(),
   }).strict()).max(20_000),
 }).strict();
@@ -52,48 +154,132 @@ function validateRunPlan(run: ParsedBenchmarkRun): void {
   if (caseIds.size !== run.caseIds.length || run.plannedTrials !== run.caseIds.length * run.repetitions) {
     throw new Error("Benchmark result has an inconsistent trial plan");
   }
+  const roleIds = run.roles.map((role) => role.id);
+  if (new Set(roleIds).size !== roleIds.length) throw new Error("Benchmark result has duplicate role ids");
+  if (roleIds.some((id, index) => index > 0 && roleIds[index - 1]! > id)) {
+    throw new Error("Benchmark result roles must be sorted by id");
+  }
+  if (compositeRoleDigest(run.roles) !== run.roleDigest) {
+    throw new Error("Benchmark result role digest does not match its roles");
+  }
+  if (!roleIds.includes(run.primaryRoleId)) {
+    throw new Error("Benchmark result primary role is not part of its roles");
+  }
 }
 
-function validateAssertionEvidence(trial: ParsedBenchmarkTrial): void {
+function validateObservationCrossChecks(observations: BenchmarkObservations, run: ParsedBenchmarkRun): void {
+  if (!observations.team.reported
+    && [observations.team.teams, observations.team.members, observations.team.peerSessions,
+      observations.team.events, observations.team.peerMessages, observations.team.turns,
+      observations.team.deliveries, observations.team.errors].some((value) => value !== 0)) {
+    throw new Error("Benchmark team observations are inconsistent with their reported flag");
+  }
+  for (const name of observations.functions.active) {
+    if (!Object.hasOwn(observations.functions.states, name)) {
+      throw new Error("Benchmark function observations list an active function without state");
+    }
+  }
+  const roleIds = new Set(run.roles.map((role) => role.id));
+  for (const hook of Object.values(observations.hooks)) {
+    if (!roleIds.has(hook.roleId)) throw new Error("Benchmark hook observations reference an unknown role");
+  }
+}
+
+function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
   const { grade } = trial;
-  if (grade.assertions.some(assertion => assertion.kind.startsWith("file_") || assertion.kind === "command") && !trial.workspace) {
+  const kindOf = (assertion: ParsedBenchmarkTrial["grade"]["assertions"][number]) => assertion.kind;
+  const fileKinds = new Set(["file_exists", "file_equals", "file_contains"]);
+  if (grade.assertions.some((assertion) => (fileKinds.has(kindOf(assertion)) || assertion.kind === "command") && !trial.workspace)) {
     throw new Error("Benchmark workspace assertions require captured workspace evidence");
   }
   for (const assertion of grade.assertions) {
-    if (assertion.kind.startsWith("file_") !== (assertion.path !== undefined)
-      || (assertion.kind === "command") !== (assertion.command !== undefined)) throw new Error("Benchmark assertion evidence does not match its kind");
+    const kind = kindOf(assertion);
+    const isFile = fileKinds.has(kind);
+    if (isFile && assertion.path === undefined) throw new Error("Benchmark file assertion evidence is missing its path");
+    if (!isFile && assertion.path !== undefined) throw new Error("Benchmark assertion evidence has an unexpected path");
+    if ((kind === "command") !== (assertion.command !== undefined)) throw new Error("Benchmark assertion evidence does not match its command kind");
+    if ((kind === "observed") !== (assertion.observed !== undefined)) throw new Error("Benchmark assertion evidence does not match its observed kind");
+    if ((kind === "llm_judge") !== (assertion.judge !== undefined) && assertion.judge !== undefined) {
+      throw new Error("Benchmark judge evidence must belong to an llm_judge assertion");
+    }
+    if (assertion.skipped !== undefined) {
+      if (kind !== "llm_judge" || grade.verdict === "pass" || assertion.passed || !assertion.skipped) {
+        throw new Error("Benchmark skipped evidence is only allowed on non-passing judge assertions");
+      }
+    }
+    if (assertion.judge !== undefined && !run.judge) {
+      throw new Error("Benchmark judge evidence requires a judge configuration");
+    }
+    if (assertion.observed !== undefined && !trial.result.observations) {
+      throw new Error("Benchmark observed evidence requires observations");
+    }
     const command = assertion.command;
     if (command && ((command.status !== "completed" && assertion.passed)
       || (command.status === "completed" && command.exitCode === null)
       || (["error", "cancelled"].includes(command.status) && !grade.error)
-      || (!command.terminationConfirmed && grade.terminationConfirmed !== false))) throw new Error("Benchmark command grading evidence is inconsistent");
+      || (!command.terminationConfirmed && grade.terminationConfirmed !== false))) {
+      throw new Error("Benchmark command grading evidence is inconsistent");
+    }
+  }
+  if (grade.verdict === "pass" && grade.assertions.some((assertion) => !assertion.passed || assertion.skipped)) {
+    throw new Error("Benchmark pass verdict requires every assertion to pass");
   }
 }
 
 function validateWorkspaceEvidence(trial: ParsedBenchmarkTrial): void {
   const workspace = trial.workspace;
   if (!workspace) return;
-  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) throw new Error("Benchmark workspace evidence requires confirmed task completion");
+  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) {
+    throw new Error("Benchmark workspace evidence requires confirmed task completion");
+  }
   if (workspace.artifactDirectory !== `artifacts/${trial.id}/workspace`
-    || new Set(workspace.changes.map(change => change.path)).size !== workspace.changes.length) throw new Error("Benchmark workspace evidence has invalid identity");
+    || new Set(workspace.changes.map(change => change.path)).size !== workspace.changes.length) {
+    throw new Error("Benchmark workspace evidence has invalid identity");
+  }
   for (const change of workspace.changes) {
     if ((change.kind === "added") !== (change.beforeDigest === null)
       || (change.kind === "deleted") !== (change.afterDigest === null)
       || (change.beforeDigest === null) !== (change.beforeExecutable === null)
       || (change.afterDigest === null) !== (change.afterExecutable === null)
       || (change.beforeDigest === null && (change.beforeText !== null || change.beforeExecutable !== null))
-      || (change.afterDigest === null && (change.afterText !== null || change.afterExecutable !== null))) throw new Error("Benchmark workspace change evidence is inconsistent");
+      || (change.afterDigest === null && (change.afterText !== null || change.afterExecutable !== null))) {
+      throw new Error("Benchmark workspace change evidence is inconsistent");
+    }
   }
 }
 
-function validateResultClaims(trial: ParsedBenchmarkTrial): void {
-  if (trial.result.status === "completed" && !trial.result.activation) {
-    throw new Error("Benchmark result claims completion without activation evidence");
+function validateTurns(trial: ParsedBenchmarkTrial): void {
+  let total = 0;
+  for (const [index, turn] of trial.result.turns.entries()) {
+    if (turn.index !== index || turn.chars !== turn.output.length) {
+      throw new Error("Benchmark turn evidence is inconsistent");
+    }
+    total += turn.output.length;
+    if (total > 7 * 1_048_576) throw new Error("Benchmark turn evidence exceeds its budget");
   }
-  const usage = trial.result.usage;
-  if (usage.source === "unavailable" && [usage.inputTokens, usage.outputTokens, usage.costUsd].some((quantity) => quantity !== null)) {
+  const last = trial.result.turns.at(-1);
+  if ((last?.output ?? "") !== trial.result.output) throw new Error("Benchmark output does not match the final driven turn");
+}
+
+function validateResultClaims(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+  const result = trial.result;
+  if (result.status === "completed") {
+    if (!result.activation) throw new Error("Benchmark result claims completion without activation evidence");
+    if (result.activation.roleId !== run.primaryRoleId) throw new Error("Benchmark activation does not name the primary role");
+    if (result.turns.length === 0) throw new Error("Benchmark completion requires at least one driven turn");
+    if (!["turns_complete", "stop_when"].includes(result.stopReason)) {
+      throw new Error("Benchmark completion has an inconsistent stop reason");
+    }
+  } else if (result.turns.length > 0 && result.stopReason !== "turn_failed") {
+    throw new Error("Benchmark incomplete episodes that started a turn must record a turn failure");
+  } else if (result.turns.length === 0 && result.stopReason !== "not_started") {
+    throw new Error("Benchmark episodes without a driven turn must record not_started");
+  }
+  const usage = result.usage;
+  if (usage.source === "unavailable" && [usage.inputTokens, usage.outputTokens, usage.costUsd].some((value) => value !== null)) {
     throw new Error("Benchmark result has inconsistent usage provenance");
   }
+  if (result.observations) validateObservationCrossChecks(result.observations, run);
 }
 
 function validateGradeConsistency(trial: ParsedBenchmarkTrial): void {
@@ -101,7 +287,7 @@ function validateGradeConsistency(trial: ParsedBenchmarkTrial): void {
   if (grade.error !== undefined || grade.terminationConfirmed === false) {
     if (!grade.error || grade.verdict !== "unscored") throw new Error("Benchmark grading errors must remain unscored");
   } else if (result.status === "completed" && result.terminationConfirmed) {
-    if (!grade.assertions.length || grade.verdict !== (grade.assertions.every((assertion) => assertion.passed) ? "pass" : "fail")) {
+    if (!grade.assertions.length || grade.verdict !== (grade.assertions.every((assertion) => assertion.passed && !assertion.skipped) ? "pass" : "fail")) {
       throw new Error("Benchmark result has an inconsistent assertion grade");
     }
   } else if (grade.assertions.length || grade.verdict !== (["task_timeout", "task_failure"].includes(result.status) ? "fail" : "unscored")) {
@@ -120,27 +306,33 @@ function validateTrials(run: ParsedBenchmarkRun): void {
     }
     trialIds.add(trial.id);
     trialKeys.add(key);
-    validateAssertionEvidence(trial);
+    validateAssertionEvidence(trial, run);
     validateWorkspaceEvidence(trial);
-    validateResultClaims(trial);
+    validateTurns(trial);
+    validateResultClaims(trial, run);
     validateGradeConsistency(trial);
   }
 }
 
 function validateRunCompletion(run: ParsedBenchmarkRun): void {
-  if (run.status === "completed" && (run.trials.length !== run.plannedTrials || run.trials.some((trial) => trial.grade.verdict === "unscored" || trial.grade.terminationConfirmed === false || !trial.result.terminationConfirmed) || !run.completedAt)) {
+  if (run.status === "completed" && (run.trials.length !== run.plannedTrials
+    || run.trials.some((trial) => trial.grade.verdict === "unscored" || trial.grade.terminationConfirmed === false || !trial.result.terminationConfirmed)
+    || !run.completedAt)) {
     throw new Error("Benchmark result claims completion without complete scored observations");
   }
 }
 
 export function parseBenchmarkRunRecord(value: unknown): BenchmarkRunRecord {
+  if (value && typeof value === "object" && (value as Record<string, unknown>).schemaVersion === 1) {
+    throw new Error("Run records from schema v1 are not readable; re-run under v2 and recreate baselines");
+  }
   const parsed = runSchema.safeParse(value);
   if (!parsed.success) throw new Error("Invalid or unsupported benchmark result schema");
   const run = parsed.data;
   validateRunPlan(run);
   validateTrials(run);
   validateRunCompletion(run);
-  return run;
+  return run as BenchmarkRunRecord;
 }
 
 export interface BenchmarkCaseSummary {
@@ -174,18 +366,35 @@ export interface BenchmarkRunSummary {
   statuses: Record<BenchmarkWorkerResult["status"], number>;
   cases: BenchmarkCaseSummary[];
   usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  judgeUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
 }
 
-function usageSummary(run: BenchmarkRunRecord, key: "inputTokens" | "outputTokens" | "costUsd"): BenchmarkUsageSummary {
-  const known = run.trials.map((trial) => trial.result.usage)
-    .filter((usage): usage is BenchmarkUsage & Record<typeof key, number> =>
-      usage.source === "host" && typeof usage[key] === "number" && Number.isFinite(usage[key]) && usage[key]! >= 0);
+type UsageKey = "inputTokens" | "outputTokens" | "costUsd";
+
+function usableUsage(usage: BenchmarkUsage | undefined, key: UsageKey): usage is BenchmarkUsage & Record<UsageKey, number> {
+  return !!usage && usage.source === "host" && typeof usage[key] === "number" && Number.isFinite(usage[key]) && usage[key]! >= 0;
+}
+
+function usageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
+  const known = run.trials.map((trial) => trial.result.usage).filter((usage) => usableUsage(usage, key));
   const unknownTrials = Math.max(run.plannedTrials, run.trials.length) - known.length;
   return {
     observed: known.length ? known.reduce((sum, usage) => sum + usage[key], 0) : null,
     knownTrials: known.length,
     unknownTrials,
     complete: run.status === "completed" && unknownTrials === 0,
+  };
+}
+
+function judgeUsageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
+  const evidence = run.trials.flatMap((trial) => trial.grade.assertions.flatMap((assertion) => assertion.judge ? [assertion.judge] : []));
+  const known = evidence.map((entry) => entry.usage).filter((usage) => usableUsage(usage, key));
+  const unknownTrials = evidence.length - known.length;
+  return {
+    observed: known.length ? known.reduce((sum, usage) => sum + usage[key], 0) : null,
+    knownTrials: known.length,
+    unknownTrials,
+    complete: run.status === "completed" && evidence.length > 0 && unknownTrials === 0,
   };
 }
 
@@ -197,7 +406,9 @@ function verdict(trial: BenchmarkTrial): "pass" | "fail" | "unscored" {
 }
 
 export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSummary {
-  const statuses: BenchmarkRunSummary["statuses"] = { completed: 0, task_failure: 0, task_timeout: 0, infra_error: 0, invalid: 0, cancelled: 0 };
+  const statuses: BenchmarkRunSummary["statuses"] = {
+    completed: 0, task_failure: 0, task_timeout: 0, infra_error: 0, invalid: 0, cancelled: 0,
+  };
   const byCase = new Map<string, BenchmarkCaseSummary>(run.caseIds.map((caseId) => [caseId, {
     caseId, plannedTrials: run.repetitions, trials: 0, passed: 0, failed: 0, unscored: 0, successRate: null,
   }]));
@@ -215,7 +426,8 @@ export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSumm
   const cases = [...byCase.values()];
   for (const item of cases) item.successRate = item.passed + item.failed ? item.passed / (item.passed + item.failed) : null;
   const scoredCases = cases.filter((item) => item.successRate !== null);
-  const observedCaseSuccessRate = scoredCases.length ? scoredCases.reduce((sum, item) => sum + item.successRate!, 0) / scoredCases.length : null;
+  const observedCaseSuccessRate = scoredCases.length
+    ? scoredCases.reduce((sum, item) => sum + item.successRate!, 0) / scoredCases.length : null;
   const passedTrials = cases.reduce((sum, item) => sum + item.passed, 0);
   const failedTrials = cases.reduce((sum, item) => sum + item.failed, 0);
   const validTrials = passedTrials + failedTrials;
@@ -241,6 +453,11 @@ export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSumm
       outputTokens: usageSummary(run, "outputTokens"),
       costUsd: usageSummary(run, "costUsd"),
     },
+    judgeUsage: {
+      inputTokens: judgeUsageSummary(run, "inputTokens"),
+      outputTokens: judgeUsageSummary(run, "outputTokens"),
+      costUsd: judgeUsageSummary(run, "costUsd"),
+    },
   };
 }
 
@@ -253,42 +470,94 @@ function percent(value: number | null): string {
 }
 
 function renderUsage(summary: BenchmarkUsageSummary): string {
-  if (summary.observed === null) return `Unknown (${summary.unknownTrials} trials without observations)`;
+  if (summary.observed === null) return `Unknown (${summary.unknownTrials} entries without observations)`;
   return `${summary.observed.toLocaleString("en-US", { maximumFractionDigits: 6 })}${summary.complete ? "" : " observed (partial)"}; ${summary.knownTrials} known, ${summary.unknownTrials} unknown`;
 }
 
+function renderJudge(evidence: NonNullable<BenchmarkAssertionEvidence["judge"]>): string {
+  return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}</p>
+<p>${escapeHtml(evidence.reason)}</p>
+<ul>${evidence.evidence.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+${evidence.usage ? `<p>Judge usage: ${evidence.usage.source === "host" ? `${evidence.usage.inputTokens ?? "?"} input / ${evidence.usage.outputTokens ?? "?"} output tokens` : "unavailable"}</p>` : ""}`;
+}
+
+function renderObserved(evidence: NonNullable<BenchmarkAssertionEvidence["observed"]>): string {
+  return `<p>Observed <code>${escapeHtml(evidence.selector)}</code>${evidence.truncated ? " (truncated)" : ""}</p><pre>${escapeHtml(JSON.stringify(evidence.actual, null, 2) ?? "null")}</pre>`;
+}
+
 function renderGrade(grade: BenchmarkGrade): string {
-  return `${grade.error ? `<p>Grading error (unscored): ${escapeHtml(grade.error)}</p>` : ""}${grade.assertions.map(assertion => {
+  return `${grade.error ? `<p>Grading error (unscored): ${escapeHtml(grade.error)}</p>` : ""}${grade.assertions.map((assertion) => {
     const command = assertion.command;
-    return `<div><p>${escapeHtml(assertion.kind)}${assertion.path ? ` · ${escapeHtml(assertion.path)}` : ""}: ${assertion.passed ? "pass" : "fail"}</p>${command ?
-      `<p>Command: ${escapeHtml(command.status)}; exit code: ${command.exitCode ?? "unavailable"}; ${command.durationMs} ms; cleanup confirmed: ${command.terminationConfirmed ? "yes" : "no"}${command.truncated ? "; output truncated" : ""}</p><pre>${escapeHtml(command.stdout)}</pre><pre>${escapeHtml(command.stderr)}</pre>` : ""}</div>`;
+    return `<div><p>${escapeHtml(assertion.kind)}${assertion.path ? ` · ${escapeHtml(assertion.path)}` : ""}: ${assertion.skipped ? "skipped" : assertion.passed ? "pass" : "fail"}${assertion.detail ? ` — ${escapeHtml(assertion.detail)}` : ""}</p>${command
+      ? `<p>Command: ${escapeHtml(command.status)}; exit code: ${command.exitCode ?? "unavailable"}; ${command.durationMs} ms; cleanup confirmed: ${command.terminationConfirmed ? "yes" : "no"}${command.truncated ? "; output truncated" : ""}</p><pre>${escapeHtml(command.stdout)}</pre><pre>${escapeHtml(command.stderr)}</pre>`
+      : ""}${assertion.observed ? renderObserved(assertion.observed) : ""}${assertion.judge ? renderJudge(assertion.judge) : ""}</div>`;
   }).join("")}`;
 }
 
 function renderWorkspace(trial: BenchmarkTrial): string {
   const workspace = trial.workspace;
   if (!workspace) return "";
-  return `<h3>Workspace changes</h3><p>Artifacts: <code>${escapeHtml(workspace.artifactDirectory)}</code></p><p>Fixture ${escapeHtml(workspace.fixtureDigest)}; result ${escapeHtml(workspace.resultDigest)}</p>${workspace.changes.length ? workspace.changes.map(change =>
-    `<details><summary>${escapeHtml(change.path)} · ${escapeHtml(change.kind)}</summary><p>Executable: ${change.beforeExecutable ?? "absent"} → ${change.afterExecutable ?? "absent"}</p>${change.contentOmitted ? "<p>Binary or oversized content omitted from this preview; inspect the saved files.</p>" : ""}<h4>Before</h4><pre>${escapeHtml(change.beforeText ?? "(no text preview)")}</pre><h4>After</h4><pre>${escapeHtml(change.afterText ?? "(no text preview)")}</pre></details>`).join("") : "<p>No file changes.</p>"}`;
+  return `<h3>Workspace changes</h3><p>Artifacts: <code>${escapeHtml(workspace.artifactDirectory)}</code></p><p>Fixture ${escapeHtml(workspace.fixtureDigest)}; result ${escapeHtml(workspace.resultDigest)}</p>${workspace.changes.length
+    ? workspace.changes.map(change => `<details><summary>${escapeHtml(change.path)} · ${escapeHtml(change.kind)}</summary><p>Executable: ${change.beforeExecutable ?? "absent"} → ${change.afterExecutable ?? "absent"}</p>${change.contentOmitted ? "<p>Binary or oversized content omitted from this preview; inspect the saved files.</p>" : ""}<h4>Before</h4><pre>${escapeHtml(change.beforeText ?? "(no text preview)")}</pre><h4>After</h4><pre>${escapeHtml(change.afterText ?? "(no text preview)")}</pre></details>`).join("")
+    : "<p>No file changes.</p>"}`;
+}
+
+function renderToolNames(byName: Record<string, number>): string {
+  const entries = Object.entries(byName).sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  const top = entries.slice(0, 10);
+  return top.length ? top.map(([name, count]) => `${escapeHtml(name)} (${count})`).join(", ") + (entries.length > top.length ? `, +${entries.length - top.length} more` : "") : "none";
+}
+
+function renderObservations(observations: BenchmarkObservations | undefined): string {
+  if (!observations) return "";
+  const graphRows = observations.graphs.map((graph) => `<li><code>${escapeHtml(graph.id)}</code>: ${escapeHtml(graph.phase)}; attempts ${graph.attempts}; loops ${graph.loops}; nodes ${graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.status)}${node.outcome ? `(${escapeHtml(node.outcome)})` : ""}`).join(", ") || "none"}</li>`).join("");
+  const loopRows = observations.loops.map((loop) => `<li><code>${escapeHtml(loop.agent)}</code>: ${escapeHtml(loop.phase)}; rounds ${loop.rounds}/${loop.total}; failed ${loop.failed ? "yes" : "no"}</li>`).join("");
+  const functionRows = Object.entries(observations.functions.states).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([name, state]) => `<li><code>${escapeHtml(name)}</code>: ${escapeHtml(state.phase)}; turn ${state.turn}; evidence ${state.evidence.map(escapeHtml).join(", ") || "none"}; tools ${state.tools.map(escapeHtml).join(", ") || "none"}</li>`).join("");
+  const hookRows = Object.entries(observations.hooks).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    .map(([name, hook]) => `<li><code>${escapeHtml(name)}</code> (${escapeHtml(hook.roleId)}): ${hook.invocations} calls, ${hook.failures} failures; events ${hook.events.map(escapeHtml).join(", ")}</li>`).join("");
+  const team = observations.team;
+  return `<h3>Observations</h3>
+<dl><dt>Turns</dt><dd>${observations.turns.count} started; ${observations.turns.completed} completed</dd>
+<dt>Tools</dt><dd>${observations.tools.total} calls; ${observations.tools.errors} errors; ${renderToolNames(observations.tools.byName)}</dd>
+<dt>Team</dt><dd>${team.reported ? `reported; ${team.teams} teams; ${team.members} members; ${team.peerSessions} peer sessions; ${team.events} events; ${team.peerMessages} peer messages; ${team.turns} turns; ${team.deliveries} deliveries; ${team.errors} errors` : "not reported"}</dd>
+<dt>Memory</dt><dd>${observations.memory.available ? `${observations.memory.total} entries` : "unavailable"}</dd>
+<dt>Subagents</dt><dd>${observations.subagents.sessions} sessions; ${observations.subagents.graphNodes} graph nodes; ${observations.subagents.teamMembers} team members</dd>
+<dt>Skills / references</dt><dd>${observations.skills.loaded.map(escapeHtml).join(", ") || "none"} / ${observations.references.loaded.map(escapeHtml).join(", ") || "none"}</dd></dl>
+${graphRows ? `<h4>Graphs</h4><ul>${graphRows}</ul>` : ""}
+${loopRows ? `<h4>Loops</h4><ul>${loopRows}</ul>` : ""}
+${functionRows ? `<h4>Functions</h4><p>Active: ${observations.functions.active.map(escapeHtml).join(", ") || "none"}; ${observations.functions.sessions} sessions with active functions</p><ul>${functionRows}</ul>` : ""}
+${hookRows ? `<h4>Hooks</h4><ul>${hookRows}</ul>` : ""}`;
+}
+
+function renderTurns(trial: BenchmarkTrial): string {
+  if (!trial.result.turns.length) return "";
+  return `<h3>Driven turns</h3>${trial.result.turns.map((turn) => `<details><summary>Turn ${turn.index + 1}${turn.truncated ? " (truncated)" : ""}</summary><pre>${escapeHtml(turn.output)}</pre></details>`).join("")}`;
 }
 
 export function renderBenchmarkHtml(run: BenchmarkRunRecord): string {
   const summary = summarizeBenchmarkRun(run);
   const caseRows = summary.cases.map((item) => `<tr><td>${escapeHtml(item.caseId)}</td><td>${item.trials}</td><td>${item.passed}</td><td>${item.failed}</td><td>${item.unscored}</td><td>${percent(item.successRate)}</td></tr>`).join("\n");
+  const roleList = run.roles.map((role) => `<li><code>${escapeHtml(role.id)}</code>${role.id === run.primaryRoleId ? " (primary)" : ""}: ${escapeHtml(role.digest)}</li>`).join("");
   const trials = run.trials.map((trial) => `<details><summary>${escapeHtml(trial.caseId)} · repetition ${trial.repetition + 1} · ${escapeHtml(trial.result.status)} · ${verdict(trial)}</summary>
-<p>Termination confirmed: ${trial.result.terminationConfirmed ? "yes" : "no"}; duration: ${trial.result.durationMs} ms</p>
+<p>Termination confirmed: ${trial.result.terminationConfirmed ? "yes" : "no"}; duration: ${trial.result.durationMs} ms; stop reason: ${escapeHtml(trial.result.stopReason)}</p>
 ${trial.result.runtime ? `<p>Runtime: dsh ${escapeHtml(trial.result.runtime.dshVersion)}; rolebox ${escapeHtml(trial.result.runtime.roleboxVersion)}</p>` : "<p>Runtime versions: unknown</p>"}
-${trial.result.diagnostic ? `<p>${escapeHtml(trial.result.diagnostic)}</p>` : ""}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderWorkspace(trial)}</details>`).join("\n");
+${trial.result.diagnostic ? `<p>${escapeHtml(trial.result.diagnostic)}</p>` : ""}
+${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(run.suiteId)} benchmark</title>
-<style>body{font:16px/1.6 system-ui,sans-serif;max-width:1100px;margin:3rem auto;padding:0 1.5rem;color:#182030;background:#fafbfc}h1,h2{line-height:1.2}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccd2dc}dt{font-weight:600}dd{margin:0 0 .75rem}details{border:1px solid #ccd2dc;border-radius:6px;padding:.75rem;margin:.75rem 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f2f5;padding:1rem}code{overflow-wrap:anywhere}</style></head><body>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:1100px;margin:3rem auto;padding:0 1.5rem;color:#182030;background:#fafbfc}h1,h2{line-height:1.2}h3,h4{margin:.5rem 0}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccd2dc}dt{font-weight:600}dd{margin:0 0 .75rem}details{border:1px solid #ccd2dc;border-radius:6px;padding:.75rem;margin:.75rem 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f2f5;padding:1rem}code{overflow-wrap:anywhere}</style></head><body>
 <h1>${escapeHtml(run.suiteId)}</h1><p>Run <code>${escapeHtml(run.id)}</code> · ${escapeHtml(run.status)} · trusted process isolation</p>
 <p>Started ${escapeHtml(run.startedAt)}${run.completedAt ? `; completed ${escapeHtml(run.completedAt)}` : ""}. Local plugins and tools execute with the current user's operating-system permissions.</p>
-<dl><dt>Task success (equal weight per case)</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " — incomplete observations; not an overall result" : ""}</dd>
+<dl><dt>Primary role</dt><dd>${escapeHtml(run.primaryRoleId)}</dd><dt>Roles</dt><dd><ul>${roleList}</ul></dd>
+<dt>Task success (equal weight per case)</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " — incomplete observations; not an overall result" : ""}</dd>
 <dt>Coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials} scored (${percent(summary.coverage)}); ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${status}: ${count}`).join("; ")}</dd>
 <dt>Input tokens</dt><dd>${renderUsage(summary.usage.inputTokens)}</dd><dt>Output tokens</dt><dd>${renderUsage(summary.usage.outputTokens)}</dd><dt>Cost (USD)</dt><dd>${renderUsage(summary.usage.costUsd)}</dd>
-<dt>Suite digest</dt><dd><code>${escapeHtml(run.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(run.roleDigest)}</code></dd></dl>
+<dt>Judge input tokens</dt><dd>${renderUsage(summary.judgeUsage.inputTokens)}</dd><dt>Judge output tokens</dt><dd>${renderUsage(summary.judgeUsage.outputTokens)}</dd><dt>Judge cost (USD)</dt><dd>${renderUsage(summary.judgeUsage.costUsd)}</dd>
+<dt>Suite digest</dt><dd><code>${escapeHtml(run.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(run.roleDigest)}</code></dd>
+${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms</dd>` : ""}
+${run.gradersDigest ? `<dt>Graders digest</dt><dd><code>${escapeHtml(run.gradersDigest)}</code></dd>` : ""}</dl>
 <h2>Cases</h2><table><thead><tr><th>Case</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Observed success</th></tr></thead><tbody>${caseRows}</tbody></table>
 <h2>Trial evidence</h2>${trials}</body></html>`;
 }

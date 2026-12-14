@@ -1,23 +1,40 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { gradeBenchmarkResult, gradeBenchmarkWorkspace } from "./grading.ts";
+import { gradeBenchmarkResult, gradeBenchmarkTrial } from "./grading.ts";
+import type { BenchmarkJudgeTransport } from "./judge.ts";
 import { runBenchmarkWorker } from "./process.ts";
-import { materializeBenchmarkRole, snapshotBenchmarkRole } from "./snapshot.ts";
+import { materializeBenchmarkRoles, snapshotBenchmarkRoles } from "./snapshot.ts";
 import { BenchmarkStore } from "./store.ts";
 import { describeBenchmarkWorkspace, materializeBenchmarkFiles, snapshotBenchmarkFiles } from "./workspace.ts";
-import type { BenchmarkFileSnapshot, BenchmarkGrade, BenchmarkRunRecord, BenchmarkTrial, BenchmarkWorkerRequest, BenchmarkWorkerResult, BenchmarkWorkspaceEvidence, LoadedBenchmarkSuite } from "./types.ts";
+import type {
+  BenchmarkFileSnapshot,
+  BenchmarkGrade,
+  BenchmarkHostPlugin,
+  BenchmarkRunRecord,
+  BenchmarkTrial,
+  BenchmarkWorkerRequest,
+  BenchmarkWorkerResult,
+  BenchmarkWorkspaceEvidence,
+  LoadedBenchmarkSuite,
+} from "./types.ts";
 
 export interface BenchmarkRunOptions {
   outputDirectory: string;
   signal?: AbortSignal;
   onTrial?: (trial: BenchmarkTrial) => void;
   execute?: (request: BenchmarkWorkerRequest, options: { signal?: AbortSignal }) => Promise<BenchmarkWorkerResult>;
+  /** Test seam: canned judge responses. */
+  judgeTransport?: BenchmarkJudgeTransport;
 }
 
 function interrupted(status: "cancelled" | "infra_error", diagnostic: string): BenchmarkWorkerResult {
-  return { protocolVersion: 1, status, output: "", usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" }, durationMs: 0, terminationConfirmed: true, diagnostic };
+  return {
+    protocolVersion: 2, status, output: "", turns: [], stopReason: "not_started",
+    usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
+    durationMs: 0, terminationConfirmed: true, diagnostic,
+  };
 }
 
 async function canonicalOutput(path: string): Promise<string> {
@@ -38,7 +55,10 @@ export async function assertBenchmarkOutputDirectory(roleDirectory: string, outp
 }
 
 export async function assertBenchmarkInputsOutputDirectory(loaded: LoadedBenchmarkSuite, output: string): Promise<string> {
-  const directory = await assertBenchmarkOutputDirectory(loaded.roleDirectory, output);
+  let directory = await assertBenchmarkOutputDirectory(loaded.roleDirectory, output);
+  for (const roleDirectory of loaded.roleDirectories) {
+    directory = await assertBenchmarkOutputDirectory(roleDirectory, directory);
+  }
   for (const item of loaded.cases) {
     if (!item.workspace) continue;
     for (const source of [item.workspace.fixture, item.workspace.checks]) {
@@ -58,15 +78,38 @@ function redactGrade(grade: BenchmarkGrade, values: readonly string[]): Benchmar
   const serialized = JSON.stringify(grade);
   const leaked = values.filter(value => serialized.includes(value) || serialized.includes(JSON.stringify(value).slice(1, -1)));
   if (!leaked.length) return grade;
-  return { verdict: "unscored", assertions: [], terminationConfirmed: grade.terminationConfirmed !== false,
-    error: "Grading evidence contained an explicitly allowed environment value; its output was discarded." };
+  return {
+    verdict: "unscored", assertions: [], terminationConfirmed: grade.terminationConfirmed !== false,
+    error: "Grading evidence contained an explicitly allowed environment value; its output was discarded.",
+  };
 }
 
-export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: BenchmarkRunOptions): Promise<{ record: BenchmarkRunRecord; directory: string }> {
+function pluginPlan(plugin: BenchmarkHostPlugin): { module: string; sourceDigest?: string; config: unknown } {
+  if (plugin.sourceDigest) return { module: `local:${plugin.sourceDigest}`, sourceDigest: plugin.sourceDigest, config: plugin.config };
+  return { module: plugin.module, config: plugin.config };
+}
+
+function workspaceSummary(evidence: BenchmarkWorkspaceEvidence): string | undefined {
+  if (!evidence.changes.length) return undefined;
+  return evidence.changes.map((change) => {
+    const body = change.afterText ?? change.beforeText;
+    return `${change.kind.toUpperCase()} ${change.path}${body ? `\n${body}` : ""}`;
+  }).join("\n\n");
+}
+
+export async function runBenchmark(
+  loaded: LoadedBenchmarkSuite,
+  options: BenchmarkRunOptions,
+): Promise<{ record: BenchmarkRunRecord; directory: string }> {
   const outputDirectory = await assertBenchmarkInputsOutputDirectory(loaded, options.outputDirectory);
-  const snapshot = await snapshotBenchmarkRole(loaded.roleDirectory);
+  const snapshot = await snapshotBenchmarkRoles(
+    loaded.roleDirectory,
+    loaded.roleDirectories.slice(1),
+  );
   const { suite, cases, workspaces } = structuredClone(loaded);
-  const secretValues = [...new Set(suite.host.env.map(name => process.env[name]).filter((value): value is string => !!value))];
+  const secretValues = [...new Set([...suite.host.env, ...(loaded.judge?.env ?? [])]
+    .map(name => process.env[name])
+    .filter((value): value is string => !!value))];
   for (const item of cases) {
     if (!item.workspace) continue;
     const input = workspaces?.[item.id];
@@ -76,9 +119,16 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
     }
   }
   const record: BenchmarkRunRecord = {
-    schemaVersion: 1, id: randomUUID(), suiteId: suite.id, suiteDigest: loaded.digest,
-    roleDigest: snapshot.digest, startedAt: new Date().toISOString(), status: "running", isolation: "trusted-process",
-    plannedTrials: cases.length * suite.run.repetitions, caseIds: cases.map(item => item.id), repetitions: suite.run.repetitions, trials: [],
+    schemaVersion: 2, id: randomUUID(), suiteId: suite.id, suiteDigest: loaded.digest,
+    primaryRoleId: loaded.primaryRoleId,
+    roles: snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+    roleDigest: snapshot.digest,
+    startedAt: new Date().toISOString(), status: "running", isolation: "trusted-process",
+    plannedTrials: cases.length * suite.run.repetitions,
+    caseIds: cases.map(item => item.id), repetitions: suite.run.repetitions,
+    ...(loaded.judge ? { judge: { provider: loaded.judge.provider, model: loaded.judge.model, timeoutMs: loaded.judge.timeoutMs } } : {}),
+    ...(loaded.graders ? { gradersDigest: loaded.graders.digest } : {}),
+    trials: [],
   };
   const directory = join(outputDirectory, record.id);
   const store = new BenchmarkStore(directory);
@@ -91,7 +141,7 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
   let cursor = 0;
   try {
     store.create(record);
-    await materializeBenchmarkRole(snapshot, join(directory, "snapshot"));
+    await materializeBenchmarkRoles(snapshot, join(directory, "snapshot", "roles"));
     const workspaceDirectories: Record<string, { fixtureDirectory: string; checksDirectory?: string }> = Object.create(null);
     for (const [caseIndex, item] of cases.entries()) {
       const input = item.workspace ? workspaces?.[item.id] : undefined;
@@ -108,19 +158,42 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
       if (input.checks && checksDirectory) await materializeBenchmarkFiles(input.checks, join(directory, checksDirectory));
     }
     const plan = {
-      schemaVersion: 1, suiteId: suite.id, suiteDigest: loaded.digest, roleDigest: snapshot.digest,
-      target: { host: suite.target.host, roleId: snapshot.roleId, provider: suite.target.provider, model: suite.target.model },
-      host: { moduleRootConfigured: !!suite.host.moduleRoot, env: suite.host.env,
-        plugins: suite.host.plugins.map(plugin => ({
-          module: plugin.module.startsWith("/") ? `local:${createHash("sha256").update(plugin.module).digest("hex")}` : plugin.module,
-          ...(plugin.sourceDigest ? { sourceDigest: plugin.sourceDigest } : {}),
-          config: plugin.config,
-        })) },
-      cases, run: suite.run, isolation: record.isolation,
-      ...(workspaces ? { workspaces: Object.fromEntries(Object.entries(workspaces).map(([caseId, input]) => [caseId,
-        { ...workspaceDirectories[caseId], fixtureDigest: input.fixture.digest, ...(input.checks ? { checksDigest: input.checks.digest } : {}) }])) } : {}),
+      schemaVersion: 2,
+      suiteId: suite.id,
+      suiteDigest: loaded.digest,
+      primaryRoleId: loaded.primaryRoleId,
+      roles: record.roles,
+      roleDigest: snapshot.digest,
+      target: { host: suite.target.host, provider: suite.target.provider, model: suite.target.model },
+      host: {
+        moduleRootConfigured: !!suite.host.moduleRoot,
+        env: suite.host.env,
+        plugins: suite.host.plugins.map(pluginPlan),
+      },
+      judge: loaded.judge
+        ? {
+          provider: loaded.judge.provider,
+          model: loaded.judge.model,
+          plugins: loaded.judge.plugins.map(pluginPlan),
+          env: loaded.judge.env,
+          timeoutMs: loaded.judge.timeoutMs,
+        }
+        : null,
+      gradersDigest: loaded.graders?.digest ?? null,
+      cases,
+      run: suite.run,
+      isolation: record.isolation,
+      ...(workspaces ? {
+        workspaces: Object.fromEntries(Object.entries(workspaces).map(([caseId, input]) => [caseId,
+          {
+            ...workspaceDirectories[caseId],
+            fixtureDigest: input.fixture.digest,
+            ...(input.checks ? { checksDigest: input.checks.digest } : {}),
+          }]))
+      } : {}),
     };
     await writeFile(join(directory, "plan.json"), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
+
     async function consume(): Promise<void> {
       for (;;) {
         const index = cursor++;
@@ -139,10 +212,21 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
             const input = job.item.workspace ? workspaces?.[job.item.id] : undefined;
             if (input) await materializeBenchmarkFiles(input.fixture, workspace);
             else await mkdir(workspace, { mode: 0o700 });
-            await materializeBenchmarkRole(snapshot, rolesDirectory);
+            await materializeBenchmarkRoles(snapshot, rolesDirectory);
             terminationConfirmed = false;
-            result = await execute({ protocolVersion: 1, workspace, rolesDirectory, roleId: snapshot.roleId, provider: suite.target.provider, model: suite.target.model, host: suite.host, prompt: job.item.prompt, timeoutMs: suite.run.timeoutMs,
-              ...(input ? { workspaceTask: true } : {}) }, { signal: controller.signal });
+            result = await execute({
+              protocolVersion: 2,
+              workspace,
+              rolesDirectory,
+              roleId: snapshot.primary,
+              provider: suite.target.provider,
+              model: suite.target.model,
+              host: suite.host,
+              turns: [job.item.prompt, ...(job.item.turns ?? [])],
+              ...(job.item.stopWhen ? { stopWhen: job.item.stopWhen } : {}),
+              timeoutMs: suite.run.timeoutMs,
+              ...(input ? { workspaceTask: true } : {}),
+            }, { signal: controller.signal });
             terminationConfirmed = result.terminationConfirmed;
             if (!result.terminationConfirmed) {
               controller.abort();
@@ -165,13 +249,32 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
               }
               if (finalWorkspace && !grade) {
                 try {
-                  grade = redactGrade(await gradeBenchmarkWorkspace(job.item, result, { workspace: finalWorkspace, checks: input.checks, signal: controller.signal }), secretValues);
+                  grade = redactGrade(await gradeBenchmarkTrial(job.item, result, {
+                    workspace: finalWorkspace,
+                    ...(input.checks ? { checks: input.checks } : {}),
+                    signal: controller.signal,
+                    ...(loaded.judge ? { judge: loaded.judge } : {}),
+                    ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
+                    ...(evidence ? { workspaceSummary: workspaceSummary(evidence) } : {}),
+                    ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
+                  }), secretValues);
                   if (grade.terminationConfirmed === false) { terminationConfirmed = false; controller.abort(); }
                 } catch {
                   controller.abort();
                   terminationConfirmed = false;
-                  grade = { verdict: "unscored", assertions: [], error: "Workspace grading failed; cleanup could not be verified.", terminationConfirmed: false };
+                  grade = { verdict: "unscored", assertions: [], error: "Grading failed; cleanup could not be verified.", terminationConfirmed: false };
                 }
+              }
+            } else if (result.status === "completed" && terminationConfirmed) {
+              try {
+                grade = redactGrade(await gradeBenchmarkTrial(job.item, result, {
+                  signal: controller.signal,
+                  ...(loaded.judge ? { judge: loaded.judge } : {}),
+                  ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
+                  ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
+                }), secretValues);
+              } catch {
+                grade = { verdict: "unscored", assertions: [], error: "Grading failed.", terminationConfirmed: true };
               }
             }
           } catch {
@@ -181,7 +284,14 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
             if (terminationConfirmed) await rm(root, { recursive: true, force: true });
           }
         }
-        const trial: BenchmarkTrial = { id: String(index).padStart(6, "0"), caseId: job.item.id, repetition: job.repetition, result, grade: grade ?? gradeBenchmarkResult(job.item, result), ...(evidence ? { workspace: evidence } : {}) };
+        const trial: BenchmarkTrial = {
+          id: String(index).padStart(6, "0"),
+          caseId: job.item.id,
+          repetition: job.repetition,
+          result,
+          grade: grade ?? gradeBenchmarkResult(job.item, result),
+          ...(evidence ? { workspace: evidence } : {}),
+        };
         store.recordTrial(record.id, trial);
         record.trials.push(trial);
         options.onTrial?.(trial);
@@ -191,7 +301,9 @@ export async function runBenchmark(loaded: LoadedBenchmarkSuite, options: Benchm
     const failure = outcomes.find(outcome => outcome.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
     record.trials.sort((a, b) => a.id.localeCompare(b.id));
-    record.status = record.trials.length === record.plannedTrials && record.trials.every(trial => trial.grade.verdict !== "unscored" && trial.grade.terminationConfirmed !== false && trial.result.terminationConfirmed) ? "completed" : "incomplete";
+    record.status = record.trials.length === record.plannedTrials
+      && record.trials.every(trial => trial.grade.verdict !== "unscored" && trial.grade.terminationConfirmed !== false && trial.result.terminationConfirmed)
+      ? "completed" : "incomplete";
     record.completedAt = new Date().toISOString();
     store.finish(record);
     return { record, directory };

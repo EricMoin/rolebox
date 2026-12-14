@@ -1,10 +1,26 @@
 import { createHash } from "node:crypto";
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
-import type { BenchmarkCase, BenchmarkFileSnapshot, BenchmarkSuite, BenchmarkWorkspaceInput, LoadedBenchmarkSuite } from "./types.ts";
+import { canonicalJson, sha256Hex } from "./digest.ts";
+import { assertJsonSchemaDocument } from "./json-schema.ts";
+import { parseObservedSelector } from "./observed.ts";
+import { benchmarkObservationsSchema } from "./observations.ts";
+import { readBenchmarkRoleConfig } from "./snapshot.ts";
+import type {
+  BenchmarkAssertion,
+  BenchmarkCase,
+  BenchmarkFileSnapshot,
+  BenchmarkGraderTest,
+  BenchmarkHostPlugin,
+  BenchmarkJudgeConfig,
+  BenchmarkSuite,
+  BenchmarkWorkspaceInput,
+  LoadedBenchmarkGraders,
+  LoadedBenchmarkSuite,
+} from "./types.ts";
 import { safeBenchmarkRelativePath, snapshotBenchmarkFiles } from "./workspace.ts";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/);
@@ -13,23 +29,36 @@ const validUnicode = (value: string): boolean => !/[\p{Cs}]/u.test(value);
 const relativePath = z.string().refine(value => safeBenchmarkRelativePath(value) && value.split("/")[0]!.toLowerCase() !== ".rolebox");
 const workspacePath = z.string().refine(value => safeBenchmarkRelativePath(value.startsWith("./") ? value.slice(2) : value));
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128);
+const turnNumber = z.number().int().min(1).max(20).optional();
+
+const pluginSchema = z.object({
+  module: nonempty,
+  config: z.record(z.string(), z.unknown()).default({}),
+}).strict();
+
 const suiteSchema = z.object({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(2),
   id: identifier,
   target: z.object({
     host: z.literal("dsh"),
     role: nonempty,
+    teammates: z.array(workspacePath).max(16).default([]),
     provider: nonempty,
     model: nonempty,
   }).strict(),
   host: z.object({
     moduleRoot: nonempty.optional(),
-    plugins: z.array(z.object({
-      module: nonempty,
-      config: z.record(z.string(), z.unknown()).default({}),
-    }).strict()).max(64).default([]),
+    plugins: z.array(pluginSchema).max(64).default([]),
     env: z.array(environmentName).max(64).default([]),
   }).strict().default({ plugins: [], env: [] }),
+  judge: z.object({
+    provider: nonempty,
+    model: nonempty,
+    plugins: z.array(pluginSchema).max(32).default([]),
+    env: z.array(environmentName).max(32).default([]),
+    timeoutMs: z.number().int().min(1_000).max(600_000).default(120_000),
+  }).strict().optional(),
+  graders: workspacePath.optional(),
   dataset: nonempty.default("cases.jsonl"),
   run: z.object({
     repetitions: z.number().int().min(1).max(20).default(1),
@@ -38,9 +67,43 @@ const suiteSchema = z.object({
   }).strict().default({ repetitions: 1, concurrency: 1, timeoutMs: 120_000 }),
 }).strict();
 
-const assertionSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("equals"), value: z.string().max(16_384).refine(validUnicode) }).strict(),
-  z.object({ kind: z.literal("contains"), value: z.string().min(1).max(16_384).refine(validUnicode) }).strict(),
+const scalar = z.union([
+  z.string().max(4_096).refine(validUnicode),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+
+const assertionSchema: z.ZodType<BenchmarkAssertion> = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("equals"), value: z.string().max(16_384).refine(validUnicode), turn: turnNumber }).strict(),
+  z.object({ kind: z.literal("contains"), value: z.string().min(1).max(16_384).refine(validUnicode), turn: turnNumber }).strict(),
+  z.object({
+    kind: z.literal("regex"),
+    pattern: z.string().min(1).max(4_096).refine(validUnicode),
+    flags: z.string().max(4).regex(/^[imsu]*$/).optional(),
+    turn: turnNumber,
+  }).strict(),
+  z.object({
+    kind: z.literal("json_schema"),
+    schema: z.record(z.string(), z.unknown()),
+    turn: turnNumber,
+  }).strict(),
+  z.object({
+    kind: z.literal("observed"),
+    selector: z.string().min(1).max(200).refine(validUnicode),
+    equals: scalar.optional(),
+    gte: z.number().finite().optional(),
+    lte: z.number().finite().optional(),
+    contains: z.string().min(1).max(4_096).refine(validUnicode).optional(),
+  }).strict().refine((value) => [value.equals, value.gte, value.lte, value.contains]
+    .filter((entry) => entry !== undefined).length === 1, "observed requires exactly one comparator"),
+  z.object({
+    kind: z.literal("llm_judge"),
+    rubric: z.string().min(1).max(16_384).refine(validUnicode),
+    minScore: z.number().min(0).max(1).default(0.5),
+    includeWorkspace: z.boolean().default(false),
+    turn: turnNumber,
+  }).strict(),
   z.object({ kind: z.literal("file_exists"), path: relativePath }).strict(),
   z.object({ kind: z.literal("file_equals"), path: relativePath, value: z.string().max(16_384).refine(validUnicode) }).strict(),
   z.object({ kind: z.literal("file_contains"), path: relativePath, value: z.string().min(1).max(16_384).refine(validUnicode) }).strict(),
@@ -51,13 +114,60 @@ const assertionSchema = z.discriminatedUnion("kind", [
     timeoutMs: z.number().int().min(100).max(60_000).default(10_000),
     expectedExitCode: z.number().int().min(0).max(255).default(0),
   }).strict(),
-]);
+]) as unknown as z.ZodType<BenchmarkAssertion>;
+
+const promptText = z.string().min(1).max(131_072).refine((value) => value.trim().length > 0 && validUnicode(value));
 
 const caseSchema = z.object({
   id: identifier,
-  prompt: z.string().min(1).max(131_072).refine((value) => value.trim().length > 0 && validUnicode(value)),
+  prompt: promptText,
+  turns: z.array(promptText).max(19).optional(),
+  stopWhen: z.object({
+    contains: z.string().min(1).max(4_096).refine(validUnicode).optional(),
+    regex: z.string().min(1).max(4_096).refine(validUnicode).optional(),
+  }).strict().refine((value) => value.contains !== undefined || value.regex !== undefined, "stopWhen requires contains or regex").optional(),
   assertions: z.array(assertionSchema).min(1).max(64),
   workspace: z.object({ fixture: workspacePath, checks: workspacePath.optional() }).strict().optional(),
+}).strict().refine((value) => (value.prompt + (value.turns ?? []).join("")).length <= 262_144,
+  "case prompts exceed the 256 KiB prompt budget");
+
+const graderExpectSchema = z.object({
+  passed: z.boolean(),
+  verdict: z.enum(["pass", "fail", "unscored"]),
+  errorContains: z.string().min(1).max(1_024).refine(validUnicode).optional(),
+  judge: z.union([
+    z.object({
+      verdict: z.enum(["pass", "fail"]),
+      score: z.number().min(0).max(1),
+      reason: z.string().min(1).max(4_000).refine(validUnicode),
+      evidence: z.array(z.string().max(500).refine(validUnicode)).max(8),
+      usage: z.object({
+        inputTokens: z.number().int().nonnegative().nullable(),
+        outputTokens: z.number().int().nonnegative().nullable(),
+        costUsd: z.number().nonnegative().nullable(),
+        source: z.enum(["host", "unavailable"]),
+      }).strict().optional(),
+    }).strict(),
+    z.object({ kind: z.literal("infra"), diagnostic: z.string().max(1_024).refine(validUnicode).optional() }).strict(),
+    z.object({ kind: z.literal("timeout") }).strict(),
+  ]).optional(),
+}).strict().refine((value) => value.passed === (value.verdict === "pass"),
+  "expect.passed must match expect.verdict")
+  .refine((value) => value.verdict !== "unscored" || value.errorContains !== undefined
+    || (value.judge !== undefined && ("kind" in value.judge)), "unscored expectations require an error or an unscored judge sample");
+
+const graderTestSchema = z.object({
+  id: identifier,
+  assertion: assertionSchema,
+  input: z.object({
+    status: z.enum(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]).optional(),
+    output: z.string().max(4_194_304).refine(validUnicode).optional(),
+    turns: z.array(z.object({ index: z.number().int().min(0).max(19), output: z.string().max(1_048_576) }).strict()).max(20).optional(),
+    stopReason: z.enum(["turns_complete", "stop_when", "turn_failed", "not_started"]).optional(),
+    workspace: z.object({ fixture: workspacePath, checks: workspacePath.optional() }).strict().optional(),
+    observations: benchmarkObservationsSchema.optional(),
+  }).strict(),
+  expect: graderExpectSchema,
 }).strict();
 
 const reservedEnvironment = /^(?:HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|PATH|PWD|OLDPWD|TMPDIR|TMP|TEMP|NODE_.*|BUN_.*|XDG_.*|DSH_.*|ROLEBOX_.*|LD_.*|DYLD_.*)$/i;
@@ -72,6 +182,10 @@ export class BenchmarkSpecError extends Error {
 
 function fail(message: string): never {
   throw new BenchmarkSpecError(message);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 async function readBounded(path: string, limit: number, label: string): Promise<string> {
@@ -135,7 +249,7 @@ function validateConfig(value: unknown, allowed: ReadonlySet<string>, label: str
     if (Object.hasOwn(value, "$env")) {
       const env = (value as Record<string, unknown>).$env;
       if (fields.length !== 1 || typeof env !== "string" || !allowed.has(env)) {
-        fail(`${label} must reference one environment variable declared in host.env`);
+        fail(`${label} must reference one environment variable declared in the plugin group env list`);
       }
       return;
     }
@@ -151,23 +265,111 @@ function validateConfig(value: unknown, allowed: ReadonlySet<string>, label: str
   }
 }
 
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value !== null && typeof value === "object") {
-    return `{${Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-      .map(([key, child]) => `${JSON.stringify(key)}:${canonical(child)}`).join(",")}}`;
-  }
-  return JSON.stringify(value);
-}
-
-function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
-
 function localModule(specifier: string): boolean {
   return isAbsolute(specifier) || specifier.startsWith(".") || specifier.startsWith("file:");
 }
 
+async function resolveSuiteFile(base: string, input: string, label: string): Promise<string> {
+  const normalized = input.startsWith("./") ? input.slice(2) : input;
+  if (normalized.split("/").some((part) => part.toLowerCase() === ".rolebox")) {
+    fail(`${label} must not use the reserved .rolebox namespace`);
+  }
+  const candidate = resolve(base, normalized);
+  const fromBase = relative(base, candidate);
+  if (fromBase === ".." || fromBase.startsWith(`..${sep}`) || isAbsolute(fromBase)) {
+    fail(`${label} must stay inside the suite directory`);
+  }
+  return candidate;
+}
+
+async function resolveSuiteDirectory(base: string, input: string, label: string): Promise<string> {
+  const normalized = input.startsWith("./") ? input.slice(2) : input;
+  if (normalized.split("/").some((part) => part.toLowerCase() === ".rolebox")) {
+    fail(`${label} must not use the reserved .rolebox namespace`);
+  }
+  const candidate = resolve(base, normalized);
+  const fromBase = relative(base, candidate);
+  if (fromBase === ".." || fromBase.startsWith(`..${sep}`) || isAbsolute(fromBase)) {
+    fail(`${label} must stay inside the suite directory`);
+  }
+  let location = base;
+  try {
+    for (const part of normalized.split("/")) {
+      location = join(location, part);
+      const info = await lstat(location);
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        fail(`${label} must be a directory inside the suite without symlinks`);
+      }
+    }
+    const real = await realpath(location);
+    const baseReal = await realpath(base);
+    const inside = relative(baseReal, real);
+    if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+      fail(`${label} must stay inside the suite directory`);
+    }
+    return location;
+  } catch (error) {
+    if (error instanceof BenchmarkSpecError) throw error;
+    fail(`${label} must be an existing directory inside the suite`);
+  }
+}
+
+interface ResolvedPlugins {
+  resolved: BenchmarkHostPlugin[];
+  descriptor: Array<{ module: string; sourceDigest?: string; config: unknown }>;
+}
+
+async function resolvePlugins(
+  plugins: readonly BenchmarkHostPlugin[],
+  allowedEnv: ReadonlySet<string>,
+  label: string,
+  directory: string,
+): Promise<ResolvedPlugins> {
+  const resolved: BenchmarkHostPlugin[] = [];
+  const descriptor: ResolvedPlugins["descriptor"] = [];
+  for (const [index, plugin] of plugins.entries()) {
+    validateConfig(plugin.config, allowedEnv, `${label}[${index}].config`);
+    if (localModule(plugin.module)) {
+      let modulePath: string;
+      try { modulePath = plugin.module.startsWith("file:") ? fileURLToPath(plugin.module) : resolve(directory, plugin.module); }
+      catch { fail("A local plugin has an invalid file URL"); }
+      const content = await readBounded(modulePath, 16_777_216, `${label}[${index}] local plugin`);
+      const sourceDigest = sha256Hex(content);
+      resolved.push({ module: modulePath, config: plugin.config, sourceDigest });
+      descriptor.push({ module: `local:${sourceDigest}`, sourceDigest, config: plugin.config });
+      continue;
+    }
+    if (!/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(plugin.module)) {
+      fail("Host plugins must name packages or local files");
+    }
+    resolved.push({ module: plugin.module, config: plugin.config });
+    descriptor.push({ module: plugin.module, config: plugin.config });
+  }
+  return { resolved, descriptor };
+}
+
+function validateEnvironmentNames(names: readonly string[], label: string): void {
+  if (new Set(names).size !== names.length) fail(`${label} must not contain duplicate names`);
+  if (names.some((name) => reservedEnvironment.test(name))) fail(`${label} must not override execution isolation variables`);
+}
+
+function caseDigestPart(item: BenchmarkCase, workspaces: Record<string, BenchmarkWorkspaceInput>): unknown {
+  const workspace = workspaces[item.id];
+  return {
+    id: item.id,
+    prompt: item.prompt,
+    turns: item.turns ?? [],
+    stopWhen: item.stopWhen ?? null,
+    assertions: item.assertions.map((assertion) => assertion.kind === "regex"
+      ? { ...assertion, flags: assertion.flags ?? "" }
+      : assertion),
+    workspace: workspace
+      ? { fixture: workspace.fixture.digest, ...(workspace.checks ? { checks: workspace.checks.digest } : {}) }
+      : null,
+  };
+}
+
+/** Load, validate and freeze a suite (v1 suites are upgraded in memory). */
 export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkSuite> {
   const inputPath = resolve(path);
   let suitePath: string;
@@ -178,17 +380,82 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   let raw: unknown;
   try { raw = load(source, { schema: JSON_SCHEMA }); }
   catch { fail("Suite configuration is not valid YAML"); }
+  if (!isPlainObject(raw)) fail("Suite configuration must be a mapping");
+  let upgradedFromV1 = false;
+  if (raw.schemaVersion === 1) {
+    upgradedFromV1 = true;
+    const target = isPlainObject(raw.target) ? { ...raw.target, teammates: [] } : raw.target;
+    raw = { ...raw, schemaVersion: 2, target };
+  }
   const suite: BenchmarkSuite = parse(suiteSchema, raw, "Suite configuration");
-  if (new Set(suite.host.env).size !== suite.host.env.length) fail("host.env must not contain duplicate names");
-  if (suite.host.env.some((name) => reservedEnvironment.test(name))) fail("host.env must not override execution isolation variables");
-  const allowed = new Set(suite.host.env);
-  for (const [index, plugin] of suite.host.plugins.entries()) {
-    validateConfig(plugin.config, allowed, `host.plugins[${index}].config`);
+  validateEnvironmentNames(suite.host.env, "host.env");
+
+  // Resolve the primary and teammate roles: existing directories inside the
+  // suite tree, no symlink escapes, unique ids, matching teammate models.
+  const primaryDirectory = await resolveSuiteDirectory(directory, suite.target.role, "target.role");
+  const teammateDirectories: string[] = [];
+  for (const [index, teammate] of suite.target.teammates.entries()) {
+    teammateDirectories.push(await resolveSuiteDirectory(directory, teammate, `target.teammates[${index}]`));
+  }
+  const roleDirectories = [primaryDirectory, ...teammateDirectories];
+  const roleIds = roleDirectories.map((roleDirectory) => roleDirectory.split(sep).pop()!);
+  const primaryRoleId = roleIds[0]!;
+  for (const [index, roleId] of roleIds.entries()) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
+      fail(`Role directory ${index === 0 ? "target.role" : `target.teammates[${index - 1}]`} must have a valid role identifier`);
+    }
+  }
+  if (new Set(roleIds).size !== roleIds.length) fail("Role ids must be unique across the primary and teammates");
+  const expectedRoute = `${suite.target.provider}/${suite.target.model}`;
+  for (const [index, roleDirectory] of roleDirectories.entries()) {
+    await readBounded(join(roleDirectory, "role.yaml"), 1_048_576, index === 0 ? "Target role.yaml" : `Teammate role.yaml (${roleIds[index]})`);
+    if (index === 0) continue;
+    let config: Record<string, unknown>;
+    try { config = await readBenchmarkRoleConfig(roleDirectory); }
+    catch (error) {
+      if (error instanceof BenchmarkSpecError) throw error;
+      fail(`Teammate role (${roleIds[index]}) role.yaml could not be read`);
+    }
+    const model = config.model;
+    if (typeof model !== "string" || (model !== expectedRoute && model !== suite.target.model)) {
+      fail(`Teammate role ${roleIds[index]} must declare model "${expectedRoute}" or "${suite.target.model}"`);
+    }
   }
 
-  const roleDirectory = resolve(directory, suite.target.role);
-  await readBounded(join(roleDirectory, "role.yaml"), 1_048_576, "Target role.yaml");
-  const dataset = await readBounded(resolve(directory, suite.dataset), 16_777_216, "Case dataset");
+  // Resolve the host plugins and the effective judge configuration before the
+  // dataset so `llm_judge` assertions can require a real judge.
+  const hostPlugins = await resolvePlugins(suite.host.plugins, new Set(suite.host.env), "host.plugins", directory);
+  // The worker request carries this normalized list: local modules must be
+  // absolute paths with a source digest so the child can resolve, verify and
+  // re-verify them. Digests above are computed from the authored descriptors.
+  suite.host.plugins = hostPlugins.resolved;
+  let judge: BenchmarkJudgeConfig | undefined;
+  if (suite.judge) {
+    const explicitEnv = suite.judge.env;
+    validateEnvironmentNames(explicitEnv, "judge.env");
+    const judgeEnv = explicitEnv.length > 0 ? explicitEnv : suite.host.env;
+    const judgePlugins = suite.judge.plugins.length > 0
+      ? await resolvePlugins(suite.judge.plugins, new Set(judgeEnv), "judge.plugins", directory)
+      : {
+        resolved: hostPlugins.resolved.map((plugin) => ({ ...plugin, config: { ...plugin.config } })),
+        descriptor: hostPlugins.descriptor,
+      };
+    if (judgePlugins.resolved.length === 0) fail("judge requires provider plugins");
+    if (suite.judge.plugins.length === 0) {
+      for (const [index, plugin] of judgePlugins.resolved.entries()) {
+        validateConfig(plugin.config, new Set(judgeEnv), `judge.plugins[${index}].config`);
+      }
+    }
+    judge = {
+      provider: suite.judge.provider,
+      model: suite.judge.model,
+      plugins: judgePlugins.resolved,
+      env: judgeEnv,
+      timeoutMs: suite.judge.timeoutMs,
+    };
+  }
+
+  const dataset = await readBounded(await resolveSuiteFile(directory, suite.dataset, "dataset"), 16_777_216, "Case dataset");
   const cases: BenchmarkCase[] = [];
   const workspaces: Record<string, BenchmarkWorkspaceInput> = Object.create(null);
   const snapshots = new Map<string, BenchmarkFileSnapshot>();
@@ -206,36 +473,73 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       for (const part of path.split("/")) {
         location = join(location, part);
         const info = await lstat(location);
-        if (info.isSymbolicLink() || !info.isDirectory()) fail("Case workspace sources must be directories inside the suite without symlinks");
+        if (info.isSymbolicLink() || !info.isDirectory()) fail("Workspace sources must be directories inside the suite without symlinks");
       }
       const snapshot = await snapshotBenchmarkFiles(location);
       const handle = await opendir(location);
       for await (const entry of handle) {
-        if (entry.name.toLowerCase() === ".rolebox") fail("Case workspace sources must not contain reserved .rolebox runtime state");
+        if (entry.name.toLowerCase() === ".rolebox") fail("Workspace sources must not contain reserved .rolebox runtime state");
       }
       snapshots.set(path, snapshot);
       return snapshot;
     } catch (error) {
       if (error instanceof BenchmarkSpecError) throw error;
       if (error instanceof Error && error.message.startsWith("Benchmark workspace")) fail(error.message);
-      fail("Case workspace source could not be read");
+      fail("Workspace source could not be read");
     }
+  }
+  function accountWorkspace(item: BenchmarkWorkspaceInput): void {
+    for (const snapshot of [item.fixture, ...(item.checks ? [item.checks] : [])]) {
+      workspaceFiles += snapshot.files.length;
+      for (const file of snapshot.files) workspaceBytes += Buffer.byteLength(file.content, "base64");
+    }
+    if (workspaceBytes > 67_108_864) fail("Workspace sources exceed the 64 MiB suite budget across all references");
+    if (workspaceFiles > 50_000) fail("Workspace sources exceed the 50000-file suite budget across all references");
   }
   const ids = new Set<string>();
   for (const [index, line] of dataset.split(/\r?\n/).entries()) {
     if (!line.trim()) continue;
-    if (line.length > 262_144) fail(`Case line ${index + 1} exceeds the line length limit`);
+    if (line.length > 4_194_304) fail(`Case line ${index + 1} exceeds the line length limit`);
     let value: unknown;
     try { value = JSON.parse(line); }
     catch { fail(`Case line ${index + 1} is not valid JSON`); }
     const item = parse(caseSchema, value, `Case line ${index + 1}`);
     if (ids.has(item.id)) fail(`Case line ${index + 1} has a duplicate ID`);
+    if (item.turns && item.turns.length > 19) fail(`Case line ${index + 1} exceeds the turns limit`);
+    if (item.stopWhen?.regex !== undefined) {
+      try { new RegExp(item.stopWhen.regex); }
+      catch { fail(`Case line ${index + 1} has an invalid stopWhen regex`); }
+    }
+    let judgeAssertions = 0;
     for (const assertion of item.assertions) {
-      if (!["equals", "contains"].includes(assertion.kind) && !item.workspace) {
+      const needsWorkspace = assertion.kind.startsWith("file_") || assertion.kind === "command";
+      if (needsWorkspace && !item.workspace) {
         fail(`Case line ${index + 1} requires a workspace for file and command assertions`);
       }
       if (assertion.kind === "command" && assertion.argv.some(arg => arg.includes("{checks}")) && !item.workspace?.checks) {
         fail(`Case line ${index + 1} requires workspace.checks for the checks placeholder`);
+      }
+      if (assertion.kind === "regex") {
+        try { new RegExp(assertion.pattern, assertion.flags ?? ""); }
+        catch { fail(`Case line ${index + 1} has an invalid regex assertion`); }
+        if (new Set(assertion.flags ?? "").size !== (assertion.flags ?? "").length) {
+          fail(`Case line ${index + 1} has duplicate regex flags`);
+        }
+      }
+      if (assertion.kind === "json_schema") {
+        try { assertJsonSchemaDocument(assertion.schema); }
+        catch (error) {
+          fail(`Case line ${index + 1} has an invalid JSON schema: ${error instanceof Error ? error.message : "unsupported schema"}`);
+        }
+      }
+      if (assertion.kind === "observed") {
+        try { parseObservedSelector(assertion.selector); }
+        catch { fail(`Case line ${index + 1} has an invalid observed selector`); }
+      }
+      if (assertion.kind === "llm_judge") {
+        judgeAssertions++;
+        if (judgeAssertions > 4) fail(`Case line ${index + 1} exceeds the llm_judge assertion limit`);
+        if (!judge) fail(`Case line ${index + 1} requires an effective judge configuration`);
       }
     }
     if (item.workspace) {
@@ -243,12 +547,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
         fixture: await workspaceSnapshot(item.workspace.fixture),
         ...(item.workspace.checks ? { checks: await workspaceSnapshot(item.workspace.checks) } : {}),
       };
-      for (const snapshot of [workspace.fixture, ...(workspace.checks ? [workspace.checks] : [])]) {
-        workspaceFiles += snapshot.files.length;
-        for (const file of snapshot.files) workspaceBytes += Buffer.byteLength(file.content, "base64");
-      }
-      if (workspaceBytes > 67_108_864) fail("Case workspace sources exceed the 64 MiB suite budget across all case references");
-      if (workspaceFiles > 50_000) fail("Case workspace sources exceed the 50000-file suite budget across all case references");
+      accountWorkspace(workspace);
       workspaces[item.id] = workspace;
     }
     ids.add(item.id);
@@ -257,44 +556,111 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   }
   if (!cases.length) fail("Case dataset must contain at least one case");
 
+  let graders: LoadedBenchmarkGraders | undefined;
+  if (suite.graders !== undefined) {
+    const gradersPath = await resolveSuiteFile(directory, suite.graders, "graders");
+    const gradersSource = await readBounded(gradersPath, 8_388_608, "Grader self-tests");
+    const graderWorkspaces: Record<string, BenchmarkWorkspaceInput> = Object.create(null);
+    const tests: BenchmarkGraderTest[] = [];
+    const testIds = new Set<string>();
+    for (const [index, line] of gradersSource.split(/\r?\n/).entries()) {
+      if (!line.trim()) continue;
+      let value: unknown;
+      try { value = JSON.parse(line); }
+      catch { fail(`Grader line ${index + 1} is not valid JSON`); }
+      const test = parse(graderTestSchema, value, `Grader line ${index + 1}`);
+      if (testIds.has(test.id)) fail(`Grader line ${index + 1} has a duplicate ID`);
+      testIds.add(test.id);
+      if (test.assertion.kind === "regex") {
+        try { new RegExp(test.assertion.pattern, test.assertion.flags ?? ""); }
+        catch { fail(`Grader line ${index + 1} has an invalid regex assertion`); }
+      }
+      if (test.assertion.kind === "json_schema") {
+        try { assertJsonSchemaDocument(test.assertion.schema); }
+        catch (error) {
+          fail(`Grader line ${index + 1} has an invalid JSON schema: ${error instanceof Error ? error.message : "unsupported schema"}`);
+        }
+      }
+      if (test.assertion.kind === "observed") {
+        try { parseObservedSelector(test.assertion.selector); }
+        catch { fail(`Grader line ${index + 1} has an invalid observed selector`); }
+      }
+      const needsWorkspace = test.assertion.kind.startsWith("file_") || test.assertion.kind === "command";
+      if (needsWorkspace && !test.input.workspace) {
+        fail(`Grader line ${index + 1} requires input.workspace for file and command assertions`);
+      }
+      if (test.assertion.kind === "command" && test.assertion.argv.some(arg => arg.includes("{checks}")) && !test.input.workspace?.checks) {
+        fail(`Grader line ${index + 1} requires input.workspace.checks for the checks placeholder`);
+      }
+      const judgeSample = test.expect.judge;
+      if (test.assertion.kind === "llm_judge" && judgeSample === undefined) {
+        fail(`Grader line ${index + 1} requires expect.judge for an llm_judge assertion`);
+      }
+      if (test.assertion.kind !== "llm_judge" && judgeSample !== undefined) {
+        fail(`Grader line ${index + 1} must not declare expect.judge for a deterministic assertion`);
+      }
+      if (test.input.workspace) {
+        const workspace: BenchmarkWorkspaceInput = {
+          fixture: await workspaceSnapshot(test.input.workspace.fixture),
+          ...(test.input.workspace.checks ? { checks: await workspaceSnapshot(test.input.workspace.checks) } : {}),
+        };
+        accountWorkspace(workspace);
+        graderWorkspaces[test.id] = workspace;
+      }
+      tests.push(test);
+      if (tests.length > 256) fail("Grader self-tests exceed the 256-test limit");
+    }
+    graders = { tests, workspaces: graderWorkspaces, digest: sha256Hex(gradersSource) };
+  }
+
   let moduleRootDigest: string | null = null;
   if (suite.host.moduleRoot) {
     suite.host.moduleRoot = resolve(directory, suite.host.moduleRoot);
     try { if (!(await stat(suite.host.moduleRoot)).isDirectory()) fail("host.moduleRoot must be a directory"); }
     catch { fail("host.moduleRoot must be an existing directory"); }
-    try { moduleRootDigest = digest(await readBounded(join(suite.host.moduleRoot, "package.json"), 1_048_576, "Host package manifest")); }
+    try { moduleRootDigest = sha256Hex(await readBounded(join(suite.host.moduleRoot, "package.json"), 1_048_576, "Host package manifest")); }
     catch { moduleRootDigest = "explicit-module-root"; }
   }
-  const plugins = [];
-  for (const plugin of suite.host.plugins) {
-    if (localModule(plugin.module)) {
-      let modulePath: string;
-      try { modulePath = plugin.module.startsWith("file:") ? fileURLToPath(plugin.module) : resolve(directory, plugin.module); }
-      catch { fail("Local plugin has an invalid file URL"); }
-      const content = await readBounded(modulePath, 16_777_216, "Local host plugin");
-      plugin.module = modulePath;
-      plugin.sourceDigest = digest(content);
-      plugins.push({ module: `local:${plugin.sourceDigest}`, config: plugin.config });
-    } else {
-      if (!/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(plugin.module)) {
-        fail("Host plugins must name packages or local files");
-      }
-      plugins.push(plugin);
-    }
-  }
-  const suiteDigest = digest(canonical({
+
+  const suiteDigest = sha256Hex(canonicalJson({
     schemaVersion: suite.schemaVersion,
     id: suite.id,
-    target: { host: suite.target.host, provider: suite.target.provider, model: suite.target.model },
-    host: { moduleRootDigest, plugins, env: [...suite.host.env].sort() },
-    cases: cases.map(item => item.workspace ? {
-      ...item,
-      workspace: {
-        fixture: workspaces[item.id]!.fixture.digest,
-        ...(workspaces[item.id]!.checks ? { checks: workspaces[item.id]!.checks!.digest } : {}),
-      },
-    } : item),
+    target: {
+      host: suite.target.host,
+      provider: suite.target.provider,
+      model: suite.target.model,
+      teammateIds: roleIds.slice(1).sort(),
+    },
+    host: { moduleRootDigest, plugins: hostPlugins.descriptor, env: [...suite.host.env].sort() },
+    judge: judge
+      ? {
+        provider: judge.provider,
+        model: judge.model,
+        plugins: suite.judge!.plugins.length > 0
+          ? judge.plugins.map((plugin) => ({
+            module: plugin.sourceDigest ? `local:${plugin.sourceDigest}` : plugin.module,
+            ...(plugin.sourceDigest ? { sourceDigest: plugin.sourceDigest } : {}),
+            config: plugin.config,
+          }))
+          : hostPlugins.descriptor,
+        env: [...judge.env].sort(),
+        timeoutMs: judge.timeoutMs,
+      }
+      : null,
+    cases: cases.map((item) => caseDigestPart(item, workspaces)),
     run: suite.run,
   }));
-  return { suite, directory, roleDirectory, cases, digest: suiteDigest, ...(Object.keys(workspaces).length ? { workspaces } : {}) };
+  return {
+    suite,
+    directory,
+    roleDirectory: primaryDirectory,
+    roleDirectories,
+    primaryRoleId,
+    cases,
+    digest: suiteDigest,
+    upgradedFromV1,
+    ...(Object.keys(workspaces).length ? { workspaces } : {}),
+    ...(graders ? { graders } : {}),
+    ...(judge ? { judge } : {}),
+  };
 }

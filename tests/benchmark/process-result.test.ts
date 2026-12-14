@@ -2,9 +2,9 @@
  * Unit tests for the staged benchmark worker-result parser.
  *
  * Each stage is exercised directly over the full legal boundary (lengths,
- * finite/safe numbers, nullability, digest shape) and over its illegal branches;
- * assembly additionally pins key order, conditional fields, undefined failure
- * semantics and getter-observable short-circuiting.
+ * safe numbers, nullability, digest shape, turn budget) and over its illegal
+ * branches; assembly additionally pins key order, conditional fields,
+ * undefined failure semantics and getter-observable short-circuiting.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -18,28 +18,37 @@ import type {
   BenchmarkWorkerRequest,
   BenchmarkWorkerResult,
 } from "../../src/benchmark/types.ts";
+import { observations } from "./fixtures/records.ts";
 
+const MAX_TURN = 1_048_576;
+const MAX_TOTAL_TURNS = 7 * 1_048_576;
 const MAX_OUTPUT = 4_194_304;
 const MAX_DIAGNOSTIC = 65_536;
 const DIGEST = "0123456789abcdef".repeat(4);
 
 const REQUEST: BenchmarkWorkerRequest = {
-  protocolVersion: 1,
+  protocolVersion: 2,
   workspace: "/workspace",
   rolesDirectory: "/workspace/roles",
   roleId: "role-a",
   provider: "provider-a",
   model: "model-a",
   host: { plugins: [], env: [] },
-  prompt: "task",
+  turns: ["task"],
   timeoutMs: 1_000,
 };
 
+function turn(index: number, output = "worker output") {
+  return { index, output, chars: output.length, truncated: false };
+}
+
 function validEnvelope(): Record<string, unknown> {
   return {
-    protocolVersion: 1,
+    protocolVersion: 2,
     status: "task_failure",
     output: "worker output",
+    turns: [turn(0)],
+    stopReason: "turn_failed",
     durationMs: 12,
     terminationConfirmed: true,
     extra: "ignored",
@@ -65,10 +74,13 @@ function validRuntime(): Record<string, unknown> {
 }
 
 function validResult(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const output = typeof overrides.output === "string" ? overrides.output : "result";
   return {
-    protocolVersion: 1,
+    protocolVersion: 2,
     status: "completed",
-    output: "result",
+    output,
+    turns: [turn(0, output)],
+    stopReason: "turns_complete",
     durationMs: 12,
     terminationConfirmed: true,
     usage: validUsage(),
@@ -91,41 +103,72 @@ function throwingGetter(name: string): () => never {
 }
 
 describe("parseWorkerEnvelope", () => {
-  it("accepts protocol 1 with every status and preserves the exact fields", () => {
-    for (const status of ["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]) {
+  it("accepts protocol 2 with every status and preserves the exact fields", () => {
+    const legal: Array<{ status: string; turns: unknown[]; output: string; stopReason: string }> = [
+      { status: "completed", turns: [turn(0, "out")], output: "out", stopReason: "turns_complete" },
+      { status: "completed", turns: [turn(0, "out")], output: "out", stopReason: "stop_when" },
+      { status: "task_failure", turns: [turn(0, "out")], output: "out", stopReason: "turn_failed" },
+      { status: "task_timeout", turns: [turn(0, "out")], output: "out", stopReason: "turn_failed" },
+      { status: "infra_error", turns: [], output: "", stopReason: "not_started" },
+      { status: "invalid", turns: [], output: "", stopReason: "not_started" },
+      { status: "cancelled", turns: [], output: "", stopReason: "not_started" },
+    ];
+    for (const entry of legal) {
       const envelope = parseWorkerEnvelope({
-        protocolVersion: 1,
-        status,
-        output: "out",
+        protocolVersion: 2,
+        status: entry.status,
+        output: entry.output,
+        turns: entry.turns,
+        stopReason: entry.stopReason,
         durationMs: 0,
         terminationConfirmed: false,
         diagnostic: "",
       });
       expect(envelope).toEqual({
-        status,
-        output: "out",
+        status: entry.status,
+        output: entry.output,
+        turns: entry.turns,
+        stopReason: entry.stopReason,
         durationMs: 0,
         terminationConfirmed: false,
         diagnostic: "",
       });
       expect(Object.keys(envelope!)).toEqual([
-        "status", "output", "durationMs", "terminationConfirmed", "diagnostic",
+        "status", "output", "turns", "stopReason", "durationMs", "terminationConfirmed", "diagnostic",
       ]);
     }
   });
 
-  it("rejects non-records and wrong protocol/status/output/duration/termination/diagnostic values", () => {
+  it("rejects non-records and wrong protocol/status/turns/stop-reason/output/duration/termination/diagnostic values", () => {
     for (const value of [undefined, null, "x", 1, [], () => {}, new String("x")]) {
       expect(parseWorkerEnvelope(value)).toBeUndefined();
     }
     const invalid: Array<[string, unknown]> = [
-      ["protocolVersion 2", { ...validEnvelope(), protocolVersion: 2 }],
-      ["protocolVersion string", { ...validEnvelope(), protocolVersion: "1" }],
+      ["protocolVersion 1", { ...validEnvelope(), protocolVersion: 1 }],
+      ["protocolVersion string", { ...validEnvelope(), protocolVersion: "2" }],
       ["status missing", { ...validEnvelope(), status: undefined }],
       ["status unknown", { ...validEnvelope(), status: "complete" }],
       ["status case", { ...validEnvelope(), status: "COMPLETED" }],
       ["output number", { ...validEnvelope(), output: 4 }],
       ["output oversized", { ...validEnvelope(), output: "x".repeat(MAX_OUTPUT + 1) }],
+      ["turns missing on completed", { ...validEnvelope(), status: "completed", stopReason: "turns_complete", turns: undefined }],
+      ["turns not array", { ...validEnvelope(), turns: "one" }],
+      ["turns over 20", { ...validEnvelope(), turns: Array.from({ length: 21 }, (_, index) => turn(index, "x")) }],
+      ["turns empty on completed", { ...validEnvelope(), status: "completed", stopReason: "turns_complete", turns: [], output: "" }],
+      ["turn index gap", { ...validEnvelope(), turns: [{ ...turn(0), index: 1 }] }],
+      ["turn output type", { ...validEnvelope(), turns: [{ ...turn(0), output: 4 }] }],
+      ["turn chars wrong", { ...validEnvelope(), turns: [{ ...turn(0), chars: 1 }] }],
+      ["turn chars non-integer", { ...validEnvelope(), turns: [{ ...turn(0), chars: 1.5 }] }],
+      ["turn truncated non-boolean", { ...validEnvelope(), turns: [{ ...turn(0), truncated: "no" }] }],
+      ["turn output oversized", { ...validEnvelope(), turns: [turn(0, "x".repeat(MAX_TURN + 1))], output: "x".repeat(MAX_TURN + 1) }],
+      ["turn budget exceeded", { ...validEnvelope(), turns: Array.from({ length: 8 }, (_, index) => turn(index, "x".repeat(MAX_TURN))), output: "x".repeat(MAX_TURN) }],
+      ["output mismatch", { ...validEnvelope(), output: "different" }],
+      ["nonempty output without turns", { ...validEnvelope(), status: "infra_error", stopReason: "not_started", turns: [], output: "leftover" }],
+      ["stopReason missing", { ...validEnvelope(), stopReason: undefined }],
+      ["stopReason unknown", { ...validEnvelope(), stopReason: "done" }],
+      ["completed with turn_failed", { ...validEnvelope(), status: "completed", stopReason: "turn_failed" }],
+      ["completed with not_started", { ...validEnvelope(), status: "completed", stopReason: "not_started" }],
+      ["failed with turns_complete", { ...validEnvelope(), status: "task_failure", stopReason: "turns_complete" }],
       ["duration NaN", { ...validEnvelope(), durationMs: Number.NaN }],
       ["duration Infinity", { ...validEnvelope(), durationMs: Number.POSITIVE_INFINITY }],
       ["duration negative", { ...validEnvelope(), durationMs: -1 }],
@@ -140,50 +183,68 @@ describe("parseWorkerEnvelope", () => {
     }
   });
 
-  it("accepts the exact output/diagnostic boundaries and the full finite duration range", () => {
+  it("accepts the exact turn/output/diagnostic boundaries and the full finite duration range", () => {
     const atMax = parseWorkerEnvelope({
       ...validEnvelope(),
-      output: "x".repeat(MAX_OUTPUT),
+      output: "x".repeat(MAX_TURN),
+      turns: [turn(0, "x".repeat(MAX_TURN))],
       diagnostic: "d".repeat(MAX_DIAGNOSTIC),
       durationMs: Number.MAX_VALUE,
     });
-    expect(atMax?.output.length).toBe(MAX_OUTPUT);
+    expect(atMax?.output.length).toBe(MAX_TURN);
+    expect(atMax?.turns[0]!.chars).toBe(MAX_TURN);
     expect(atMax?.diagnostic?.length).toBe(MAX_DIAGNOSTIC);
     expect(atMax?.durationMs).toBe(Number.MAX_VALUE);
     expect(parseWorkerEnvelope({ ...validEnvelope(), durationMs: -0 })?.durationMs).toBe(-0);
+    expect(parseWorkerEnvelope({ ...validEnvelope(), status: "infra_error", stopReason: "not_started", output: "", turns: [] }))
+      .toMatchObject({ output: "", turns: [], stopReason: "not_started" });
     const withoutDiagnostic = parseWorkerEnvelope({ ...validEnvelope(), diagnostic: undefined });
     expect(withoutDiagnostic).toBeDefined();
     expect("diagnostic" in withoutDiagnostic!).toBe(true);
     expect(withoutDiagnostic!.diagnostic).toBeUndefined();
   });
 
+  it("treats the total turn budget as the remaining capacity after earlier turns", () => {
+    const turns = Array.from({ length: 7 }, (_, index) => turn(index, "x".repeat(MAX_TURN)));
+    expect(parseWorkerEnvelope({
+      ...validEnvelope(), turns, output: "x".repeat(MAX_TURN),
+    })).toBeDefined();
+    const over = [...turns, turn(7, "x")];
+    expect(parseWorkerEnvelope({ ...validEnvelope(), turns: over, output: "x" })).toBeUndefined();
+    expect(MAX_TOTAL_TURNS).toBe(7 * MAX_TURN);
+  });
+
   it("short-circuits in field order so later getters are never touched", () => {
-    const protocolFail = Object.defineProperties({ protocolVersion: 2 }, {
+    const protocolFail = Object.defineProperties({ protocolVersion: 1 }, {
       status: { get: throwingGetter("status"), enumerable: true },
     });
     expect(parseWorkerEnvelope(protocolFail)).toBeUndefined();
 
-    const statusFail = Object.defineProperties({ protocolVersion: 1, status: "bogus" }, {
+    const statusFail = Object.defineProperties({ protocolVersion: 2, status: "bogus" }, {
       output: { get: throwingGetter("output"), enumerable: true },
     });
     expect(parseWorkerEnvelope(statusFail)).toBeUndefined();
 
     const outputFail = Object.defineProperties({
-      protocolVersion: 1, status: "completed", output: "x".repeat(MAX_OUTPUT + 1),
+      protocolVersion: 2, status: "completed", output: "x".repeat(MAX_OUTPUT + 1),
     }, {
-      durationMs: { get: throwingGetter("durationMs"), enumerable: true },
+      turns: { get: throwingGetter("turns"), enumerable: true },
     });
     expect(parseWorkerEnvelope(outputFail)).toBeUndefined();
 
+    expect(parseWorkerEnvelope({
+      protocolVersion: 2, status: "completed", output: "ok", turns: [{ ...turn(0), chars: 0 }], stopReason: "turns_complete",
+    })).toBeUndefined();
+
     const durationFail = Object.defineProperties({
-      protocolVersion: 1, status: "completed", output: "ok", durationMs: Number.NaN,
+      protocolVersion: 2, status: "completed", output: "ok", turns: [turn(0)], stopReason: "turns_complete", durationMs: Number.NaN,
     }, {
       terminationConfirmed: { get: throwingGetter("terminationConfirmed"), enumerable: true },
     });
     expect(parseWorkerEnvelope(durationFail)).toBeUndefined();
 
     const terminationFail = Object.defineProperties({
-      protocolVersion: 1, status: "completed", output: "ok", durationMs: 1,
+      protocolVersion: 2, status: "completed", output: "ok", turns: [turn(0)], stopReason: "turns_complete", durationMs: 1,
       terminationConfirmed: "yes",
     }, {
       diagnostic: { get: throwingGetter("diagnostic"), enumerable: true },
@@ -431,6 +492,8 @@ describe("parseWorkerResult assembly", () => {
       "protocolVersion",
       "status",
       "output",
+      "turns",
+      "stopReason",
       "durationMs",
       "terminationConfirmed",
       "usage",
@@ -442,9 +505,11 @@ describe("parseWorkerResult assembly", () => {
     expect(Object.keys(result.activation!)).toEqual(["roleId", "provider", "model", "promptDigest"]);
     expect(Object.keys(result.runtime!)).toEqual(["dshVersion", "roleboxVersion"]);
     expect(result).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
       status: "completed",
       output: "result",
+      turns: [{ index: 0, output: "result", chars: 6, truncated: false }],
+      stopReason: "turns_complete",
       durationMs: 12,
       terminationConfirmed: true,
       usage: { inputTokens: 2, outputTokens: 3, costUsd: 0.25, source: "host" },
@@ -455,19 +520,22 @@ describe("parseWorkerResult assembly", () => {
       diagnostic: "",
     });
     expect(result).not.toBe(input);
+    expect(result.turns).not.toBe((input as Record<string, unknown>).turns);
     expect(result.usage).not.toBe(input.usage);
     expect(result.activation).not.toBe(input.activation);
     expect(result.runtime).not.toBe(input.runtime);
     expect(result.diagnostic).toBe("");
-    expect(JSON.stringify(result).startsWith('{"protocolVersion":1,"status":"completed","output":"result"'))
+    expect(JSON.stringify(result).startsWith('{"protocolVersion":2,"status":"completed","output":"result","turns":'))
       .toBe(true);
   });
 
-  it("omits absent activation/runtime/diagnostic and ignores unknown fields", () => {
+  it("omits absent activation/runtime/observations/diagnostic and ignores unknown fields", () => {
     const result = parsed(validResult({
       status: "task_failure",
+      stopReason: "turn_failed",
       activation: undefined,
       runtime: undefined,
+      observations: undefined,
       diagnostic: undefined,
       unknown: "ignored",
     }));
@@ -475,19 +543,28 @@ describe("parseWorkerResult assembly", () => {
       "protocolVersion",
       "status",
       "output",
+      "turns",
+      "stopReason",
       "durationMs",
       "terminationConfirmed",
       "usage",
     ]);
     expect("activation" in result).toBe(false);
     expect("runtime" in result).toBe(false);
+    expect("observations" in result).toBe(false);
     expect("diagnostic" in result).toBe(false);
     expect("unknown" in result).toBe(false);
   });
 
   it("accepts all non-completed statuses without activation and completed only with one", () => {
     for (const status of ["task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]) {
-      const result = parsed(validResult({ status, activation: undefined }));
+      const result = parsed(validResult({
+        status,
+        stopReason: status === "infra_error" || status === "invalid" || status === "cancelled" ? "not_started" : "turn_failed",
+        turns: status === "infra_error" || status === "invalid" || status === "cancelled" ? [] : [turn(0, "result")],
+        output: status === "infra_error" || status === "invalid" || status === "cancelled" ? "" : "result",
+        activation: undefined,
+      }));
       expect(result.status).toBe(status);
       expect(result.activation).toBeUndefined();
     }
@@ -496,6 +573,31 @@ describe("parseWorkerResult assembly", () => {
     expect(parsed(validResult({ status: "completed" })).activation).toEqual({
       roleId: "role-a", provider: "provider-a", model: "model-a", promptDigest: DIGEST,
     });
+  });
+
+  it("carries every driven turn and the episode stop reason", () => {
+    const result = parsed(validResult({
+      turns: [turn(0, "first"), turn(1, "second")],
+      output: "second",
+      stopReason: "stop_when",
+    }));
+    expect(result.turns.map(item => item.output)).toEqual(["first", "second"]);
+    expect(result.stopReason).toBe("stop_when");
+    expect(result.output).toBe("second");
+  });
+
+  it("parses valid observations and rejects an observation outside the bounded schema", () => {
+    const valid = parsed(validResult({ observations: observations() }));
+    expect(valid.observations).toMatchObject({ version: 1, turns: { count: 1, completed: 1 } });
+    expect(parseWorkerResult(validResult({
+      observations: { ...observations(), functions: { active: ["missing"], sessions: 1, states: {} } },
+    }), REQUEST)).toBeDefined();
+    expect(parseWorkerResult(validResult({
+      observations: { ...observations(), graphs: Array.from({ length: 33 }, (_, index) => ({ id: `g${index}`, phase: "complete", attempts: 0, loops: 0, nodes: [] })) },
+    }), REQUEST)).toBeUndefined();
+    expect(parseWorkerResult(validResult({ observations: { version: 1 } }), REQUEST)).toBeUndefined();
+    const reserved = JSON.parse(JSON.stringify({ ...observations(), tools: { total: 1, errors: 0, byName: { constructor: 1 } } }));
+    expect(parseWorkerResult(validResult({ observations: reserved }), REQUEST)).toBeUndefined();
   });
 
   it("keeps usage nullability/source rules through assembly", () => {
@@ -513,9 +615,10 @@ describe("parseWorkerResult assembly", () => {
   it.each([
     ["non-record", null],
     ["array", []],
-    ["protocol version", validResult({ protocolVersion: 2 })],
+    ["protocol version 1", validResult({ protocolVersion: 1 })],
     ["unknown status", validResult({ status: "done" })],
     ["bad output", validResult({ output: 1 })],
+    ["bad turns", validResult({ turns: [{ index: 0, output: "result", chars: 3, truncated: false }] })],
     ["bad duration", validResult({ durationMs: -1 })],
     ["bad termination", validResult({ terminationConfirmed: 1 })],
     ["bad diagnostic", validResult({ diagnostic: null })],
@@ -529,11 +632,12 @@ describe("parseWorkerResult assembly", () => {
 
   it("short-circuits across stages in the documented order", () => {
     const envelopeFail = Object.defineProperties(
-      { ...validResult({ protocolVersion: 2 }), usage: undefined },
+      { ...validResult({ protocolVersion: 1 }), usage: undefined },
       {
         usage: { get: throwingGetter("usage"), enumerable: true },
         activation: { get: throwingGetter("activation"), enumerable: true },
         runtime: { get: throwingGetter("runtime"), enumerable: true },
+        observations: { get: throwingGetter("observations"), enumerable: true },
       },
     );
     expect(parseWorkerResult(envelopeFail, REQUEST)).toBeUndefined();
@@ -543,27 +647,42 @@ describe("parseWorkerResult assembly", () => {
       {
         activation: { get: throwingGetter("activation"), enumerable: true },
         runtime: { get: throwingGetter("runtime"), enumerable: true },
+        observations: { get: throwingGetter("observations"), enumerable: true },
       },
     );
     expect(parseWorkerResult(usageFail, REQUEST)).toBeUndefined();
 
     const activationFail = Object.defineProperties(
       { ...validResult({ activation: { ...validActivation(), provider: "other" } }), runtime: undefined },
-      { runtime: { get: throwingGetter("runtime"), enumerable: true } },
+      {
+        runtime: { get: throwingGetter("runtime"), enumerable: true },
+        observations: { get: throwingGetter("observations"), enumerable: true },
+      },
     );
     expect(parseWorkerResult(activationFail, REQUEST)).toBeUndefined();
 
     const completedFail = Object.defineProperties(
       { ...validResult({ status: "completed", activation: undefined }), runtime: undefined },
-      { runtime: { get: throwingGetter("runtime"), enumerable: true } },
+      {
+        runtime: { get: throwingGetter("runtime"), enumerable: true },
+        observations: { get: throwingGetter("observations"), enumerable: true },
+      },
     );
     expect(parseWorkerResult(completedFail, REQUEST)).toBeUndefined();
+
+    const runtimeFail = Object.defineProperties(
+      { ...validResult({ runtime: { dshVersion: "", roleboxVersion: "2.6.0" } }) },
+      { observations: { get: throwingGetter("observations"), enumerable: true } },
+    );
+    expect(parseWorkerResult(runtimeFail, REQUEST)).toBeUndefined();
+
+    expect(parseWorkerResult(validResult({ observations: { version: 1 } }), REQUEST)).toBeUndefined();
   });
 
   it("allows runtime and activation to be independently omitted on a non-completed status", () => {
     const withoutRuntime = parsed(validResult({ runtime: undefined }));
     expect(withoutRuntime.runtime).toBeUndefined();
-    const withoutActivation = parsed(validResult({ status: "invalid", activation: undefined }));
+    const withoutActivation = parsed(validResult({ status: "invalid", stopReason: "not_started", turns: [], output: "", activation: undefined }));
     expect(withoutActivation.activation).toBeUndefined();
     expect(withoutActivation.runtime).toEqual({ dshVersion: "0.2.1", roleboxVersion: "2.6.0" });
   });

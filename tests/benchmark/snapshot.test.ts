@@ -2,7 +2,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { materializeBenchmarkRole, snapshotBenchmarkRole } from "../../src/benchmark/snapshot.ts";
+import {
+  materializeBenchmarkRole,
+  materializeBenchmarkRoles,
+  readBenchmarkRoleConfig,
+  snapshotBenchmarkRole,
+  snapshotBenchmarkRoles,
+} from "../../src/benchmark/snapshot.ts";
+import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -98,5 +105,85 @@ describe("benchmark role snapshot", () => {
   it("rejects missing prompt files and string subagent declarations", async () => {
     await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt_file: missing.md\n"))).rejects.toThrow("prompt_file is missing");
     await expect(snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\nsubagents:\n  - Worker\n"))).rejects.toThrow("file-based subagents");
+  });
+});
+
+describe("multi-role benchmark snapshots", () => {
+  it("freezes the primary and teammates into one deterministic composite digest", async () => {
+    const primary = await fixture();
+    const root = roots[0]!;
+    const author = join(root, "author");
+    await mkdir(author);
+    await writeFile(join(author, "role.yaml"), "name: Author\nprompt: Write.\nmodel: example-provider/model-name\n");
+    const set = await snapshotBenchmarkRoles(primary, [author]);
+    expect(set.primary).toBe("reviewer");
+    expect(set.roles.map(role => role.roleId)).toEqual(["author", "reviewer"]);
+    expect(set.digest).toBe(compositeRoleDigest(set.roles.map(role => ({ id: role.roleId, digest: role.digest }))));
+    expect((await snapshotBenchmarkRoles(primary, [author])).digest).toBe(set.digest);
+
+    const destination = join(root, "frozen-roles");
+    await materializeBenchmarkRoles(set, destination);
+    expect(await readFile(join(destination, "author", "role.yaml"), "utf8")).toContain("Author");
+    expect(await readFile(join(destination, "reviewer", "role.yaml"), "utf8")).toContain("Reviewer");
+
+    await writeFile(join(author, "guide.md"), "author guidance");
+    expect((await snapshotBenchmarkRoles(primary, [author])).digest).not.toBe(set.digest);
+  });
+
+  it("rejects duplicate role ids and a teammate snapshot failure", async () => {
+    const primary = await fixture();
+    const root = roots[0]!;
+    const nested = join(root, "nested", "reviewer");
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(nested, "role.yaml"), "name: Nested\nprompt: Review.\n");
+    await expect(snapshotBenchmarkRoles(primary, [nested])).rejects.toThrow("unique across the primary and teammates");
+    const broken = join(root, "broken");
+    await mkdir(broken);
+    await expect(snapshotBenchmarkRoles(primary, [broken])).rejects.toThrow("missing role.yaml");
+  });
+
+  it("validates custom hook modules and known events inside the role snapshot", async () => {
+    const role = await fixture([
+      "name: Reviewer",
+      "prompt: Review.",
+      "hooks:",
+      "  custom:",
+      "    - name: record-tool",
+      "      events: [tool.execute.after]",
+      "      module: hooks/record.mjs",
+    ].join("\n"));
+    await mkdir(join(role, "hooks"));
+    await writeFile(join(role, "hooks", "record.mjs"), "export function onToolAfter(){}\n");
+    expect((await snapshotBenchmarkRole(role)).files.has("hooks/record.mjs")).toBe(true);
+
+    await writeFile(join(role, "hooks", "record.mjs"), "");
+    await rm(join(role, "hooks", "record.mjs"));
+    await expect(snapshotBenchmarkRole(role)).rejects.toThrow("custom hook module is missing");
+
+    await writeFile(join(role, "hooks", "record.mjs"), "export function onToolAfter(){}\n");
+    await writeFile(join(role, "role.yaml"), [
+      "name: Reviewer", "prompt: Review.", "hooks:", "  custom:",
+      "    - name: record-tool", "      events: [not.a.real.event]", "      module: hooks/record.mjs",
+    ].join("\n"));
+    await expect(snapshotBenchmarkRole(role)).rejects.toThrow("must declare known events");
+
+    await writeFile(join(role, "role.yaml"), [
+      "name: Reviewer", "prompt: Review.", "hooks:", "  custom:",
+      "    - name: record-tool", "      events: [event]", "      module: /absolute/record.mjs",
+    ].join("\n"));
+    await expect(snapshotBenchmarkRole(role)).rejects.toThrow("must use a relative module path");
+
+    await writeFile(join(role, "role.yaml"), [
+      "name: Reviewer", "prompt: Review.", "hooks:", "  custom:",
+      "    - name: record-tool", "      events: [event]", "      module: ../outside.mjs",
+    ].join("\n"));
+    await expect(snapshotBenchmarkRole(role)).rejects.toThrow("inside their role directory");
+  });
+
+  it("reads a role configuration through the shared snapshot helper", async () => {
+    const role = await fixture("name: Reviewer\nprompt: Review.\nmodel: example-provider/model-name\n");
+    expect(await readBenchmarkRoleConfig(role)).toMatchObject({ name: "Reviewer", model: "example-provider/model-name" });
+    await writeFile(join(role, "role.yaml"), "- not\n- a\n- mapping\n");
+    await expect(readBenchmarkRoleConfig(role)).rejects.toThrow("must be a mapping");
   });
 });

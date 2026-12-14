@@ -5,12 +5,10 @@ import { dirname, join } from "node:path";
 import { gradeBenchmarkWorkspace } from "../../src/benchmark/grading.ts";
 import { snapshotBenchmarkFiles } from "../../src/benchmark/workspace.ts";
 import type { BenchmarkAssertion, BenchmarkCase, BenchmarkFileSnapshot, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
+import { completedResult } from "./fixtures/records.ts";
 
 const roots: string[] = [];
-const result: BenchmarkWorkerResult = {
-  protocolVersion: 1, status: "completed", output: "fixed", durationMs: 10, terminationConfirmed: true,
-  usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
-};
+const result: BenchmarkWorkerResult = completedResult({ output: "fixed" });
 const caseWith = (...assertions: BenchmarkAssertion[]): BenchmarkCase => ({ id: "repair", prompt: "Fix the implementation", assertions });
 const command = (code: string, options: { timeoutMs?: number; expectedExitCode?: number; args?: string[] } = {}): BenchmarkAssertion => ({
   kind: "command", argv: [process.execPath, "-e", code, ...(options.args ?? [])],
@@ -51,7 +49,7 @@ describe("benchmark workspace file grading", () => {
     ), result, { workspace });
     expect(grade.verdict).toBe("pass");
     expect(grade.assertions).toHaveLength(5);
-    expect(grade.terminationConfirmed).toBe(true);
+    expect(grade.terminationConfirmed).toBeUndefined();
   });
 
   it("fails missing files, invalid UTF-8, binary content and whitespace mismatches", async () => {
@@ -66,7 +64,8 @@ describe("benchmark workspace file grading", () => {
       { kind: "file_exists", path: "binary.bin" },
     ), result, { workspace });
     expect(grade.verdict).toBe("fail");
-    expect(grade.assertions.map(assertion => assertion.passed)).toEqual([false, false, false, false, false, false, true]);
+    // The first definitive deterministic failure short-circuits the rest.
+    expect(grade.assertions.map(assertion => assertion.passed)).toEqual([false]);
   });
 
   it("preserves the UTF-8 byte order mark in exact text assertions", async () => {
@@ -175,12 +174,12 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
     }
   });
 
-  it("continues scoring later assertions after an ordinary failed command", async () => {
+  it("stops after the first definitive deterministic failure", async () => {
     const item = caseWith(command("process.exit(1)"), command("console.log('second check')"));
     const grade = await gradeBenchmarkWorkspace(item, result, { workspace: await snapshot({}) });
     expect(grade.verdict).toBe("fail");
-    expect(grade.assertions.map(assertion => assertion.passed)).toEqual([false, true]);
-    expect(grade.assertions[1]!.command?.stdout).toBe("second check\n");
+    expect(grade.assertions.map(assertion => assertion.passed)).toEqual([false]);
+    expect(grade.assertions).toHaveLength(1);
   });
 
   it("cancels a running command, confirms cleanup and leaves later assertions unscored", async () => {
@@ -199,7 +198,7 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
       const grade = await grading;
       expect(grade.verdict).toBe("unscored");
       expect(grade.error).toContain("cancelled");
-      expect(grade.terminationConfirmed).toBe(true);
+      expect(grade.terminationConfirmed).toBeUndefined();
       expect(grade.assertions).toHaveLength(1);
       expect(grade.assertions[0]!.command?.status).toBe("cancelled");
       expect(processExists(pid)).toBe(false);
@@ -211,7 +210,7 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
     const grade = await gradeBenchmarkWorkspace(item, result, { workspace: await snapshot({}) });
     expect(grade.verdict).toBe("unscored");
     expect(grade.error).toContain("descendant");
-    expect(grade.terminationConfirmed).toBe(true);
+    expect(grade.terminationConfirmed).toBeUndefined();
     expect(grade.assertions[0]!.command?.status).toBe("error");
     const pid = Number(grade.assertions[0]!.command!.stdout.trim());
     expect(pid).toBeGreaterThan(0);
@@ -251,7 +250,7 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
     const workspace = await snapshot({});
     const missing = await gradeBenchmarkWorkspace(caseWith({ kind: "command", argv: ["/benchmark-command-that-does-not-exist"], timeoutMs: 1_000, expectedExitCode: 0 }), result, { workspace });
     expect(missing.verdict).toBe("unscored");
-    expect(missing.terminationConfirmed).toBe(true);
+    expect(missing.terminationConfirmed).toBeUndefined();
     expect(missing.assertions[0]!.command).toMatchObject({ status: "error", exitCode: null });
     const checks = await gradeBenchmarkWorkspace(caseWith(command("", { args: ["{checks}/test.mjs"] })), result, { workspace });
     expect(checks.verdict).toBe("unscored");
@@ -263,7 +262,7 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
       { workspace: await snapshot({}), signal: AbortSignal.abort() });
     expect(grade.verdict).toBe("unscored");
     expect(grade.assertions).toEqual([]);
-    expect(grade.terminationConfirmed).toBe(true);
+    expect(grade.terminationConfirmed).toBeUndefined();
     expect(grade.error).toContain("cancelled");
   });
 
@@ -273,7 +272,7 @@ describe.skipIf(process.platform === "win32")("benchmark command grading", () =>
       const grade = await gradeBenchmarkWorkspace(caseWith(command("process.exit(0)", { timeoutMs })), result, { workspace });
       expect(grade.verdict).toBe("unscored");
       expect(grade.error).toContain("invalid");
-      expect(grade.terminationConfirmed).toBe(true);
+      expect(grade.terminationConfirmed).toBeUndefined();
     }
   });
 });

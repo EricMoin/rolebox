@@ -39,9 +39,14 @@ export function readBenchmarkRun(directory: string): BenchmarkRunRecord {
   try {
     const rows = db.query("SELECT body FROM runs").all() as Array<{ body: string }>;
     if (rows.length !== 1) throw new Error("Expected exactly one benchmark run");
-    const run = JSON.parse(rows[0].body) as BenchmarkRunRecord;
+    const raw = JSON.parse(rows[0].body) as Record<string, unknown>;
+    if (raw.schemaVersion === 1) throw new Error("Run records from schema v1 are not readable; re-run under v2 and recreate baselines");
+    if (raw.schemaVersion !== 2) throw new Error("Unsupported benchmark result schema");
+    if (typeof raw.id !== "string" || !Array.isArray(raw.caseIds) || !Number.isInteger(raw.plannedTrials)) {
+      throw new Error("Unsupported benchmark result schema");
+    }
+    const run = raw as unknown as BenchmarkRunRecord;
     run.trials = (db.query("SELECT body FROM trials WHERE run_id = ? ORDER BY id").all(run.id) as Array<{ body: string }>).map(row => JSON.parse(row.body) as BenchmarkTrial);
-    if (run.schemaVersion !== 1 || !Array.isArray(run.caseIds) || !Number.isInteger(run.plannedTrials)) throw new Error("Unsupported benchmark result schema");
     if (run.status === "running") run.status = "incomplete";
     return parseBenchmarkRunRecord(run);
   } finally { db.close(); }

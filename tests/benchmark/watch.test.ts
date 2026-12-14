@@ -3,7 +3,7 @@ import { appendFile, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
-import { snapshotBenchmarkRole } from "../../src/benchmark/snapshot.ts";
+import { snapshotBenchmarkRoles } from "../../src/benchmark/snapshot.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { BenchmarkBaselineStore } from "../../src/benchmark/baseline.ts";
 import { watchBenchmark, type BenchmarkWatchOptions, type BenchmarkWatchResult } from "../../src/benchmark/watch.ts";
@@ -39,20 +39,24 @@ async function fixture(template: "response" | "code-fix" = "response") {
 }
 
 async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{ record: BenchmarkRunRecord; directory: string }> {
-  const snapshot = await snapshotBenchmarkRole(loaded.roleDirectory);
+  const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+  const roles = snapshot.roles.map(role => ({ id: role.roleId, digest: role.digest }));
   return {
     directory: `run-${index}`,
     record: {
-      schemaVersion: 1, id: `run-${index}`, suiteId: loaded.suite.id, suiteDigest: loaded.digest, roleDigest: snapshot.digest,
+      schemaVersion: 2, id: `run-${index}`, suiteId: loaded.suite.id, suiteDigest: loaded.digest,
+      primaryRoleId: snapshot.primary, roles, roleDigest: snapshot.digest,
       startedAt: "2026-10-22T00:00:00.000Z", completedAt: "2026-10-22T00:00:01.000Z", status: "completed", isolation: "trusted-process",
       plannedTrials: loaded.cases.length, caseIds: loaded.cases.map(item => item.id), repetitions: 1,
       trials: loaded.cases.map((item, index) => ({
         id: String(index), caseId: item.id, repetition: 0,
         grade: { verdict: "pass", assertions: [{ kind: "equals", passed: true }] },
-        result: { protocolVersion: 1, status: "completed", output: "READY", terminationConfirmed: true, durationMs: 1,
+        result: { protocolVersion: 2, status: "completed", output: "READY",
+          turns: [{ index: 0, output: "READY", chars: 5, truncated: false }], stopReason: "turns_complete",
+          terminationConfirmed: true, durationMs: 1,
           runtime: { dshVersion: "1.0.0", roleboxVersion: "1.0.0" },
           usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
-          activation: { roleId: snapshot.roleId, provider: loaded.suite.target.provider, model: loaded.suite.target.model, promptDigest: "a".repeat(64) } },
+          activation: { roleId: snapshot.primary, provider: loaded.suite.target.provider, model: loaded.suite.target.model, promptDigest: "a".repeat(64) } },
       })),
     },
   };
@@ -261,7 +265,7 @@ describe("benchmark watch", () => {
         if (calls === 1) {
           result.record.status = "incomplete";
           for (const trial of result.record.trials) {
-            trial.result.status = "infra_error";
+            trial.result = { ...trial.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
             trial.grade = { verdict: "unscored", assertions: [] };
           }
         }

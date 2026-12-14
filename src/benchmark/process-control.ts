@@ -24,6 +24,16 @@ export function isOverriddenEnvironment(name: string): boolean {
 }
 
 /**
+ * Every raw and JSON-escaped form a value can take inside a serialized payload.
+ * Worker and judge redaction both use this so escaped characters cannot evade a
+ * scan.
+ */
+export function environmentValueForms(value: string): readonly string[] {
+  const escaped = JSON.stringify(value).slice(1, -1);
+  return escaped === value ? [value] : [value, escaped];
+}
+
+/**
  * Build the private sandbox environment under `root`. Only the fixed base
  * names and explicitly allowed caller variables survive; every overridden
  * directory points into the private root.

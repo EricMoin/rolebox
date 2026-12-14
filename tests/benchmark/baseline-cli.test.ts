@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { BenchmarkBaselineInfo } from "../../src/benchmark/baseline.ts";
 import type { BenchmarkComparison } from "../../src/benchmark/compare.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
+import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
@@ -52,15 +53,18 @@ async function cli(...args: string[]): Promise<{ code: number; stdout: string; s
 async function savedRun(name: string, options: { passes?: boolean[]; incomplete?: boolean; suiteDigest?: string; caseId?: string; missingRuntime?: boolean } = {}): Promise<string> {
   const caseId = options.caseId ?? "case";
   const passes = options.passes ?? [true, true];
+  const roles = [{ id: "role", digest: (name === "baseline" ? "b" : "c").repeat(64) }];
   const record: BenchmarkRunRecord = {
-    schemaVersion: 1, id: name, suiteId: "offline-suite", suiteDigest: options.suiteDigest ?? "a".repeat(64),
-    roleDigest: (name === "baseline" ? "b" : "c").repeat(64), startedAt: "2026-01-01T00:00:00.000Z",
+    schemaVersion: 2, id: name, suiteId: "offline-suite", suiteDigest: options.suiteDigest ?? "a".repeat(64),
+    primaryRoleId: "role", roles, roleDigest: compositeRoleDigest(roles),
+    startedAt: "2026-01-01T00:00:00.000Z",
     completedAt: "2026-01-01T00:00:01.000Z", status: options.incomplete ? "incomplete" : "completed",
     isolation: "trusted-process", plannedTrials: passes.length, repetitions: passes.length, caseIds: [caseId],
     trials: passes.map((passed, repetition) => ({
       id: `trial-${repetition}`, caseId, repetition,
       result: {
-        protocolVersion: 1, status: "completed", output: "offline fixture output",
+        protocolVersion: 2, status: "completed", output: "offline fixture output",
+        turns: [{ index: 0, output: "offline fixture output", chars: 22, truncated: false }], stopReason: "turns_complete",
         activation: { roleId: "role", provider: "example-provider", model: "scripted", promptDigest: "d".repeat(64) },
         ...(options.missingRuntime ? {} : { runtime: { dshVersion: "fixture-runtime", roleboxVersion: "fixture-rolebox" } }),
         usage: { source: "host", inputTokens: 10, outputTokens: 5, costUsd: null },

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBenchmarkWorker } from "../../src/benchmark/process.ts";
+import { parseWorkerResult } from "../../src/benchmark/process-result.ts";
 import type { BenchmarkWorkerRequest } from "../../src/benchmark/types.ts";
 
 const workerPath = fileURLToPath(new URL("./fixtures/process-worker.ts", import.meta.url));
@@ -21,10 +22,10 @@ afterEach(() => {
   rmSync(workspace, { recursive: true, force: true });
 });
 
-function request(prompt = "normal"): BenchmarkWorkerRequest {
-  return { protocolVersion: 1, workspace, rolesDirectory: workspace,
+function request(mode = "normal"): BenchmarkWorkerRequest {
+  return { protocolVersion: 2, workspace, rolesDirectory: workspace,
     roleId: "fixture-role", provider: "fixture-provider", model: "fixture-model",
-    host: { plugins: [], env: [] }, prompt, timeoutMs: 1_000 };
+    host: { plugins: [], env: [] }, turns: [mode], timeoutMs: 1_000 };
 }
 
 function processExists(pid: number): boolean {
@@ -43,20 +44,60 @@ async function waitForFile(name: string): Promise<Record<string, unknown>> {
 }
 
 describe.skipIf(process.platform === "win32")("benchmark process worker", () => {
-  it("accepts a verified result independently of stdout and stderr", async () => {
+  it("accepts a verified v2 result independently of stdout and stderr", async () => {
     const result = await runBenchmarkWorker(request(), { workerPath });
     expect(result.status).toBe("completed");
     expect(result.output).toBe("fixture output");
+    expect(result.turns).toEqual([{ index: 0, output: "fixture output", chars: 14, truncated: false }]);
+    expect(result.stopReason).toBe("turns_complete");
     expect(result.usage).toEqual({ inputTokens: 2, outputTokens: 3, costUsd: null, source: "host" });
     expect(result.terminationConfirmed).toBe(true);
     expect(result.diagnostic).toBeUndefined();
     expect(result.runtime).toEqual({ dshVersion: "0.2.1-test", roleboxVersion: "2.0.0" });
   });
 
-  it.each(["malformed", "wrong-version", "wrong-activation", "missing-activation", "malformed-json", "missing", "oversized", "bad-runtime", "long-output", "long-diagnostic", "long-runtime"])("rejects the %s result", async mode => {
+  it("keeps every driven turn and the episode stop reason", async () => {
+    const input = request("turns");
+    input.turns = ["turns", "second"];
+    const result = await runBenchmarkWorker(input, { workerPath });
+    expect(result.status).toBe("completed");
+    expect(result.turns.map(turn => [turn.index, turn.output])).toEqual([
+      [0, "turn 1: turns"],
+      [1, "turn 2: second"],
+    ]);
+    expect(result.output).toBe("turn 2: second");
+    expect(result.stopReason).toBe("turns_complete");
+  });
+
+  it.each([
+    "malformed", "wrong-version", "missing-turns", "empty-turns", "output-mismatch", "turn-gap",
+    "turn-chars", "turn-oversized", "turn-budget", "too-many-turns", "bad-stop",
+    "noncompleted-turns-complete", "wrong-activation", "missing-activation", "malformed-json",
+    "missing", "oversized", "bad-runtime", "long-output", "long-diagnostic", "long-runtime",
+  ])("rejects the %s result", async mode => {
     const result = await runBenchmarkWorker(request(mode), { workerPath });
     expect(result.status).toBe("infra_error");
     expect(result.output).toBe("");
+    expect(result.turns).toEqual([]);
+    expect(result.stopReason).toBe("not_started");
+    expect(result.terminationConfirmed).toBe(true);
+  });
+
+  it("accepts observations evidence through the worker result parser", async () => {
+    const result = await runBenchmarkWorker(request("observations"), { workerPath });
+    expect(result.status).toBe("completed");
+    expect(result.observations).toMatchObject({
+      turns: { count: 3, completed: 2 },
+      loops: [{ phase: "complete", rounds: 2, failed: false }],
+      functions: { active: ["checkpoint"], states: { checkpoint: { phase: "active", turn: 1 } } },
+      hooks: { "record-tool": { roleId: "fixture", invocations: 1, failures: 0 } },
+    });
+  });
+
+  it("rejects a malformed observation tree instead of scoring it", async () => {
+    const result = await runBenchmarkWorker(request("bad-observations"), { workerPath });
+    expect(result.status).toBe("infra_error");
+    expect(result.observations).toBeUndefined();
     expect(result.terminationConfirmed).toBe(true);
   });
 
@@ -76,6 +117,8 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
   it("preserves a worker-confirmed task timeout", async () => {
     const result = await runBenchmarkWorker(request("task-timeout"), { workerPath });
     expect(result.status, result.diagnostic).toBe("task_timeout");
+    expect(result.stopReason).toBe("turn_failed");
+    expect(result.turns).toHaveLength(1);
     expect(result.terminationConfirmed).toBe(true);
   });
 
@@ -87,13 +130,15 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(processExists(descendant.pid)).toBe(false);
   });
 
-  it("preserves a worker-confirmed task failure", async () => {
+  it("preserves a worker-confirmed task failure with its partial turn evidence", async () => {
     const result = await runBenchmarkWorker(request("task-failure"), { workerPath });
     expect(result.status, result.diagnostic).toBe("task_failure");
+    expect(result.stopReason).toBe("turn_failed");
+    expect(result.turns).toHaveLength(1);
     expect(result.terminationConfirmed).toBe(true);
   });
 
-  it.each(["leak-output", "leak-diagnostic", "leak-runtime"])("redacts explicitly forwarded values from %s and invalidates scoring", async mode => {
+  it.each(["leak-output", "leak-turns", "leak-diagnostic", "leak-runtime"])("redacts explicitly forwarded values from %s and invalidates scoring", async mode => {
     const secret = "synthetic-test-value";
     process.env.BENCHMARK_TEST_ALLOWED = secret;
     const input = request(mode);
@@ -103,6 +148,34 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(JSON.stringify(result)).not.toContain(secret);
     expect(result.usage).toEqual({ inputTokens: 2, outputTokens: 3, costUsd: null, source: "host" });
     expect(result.diagnostic).toContain("redacted");
+    // The redacted result must stay a valid v2 record: retained turn evidence
+    // keeps its chars invariant, the final output mirrors the last turn, the
+    // incomplete episode records a turn failure and no observation/host
+    // evidence is kept from an invalidated trial.
+    expect(result.turns).toHaveLength(1);
+    expect(result.turns[0]!.chars).toBe(result.turns[0]!.output.length);
+    expect(result.output).toBe(result.turns[0]!.output);
+    expect(result.stopReason).toBe("turn_failed");
+    expect(result.observations).toBeUndefined();
+    expect(result.activation).toBeUndefined();
+    expect(parseWorkerResult(result, input)).toBeDefined();
+  });
+
+  it("redacts an allowed value whose escaped form is what the JSON result carries", async () => {
+    const secret = 'synthetic-"quoted"\\value';
+    process.env.BENCHMARK_TEST_ALLOWED = secret;
+    const input = request("leak-output");
+    input.host.env = ["BENCHMARK_TEST_ALLOWED"];
+    // The worker writes the raw value, but any JSON serialization of the
+    // result escapes it; the raw form alone must not be the detector.
+    const simulated = JSON.stringify({ output: `answer ${secret}` });
+    expect(simulated).not.toContain(secret);
+    const result = await runBenchmarkWorker(input, { workerPath });
+    expect(result.status, result.diagnostic).toBe("invalid");
+    expect(result.turns[0]!.output).toContain("[redacted]");
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(result.diagnostic).toContain("redacted");
+    expect(parseWorkerResult(result, input)).toBeDefined();
   });
 
   it("redirects storage and only inherits explicitly allowed credentials", async () => {
@@ -141,6 +214,7 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     const result = await runBenchmarkWorker(request("cancel"), { signal: controller.signal, workerPath });
     expect(result.status).toBe("cancelled");
     expect(result.terminationConfirmed).toBe(true);
+    expect(result.stopReason).toBe("not_started");
     expect(existsSync(join(workspace, "started.json"))).toBe(false);
   });
 

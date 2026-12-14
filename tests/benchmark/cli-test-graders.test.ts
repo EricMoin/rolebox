@@ -1,0 +1,167 @@
+import { spawnProcess } from "../../scripts/node-process.ts";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repository = fileURLToPath(new URL("../../", import.meta.url));
+const entry = process.env.ROLEBOX_BENCH_TEST_ENTRY ? resolve(process.env.ROLEBOX_BENCH_TEST_ENTRY) : join(repository, "src", "cli", "main.ts");
+const packageVersion = (JSON.parse(await readFile(join(repository, "package.json"), "utf8")) as { version: string }).version;
+let root: string;
+let env: Record<string, string>;
+let cacheContents: string;
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "rolebox-bench-graders-cli-"));
+  env = {
+    PATH: process.env.PATH ?? "", HOME: join(root, "home"), DSH_HOME: join(root, "dsh"),
+    XDG_CONFIG_HOME: join(root, "xdg-config"), XDG_DATA_HOME: join(root, "xdg-data"),
+    XDG_CACHE_HOME: join(root, "xdg-cache"), ROLEBOX_CONFIG_DIR: join(root, "config"),
+    ROLEBOX_DATA_DIR: join(root, "data"), TMPDIR: join(root, "tmp"),
+    ROLEBOX_ENGINE_RECOVERY: "off", ROLEBOX_HOT_RELOAD: "false", NO_COLOR: "1",
+  };
+  for (const name of ["HOME", "DSH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "ROLEBOX_CONFIG_DIR", "ROLEBOX_DATA_DIR", "TMPDIR"]) {
+    await mkdir(env[name]!, { recursive: true, mode: 0o700 });
+  }
+  await mkdir(join(env.ROLEBOX_DATA_DIR!, "cache"), { recursive: true, mode: 0o700 });
+  cacheContents = JSON.stringify({ latestVersion: packageVersion, checkedAt: new Date().toISOString() });
+  await writeFile(join(env.ROLEBOX_DATA_DIR!, "cache", "version-check.json"), cacheContents, { mode: 0o600 });
+});
+
+afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = spawnProcess([process.execPath, entry, "bench", ...args], {
+    cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const deadline = setTimeout(() => child.kill("SIGKILL"), 30_000);
+  try {
+    const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    return { code, stdout, stderr };
+  } finally { clearTimeout(deadline); }
+}
+
+function jsonOutput<T = Record<string, unknown>>(output: string): T {
+  return JSON.parse(output.slice(output.indexOf("{")));
+}
+
+async function fullChain(): Promise<string> {
+  const suite = join(root, "full-chain");
+  const initialized = await cli("init", suite, "--template", "full-chain");
+  expect(initialized.code, initialized.stderr).toBe(0);
+  return suite;
+}
+
+describe("bench test-graders CLI (offline)", () => {
+  it("validates a full-chain suite and runs every grader self-test without a provider", async () => {
+    const suite = await fullChain();
+    const validation = await cli("validate", suite);
+    expect(validation.code, validation.stderr).toBe(0);
+    expect(jsonOutput(validation.stdout)).toMatchObject({
+      valid: true,
+      suite: "full-chain",
+      cases: 14,
+      trials: 14,
+      primaryRoleId: "coordinator",
+      roles: [{ id: "coordinator" }, { id: "reviewer" }],
+      judgeConfigured: true,
+      judgeInheritsHostPlugins: true,
+      graders: { tests: 18, coverage: { complete: true } },
+    });
+
+    const json = await cli("test-graders", suite);
+    expect(json.code, json.stderr).toBe(0);
+    const report = jsonOutput<{ suite: string; tests: Array<{ id: string; kind: string; matched: boolean; observed: { verdict: string } }>; coverage: { complete: boolean } }>(json.stdout);
+    expect(report.suite).toBe("full-chain");
+    expect(report.tests).toHaveLength(18);
+    expect(report.tests.every(test => test.matched)).toBe(true);
+    expect(report.coverage.complete).toBe(true);
+
+    const text = await cli("test-graders", suite, "--format", "text");
+    expect(text.code, text.stderr).toBe(0);
+    const lines = text.stdout.trim().split("\n");
+    expect(lines).toHaveLength(19); // 18 tests + coverage summary
+    expect(lines[0]).toContain("equals-pass [equals] expected pass, observed pass: match");
+    expect(lines.at(-1)).toBe("Coverage: complete; 18/18 tests matched");
+    // No judged run evidence exists in a self-test.
+    expect(text.stdout).not.toContain("judgeUsage");
+    expect(text.stdout).not.toContain("EXAMPLE_API_KEY=");
+  }, 60_000);
+
+  it("exits 1 when a grader behavior mismatches while coverage stays complete", async () => {
+    const suite = await fullChain();
+    const gradersPath = join(suite, "graders.jsonl");
+    const lines = (await readFile(gradersPath, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const equalsFail = lines.find(line => line.id === "equals-fail");
+    // Keep the negative expectation so coverage stays complete; only the
+    // observed behavior changes.
+    equalsFail.input.output = "READY";
+    await writeFile(gradersPath, `${lines.map(line => JSON.stringify(line)).join("\n")}\n`);
+
+    const result = await cli("test-graders", suite);
+    expect(result.code, result.stderr).toBe(1);
+    const report = jsonOutput<{ tests: Array<{ id: string; matched: boolean; expected: { verdict: string }; observed: { verdict: string }; error?: string }>; coverage: { complete: boolean } }>(result.stdout);
+    expect(report.coverage.complete).toBe(true);
+    const mismatch = report.tests.find(test => test.id === "equals-fail")!;
+    expect(mismatch.matched).toBe(false);
+    expect(mismatch.expected.verdict).toBe("fail");
+    expect(mismatch.observed.verdict).toBe("pass");
+    expect(mismatch.error).toBeDefined();
+    expect(result.stdout).not.toContain("NOT-READY");
+  }, 60_000);
+
+  it("exits 2 for an invalid suite, a missing graders file or incomplete coverage", async () => {
+    const missing = await cli("test-graders", join(root, "does-not-exist"));
+    expect(missing.code).toBe(2);
+    expect(missing.stderr).toContain("Benchmark suite does not exist");
+
+    const response = join(root, "response");
+    expect((await cli("init", response)).code).toBe(0);
+    const noGraders = await cli("test-graders", response);
+    expect(noGraders.code).toBe(2);
+    expect(noGraders.stderr).toContain("Configure graders");
+
+    const suite = await fullChain();
+    const gradersPath = join(suite, "graders.jsonl");
+    const lines = (await readFile(gradersPath, "utf8")).trim().split("\n")
+      .filter(line => !line.includes('"id":"judge-timeout"') && !line.includes('"id":"judge-infra"'));
+    await writeFile(gradersPath, `${lines.join("\n")}\n`);
+    const incomplete = await cli("test-graders", suite, "--format", "text");
+    expect(incomplete.code).toBe(2);
+    expect(incomplete.stdout).toContain("Missing coverage: llm_judge infra or timeout sample");
+    expect(incomplete.stdout).toContain("Coverage: incomplete");
+
+    const invalidated = await cli("validate", suite);
+    expect(invalidated.code).not.toBe(0);
+    expect(invalidated.stderr + invalidated.stdout).toContain("Grader self-tests are incomplete");
+  }, 60_000);
+
+  it("rejects a v1 suite for test-graders unless it upgrades cleanly", async () => {
+    const suite = await fullChain();
+    // Upgrading a v2 suite to v1 is not a real v1 file; the loader must reject
+    // unsupported versions instead of silently running graders.
+    const suitePath = join(suite, "suite.yaml");
+    const source = await readFile(suitePath, "utf8");
+    await writeFile(suitePath, source.replace("schemaVersion: 2", "schemaVersion: 9"));
+    const result = await cli("test-graders", suite);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("invalid or unsupported fields");
+
+    // A genuine v1 suite has no graders key, so self-tests are not configured.
+    const minimal = join(root, "v1");
+    await mkdir(join(minimal, "role"), { recursive: true });
+    await writeFile(join(minimal, "role", "role.yaml"), "name: Role\ndescription: Role\nprompt: Do work.\n");
+    await writeFile(join(minimal, "cases.jsonl"), `${JSON.stringify({ id: "one", prompt: "Say hi", assertions: [{ kind: "equals", value: "hi" }] })}\n`);
+    await writeFile(join(minimal, "suite.yaml"), [
+      "schemaVersion: 1", "id: v1", "target:", "  host: dsh", "  role: ./role",
+      "  provider: example-provider", "  model: model-name", "dataset: cases.jsonl", "",
+    ].join("\n"));
+    const upgraded = await cli("validate", minimal);
+    expect(upgraded.code, upgraded.stderr).toBe(0);
+    expect(jsonOutput(upgraded.stdout)).toMatchObject({ valid: true, upgradedFromV1: true, graders: null });
+    const v1Graders = await cli("test-graders", minimal);
+    expect(v1Graders.code).toBe(2);
+    expect(v1Graders.stderr).toContain("Configure graders");
+  }, 60_000);
+});

@@ -1,5 +1,5 @@
 import { assertBenchmarkInputsOutputDirectory, runBenchmark } from "./runner.ts";
-import { snapshotBenchmarkRole } from "./snapshot.ts";
+import { snapshotBenchmarkRoles } from "./snapshot.ts";
 import { BenchmarkSpecError, loadBenchmarkSuite } from "./spec.ts";
 import { compareBenchmarkRuns, type BenchmarkComparison } from "./compare.ts";
 import { parseBenchmarkRunRecord } from "./report.ts";
@@ -55,8 +55,8 @@ async function pause(milliseconds: number, signal?: AbortSignal): Promise<void> 
 async function probe(path: string, outputDirectory: string): Promise<Revision> {
   const loaded = await loadBenchmarkSuite(path);
   await assertBenchmarkInputsOutputDirectory(loaded, outputDirectory);
-  const snapshot = await snapshotBenchmarkRole(loaded.roleDirectory);
-  return { loaded, roleDigest: snapshot.digest, fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.roleId}` };
+  const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+  return { loaded, roleDigest: snapshot.digest, fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}` };
 }
 
 function invalidDiagnostic(error: unknown): string {
@@ -92,7 +92,9 @@ export async function watchBenchmark(path: string, options: BenchmarkWatchOption
     }
     const value = attempt.outcome.value;
     const unconfirmed = value.record.trials.some((trial) => !trial.result.terminationConfirmed || trial.grade.terminationConfirmed === false);
-    const matches = value.record.suiteDigest === attempt.revision.loaded.digest && value.record.roleDigest === attempt.revision.roleDigest;
+    const matches = value.record.suiteDigest === attempt.revision.loaded.digest
+      && value.record.roleDigest === attempt.revision.roleDigest
+      && value.record.primaryRoleId === attempt.revision.loaded.primaryRoleId;
     const current = !stopping && !unconfirmed && !attempt.stale && !attempt.controller.signal.aborted
       && desired?.fingerprint === attempt.revision.fingerprint && matches;
     options.onRun?.({ ...value, current, ...(baseline && current ? { comparison: compareBenchmarkRuns(baseline, value.record) } : {}) });

@@ -1,44 +1,30 @@
 import { describe, expect, it } from "vitest";
 import { benchmarkRecordDigest, compareBenchmarkRuns, renderBenchmarkComparisonHtml } from "../../src/benchmark/compare.ts";
-import type { BenchmarkRunRecord, BenchmarkTrial } from "../../src/benchmark/types.ts";
-
-function trial(caseId: string, repetition: number, pass: boolean): BenchmarkTrial {
-  return {
-    id: `${caseId}-${repetition}`, caseId, repetition,
-    result: {
-      protocolVersion: 1, status: "completed", output: pass ? "expected" : "other", terminationConfirmed: true,
-      durationMs: 10 + repetition * 10,
-      activation: { roleId: "example-role", provider: "example-provider", model: "model-name", promptDigest: "c".repeat(64) },
-      runtime: { dshVersion: "0.2.1-example", roleboxVersion: "2.0.0" },
-      usage: { source: "host", inputTokens: 10, outputTokens: 0, costUsd: null },
-    },
-    grade: { verdict: pass ? "pass" : "fail", assertions: [{ kind: "equals", passed: pass }] },
-  };
-}
+import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
+import { completedResult, role, ROLE_DIGEST, runRecord, trial, withRoles } from "./fixtures/records.ts";
 
 function run(id: string, outcomes = [true, false, false, false]): BenchmarkRunRecord {
-  return {
-    schemaVersion: 1, id, suiteId: "example", suiteDigest: "a".repeat(64), roleDigest: "b".repeat(64),
-    startedAt: "2026-10-22T00:00:00.000Z", completedAt: "2026-10-22T00:00:01.000Z",
-    status: "completed", isolation: "trusted-process", plannedTrials: 4, caseIds: ["one", "two"], repetitions: 2,
-    trials: outcomes.map((pass, index) => trial(index < 2 ? "one" : "two", index % 2, pass)),
-  };
+  const record = runRecord(outcomes.map((pass, index) => trial(index < 2 ? "one" : "two", index % 2, pass, {
+    id: `trial-${index}`,
+  })));
+  return { ...record, id };
 }
 
 function unscored(record: BenchmarkRunRecord, status: "infra_error" | "cancelled"): void {
   record.status = "incomplete";
-  record.trials[0]!.result.status = status;
+  record.trials[0]!.result = {
+    ...record.trials[0]!.result, status, turns: [], output: "", stopReason: "not_started",
+  };
   record.trials[0]!.grade = { verdict: "unscored", assertions: [] };
 }
 
 describe("historical benchmark comparisons", () => {
   it("compares complete role revisions using equal case weighting and ratio deltas", () => {
     const baseline = run("baseline");
-    const candidate = run("candidate", [true, true, true, false]);
-    candidate.roleDigest = "d".repeat(64);
-    candidate.trials.forEach((item) => { item.result.activation!.promptDigest = "e".repeat(64); });
+    const candidate = withRoles(run("candidate", [true, true, true, false]), [role("example-role", "d".repeat(64))]);
+    candidate.trials.forEach((item) => { item.result = { ...item.result, activation: { ...item.result.activation!, promptDigest: "e".repeat(64) } }; });
     const comparison = compareBenchmarkRuns(baseline, candidate);
-    expect(comparison).toMatchObject({ schemaVersion: 1, mode: "historical", comparable: true, complete: true, successRateDelta: 0.5 });
+    expect(comparison).toMatchObject({ schemaVersion: 2, mode: "historical", comparable: true, complete: true, successRateDelta: 0.5 });
     expect(comparison.compatibility).toEqual({ status: "comparable", reasons: [] });
     expect(comparison.cases.map((item) => [item.caseId, item.successRateDelta, item.change])).toEqual([
       ["one", 0.5, "improved"], ["two", 0.5, "improved"],
@@ -46,6 +32,8 @@ describe("historical benchmark comparisons", () => {
     expect(comparison.baseline.summary.successRate).toBe(0.25);
     expect(comparison.candidate.summary.successRate).toBe(0.75);
     expect(comparison.baseline.recordDigest).toBe(benchmarkRecordDigest(baseline));
+    expect(comparison.baseline.primaryRoleId).toBe("example-role");
+    expect(comparison.baseline.roles).toEqual([role("example-role")]);
     expect(comparison.warnings.join(" ")).toContain("not a fresh paired experiment");
     expect(comparison.warnings.join(" ")).toContain("environment variable values");
   });
@@ -91,7 +79,7 @@ describe("historical benchmark comparisons", () => {
 
   it("treats legacy missing runtime evidence as unverified while retaining readable scores", () => {
     const baseline = run("baseline");
-    baseline.trials.forEach((item) => { delete item.result.runtime; });
+    baseline.trials.forEach((item) => { item.result = { ...item.result, runtime: undefined }; delete item.result.runtime; });
     const result = compareBenchmarkRuns(baseline, run("candidate"));
     expect(result.compatibility.status).toBe("unverified");
     expect(result.comparable).toBe(false);
@@ -104,29 +92,41 @@ describe("historical benchmark comparisons", () => {
 
   it("rejects mixed and changed runtime versions", () => {
     const candidate = run("candidate");
-    candidate.trials[0]!.result.runtime!.dshVersion = "0.3.0";
+    candidate.trials[0]!.result = { ...candidate.trials[0]!.result, runtime: { dshVersion: "0.3.0", roleboxVersion: "2.0.0" } };
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.reasons.join(" ")).toContain("mixed runtime");
-    candidate.trials.forEach((item) => { item.result.runtime!.dshVersion = "0.3.0"; });
+    candidate.trials.forEach((item) => { item.result = { ...item.result, runtime: { dshVersion: "0.3.0", roleboxVersion: "2.0.0" } }; });
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.reasons.join(" ")).toContain("versions differ");
-    candidate.trials.forEach((item) => { item.result.runtime!.dshVersion = "0.2.1-example"; item.result.runtime!.roleboxVersion = "2.1.0"; });
+    candidate.trials.forEach((item) => { item.result = { ...item.result, runtime: { dshVersion: "0.2.1-example", roleboxVersion: "2.1.0" } }; });
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.status).toBe("incompatible");
   });
 
   it("checks actual observed routing rather than trusting only the suite digest", () => {
     const candidate = run("candidate");
-    candidate.trials[0]!.result.activation!.model = "other-model";
+    candidate.trials[0]!.result = { ...candidate.trials[0]!.result, activation: { ...candidate.trials[0]!.result.activation!, model: "other-model" } };
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.reasons.join(" ")).toContain("mixed observed");
-    candidate.trials.forEach((item) => { item.result.activation!.model = "other-model"; });
+    candidate.trials.forEach((item) => { item.result = { ...item.result, activation: { ...item.result.activation!, model: "other-model" } }; });
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.reasons.join(" ")).toContain("routes differ");
-    candidate.trials.forEach((item) => { item.result.activation!.model = "model-name"; item.result.activation!.provider = "other-provider"; });
+    candidate.trials.forEach((item) => { item.result = { ...item.result, activation: { ...item.result.activation!, model: "model-name", provider: "other-provider" } }; });
     expect(compareBenchmarkRuns(run("baseline"), candidate).compatibility.status).toBe("incompatible");
+  });
+
+  it("rejects a judge route mismatch even when the suite digest was reused", () => {
+    const baseline = run("baseline");
+    baseline.judge = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+    const candidate = run("candidate");
+    candidate.judge = { provider: "judge-provider", model: "other-judge", timeoutMs: 120_000 };
+    const result = compareBenchmarkRuns(baseline, candidate);
+    expect(result.compatibility.status).toBe("incompatible");
+    expect(result.compatibility.reasons.join(" ")).toContain("Judge configurations differ");
+    expect(result.baseline.judge).toEqual(baseline.judge);
+    expect(result.candidate.judge).toEqual(candidate.judge);
   });
 
   it("keeps execution failures scored while refusing incomplete overall or case deltas", () => {
     const candidate = run("candidate", [true, true, true, true]);
-    candidate.trials[0]!.result.status = "task_failure";
+    candidate.trials[0]!.result = { ...candidate.trials[0]!.result, status: "task_failure", stopReason: "turn_failed" };
     candidate.trials[0]!.grade = { verdict: "fail", assertions: [] };
-    candidate.trials[1]!.result.status = "task_timeout";
+    candidate.trials[1]!.result = { ...candidate.trials[1]!.result, status: "task_timeout", stopReason: "turn_failed" };
     candidate.trials[1]!.grade = { verdict: "fail", assertions: [] };
     expect(compareBenchmarkRuns(run("baseline"), candidate).candidate.summary.successRate).toBe(0.5);
     for (const status of ["infra_error", "cancelled"] as const) {
@@ -150,7 +150,7 @@ describe("historical benchmark comparisons", () => {
   it("does not verify an execution route when no model request was observed", () => {
     const candidate = run("candidate");
     candidate.trials.forEach((item) => {
-      item.result.status = "task_timeout";
+      item.result = { ...item.result, status: "task_timeout", stopReason: "turn_failed", turns: [{ index: 0, output: "partial", chars: 7, truncated: false }], output: "partial" };
       delete item.result.activation;
       item.grade = { verdict: "fail", assertions: [] };
     });
@@ -161,28 +161,29 @@ describe("historical benchmark comparisons", () => {
   });
 
   it("requires complete observations independently for each usage metric and preserves known zero", () => {
+    const baseline = run("baseline");
+    baseline.trials.forEach((item) => { item.result = { ...item.result, usage: { source: "host", inputTokens: 10, outputTokens: 0, costUsd: null } }; });
     const candidate = run("candidate");
-    candidate.trials.forEach((item) => { item.result.usage.inputTokens = 15; });
-    let result = compareBenchmarkRuns(run("baseline"), candidate);
+    candidate.trials.forEach((item) => { item.result = { ...item.result, usage: { source: "host", inputTokens: 15, outputTokens: 0, costUsd: null } }; });
+    let result = compareBenchmarkRuns(baseline, candidate);
     expect(result.usage.inputTokens.delta).toBe(20);
     expect(result.usage.outputTokens.delta).toBe(0);
     expect(result.usage.costUsd.delta).toBeNull();
     expect(result.usage.costUsd.baseline.observed).toBeNull();
-    candidate.trials[0]!.result.usage.inputTokens = null;
-    result = compareBenchmarkRuns(run("baseline"), candidate);
+    candidate.trials[0]!.result = { ...candidate.trials[0]!.result, usage: { ...candidate.trials[0]!.result.usage, inputTokens: null } };
+    result = compareBenchmarkRuns(baseline, candidate);
     expect(result.usage.inputTokens.delta).toBeNull();
     expect(result.usage.inputTokens.candidate).toMatchObject({ observed: 45, knownTrials: 3, unknownTrials: 1, complete: false });
     expect(result.usage.outputTokens.delta).toBe(0);
-    candidate.trials.forEach((item) => { item.result.usage = { source: "unavailable", inputTokens: null, outputTokens: null, costUsd: null }; });
-    result = compareBenchmarkRuns(run("baseline"), candidate);
+    candidate.trials.forEach((item) => { item.result = { ...item.result, usage: { source: "unavailable", inputTokens: null, outputTokens: null, costUsd: null } }; });
+    result = compareBenchmarkRuns(baseline, candidate);
     expect(result.usage.inputTokens.candidate.observed).toBeNull();
     expect(result.usage.inputTokens.delta).toBeNull();
   });
 
   it("includes task timeouts and failures in descriptive worker durations", () => {
     const candidate = run("candidate");
-    candidate.trials[0]!.result.durationMs = 100;
-    candidate.trials[0]!.result.status = "task_timeout";
+    candidate.trials[0]!.result = { ...candidate.trials[0]!.result, durationMs: 100, status: "task_timeout", stopReason: "turn_failed" };
     candidate.trials[0]!.grade = { verdict: "fail", assertions: [] };
     const result = compareBenchmarkRuns(run("baseline"), candidate);
     expect(result.duration.baseline).toEqual({ observedTrials: 4, complete: true, meanMs: 15, medianMs: 15, minMs: 10, maxMs: 20 });
@@ -198,7 +199,7 @@ describe("historical benchmark comparisons", () => {
     bad.trials[0]!.grade.verdict = "fail";
     expect(() => compareBenchmarkRuns(run("baseline"), bad)).toThrow("assertion grade");
     const overflow = run("candidate");
-    overflow.trials.forEach((item) => { item.result.usage.costUsd = Number.MAX_VALUE; });
+    overflow.trials.forEach((item) => { item.result = { ...item.result, usage: { ...item.result.usage, source: "host", inputTokens: 0, outputTokens: 0, costUsd: Number.MAX_VALUE } }; });
     expect(() => compareBenchmarkRuns(run("baseline"), overflow)).toThrow("numeric range");
   });
 
@@ -210,6 +211,14 @@ describe("historical benchmark comparisons", () => {
     expect(result.warnings.join(" ")).toContain("same run ID has different");
     expect(result.baseline.recordDigest).not.toBe(result.candidate.recordDigest);
   });
+
+  it("warns when participating role ids differ but the suite stays comparable", () => {
+    const baseline = run("baseline");
+    const candidate = withRoles(run("candidate"), [role("example-role", ROLE_DIGEST), role("reviewer", "9".repeat(64))]);
+    const result = compareBenchmarkRuns(baseline, candidate);
+    expect(result.compatibility.status).toBe("comparable");
+    expect(result.warnings.join(" ")).toContain("Participating role ids differ");
+  });
 });
 
 describe("benchmark record identity", () => {
@@ -218,7 +227,7 @@ describe("benchmark record identity", () => {
     const reordered = structuredClone(original);
     reordered.trials.reverse();
     reordered.caseIds.reverse();
-    reordered.trials[0]!.result.runtime = { roleboxVersion: "2.0.0", dshVersion: "0.2.1-example" };
+    reordered.trials[0]!.result = { ...reordered.trials[0]!.result, runtime: { roleboxVersion: "2.0.0", dshVersion: "0.2.1-example" } };
     const before = JSON.stringify(reordered);
     expect(benchmarkRecordDigest(reordered)).toBe(benchmarkRecordDigest(original));
     expect(JSON.stringify(reordered)).toBe(before);
@@ -228,18 +237,27 @@ describe("benchmark record identity", () => {
   it("binds all recorded evidence and normalizes optional undefined properties", () => {
     const original = run("example");
     const changed = structuredClone(original);
-    changed.trials[0]!.result.output = "different evidence";
+    changed.trials[0]!.result = { ...changed.trials[0]!.result, output: "different evidence", turns: [{ index: 0, output: "different evidence", chars: 18, truncated: false }] };
     expect(benchmarkRecordDigest(changed)).not.toBe(benchmarkRecordDigest(original));
     const optional = structuredClone(original);
-    optional.trials[0]!.result.diagnostic = undefined;
+    optional.trials[0]!.result = { ...optional.trials[0]!.result, diagnostic: undefined };
     expect(benchmarkRecordDigest(optional)).toBe(benchmarkRecordDigest(original));
     expect(benchmarkRecordDigest(JSON.parse(JSON.stringify(optional)))).toBe(benchmarkRecordDigest(original));
+  });
+
+  it("rejects schema v1 records instead of digesting unreadable evidence", () => {
+    const original = run("example");
+    expect(() => benchmarkRecordDigest({ ...original, schemaVersion: 1 } as unknown as BenchmarkRunRecord)).toThrow("schema v1");
   });
 });
 
 describe("historical comparison HTML", () => {
-  it("renders percentage points, unavailable costs and evidence in offline HTML", () => {
-    const comparison = compareBenchmarkRuns(run("baseline"), run("candidate", [true, true, true, false]));
+  it("renders percentage points, unavailable costs and role/judge evidence in offline HTML", () => {
+    const baseline = run("baseline");
+    baseline.judge = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+    const candidate = run("candidate", [true, true, true, false]);
+    candidate.judge = baseline.judge;
+    const comparison = compareBenchmarkRuns(baseline, candidate);
     const html = renderBenchmarkComparisonHtml(comparison);
     expect(html).toContain("+50.0 pp");
     expect(html).toContain("costUsd");
@@ -247,6 +265,8 @@ describe("historical comparison HTML", () => {
     expect(html).toContain(comparison.baseline.recordDigest);
     expect(html).toContain("default-src 'none'");
     expect(html).toContain("not a fresh paired experiment");
+    expect(html).toContain("example-role (primary)");
+    expect(html).toContain("judge-provider/judge-model");
   });
 
   it("escapes all text derived from records and comparison diagnostics", () => {
