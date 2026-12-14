@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **`rolebox bench` moves to schema v2 and measures the full rolebox chain** — Suites can name a primary role plus up to 16 teammates, drive up to 20 ordered turns with a deterministic `stopWhen`, and grade with `regex`, `json_schema`, allowlisted `observed` selectors and a separate LLM judge. A new `bench test-graders` command runs suite-local grader self-tests offline with canned judge responses, and `validate` checks grader coverage. Reports, SQLite records, baselines and comparisons are v2; a v1 suite is upgraded at load, while v1 run records are rejected with a migration message. `init --template full-chain` writes a neutral multi-role starter that covers skills, references, functions, hooks, memory, team, graph, loop, subagents and judge, including one multi-turn integration case that exercises the whole chain. See [docs/benchmarks.md](docs/benchmarks.md) and [docs/cli.md](docs/cli.md#bench-subcommand).
+
+- **DSH runs role-scoped custom hooks and function activation** — Each role gets its own custom-hook registry on `chat.message`, `tool.execute.before/after` and `event`, and a per-session function kernel that auto/prefix-activates functions, observes tools/signals, evaluates gates/transitions at turn end and renders active functions and artifacts. Hook `inject` corrections reach a later prompt. `system.transform`, `hooks.builtin`, `hooks.recovery`, function handler modules, auto-continuation and `|loop|` prefix dispatch remain unsupported on DSH. Reference: [skills/rolebox-config/references/runtime.md](skills/rolebox-config/references/runtime.md), [skills/rolebox-config/references/assets.md](skills/rolebox-config/references/assets.md).
+
+### Bug Fixes
+
+- **DSH team delivery recognizes a creator session whose cwd is a symlink** — The team session adapter compares real paths when matching a member session to its workspace, so a session recorded through a symlinked root (macOS temp directories, symlinked project paths) is no longer treated as a foreign session. Its team wake is delivered instead of pausing the team with "Host did not confirm event delivery; cursor retained, team paused". Peer sessions and the workspace-ownership rules are unchanged.
+
+- **Loop dispatch on DSH resolves the acting role** — `loop_start` previously used the live session id as the agent, so the dispatch adapter could not find a subagent provider and the loop ended in `error`. Loop tools now accept an optional agent resolver; the DSH entry passes the acting role id, and a two-round loop completes normally. OpenCode/Pi behavior is unchanged when no resolver is supplied.
+
 ## 2.8.0
 
 2.8.0 hardens host boundaries and the shared runtime after a full audit pass. DSH Workbench preloads rolebox's hashline tools and guides the model through them by default, direct dispatch exposes `approve_task` and `reject_task` for HITL pauses, and role definitions retain their `notifications` and `extensions` blocks. LSP rename now applies validated workspace edits, Pi reads native session branches and creates forks through the host session API, the graph engine enforces loop soundness with run-scoped approval expiry and immediate write transactions, dispatch scopes budgets and terminal finalization, Codex bounds execution connections and MCP framing, and CLI, web, terminal, LSP, TUI, skill sync, memory, hot reload and shutdown paths close their audit findings. The behavior changes an existing deployment may notice are recorded under Upgrade Notes.

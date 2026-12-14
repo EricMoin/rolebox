@@ -22,10 +22,13 @@
   read-modify-write across processes via an advisory `<file>.lock`, but callers
   that separately load, modify and save are not transactionally merged across
   processes.
-- **Host hook boundaries:** DSH and Codex do not install rolebox host hook handlers,
-  so `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect
-  there; Antigravity installs its native lifecycle hooks rather than custom hook
-  modules. See [hooks.md](hooks.md).
+- **Host hook boundaries:** Codex installs no rolebox host hook handlers, so
+  `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect
+  there. DSH runs `hooks.custom` for the acting role on `chat.message`,
+  `tool.execute.before/after` and `event`, but still does not compose
+  `hooks.builtin`/`hooks.recovery` or `system.transform`. Antigravity installs
+  its native lifecycle hooks rather than custom hook modules. See
+  [hooks.md](hooks.md).
 
 ## Pi (plugin platform) parity
 

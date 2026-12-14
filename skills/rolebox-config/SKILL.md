@@ -50,8 +50,9 @@ and updates with rolebox. Put user configuration in the locations described by
 the references. Configure only the task the user authorized; enabling a workflow
 does not grant permission for external actions or override host permissions.
 
-Host boundaries change what takes effect: DSH does not install rolebox host hooks,
-Codex installs no PluginCore hooks/hot-reload/extensions, and safety limits
+Host boundaries change what takes effect: DSH runs role-scoped custom hooks and
+function activation/observation but not `system.transform`, `hooks.builtin` or
+`hooks.recovery`; Codex installs no PluginCore hooks/hot-reload/extensions, and safety limits
 (web/browser SSRF and credential handling, LSP environment/project detection,
 terminal regex windows, screenshot path confinement) are enforced as described in
 [Runtime features](references/runtime.md). Do not claim a setting works because

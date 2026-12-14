@@ -272,9 +272,36 @@ instead of being loaded. Duplicate detection fingerprints the base prompt,
 objective, agent and mode together. The `loop_*` status, history, output and
 cancel tools only resolve loops owned by the calling origin session.
 
-DSH's function listing does not itself activate `|name|` instructions. Codex MCP
-does not install rolebox's prompt-transform hooks in Codex. Use an explicit task
-or loaded skill on hosts where persistent function activation is unavailable.
+### Functions on DSH
+
+DSH runs functions through a per-session kernel. On the first turn-admitting
+step it activates the role's `auto_activate` list (locked when `locked: true`),
+initializes runtime state and runs `on: activate` observe injections. On a
+genuine user message it also parses a line-start `|name|` or `|name:args|` block,
+keeps only names owned by the acting role, activates them and removes the block
+from the admitted step. If the host rejects message replacement, activation
+still happens and the prefix remains visible; a debug record notes it.
+
+Active functions render a `## Active functions` block plus an
+`## Active artifact: <name>` block for each `consumes` tag. `on: tool_after`
+observe reacts to tools (including `signal`), can set evidence, capture
+assistant text or tool payloads into artifacts, sync todo state and `inject`
+corrections. At each `turn/end` the kernel captures trailing assistant text,
+increments the turn, evaluates `gate` and `transitions`, activates/deactivates
+functions, and records `phase`/`turn`/evidence/tool names as observations.
+
+Limits on DSH: function handler modules (`onIdle`/`onToolAfter` from `handlers`),
+auto-continuation (`continue_until`, cooldown, `[auto-continue]` reminders), HITL
+gate timeouts, `|loop|` prefix dispatch, cross-role function/hook execution, and
+function-state persistence across host restarts are unsupported. Start loops
+with the `loop_start` tool. Function state is in-memory for the process/session,
+so DSH never writes `.rolebox/function-state*` behind the host's back. A role
+with no hooks or functions still boots normally; every runtime listener returns
+immediately.
+
+Codex MCP does not install rolebox's prompt-transform hooks in Codex. Use an
+explicit task or loaded skill on hosts where persistent function activation is
+unavailable.
 
 ## Diagnose missing resources
 

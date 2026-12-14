@@ -372,14 +372,39 @@ UI-owned Codex conversations, and it does not install PluginCore hot reload,
 extensions, recovery or a role switcher. Native-agent files and graph execution do
 not change that boundary.
 
-DSH does not install rolebox host hooks. Its plugin entry does not compose the shared
-`HookService`/hook pipeline, so `hooks.custom` declarations (and the built-in/recovery hook
-handlers behind `hooks.builtin` / `hooks.recovery`) have no effect on DSH, including
-`chat.message`, `tool.execute.before`, `tool.execute.after`, `system.transform` and `event`.
-DSH delivers role prompts/context through the host `systemPrompt` registry (full profiles),
-restricts tools through the DSH role-tool guard/discovery adapters, and wires memory
-recall/scout separately in the DSH entry; do not rely on hook modules for those behaviors on
-DSH.
+DSH runs custom hooks through a role-scoped turn runtime. Each role gets its own
+`CustomHookRegistry`; a hook declared by role R only runs when R is the acting role
+for the session. Graph-worker sessions are excluded. `hooks.builtin` and
+`hooks.recovery` are still not composed on DSH, and the shared `HookService` is not
+installed.
+
+| `hooks.custom` event | DSH seam | Behavior |
+| --- | --- | --- |
+| `chat.message` | `agent/pre-step` (before), `session/event` `turn/end` (after) | Input `{ text }` is the admitted message (genuine user or synthetic rolebox/dispatch notice). Before hooks observe/`inject`; they cannot rewrite the message text. After hooks run once per completed turn. |
+| `tool.execute.before` | `tools/pre-execute` waterfall | Input `{ tool, args }`; args are frozen. The listener always calls `next()` and returns its decision. |
+| `tool.execute.after` | `tools/post-execute` waterfall | Input `{ tool, args, output }`; `output` is a bounded text projection with an error marker. The listener returns `next()` unchanged. |
+| `event` | `session/event` | Canonical types: `turn/start`→`session.status`, `turn/end`→`session.idle`, `assistant/message`→`message.updated`, `tool/result`→`part.updated`, `session/disposed`→`session.deleted`. Properties carry `sessionID`, `rawType` and a turn-end reason kind; no message content. |
+| `system.transform` | — | Accepted by the parser but **not invoked on DSH**; the DSH prompt registry is a synchronous section seam without the shared hook phases. |
+
+A failed, blocked or aborted turn still runs the `event` hooks, but the
+`chat.message` after hook runs only once for a turn whose reason is
+`completed`.
+
+Hook modules resolve relative to their declaring role directory. A module that
+fails to load is logged and skipped; the rest of the role's hooks and functions
+still run. Hook failures are contained and counted; hook `inject(text)` appends a
+correction that appears in a later model request. Tool before/after hooks cannot
+rewrite arguments or short-circuit a tool. A re-apply clears the module cache so
+edited hook code is re-imported, and disposal runs each module's `onDispose`.
+
+DSH also runs rolebox functions natively; see
+[assets.md](assets.md#functions-on-dsh). Teams on DSH require a mounted
+session-persistence service (the benchmark host mounts the packaged JSONL
+module); `team_create` otherwise reports that durable team sessions are
+disabled. Loop dispatch resolves the acting role rather than the live session
+id, so a multi-round loop can complete. Prompt/context delivery still uses the
+host `systemPrompt` registry (full profiles); memory recall/scout are wired
+separately in the DSH entry.
 
 Pi runtime notes: the Pi system prompt no longer advertises withheld `loop_*` tools or
 `/stop-loop` (orchestration is graph-only; `/stop-loop` remains registered but unadvertised).

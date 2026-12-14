@@ -1,144 +1,102 @@
 # Benchmarks on dsh
 
-> Part of the rolebox documentation. See [CLI reference](cli.md#bench-subcommand) for the command surface and the [infrastructure design](benchmark-infrastructure-design.md) for future work.
+> Part of the rolebox documentation. See [CLI reference](cli.md#bench-subcommand) for the command surface and the [infrastructure design](benchmark-infrastructure-design.md) for the implemented-v2 status.
 
-The benchmark implementation runs a self-contained role in a real dsh primary session, scores its final response or working files, and saves the evidence locally. Workspace cases can run trusted local checks against the role's resulting files. It supports `init`, `validate`, `doctor`, `run`, `watch`, `report`, `baseline`, and historical `compare`. The broader design is not fully implemented.
+`rolebox bench` measures the full rolebox feature chain in a real dsh host: role
+activation, prompt/context, skills, references, functions, hooks, memory, team,
+graph, loop and subagents. Each trial runs in a separate trusted local process
+with a frozen multi-role snapshot, a fresh workspace and private runtime state.
+Suites can also grade captured files, run trusted local checks, evaluate
+allowlisted observations and ask a separate LLM judge. `bench test-graders`
+verifies the grading contract offline without any model call.
 
-Each trial gets a separate process, workspace, home, and runtime state, including private HOME, DSH home, XDG config/data/cache/state, rolebox data/config and temporary directories. The role is frozen before execution, and the adapter checks the activated role prompt and the actual top-level provider/model route. A trial is one case executed once; increasing `repetitions` creates independent trials rather than retrying a failed answer until it passes.
+The suite/case schema is **v2**. A `schemaVersion: 1` suite is upgraded in memory
+at load (`teammates: []`, no judge or grader self-tests); saved run records are
+v2 only.
 
 ## First run
 
-Use Node.js 26.4 or newer on a system with POSIX process groups. Windows execution is currently unsupported. You also need a compatible, complete dsh installation and a trusted dsh plugin that registers the provider you intend to evaluate. The benchmark does not automatically load your normal dsh profile or credentials.
+Use Node.js 26.4 or newer on a system with POSIX process groups. Windows
+execution is unsupported. You also need a compatible, complete dsh installation
+and a trusted provider plugin. The benchmark does not load your normal dsh
+profile or credentials.
 
 ```bash
 rolebox bench init output-quality
+rolebox bench init code-quality --template code-fix
+rolebox bench init full-chain --template full-chain
 ```
 
-This creates a new directory and refuses to overwrite an existing one. Its parent directory must already exist.
-
-```text
-output-quality/
-  suite.yaml
-  cases.jsonl
-  role/
-    role.yaml
-  README.md
-```
-
-The starter includes three simple cases. Configure `target.provider`, `target.model`, and `host.plugins` in `suite.yaml` before running. Replace the starter role with the self-contained role you want to measure, or point `target.role` at its directory.
+`init` refuses to overwrite an existing directory. The default `response`
+template has three text cases; `code-fix` ships a broken module plus separate
+checks; `full-chain` is a multi-role suite that exercises every capability
+family (below). Configure `target.provider`, `target.model`, `host.plugins` and
+`host.env` before running.
 
 ```bash
 rolebox bench validate output-quality
+rolebox bench test-graders output-quality   # when graders.jsonl is configured
 rolebox bench doctor output-quality
 rolebox bench run output-quality --output benchmark-results
-```
-
-`run` prints a result directory and progress as each trial finishes. Use that directory to generate a report; replace `RUN_ID` below with its final path component.
-
-```bash
 rolebox bench report benchmark-results/RUN_ID
-rolebox bench report benchmark-results/RUN_ID --format json
 ```
 
-The default report files are `report.html` and `report.json` inside the run directory. Pass `--output report.html` or another destination to choose a file. HTML reports are standalone and work offline. Without `run --output`, results go under the rolebox data directory's `benchmarks/` subdirectory.
+`run` prints a result directory and per-trial progress. Without `--output`
+results go under the rolebox data directory's `benchmarks/` subdirectory. HTML
+reports are standalone and work offline.
 
-From a source checkout, the equivalent entry point is `node --import tsx src/cli/main.ts bench <subcommand>`.
+From a source checkout the equivalent entry point is
+`node --import tsx src/cli/main.ts bench <subcommand>`.
 
-## A code repair benchmark
+### The `full-chain` template
 
-```bash
-rolebox bench init code-quality --template code-fix
-```
-
-The `response` template remains the default. `code-fix` creates a small JavaScript module with a real bug: `sum([])` throws instead of returning zero. It includes a role instructed to edit the actual working file, a case, and dependency-free checks using Node.js and its built-in assertions:
+`init --template full-chain` writes:
 
 ```text
-code-quality/
+full-chain/
   suite.yaml
   cases.jsonl
-  role/role.yaml
-  fixtures/sum/src/sum.mjs
-  checks/sum/check.mjs
+  graders.jsonl
   README.md
+  provider.example.mjs
+  roles/
+    coordinator/          # primary role: skill, reference, function, hook, subagent
+    reviewer/             # teammate that publishes exactly one PEER_OK message
+  fixtures/
+    sum/src/sum.mjs
+    hook/note.txt
+  checks/
+    sum/check.mjs
+  grader-fixtures/
+    command-ok/check.mjs
+    command-fail/check.mjs
+    file/note.txt
 ```
 
-The fixture contains the source the model may edit. The separate checks exercise ordinary, empty, negative, fractional, and immutable inputs. A successful final explanation alone cannot pass the checks. Configure the provider/model and trusted plugins as in the first-run instructions; the template does not supply a provider or call a model during creation. For workspace cases, the benchmark adapter mounts dsh's native filesystem tools and observation policy; `doctor` checks their package availability. You do not need to add filesystem tools to `host.plugins` yourself.
+The capability cases cover `equals`, `regex`, `json_schema`, workspace
+file/command assertions, skill loading, reference loading, function activation,
+a custom hook, memory, a two-node graph, a two-round loop, an `llm_judge`
+assertion, and a deterministic multi-turn team delivery. `full-chain-integration`
+is one multi-turn episode that triggers the skill, reference, memory, function,
+hook, graph, loop and team families in a single session and finishes with
+`FULL_CHAIN_DONE`; its assertions check every family's observation. The team
+cases send exactly one event and require `team.errors` to stay at zero, so a
+paused or errored member fails the case instead of passing silently. The grader
+self-tests contain one positive and one negative sample for every assertion kind
+used, plus `llm_judge` infrastructure and timeout samples. All placeholders are
+neutral (`example-provider`, `model-name`, `EXAMPLE_API_KEY`,
+`EXAMPLE_BASE_URL`); never commit credentials.
 
-Before spending model tokens, verify the checks locally:
-
-```bash
-cd code-quality
-node checks/sum/check.mjs fixtures/sum
-```
-
-This must fail on the starter's empty-array bug. Copy the fixture to a temporary directory, add `0` as the initial value to `reduce`, and point the same check at that copy; it should pass. Keep the original fixture defective for actual benchmark runs. The generated README includes this check; there is no general `test-graders` command yet.
-
-Run the suite and save a baseline, then edit `role/role.yaml` and use `watch --baseline` to compare results. The HTML run report shows before/after file evidence and check output, while the historical comparison shows the change in pass rates. Changes to fixture or check contents change the suite digest and require a new baseline.
-
-## Feedback while editing
-
-```bash
-rolebox bench watch output-quality --output benchmark-results
-```
-
-Watch runs the initial valid suite immediately, then polls the suite, cases, workspace fixtures/checks, and role snapshot for content changes. By default it polls every 500 milliseconds and waits for 300 milliseconds of stable input after a change. Formatting-only suite changes and unchanged content do not trigger another run. It executes the full plan configured in `suite.yaml`; choose a small case set and repetition count for interactive feedback. Each execution can make model requests and has the same per-trial timeout as `run`.
-
-If a save changes the revision or leaves invalid configuration, watch cancels the previous run and waits for its cleanup before starting another. Invalid input produces a static diagnostic and pauses model execution until it is valid again. Rapid saves are combined into the latest stable revision. A revision never changes underneath an already-running trial.
-
-Old run directories remain available for audit. Completion feedback distinguishes the current revision from superseded results; an old run finishing during cancellation is not the current role's score. Stopping watch waits for the active run to finish cleanup. An unexpected run error or unconfirmed worker termination stops watch entirely, because safely starting another revision would require proof that the previous workers stopped.
-
-The result directory must be outside the role, fixture, and checks directories, including through symlinks. This prevents generated results from becoming watched input. Add `--baseline <name>` for historical feedback as described below. A normally returned infrastructure failure does not automatically retry unchanged input; save a changed valid revision to run again.
-
-## Comparing role edits with a baseline
-
-Save a complete run before editing the role, then use its name for feedback:
-
-```bash
-rolebox bench baseline set main benchmark-results/BASELINE_RUN_ID
-rolebox bench baseline show main
-rolebox bench watch output-quality --output benchmark-results --baseline main
-```
-
-`baseline set` captures the full validated run record in a local SQLite catalog under the rolebox data directory at `benchmarks/baselines/baselines.sqlite`. It accepts complete scored runs, including runs containing task failures. It rejects incomplete runs. Names contain 1–64 letters, digits, underscores, or hyphens and must start with a letter or digit. Names are case-sensitive.
-
-Each saved record is content-addressed and verified on read. Changing or deleting its original run directory does not change the captured baseline. Updating a name explicitly appends a revision and keeps previous records; it never happens automatically after a high score. The catalog captures result evidence, including workspace change previews and command grades, not a runnable copy of the workspace or host installation. Keep the original run directory if you need its role snapshot, plan, or full workspace artifacts.
-
-```bash
-rolebox bench baseline list
-rolebox bench baseline history main
-rolebox bench baseline set main benchmark-results/NEW_BASELINE_RUN_ID
-rolebox bench run output-quality --output benchmark-results --baseline main
-```
-
-Both `run --baseline` and `watch --baseline` resolve the name once at startup and print the pinned name/revision with the result. Watch compares only `current: true` results; cancelled and superseded revisions have no comparison. Updating the name from another process does not move an active watch's baseline. Restart watch to use the new revision. Comparisons appear in command output; export a saved comparison separately when needed:
-
-```bash
-rolebox bench compare benchmark-results/CANDIDATE_RUN_ID --baseline main
-rolebox bench compare benchmark-results/CANDIDATE_RUN_ID --baseline main --format html --output comparison.html
-rolebox bench compare benchmark-results/CANDIDATE_RUN_ID --against benchmark-results/BASELINE_RUN_ID --output comparison.json
-```
-
-`compare` reads existing evidence without model requests. Supply exactly one of `--baseline <name>` and `--against <run-directory>`. The default format is JSON; omitting `--output` prints the comparison. HTML is standalone and works offline. Exports cannot overwrite either compared run's evidence or the baseline catalog. When using a named baseline, its original source directory is no longer an input; the captured catalog record is the protected baseline.
-
-Every comparison is labeled `mode: "historical"` and identifies both run IDs, record digests, suite/role digests, summaries, and observation times. It checks the suite digest, case plan, isolation, observed top-level provider/model, and known dsh/rolebox versions. Changed role and prompt digests are allowed. Conflicting conditions yield `incompatible`; missing runtime or route observations yield `unverified`. Both preserve side-by-side observations but suppress deltas. A changed dataset or execution setting requires a new baseline; matching case IDs alone is insufficient.
-
-Only complete, comparable runs receive overall and per-case pass-rate deltas. `successRateDelta` is candidate minus baseline as a ratio: `0.10` means **+10 percentage points**, including when the baseline is zero. Per-case `improved` and `regressed` labels describe observed scores. There are no confidence intervals, significance claims, paired trials, or CI quality gates. Historical differences cannot be attributed solely to the role edit: backend models, external services, environment values, and unlocked dependencies can change between runs.
-
-Token and cost deltas additionally require that particular metric to be known for every planned trial on both sides. Unknown values stay `null`; a measured zero stays zero. Duration summaries include failed and timed-out trials and measure host startup, execution, and cleanup, not pure model latency. A shorter unsuccessful run is not a quality improvement.
-
-For `compare`, exit `0` means a complete, comparable historical comparison, even if scores regressed; exit `2` means incomplete or unverified/incompatible evidence. Invalid arguments or corrupt records fail the command. Adding `--baseline` to `run` does not change its existing pass/fail exit policy.
-
-## Suite configuration
-
-The following uses illustrative provider and plugin names. Replace the plugin module and its `config` fields with those required by your installed provider adapter.
+## Suite configuration v2
 
 ```yaml
-schemaVersion: 1
+schemaVersion: 2
 id: output-quality
 
 target:
   host: dsh
-  role: ./role
+  role: ./roles/coordinator
+  teammates: [./roles/reviewer]
   provider: example-provider
   model: model-name
 
@@ -147,144 +105,345 @@ host:
   plugins:
     - module: example-provider-plugin
       config:
-        apiKey:
-          $env: EXAMPLE_API_KEY
-  env:
-    - EXAMPLE_API_KEY
+        apiKey: { $env: EXAMPLE_API_KEY }
+        baseURL: { $env: EXAMPLE_BASE_URL }
+  env: [EXAMPLE_API_KEY, EXAMPLE_BASE_URL]
 
+judge:
+  provider: example-provider
+  model: model-name
+  # plugins/env omitted -> inherit the resolved host plugins and host.env
+  timeoutMs: 120000
+
+graders: graders.jsonl
 dataset: cases.jsonl
-
 run:
   repetitions: 3
   concurrency: 2
   timeoutMs: 120000
 ```
 
-Paths are resolved relative to `suite.yaml`. `target.role` must name a directory containing `role.yaml`; `dataset` names a JSONL file. A local plugin module such as `./provider-plugin.mjs` must be a readable file. Package plugin names are resolved through the selected dsh installation.
+Paths resolve relative to `suite.yaml`. `target.role` and every
+`target.teammates` entry must be an existing directory with a readable
+`role.yaml`, inside the suite tree, without symlink escapes and without a
+`.rolebox` path segment. Role ids (directory basenames) must be unique and must
+not contain `--`. The primary role may omit `model`; every teammate must declare
+`model` equal to `provider/model` or `model`, because the headless benchmark host
+has no default model picker.
 
-`host.moduleRoot` is the directory containing the package manifest for that installation. The adapter resolves the dsh agent loop there, then resolves its core services and provider plugins from the same installation. Use one compatible set of dsh packages. If omitted, resolution starts from the rolebox installation; a partial set of development packages may not supply a runnable host.
+`host.moduleRoot` is the directory containing the package manifest of the dsh
+installation to resolve. Use one compatible set of dsh packages. If omitted,
+resolution starts from the rolebox installation.
 
-The top-level `provider` and `model` are explicit experimental conditions. A conflicting model declaration in the role is rejected; the benchmark does not silently fall back to another top-level route. Role activation is checked again against the actual model request before accepting a completed result.
+`judge` is required when any case uses `llm_judge`. When `judge.plugins` is empty
+the already-resolved `host.plugins` are inherited; when `judge.env` is empty
+`host.env` is inherited. Explicit non-empty lists override and are resolved and
+digested independently. An effective judge with no plugin list is a spec error.
 
-### Credentials and trusted plugins
-
-Add required environment variable names to `host.env` and supply their values to the invoking process through your usual environment or secret manager. A plugin config value of `{ $env: EXAMPLE_API_KEY }` resolves inside the worker. References may appear in nested config objects and arrays. They must name an allowed variable and contain no additional fields.
-
-Literal credential fields such as `apiKey`, `password`, `token`, and authorization headers are rejected. Credential-bearing URLs also need an environment reference. Environment references stay unresolved in the persisted plan; credential values are not substituted into that plan. The benchmark cannot infer every plugin-specific secret field, so use references for all credentials.
-
-`host.env` cannot override isolation or runtime-loading variables, including `HOME`, `PATH`, `XDG_*`, `DSH_*`, `ROLEBOX_*`, `NODE_*`, and `BUN_*`.
-
-Provider plugins are executable code. Use plugins and roles you trust. The recorded isolation mode, `trusted-process`, isolates ordinary session state and working directories; **it is not an operating-system security sandbox**. Tools and plugins retain the user's operating-system permissions, including access outside the temporary workspace and network access. This mode does not protect hidden answers from a deliberately adversarial role.
+`graders` names a suite-local JSONL file of grader self-tests (see below). It is
+audit metadata: `gradersDigest` is stored in the plan and run record but is not
+part of the suite digest or comparison compatibility, so editing only grader
+self-tests never invalidates a baseline.
 
 ### Defaults and limits
 
-Unknown suite fields are rejected instead of being ignored.
+Unknown fields are rejected at every level.
 
 | Field | Default | Accepted range |
 | --- | --- | --- |
-| `schemaVersion` | Required | `1` |
-| `target.host` | Required | `dsh` |
-| `dataset` | `cases.jsonl` | Readable JSONL file, at most 16 MiB |
-| `run.repetitions` | `1` | Integer, 1–20 |
-| `run.concurrency` | `1` | Integer, 1–8 |
-| `run.timeoutMs` | `120000` | Integer, 100–3,600,000 milliseconds |
-| Number of cases | Required | 1–1,000 |
-| Assertions per case | Required | 1–64 |
+| `schemaVersion` | required | `1` (upgraded at load) or `2` |
+| `target.teammates` | `[]` | 0–16 directories |
+| `host.plugins` | `[]` | 0–64 |
+| `host.env` | `[]` | 0–64 unique names |
+| `judge.plugins` | inherited from `host.plugins` | 0–32 |
+| `judge.env` | inherited from `host.env` | 0–32 unique names |
+| `judge.timeoutMs` | `120000` | 1,000–600,000 ms |
+| `graders` | none | file ≤ 8 MiB, ≤ 256 tests |
+| `dataset` | `cases.jsonl` | file ≤ 16 MiB, 1–1,000 cases |
+| Case line | — | ≤ 4 MiB |
+| Turns per case | `[]` | 0–19 follow-ups (20 prompts total) |
+| Prompt budget per case | — | ≤ 256 KiB of prompt + turns |
+| Assertions per case | required | 1–64 |
+| `llm_judge` per case | — | 0–4 |
+| `run.repetitions` | `1` | 1–20 |
+| `run.concurrency` | `1` | 1–8 |
+| `run.timeoutMs` | `120000` | 100–3,600,000 ms (whole episode) |
 
-The task deadline covers execution, including waiting for child agents and graph work to settle. Initialization and teardown also have bounded waits; failure to establish or confirm a clean lifecycle is an infrastructure error. There is no run-wide token or cost budget in this version.
+### Credentials and trusted plugins
 
-## Writing cases
+Add required variable names to the relevant `env` list and supply values through
+your environment or secret manager. `{ $env: NAME }` resolves inside the worker
+and may appear in nested config objects and arrays; it must name an allowed
+variable and carry no other fields. Literal credential-style fields and
+credential-bearing URLs are rejected. References stay unresolved in the saved
+plan and allowed values are scanned out of records, reports, observations, judge
+payloads and judge evidence.
 
-Each nonblank line of `cases.jsonl` is one JSON object:
+Suite inputs — case prompts, rubrics, role files, fixtures and checks — are
+trusted author input and are **not** scanned for allowed environment values.
+Never paste a credential value into a suite; reference it with `{ $env: NAME }`
+instead. Only runtime-derived evidence is scanned and redacted.
+
+Environment names cannot shadow isolation or runtime-loading variables
+(`HOME`, `PATH`, `XDG_*`, `DSH_*`, `ROLEBOX_*`, `NODE_*`, `BUN_*`, …).
+
+Provider and judge plugins are executable code. `trusted-process` isolation
+isolates session state and working directories; **it is not an OS security
+sandbox**. Use trusted roles, plugins, fixtures and checks without secrets.
+
+## Cases and episodes
+
+Each nonblank `cases.jsonl` line is one strict JSON object:
 
 ```jsonl
 {"id":"literal","prompt":"Reply with exactly READY and no other text.","assertions":[{"kind":"equals","value":"READY"}]}
-{"id":"explanation","prompt":"Write one sentence explaining a benchmark. Include the words benchmark and task.","assertions":[{"kind":"contains","value":"benchmark"},{"kind":"contains","value":"task"}]}
+{"id":"review","prompt":"Write a short review.","turns":["Now list one risk.","End with REVIEW_DONE."],"stopWhen":{"contains":"REVIEW_DONE"},"assertions":[{"kind":"contains","value":"REVIEW_DONE"}]}
 ```
 
-Case IDs must be unique. Suite and case IDs start with a letter or digit and contain only letters, digits, `.`, `_`, or `-`, up to 100 characters. Prompts must contain non-whitespace text and are limited to 131,072 characters. Each assertion value is limited to 16,384 characters.
+`prompt` is turn 1; each `turns[i]` is the next user turn. A case has at most 20
+turns. `stopWhen` is evaluated after each completed driven turn and stops before
+the next turn when that turn's final assistant text contains the literal or
+matches the regex. `turns` absent means no follow-ups. The episode stops early
+when the stop condition is met; a failed or timed-out turn sends no later turns.
 
-`equals` compares the whole final response exactly. `contains` checks a literal substring. Both are case-sensitive and preserve whitespace; there is no automatic trimming or normalization. Every assertion must pass. An empty `equals` value can test a deliberately empty response; an empty `contains` value is rejected. Regex assertions and a custom grader SDK are not available in this version.
+The worker drives one turn at a time and records only the turns the runner
+started. Team deliveries can wake the primary session after the driven episode;
+those turns are counted in observations but never replace the graded output.
 
-The scenario is one user prompt submitted to the primary session. Roles execute through real dsh services and can use registered tools and child agents. Multi-turn scenario drivers and LLM judges remain future extensions.
+The workspace object keeps its v1 shape (`fixture` required, `checks` optional).
+Fixture/check snapshots, per-trial copies, isolated check copies, artifact
+capture, command placeholders, defaults and termination confirmation are
+unchanged. See [workspace cases](#workspace-fixtures-and-checks).
 
-### Workspace fixtures and checks
+## Assertions
 
-Add a `workspace` object to a case to populate its working directory before the model starts:
+All assertions in a case must pass. Deterministic assertions are evaluated in
+declared order; `llm_judge` assertions run only when every deterministic
+assertion passed, and a deterministic failure marks them skipped.
+
+| Kind | Fields (defaults) | Passing condition |
+| --- | --- | --- |
+| `equals` | `value` ≤ 16,384; optional `turn` | Selected output equals `value` exactly |
+| `contains` | nonempty `value` ≤ 16,384; optional `turn` | Selected output contains `value` |
+| `regex` | `pattern` 1–4,096, flags ⊆ `{i,m,s,u}`, unique, optional `turn` | Compiled at load; `new RegExp(pattern, flags).test(output)` |
+| `json_schema` | `schema` object; optional `turn` | Output parses (raw JSON or one ```` ```json ```` fence) and validates against the supported subset |
+| `observed` | `selector`, exactly one of `equals`/`gte`/`lte`/`contains` | Selector resolves in observations and the comparator holds |
+| `llm_judge` | `rubric` 1–16,384, `minScore` 0–1 (0.5), `includeWorkspace` (false), optional `turn` | Judge verdict is `pass` **and** score ≥ `minScore`; infra failures are unscored |
+| `file_exists` | `path` | Regular file exists in the captured workspace |
+| `file_equals` / `file_contains` | `path`, `value` ≤ 16,384 | Captured file text equals/contains `value` |
+| `command` | `argv` 1–64 × ≤4,096, `timeoutMs` (10,000), `expectedExitCode` (0) | Exit code matches before the deadline, cleanup confirmed |
+
+`turn` is 1-based into the driven turns and defaults to the final driven turn.
+Selecting a turn the episode never produced is an assertion failure, not an
+infrastructure error. `equals`/`contains` without `turn` keep v1 behavior.
+
+`file_*` and `command` require `workspace`; `command` containing `{checks}`
+requires `workspace.checks`. `observed` may be used with or without a workspace.
+Regex patterns and `stopWhen.regex` are compiled at load; JSON schemas and
+observed selectors are structurally validated at load, so an unsupported schema
+fails validation instead of never passing at runtime.
+
+### Observed selectors
+
+Selectors are dot-separated segments with optional `[n]` array indices, at most
+200 characters and 12 segments. The first segment must be one of the allowlisted
+roots: `turns`, `tools`, `team`, `graphs`, `loops`, `memory`, `functions`,
+`hooks`, `subagents`, `skills`, `references`. Only own properties are read;
+`__proto__`, `constructor` and `prototype` are rejected, as is an index beyond an
+array.
 
 ```jsonl
-{"id":"sum-empty","prompt":"Fix src/sum.mjs so sum([]) returns 0 without changing the other numeric behavior. Edit the file itself.","workspace":{"fixture":"./fixtures/sum","checks":"./checks/sum"},"assertions":[{"kind":"file_exists","path":"src/sum.mjs"},{"kind":"command","argv":["node","{checks}/check.mjs","{workspace}"],"timeoutMs":10000,"expectedExitCode":0}]}
+{"id":"tool-use","prompt":"Read note.txt.","workspace":{"fixture":"./fixtures/hook"},"assertions":[
+  {"kind":"observed","selector":"tools.byName.read","gte":1},
+  {"kind":"observed","selector":"hooks.record-tool.invocations","gte":1}
+]}
 ```
 
-`fixture` is required when `workspace` is present. `checks` is optional; both name directories inside the suite directory, relative to `suite.yaml`. Each snapshot supports at most 1,000 regular files, 1 MiB per file, and 16 MiB total. A suite allows 64 MiB and 50,000 files across all case references, counting repeated references separately. Symlinks, special files, paths outside the suite, and excessive nesting are rejected. File contents and executable bits are frozen at load time and included in the suite digest. Changing inputs on disk does not change an existing run; watch detects the change for the next run. Keep generated results outside role, fixture, and checks directories.
+Evidence stores the selector and the resolved JSON value, capped at 4 KiB with a
+truncation flag. Observations contain only ids, names, enums, counts and
+booleans — never model text, prompts, goals, memory contents, function artifacts
+or tool argument values. `subagents.sessions` counts the unique non-primary
+sessions observed during the trial, including durable team peers and graph
+worker sessions; `subagents.graphNodes` and `subagents.teamMembers` count the
+graph nodes and team members in the same snapshot. Graphs are ordered by graph
+id and loops by start time, and both lists are capped at 32 entries.
 
-The top-level `.rolebox` directory is reserved for runtime state. Fixtures, checks, and file assertions cannot target that namespace, and workspace artifact capture excludes it.
+### JSON Schema subset
 
-Each trial receives a fresh writable copy of its fixture. Checks are held separately and are not copied into the model's initial workspace. After model termination is confirmed, the runner captures the resulting workspace before executing any grading command. File assertions inspect that frozen result. Every command receives its own fresh copy of the same result and checks, so a command that writes files cannot change a later assertion or the recorded artifact. There is no automatic dependency installation or arbitrary fixture setup hook; prepare small, self-contained fixtures and trusted checks explicitly.
+`json_schema` implements a bounded subset without a new dependency. Supported
+keywords: `type`, `enum`, `const`, `properties`, `required`,
+`additionalProperties` (boolean), `items`, `minItems`, `maxItems`,
+`uniqueItems`, `minLength`, `maxLength`, `pattern`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `oneOf`, `allOf`, plus the
+non-validating `title`, `description` and `default`.
 
-Artifact capture and checks require a completed model task with confirmed termination. Model task failures and timeouts keep their execution-failure grades; they do not run checks or claim a captured workspace artifact.
+`$ref`, `$defs`, `$schema`, `patternProperties`, `propertyNames`, `dependencies`,
+`dependentSchemas`, `if`/`then`/`else`, `contains`, `prefixItems`, `format`,
+`unevaluatedProperties` and any unknown keyword are rejected at load. Limits:
+depth ≤ 32, ≤ 2,048 nodes, serialized schema ≤ 64 KiB, property names ≤ 128,
+`enum` ≤ 64 values, ≤ 16 combinator branches. Instance validation is bounded to
+1 MiB and reports the first JSON path and a message without echoing values.
 
-| Assertion | Fields | Passing condition |
-| --- | --- | --- |
-| `file_exists` | `path` | A regular file exists in the captured workspace; binary files are allowed |
-| `file_equals` | `path`, `value` | The file's strict UTF-8 text equals `value` exactly |
-| `file_contains` | `path`, nonempty `value` | The file's strict UTF-8 text contains `value` literally |
-| `command` | `argv`, `timeoutMs`, `expectedExitCode` | The command exits with the expected code before its deadline and cleanup is confirmed |
+### LLM judge
 
-File assertion paths are workspace-relative, such as `src/sum.mjs`; do not prefix them with `./` or use `..`. Missing files fail their assertion. Text assertions preserve case and whitespace, reject invalid UTF-8 or NUL-containing content, and do not trim or normalize. File and command assertions require a workspace fixture; final-response assertions may be combined with them.
+The judge is a separate DSH child process. It boots the same core host, mounts
+the effective judge plugins, activates **no role**, sends one bounded user
+message and returns exactly one structured verdict:
 
-Commands use an argument array without a shell. The runner replaces `{workspace}` and `{checks}` inside arguments with their temporary directories; `{checks}` requires a checks directory. The working directory is the result copy. Shell operators and environment substitutions are not interpreted. The command gets fresh home, XDG config/data/cache/state and temp directories and a small runtime environment containing `PATH` and locale/timezone settings; provider credentials from `host.env` are not forwarded to grading commands. Worker trials and grading commands share this isolation policy.
+```json
+{"verdict":"pass","score":0.9,"reason":"...","evidence":["..."]}
+```
 
-`argv` contains 1–64 arguments of at most 4,096 characters each. `timeoutMs` defaults to 10,000 and accepts 100–60,000 milliseconds; it applies separately to each command. `expectedExitCode` defaults to `0` and accepts integers from 0 to 255. These grading deadlines are separate from the model task deadline and do not form a run-wide budget.
+The raw judge text is parsed as raw JSON or one fenced ```` ```json ```` block.
+Exactly one such block, exactly the four keys, a `pass`/`fail` verdict, a finite
+score in 0–1, a reason ≤ 4,000 characters and ≤ 8 evidence items ≤ 500
+characters each are required. Anything else is `invalid` and the assertion is
+unscored. Request failure, timeout, a non-completed judge turn or unconfirmed
+judge teardown is `infra_error`; neither is ever recorded as a zero score. A
+judge child is never retried. At most four judge assertions per case; the first
+judge failure or infra error stops later judge calls.
 
-A nonmatching exit code or a timeout with confirmed cleanup is a failed assertion. Failure to start a check, cancellation, or uncertain process cleanup leaves grading unscored. These infrastructure problems do not become a failed role score. Reports retain the check's status, exit code, duration, cleanup result, and bounded stdout/stderr with a truncation marker.
+The payload contains the rubric, the prompts actually driven, the selected
+output truncated to 32 KiB, an optional bounded workspace diff summary (≤16 KiB)
+and the bounded observations (≤8 KiB). Before spawning, the parent scans the
+serialized payload for allowed environment values; a hit is unscored and no
+judge call is made. Judge usage is reported separately from execution usage and
+is excluded from comparison deltas.
 
-**Command checks are explicitly trusted local execution.** They can execute code generated by the role with your operating-system permissions. An argument array prevents implicit shell parsing but is not a security sandbox. Separate checks prevent ordinary accidental edits by the model; they do not keep answers secret from a role with unrestricted filesystem access. Use trusted roles, plugins, fixtures, and checks without secrets. Untrusted benchmark packs and protected test oracles need stronger isolation, which this version does not provide.
+## Workspace fixtures and checks
 
-## Preparing the role
+```jsonl
+{"id":"sum-empty","prompt":"Fix src/sum.mjs so sum([]) returns 0. Edit the file itself.","workspace":{"fixture":"./fixtures/sum","checks":"./checks/sum"},"assertions":[{"kind":"file_exists","path":"src/sum.mjs"},{"kind":"command","argv":["node","{checks}/check.mjs","{workspace}"],"timeoutMs":10000,"expectedExitCode":0}]}
+```
 
-Keep the role's prompts, skills, functions, references, and supported child definitions inside its directory. Global skills, legacy `open_roles` declarations, symlinks, and dependencies that escape the role directory are not supported by the initial snapshot contract. Team discovery makes top-level roles visible by default; `open`, `exports`, and `open_roles` no longer control visibility, and child roles stay private. The benchmark snapshot remains self-contained and does not bundle teammate roles. Bundle assets locally when validation reports an external dependency. Role metadata and files selected by `prompt_file` cannot contain `{env:...}` substitutions in this version; host credentials use the separate `$env` mechanism described above.
+A workspace fixture snapshot supports at most 1,000 files, 1 MiB per file and
+16 MiB total; a suite allows 64 MiB and 50,000 files across all referenced
+workspaces (cases and grader self-tests share the budget). Symlinks, special
+files, paths outside the suite, `.rolebox` runtime state and excessive nesting
+are rejected. Contents and executable bits are frozen at load and participate in
+the suite digest.
 
-The runner captures role file contents and executable bits before launching trials. Enabled built-in functions, including the default functions, are copied into the role snapshot when there is no local override; their contents participate in its digest. Each trial receives a fresh materialization of that snapshot; later edits to the source role do not change the trials already planned. Script execution bits are preserved while ordinary snapshot files are read-only. A later run takes a new snapshot and records a new role digest when its contents or executable bits change.
+Each trial gets a fresh writable copy of its fixture; checks are held separately
+and never copied into the model's initial workspace. After model termination is
+confirmed the runner captures the resulting workspace before any grading
+command runs. Every command receives its own fresh copy of the result and
+checks, so a check that writes files cannot affect later assertions or the saved
+artifact.
 
-The suite digest covers cases, fixture/check contents and executable bits, and effective execution settings. The saved plan includes the case prompts and assertions, fixed provider/model, repetition and concurrency settings, timeout, and host configuration references. Local plugin module locations use hashed identifiers in that plan, and the plan records whether `moduleRoot` was configured without storing its path.
+Commands use an argument array without a shell. `{workspace}` and `{checks}`
+are replaced inside arguments; `{checks}` requires a checks directory. The
+working directory is the result copy. The command receives fresh home,
+XDG config/data/cache/state and temp directories and a small runtime environment
+with `PATH` and locale/timezone settings; provider credentials from `host.env`
+are not forwarded. A nonmatching exit code or a timeout with confirmed cleanup
+is a failed assertion; failure to start, cancellation or uncertain cleanup is
+unscored.
 
-This is not a complete host dependency lock. Local plugin entry files are checked against their recorded digests immediately before and after import; a mismatch produces an `invalid`, unscored trial. Their transitive imports and the host installation are not frozen. Keep the dsh installation, provider plugins, and local plugin source files unchanged for the duration of a run. Effective dsh and rolebox versions are recorded when the runtime reaches that observation point; failed startup may leave them unknown.
+**Checks are trusted local execution.** They can execute model-produced code
+with your operating-system permissions. An argument array prevents implicit
+shell parsing but is not a security boundary. Separate checks prevent accidental
+edits, not a deliberate role reading the oracle.
+
+## Grader self-tests (`graders.jsonl`)
+
+An optional suite-local file of offline self-tests. Each nonblank line is one
+strict object:
+
+```jsonl
+{"id":"equals-pass","assertion":{"kind":"equals","value":"READY"},"input":{"output":"READY"},"expect":{"passed":true,"verdict":"pass"}}
+{"id":"judge-infra","assertion":{"kind":"llm_judge","rubric":"...","minScore":0.5,"includeWorkspace":false},"input":{"output":"..."},"expect":{"passed":false,"verdict":"unscored","errorContains":"infrastructure","judge":{"kind":"infra"}}}
+```
+
+`input` builds a synthetic worker result (`status` defaults to `completed`,
+`output` to `""`, `stopReason` to `turns_complete`), optionally with turns,
+observations and a workspace fixture/checks snapshot. `expect.passed` must equal
+`expect.verdict === "pass"`. `expect.judge` is required for `llm_judge` and
+forbidden otherwise; `verdict: "unscored"` requires `errorContains` or an
+`infra`/`timeout` judge sample.
+
+`test-graders` runs every test through the real grading pipeline in file order.
+`llm_judge` tests use a canned transport (verdict, infra failure or timeout), so
+no DSH host boots and no model request is made. Command tests execute real local
+fixtures. The command also checks coverage: every assertion kind used by a case
+needs a positive and a negative sample, `llm_judge` needs an infra or timeout
+sample, and `command` samples need executable workspace fixtures.
+
+`test-graders` exit codes: `0` all tests matched and coverage complete, `1` at
+least one observed grading outcome differed, `2` an invalid suite/grader file or
+incomplete coverage. `validate` performs the same schema and coverage checks
+without executing commands.
+
+## Preparing roles
+
+Keep prompts, skills, functions, references and child definitions inside each
+role directory. Global skills, legacy `open_roles`, symlinks and dependencies
+that escape a role directory are not supported by the self-contained snapshot.
+Every participating role — primary and teammates — is snapshotted and
+materialized under `snapshot/roles/<roleId>/`. The composite `roleDigest` is a
+hash over the sorted per-role digests, so changing any teammate changes it.
+
+Custom hook modules declared under `hooks.custom[]` are part of the contract:
+`module` must be a relative path inside the declaring role, exist as a regular
+file, and `events` must be a non-empty list of known hook events
+(`chat.message`, `tool.execute.before`, `tool.execute.after`, `system.transform`,
+`event`). On DSH, custom hooks run for the acting role only; `system.transform`
+is accepted but not invoked.
+
+Role metadata and files selected by `prompt_file` cannot contain `{env:...}`
+substitutions. Built-in functions are copied into the snapshot when there is no
+local override and participate in the role digest. Script execution bits are
+preserved; ordinary snapshot files are read-only. The suite digest covers cases,
+fixture/check contents, provider/model and the effective judge configuration,
+but deliberately not role file contents (that is the role digest), so two role
+revisions can share one suite.
 
 ## Reading results
 
-Execution status and grading are separate:
+Execution status and grade stay separate:
 
 | Execution status | Grade | Meaning |
 | --- | --- | --- |
-| `completed` | `pass`, `fail`, or `unscored` | Confirmed model completion; grading passes/fails, or a grader infrastructure problem prevents scoring |
-| `task_failure` | `fail` | The host reports unsuccessful task execution |
-| `task_timeout` | `fail` | The task exceeds its execution deadline |
-| `infra_error` | `unscored` | Startup, protocol, observation, or shutdown could not establish a valid trial |
-| `invalid` | `unscored` | The requested target or route could not be activated as specified |
-| `cancelled` | `unscored` | The run was cancelled |
+| `completed` | `pass`, `fail`, `unscored` | Confirmed completion; assertions pass/fail, or grader infra prevents scoring |
+| `task_failure` | `fail` | Host reports an unsuccessful task (including a stopped graph or failed team member) |
+| `task_timeout` | `fail` | Episode deadline exceeded |
+| `infra_error` | `unscored` | Startup, graph ledger, loop, observation or shutdown could not establish a valid trial |
+| `invalid` | `unscored` | Target role or provider route could not be activated as specified |
+| `cancelled` | `unscored` | Cancelled |
 
-A partial response does not rescue a failed or timed-out task. Unconfirmed termination prevents a run from being treated as a completed measurement. There are no automatic benchmark-layer retries; all planned repetitions remain visible.
+For completed trials, `turns` lists each driven turn, `output` is the final
+driven turn, and `stopReason` is `turns_complete` or `stop_when`. Failed episodes
+record `turn_failed` when a driven turn started and `not_started` otherwise.
+Observations are bounded evidence produced after settlement and before teardown.
 
-For workspace cases, JSON and HTML reports retain file additions, modifications, and deletions with content digests, executable-bit changes, and bounded before/after text previews. Binary or large content can be omitted from previews and is marked accordingly; the run directory retains the captured file artifacts. Grading command output is shown with the corresponding trial. Workspace evidence and grades are part of saved records and immutable baseline captures. A baseline remains usable for comparison if the original run directory is removed, but its previews are not a complete artifact backup.
+The run record (`schemaVersion: 2`) stores the primary role, sorted roles and
+per-role digests, composite `roleDigest`, the effective judge route, optional
+`gradersDigest`, trials with v2 results and grades. `grade.assertions[]` adds
+`skipped`, `judge`, `observed` and a bounded `detail`; `judge` evidence exists
+only on `llm_judge`, `observed` only on `observed`, `command` only on `command`
+and `path` only on file assertions. A run is `completed` only when every planned
+trial has a scored verdict and confirmed termination; an unscored trial makes it
+`incomplete`.
 
-The overall `successRate` is the mean of the per-case pass rates, giving every case equal weight. For example, case pass rates of `1.0` and `0.5` produce `0.75`. The overall rate is `null` until the entire planned run has scored observations and confirmed termination. Missing trials and infrastructure failures do not silently disappear from coverage.
+The overall `successRate` is the mean of per-case pass rates and stays `null`
+until the plan is complete. `judgeUsage` aggregates judge input/output/cost
+separately from execution usage. Reports show planned/recorded/scored/unscored/
+missing trials, per-case results, driven turns, observations, judge evidence,
+workspace changes and command output. HTML remains standalone under a strict
+CSP with no external resources.
 
-`observedCaseSuccessRate` summarizes the available scored cases for diagnosis. When the plan is incomplete, it is explicitly a partial observation rather than the overall result. Reports show planned, recorded, scored, unscored, and missing trial counts alongside per-case results and the final response evidence.
+`compare` adds judge-route and role-list compatibility checks. Judge usage is
+reported but excluded from comparison deltas; execution/runtime/route checks and
+"historical, descriptive only" language are unchanged.
 
-Usage is measured separately for input tokens, output tokens, and cost. Missing usage is `null`, never an invented zero. Each reported total shows how many trials had observations and how many remain unknown; a sum with missing observations is labeled partial. The current dsh adapter leaves monetary cost unknown. Reported token totals depend on complete usage observations from the provider calls; they are not a cost estimate. Runtime versions, activation details, and digests remain available in saved trial records, with runtime versions also shown in HTML.
-
-### Saved files and interruptions
-
-Each run uses a separate result directory:
+### Saved files
 
 ```text
 RUN_ID/
   benchmark.sqlite
   plan.json
   snapshot/
-    role/
-      role.yaml
+    roles/
+      <roleId>/
   fixtures/
     CASE_INDEX/
       workspace/
@@ -297,20 +456,67 @@ RUN_ID/
   report.json
 ```
 
-The snapshot subdirectory uses the target role's directory name. `fixtures/` contains frozen workspace inputs in six-digit case-index directories, with `checks/` present only when configured. The plan maps each case ID to its input directories; cancellation during preparation can leave some unmaterialized. `artifacts/` contains successfully captured results from completed model executions; timed-out, failed, or uncapturable workspaces do not have a complete artifact claim. `report.html` and `report.json` are created only when requested.
+SQLite is the authoritative run/trial store; `run.json` is the final snapshot.
+`plan.json` stores role ids/digests, local plugin entries as
+`local:<sourceDigest>`, the effective judge config with `$env` references
+unresolved, `gradersDigest`, cases and workspace digests. It never stores
+absolute teammate or plugin paths. A process interruption leaves committed
+trials readable and reports the run incomplete; restarting `run` creates a new
+run.
 
-SQLite is the authoritative run and trial store. Each finished trial is committed before progress is emitted. A process interruption leaves previously committed trials readable; `report` reads that store and marks unfinished runs incomplete. Missing trials remain missing. `run.json` is a final JSON snapshot written when the coordinator finishes; an interrupted run may not have one. `plan.json` and the role snapshot are prepared before trials start.
+### v1 compatibility
 
-Crash-readable results do not imply automatic resumption or replay. Restarting `run` creates a new run. A report does not start a model request.
+- v1 suites load and are upgraded in memory; `validate` reports
+  `upgradedFromV1: true`.
+- v1 run records, baseline catalog records and run directories are **not
+  readable**. Re-run under v2 and recreate baselines. This is deliberate: v2
+  records carry observations, turns and judge facts that a v1 record never
+  captured, and inventing them would corrupt comparisons.
+- fixture/check semantics, command defaults, termination confirmation, secret
+  redaction, watch behavior and exit-code policy are unchanged.
 
-### Command outcomes
+## DSH capability notes
 
-For a run that reaches result reporting, exit code `0` means all planned trials passed, `1` means the complete run contains task failures, `2` means the result is incomplete, and `130` means cancellation through the command's signal handler. Invalid arguments, configuration, or unavailable prerequisites can fail before a run is created.
+- **Teams** are durable only with the host session-persistence module, which the
+  benchmark host mounts under the trial workspace. The creator is unmanaged and
+  is not woken by peer messages, so a team case polls `team_status` from a later
+  turn. Settlement waits for agents idle, graphs settled, loops terminal and no
+  pending managed-member delivery/wake over five 200 ms quiet polls.
+- **Loops** resolve the acting role (not the live session id) before dispatch;
+  a two-round loop completes normally.
+- **Graphs** run through the native outcome engine; blocked/refused ledgers are
+  infrastructure errors, a stopped graph is a task failure.
+- **Hooks** run for the acting role on `chat.message`,
+  `tool.execute.before/after` and `event`; `inject` corrections reach a later
+  prompt. Graph-worker sessions are excluded.
+- **Functions** auto-activate (`auto_activate`, locked with `locked`) or through
+  a `|name|` prefix, observe tools/signals, evaluate gates/transitions at turn
+  end and render an active-functions/artifact block. The `|fn|` prefix is
+  stripped from the admitted step; if the host rejects replacement, activation
+  still happens and a debug record notes the degradation. Function handler
+  modules, auto-continuation, HITL gate timeouts, `hooks.builtin`/`hooks.recovery`
+  and cross-role execution are unsupported on DSH. Function state is in-memory:
+  the kernel binds no persistence store and writes no `.rolebox/function-state*`
+  file.
+- **`|loop|` prefix dispatch** is unsupported; start loops with `loop_start`.
 
-`validate` checks the suite, cases, and role assets without importing provider plugins or requesting a model. `doctor` adds static installed-module resolution and reports `pluginsConfigured`; it reports `liveExecutionVerified: false`. An available runtime and a nonempty plugin list do not establish that the provider can authenticate, register successfully, or serve the selected model. The actual run verifies those execution conditions.
+## Scope
 
-## Current scope
+Exit code `0` means every planned trial passed; `1` means the complete run
+contains task failures; `2` means incomplete results (including unscored
+infrastructure, invalid or cancelled trials); `130` means cancellation. Invalid
+arguments or configuration fail before a run exists.
 
-Native graph execution and named skill loading have been verified through the real dsh services. Native loop execution has a known role/provider routing limitation in the current integration, so successful multi-round loop benchmarks are not yet a supported claim. This benchmark work does not change that existing runtime route. A loop ending in an unsuccessful terminal state without evidence of a business-task failure is recorded as `infra_error` and `unscored`, keeping the overall result incomplete rather than lowering the role's score.
+`validate` checks the suite, roles, judge, grader file and coverage without
+importing provider plugins or calling a model. `doctor` adds static dsh module
+resolution plus `judgeConfigured`, `judgeInheritsHostPlugins`, primary/teammate
+routes and grader-test count; it always reports
+`liveExecutionVerified: false`. Only a real run proves authentication and route
+availability.
 
-Use this version for explicit local runs and watch feedback against a captured historical baseline while developing a role. It does not yet provide paired experiments, confidence intervals, CI regression gates, container isolation, replay, custom grader SDKs, or a complete host/plugin dependency lock. Watch has no cumulative token or cost budget. These remain part of the [infrastructure design](benchmark-infrastructure-design.md), whose broader examples describe planned interfaces rather than the schema above.
+This version does not provide paired experiments, confidence intervals, CI
+regression gates, container isolation, replay, benchmark pack import/export,
+other hosts, or a complete host/plugin dependency lock. Keep the dsh
+installation, provider plugins and local plugin source files unchanged for the
+duration of a run; local plugin entries are checked against their digests before
+and after import.

@@ -716,3 +716,27 @@ the host default when starting a new peer. Existing peers resume with the preset
 recorded for their session and fall back to the host default if that preset no
 longer resolves. On hosts without an agent-preset registry, teams without a
 saved preset use the host's process-wide composition.
+
+## Benchmarking durable orchestration
+
+`rolebox bench` can measure graph, loop and durable team behavior on DSH with a
+multi-role suite. `target.teammates` lists additional role directories; every
+role is snapshotted and materialized together so `team_add` can resolve it.
+Because the headless benchmark host has no default model picker, **each teammate
+role must declare `model` equal to the suite's `provider/model` or `model`**.
+The primary role may omit it because the benchmark supplies activation options.
+
+Durable teams also require a session-persistence service. The benchmark host
+mounts the packaged `dsh-session-persistence-jsonl` module under the trial
+workspace, which makes `stats.teamWired` true. A team case should split the work
+across turns: create/add/send in one turn, then poll `team_status` in a later
+turn, because the creator is unmanaged and is not woken by peer messages.
+
+Settlement waits for agents idle, graphs complete/stopped with no unsettled
+effects, loops terminal, and no pending managed-member delivery or wake-eligible
+event over five 200 ms quiet polls. A stopped graph or a paused team whose member
+failed maps to a task failure; a blocked/refused graph ledger or a non-complete
+loop terminal state maps to an infrastructure error. Loop dispatch resolves the
+acting role id (not the live session id), so a two-round loop completes normally.
+Observations record ids, phases, round counts, member/turn/event counts and node
+statuses only — never prompts, goals, summaries or memory contents.

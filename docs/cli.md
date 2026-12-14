@@ -301,12 +301,14 @@ changes nothing. Paths in messages are relative to the project directory.
 
 ### `bench <subcommand>`
 
-Create and run local role benchmarks on dsh. Evaluate final response text, captured workspace files, and trusted local command checks, with frozen role/fixture/check inputs and an independent process for each trial. See [Benchmarks on dsh](benchmarks.md) for the suite schema, provider configuration, scoring, and execution boundaries.
+Create and run local role benchmarks on dsh. Evaluate final response text per driven turn, captured workspace files, trusted local command checks, allowlisted observations and a separate LLM judge, with frozen multi-role snapshots and an independent process per trial. See [Benchmarks on dsh](benchmarks.md) for the v2 suite schema, provider configuration, scoring and execution boundaries.
 
 ```bash
 rolebox bench init output-quality
 rolebox bench init code-quality --template code-fix
+rolebox bench init full-chain --template full-chain
 rolebox bench validate output-quality
+rolebox bench test-graders output-quality --format text
 rolebox bench doctor output-quality
 rolebox bench run output-quality --output benchmark-results
 rolebox bench watch output-quality --output benchmark-results
@@ -317,32 +319,35 @@ rolebox bench watch output-quality --baseline main
 rolebox bench compare benchmark-results/CANDIDATE_RUN_ID --baseline main --format html --output comparison.html
 ```
 
-Configure `target.provider`, `target.model`, and trusted `host.plugins` in the generated `suite.yaml` before running. Replace `RUN_ID` with the directory component printed by `run`.
+Configure `target.provider`, `target.model`, trusted `host.plugins` and `host.env` in the generated `suite.yaml` before running. Replace `RUN_ID` with the directory component printed by `run`.
 
 | Subcommand | Arguments and flags | Behavior |
 | --- | --- | --- |
-| `init` | `<directory> [--template response\|code-fix]` | Create a new suite and starter role; default `response` has three text cases, `code-fix` includes a broken module and separate checks; the parent directory must exist |
-| `validate` | `<suite>` | Validate the suite, JSONL cases, and self-contained role assets without importing provider plugins |
-| `doctor` | `<suite>` | Check installed dsh module resolution and report `pluginsConfigured`; no live provider request |
-| `run` | `<suite> [--output <directory>] [--baseline <name>]` | Execute the planned trials and commit results to SQLite; optionally print a historical comparison |
+| `init` | `<directory> [--template response\|code-fix\|full-chain]` | Create a new suite (v2 `suite.yaml`) and starter roles; `response` has three text cases, `code-fix` includes a broken module and checks, `full-chain` is a multi-role suite with skill, reference, function, hook, memory, graph, loop, team and judge cases plus one full-chain integration episode and grader self-tests |
+| `validate` | `<suite>` | Validate the suite/cases, every role snapshot, judge inheritance and grader-file schema and coverage without importing plugins |
+| `doctor` | `<suite>` | Check installed dsh module resolution; report `pluginsConfigured`, `judgeConfigured`, `judgeInheritsHostPlugins`, primary/teammate routes and grader-test count; no live provider request |
+| `test-graders` | `<suite> [--format json\|text]` | Run grader self-tests offline with canned judge responses; no model calls |
+| `run` | `<suite> [--output <directory>] [--baseline <name>]` | Execute the planned trials and commit v2 results to SQLite; optionally print a historical comparison |
 | `watch` | `<suite> [--output <directory>] [--baseline <name>]` | Rerun stable changed revisions after cleanup; compare current results with the baseline pinned at startup |
-| `report` | `<run-directory> [--format html\|json] [--output <file>]` | Read saved results and write a standalone HTML report or JSON result plus summary |
-| `baseline set` | `<name> <run-directory>` | Capture a complete run and append a baseline revision |
+| `report` | `<run-directory> [--format html\|json] [--output <file>]` | Read saved results and write a standalone HTML report or JSON result plus summary, including turns, observations and judge evidence |
+| `baseline set` | `<name> <run-directory>` | Capture a complete v2 run and append a baseline revision |
 | `baseline show` / `history` | `<name>` | Show the captured summary or preserved revision metadata |
 | `baseline list` | None | List the latest revision of every baseline |
-| `compare` | `<candidate-run-directory> (--baseline <name> \| --against <baseline-run-directory>) [--format json\|html] [--output <file>]` | Compare saved evidence; default JSON to stdout, optional offline report file |
+| `compare` | `<candidate-run-directory> (--baseline <name> \| --against <baseline-run-directory>) [--format json\|html] [--output <file>]` | Compare saved v2 evidence; default JSON to stdout, optional offline report file |
 
 `<suite>` accepts a directory containing `suite.yaml` or the YAML file itself. Without `run --output`, results are stored under the rolebox data directory's `benchmarks/` subdirectory. Reports default to `report.html` or `report.json` in the saved run directory.
 
-`doctor` reports `liveExecutionVerified: false`; resolvable modules and configured plugins do not prove that credentials or a selected provider/model work. Execution uses `trusted-process` isolation, not an operating-system sandbox, and requires a compatible dsh installation on a system with POSIX process groups. Credentials are passed explicitly through `host.env` and `{ $env: VARIABLE_NAME }` plugin config references.
+`test-graders` exits `0` when every test matched and coverage is complete, `1` when at least one observed grading outcome differs, and `2` for an invalid suite/grader file or incomplete coverage. Its JSON output is `{ suite, tests, coverage }`; `text` prints one line per test.
 
-For runs that reach result reporting, exit codes are `0` when every planned trial passes, `1` for a complete run with task failures, `2` for incomplete results, and `130` for cancellation. Incomplete overall scores and unobserved usage remain `null`.
+`doctor` reports `liveExecutionVerified: false`; resolvable modules and configured plugins do not prove that credentials or a selected provider/model work. Execution uses `trusted-process` isolation, not an operating-system sandbox, and requires a compatible dsh installation on a system with POSIX process groups. Credentials are passed explicitly through the plugin group's `env` list and `{ $env: VARIABLE_NAME }` plugin config references; judge env values are redacted too.
 
-Watch polls content every 500 ms with a 300 ms debounce, including fixture/check contents, runs the suite's configured plan, and preserves superseded run records. Invalid saves pause execution; unconfirmed worker or grader cleanup stops the watcher. Keep output outside the role, fixture, and checks directories. Named baselines capture result records in the rolebox data directory; explicit updates preserve history and do not move an active watch's pinned baseline.
+For runs that reach result reporting, exit codes are `0` when every planned trial passes, `1` for a complete run with task failures, `2` for incomplete results (including unscored/invalid/cancelled trials), and `130` for cancellation. Incomplete overall scores and unobserved usage remain `null`; judge usage is reported separately.
 
-Workspace cases support `file_exists`, `file_equals`, `file_contains`, and `command` assertions. Command checks run without an implicit shell, with separate copies of captured output and checks for each command. They execute trusted code, including model-produced code, with the user's operating-system permissions. This is not a security boundary for hidden answers. Reports retain bounded file-change previews and command stdout/stderr; failed checks and unscored grader infrastructure errors remain distinct. See [workspace cases](benchmarks.md#workspace-fixtures-and-checks).
+Watch polls content every 500 ms with a 300 ms debounce, including all role directories and fixture/check contents, runs the suite's configured plan, and preserves superseded run records. Invalid saves pause execution; unconfirmed worker, judge or grader cleanup stops the watcher. Keep output outside every role, fixture and checks directory. Named baselines capture v2 result records in the rolebox data directory; explicit updates preserve history and do not move an active watch's pinned baseline.
 
-Historical comparisons check suite/plan, route, and runtime compatibility. Deltas require complete comparable runs; unknown usage remains unknown. `compare` exits `0` for complete comparable evidence regardless of score direction, and `2` for incomplete, incompatible, or unverified evidence. It does not perform a statistical regression gate. Watch has no cumulative cost budget. See [baseline semantics](benchmarks.md#comparing-role-edits-with-a-baseline).
+The v2 assertion surface adds `regex`, `json_schema`, `observed` and `llm_judge` to the v1 `equals`, `contains`, `file_*` and `command` kinds. A case can drive up to 20 ordered turns with a deterministic `stopWhen`; deterministic assertions run first and a failure skips judge calls. Workspace cases keep their v1 shape, copies and isolation; command checks run without an implicit shell and execute trusted model-produced code with the user's operating-system permissions. Reports retain bounded file-change previews, command stdout/stderr, per-turn output, observation tables and judge evidence. See [assertions](benchmarks.md#assertions) and [workspace cases](benchmarks.md#workspace-fixtures-and-checks).
+
+Suite `schemaVersion: 1` files are upgraded in memory and reported as `upgradedFromV1`. Saved run records and baselines are v2 only; a v1 record fails with a migration message and must be re-run and re-baselined. Historical comparisons check suite/plan, role list, judge route, observed route and runtime compatibility. Deltas require complete comparable runs; unknown usage remains unknown, and judge usage is excluded from deltas. `compare` exits `0` for complete comparable evidence regardless of score direction, and `2` for incomplete, incompatible or unverified evidence. It does not perform a statistical regression gate. Watch has no cumulative cost budget. See [baseline semantics](benchmarks.md#reading-results).
 
 ### `monitor`
 

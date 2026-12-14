@@ -4,7 +4,9 @@
 
 Hooks are declared in `role.yaml` under the `hooks.custom` field and fire in two phases: `before` (before the built-in handler) and `after` (after the built-in handler). Each hook runs independently — a failure in one hook never crashes the agent.
 
-Host support: rolebox host hooks are installed by OpenCode (1.x and v2) and the Pi extension. Antigravity installs its own native lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) and does not run rolebox custom hook modules; Codex and DSH do not install rolebox hook handlers, so `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect there. On DSH, prompts/context flow through the host `systemPrompt` registry, tools through the DSH role-tool guard/discovery adapters, and memory recall/scout separately in the entry.
+Host support: rolebox host hooks are installed by OpenCode (1.x and v2) and the Pi extension. Antigravity installs its own native lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) and does not run rolebox custom hook modules; Codex does not install rolebox hook handlers, so `hooks.custom`, `hooks.builtin` and `hooks.recovery` declarations have no effect there.
+
+DSH runs `hooks.custom` through a role-scoped turn runtime: a hook declared by role R only runs when R is the acting role, and graph-worker sessions are excluded. `chat.message` maps to `agent/pre-step` (before) and `turn/end` (after); `tool.execute.before/after` map to the `tools/pre-execute`/`tools/post-execute` waterfalls; `event` maps `turn/start`, `turn/end`, `assistant/message`, `tool/result` and `session/disposed` to canonical event types. `inject(text)` adds a correction to a later prompt. `system.transform`, `hooks.builtin` and `hooks.recovery` remain unsupported on DSH, and tool hooks cannot rewrite arguments or short-circuit a tool. See [Runtime features](../skills/rolebox-config/references/runtime.md) for the exact table.
 
 ## Schema
 

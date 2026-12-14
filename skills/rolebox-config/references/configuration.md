@@ -719,9 +719,11 @@ namespace allow-list to keep them, or use `["*", "!lsp"]` to exclude the family.
 See [LSP runtime setup](runtime.md#lsp) for server installation, session workspace
 scope and verification calls.
 
-DSH does not install rolebox host hooks: the DSH entry does not compose the
-shared hook pipeline, so `hooks.custom`, `hooks.builtin` and `hooks.recovery`
-declarations have no effect on DSH (see [Runtime features](runtime.md#hooks-and-recovery)).
+DSH runs role-scoped `hooks.custom` modules on `chat.message`,
+`tool.execute.before/after` and `event` through its own turn runtime; a hook
+only fires for the acting role, graph workers are excluded, and `inject`
+corrections reach a later prompt. `system.transform`, `hooks.builtin` and
+`hooks.recovery` remain unsupported (see [Runtime features](runtime.md#hooks-and-recovery)).
 Role prompts/context reach DSH sessions through the host `systemPrompt`
 registry, tool policy through the DSH role-tool guard/discovery adapters, and
 memory recall/workflow through the DSH entry's own providers.
