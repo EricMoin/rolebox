@@ -150,6 +150,7 @@ import { BrowseSessionManager } from "../browse/session.ts";
 import { BROWSE_DEFAULT_VIEWPORT } from "../browse/tool-helpers.ts";
 import { resolveDshSessionContext, type DshContextOptions } from "../platform/adapters/dsh/context/session-context.ts";
 import { DshSystemPromptAdapter, renderDshRoleFunctions } from "../platform/adapters/dsh/context/system-prompt.ts";
+import { createDshTurnRuntime } from "../platform/adapters/dsh/hooks/turn-runtime.ts";
 import { createDshMemoryContext, type DshMemoryAgent } from "../platform/adapters/dsh/memory/memory-context.ts";
 import { createDshSessionFocus } from "../platform/adapters/dsh/session/session-focus.ts";
 import { createDshMemoryRecall } from "../platform/adapters/dsh/memory/memory-recall.ts";
@@ -231,11 +232,12 @@ import { roleFunctionsMap } from "../resolver/registry.ts";
  *      `buildCanonicalTools(...)` (with the dsh session adapter as the
  *      session client) and register them into `ctx.tools`, filtered by
  *      `enabledNamespaces`.
- *   5. Rolebox host hooks are NOT installed on DSH: the shared HookService /
- *      hook pipeline needs core dispatch/notification services that this DSH
- *      entry does not compose, and there is no DSH hook-provider adapter.
- *      Custom `hooks.custom`, `tool.execute.*` and `chat.message` hooks do not
- *      fire on DSH.
+ *   5. Custom `hooks.custom` modules run through the DSH turn runtime
+ *      (`platform/adapters/dsh/hooks/turn-runtime.ts`): role-scoped per-role
+ *      registries on `chat.message`, `tool.execute.before/after` and `event`.
+ *      The shared HookService / `system.transform` phase stays unsupported on
+ *      DSH, and function activation/observation/gates are driven by the DSH
+ *      function kernel.
  *   6. Log discovered/resolved/skipped counts mirroring `src/index.ts`.
  *
  * @param ctx    - The cordis context (structural; the injected dsh services).
@@ -621,6 +623,23 @@ export async function apply(
   // webServer seam above. The adapter's registry disposers are collected
   // into the fiber disposer below via `promptDisposers`.
   const promptDisposers: Array<() => void> = [];
+  // DSH custom-hook + function-activation runtime. It is role-scoped (a hook
+  // declared by role R only runs when R is acting), excludes graph workers,
+  // and owns the bus subscriptions disposed with the fiber. Function state is
+  // intentionally in-memory: the kernel never binds a persistence store, so no
+  // `.rolebox/function-state*` file appears behind the host's back.
+  const turnRuntime = createDshTurnRuntime({
+    ctx: {
+      on: (event, listener, options) => ctx.on(event, listener, options),
+    },
+    roles: resolvedRoles,
+    roleFunctionsMap,
+    actingRole,
+    isGraphWorker: sessionId => isGraphWorkerSession(sessionId),
+    workspace: process.cwd(),
+    log,
+  });
+  await turnRuntime.ready();
   // Turn recall's prompt handoff, plus its optional one-shot query scout. The
   // agent loop claims a step's user message out of the inbox BEFORE it appends
   // it to the session log, so the `agent/pre-step` payload is the only place
@@ -666,6 +685,12 @@ export async function apply(
         },
         recallContext: context => memoryRecall.render(context),
         focusContext: context => sessionFocus.render(context),
+        functionsContext: context => {
+          const agent = context.agent;
+          const sessionId = context.sessionID ?? context.sessionId
+            ?? (agent && typeof agent === "object" ? (agent as { id?: string }).id : undefined);
+          return sessionId ? turnRuntime.renderFunctionsContext(sessionId) : "";
+        },
       });
       promptAdapter.register(systemPromptRegistry);
       promptDisposers.push(() => promptAdapter.dispose());
@@ -1127,9 +1152,10 @@ export async function apply(
   // seam so a later re-registration replaces them cleanly.
   registeredTools += registerRoleSnapshotTools(resolvedRoles);
 
-  // 5. Host hooks are deliberately NOT installed on DSH. Until the shared
-  // HookService/hook pipeline is composed on this entry, rolebox hook
-  // declarations do not run here and no hook-provider listeners are mounted.
+  // 5. Host hooks: the DSH turn runtime (constructed above) owns the
+  // role-scoped custom-hook registries and the function kernel. The shared
+  // HookService and `system.transform` remain unsupported on this host; see
+  // `skills/rolebox-config/references/runtime.md` for the mapping.
 
   // 5a. Loop-state recovery (mirrors the opencode/pi entry): reconcile
   // persisted loops against the dsh dispatch registry and re-subscribe
@@ -1203,7 +1229,11 @@ export async function apply(
     teamWiring.markStopping();
     for (const stop of lspSubscriptions) stop?.();
     teamWiring.stopSubscriptions();
-    teamShutdown = Promise.allSettled([lsp.dispose(), disposeTerminalSessions(), ...teamWiring.disposeRuntimes()]).then(async results => {
+    // Detach the hook/function bus listeners synchronously (existing entry
+    // tests assert the listener maps are empty immediately after dispose),
+    // then drain turn-end work and run each hook's onDispose in the chain.
+    const turnRuntimeShutdown = turnRuntime.dispose();
+    teamShutdown = Promise.allSettled([turnRuntimeShutdown, lsp.dispose(), disposeTerminalSessions(), ...teamWiring.disposeRuntimes()]).then(async results => {
       teamWiring.clearRuntimes();
       if (teamWiring.wired) await activeRole.flush();
       const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
@@ -1329,6 +1359,12 @@ export async function apply(
   disposer.activateRole = roleSwitcher.activate.bind(roleSwitcher);
   disposer.getActiveRole = roleSwitcher.getActive.bind(roleSwitcher);
   disposer.getLoopPhases = () => [...loopCoordinator.getAllLoopStates().values()].map(loop => loop.phase);
+  disposer.getLoopStates = () => [...loopCoordinator.getAllLoopStates().values()];
+  disposer.getTeamSnapshots = () => teamWiring.observe();
+  disposer.teamPendingWork = () => teamWiring.pendingWork();
+  disposer.getHookObservations = () => turnRuntime.getHookObservations();
+  disposer.getFunctionObservations = sessionIds => turnRuntime.getFunctionObservations(sessionIds);
+  disposer.whenTurnRuntimeSettled = () => turnRuntime.whenSettled();
   disposer.whenDisposed = () => teamShutdown;
   teamWiring.markReady();
   ctx.plugin?.(workbenchPresetPlugin, {

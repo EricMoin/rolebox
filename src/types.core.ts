@@ -241,6 +241,8 @@ export interface ResolvedSubAgent {
 export interface ResolvedRole {
   /** Unique identifier for the role (typically the directory name) */
   id: string;
+  /** Absolute directory that declared this role (hook modules resolve relative to it). */
+  directory?: string;
   /** Original role configuration (raw YAML data) */
   config: RoleConfig;
   /** Final system prompt string (after prompt_file resolution) */

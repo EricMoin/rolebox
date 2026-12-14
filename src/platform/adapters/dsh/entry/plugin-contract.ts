@@ -8,7 +8,10 @@
  * @module
  */
 
-import type { LoopPhase } from "../../../../loop/types.ts";
+import type { LoopPhase, LoopState } from "../../../../loop/types.ts";
+import type { TeamRuntimeObservation } from "../../../../team/runtime-observe.ts";
+import type { DshHookObservation } from "../hooks/turn-runtime.ts";
+import type { DshFunctionObservation } from "../hooks/function-kernel.ts";
 import type { ResolvedRole } from "../../../../types.ts";
 import type { DshGraphWorkerRegistry } from "../execution/graph-worker.ts";
 import type { DshWorkerExecutorContext } from "../execution/worker-executor.ts";
@@ -221,6 +224,18 @@ export interface DshPluginDisposer {
   activateRole: DshRoleSwitcher["activate"];
   getActiveRole: DshRoleSwitcher["getActive"];
   getLoopPhases(): readonly LoopPhase[];
+  /** Optional bounded loop evidence (agent/total/current/rounds). */
+  getLoopStates?(): readonly LoopState[];
+  /** Optional bounded durable-team evidence. */
+  getTeamSnapshots?(): readonly TeamRuntimeObservation[];
+  /** True while a live team still has managed-member work. */
+  teamPendingWork?(): boolean;
+  /** Optional bounded custom hook counters. */
+  getHookObservations?(): DshHookObservation;
+  /** Optional bounded function activation evidence for the given sessions. */
+  getFunctionObservations?(sessionIds: readonly string[]): DshFunctionObservation;
+  /** Drain pending turn-end hook/function work before evidence is captured. */
+  whenTurnRuntimeSettled?(): Promise<void>;
   /** Await asynchronous team-session shutdown after invoking the disposer. */
   whenDisposed(): Promise<void>;
   /**

@@ -323,6 +323,7 @@ export async function resolveAllRoles(
       pending.push({
         role: {
           id: roleId,
+          directory: roleDir,
           config,
           prompt: config.prompt,
           skills,

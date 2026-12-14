@@ -236,6 +236,49 @@ describe("DshSystemPromptAdapter.register", () => {
     expect(contexts).toHaveLength(0);
   });
 
+  it("registers the functions context at order 4 before recall and only when provided", async () => {
+    const fixture = createFixture([makeAgent("tester")]);
+    await fixture.registrar.register([makeAgent("tester")]);
+    const rendered: Array<string | undefined> = [];
+    const adapter = new DshSystemPromptAdapter({
+      registrar: fixture.registrar,
+      activeRole: fixture.activeRole,
+      roleFunctionsMap: fixture.roleFunctionsMap,
+      roles: () => fixture.roles,
+      functionsContext: context => {
+        rendered.push(context.sessionID);
+        return "FUNCTIONS_BLOCK";
+      },
+      recallContext: () => "recall",
+    });
+    const { registry, contexts } = createFakeRegistry();
+    adapter.register(registry);
+    expect(contexts.map(context => [context.name, context.order, context.interpolate])).toEqual([
+      ["rolebox:context", 0, undefined],
+      ["rolebox:functions", 4, false],
+      ["rolebox:recall", 5, false],
+    ]);
+    const functions = contexts.find(context => context.name === "rolebox:functions")!;
+    expect(functions.text({ sessionID: "s1", agent: { id: "s1" } })).toBe("FUNCTIONS_BLOCK");
+    expect(rendered).toEqual(["s1"]);
+    // A provider returning '' is dropped by the registry's own renderer; the
+    // adapter itself keeps the entry registered.
+    expect(functions.text({ agent: { id: "s2" } })).toBe("FUNCTIONS_BLOCK");
+    adapter.dispose();
+    expect(contexts).toHaveLength(0);
+
+    const without = new DshSystemPromptAdapter({
+      registrar: fixture.registrar,
+      activeRole: fixture.activeRole,
+      roleFunctionsMap: fixture.roleFunctionsMap,
+      roles: () => fixture.roles,
+    });
+    const second = createFakeRegistry();
+    without.register(second.registry);
+    expect(second.contexts.map(context => context.name)).toEqual(["rolebox:context"]);
+    without.dispose();
+  });
+
   it("register() twice on the same adapter is idempotent — no throw, one entry per name", async () => {
     const fixture = createFixture([makeAgent("tester")]);
     const { activeRole, adapter } = await fixture.build();

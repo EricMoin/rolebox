@@ -71,6 +71,10 @@ export interface DshTeamWiring {
   clearRuntimes(): void;
   /** Mark boot ready and start runtimes created during boot recovery. */
   markReady(): void;
+  /** Bounded evidence for every live team runtime. */
+  observe(): import("../../../../team/runtime-observe.ts").TeamRuntimeObservation[];
+  /** True while any live team has pending managed-member work. */
+  pendingWork(): boolean;
 }
 
 /** Build and mount the dsh entry's durable team-session wiring. */
@@ -353,6 +357,25 @@ export function createDshTeamWiring(deps: DshTeamWiringDeps): DshTeamWiring {
     markReady: () => {
       teamReady = true;
       for (const { runtime } of teamRuntimes.values()) runtime.start();
+    },
+    observe: () => {
+      const observed: import("../../../../team/runtime-observe.ts").TeamRuntimeObservation[] = [];
+      for (const { runtime } of teamRuntimes.values()) {
+        try { observed.push(...runtime.observe()); }
+        catch (error) {
+          log.warn("dsh team observation failed", { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return observed;
+    },
+    pendingWork: () => {
+      for (const { runtime } of teamRuntimes.values()) {
+        try { if (runtime.pendingWork()) return true; }
+        catch (error) {
+          log.warn("dsh team pending-work probe failed", { error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return false;
     },
   };
 }

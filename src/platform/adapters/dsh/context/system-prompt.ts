@@ -80,6 +80,8 @@ export interface DshSystemPromptAdapterOptions {
   browseContext?: (ctx: DshSystemPromptContext) => string;
   /** Memories retrieved from the session's latest user prompt, per turn. */
   recallContext?: (ctx: DshSystemPromptContext) => string;
+  /** Pending hook corrections plus active functions and consumed artifacts. */
+  functionsContext?: (ctx: DshSystemPromptContext) => string;
   /** The agent-curated session-focus block for a compacted session. */
   focusContext?: (ctx: DshSystemPromptContext) => string;
   /** Graph workers receive their target role through an agent-scoped section. */
@@ -114,6 +116,7 @@ export class DshSystemPromptAdapter {
   private readonly roles?: DshSystemPromptAdapterOptions["roles"];
   private readonly memoryContext?: (ctx: DshSystemPromptContext) => string;
   private readonly recallContext?: (ctx: DshSystemPromptContext) => string;
+  private readonly functionsContext?: (ctx: DshSystemPromptContext) => string;
   private readonly computerContext?: (ctx: DshSystemPromptContext) => string;
   private readonly browseContext?: (ctx: DshSystemPromptContext) => string;
   private readonly focusContext?: (ctx: DshSystemPromptContext) => string;
@@ -133,6 +136,7 @@ export class DshSystemPromptAdapter {
     this.roles = options.roles;
     this.memoryContext = options.memoryContext;
     this.recallContext = options.recallContext;
+    this.functionsContext = options.functionsContext;
     this.computerContext = options.computerContext;
     this.browseContext = options.browseContext;
     this.focusContext = options.focusContext;
@@ -189,6 +193,7 @@ export class DshSystemPromptAdapter {
         order: number;
         text?: (ctx: DshSystemPromptContext) => string;
       }> = [
+        { name: "rolebox:functions", order: 4, text: this.functionsContext },
         { name: "rolebox:recall", order: 5, text: this.recallContext },
         { name: "rolebox:memory", order: 10, text: this.memoryContext },
         { name: "rolebox:focus", order: 15, text: this.focusContext },

@@ -23,8 +23,15 @@ interface RegisteredHook {
   roleDir: string;
 }
 
+export type CustomHookObserver = (
+  hook: CustomHookConfig,
+  event: HookEvent,
+  outcome: "invoke" | "failure",
+) => void;
+
 export class CustomHookRegistry {
   private hooks = new HookEventIndex<RegisteredHook>();
+  private observer?: CustomHookObserver;
   private registrations: RegisteredHook[] = [];
   private sortedCache = new Map<string, RegisteredHook[]>();
   private deps?: {
@@ -37,14 +44,22 @@ export class CustomHookRegistry {
     this.deps = deps;
   }
 
-  async register(hook: CustomHookConfig, roleDir: string): Promise<void> {
+  /**
+   * Optional evidence observer used by the benchmark host. It has no effect
+   * on dispatch behavior and never throws into a hook call.
+   */
+  setObserver(observer: CustomHookObserver | undefined): void {
+    this.observer = observer;
+  }
+
+  async register(hook: CustomHookConfig, roleDir: string): Promise<boolean> {
     if (!Array.isArray(hook.events)) {
       throw new Error(`Custom hook "${hook.name}" must declare an events array`);
     }
     const mod = await loadHookModule(hook.module, roleDir);
     if (mod === null) {
       log.debug("Skipping custom hook that failed to load", { hook: hook.name, module: hook.module });
-      return;
+      return false;
     }
 
     const entry: RegisteredHook = { config: hook, module: mod, roleDir };
@@ -75,6 +90,7 @@ export class CustomHookRegistry {
     this.sortedCache.clear();
 
     log.debug("Registered custom hook", { name: hook.name, events: hook.events });
+    return true;
   }
 
   getHooks(event: HookEvent, phase: "before" | "after"): readonly RegisteredHook[] {
@@ -105,8 +121,10 @@ export class CustomHookRegistry {
         ctx = ctxFactory();
         const deps = this.deps;
         if (deps) this.enrichContext(ctx, event, input, deps);
+        this.notify(hook.config, event, "invoke");
         await dispatchHookHandler(hook.module, event, ctx, input);
       } catch (err) {
+        this.notify(hook.config, event, "failure");
         const fields = {
           hook: hook.config.name,
           event,
@@ -120,6 +138,11 @@ export class CustomHookRegistry {
         }
       }
     }
+  }
+
+  private notify(hook: CustomHookConfig, event: HookEvent, outcome: "invoke" | "failure"): void {
+    try { this.observer?.(hook, event, outcome); }
+    catch { /* evidence observers never disrupt dispatch */ }
   }
 
   private enrichContext(

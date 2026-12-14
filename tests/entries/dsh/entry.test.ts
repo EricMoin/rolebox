@@ -641,6 +641,12 @@ async function applyTracked(
       activateRole: boot.activateRole,
       getActiveRole: boot.getActiveRole,
       getLoopPhases: boot.getLoopPhases,
+      getLoopStates: boot.getLoopStates,
+      getTeamSnapshots: boot.getTeamSnapshots,
+      teamPendingWork: boot.teamPendingWork,
+      getHookObservations: boot.getHookObservations,
+      getFunctionObservations: boot.getFunctionObservations,
+      whenTurnRuntimeSettled: boot.whenTurnRuntimeSettled,
       whenDisposed: boot.whenDisposed,
       registerRoleSnapshotTools: boot.registerRoleSnapshotTools,
     },
@@ -1473,11 +1479,10 @@ describe("dsh plugin apply()", () => {
     expect([...providers.keys()]).toContain("tester");
     expect(stats.registeredAgents).toBe(providers.size);
 
-    // Hooks are NOT installed on DSH: no hook provider is constructed and no
-    // inert tool-hook listeners subscribe to the host bus (DH-03).
-    // `tools/pre-execute` is owned by role-tool-discovery; the absent hook
-    // pipeline's unique subscriptions (`post-execute` / `result`) stay absent.
-    expect(listeners.has("tools/post-execute")).toBe(false);
+    // The DSH custom-hook/function turn runtime now owns `tools/post-execute`
+    // (it observes tool results and feeds function evidence); `tools/result`
+    // is still not part of this bus surface.
+    expect(listeners.get("tools/post-execute") ?? []).toHaveLength(1);
     expect(listeners.has("tools/result")).toBe(false);
     // The session/event listener belongs to the LSP workspace-change bridge.
     expect(listeners.has("session/event")).toBe(true);
@@ -1857,7 +1862,7 @@ describe("dsh plugin apply()", () => {
       expect(prompt).not.toContain("Prefer hashline_");
       expect(prompt).not.toContain("## Available sub-agents");
       // No parent function catalog or disabled workflow context is injected.
-      expect(f.workerContexts).toEqual(["", "", "", "", "", ""]);
+      expect(f.workerContexts).toEqual(["", "", "", "", "", "", ""]);
     } finally {
       await f.dispose();
     }
@@ -2792,8 +2797,73 @@ describe("dsh plugin apply()", () => {
     disposer();
 
     expect(tools.registeredTools).toHaveLength(0);
-    expect(listeners.has("tools/post-execute")).toBe(false);
+    expect(listeners.get("tools/post-execute") ?? []).toHaveLength(0);
+    expect(listeners.get("agent/pre-step") ?? []).toHaveLength(0);
     expect(listeners.get("session/event") ?? []).toHaveLength(0);
+  });
+
+  it("runs custom hooks and function activation through the dsh turn runtime", async () => {
+    writeRoleYaml("runner", [
+      "name: Runner",
+      "description: Hook and function fixture",
+      "prompt: You are a runner.",
+      "functions: [checkpoint]",
+      "auto_activate: [checkpoint]",
+      "hooks:",
+      "  custom:",
+      "    - name: record-tool",
+      "      events: [tool.execute.after]",
+      "      module: hooks/record.mjs",
+    ].join("\n"));
+    mkdirSync(join(tmpDir, "runner", "functions"), { recursive: true });
+    writeFileSync(join(tmpDir, "runner", "functions", "checkpoint.md"), [
+      "---",
+      "name: checkpoint",
+      "description: Record a checkpoint.",
+      "observe:",
+      "  - on: activate",
+      "    inject: CHECKPOINT_ACTIVE",
+      "---",
+      "",
+      "Keep a checkpoint.",
+    ].join("\n"), "utf-8");
+    mkdirSync(join(tmpDir, "runner", "hooks"), { recursive: true });
+    writeFileSync(join(tmpDir, "runner", "hooks", "record.mjs"), [
+      "export function onToolAfter(ctx){ ctx.inject('HOOK_TOOL_NOTE') }",
+      "export function onDispose(){}",
+    ].join("\n"), "utf-8");
+
+    const { ctx, listeners, contexts } = createFakeCtx({ systemPrompt: true });
+    const disposer = await applyTracked(ctx, { roleboxDir: tmpDir } as DshPluginConfig);
+    const sessionId = "session-runner";
+    await disposer.activateRole("runner", sessionId);
+    const functions = contexts.find(context => context.name === "rolebox:functions");
+    expect(functions).toBeDefined();
+    expect(functions!.order).toBe(4);
+
+    await drivePreStep(listeners.get("agent/pre-step") ?? [], { id: sessionId }, "message-1", "begin");
+    const first = functions!.text({ agent: { id: sessionId } });
+    expect(first).toContain("## Active functions");
+    expect(first).toContain("CHECKPOINT_ACTIVE");
+    expect(first).toContain("checkpoint");
+    expect(disposer.getFunctionObservations?.([sessionId]).primary.active).toEqual(["checkpoint"]);
+
+    for (const listener of [...(listeners.get("tools/post-execute") ?? [])]) {
+      await listener(
+        { name: "read", arguments: { file_path: "note.txt" }, agent: { session: { id: sessionId } } },
+        { isError: false, content: [{ type: "text", text: "note" }] },
+      );
+    }
+    await drivePreStep(listeners.get("agent/pre-step") ?? [], { id: sessionId }, "message-2", "continue");
+    expect(functions!.text({ agent: { id: sessionId } })).toContain("HOOK_TOOL_NOTE");
+    expect(disposer.getHookObservations?.().roles).toEqual([{
+      roleId: "runner",
+      hooks: [{ name: "record-tool", events: ["tool.execute.after"], invocations: 1, failures: 0 }],
+    }]);
+
+    disposer();
+    expect(listeners.get("tools/post-execute") ?? []).toHaveLength(0);
+    expect(listeners.get("agent/pre-step") ?? []).toHaveLength(0);
   });
 
   it("registers the composed /rolebox route and /rolebox/logs route with stats and unmounts both on dispose", async () => {
@@ -3165,18 +3235,20 @@ describe("dsh plugin apply()", () => {
       expect(sections[0].name).toBe("rolebox:role");
       expect(sections[0].order).toBe(50);
       expect(typeof sections[0].text).toBe("function");
-      expect(contexts).toHaveLength(6);
-      expect(contexts[0].name).toBe("rolebox:context");
-      expect(contexts[1].name).toBe("rolebox:recall");
-      expect(contexts[1].order).toBe(5);
-      expect(contexts[1].interpolate).toBe(false);
-      expect(contexts[2].name).toBe("rolebox:memory");
-      expect(contexts[2].order).toBe(10);
-      expect(contexts[3].name).toBe("rolebox:focus");
-      expect(contexts[3].order).toBe(15);
-      expect(contexts[3].interpolate).toBe(false);
-      expect(contexts[0].order).toBe(0);
-      expect(typeof contexts[0].text).toBe("function");
+      expect(contexts).toHaveLength(7);
+      expect(contexts.map(context => [context.name, context.order])).toEqual([
+        ["rolebox:context", 0],
+        ["rolebox:functions", 4],
+        ["rolebox:recall", 5],
+        ["rolebox:memory", 10],
+        ["rolebox:focus", 15],
+        ["rolebox:computer", 20],
+        ["rolebox:browse", 30],
+      ]);
+      expect(contexts[1]!.interpolate).toBe(false);
+      expect(contexts[3]!.interpolate).toBe(false);
+      expect(typeof contexts[0]!.text).toBe("function");
+      expect(typeof contexts[1]!.text).toBe("function");
 
       // The prompt seam is additive — roles still resolve and tools still
       // register alongside the contributions.
@@ -3220,7 +3292,8 @@ describe("dsh plugin apply()", () => {
       expect(
         sections[0].text({ agent: { id: sessionId }, sessionID: sessionId }),
       ).toStartWith("## Role instructions\n\nYou are a test role.");
-      const memory = contexts[2].text({ agent: { id: sessionId } });
+      const byName = new Map(contexts.map(context => [context.name, context]));
+      const memory = byName.get("rolebox:memory")!.text({ agent: { id: sessionId } });
       expect(memory).toContain("## Memory workflow");
       expect(memory).toContain("memory_read");
       expect(memory).toContain("explicitly requests session consolidation");
@@ -3228,14 +3301,14 @@ describe("dsh plugin apply()", () => {
       expect(memory).toContain("session_read");
       // The fake session store resolves no session for this id, so the focus
       // contribution is registered but renders nothing without a workspace.
-      expect(contexts[3].text({ agent: { id: sessionId } })).toBe("");
-      const computer = contexts[4].text({ agent: { id: sessionId } });
-      expect(contexts[4].name).toBe("rolebox:computer");
+      expect(byName.get("rolebox:focus")!.text({ agent: { id: sessionId } })).toBe("");
+      const computer = byName.get("rolebox:computer")!.text({ agent: { id: sessionId } });
+      expect(byName.get("rolebox:computer")!.name).toBe("rolebox:computer");
       expect(computer).toContain("computer_permissions");
       expect(computer).toContain("computer_screenshot");
-      const browse = contexts[5].text({ agent: { id: sessionId } });
-      expect(contexts[5].name).toBe("rolebox:browse");
-      expect(contexts[5].order).toBe(30);
+      const browse = byName.get("rolebox:browse")!.text({ agent: { id: sessionId } });
+      expect(byName.get("rolebox:browse")!.name).toBe("rolebox:browse");
+      expect(byName.get("rolebox:browse")!.order).toBe(30);
       expect(browse).toContain("browse_snapshot");
       expect(browse).toContain("browse_open");
     } finally {

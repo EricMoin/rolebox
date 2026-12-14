@@ -14,10 +14,12 @@
  *   - skill service (`@deepseek-ai/dsh-skill`):
  *     `skills/change` (unfiltered catalog-invalidation notification)
  *
- * `tools/pre-execute` / `tools/post-execute` are deliberately NOT bridged
- * here. Rolebox's DSH entry does not install a hook provider or compose the
- * shared HookService/hook pipeline, so rolebox `tool-before` / `tool-after` /
- * `chat-message` hook declarations do not run on DSH.
+ * `tools/pre-execute` / `tools/post-execute` are deliberately NOT bridged into
+ * canonical `CanonicalEvent`s here. The DSH turn runtime
+ * (`hooks/turn-runtime.ts`) subscribes to them directly for the role-scoped
+ * custom-hook registry and the function kernel; this bridge keeps feeding the
+ * generic fanout used by dispatch/team/graph observers and does not duplicate
+ * the hook pipeline.
  *
  * `session/event` carries per-event `SessionEvent` payloads whose own `type`
  * field (e.g. `user/message`, `turn/end`, `todo/write`) refines the canonical

@@ -20,6 +20,7 @@ import { TeamSessionGateway } from "./runtime-session.ts";
 import { TeamCommands } from "./runtime-commands.ts";
 import { TeamLoop } from "./runtime-loop.ts";
 import { TeamLifecycle } from "./runtime-lifecycle.ts";
+import { observeTeamState, teamPendingWork, type TeamRuntimeObservation } from "./runtime-observe.ts";
 
 export { TEAM_MARKER } from "./runtime-model.ts";
 export type { TeamRuntimeOptions, SendTeamEvent } from "./runtime-model.ts";
@@ -100,6 +101,16 @@ export class TeamRuntime {
 
   private fail(id: string, memberId: string, reason: string, clearDelivery = false): void {
     this.state.failMember(id, memberId, reason, clearDelivery);
+  }
+
+  /** Bounded evidence for every durable team in this workspace. */
+  observe(): TeamRuntimeObservation[] {
+    return this.state.store.list().map(observeTeamState);
+  }
+
+  /** True while any durable team in this workspace still has managed-member work. */
+  pendingWork(): boolean {
+    return this.state.store.list().some(teamPendingWork);
   }
 
   dispose(): Promise<void> {
