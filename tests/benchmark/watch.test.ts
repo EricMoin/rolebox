@@ -29,13 +29,17 @@ async function until(predicate: () => boolean): Promise<void> {
   }
 }
 
-async function fixture(template: "response" | "code-fix" = "response") {
+async function fixture(template: "response" | "code-fix" | "full-chain" = "response") {
   const root = await mkdtemp(join(tmpdir(), "rolebox-benchmark-watch-"));
   roots.push(root);
   const directory = await scaffoldBenchmark(join(root, "suite"), template);
   const controller = new AbortController();
   controllers.push(controller);
-  return { root, directory, role: join(directory, "role", "role.yaml"), outputDirectory: join(root, "results"), controller };
+  return {
+    root, directory, role: join(directory, "role", "role.yaml"),
+    judgeRole: join(directory, "roles", "judge", "role.yaml"),
+    outputDirectory: join(root, "results"), controller,
+  };
 }
 
 async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{ record: BenchmarkRunRecord; directory: string }> {
@@ -48,6 +52,14 @@ async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{
       primaryRoleId: snapshot.primary, roles, roleDigest: snapshot.digest,
       startedAt: "2026-10-22T00:00:00.000Z", completedAt: "2026-10-22T00:00:01.000Z", status: "completed", isolation: "trusted-process",
       plannedTrials: loaded.cases.length, caseIds: loaded.cases.map(item => item.id), repetitions: 1,
+      ...(loaded.judge ? {
+        judge: {
+          provider: loaded.judge.provider, model: loaded.judge.model, timeoutMs: loaded.judge.timeoutMs,
+          ...(loaded.judge.roles.length > 0
+            ? { role: loaded.judge.role ?? null, roles: loaded.judge.roles.map(role => ({ id: role.id, digest: role.digest })) }
+            : {}),
+        },
+      } : {}),
       trials: loaded.cases.map((item, index) => ({
         id: String(index), caseId: item.id, repetition: 0,
         grade: { verdict: "pass", assertions: [{ kind: "equals", passed: true }] },
@@ -339,7 +351,7 @@ describe("benchmark watch", () => {
     start(target.directory, { outputDirectory: join(link, "results"), signal: target.controller.signal,
       run: async loaded => resultFor(loaded, ++calls), onDiagnostic: message => diagnostics.push(message) });
     await until(() => diagnostics.length > 0);
-    expect(diagnostics[0]).toContain("outside the target role");
+    expect(diagnostics[0]).toContain("outside role directories");
     expect(calls).toBe(0);
   });
 
@@ -351,5 +363,34 @@ describe("benchmark watch", () => {
       run: async loaded => { called = true; return resultFor(loaded, 1); } });
     expect(called).toBe(false);
     await expect(watchBenchmark(target.directory, { outputDirectory: target.outputDirectory, pollIntervalMs: Number.NaN })).rejects.toThrow("intervals");
+  });
+
+  it("reruns when only a judge role revision changes", async () => {
+    const target = await fixture("full-chain");
+    const completed: BenchmarkWatchResult[] = [];
+    let calls = 0;
+    start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
+      run: async loaded => resultFor(loaded, ++calls), onRun: value => completed.push(value) });
+    await until(() => completed.length === 1);
+    expect(completed[0]!.current).toBe(true);
+    const before = completed[0]!.record;
+    await appendFile(target.judgeRole, "\n# Revised judge role\n");
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    // Judge role contents are per-role digests: the suite digest (which keys
+    // only role ids) stays identical while the judge role digest changes.
+    expect(completed[1]!.record.suiteDigest).toBe(before.suiteDigest);
+    expect(completed[1]!.record.judge?.roles).not.toEqual(before.judge?.roles);
+    expect(calls).toBe(2);
+  });
+
+  it("rejects a result location inside a judge role directory", async () => {
+    const target = await fixture("full-chain");
+    const diagnostics: string[] = [];
+    start(target.directory, { outputDirectory: join(target.directory, "roles", "judge", "results"),
+      signal: target.controller.signal, run: async loaded => resultFor(loaded, 1),
+      onDiagnostic: message => diagnostics.push(message) });
+    await until(() => diagnostics.length > 0);
+    expect(diagnostics[0]).toContain("outside role directories");
   });
 });

@@ -521,3 +521,90 @@ describe("benchmark workspace result evidence", () => {
     expect(html).toContain("Grading error (unscored): &lt;script&gt;alert(&#39;grader&#39;)&lt;/script&gt;");
   });
 });
+
+describe("benchmark judge role records", () => {
+  const JUDGE_ROLE = { id: "judge", digest: "1".repeat(64) };
+  const REVIEWER_ROLE = { id: "reviewer", digest: "2".repeat(64) };
+  const judgeConfig = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+
+  function rolefulRecord(overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord {
+    const value = trial("one", 0, true);
+    value.grade = {
+      verdict: "pass",
+      assertions: [{
+        kind: "llm_judge", passed: true,
+        judge: {
+          verdict: "pass", score: 0.9, reason: "Good.", evidence: [],
+          outputDigest: "e".repeat(64), inputTruncated: false,
+          activation: {
+            roleId: "judge", roleDigest: JUDGE_ROLE.digest,
+            provider: "judge-provider", model: "judge-model", promptDigest: "d".repeat(64),
+          },
+        },
+      }],
+    };
+    return record([value], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      judge: { ...judgeConfig, role: "judge", roles: [JUDGE_ROLE, REVIEWER_ROLE] },
+      ...overrides,
+    });
+  }
+
+  it("accepts a roleful judge record and renders the default role and activation", () => {
+    const original = rolefulRecord();
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(original)));
+    expect(parsed.judge).toEqual(original.judge);
+    expect(summarizeBenchmarkRun(parsed)).toMatchObject({ successRate: 1, passedTrials: 1 });
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("default role judge");
+    expect(html).toContain(`roles judge (${JUDGE_ROLE.digest}), reviewer (${REVIEWER_ROLE.digest})`);
+    expect(html).toContain("Judge activation: role judge; route judge-provider/judge-model");
+    expect(html).toContain(`role digest ${JUDGE_ROLE.digest}`);
+  });
+
+  it("accepts a roleful record whose judge evidence has no activation", () => {
+    const value = rolefulRecord();
+    delete value.trials[0]!.grade.assertions[0]!.judge!.activation;
+    expect(parseBenchmarkRunRecord(value).trials[0]!.grade.assertions[0]!.judge!.activation).toBeUndefined();
+  });
+
+  it("validates the judge role set shape and default membership", () => {
+    const expectError = (overrides: Record<string, unknown>, message: string | RegExp): void => {
+      const value = rolefulRecord();
+      value.judge = { ...value.judge!, ...overrides } as BenchmarkRunRecord["judge"];
+      expect(() => parseBenchmarkRunRecord(value), JSON.stringify(overrides)).toThrow(message);
+    };
+    expectError({ roles: undefined }, "requires its judge roles");
+    const withoutRole = rolefulRecord();
+    delete withoutRole.judge!.role;
+    expect(() => parseBenchmarkRunRecord(withoutRole)).toThrow("require a default role");
+    expectError({ role: "ghost" }, "not part of its judge roles");
+    expectError({ roles: [REVIEWER_ROLE, JUDGE_ROLE] }, "sorted by id");
+    expectError({ roles: [JUDGE_ROLE, JUDGE_ROLE] }, "must be unique");
+    expectError({ roles: [] }, "Invalid or unsupported benchmark result schema");
+    expectError({ role: "bad--id" }, "Invalid or unsupported benchmark result schema");
+  });
+
+  it("cross-checks activation identity and digest against the judge role set", () => {
+    const unknown = rolefulRecord();
+    unknown.trials[0]!.grade.assertions[0]!.judge!.activation!.roleId = "ghost";
+    expect(() => parseBenchmarkRunRecord(unknown)).toThrow("unknown judge role");
+    const mismatch = rolefulRecord();
+    mismatch.trials[0]!.grade.assertions[0]!.judge!.activation!.roleDigest = "0".repeat(64);
+    expect(() => parseBenchmarkRunRecord(mismatch)).toThrow("does not match its judge role");
+    const roleless = rolefulRecord();
+    roleless.judge = { ...judgeConfig };
+    expect(() => parseBenchmarkRunRecord(roleless)).toThrow("requires a judge role configuration");
+    const badPrompt = rolefulRecord();
+    badPrompt.trials[0]!.grade.assertions[0]!.judge!.activation!.promptDigest = "nope";
+    expect(() => parseBenchmarkRunRecord(badPrompt)).toThrow("Invalid or unsupported benchmark result schema");
+  });
+
+  it("keeps old roleless judge records parsing and comparable", () => {
+    const value = record([trial("one", 0, true)], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 },
+    });
+    expect(parseBenchmarkRunRecord(value).judge).toEqual(value.judge);
+  });
+});

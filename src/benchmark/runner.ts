@@ -5,7 +5,13 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { gradeBenchmarkResult, gradeBenchmarkTrial } from "./grading.ts";
 import type { BenchmarkJudgeTransport } from "./judge.ts";
 import { runBenchmarkWorker } from "./process.ts";
-import { materializeBenchmarkRoles, snapshotBenchmarkRoles } from "./snapshot.ts";
+import {
+  materializeBenchmarkRoleSnapshots,
+  materializeBenchmarkRoles,
+  snapshotBenchmarkJudgeRoles,
+  snapshotBenchmarkRoles,
+  type BenchmarkRoleSnapshot,
+} from "./snapshot.ts";
 import { BenchmarkStore } from "./store.ts";
 import { describeBenchmarkWorkspace, materializeBenchmarkFiles, snapshotBenchmarkFiles } from "./workspace.ts";
 import type {
@@ -49,14 +55,19 @@ export async function assertBenchmarkOutputDirectory(roleDirectory: string, outp
   const outputDirectory = await canonicalOutput(resolve(output));
   const fromRole = relative(await realpath(roleDirectory), outputDirectory);
   if (fromRole === "" || (!isAbsolute(fromRole) && fromRole !== ".." && !fromRole.startsWith(`..${sep}`))) {
-    throw new Error("Benchmark results must be stored outside the target role directory");
+    throw new Error("Benchmark results must be stored outside role directories");
   }
   return outputDirectory;
 }
 
 export async function assertBenchmarkInputsOutputDirectory(loaded: LoadedBenchmarkSuite, output: string): Promise<string> {
-  let directory = await assertBenchmarkOutputDirectory(loaded.roleDirectory, output);
-  for (const roleDirectory of loaded.roleDirectories) {
+  let directory = await canonicalOutput(resolve(output));
+  const roleDirectories = [...new Set([
+    loaded.roleDirectory,
+    ...loaded.roleDirectories,
+    ...(loaded.judge?.roles.map((role) => role.directory) ?? []),
+  ])];
+  for (const roleDirectory of roleDirectories) {
     directory = await assertBenchmarkOutputDirectory(roleDirectory, directory);
   }
   for (const item of loaded.cases) {
@@ -106,6 +117,16 @@ export async function runBenchmark(
     loaded.roleDirectory,
     loaded.roleDirectories.slice(1),
   );
+  // Reuse target snapshots for judge roles that are also declared target roles;
+  // every other judge role is snapshotted fresh and must match its load digest.
+  const knownRoleSnapshots = new Map<string, BenchmarkRoleSnapshot>();
+  for (const roleDirectory of loaded.roleDirectories) {
+    const targetSnapshot = snapshot.roles.find((role) => role.roleId === basename(roleDirectory));
+    if (targetSnapshot) knownRoleSnapshots.set(resolve(roleDirectory), targetSnapshot);
+  }
+  const judgeRoleSnapshots = loaded.judge?.roles.length
+    ? await snapshotBenchmarkJudgeRoles(loaded.judge.roles, knownRoleSnapshots)
+    : undefined;
   const { suite, cases, workspaces } = structuredClone(loaded);
   const secretValues = [...new Set([...suite.host.env, ...(loaded.judge?.env ?? [])]
     .map(name => process.env[name])
@@ -126,7 +147,16 @@ export async function runBenchmark(
     startedAt: new Date().toISOString(), status: "running", isolation: "trusted-process",
     plannedTrials: cases.length * suite.run.repetitions,
     caseIds: cases.map(item => item.id), repetitions: suite.run.repetitions,
-    ...(loaded.judge ? { judge: { provider: loaded.judge.provider, model: loaded.judge.model, timeoutMs: loaded.judge.timeoutMs } } : {}),
+    ...(loaded.judge ? {
+      judge: {
+        provider: loaded.judge.provider,
+        model: loaded.judge.model,
+        timeoutMs: loaded.judge.timeoutMs,
+        ...(judgeRoleSnapshots
+          ? { role: loaded.judge.role ?? null, roles: judgeRoleSnapshots.map((role) => ({ id: role.roleId, digest: role.digest })) }
+          : {}),
+      },
+    } : {}),
     ...(loaded.graders ? { gradersDigest: loaded.graders.digest } : {}),
     trials: [],
   };
@@ -142,6 +172,9 @@ export async function runBenchmark(
   try {
     store.create(record);
     await materializeBenchmarkRoles(snapshot, join(directory, "snapshot", "roles"));
+    if (judgeRoleSnapshots) {
+      await materializeBenchmarkRoleSnapshots(judgeRoleSnapshots, join(directory, "snapshot", "judge-roles"));
+    }
     const workspaceDirectories: Record<string, { fixtureDirectory: string; checksDirectory?: string }> = Object.create(null);
     for (const [caseIndex, item] of cases.entries()) {
       const input = item.workspace ? workspaces?.[item.id] : undefined;
@@ -177,6 +210,12 @@ export async function runBenchmark(
           plugins: loaded.judge.plugins.map(pluginPlan),
           env: loaded.judge.env,
           timeoutMs: loaded.judge.timeoutMs,
+          ...(loaded.judge.roles.length > 0
+            ? {
+              role: loaded.judge.role ?? null,
+              roles: loaded.judge.roles.map(({ id, reference, source, digest }) => ({ id, reference, source, digest })),
+            }
+            : {}),
         }
         : null,
       gradersDigest: loaded.graders?.digest ?? null,
@@ -256,6 +295,7 @@ export async function runBenchmark(
                     ...(loaded.judge ? { judge: loaded.judge } : {}),
                     ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
                     ...(evidence ? { workspaceSummary: workspaceSummary(evidence) } : {}),
+                    ...(judgeRoleSnapshots ? { judgeRolesDirectory: join(directory, "snapshot", "judge-roles") } : {}),
                     ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
                   }), secretValues);
                   if (grade.terminationConfirmed === false) { terminationConfirmed = false; controller.abort(); }
@@ -271,6 +311,7 @@ export async function runBenchmark(
                   signal: controller.signal,
                   ...(loaded.judge ? { judge: loaded.judge } : {}),
                   ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
+                  ...(judgeRoleSnapshots ? { judgeRolesDirectory: join(directory, "snapshot", "judge-roles") } : {}),
                   ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
                 }), secretValues);
               } catch {

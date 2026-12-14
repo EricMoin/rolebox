@@ -26,7 +26,7 @@ describe("offline grader self-tests", () => {
   it("runs every full-chain grader test through the real grading pipeline without a model", async () => {
     const loaded = await fullChain();
     expect(loaded.cases.length).toBe(14);
-    expect(loaded.graders?.tests.length).toBe(18);
+    expect(loaded.graders?.tests.length).toBe(21);
     const report = await testBenchmarkGraders(loaded);
     expect(report.suite).toBe("full-chain");
     expect(report.matched, JSON.stringify(report.tests.filter(test => !test.matched))).toBe(true);
@@ -44,11 +44,25 @@ describe("offline grader self-tests", () => {
     expect(judges.map(test => [test.id, test.observed.verdict])).toEqual([
       ["judge-pass", "pass"],
       ["judge-fail", "fail"],
+      ["judge-role-default", "pass"],
+      ["judge-role-override", "pass"],
+      ["judge-role-mismatch", "unscored"],
       ["judge-infra", "unscored"],
       ["judge-timeout", "unscored"],
     ]);
-    expect(judges[2]!.observed.error).toContain("Canned judge infrastructure failure");
-    expect(judges[3]!.observed.error).toContain("timed out");
+    const byId = new Map(report.tests.map(test => [test.id, test]));
+    // Default and per-assertion override both prove the requested role reached
+    // the grading pipeline and was echoed as the observed activation.
+    expect(byId.get("judge-role-default")).toMatchObject({ expected: { role: "judge" }, observed: { role: "judge" } });
+    expect(byId.get("judge-role-override")).toMatchObject({ expected: { role: "reviewer" }, observed: { role: "reviewer" } });
+    expect(byId.get("judge-pass")).toMatchObject({ expected: { role: "judge" }, observed: { role: "judge" } });
+    // A canned activation that claims the wrong role is unscored, never a fail.
+    expect(byId.get("judge-role-mismatch")!.expected).toEqual({ passed: false, verdict: "unscored", role: "reviewer" });
+    expect(byId.get("judge-role-mismatch")!.observed.verdict).toBe("unscored");
+    expect(byId.get("judge-role-mismatch")!.observed.role).toBeUndefined();
+    expect(byId.get("judge-role-mismatch")!.observed.error).toContain("did not activate the requested judge role");
+    expect(byId.get("judge-infra")!.observed.error).toContain("Canned judge infrastructure failure");
+    expect(byId.get("judge-timeout")!.observed.error).toContain("timed out");
   }, 60_000);
 
   it("reports missing positive, negative and judge-infra coverage", async () => {
@@ -106,6 +120,25 @@ describe("offline grader self-tests", () => {
     judge.expect = { passed: false, verdict: "fail" };
     const report = await testBenchmarkGraders(loaded);
     expect(report.tests.find(entry => entry.id === "judge-pass")!.matched).toBe(false);
+  });
+
+  it("flags a wrong observed judge role and a missing activation instead of matching", async () => {
+    const loaded = await fullChain();
+    const override = loaded.graders!.tests.find(entry => entry.id === "judge-role-override")!;
+    expect(override.expect.judge).toBeDefined();
+    (override.expect.judge as { role?: string }).role = "judge";
+    const mismatch = await testBenchmarkGraders(loaded);
+    expect(mismatch.tests.find(entry => entry.id === "judge-role-override")!.matched).toBe(false);
+    expect(mismatch.tests.find(entry => entry.id === "judge-role-override")!.observed.role).toBe("reviewer");
+
+    const fresh = await fullChain();
+    const defaultRole = fresh.graders!.tests.find(entry => entry.id === "judge-role-default")!;
+    (defaultRole.expect.judge as { activatedRole?: string | null }).activatedRole = null;
+    const missing = await testBenchmarkGraders(fresh);
+    const result = missing.tests.find(entry => entry.id === "judge-role-default")!;
+    expect(result.matched).toBe(false);
+    expect(result.observed.verdict).toBe("unscored");
+    expect(result.observed.error).toContain("did not activate the requested judge role");
   });
 
   it("handles a suite with no graders file as incomplete coverage", async () => {

@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { gradeBenchmarkResult, gradeBenchmarkTrial, selectDrivenOutput } from "../../src/benchmark/grading.ts";
 import { BenchmarkJudgeTransportError, type BenchmarkJudgeRequest, type BenchmarkJudgeResponse, type BenchmarkJudgeTransport } from "../../src/benchmark/judge.ts";
 import { sha256Hex } from "../../src/benchmark/digest.ts";
-import type { BenchmarkAssertion, BenchmarkCase, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
+import type {
+  BenchmarkAssertion,
+  BenchmarkCase,
+  BenchmarkJudgeConfig,
+  BenchmarkJudgeHostActivation,
+  BenchmarkWorkerResult,
+} from "../../src/benchmark/types.ts";
 import { completedResult, observations, PROMPT_DIGEST } from "./fixtures/records.ts";
 
 const item: BenchmarkCase = { id: "one", prompt: "Reply hello", assertions: [{ kind: "equals", value: "hello" }, { kind: "contains", value: "ell" }] };
@@ -14,7 +20,7 @@ const result: BenchmarkWorkerResult = {
   usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
 };
 
-const judgeConfig = { provider: "judge-provider", model: "judge-model", plugins: [], env: [], timeoutMs: 5_000 };
+const judgeConfig = { provider: "judge-provider", model: "judge-model", plugins: [], env: [], timeoutMs: 5_000, roles: [] };
 
 function caseWith(...assertions: BenchmarkAssertion[]): BenchmarkCase {
   return { id: "one", prompt: "Reply hello", assertions };
@@ -329,5 +335,163 @@ describe("benchmark text-only grading compatibility", () => {
       judgeTransport: async () => judgeResponse({ outputDigest: undefined }),
     });
     expect(grade.assertions[0]!.judge?.outputDigest).toBe(sha256Hex(JSON.stringify({ verdict: "pass", score: 0.9, reason: "Matches the rubric.", evidence: ["quoted evidence"] })));
+  });
+});
+
+describe("benchmark judge role grading", () => {
+  const JUDGE_DIGEST = "a".repeat(64);
+  const REVIEWER_DIGEST = "b".repeat(64);
+  const PROMPT = "d".repeat(64);
+
+  function rolefulJudge(overrides: Partial<BenchmarkJudgeConfig> = {}): BenchmarkJudgeConfig {
+    return {
+      provider: "judge-provider", model: "judge-model", plugins: [], env: [], timeoutMs: 5_000,
+      role: "judge",
+      roles: [
+        { id: "judge", reference: "./roles/judge", source: "directory", directory: "/fixture/judge", digest: JUDGE_DIGEST },
+        { id: "reviewer", reference: "reviewer", source: "declared", directory: "/fixture/reviewer", digest: REVIEWER_DIGEST },
+      ],
+      ...overrides,
+    };
+  }
+
+  function activation(roleId: string, overrides: Partial<BenchmarkJudgeHostActivation> = {}): BenchmarkJudgeHostActivation {
+    return { roleId, provider: "judge-provider", model: "judge-model", promptDigest: PROMPT, ...overrides };
+  }
+
+  function judged(overrides: Record<string, unknown> = {}): BenchmarkCase {
+    return caseWith({ kind: "llm_judge", rubric: "Rubric", minScore: 0.5, includeWorkspace: false, ...overrides });
+  }
+
+  it("sends the default judge role and records activation with the parent-owned digest", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const grade = await gradeBenchmarkTrial(judged(), result, {
+      judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+      judgeTransport: async (request) => { requests.push(request); return judgeResponse({ activation: activation("judge") }); },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(requests[0]).toMatchObject({ roleId: "judge", rolesDirectory: "/fixture/judge-roles" });
+    expect(grade.assertions[0]!.judge!.activation).toEqual({ ...activation("judge"), roleDigest: JUDGE_DIGEST });
+    expect(grade.assertions[0]!.judge!.usage).toEqual({ inputTokens: 12, outputTokens: 6, costUsd: null, source: "host" });
+  });
+
+  it("lets an assertion override the default judge role and verifies the echoed role", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const grade = await gradeBenchmarkTrial(judged({ role: "reviewer" }), result, {
+      judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+      judgeTransport: async (request) => { requests.push(request); return judgeResponse({ activation: activation(request.roleId!) }); },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(requests[0]).toMatchObject({ roleId: "reviewer", rolesDirectory: "/fixture/judge-roles" });
+    expect(grade.assertions[0]!.judge!.activation).toEqual({ ...activation("reviewer"), roleDigest: REVIEWER_DIGEST });
+  });
+
+  it("treats a missing or wrong activation as unscored, never as a failed verdict", async () => {
+    for (const [label, value] of [
+      ["missing", undefined],
+      ["wrong role", activation("reviewer")],
+    ] as const) {
+      const grade = await gradeBenchmarkTrial(caseWith(
+        { kind: "llm_judge", rubric: "First", minScore: 0.5, includeWorkspace: false },
+        { kind: "llm_judge", rubric: "Second", minScore: 0.5, includeWorkspace: false },
+      ), result, {
+        judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+        judgeTransport: async () => judgeResponse(value ? { activation: value } : {}),
+      });
+      expect(grade.verdict, label).toBe("unscored");
+      expect(grade.error, label).toContain("did not activate the requested judge role");
+      expect(grade.assertions.every((entry) => entry.skipped === true), label).toBe(true);
+      expect(grade.assertions.some((entry) => entry.judge !== undefined), label).toBe(false);
+    }
+  });
+
+  it("rejects an activation whose observed route differs from the judge route", async () => {
+    for (const changed of [{ provider: "other-provider" }, { model: "other-model" }]) {
+      const grade = await gradeBenchmarkTrial(judged(), result, {
+        judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+        judgeTransport: async () => judgeResponse({ activation: activation("judge", changed) }),
+      });
+      expect(grade.verdict).toBe("unscored");
+      expect(grade.error).toContain("unexpected provider or model route");
+      expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+    }
+  });
+
+  it("rejects an activation that was never requested by a roleless judge", async () => {
+    const grade = await gradeBenchmarkTrial(judged(), result, {
+      judge: judgeConfig,
+      judgeTransport: async () => judgeResponse({ activation: activation("judge") }),
+    });
+    expect(grade.verdict).toBe("unscored");
+    expect(grade.error).toContain("role activation that was not requested");
+    expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+  });
+
+  it("keeps the roleless request and evidence free of role fields", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const grade = await gradeBenchmarkTrial(judged(), result, {
+      judgeRolesDirectory: "/fixture/judge-roles",
+      judge: judgeConfig,
+      judgeTransport: async (request) => { requests.push(request); return judgeResponse(); },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(requests[0]!.roleId).toBeUndefined();
+    expect(requests[0]!.rolesDirectory).toBeUndefined();
+    expect(grade.assertions[0]!.judge!.activation).toBeUndefined();
+  });
+
+  it("refuses an unconfigured role and an unmaterialized judge directory", async () => {
+    let calls = 0;
+    const unknown = await gradeBenchmarkTrial(judged({ role: "ghost" }), result, {
+      judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+      judgeTransport: async () => { calls++; return judgeResponse({ activation: activation("ghost") }); },
+    });
+    expect(unknown.verdict).toBe("unscored");
+    expect(unknown.error).toBe('The judge role "ghost" is not configured for this suite.');
+    expect(calls).toBe(0);
+
+    const unmaterialized = await gradeBenchmarkTrial(judged(), result, { judge: rolefulJudge() });
+    expect(unmaterialized.verdict).toBe("unscored");
+    expect(unmaterialized.error).toBe("Judge roles are not materialized for this trial.");
+    expect(unmaterialized.assertions.every((entry) => entry.skipped === true)).toBe(true);
+    expect(unmaterialized.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+  });
+
+  it("keeps roleful timeout, infra and invalid classifications identical to roleless ones", async () => {
+    const options = { judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles" };
+    for (const [factory, diagnostic] of [
+      [async () => { throw new BenchmarkJudgeTransportError("Judge provider route is missing."); }, "route is missing"],
+      [async () => judgeResponse({ status: "timeout", verdict: undefined, diagnostic: "judge timed out" }), "timed out"],
+      [async () => judgeResponse({ status: "infra_error", verdict: undefined, diagnostic: "judge host failed" }), "judge host failed"],
+      [async () => judgeResponse({ verdict: undefined }), "did not contain a verdict"],
+      [async () => judgeResponse({ terminationConfirmed: false }), "did not confirm termination"],
+    ] as const) {
+      const grade = await gradeBenchmarkTrial(caseWith(
+        { kind: "llm_judge", rubric: "First", minScore: 0.5, includeWorkspace: false },
+        { kind: "llm_judge", rubric: "Second", minScore: 0.5, includeWorkspace: false },
+      ), result, { ...options, judgeTransport: factory });
+      expect(grade.verdict).toBe("unscored");
+      expect(grade.error).toContain(diagnostic);
+      expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+    }
+  });
+
+  it("ignores an activation attached to a timeout instead of trusting it", async () => {
+    const grade = await gradeBenchmarkTrial(judged(), result, {
+      judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+      judgeTransport: async () => judgeResponse({ status: "timeout", verdict: undefined, activation: activation("judge"), diagnostic: "judge timed out" }),
+    });
+    expect(grade.verdict).toBe("unscored");
+    expect(grade.error).toContain("timed out");
+    expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+  });
+
+  it("keeps judge usage out of the worker result", async () => {
+    const grade = await gradeBenchmarkTrial(judged(), result, {
+      judge: rolefulJudge(), judgeRolesDirectory: "/fixture/judge-roles",
+      judgeTransport: async () => judgeResponse({ activation: activation("judge") }),
+    });
+    expect(grade.assertions[0]!.judge!.usage).toEqual({ inputTokens: 12, outputTokens: 6, costUsd: null, source: "host" });
+    expect(result.usage).toEqual({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" });
   });
 });

@@ -33,9 +33,13 @@ describe("benchmark scaffolding", () => {
     expect(loaded.suite.target.teammates).toEqual(["./roles/reviewer"]);
     expect(loaded.roleDirectories).toHaveLength(2);
     expect(loaded.primaryRoleId).toBe("coordinator");
-    expect(loaded.judge).toMatchObject({ provider: "example-provider", model: "model-name", env: ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"] });
+    expect(loaded.judge).toMatchObject({ provider: "example-provider", model: "model-name", env: ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"], role: "judge" });
     expect(loaded.judge?.plugins).toEqual(loaded.suite.host.plugins);
-    expect(loaded.graders?.tests).toHaveLength(18);
+    expect(loaded.judge?.roles.map((role) => [role.id, role.source, role.reference])).toEqual([
+      ["judge", "directory", "./roles/judge"],
+      ["reviewer", "declared", "./roles/reviewer"],
+    ]);
+    expect(loaded.graders?.tests).toHaveLength(21);
     expect(loaded.graders?.digest).toMatch(/^[a-f0-9]{64}$/);
     const coverage = coverageFor(loaded);
     expect(coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false });
@@ -58,9 +62,19 @@ describe("benchmark scaffolding", () => {
       ["observed-fail", "observed", "fail"],
       ["judge-pass", "llm_judge", "pass"],
       ["judge-fail", "llm_judge", "fail"],
+      ["judge-role-default", "llm_judge", "pass"],
+      ["judge-role-override", "llm_judge", "pass"],
+      ["judge-role-mismatch", "llm_judge", "unscored"],
       ["judge-infra", "llm_judge", "unscored"],
       ["judge-timeout", "llm_judge", "unscored"],
     ]);
+    const reportById = new Map(report.tests.map((test) => [test.id, test]));
+    expect(reportById.get("judge-role-default")!.expected.role).toBe("judge");
+    expect(reportById.get("judge-role-default")!.observed.role).toBe("judge");
+    expect(reportById.get("judge-role-override")!.expected.role).toBe("reviewer");
+    expect(reportById.get("judge-role-override")!.observed.role).toBe("reviewer");
+    expect(reportById.get("judge-role-mismatch")!.observed.role).toBeUndefined();
+    expect(reportById.get("judge-role-mismatch")!.observed.error).toContain("did not activate the requested judge role");
     // Every generated module must at least parse; the command fixtures must
     // actually behave as their grader tests assert.
     for (const file of ["provider.example.mjs", "roles/coordinator/hooks/record-tool.mjs",
@@ -160,13 +174,16 @@ describe("benchmark scaffolding", () => {
     expect(joined).toContain("example-provider.invalid");
     for (const file of ["suite.yaml", "cases.jsonl", "graders.jsonl", "README.md", "provider.example.mjs",
       "roles/coordinator/role.yaml", "roles/coordinator/functions/checkpoint.md",
-      "roles/coordinator/hooks/record-tool.mjs", "roles/reviewer/role.yaml"]) {
+      "roles/coordinator/hooks/record-tool.mjs", "roles/reviewer/role.yaml", "roles/judge/role.yaml"]) {
       expect(files.has(file), file).toBe(true);
     }
     // The judge inherits host plugins/env; the identity is stated in the README.
     expect(files.get("README.md")).toContain("judge inherits");
     expect(files.get("README.md")).toContain("trusted-local process isolation");
+    expect(files.get("README.md")).toContain("The judge runs a real rolebox role");
     expect(files.get("suite.yaml")).not.toContain("sk-");
+    expect(files.get("suite.yaml")).toContain("role: ./roles/judge");
+    expect(files.get("roles/judge/role.yaml")).toContain("JUDGE_ROLE_MARKER");
   });
 
   it("creates a validated code repair case with external checks that detect the real bug", async () => {

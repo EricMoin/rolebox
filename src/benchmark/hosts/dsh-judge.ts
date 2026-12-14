@@ -1,14 +1,21 @@
 /**
  * DSH judge host: boots the same minimal core host as a trial worker, mounts
- * the effective judge provider plugins, activates NO role, sends one bounded
- * grading prompt, and returns a strict structured verdict.
+ * the effective judge provider plugins, optionally activates the selected
+ * rolebox judge role through the real `apply` + `activateRole` path, sends one
+ * bounded grading prompt, and returns a strict structured verdict.
+ *
+ * A roleless request keeps the original behavior exactly; a roleful request
+ * verifies the resolved role, its declared model, the activated session role,
+ * the wire route and the actual system prompt before trusting a verdict.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import type { DshPluginContext, DshPluginDisposer } from "../../entries/dsh.ts";
 import type {
   BenchmarkJudgeRequest,
   BenchmarkJudgeResponse,
 } from "../judge.ts";
+import type { BenchmarkJudgeHostActivation } from "../types.ts";
 import { buildJudgeInstruction, parseJudgeText } from "../judge.ts";
 import {
   BenchmarkHostError,
@@ -32,6 +39,12 @@ interface JudgeState {
   handle?: DshAgentHandle;
   listeners: Array<() => void>;
   deadline?: ReturnType<typeof setTimeout>;
+  rolebox?: DshPluginDisposer;
+  /** Resolved judge role prompt, verified against the actual system prompt. */
+  rolePrompt: string;
+  /** What the child proved about its own activation; parent verifies it too. */
+  activation?: BenchmarkJudgeHostActivation;
+  activationProblem?: string;
 }
 
 function textContent(content: unknown): string {
@@ -53,10 +66,39 @@ function requestFailure(status: BenchmarkJudgeResponse["status"], diagnostic: st
   return { protocolVersion: 1, status, durationMs: Date.now() - started, terminationConfirmed, diagnostic };
 }
 
+/**
+ * Apply rolebox to the minimal host with the judge roles directory as the role
+ * catalog and the requested judge role as the promoted primary. Mirrors the
+ * trial worker's activation path; the child re-checks the resolved model so a
+ * conflicting declaration is `invalid`, never silently ignored.
+ */
+async function activateJudgeRolebox(
+  request: BenchmarkJudgeRequest,
+  context: DshHostContext,
+  state: JudgeState,
+): Promise<void> {
+  const roleId = request.roleId!;
+  const rolesDirectory = request.rolesDirectory!;
+  const entry = await import("../../entries/dsh.ts");
+  state.rolebox = await entry.apply(
+    context as unknown as DshPluginContext,
+    entry.Config.parse({ roleboxDir: rolesDirectory, defaultRole: roleId }),
+  );
+  const role = state.rolebox.stats.resolvedRoles.find((candidate) => candidate.id === roleId);
+  if (!role) throw new BenchmarkHostError("invalid", "The judge role did not resolve.");
+  const declared = role.config.model;
+  if (declared && declared !== request.model && declared !== `${request.provider}/${request.model}`) {
+    throw new BenchmarkHostError("invalid", "The judge role model conflicts with the judge's fixed provider/model route.");
+  }
+  state.rolePrompt = role.prompt.trim();
+  if (!state.rolePrompt) throw new BenchmarkHostError("invalid", "The judge role has no resolved prompt to verify.");
+}
+
 export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<BenchmarkJudgeResponse> {
   const started = Date.now();
   const state: JudgeState = {
     text: "", timedOut: false, calls: 0, accounted: 0, inputTokens: 0, outputTokens: 0, listeners: [],
+    rolePrompt: "",
   };
   let context: DshHostContext | undefined;
   let fibers: Awaited<ReturnType<typeof bootstrapDshHost>>["fibers"] = [];
@@ -82,13 +124,29 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
     if (!context.llm.listProviders().some(provider => provider.id === request.provider)) {
       throw new BenchmarkHostError("invalid", "The judge provider route has no registered dsh adapter.");
     }
+    // The transport refuses an incomplete pair before spawning; a direct caller
+    // must not reach rolebox with a partial role request either.
+    if ((request.roleId === undefined) !== (request.rolesDirectory === undefined)) {
+      throw new BenchmarkHostError("invalid", "The judge role request is incomplete.");
+    }
+    if (request.roleId !== undefined) {
+      await activateJudgeRolebox(request, context, state);
+    }
     const sessionId = `benchmark-judge-${randomUUID()}`;
     const handle = await context.agents.create({
       sessionId,
       meta: { cwd: request.workspace },
       agentOptions: { provider: request.provider, model: request.model },
+      setup: (scope: { tools: { presentAs?(mode: string): void } }) => { scope.tools.presentAs?.("native"); },
     });
     state.handle = handle;
+    if (request.roleId !== undefined) {
+      const rolebox = state.rolebox!;
+      const activated = await rolebox.activateRole(request.roleId, sessionId);
+      if (!activated.ok || rolebox.getActiveRole(sessionId) !== request.roleId) {
+        throw new BenchmarkHostError("invalid", "The judge role could not be activated on the judge session.");
+      }
+    }
     const session = context.on("session/event", (eventSession, event) => {
       if (eventSession.id !== sessionId) return;
       if (event.type === "assistant/message") {
@@ -103,6 +161,26 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
     if (session) state.listeners.push(session);
     const stream = context.on("llm/stream", (options, next) => {
       state.calls += 1;
+      if (request.roleId !== undefined && options.sessionId === sessionId && options.purpose === undefined) {
+        // The resolved role prompt can arrive as `options.system` or as a
+        // system-role message; verify the combined prompt like the trial worker.
+        const prompt = [options.system ?? "", ...(options.messages ?? [])
+          .filter(message => message.role === "system")
+          .map(message => textContent(message.content))].filter(Boolean).join("\n");
+        if (options.provider !== request.provider || options.model !== request.model) {
+          state.activationProblem = "The actual judge request route differs from the fixed judge provider/model.";
+        } else if (!prompt.includes(state.rolePrompt)) {
+          state.activationProblem = "The actual judge system prompt does not contain the resolved judge role prompt.";
+        } else if (!state.activation) {
+          state.activation = {
+            roleId: request.roleId,
+            provider: options.provider,
+            model: options.model,
+            promptDigest: createHash("sha256").update(prompt).digest("hex"),
+          };
+        }
+        if (state.activationProblem) throw new BenchmarkHostError("invalid", state.activationProblem);
+      }
       return (async function* (): AsyncGenerator<DshStreamChunk> {
         let usage: Record<string, unknown> | undefined;
         try {
@@ -137,9 +215,13 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
       content: [{ type: "text", text: buildJudgeInstruction(request) }],
     });
     try { await bounded(handle.agent.whenIdle(), request.timeoutMs + 1_000); }
-    catch { state.timedOut = true; }
+    catch { if (state.activationProblem === undefined) state.timedOut = true; }
     if (state.timedOut) {
       outcome = requestFailure("timeout", "The judge request exceeded its deadline.", started);
+    } else if (state.activationProblem !== undefined) {
+      outcome = requestFailure("invalid", state.activationProblem, started);
+    } else if (request.roleId !== undefined && !state.activation) {
+      outcome = requestFailure("invalid", "No verified judge role request was observed.", started);
     } else if (state.terminal !== "completed") {
       outcome = requestFailure("infra_error", `The judge turn did not complete successfully (${state.terminal ?? "missing terminal event"}).`, started);
     } else {
@@ -158,6 +240,7 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
           terminationConfirmed: true,
           outputDigest: parsed.outputDigest,
           ...(usage ? { usage } : {}),
+          ...(request.roleId !== undefined && state.activation ? { activation: state.activation } : {}),
         };
       }
     }
@@ -185,6 +268,9 @@ async function teardownJudge(
   fibers: Awaited<ReturnType<typeof bootstrapDshHost>>["fibers"],
 ): Promise<boolean> {
   let failed = false;
+  // Rolebox first, exactly like the trial worker: its listeners and tools must
+  // be gone before the agents/fibers it observes are disposed.
+  try { await state.rolebox?.(); } catch { failed = true; }
   try {
     const agents = context.agents.list();
     for (const agent of agents) agent.cancel({ kind: "disposed" });

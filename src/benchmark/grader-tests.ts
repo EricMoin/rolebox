@@ -12,6 +12,7 @@ import { BenchmarkJudgeTransportError, type BenchmarkJudgeTransport } from "./ju
 import type {
   BenchmarkAssertionKind,
   BenchmarkGraderTest,
+  BenchmarkJudgeConfig,
   BenchmarkWorkerResult,
   LoadedBenchmarkSuite,
 } from "./types.ts";
@@ -19,8 +20,8 @@ import type {
 export interface BenchmarkGraderTestResult {
   id: string;
   kind: BenchmarkAssertionKind;
-  expected: { passed: boolean; verdict: "pass" | "fail" | "unscored" };
-  observed: { passed: boolean; verdict: "pass" | "fail" | "unscored"; error?: string };
+  expected: { passed: boolean; verdict: "pass" | "fail" | "unscored"; role?: string };
+  observed: { passed: boolean; verdict: "pass" | "fail" | "unscored"; error?: string; role?: string };
   matched: boolean;
   error?: string;
 }
@@ -70,8 +71,13 @@ function syntheticResult(test: BenchmarkGraderTest): BenchmarkWorkerResult {
   };
 }
 
+/**
+ * Canned offline judge. It echoes the requested role by default so a wrong
+ * selection in the grading pipeline surfaces as a mismatch; `activatedRole`
+ * overrides the claim and `null` reports no activation at all.
+ */
 function cannedJudgeTransport(test: BenchmarkGraderTest): BenchmarkJudgeTransport {
-  return async () => {
+  return async (request) => {
     const sample = test.expect.judge;
     if (!sample) return { protocolVersion: 1, status: "infra_error", durationMs: 1, terminationConfirmed: true, diagnostic: "Missing canned judge sample." };
     if ("kind" in sample) {
@@ -80,6 +86,15 @@ function cannedJudgeTransport(test: BenchmarkGraderTest): BenchmarkJudgeTranspor
       }
       throw new BenchmarkJudgeTransportError(sample.diagnostic ?? "Canned judge infrastructure failure.");
     }
+    const activatedRole = sample.activatedRole === null ? undefined : sample.activatedRole ?? request.roleId;
+    const activation = request.roleId === undefined || activatedRole === undefined
+      ? undefined
+      : {
+        roleId: activatedRole,
+        provider: request.provider,
+        model: request.model,
+        promptDigest: sha256Hex(`grader:${activatedRole}`),
+      };
     return {
       protocolVersion: 1,
       status: "completed",
@@ -88,7 +103,15 @@ function cannedJudgeTransport(test: BenchmarkGraderTest): BenchmarkJudgeTranspor
       verdict: { verdict: sample.verdict, score: sample.score, reason: sample.reason, evidence: sample.evidence },
       ...(sample.usage ? { usage: sample.usage } : {}),
       outputDigest: sha256Hex(JSON.stringify(sample)),
+      ...(activation ? { activation } : {}),
     };
+  };
+}
+
+/** The judge configuration actually used by a self-test sample. */
+function selfTestJudge(loaded: LoadedBenchmarkSuite): BenchmarkJudgeConfig {
+  return loaded.judge ?? {
+    provider: "grader", model: "self-test", plugins: [], env: [], timeoutMs: 1_000, roles: [],
   };
 }
 
@@ -113,29 +136,38 @@ export function coverageFor(loaded: LoadedBenchmarkSuite): BenchmarkGraderCovera
 /** Run every grader self-test in file order against the real grading pipeline. */
 export async function testBenchmarkGraders(loaded: LoadedBenchmarkSuite): Promise<BenchmarkGraderTestReport> {
   const tests: BenchmarkGraderTestResult[] = [];
+  const judge = selfTestJudge(loaded);
   for (const test of loaded.graders?.tests ?? []) {
     const workspace = loaded.graders?.workspaces[test.id];
     const result = syntheticResult(test);
-    const grade = await gradeBenchmarkTrial(test.assertion.kind === "llm_judge"
-      ? { id: test.id, prompt: "", assertions: [test.assertion] }
-      : { id: test.id, prompt: "", assertions: [test.assertion] }, result, {
-      ...(workspace ? { workspace: workspace.fixture } : {}),
-      ...(workspace?.checks ? { checks: workspace.checks } : {}),
-      ...(test.assertion.kind === "llm_judge" ? { judge: { provider: "grader", model: "self-test", plugins: [], env: [], timeoutMs: 1_000 } } : {}),
-      ...(test.assertion.kind === "llm_judge" ? { judgeTransport: cannedJudgeTransport(test) } : {}),
-    });
+    const grade = await gradeBenchmarkTrial(
+      { id: test.id, prompt: "", assertions: [test.assertion] },
+      result,
+      {
+        ...(workspace ? { workspace: workspace.fixture } : {}),
+        ...(workspace?.checks ? { checks: workspace.checks } : {}),
+        ...(test.assertion.kind === "llm_judge" ? { judge } : {}),
+        ...(test.assertion.kind === "llm_judge" ? { judgeTransport: cannedJudgeTransport(test) } : {}),
+      },
+    );
+    const observedRole = grade.assertions
+      .flatMap((assertion) => assertion.judge?.activation ? [assertion.judge.activation.roleId] : [])[0];
     const observed = {
       passed: grade.verdict === "pass",
       verdict: grade.verdict,
       ...(grade.error ? { error: grade.error } : {}),
+      ...(observedRole !== undefined ? { role: observedRole } : {}),
     };
+    const sample = test.expect.judge;
+    const expectedRole = sample !== undefined && !("kind" in sample) ? sample.role : undefined;
     const matched = observed.passed === test.expect.passed
       && observed.verdict === test.expect.verdict
-      && (test.expect.errorContains === undefined || (grade.error ?? "").includes(test.expect.errorContains));
+      && (test.expect.errorContains === undefined || (grade.error ?? "").includes(test.expect.errorContains))
+      && (expectedRole === undefined || observed.verdict === "unscored" || observed.role === expectedRole);
     tests.push({
       id: test.id,
       kind: test.assertion.kind,
-      expected: { passed: test.expect.passed, verdict: test.expect.verdict },
+      expected: { passed: test.expect.passed, verdict: test.expect.verdict, ...(expectedRole !== undefined ? { role: expectedRole } : {}) },
       observed,
       matched,
       ...(matched ? {} : { error: "The observed grading outcome did not match the expectation." }),

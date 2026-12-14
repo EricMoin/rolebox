@@ -56,12 +56,20 @@ async function probe(path: string, outputDirectory: string): Promise<Revision> {
   const loaded = await loadBenchmarkSuite(path);
   await assertBenchmarkInputsOutputDirectory(loaded, outputDirectory);
   const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
-  return { loaded, roleDigest: snapshot.digest, fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}` };
+  // Judge role contents are not part of the suite digest (role content is
+  // identified by per-role digests), so include them explicitly: editing a
+  // judge role must trigger a re-run.
+  const judgeRoles = loaded.judge?.roles.map((role) => `${role.id}=${role.digest}`).join(",") ?? "";
+  return {
+    loaded,
+    roleDigest: snapshot.digest,
+    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}`,
+  };
 }
 
 function invalidDiagnostic(error: unknown): string {
   if (error instanceof BenchmarkSpecError) return `${error.message}; waiting for a valid save.`;
-  if (error instanceof Error && ["Benchmark results must be stored outside the target role directory", "Benchmark results must be stored outside fixture and check directories"].includes(error.message)) {
+  if (error instanceof Error && ["Benchmark results must be stored outside role directories", "Benchmark results must be stored outside fixture and check directories"].includes(error.message)) {
     return `${error.message}; waiting for a valid target.`;
   }
   return "Benchmark role snapshot or output location is invalid; waiting for a valid save.";

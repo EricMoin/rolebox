@@ -303,6 +303,30 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
+      if (config.mode === "judge-role" || config.mode === "judge-role-timeout") {
+        // Only a real role activation puts the resolved role prompt into the
+        // system context; the judge instruction is a user message. The verdict
+        // is therefore emitted only when the configured role marker is present.
+        if (config.mode === "judge-role-timeout") {
+          await new Promise((resolve, reject) => {
+            if (options.signal?.aborted) return reject(options.signal.reason);
+            options.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+          });
+        }
+        const systemParts = [options.system ?? ""];
+        for (const message of options.messages ?? []) {
+          if (message.role === "system") systemParts.push(messageText([message]));
+        }
+        const prompted = systemParts.filter(Boolean).join("\n").includes(config.roleMarker ?? "");
+        const text = prompted
+          ? "```json\n" + JSON.stringify({ verdict: "pass", score: 0.9, reason: "Fixture role judge reason.", evidence: ["role marker"] }) + "\n```"
+          : "ROLE_MARKER_MISSING";
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text } };
+        yield { type: "usage", usage: { inputTokens: 9, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
       if (config.mode === "judge" || config.mode === "judge-prose") {
         const text = config.mode === "judge-prose"
           ? "I think this response passes the rubric."

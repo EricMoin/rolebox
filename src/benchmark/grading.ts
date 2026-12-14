@@ -6,6 +6,8 @@ import type {
   BenchmarkGrade,
   BenchmarkJudgeConfig,
   BenchmarkJudgeEvidence,
+  BenchmarkJudgeHostActivation,
+  BenchmarkJudgeRole,
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { runBenchmarkCommand } from "./command-grader.ts";
@@ -29,6 +31,8 @@ export interface BenchmarkGradingOptions {
   workspaceSummary?: string;
   /** Test seam: canned judge responses for offline grader self-tests. */
   judgeTransport?: BenchmarkJudgeTransport;
+  /** Absolute materialized judge-role directory (runner-owned). */
+  judgeRolesDirectory?: string;
 }
 
 const MAX_JUDGE_OUTPUT = 32_768;
@@ -109,7 +113,7 @@ function fileAssertion(
   return { kind: assertion.kind, path: assertion.path, passed, ...(passed ? {} : { detail: "The captured file did not satisfy the assertion." }) };
 }
 
-function judgeEvidence(response: BenchmarkJudgeResponse): BenchmarkJudgeEvidence | undefined {
+function judgeEvidence(response: BenchmarkJudgeResponse, roleDigest?: string): BenchmarkJudgeEvidence | undefined {
   const verdict = response.verdict;
   if (!verdict) return undefined;
   return {
@@ -120,7 +124,32 @@ function judgeEvidence(response: BenchmarkJudgeResponse): BenchmarkJudgeEvidence
     ...(response.usage ? { usage: response.usage } : {}),
     outputDigest: response.outputDigest ?? sha256Hex(JSON.stringify(verdict)),
     inputTruncated: false,
+    ...(response.activation && roleDigest !== undefined
+      ? { activation: { ...response.activation, roleDigest } }
+      : {}),
   };
+}
+
+/**
+ * Verify the judge child's self-reported activation against the request. A
+ * mismatch is an unscored grading error, never a `fail` verdict: the observed
+ * verdict cannot be trusted when a different role or route produced it.
+ */
+function verifyJudgeActivation(
+  activation: BenchmarkJudgeHostActivation | undefined,
+  roleId: string | undefined,
+  judge: BenchmarkJudgeConfig,
+): string | undefined {
+  if (roleId === undefined) {
+    return activation === undefined ? undefined : "The LLM judge reported a role activation that was not requested.";
+  }
+  if (activation === undefined || activation.roleId !== roleId) {
+    return "The LLM judge did not activate the requested judge role.";
+  }
+  if (activation.provider !== judge.provider || activation.model !== judge.model) {
+    return "The LLM judge reported an unexpected provider or model route.";
+  }
+  return undefined;
 }
 
 function judgeRequest(
@@ -156,6 +185,7 @@ function judgeRequest(
     observations = undefined;
     inputTruncated = true;
   }
+  const roleId = assertion.role ?? judge.role;
   return {
     protocolVersion: 1,
     workspace: "",
@@ -171,6 +201,8 @@ function judgeRequest(
     ...(workspaceSummary !== undefined ? { workspaceSummary } : {}),
     ...(observations !== undefined ? { observations } : {}),
     inputTruncated,
+    ...(roleId !== undefined ? { roleId } : {}),
+    ...(roleId !== undefined && options.judgeRolesDirectory !== undefined ? { rolesDirectory: options.judgeRolesDirectory } : {}),
   };
 }
 
@@ -300,7 +332,8 @@ export async function gradeBenchmarkTrial(
   }
 
   for (const [index, assertion] of judgeAssertions.entries()) {
-    if (!options.judge) {
+    const judge = options.judge;
+    if (!judge) {
       error = "LLM judge assertions require an effective judge configuration.";
       markRemainingJudgeSkipped(index, "Skipped because no effective judge configuration exists.");
       break;
@@ -309,6 +342,23 @@ export async function gradeBenchmarkTrial(
       error = "The benchmark grader was cancelled.";
       markRemainingJudgeSkipped(index, "Skipped because the benchmark grader was cancelled.");
       break;
+    }
+    const roleId = assertion.role ?? judge.role;
+    let role: BenchmarkJudgeRole | undefined;
+    if (roleId !== undefined) {
+      role = judge.roles.find((candidate) => candidate.id === roleId);
+      if (!role) {
+        error = `The judge role "${roleId}" is not configured for this suite.`;
+        markRemainingJudgeSkipped(index, "Skipped because the judge role is not configured.");
+        break;
+      }
+      // D14: a canned transport stays hermetic; only the default transport
+      // needs a materialized directory.
+      if (options.judgeRolesDirectory === undefined && options.judgeTransport === undefined) {
+        error = "Judge roles are not materialized for this trial.";
+        markRemainingJudgeSkipped(index, "Skipped because judge roles are not materialized.");
+        break;
+      }
     }
     // Turn selection is deterministic: a selector the episode never produced
     // fails the assertion and must never spawn a judge with an empty output.
@@ -351,8 +401,14 @@ export async function gradeBenchmarkTrial(
       markRemainingJudgeSkipped(index, "Skipped because the LLM judge was unavailable.");
       break;
     }
+    const activationProblem = verifyJudgeActivation(response.activation, roleId, judge);
+    if (activationProblem) {
+      error = activationProblem;
+      markRemainingJudgeSkipped(index, "Skipped because the LLM judge activation could not be verified.");
+      break;
+    }
     const passed = verdict.verdict === "pass" && verdict.score >= assertion.minScore;
-    const evidence = judgeEvidence(response);
+    const evidence = judgeEvidence(response, role?.digest);
     assertions.push({
       kind: "llm_judge",
       passed,

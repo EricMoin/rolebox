@@ -289,3 +289,70 @@ describe("historical comparison HTML", () => {
     expect(html).toContain("&lt;script&gt;warning&lt;/script&gt;");
   });
 });
+
+describe("benchmark judge role compatibility", () => {
+  const JUDGE_ROLE = { id: "judge", digest: "1".repeat(64) };
+  const REVIEWER_ROLE = { id: "reviewer", digest: "2".repeat(64) };
+  const judgeRoute = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+
+  function judgedRun(id: string, outcomes = [true, false, false, false], overrides: Record<string, unknown> = {}) {
+    const value = run(id, outcomes);
+    value.judge = { ...judgeRoute, role: "judge", roles: [JUDGE_ROLE, REVIEWER_ROLE], ...overrides };
+    return value;
+  }
+
+  it("stays comparable across a judge role revision and warns on per-role digests", () => {
+    const baseline = judgedRun("baseline");
+    const candidate = judgedRun("candidate", [true, true, true, false], {
+      roles: [JUDGE_ROLE, { id: "reviewer", digest: "3".repeat(64) }],
+    });
+    const result = compareBenchmarkRuns(baseline, candidate);
+    expect(result.compatibility).toEqual({ status: "comparable", reasons: [] });
+    expect(result.successRateDelta).toBe(0.5);
+    expect(result.warnings.join(" ")).toContain("same judge role ids with different revisions");
+    expect(result.warnings.join(" ")).toContain("per-role digests identify the revisions actually observed");
+    expect(result.baseline.judge).toEqual(baseline.judge);
+    expect(benchmarkRecordDigest(baseline)).not.toBe(benchmarkRecordDigest(candidate));
+  });
+
+  it("does not claim a judge role revision when the id sets differ", () => {
+    const baseline = judgedRun("baseline");
+    const candidate = judgedRun("candidate", [true, true, true, false], {
+      roles: [JUDGE_ROLE, { id: "strict", digest: "4".repeat(64) }],
+    });
+    const result = compareBenchmarkRuns(baseline, candidate);
+    expect(result.compatibility.status).toBe("comparable");
+    expect(result.warnings.join(" ")).not.toContain("same judge role ids");
+  });
+
+  it("keeps a judge route change incompatible and roleless records unchanged", () => {
+    const baseline = judgedRun("baseline");
+    const candidate = judgedRun("candidate", [true, true, true, false], { model: "other-judge" });
+    const route = compareBenchmarkRuns(baseline, candidate);
+    expect(route.compatibility.status).toBe("incompatible");
+    expect(route.compatibility.reasons.join(" ")).toContain("Judge configurations differ");
+
+    const plainBaseline = run("baseline");
+    const plainCandidate = run("candidate", [true, true, true, false]);
+    const plain = compareBenchmarkRuns(plainBaseline, plainCandidate);
+    expect(plain.compatibility.status).toBe("comparable");
+    expect(plain.warnings.join(" ")).not.toContain("judge role");
+    expect(plain.baseline.judge).toBeUndefined();
+  });
+
+  it("relies on the suite digest for a changed default judge role", () => {
+    // Compare checks the judge condition only; a different default role is a
+    // suite revision and must therefore be caught by the suite digest (D11).
+    const baseline = judgedRun("baseline");
+    const sameDigest = judgedRun("candidate", [true, true, true, false], { role: "reviewer" });
+    expect(compareBenchmarkRuns(baseline, sameDigest).compatibility.status).toBe("comparable");
+    sameDigest.suiteDigest = "d".repeat(64);
+    expect(compareBenchmarkRuns(baseline, sameDigest).compatibility.status).toBe("incompatible");
+  });
+
+  it("renders the default judge role in the offline comparison HTML", () => {
+    const comparison = compareBenchmarkRuns(judgedRun("baseline"), judgedRun("candidate", [true, true, true, false]));
+    const html = renderBenchmarkComparisonHtml(comparison);
+    expect(html).toContain("judge-provider/judge-model (role: judge)");
+  });
+});

@@ -11,7 +11,7 @@ export type BenchmarkAssertion =
   | { kind: "regex"; pattern: string; flags?: string; turn?: number }
   | { kind: "json_schema"; schema: JsonSchemaDocument; turn?: number }
   | { kind: "observed"; selector: string; equals?: JsonScalar; gte?: number; lte?: number; contains?: string }
-  | { kind: "llm_judge"; rubric: string; minScore: number; includeWorkspace: boolean; turn?: number }
+  | { kind: "llm_judge"; rubric: string; minScore: number; includeWorkspace: boolean; turn?: number; role?: string }
   | { kind: "file_exists"; path: string }
   | { kind: "file_equals"; path: string; value: string }
   | { kind: "file_contains"; path: string; value: string }
@@ -62,12 +62,34 @@ export interface BenchmarkHostPlugin {
   sourceDigest?: string;
 }
 
+export type BenchmarkJudgeRoleSource = "declared" | "directory";
+
+export interface BenchmarkJudgeRole {
+  /** Role id (directory basename). */
+  id: string;
+  /** Authored reference: "./roles/x", "roles/x", or a declared role id. */
+  reference: string;
+  source: BenchmarkJudgeRoleSource;
+  /** Absolute role directory. Never serialized into plan/record/report. */
+  directory: string;
+  /** Snapshot digest captured at suite load. */
+  digest: string;
+}
+
 export interface BenchmarkJudgeConfig {
   provider: string;
   model: string;
   plugins: BenchmarkHostPlugin[];
   env: string[];
   timeoutMs: number;
+  /** Default judge role id, when configured. */
+  role?: string;
+  /**
+   * The judge role set selected by this suite: the default, every explicit
+   * `judge.roles` entry, and every role named by a case assertion. Sorted by
+   * id; includes the default. The loader always sets it (possibly empty).
+   */
+  roles: BenchmarkJudgeRole[];
 }
 
 export interface BenchmarkSuite {
@@ -91,6 +113,10 @@ export interface BenchmarkSuite {
     plugins: BenchmarkHostPlugin[];
     env: string[];
     timeoutMs: number;
+    /** Optional default judge role: a suite path or a declared role id. */
+    role?: string;
+    /** Optional additional selectable judge roles (paths or declared ids). */
+    roles?: string[];
   };
   graders?: string;
   dataset: string;
@@ -117,7 +143,14 @@ export interface BenchmarkGraderTest {
     verdict: BenchmarkGrade["verdict"];
     errorContains?: string;
     judge?:
-      | { verdict: "pass" | "fail"; score: number; reason: string; evidence: string[]; usage?: BenchmarkUsage }
+      | {
+        verdict: "pass" | "fail"; score: number; reason: string; evidence: string[];
+        usage?: BenchmarkUsage;
+        /** Expected observed activation role id. */
+        role?: string;
+        /** Role id the canned transport claims; defaults to the requested id. */
+        activatedRole?: string | null;
+      }
       | { kind: "infra"; diagnostic?: string }
       | { kind: "timeout" };
   };
@@ -217,6 +250,20 @@ export interface BenchmarkObservedEvidence {
   truncated: boolean;
 }
 
+/** What the judge child can actually verify about its own activation. */
+export interface BenchmarkJudgeHostActivation {
+  roleId: string;
+  provider: string;
+  model: string;
+  /** sha256 of the verified system prompt (+ system messages). */
+  promptDigest: string;
+}
+
+/** Evidence: host activation plus the parent-owned role snapshot digest. */
+export interface BenchmarkJudgeActivation extends BenchmarkJudgeHostActivation {
+  roleDigest: string;
+}
+
 export interface BenchmarkJudgeEvidence {
   verdict: "pass" | "fail";
   score: number;
@@ -226,6 +273,8 @@ export interface BenchmarkJudgeEvidence {
   /** sha256 of the raw judge text. */
   outputDigest: string;
   inputTruncated: boolean;
+  /** Present only when the judge ran an activated role. */
+  activation?: BenchmarkJudgeActivation;
 }
 
 export interface BenchmarkAssertionEvidence {
@@ -270,7 +319,15 @@ export interface BenchmarkRunRecord {
   plannedTrials: number;
   caseIds: string[];
   repetitions: number;
-  judge?: { provider: string; model: string; timeoutMs: number };
+  judge?: {
+    provider: string;
+    model: string;
+    timeoutMs: number;
+    /** Present only when the suite configures judge roles. */
+    role?: string | null;
+    /** Sorted by id; present only when the suite configures judge roles. */
+    roles?: Array<{ id: string; digest: string }>;
+  };
   gradersDigest?: string;
   trials: BenchmarkTrial[];
 }

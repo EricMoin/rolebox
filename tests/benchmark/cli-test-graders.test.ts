@@ -1,6 +1,6 @@
 import { spawnProcess } from "../../scripts/node-process.ts";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -67,23 +67,34 @@ describe("bench test-graders CLI (offline)", () => {
       roles: [{ id: "coordinator" }, { id: "reviewer" }],
       judgeConfigured: true,
       judgeInheritsHostPlugins: true,
-      graders: { tests: 18, coverage: { complete: true } },
+      judgeRole: "judge",
+      judgeRoles: [
+        { id: "judge", source: "directory" },
+        { id: "reviewer", source: "declared" },
+      ],
+      graders: { tests: 21, coverage: { complete: true } },
     });
 
     const json = await cli("test-graders", suite);
     expect(json.code, json.stderr).toBe(0);
     const report = jsonOutput<{ suite: string; tests: Array<{ id: string; kind: string; matched: boolean; observed: { verdict: string } }>; coverage: { complete: boolean } }>(json.stdout);
     expect(report.suite).toBe("full-chain");
-    expect(report.tests).toHaveLength(18);
+    expect(report.tests).toHaveLength(21);
     expect(report.tests.every(test => test.matched)).toBe(true);
     expect(report.coverage.complete).toBe(true);
+    const roles = new Map(report.tests.map(test => [test.id, test as unknown as { expected: { role?: string }; observed: { role?: string } }]));
+    expect(roles.get("judge-role-default")!.expected.role).toBe("judge");
+    expect(roles.get("judge-role-default")!.observed.role).toBe("judge");
+    expect(roles.get("judge-role-override")!.expected.role).toBe("reviewer");
+    expect(roles.get("judge-role-override")!.observed.role).toBe("reviewer");
 
     const text = await cli("test-graders", suite, "--format", "text");
     expect(text.code, text.stderr).toBe(0);
     const lines = text.stdout.trim().split("\n");
-    expect(lines).toHaveLength(19); // 18 tests + coverage summary
+    expect(lines).toHaveLength(22); // 21 tests + coverage summary
     expect(lines[0]).toContain("equals-pass [equals] expected pass, observed pass: match");
-    expect(lines.at(-1)).toBe("Coverage: complete; 18/18 tests matched");
+    expect(text.stdout).toContain("judge-role-override [llm_judge] expected pass (role reviewer), observed pass (role reviewer): match");
+    expect(lines.at(-1)).toBe("Coverage: complete; 21/21 tests matched");
     // No judged run evidence exists in a self-test.
     expect(text.stdout).not.toContain("judgeUsage");
     expect(text.stdout).not.toContain("EXAMPLE_API_KEY=");
@@ -164,4 +175,76 @@ describe("bench test-graders CLI (offline)", () => {
     expect(v1Graders.code).toBe(2);
     expect(v1Graders.stderr).toContain("Configure graders");
   }, 60_000);
+
+  it("exits 2 with a clear diagnostic for invalid, missing and conflicting judge roles", async () => {
+    const suite = await fullChain();
+    const files = {
+      suite: join(suite, "suite.yaml"),
+      cases: join(suite, "cases.jsonl"),
+      graders: join(suite, "graders.jsonl"),
+      judgeRole: join(suite, "roles", "judge", "role.yaml"),
+    };
+    const originals = new Map<string, string>();
+    for (const path of Object.values(files)) originals.set(path, await readFile(path, "utf8"));
+    async function restore(): Promise<void> {
+      for (const [path, content] of originals) await writeFile(path, content);
+    }
+    async function expectFailure(message: string | RegExp): Promise<void> {
+      const result = await cli("test-graders", suite);
+      expect(result.code, `${String(message)}: ${result.stderr}${result.stdout}`).toBe(2);
+      expect(result.stderr).toMatch(message);
+    }
+    try {
+      // Unknown role on a case assertion.
+      const cases = (await readFile(files.cases, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const judgeCase = cases.find(entry => entry.id === "judge-explanation");
+      judgeCase.assertions.find((assertion: { kind: string; role?: string }) => assertion.kind === "llm_judge").role = "ghost";
+      await writeFile(files.cases, `${cases.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+      await expectFailure(/Case line \d+ references unknown judge role "ghost"; valid judge roles: coordinator, judge, reviewer/);
+      await restore();
+
+      // Judge role model conflict.
+      await writeFile(files.judgeRole, (await readFile(files.judgeRole, "utf8"))
+        .replace("model: example-provider/model-name", "model: other-provider/other-model"));
+      await expectFailure(/Judge role "judge" declares model "other-provider\/other-model" but the judge route is "example-provider\/model-name"/);
+      await restore();
+
+      // Reserved runtime namespace.
+      await writeFile(files.suite, (await readFile(files.suite, "utf8"))
+        .replace("role: ./roles/judge", "role: ./.rolebox/judge"));
+      await expectFailure(/judge.role must not use the reserved .rolebox namespace/);
+      await restore();
+
+      // Symlinked judge role directory.
+      await symlink(join(suite, "roles", "judge"), join(suite, "linked-judge"));
+      await writeFile(files.suite, (await readFile(files.suite, "utf8"))
+        .replace("role: ./roles/judge", "role: ./linked-judge"));
+      await expectFailure(/judge.role must be a directory inside the suite without symlinks/);
+      await restore();
+      await rm(join(suite, "linked-judge"));
+
+      // Missing judge role directory.
+      await writeFile(files.suite, (await readFile(files.suite, "utf8"))
+        .replace("    - reviewer", "    - reviewer\n    - ./roles/missing"));
+      await expectFailure(/judge.roles\[1\] must be an existing directory inside the suite/);
+      await restore();
+
+      // Path/id ambiguity: a second directory claims the default judge id.
+      await cp(join(suite, "roles", "judge"), join(suite, "nested", "judge"), { recursive: true });
+      await writeFile(files.suite, (await readFile(files.suite, "utf8"))
+        .replace("    - reviewer", "    - reviewer\n    - ./nested/judge"));
+      await expectFailure(/Judge role "judge" is declared by two different directories/);
+      await restore();
+      await rm(join(suite, "nested"), { recursive: true });
+
+      // Grader sample with an unknown expected/activated role.
+      const graders = (await readFile(files.graders, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const override = graders.find(entry => entry.id === "judge-role-override");
+      override.assertion.role = "ghost";
+      await writeFile(files.graders, `${graders.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+      await expectFailure(/Grader line \d+ references unknown judge role "ghost"/);
+    } finally {
+      await restore();
+    }
+  }, 120_000);
 });

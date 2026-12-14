@@ -55,6 +55,8 @@ export default defineCommand({
           upgradedFromV1: loaded.upgradedFromV1,
           judgeConfigured: loaded.judge !== undefined,
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
+          judgeRole: loaded.judge?.role ?? null,
+          judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
           graders,
         }, null, 2));
       },
@@ -80,6 +82,8 @@ export default defineCommand({
           pluginsConfigured: loaded.suite.host.plugins.length > 0,
           judgeConfigured: loaded.judge !== undefined,
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
+          judgeRole: loaded.judge?.role ?? null,
+          judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
           primaryRoleId: loaded.primaryRoleId,
           teammates,
           gradersTests: loaded.graders?.tests.length ?? 0,
@@ -165,7 +169,9 @@ export default defineCommand({
         const report = await testBenchmarkGraders(loaded);
         if (args.format === "text") {
           for (const test of report.tests) {
-            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}, observed ${test.observed.verdict}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
+            const expectedRole = test.expected.role ? ` (role ${test.expected.role})` : "";
+            const observedRole = test.observed.role ? ` (role ${test.observed.role})` : "";
+            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}${expectedRole}, observed ${test.observed.verdict}${observedRole}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
           }
           if (report.coverage.missing.length) {
             console.log(`Missing coverage: ${report.coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`).join(", ")}`);

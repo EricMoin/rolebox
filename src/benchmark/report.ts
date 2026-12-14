@@ -12,10 +12,12 @@ import type {
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { safeBenchmarkRelativePath } from "./workspace.ts";
+import { BENCHMARK_ROLE_ID_PATTERN, isBenchmarkRoleId } from "./role-id.ts";
 
 const recordName = z.string().min(1).max(128);
 const quantity = z.number().finite().nonnegative();
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const roleIdSchema = z.string().regex(BENCHMARK_ROLE_ID_PATTERN).refine(isBenchmarkRoleId);
 const usageSchema = z.object({
   inputTokens: quantity.int().nullable(), outputTokens: quantity.int().nullable(), costUsd: quantity.nullable(),
   source: z.enum(["host", "unavailable"]),
@@ -43,6 +45,13 @@ const judgeEvidenceSchema = z.object({
   usage: usageSchema.optional(),
   outputDigest: digest,
   inputTruncated: z.boolean(),
+  activation: z.object({
+    roleId: roleIdSchema,
+    roleDigest: digest,
+    provider: z.string().min(1).max(4_096),
+    model: z.string().min(1).max(4_096),
+    promptDigest: digest,
+  }).strict().optional(),
 }).strict();
 
 const assertionResultSchema = z.object({
@@ -134,6 +143,8 @@ const runSchema = z.object({
     provider: z.string().min(1).max(4_096),
     model: z.string().min(1).max(4_096),
     timeoutMs: z.number().int().min(1_000).max(600_000),
+    role: roleIdSchema.nullable().optional(),
+    roles: z.array(z.object({ id: roleIdSchema, digest }).strict()).min(1).max(16).optional(),
   }).strict().optional(),
   gradersDigest: digest.optional(),
   trials: z.array(z.object({
@@ -164,6 +175,28 @@ function validateRunPlan(run: ParsedBenchmarkRun): void {
   }
   if (!roleIds.includes(run.primaryRoleId)) {
     throw new Error("Benchmark result primary role is not part of its roles");
+  }
+  if (run.judge) {
+    const judgeRoles = run.judge.roles;
+    if (judgeRoles === undefined) {
+      if (run.judge.role !== undefined) {
+        throw new Error("Benchmark judge default role requires its judge roles");
+      }
+    } else {
+      if (run.judge.role === undefined) {
+        throw new Error("Benchmark judge roles require a default role or an explicit null");
+      }
+      const judgeRoleIds = judgeRoles.map((role) => role.id);
+      if (new Set(judgeRoleIds).size !== judgeRoleIds.length) {
+        throw new Error("Benchmark judge role ids must be unique");
+      }
+      if (judgeRoleIds.some((id, index) => index > 0 && judgeRoleIds[index - 1]! > id)) {
+        throw new Error("Benchmark judge roles must be sorted by id");
+      }
+      if (run.judge.role !== null && !judgeRoleIds.includes(run.judge.role)) {
+        throw new Error("Benchmark judge default role is not part of its judge roles");
+      }
+    }
   }
 }
 
@@ -209,6 +242,16 @@ function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBench
     }
     if (assertion.judge !== undefined && !run.judge) {
       throw new Error("Benchmark judge evidence requires a judge configuration");
+    }
+    const activation = assertion.judge?.activation;
+    if (activation !== undefined) {
+      const judgeRoles = run.judge?.roles;
+      if (!judgeRoles) throw new Error("Benchmark judge activation requires a judge role configuration");
+      const role = judgeRoles.find((candidate) => candidate.id === activation.roleId);
+      if (!role) throw new Error("Benchmark judge activation references an unknown judge role");
+      if (role.digest !== activation.roleDigest) {
+        throw new Error("Benchmark judge activation digest does not match its judge role");
+      }
     }
     if (assertion.observed !== undefined && !trial.result.observations) {
       throw new Error("Benchmark observed evidence requires observations");
@@ -475,7 +518,9 @@ function renderUsage(summary: BenchmarkUsageSummary): string {
 }
 
 function renderJudge(evidence: NonNullable<BenchmarkAssertionEvidence["judge"]>): string {
-  return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}</p>
+  const activation = evidence.activation;
+  return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}${activation ? `; role ${escapeHtml(activation.roleId)}` : ""}</p>
+${activation ? `<p>Judge activation: role ${escapeHtml(activation.roleId)}; route ${escapeHtml(activation.provider)}/${escapeHtml(activation.model)}; prompt ${escapeHtml(activation.promptDigest)}; role digest ${escapeHtml(activation.roleDigest)}</p>` : ""}
 <p>${escapeHtml(evidence.reason)}</p>
 <ul>${evidence.evidence.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
 ${evidence.usage ? `<p>Judge usage: ${evidence.usage.source === "host" ? `${evidence.usage.inputTokens ?? "?"} input / ${evidence.usage.outputTokens ?? "?"} output tokens` : "unavailable"}</p>` : ""}`;
@@ -556,7 +601,7 @@ ${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(
 <dt>Input tokens</dt><dd>${renderUsage(summary.usage.inputTokens)}</dd><dt>Output tokens</dt><dd>${renderUsage(summary.usage.outputTokens)}</dd><dt>Cost (USD)</dt><dd>${renderUsage(summary.usage.costUsd)}</dd>
 <dt>Judge input tokens</dt><dd>${renderUsage(summary.judgeUsage.inputTokens)}</dd><dt>Judge output tokens</dt><dd>${renderUsage(summary.judgeUsage.outputTokens)}</dd><dt>Judge cost (USD)</dt><dd>${renderUsage(summary.judgeUsage.costUsd)}</dd>
 <dt>Suite digest</dt><dd><code>${escapeHtml(run.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(run.roleDigest)}</code></dd>
-${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms</dd>` : ""}
+${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms${run.judge.roles ? `; default role ${escapeHtml(run.judge.role ?? "none")}; roles ${run.judge.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ")}` : ""}</dd>` : ""}
 ${run.gradersDigest ? `<dt>Graders digest</dt><dd><code>${escapeHtml(run.gradersDigest)}</code></dd>` : ""}</dl>
 <h2>Cases</h2><table><thead><tr><th>Case</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Observed success</th></tr></thead><tbody>${caseRows}</tbody></table>
 <h2>Trial evidence</h2>${trials}</body></html>`;

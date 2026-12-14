@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import yaml from "js-yaml";
 import { DEFAULT_FUNCTIONS } from "../constants.ts";
 import { compositeRoleDigest } from "./digest.ts";
+import { isBenchmarkRoleId } from "./role-id.ts";
 
 export interface BenchmarkRoleSnapshot {
   roleId: string;
@@ -247,7 +248,7 @@ export async function readBenchmarkRoleConfig(directory: string): Promise<Record
 export async function snapshotBenchmarkRole(directory: string): Promise<BenchmarkRoleSnapshot> {
   const root = resolve(directory);
   const roleId = basename(root);
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
+  if (!isBenchmarkRoleId(roleId)) {
     throw new Error("Benchmark role directory must have a valid role identifier");
   }
   const files = new Map<string, Buffer>();
@@ -340,7 +341,35 @@ export async function materializeBenchmarkRole(snapshot: BenchmarkRoleSnapshot, 
   }
 }
 
+/**
+ * Snapshot each judge role. A role that is also a declared target role reuses
+ * that target snapshot; every other role is snapshotted from its own directory.
+ * Both paths require the load-time identity and digest, so a judge role edited
+ * after the suite was loaded aborts the run instead of grading a stale role.
+ */
+export async function snapshotBenchmarkJudgeRoles(
+  roles: ReadonlyArray<{ id: string; directory: string; digest: string }>,
+  known: ReadonlyMap<string, BenchmarkRoleSnapshot> = new Map(),
+): Promise<BenchmarkRoleSnapshot[]> {
+  const snapshots: BenchmarkRoleSnapshot[] = [];
+  for (const role of roles) {
+    const snapshot = known.get(resolve(role.directory)) ?? await snapshotBenchmarkRole(role.directory);
+    if (snapshot.roleId !== role.id) throw new Error(`Judge role "${role.id}" does not match its snapshot`);
+    if (snapshot.digest !== role.digest) throw new Error(`Judge role "${role.id}" changed after the suite was loaded`);
+    snapshots.push(snapshot);
+  }
+  return snapshots;
+}
+
+/** Materialize snapshots under `<rolesDirectory>/<roleId>/...`. */
+export async function materializeBenchmarkRoleSnapshots(
+  roles: readonly BenchmarkRoleSnapshot[],
+  rolesDirectory: string,
+): Promise<void> {
+  for (const role of roles) await materializeBenchmarkRole(role, rolesDirectory);
+}
+
 /** Materialize every role of a snapshot set under `<rolesDirectory>/<roleId>/`. */
 export async function materializeBenchmarkRoles(set: BenchmarkRoleSnapshotSet, rolesDirectory: string): Promise<void> {
-  for (const role of set.roles) await materializeBenchmarkRole(role, rolesDirectory);
+  await materializeBenchmarkRoleSnapshots(set.roles, rolesDirectory);
 }

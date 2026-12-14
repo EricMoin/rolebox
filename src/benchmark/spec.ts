@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, opendir, readFile, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
@@ -8,7 +8,8 @@ import { canonicalJson, sha256Hex } from "./digest.ts";
 import { assertJsonSchemaDocument } from "./json-schema.ts";
 import { parseObservedSelector } from "./observed.ts";
 import { benchmarkObservationsSchema } from "./observations.ts";
-import { readBenchmarkRoleConfig } from "./snapshot.ts";
+import { readBenchmarkRoleConfig, snapshotBenchmarkRole } from "./snapshot.ts";
+import { isBenchmarkRoleId } from "./role-id.ts";
 import type {
   BenchmarkAssertion,
   BenchmarkCase,
@@ -16,6 +17,7 @@ import type {
   BenchmarkGraderTest,
   BenchmarkHostPlugin,
   BenchmarkJudgeConfig,
+  BenchmarkJudgeRole,
   BenchmarkSuite,
   BenchmarkWorkspaceInput,
   LoadedBenchmarkGraders,
@@ -57,6 +59,10 @@ const suiteSchema = z.object({
     plugins: z.array(pluginSchema).max(32).default([]),
     env: z.array(environmentName).max(32).default([]),
     timeoutMs: z.number().int().min(1_000).max(600_000).default(120_000),
+    /** Default judge role: a suite path or a declared role id. */
+    role: z.string().trim().min(1).max(1_024).optional(),
+    /** Additional selectable judge roles (paths or declared ids). */
+    roles: z.array(z.string().trim().min(1).max(1_024)).max(8).optional(),
   }).strict().optional(),
   graders: workspacePath.optional(),
   dataset: nonempty.default("cases.jsonl"),
@@ -103,6 +109,7 @@ const assertionSchema: z.ZodType<BenchmarkAssertion> = z.discriminatedUnion("kin
     minScore: z.number().min(0).max(1).default(0.5),
     includeWorkspace: z.boolean().default(false),
     turn: turnNumber,
+    role: z.string().refine(isBenchmarkRoleId).optional(),
   }).strict(),
   z.object({ kind: z.literal("file_exists"), path: relativePath }).strict(),
   z.object({ kind: z.literal("file_equals"), path: relativePath, value: z.string().max(16_384).refine(validUnicode) }).strict(),
@@ -147,6 +154,8 @@ const graderExpectSchema = z.object({
         costUsd: z.number().nonnegative().nullable(),
         source: z.enum(["host", "unavailable"]),
       }).strict().optional(),
+      role: z.string().refine(isBenchmarkRoleId).optional(),
+      activatedRole: z.string().refine(isBenchmarkRoleId).nullable().optional(),
     }).strict(),
     z.object({ kind: z.literal("infra"), diagnostic: z.string().max(1_024).refine(validUnicode).optional() }).strict(),
     z.object({ kind: z.literal("timeout") }).strict(),
@@ -314,6 +323,111 @@ async function resolveSuiteDirectory(base: string, input: string, label: string)
   }
 }
 
+interface JudgeRoleCandidate {
+  id: string;
+  reference: string;
+  source: BenchmarkJudgeRole["source"];
+  directory: string;
+}
+
+/** The id a judge reference resolves to: a path reference uses its basename. */
+function judgeReferenceId(base: string, reference: string): string {
+  const normalized = reference.startsWith("./") ? reference.slice(2) : reference;
+  return basename(resolve(base, normalized));
+}
+
+function judgeRoleIdList(candidates: ReadonlyMap<string, JudgeRoleCandidate>): string {
+  return [...candidates.keys()].sort().join(", ") || "none";
+}
+
+/**
+ * Candidate judge roles: every declared target role plus every role directory
+ * declared by `judge.role`/`judge.roles`. Path references are resolved first so
+ * an id reference can only select an already declared role; two different
+ * directories claiming one id are a load error, never a silent precedence.
+ */
+async function resolveJudgeRoleCandidates(
+  directory: string,
+  targets: ReadonlyArray<{ id: string; directory: string; reference: string }>,
+  judge: { role?: string; roles?: string[] } | undefined,
+): Promise<{
+  defaultRole?: string;
+  configured: Set<string>;
+  candidates: Map<string, JudgeRoleCandidate>;
+}> {
+  const candidates = new Map<string, JudgeRoleCandidate>();
+  for (const target of targets) {
+    candidates.set(target.id, { id: target.id, reference: target.reference, source: "declared", directory: target.directory });
+  }
+  const authored: Array<{ label: string; reference: string }> = [];
+  if (judge?.role !== undefined) authored.push({ label: "judge.role", reference: judge.role });
+  for (const [index, reference] of (judge?.roles ?? []).entries()) {
+    authored.push({ label: `judge.roles[${index}]`, reference });
+  }
+  const configured = new Set<string>();
+  for (const { label, reference } of authored) {
+    if (!reference.includes("/")) continue;
+    const resolved = await resolveSuiteDirectory(directory, reference, label);
+    const id = basename(resolved);
+    if (!isBenchmarkRoleId(id)) fail("Judge role directory must have a valid role identifier");
+    const existing = candidates.get(id);
+    if (existing) {
+      if (resolve(existing.directory) !== resolve(resolved)) {
+        fail(`Judge role "${id}" is declared by two different directories`);
+      }
+      configured.add(id);
+      continue;
+    }
+    candidates.set(id, { id, reference, source: "directory", directory: resolved });
+    configured.add(id);
+  }
+  for (const { reference } of authored) {
+    if (reference.includes("/")) continue;
+    if (!candidates.has(reference)) {
+      fail(`Unknown judge role "${reference}"; valid judge roles: ${judgeRoleIdList(candidates)}`);
+    }
+  }
+  for (const { reference } of authored) configured.add(judgeReferenceId(directory, reference));
+  const defaultRole = judge?.role !== undefined ? judgeReferenceId(directory, judge.role) : undefined;
+  return { ...(defaultRole !== undefined ? { defaultRole } : {}), configured, candidates };
+}
+
+/** Freeze the selected judge roles: model compatibility first, then snapshot. */
+async function freezeJudgeRoles(
+  candidates: ReadonlyMap<string, JudgeRoleCandidate>,
+  selected: ReadonlySet<string>,
+  judge: { provider: string; model: string },
+): Promise<BenchmarkJudgeRole[]> {
+  const roles: BenchmarkJudgeRole[] = [];
+  for (const id of [...selected].sort()) {
+    const candidate = candidates.get(id)!;
+    let config: Record<string, unknown>;
+    try {
+      config = await readBenchmarkRoleConfig(candidate.directory);
+    } catch (error) {
+      fail(`Judge role "${id}": ${error instanceof Error ? error.message : "role.yaml could not be read"}`);
+    }
+    const model = config.model;
+    if (typeof model === "string" && model !== judge.model && model !== `${judge.provider}/${judge.model}`) {
+      fail(`Judge role "${id}" declares model "${model}" but the judge route is "${judge.provider}/${judge.model}"`);
+    }
+    let snapshot;
+    try {
+      snapshot = await snapshotBenchmarkRole(candidate.directory);
+    } catch (error) {
+      fail(`Judge role "${id}": ${error instanceof Error ? error.message : "the role could not be snapshotted"}`);
+    }
+    roles.push({
+      id,
+      reference: candidate.reference,
+      source: candidate.source,
+      directory: candidate.directory,
+      digest: snapshot.digest,
+    });
+  }
+  return roles;
+}
+
 interface ResolvedPlugins {
   resolved: BenchmarkHostPlugin[];
   descriptor: Array<{ module: string; sourceDigest?: string; config: unknown }>;
@@ -452,9 +566,22 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       plugins: judgePlugins.resolved,
       env: judgeEnv,
       timeoutMs: suite.judge.timeoutMs,
+      roles: [],
     };
   }
+  // Candidate judge roles always include the declared target roles, so an
+  // assertion (or grader sample) can select one without a duplicate directory.
+  const judgeRoleResolution = await resolveJudgeRoleCandidates(
+    directory,
+    roleDirectories.map((roleDirectory, index) => ({
+      id: roleIds[index]!,
+      directory: roleDirectory,
+      reference: index === 0 ? suite.target.role : suite.target.teammates[index - 1]!,
+    })),
+    suite.judge,
+  );
 
+  const assertionJudgeRoles = new Set<string>();
   const dataset = await readBounded(await resolveSuiteFile(directory, suite.dataset, "dataset"), 16_777_216, "Case dataset");
   const cases: BenchmarkCase[] = [];
   const workspaces: Record<string, BenchmarkWorkspaceInput> = Object.create(null);
@@ -540,6 +667,12 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
         judgeAssertions++;
         if (judgeAssertions > 4) fail(`Case line ${index + 1} exceeds the llm_judge assertion limit`);
         if (!judge) fail(`Case line ${index + 1} requires an effective judge configuration`);
+        if (assertion.role !== undefined) {
+          if (!judgeRoleResolution.candidates.has(assertion.role)) {
+            fail(`Case line ${index + 1} references unknown judge role "${assertion.role}"; valid judge roles: ${judgeRoleIdList(judgeRoleResolution.candidates)}`);
+          }
+          assertionJudgeRoles.add(assertion.role);
+        }
       }
     }
     if (item.workspace) {
@@ -555,6 +688,22 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     if (cases.length > 1_000) fail("Case dataset exceeds the 1000-case limit");
   }
   if (!cases.length) fail("Case dataset must contain at least one case");
+
+  // Freeze the selected judge roles: the configured set plus every role named
+  // by a case assertion. Role contents are identified by their own digests, so
+  // only ids enter the suite digest.
+  let judgeRoles: BenchmarkJudgeRole[] = [];
+  if (judge) {
+    const selected = new Set(judgeRoleResolution.configured);
+    for (const id of assertionJudgeRoles) selected.add(id);
+    if (selected.size > 16) fail("Judge roles exceed the 16-role limit");
+    judgeRoles = await freezeJudgeRoles(judgeRoleResolution.candidates, selected, judge);
+    judge = {
+      ...judge,
+      ...(judgeRoleResolution.defaultRole !== undefined ? { role: judgeRoleResolution.defaultRole } : {}),
+      roles: judgeRoles,
+    };
+  }
 
   let graders: LoadedBenchmarkGraders | undefined;
   if (suite.graders !== undefined) {
@@ -598,6 +747,33 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       }
       if (test.assertion.kind !== "llm_judge" && judgeSample !== undefined) {
         fail(`Grader line ${index + 1} must not declare expect.judge for a deterministic assertion`);
+      }
+      if (test.assertion.kind === "llm_judge" && test.assertion.role !== undefined
+        && !judgeRoleResolution.candidates.has(test.assertion.role)) {
+        fail(`Grader line ${index + 1} references unknown judge role "${test.assertion.role}"; valid judge roles: ${judgeRoleIdList(judgeRoleResolution.candidates)}`);
+      }
+      if (judgeSample !== undefined && !("kind" in judgeSample)) {
+        const expectedRole = judgeSample.role;
+        const resolvedRole = test.assertion.kind === "llm_judge" ? test.assertion.role ?? judge?.role : undefined;
+        if (expectedRole !== undefined) {
+          if (!judgeRoleResolution.candidates.has(expectedRole)) {
+            fail(`Grader line ${index + 1} references unknown judge role "${expectedRole}"; valid judge roles: ${judgeRoleIdList(judgeRoleResolution.candidates)}`);
+          }
+          if (resolvedRole === undefined) {
+            fail(`Grader line ${index + 1} expects a judge role but the suite configures none`);
+          }
+          if (resolvedRole !== expectedRole) {
+            fail(`Grader line ${index + 1} expects judge role "${expectedRole}" but the suite resolves "${resolvedRole}"`);
+          }
+        }
+        if (judgeSample.activatedRole !== undefined) {
+          if (expectedRole === undefined) {
+            fail(`Grader line ${index + 1} requires expect.judge.role when it declares activatedRole`);
+          }
+          if (judgeSample.activatedRole !== null && !judgeRoleResolution.candidates.has(judgeSample.activatedRole)) {
+            fail(`Grader line ${index + 1} references unknown judge role "${judgeSample.activatedRole}"; valid judge roles: ${judgeRoleIdList(judgeRoleResolution.candidates)}`);
+          }
+        }
       }
       if (test.input.workspace) {
         const workspace: BenchmarkWorkspaceInput = {
@@ -645,6 +821,9 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
           : hostPlugins.descriptor,
         env: [...judge.env].sort(),
         timeoutMs: judge.timeoutMs,
+        ...(judge.roles.length > 0
+          ? { role: judge.role ?? null, roleIds: judge.roles.map((role) => role.id) }
+          : {}),
       }
       : null,
     cases: cases.map((item) => caseDigestPart(item, workspaces)),

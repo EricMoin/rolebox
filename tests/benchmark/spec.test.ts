@@ -585,3 +585,262 @@ describe("benchmark suite v2 extensions", () => {
     expect((await loadBenchmarkSuite(directory)).digest).not.toBe(judged.digest);
   });
 });
+
+describe("benchmark judge roles", () => {
+  const llm = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    kind: "llm_judge", rubric: "The answer is correct.", minScore: 0.5, includeWorkspace: false, ...extra,
+  });
+  const judgePlugin = { module: "example-plugin", config: {} };
+
+  async function role(name: string, options: { model?: string | null; prompt?: string } = {}): Promise<string> {
+    const target = join(directory, name);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "role.yaml"), [
+      `name: ${name}`,
+      "description: Fixture judge role.",
+      `prompt: ${JSON.stringify(options.prompt ?? `You are the ${name} role.`)}`,
+      ...(options.model === null ? [] : [`model: ${options.model ?? "example-provider/model-name"}`]),
+      "",
+    ].join("\n"));
+    return `./${name}`;
+  }
+
+  async function load(options: {
+    judge: Record<string, unknown>;
+    teammates?: string[];
+    cases?: unknown[];
+    graders?: unknown[];
+  }): Promise<Awaited<ReturnType<typeof loadBenchmarkSuite>>> {
+    source = {
+      ...source,
+      target: { ...source.target, teammates: options.teammates ?? [] },
+      host: { plugins: [judgePlugin], env: [] },
+      judge: options.judge,
+    };
+    if (options.graders) source.graders = "graders.jsonl";
+    else delete source.graders;
+    await save();
+    await writeFile(join(directory, "cases.jsonl"), `${(options.cases ?? [exampleCase]).map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    if (options.graders) {
+      await writeFile(join(directory, "graders.jsonl"), `${options.graders.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    }
+    return loadBenchmarkSuite(directory);
+  }
+
+  async function loadError(options: Parameters<typeof load>[0]): Promise<string> {
+    try { await load(options); return "the suite was accepted"; }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  it("keeps a roleless judge suite digest byte-identical to the pre-judge-role contract", async () => {
+    await writeFile(join(directory, "role", "role.yaml"), "name: Example\ndescription: Example role\n");
+    const loaded = await load({ judge: { provider: "judge-provider", model: "judge-model" } });
+    expect(loaded.judge?.roles).toEqual([]);
+    expect(loaded.judge?.role).toBeUndefined();
+    // Golden digest computed from the pre-change loader (HEAD): adding judge
+    // roles must not perturb suites that configure none.
+    expect(loaded.digest).toBe("04290d56e107885d252edca252e387b0d65eaa2529cf3ecd9e0b41e2a31e1d76");
+  });
+
+  it("resolves a default judge role directory and records its reference, source and digest", async () => {
+    await role("roles/judge");
+    const loaded = await load({ judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" } });
+    expect(loaded.judge?.role).toBe("judge");
+    expect(loaded.judge?.roles).toEqual([{
+      id: "judge", reference: "./roles/judge", source: "directory",
+      directory: join(directory, "roles", "judge"), digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    }]);
+  });
+
+  it("reuses declared primary and teammate roles without a duplicate directory", async () => {
+    await writeFile(join(directory, "role", "role.yaml"), "name: Example\ndescription: Example role\nprompt: Follow instructions.\n");
+    const reviewer = await role("roles/reviewer");
+    const teammate = await load({ teammates: [reviewer], judge: { provider: "example-provider", model: "model-name", role: "reviewer" } });
+    expect(teammate.judge?.role).toBe("reviewer");
+    expect(teammate.judge?.roles).toEqual([expect.objectContaining({ id: "reviewer", reference: reviewer, source: "declared" })]);
+    const primary = await load({ judge: { provider: "example-provider", model: "model-name", role: "role" } });
+    expect(primary.judge?.roles).toEqual([expect.objectContaining({ id: "role", reference: "role", source: "declared" })]);
+  });
+
+  it("resolves judge.roles paths then ids and records assertion-only selections", async () => {
+    const reviewer = await role("roles/reviewer");
+    await role("roles/judge");
+    await role("roles/strict-judge");
+    const loaded = await load({
+      teammates: [reviewer],
+      judge: {
+        provider: "example-provider", model: "model-name",
+        role: "./roles/judge", roles: ["./roles/strict-judge", "reviewer"],
+      },
+      cases: [exampleCase, { id: "judged", prompt: "Explain.", assertions: [llm({ role: "strict-judge" })] }],
+    });
+    expect(loaded.judge?.roles.map((entry) => [entry.id, entry.source, entry.reference])).toEqual([
+      ["judge", "directory", "./roles/judge"],
+      ["reviewer", "declared", reviewer],
+      ["strict-judge", "directory", "./roles/strict-judge"],
+    ]);
+
+    const assertionOnly = await load({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      cases: [{ id: "judged", prompt: "Explain.", assertions: [llm({ role: "reviewer" })] }],
+    });
+    expect(assertionOnly.judge?.roles.map((entry) => entry.id)).toEqual(["judge", "reviewer"]);
+  });
+
+  it("never resolves a bare id as a path", async () => {
+    await role("judge");
+    const error = await loadError({ judge: { provider: "example-provider", model: "model-name", role: "judge" } });
+    expect(error).toBe('Unknown judge role "judge"; valid judge roles: role');
+  });
+
+  it("rejects unknown judge and assertion ids with the valid candidate list", async () => {
+    await role("roles/judge");
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "./roles/judge", roles: ["ghost"] } }))
+      .toBe('Unknown judge role "ghost"; valid judge roles: judge, role');
+    expect(await loadError({
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      cases: [{ id: "judged", prompt: "Explain.", assertions: [llm({ role: "ghost" })] }],
+    })).toBe('Case line 1 references unknown judge role "ghost"; valid judge roles: judge, role');
+  });
+
+  it("rejects two directories claiming one id and dedupes the same directory", async () => {
+    await role("first/dupe");
+    await role("second/dupe");
+    await role("roles/judge");
+    expect(await loadError({
+      judge: { provider: "example-provider", model: "model-name", role: "./first/dupe", roles: ["./second/dupe"] },
+    })).toBe('Judge role "dupe" is declared by two different directories');
+    const deduped = await load({
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge", roles: ["./roles/judge/"] },
+    });
+    expect(deduped.judge?.roles.map((entry) => [entry.id, entry.reference])).toEqual([["judge", "./roles/judge"]]);
+  });
+
+  it("applies suite path policy to judge role directories", async () => {
+    await role("roles/bad--id");
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "./roles/bad--id" } }))
+      .toBe("Judge role directory must have a valid role identifier");
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "./roles/missing" } }))
+      .toBe("judge.role must be an existing directory inside the suite");
+    await symlink(join(directory, "role"), join(directory, "linked"));
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "./linked" } }))
+      .toBe("judge.role must be a directory inside the suite without symlinks");
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "./.rolebox/judge" } }))
+      .toBe("judge.role must not use the reserved .rolebox namespace");
+    expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: "../outside" } }))
+      .toBe("judge.role must stay inside the suite directory");
+    await role("roles/judge");
+    expect(await loadError({
+      judge: { provider: "example-provider", model: "model-name", roles: ["./roles/judge", "reviewer"] },
+    })).toBe("Unknown judge role \"reviewer\"; valid judge roles: judge, role");
+  });
+
+  it("enforces the judge role model rule against the effective judge route", async () => {
+    for (const [name, model] of [["absent", null], ["bare", "model-name"], ["route", "example-provider/model-name"]] as const) {
+      await role(`roles/${name}`, { model });
+      const loaded = await load({ judge: { provider: "example-provider", model: "model-name", role: `./roles/${name}` } });
+      expect(loaded.judge?.role).toBe(name);
+    }
+    for (const [name, model] of [["other", "other-provider/other-model"], ["unprefixed", "model-name-other"]] as const) {
+      await role(`roles/${name}`, { model });
+      expect(await loadError({ judge: { provider: "example-provider", model: "model-name", role: `./roles/${name}` } }))
+        .toBe(`Judge role "${name}" declares model "${model}" but the judge route is "example-provider/model-name"`);
+    }
+  });
+
+  it("bounds judge.roles and the selected judge role set", async () => {
+    await role("roles/judge");
+    expect(await loadError({
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge",
+        roles: Array.from({ length: 9 }, (_, index) => `./roles/judge-${index}`) },
+    })).toContain("invalid or unsupported fields");
+
+    const teammates = [];
+    for (let index = 1; index <= 16; index++) teammates.push(await role(`roles/t${index}`));
+    const cases = Array.from({ length: 8 }, (_, index) => ({
+      id: `judged-${index}`, prompt: "Explain.", assertions: [llm({ role: `t${index + 9}` })],
+    }));
+    expect(await loadError({
+      teammates,
+      judge: {
+        provider: "example-provider", model: "model-name",
+        role: "./roles/judge", roles: teammates.slice(0, 8).map((_reference, index) => `t${index + 1}`),
+      },
+      cases,
+    })).toBe("Judge roles exceed the 16-role limit");
+  });
+
+  it("freezes judge role content out of the suite digest while keying ids in", async () => {
+    await role("roles/judge");
+    await role("roles/strict-judge");
+    const base = {
+      provider: "example-provider", model: "model-name",
+      role: "./roles/judge", roles: ["./roles/strict-judge"],
+    };
+    const initial = await load({ judge: base });
+    await writeFile(join(directory, "roles", "judge", "guide.md"), "judge guidance");
+    const editedContent = await load({ judge: base });
+    expect(editedContent.digest).toBe(initial.digest);
+    expect(editedContent.judge?.roles.find((entry) => entry.id === "judge")!.digest)
+      .not.toBe(initial.judge?.roles.find((entry) => entry.id === "judge")!.digest);
+    const changedDefault = await load({
+      judge: { ...base, role: "./roles/strict-judge", roles: ["./roles/judge"] },
+    });
+    expect(changedDefault.digest).not.toBe(initial.digest);
+    const changedAssertion = await load({
+      judge: base,
+      cases: [exampleCase, { id: "judged", prompt: "Explain.", assertions: [llm({ role: "strict-judge" })] }],
+    });
+    expect(changedAssertion.digest).not.toBe(initial.digest);
+  });
+
+  it("validates grader sample role expectations against the suite resolution", async () => {
+    const reviewer = await role("roles/reviewer");
+    await role("roles/judge");
+    const sample = (judge: Record<string, unknown>, assertion: Record<string, unknown> = llm()) => ({
+      id: "sample",
+      assertion,
+      input: { output: "x" },
+      expect: { passed: true, verdict: "pass", judge },
+    });
+    const valid = await load({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [], role: "reviewer" }, llm({ role: "reviewer" }))],
+    });
+    // Grader samples validate against the candidates but never enlarge the
+    // recorded judge role set.
+    expect(valid.judge?.roles.map((entry) => entry.id)).toEqual(["judge"]);
+
+    expect(await loadError({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [], role: "judge" }, llm({ role: "reviewer" }))],
+    })).toBe('Grader line 1 expects judge role "judge" but the suite resolves "reviewer"');
+
+    expect(await loadError({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [], activatedRole: "judge" })],
+    })).toBe("Grader line 1 requires expect.judge.role when it declares activatedRole");
+
+    expect(await loadError({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [], role: "judge", activatedRole: "ghost" })],
+    })).toBe('Grader line 1 references unknown judge role "ghost"; valid judge roles: judge, reviewer, role');
+
+    expect(await loadError({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [], role: "reviewer" })],
+    })).toBe("Grader line 1 expects a judge role but the suite configures none");
+
+    expect(await loadError({
+      teammates: [reviewer],
+      judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
+      graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [] }, llm({ role: "ghost" }))],
+    })).toBe('Grader line 1 references unknown judge role "ghost"; valid judge roles: judge, reviewer, role');
+  });
+});

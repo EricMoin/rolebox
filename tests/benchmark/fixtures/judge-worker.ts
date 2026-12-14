@@ -22,6 +22,15 @@ switch (mode) {
   case "exit": process.exit(3); break;
   case "no-verdict": await write({ ...base, verdict: undefined }); break;
   case "leak": await write({ ...base, verdict: { ...base.verdict, reason: `value=${process.env.JUDGE_TEST_SECRET}` } }); break;
+  case "activation": await write({
+    ...base,
+    activation: {
+      roleId: request.roleId ?? "judge",
+      provider: request.provider,
+      model: request.model,
+      promptDigest: "a".repeat(64),
+    },
+  }); break;
   case "hang":
     process.on("SIGTERM", () => {});
     setInterval(() => {}, 1_000);

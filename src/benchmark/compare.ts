@@ -10,7 +10,13 @@ export interface BenchmarkComparisonSide {
   primaryRoleId: string;
   roles: Array<{ id: string; digest: string }>;
   roleDigest: string;
-  judge?: { provider: string; model: string; timeoutMs: number };
+  judge?: {
+    provider: string;
+    model: string;
+    timeoutMs: number;
+    role?: string | null;
+    roles?: Array<{ id: string; digest: string }>;
+  };
   startedAt: string;
   status: BenchmarkRunRecord["status"];
   summary: BenchmarkRunSummary;
@@ -115,9 +121,12 @@ function compatibility(baseline: BenchmarkRunRecord, candidate: BenchmarkRunReco
   }
   if (baseline.isolation !== candidate.isolation) incompatible.push("Execution isolation differs.");
   if (baseline.primaryRoleId !== candidate.primaryRoleId) incompatible.push("Primary roles differ.");
-  const baselineJudge = baseline.judge ? canonical(baseline.judge) : null;
-  const candidateJudge = candidate.judge ? canonical(candidate.judge) : null;
-  if (baselineJudge !== candidateJudge) incompatible.push("Judge configurations differ.");
+  // Compare the judge *condition* only: a judge-role revision is identified by
+  // per-role digests (like target roles), not by an incompatibility.
+  const judgeCondition = (record: BenchmarkRunRecord): string | null => record.judge
+    ? canonical({ provider: record.judge.provider, model: record.judge.model, timeoutMs: record.judge.timeoutMs })
+    : null;
+  if (judgeCondition(baseline) !== judgeCondition(candidate)) incompatible.push("Judge configurations differ.");
   if (baseline.repetitions !== candidate.repetitions || baseline.plannedTrials !== candidate.plannedTrials
     || canonical([...baseline.caseIds].sort(compareStrings)) !== canonical([...candidate.caseIds].sort(compareStrings))) {
     incompatible.push("Case plans or repetition counts differ.");
@@ -195,6 +204,14 @@ export function compareBenchmarkRuns(baselineRecord: BenchmarkRunRecord, candida
   if (baseline.runId === candidate.runId && baseline.recordDigest !== candidate.recordDigest) {
     warnings.push("The same run ID has different record contents; record digests identify the exact observations used here.");
   }
+  const baselineJudgeRoles = baselineRun.judge?.roles;
+  const candidateJudgeRoles = candidateRun.judge?.roles;
+  if (baselineJudgeRoles && candidateJudgeRoles
+    && baselineJudgeRoles.length === candidateJudgeRoles.length
+    && baselineJudgeRoles.every((role, index) => role.id === candidateJudgeRoles[index]!.id)
+    && baselineJudgeRoles.some((role, index) => role.digest !== candidateJudgeRoles[index]!.digest)) {
+    warnings.push("Both runs configure the same judge role ids with different revisions; per-role digests identify the revisions actually observed.");
+  }
   return {
     schemaVersion: 2, mode: "historical", comparable, compatibility: conditions, complete, baseline, candidate,
     successRateDelta: canCompare ? candidate.summary.successRate! - baseline.summary.successRate! : null,
@@ -229,7 +246,7 @@ function renderSide(side: BenchmarkComparisonSide, title: string): string {
 <dt>Suite digest</dt><dd><code>${escapeHtml(side.suiteDigest)}</code></dd><dt>Primary role</dt><dd>${escapeHtml(side.primaryRoleId)}</dd>
 <dt>Roles</dt><dd>${side.roles.map((role) => `${escapeHtml(role.id)}${role.id === side.primaryRoleId ? " (primary)" : ""}`).join(", ")}</dd>
 <dt>Role digest</dt><dd><code>${escapeHtml(side.roleDigest)}</code></dd>
-<dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}` : "none"}</dd>
+<dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}${side.judge.role !== undefined && side.judge.role !== null ? ` (role: ${escapeHtml(side.judge.role)})` : ""}` : "none"}</dd>
 <dt>Overall success</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " (partial observations)" : ""}</dd>
 <dt>Scored coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials}; ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${escapeHtml(status)}: ${count}`).join("; ")}</dd></dl></section>`;

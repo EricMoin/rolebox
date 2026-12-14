@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildJudgeInstruction,
@@ -229,6 +231,66 @@ describe("judge child transport", () => {
     setTimeout(() => controller.abort(), 100);
     const response = await grading;
     expect(response.status).toBe("timeout");
+    expect(response.terminationConfirmed).toBe(true);
+  }, 20_000);
+});
+
+describe("judge role request validation", () => {
+  const activation = { roleId: "judge", provider: "judge-provider", model: "judge-model", promptDigest: "a".repeat(64) };
+
+  it("accepts only the exact four-key activation envelope", () => {
+    expect(parseJudgeResponse({
+      protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+      verdict: { verdict: "pass", score: 0.5, reason: "R", evidence: [] }, activation,
+    })?.activation).toEqual(activation);
+    for (const value of [
+      { ...activation, extra: 1 },
+      { roleId: activation.roleId, provider: activation.provider, model: activation.model },
+      { ...activation, roleId: "bad--id" },
+      { ...activation, roleId: "" },
+      { ...activation, promptDigest: "A".repeat(64) },
+      { ...activation, promptDigest: "a".repeat(63) },
+      { ...activation, provider: "" },
+      { ...activation, model: "" },
+      { ...activation, model: "m".repeat(4_097) },
+      "activation",
+      null,
+      [activation],
+    ]) {
+      expect(parseJudgeResponse({
+        protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+        verdict: { verdict: "pass", score: 0.5, reason: "R", evidence: [] }, activation: value,
+      }), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("refuses an incomplete or malformed role request before spawning a child", async () => {
+    // A missing worker proves the transport never reached the spawn path: if it
+    // had, the response would be infra_error instead of a request diagnostic.
+    const workerPath = join(tmpdir(), "rolebox-no-such-judge-worker.ts");
+    for (const [overrides, diagnostic] of [
+      [{ roleId: "judge" }, "must pair a role id with a roles directory"],
+      [{ rolesDirectory: join(tmpdir(), "judge-roles") }, "must pair a role id with a roles directory"],
+      [{ roleId: "bad--id", rolesDirectory: join(tmpdir(), "judge-roles") }, "role id is invalid"],
+      [{ roleId: "judge", rolesDirectory: "relative/judge-roles" }, "must be an absolute path"],
+    ] as const) {
+      const response = await runBenchmarkJudge(request(overrides), { workerPath });
+      expect(response.status, JSON.stringify(overrides)).toBe("invalid");
+      expect(response.diagnostic).toContain(diagnostic);
+      expect(response.terminationConfirmed).toBe(true);
+    }
+  });
+
+  it("carries a paired role request through the child and parses its activation", async () => {
+    const response = await runBenchmarkJudge(request({
+      rubric: "activation",
+      roleId: "judge",
+      rolesDirectory: join(tmpdir(), "judge-roles"),
+    }), { workerPath });
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.activation).toEqual({
+      roleId: "judge", provider: "judge-provider", model: "judge-model", promptDigest: "a".repeat(64),
+    });
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 });

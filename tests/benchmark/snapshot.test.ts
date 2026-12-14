@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   materializeBenchmarkRole,
   materializeBenchmarkRoles,
   readBenchmarkRoleConfig,
   snapshotBenchmarkRole,
   snapshotBenchmarkRoles,
+  snapshotBenchmarkJudgeRoles,
+  materializeBenchmarkRoleSnapshots,
 } from "../../src/benchmark/snapshot.ts";
 import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 
@@ -185,5 +187,52 @@ describe("multi-role benchmark snapshots", () => {
     expect(await readBenchmarkRoleConfig(role)).toMatchObject({ name: "Reviewer", model: "example-provider/model-name" });
     await writeFile(join(role, "role.yaml"), "- not\n- a\n- mapping\n");
     await expect(readBenchmarkRoleConfig(role)).rejects.toThrow("must be a mapping");
+  });
+});
+
+describe("benchmark judge role snapshots", () => {
+  it("reuses a known snapshot and rejects digest drift or identity mismatch", async () => {
+    const role = await fixture("name: Reviewer\nprompt: Review.\nmodel: example-provider/model-name\n");
+    const snapshot = await snapshotBenchmarkRole(role);
+    const known = new Map([[resolve(role), snapshot]]);
+    const roles = [{ id: "reviewer", directory: role, digest: snapshot.digest }];
+    expect(await snapshotBenchmarkJudgeRoles(roles, known)).toEqual([snapshot]);
+
+    // A known snapshot is reused without reading the source again.
+    await rm(join(role, "role.yaml"));
+    expect(await snapshotBenchmarkJudgeRoles(roles, known)).toEqual([snapshot]);
+    await expect(snapshotBenchmarkJudgeRoles([{ ...roles[0]!, digest: "0".repeat(64) }], known))
+      .rejects.toThrow('Judge role "reviewer" changed after the suite was loaded');
+    await expect(snapshotBenchmarkJudgeRoles([{ ...roles[0]!, id: "other" }], known))
+      .rejects.toThrow('Judge role "other" does not match its snapshot');
+    // Without a known snapshot a missing directory is a snapshot failure.
+    await expect(snapshotBenchmarkJudgeRoles(roles)).rejects.toThrow("role.yaml");
+  });
+
+  it("snapshots a judge-only directory and detects edits after the load digest", async () => {
+    const role = await fixture("name: Reviewer\nprompt: Review.\nmodel: example-provider/model-name\n");
+    const snapshot = await snapshotBenchmarkRole(role);
+    const roles = [{ id: "reviewer", directory: role, digest: snapshot.digest }];
+    expect((await snapshotBenchmarkJudgeRoles(roles))[0]!.digest).toBe(snapshot.digest);
+    await writeFile(join(role, "guide.md"), "edited after load");
+    await expect(snapshotBenchmarkJudgeRoles(roles))
+      .rejects.toThrow('Judge role "reviewer" changed after the suite was loaded');
+  });
+
+  it("materializes judge roles under one shared directory without overwriting", async () => {
+    const reviewer = await fixture("name: Reviewer\nprompt: Review.\nmodel: example-provider/model-name\n");
+    const judgeRoot = join(roots[0]!, "judge");
+    await mkdir(judgeRoot);
+    await writeFile(join(judgeRoot, "role.yaml"), "name: Judge\nprompt: Judge the answer.\nmodel: example-provider/model-name\n");
+    const snapshots = [await snapshotBenchmarkRole(reviewer), await snapshotBenchmarkRole(judgeRoot)];
+    const destination = join(roots[0]!, "judge-roles");
+    await materializeBenchmarkRoleSnapshots(snapshots, destination);
+    expect(await readFile(join(destination, "reviewer", "role.yaml"), "utf8")).toContain("Reviewer");
+    expect(await readFile(join(destination, "judge", "role.yaml"), "utf8")).toContain("Judge the answer");
+    if (process.platform !== "win32") {
+      expect((await stat(join(destination, "judge", "role.yaml"))).mode & 0o777).toBe(0o400);
+    }
+    // `wx` keeps a second materialization from silently replacing evidence.
+    await expect(materializeBenchmarkRoleSnapshots(snapshots, destination)).rejects.toThrow();
   });
 });

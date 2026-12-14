@@ -8,12 +8,19 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { chmod, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BenchmarkHostPlugin, BenchmarkObservations, BenchmarkUsage, JsonValue } from "./types.ts";
+import type {
+  BenchmarkHostPlugin,
+  BenchmarkJudgeHostActivation,
+  BenchmarkObservations,
+  BenchmarkUsage,
+  JsonValue,
+} from "./types.ts";
 import { parseBenchmarkObservations } from "./observations.ts";
 import { extractJsonDocument } from "./json-schema.ts";
 import { sha256Hex } from "./digest.ts";
+import { isBenchmarkRoleId } from "./role-id.ts";
 import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
@@ -38,6 +45,10 @@ export interface BenchmarkJudgeRequest {
   workspaceSummary?: string;
   observations?: BenchmarkObservations;
   inputTruncated: boolean;
+  /** Selected judge role id. Requires `rolesDirectory`. */
+  roleId?: string;
+  /** Absolute directory holding the materialized judge roles. */
+  rolesDirectory?: string;
 }
 
 export interface BenchmarkJudgeVerdict {
@@ -57,6 +68,8 @@ export interface BenchmarkJudgeResponse {
   diagnostic?: string;
   /** sha256 of the raw judge text that produced the parsed verdict. */
   outputDigest?: string;
+  /** Verified host activation; present only when a judge role was requested. */
+  activation?: BenchmarkJudgeHostActivation;
 }
 
 /** A structured judge transport failure (used by offline canned samples). */
@@ -158,6 +171,18 @@ export function parseJudgeText(text: string): { ok: true; verdict: BenchmarkJudg
   return { ok: true, verdict, outputDigest: sha256Hex(text) };
 }
 
+/** Strict activation envelope: exactly the four verified host facts. */
+function parseJudgeActivation(value: unknown): BenchmarkJudgeHostActivation | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 4 || !["roleId", "provider", "model", "promptDigest"].every(key => Object.hasOwn(value, key))) return undefined;
+  if (typeof value.roleId !== "string" || !isBenchmarkRoleId(value.roleId)) return undefined;
+  if (typeof value.provider !== "string" || value.provider.length === 0 || value.provider.length > 4_096) return undefined;
+  if (typeof value.model !== "string" || value.model.length === 0 || value.model.length > 4_096) return undefined;
+  if (typeof value.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.promptDigest)) return undefined;
+  return { roleId: value.roleId, provider: value.provider, model: value.model, promptDigest: value.promptDigest };
+}
+
 export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | undefined {
   if (!isRecord(value) || value.protocolVersion !== 1) return undefined;
   if (!["completed", "invalid", "infra_error", "timeout"].includes(value.status as string)) return undefined;
@@ -180,6 +205,11 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
       source,
     };
   }
+  let activation: BenchmarkJudgeHostActivation | undefined;
+  if (value.activation !== undefined) {
+    activation = parseJudgeActivation(value.activation);
+    if (!activation) return undefined;
+  }
   let verdict: BenchmarkJudgeVerdict | undefined;
   if (value.verdict !== undefined) {
     verdict = parseJudgeVerdict(value.verdict);
@@ -195,6 +225,7 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
     ...(usage ? { usage } : {}),
     ...(typeof value.diagnostic === "string" ? { diagnostic: value.diagnostic } : {}),
     ...(typeof value.outputDigest === "string" ? { outputDigest: value.outputDigest } : {}),
+    ...(activation ? { activation } : {}),
   };
 }
 
@@ -262,6 +293,15 @@ export async function runBenchmarkJudge(
   }
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 - STARTUP_ALLOWANCE_MS) {
     return failure("invalid", "The judge timeout is invalid.", started);
+  }
+  if ((request.roleId === undefined) !== (request.rolesDirectory === undefined)) {
+    return failure("invalid", "The judge role request must pair a role id with a roles directory.", started);
+  }
+  if (request.roleId !== undefined && !isBenchmarkRoleId(request.roleId)) {
+    return failure("invalid", "The judge role id is invalid.", started);
+  }
+  if (request.rolesDirectory !== undefined && !isAbsolute(request.rolesDirectory)) {
+    return failure("invalid", "The judge roles directory must be an absolute path.", started);
   }
 
   let root: string | undefined;
