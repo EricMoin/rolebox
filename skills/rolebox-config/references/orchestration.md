@@ -726,6 +726,47 @@ Because the headless benchmark host has no default model picker, **each teammate
 role must declare `model` equal to the suite's `provider/model` or `model`**.
 The primary role may omit it because the benchmark supplies activation options.
 
+### Judge roles
+
+The LLM judge can run a real rolebox role. Set `judge.role` to a suite-relative
+role directory such as `./roles/judge`, or to an already declared role id such
+as `reviewer`; list additional selectable roles under `judge.roles`. Override
+the default for one assertion with
+`{"kind":"llm_judge","rubric":"...","role":"strict-judge"}`. A reference
+containing `/` is a directory resolved like `target.role` (inside the suite, no
+symlink escape, no `.rolebox` segment); any other reference must already be
+declared by `target.role`, `target.teammates` or the same `judge` block. Two
+different directories claiming one id is an error, an unknown id fails at load
+with the valid ids, and an id never creates a role.
+
+Every selected judge role is snapshotted and digested at load and re-verified at
+run start. The judge child applies rolebox against the materialized judge-role
+directory, activates the role on its own session, and verifies the active role,
+the actual `provider/model` route and that the resolved role prompt reached the
+model as system context. Role skills, functions and hooks run with normal DSH
+semantics. The judge workspace is an empty private directory, so a judge role
+grades from the rubric, driven prompts, output, optional workspace summary and
+observations; it must not expect the evaluated workspace on disk. A judge role's
+declared `model` must be absent, `judge.model` or
+`judge.provider/judge.model`.
+
+An unresolvable or ambiguous judge role and a model conflict fail at suite
+load, before any judge call; `bench test-graders` reports such a load error with
+exit 2. An activation that cannot be verified is `invalid` and the trial is
+unscored: the judge never falls back to a roleless judge or a different role,
+and never turns a failed activation into a `fail` verdict. Grader self-test
+samples do not enlarge the judge role set: a sample assertion's `role` must
+already be selected by the suite (the `judge.role` default, a `judge.roles`
+entry, or a role named by a case `llm_judge` assertion). Roleless judge blocks
+(`provider`/`model`/`plugins`/`env`/`timeoutMs` only) keep their previous
+behavior and suite digest, so existing suites need no migration; the
+`full-chain` template ships `roles/judge` plus a per-assertion override sample.
+
+DSH native agent presets are not supported for the judge. The minimal benchmark
+host mounts a fixed core package set and no preset registry, so there is no
+`judge.preset` field and a declared preset could not take effect. Configure
+judge capability rows with `judge.plugins`.
+
 Durable teams also require a session-persistence service. The benchmark host
 mounts the packaged `dsh-session-persistence-jsonl` module under the trial
 workspace, which makes `stats.teamWired` true. A team case should split the work

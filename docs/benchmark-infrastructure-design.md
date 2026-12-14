@@ -2,7 +2,7 @@
 
 状态：长期设计提案；dsh **v2** 的执行、多角色快照、多轮 episode、observations、新断言、LLM judge、grader 自测、报告/存储/比较 v2 与全链模板已实现，完整路线中的统计/CI/容器部分尚未落地。日期：2026-12-14（初稿 2026-10-22）。设计起点仓库依据：`f6799da`。首发宿主：dsh。
 
-当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
+当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
 
 本文其余配置、`rolebox/benchmark` SDK、完整 watch 分层与预算策略、配对实验及统计比较、CI gate、容器隔离、replay 与完整宿主依赖锁仍是设计方向；不能将本提案的完整示例视为当前已支持接口。
 
@@ -410,7 +410,7 @@ required 约束优先判断，避免“答案漂亮”抵消越权操作。若 s
 
 每个 grader 带正例、负例、边界例与对抗例；检测永远满分、空输入通过、证据不存在、值越界等错误。代码测试必须有真实行为断言，不能只检查 agent 是否说“测试已通过”。
 
-LLM judge 固定模型路由、rubric、模板和 generation 参数，保存结构化 verdict、简短理由与证据引用。被测输出作为不可信数据处理，不交给 judge 工具执行。参考答案与 target 身份分离；pairwise 比较随机化顺序、允许 tie/abstain，并在校准集中做顺序互换审查。高风险或低一致性样例进入人工复核。
+LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实现另支持固定的 judge role，见 [Benchmarks on dsh](benchmarks.md#judge-roles)），保存结构化 verdict、简短理由与证据引用。被测输出作为不可信数据处理，不交给 judge 工具执行。参考答案与 target 身份分离；pairwise 比较随机化顺序、允许 tie/abstain，并在校准集中做顺序互换审查。高风险或低一致性样例进入人工复核。
 
 不能把 judge 自报 confidence 当成校准置信度，也不能把多个 grader 的分歧简单平均掉。grader/rubric 改变产生新 score revision；基线和候选应对同一 grader revision 重评分，旧分数保留。
 

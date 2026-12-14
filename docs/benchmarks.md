@@ -112,6 +112,11 @@ host:
 judge:
   provider: example-provider
   model: model-name
+  # Optional default judge role: a suite-relative directory or a declared id.
+  role: ./roles/judge
+  # Optional additional selectable judge roles (paths or declared ids).
+  roles:
+    - reviewer
   # plugins/env omitted -> inherit the resolved host plugins and host.env
   timeoutMs: 120000
 
@@ -140,6 +145,29 @@ the already-resolved `host.plugins` are inherited; when `judge.env` is empty
 `host.env` is inherited. Explicit non-empty lists override and are resolved and
 digested independently. An effective judge with no plugin list is a spec error.
 
+### Judge roles
+
+`judge.role` selects a default rolebox role for the judge; an `llm_judge`
+assertion may override it for that assertion with `role: <id>`. A reference
+containing `/` is a suite-relative role directory resolved with the same rules
+as `target.role` (inside the suite tree, no symlink escape, no `.rolebox`
+segment). Any other reference is a role id that must already be declared by
+`target.role`, `target.teammates` or a path entry in the same `judge` block; an
+id never creates a role. Two different directories claiming one id is a load
+error, and an unknown id fails with the list of valid ids. A judge role's
+declared `model` must be absent, `judge.model` or
+`judge.provider/judge.model`; anything else fails at load.
+
+Every selected judge role (the default, each `judge.roles` entry and each role
+named by a case assertion) is snapshotted at load, digested, and re-verified at
+run start; a judge role edited after loading aborts before a run record is
+created. A declared target role can be reused as-is, so no duplicate directory
+is needed. The plan and run record store judge role ids, references, sources and
+per-role digests; judge evidence records the verified activation. Judge role
+contents are deliberately not part of the suite digest, matching target roles
+(role contents are identified by per-role digests); a changed default role or
+role id set is part of the digest.
+
 `graders` names a suite-local JSONL file of grader self-tests (see below). It is
 audit metadata: `gradersDigest` is stored in the plan and run record but is not
 part of the suite digest or comparison compatibility, so editing only grader
@@ -158,6 +186,9 @@ Unknown fields are rejected at every level.
 | `judge.plugins` | inherited from `host.plugins` | 0–32 |
 | `judge.env` | inherited from `host.env` | 0–32 unique names |
 | `judge.timeoutMs` | `120000` | 1,000–600,000 ms |
+| `judge.role` | none (roleless judge) | directory path or declared role id |
+| `judge.roles` | `[]` | 0–8 references |
+| Judge roles selected when roles are configured | 0 (roleless judge) | 1–16 after resolution |
 | `graders` | none | file ≤ 8 MiB, ≤ 256 tests |
 | `dataset` | `cases.jsonl` | file ≤ 16 MiB, 1–1,000 cases |
 | Case line | — | ≤ 4 MiB |
@@ -287,12 +318,28 @@ depth ≤ 32, ≤ 2,048 nodes, serialized schema ≤ 64 KiB, property names ≤ 
 ### LLM judge
 
 The judge is a separate DSH child process. It boots the same core host, mounts
-the effective judge plugins, activates **no role**, sends one bounded user
-message and returns exactly one structured verdict:
+the effective judge plugins, sends one bounded user message and returns exactly
+one structured verdict. When the assertion selects a judge role, the child
+applies rolebox against the materialized judge-role directory, activates the
+role on the judge session and verifies the actually active role, the wire
+provider/model route and that the resolved role prompt reached the model as
+system context. The role prompt is never concatenated into the judge message: it
+arrives through rolebox's normal system-prompt contribution, so role skills,
+functions and hooks run with their real host semantics. The judge workspace is
+an empty private directory, so a judge role grades from the prompt (rubric,
+driven prompts, output, optional workspace summary and observations) rather than
+reading the evaluated workspace:
 
 ```json
 {"verdict":"pass","score":0.9,"reason":"...","evidence":["..."]}
 ```
+
+A requested role that cannot be resolved, activated or verified is `invalid`
+and the assertion is unscored; there is no silent fallback to a roleless judge
+or to a different role. A verdict produced without the requested activation, or
+an activation that was not requested, is likewise unscored. A roleless judge
+(no `judge.role` and no assertion `role`) keeps the previous behavior exactly
+and records no activation.
 
 The raw judge text is parsed as raw JSON or one fenced ```` ```json ```` block.
 Exactly one such block, exactly the four keys, a `pass`/`fail` verdict, a finite
@@ -309,6 +356,12 @@ and the bounded observations (≤8 KiB). Before spawning, the parent scans the
 serialized payload for allowed environment values; a hit is unscored and no
 judge call is made. Judge usage is reported separately from execution usage and
 is excluded from comparison deltas.
+
+DSH native agent presets are not used by the judge. The minimal benchmark host
+mounts a fixed core package set and neither loads a profile preset registry nor
+the user's dsh profile, so a suite-declared preset could not take effect or be
+verified. Judge capability rows are configured through `judge.plugins`, which
+are resolved, source-digested and frozen like host plugins.
 
 ## Workspace fixtures and checks
 
@@ -352,6 +405,7 @@ strict object:
 ```jsonl
 {"id":"equals-pass","assertion":{"kind":"equals","value":"READY"},"input":{"output":"READY"},"expect":{"passed":true,"verdict":"pass"}}
 {"id":"judge-infra","assertion":{"kind":"llm_judge","rubric":"...","minScore":0.5,"includeWorkspace":false},"input":{"output":"..."},"expect":{"passed":false,"verdict":"unscored","errorContains":"infrastructure","judge":{"kind":"infra"}}}
+{"id":"judge-role-override","assertion":{"kind":"llm_judge","rubric":"...","minScore":0.5,"includeWorkspace":false,"role":"reviewer"},"input":{"output":"..."},"expect":{"passed":true,"verdict":"pass","judge":{"verdict":"pass","score":0.9,"reason":"...","evidence":[],"role":"reviewer","activatedRole":"reviewer"}}}
 ```
 
 `input` builds a synthetic worker result (`status` defaults to `completed`,
@@ -360,6 +414,21 @@ observations and a workspace fixture/checks snapshot. `expect.passed` must equal
 `expect.verdict === "pass"`. `expect.judge` is required for `llm_judge` and
 forbidden otherwise; `verdict: "unscored"` requires `errorContains` or an
 `infra`/`timeout` judge sample.
+
+A judge verdict sample may declare `role` (the expected observed activation role
+id) and `activatedRole` (the role the canned transport claims; it defaults to
+the requested id and `null` reports no activation). Both are validated at load:
+`role` must equal the role the suite resolves for that assertion, and
+`activatedRole` requires `role`. The report exposes `expected.role` and
+`observed.role`; if a sample declares `role` and grading produced `pass` or
+`fail`, the observed activation role must match. A missing activation, an
+unexpected activation or a mismatched route makes the assertion unscored and is
+asserted through `errorContains`.
+
+Grader samples never enlarge the recorded judge role set. A sample assertion's
+`role` must already be selected by the suite (the `judge.role` default, a
+`judge.roles` entry, or a role named by a case `llm_judge` assertion);
+otherwise `test-graders` reports that role as not configured for the suite.
 
 `test-graders` runs every test through the real grading pipeline in file order.
 `llm_judge` tests use a canned transport (verdict, infra failure or timeout), so
@@ -393,7 +462,8 @@ Role metadata and files selected by `prompt_file` cannot contain `{env:...}`
 substitutions. Built-in functions are copied into the snapshot when there is no
 local override and participate in the role digest. Script execution bits are
 preserved; ordinary snapshot files are read-only. The suite digest covers cases,
-fixture/check contents, provider/model and the effective judge configuration,
+fixture/check contents, provider/model, the effective judge configuration and —
+only when judge roles are configured — the judge default role and role id set,
 but deliberately not role file contents (that is the role digest), so two role
 revisions can share one suite.
 
@@ -416,8 +486,9 @@ record `turn_failed` when a driven turn started and `not_started` otherwise.
 Observations are bounded evidence produced after settlement and before teardown.
 
 The run record (`schemaVersion: 2`) stores the primary role, sorted roles and
-per-role digests, composite `roleDigest`, the effective judge route, optional
-`gradersDigest`, trials with v2 results and grades. `grade.assertions[]` adds
+per-role digests, composite `roleDigest`, the effective judge route plus the
+judge default role and per-role digests when judge roles are configured,
+optional `gradersDigest`, trials with v2 results and grades. `grade.assertions[]` adds
 `skipped`, `judge`, `observed` and a bounded `detail`; `judge` evidence exists
 only on `llm_judge`, `observed` only on `observed`, `command` only on `command`
 and `path` only on file assertions. A run is `completed` only when every planned
@@ -431,8 +502,10 @@ missing trials, per-case results, driven turns, observations, judge evidence,
 workspace changes and command output. HTML remains standalone under a strict
 CSP with no external resources.
 
-`compare` adds judge-route and role-list compatibility checks. Judge usage is
-reported but excluded from comparison deltas; execution/runtime/route checks and
+`compare` compares the judge condition (provider/model/timeout) only, so a
+judge-role revision does not make runs incompatible; the same judge role ids
+with different digests add a warning instead. Judge usage is reported but
+excluded from comparison deltas; execution/runtime/route checks and
 "historical, descriptive only" language are unchanged.
 
 ### Saved files
@@ -443,6 +516,8 @@ RUN_ID/
   plan.json
   snapshot/
     roles/
+      <roleId>/
+    judge-roles/
       <roleId>/
   fixtures/
     CASE_INDEX/
@@ -459,8 +534,9 @@ RUN_ID/
 SQLite is the authoritative run/trial store; `run.json` is the final snapshot.
 `plan.json` stores role ids/digests, local plugin entries as
 `local:<sourceDigest>`, the effective judge config with `$env` references
-unresolved, `gradersDigest`, cases and workspace digests. It never stores
-absolute teammate or plugin paths. A process interruption leaves committed
+unresolved plus judge role ids/references/sources/digests when configured,
+`gradersDigest`, cases and workspace digests. It never stores absolute teammate,
+judge-role or plugin paths. A process interruption leaves committed
 trials readable and reports the run incomplete; restarting `run` creates a new
 run.
 
@@ -507,10 +583,11 @@ contains task failures; `2` means incomplete results (including unscored
 infrastructure, invalid or cancelled trials); `130` means cancellation. Invalid
 arguments or configuration fail before a run exists.
 
-`validate` checks the suite, roles, judge, grader file and coverage without
-importing provider plugins or calling a model. `doctor` adds static dsh module
-resolution plus `judgeConfigured`, `judgeInheritsHostPlugins`, primary/teammate
-routes and grader-test count; it always reports
+`validate` checks the suite, roles, judge, judge roles, grader file and coverage
+without importing provider plugins or calling a model; its JSON reports
+`judgeRole` and `judgeRoles`. `doctor` adds static dsh module resolution plus
+`judgeConfigured`, `judgeInheritsHostPlugins`, `judgeRole`, `judgeRoles`,
+primary/teammate routes and grader-test count; it always reports
 `liveExecutionVerified: false`. Only a real run proves authentication and route
 availability.
 
