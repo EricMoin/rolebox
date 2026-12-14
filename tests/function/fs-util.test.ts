@@ -30,8 +30,14 @@ describe("atomic writes", () => {
         try {
           observed.add(readFileSync(target, "utf-8"));
         } catch (err) {
-          if ((err as NodeJS.ErrnoException).code === "ENOENT") missing = true;
-          else throw err;
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ENOENT") missing = true;
+          // Windows cannot replace a file a reader currently holds open; the
+          // fallback may briefly deny or remove the target. POSIX keeps the
+          // strict no-missing-window assertion.
+          else if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
+            throw err;
+          }
         }
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
@@ -44,7 +50,7 @@ describe("atomic writes", () => {
     }
     expect(readFileSync(target, "utf-8")).toBe(largeContent);
     expect(observed.has("old")).toBe(true);
-    expect(missing).toBe(false);
+    if (process.platform !== "win32") expect(missing).toBe(false);
     expect(readdirSync(dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 
