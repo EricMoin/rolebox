@@ -47,6 +47,7 @@ function events(kind: "completed" | "error", outcomeId = "done"): DshSessionEven
 
 function setup(overrides: {
   readonly subscribeExecutionEvents?: DshOutcomeWatchPortDeps["opts"]["subscribeExecutionEvents"];
+  readonly readExecutionEvents?: DshOutcomeWatchPortDeps["opts"]["readExecutionEvents"];
   readonly closed?: boolean;
 } = {}) {
   const warn = vi.fn();
@@ -55,7 +56,10 @@ function setup(overrides: {
   const watchers = new Set<() => void>();
   let closed = overrides.closed ?? false;
   const watch = createCompletionWatchPort({
-    opts: { subscribeExecutionEvents: overrides.subscribeExecutionEvents },
+    opts: {
+      subscribeExecutionEvents: overrides.subscribeExecutionEvents,
+      readExecutionEvents: overrides.readExecutionEvents,
+    },
     log: { warn },
     isClosed: () => closed,
     terminalRuns,
@@ -191,6 +195,46 @@ describe("dsh outcome watch port", () => {
     expect(ended).toHaveBeenCalledTimes(1);
     expect(stop).toHaveBeenCalledTimes(1);
     expect(fixture.watchers.size).toBe(0);
+  });
+
+  it("reconciles an end that arrived before the watch was armed", async () => {
+    const stop = vi.fn();
+    const ended = vi.fn();
+    const fixture = setup({
+      subscribeExecutionEvents: () => stop,
+      readExecutionEvents: async () => events("completed", "done"),
+    });
+    expect(fixture.watch(entry, ended)).toBe("watching");
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledTimes(1));
+    expect(fixture.terminalRuns.get("run-1")).toEqual({ stopReason: "completed" });
+    expect(fixture.derivedOutcomes.get("run-1")).toMatchObject({
+      kind: "declared",
+      outcomeId: "done",
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(fixture.watchers.size).toBe(0);
+  });
+
+  it("keeps the watch armed when the reconcile read fails", async () => {
+    let listener: ((events: readonly DshSessionEventLike[]) => void) | undefined;
+    const ended = vi.fn();
+    const fixture = setup({
+      subscribeExecutionEvents: (_id, next) => {
+        listener = next;
+        return () => {};
+      },
+      readExecutionEvents: async () => {
+        throw new Error("unreadable");
+      },
+    });
+    expect(fixture.watch(entry, ended)).toBe("watching");
+    await vi.waitFor(() => expect(fixture.warn).toHaveBeenCalledWith(
+      "dsh outcome dispatch: reading execution events while arming the watch failed",
+      expect.objectContaining({ executionId: "run-1", error: "unreadable" }),
+    ));
+    expect(fixture.watchers.size).toBe(1);
+    listener?.(events("completed"));
+    expect(ended).toHaveBeenCalledTimes(1);
   });
 
   it("stops immediately and answers unsupported when close races subscription setup", () => {

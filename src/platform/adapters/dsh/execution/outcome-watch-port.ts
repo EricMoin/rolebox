@@ -25,6 +25,7 @@ import {
   observeDshExecutionEvents,
   readDshLastTurnDeclaration,
 } from "./graph-observation.ts";
+import type { DshSessionEventLike } from "../session/session.ts";
 import {
   derivedOutcomeOfReading,
   type DshOutcomeDeliveryOptions,
@@ -32,7 +33,7 @@ import {
 } from "./outcome-dispatch-contracts.ts";
 
 export interface DshOutcomeWatchPortDeps {
-  readonly opts: Pick<DshOutcomeDeliveryOptions, "subscribeExecutionEvents">;
+  readonly opts: Pick<DshOutcomeDeliveryOptions, "subscribeExecutionEvents" | "readExecutionEvents">;
   readonly log: Pick<Logger, "warn">;
   readonly isClosed: () => boolean;
   readonly terminalRuns: Map<string, DshRunObservation>;
@@ -89,7 +90,7 @@ export function createCompletionWatchPort(
         }
       }
     };
-    const registered = deps.opts.subscribeExecutionEvents(entry.executionId, events => {
+    const handleEvents = (events: readonly DshSessionEventLike[]): void => {
       if (deps.isClosed() || ended) return;
       // THE WATCH PATH IS FAIL-SAFE, EXACTLY AS THE PRIME PATH IS.
       // An announced end whose events cannot be READ is not an end this adapter
@@ -129,7 +130,8 @@ export function createCompletionWatchPort(
         return;
       }
       finish();
-    });
+    };
+    const registered = deps.opts.subscribeExecutionEvents(entry.executionId, handleEvents);
     stop = registered;
     if (ended) {
       // The host delivered synchronously before returning the unsubscribe hook.
@@ -146,6 +148,24 @@ export function createCompletionWatchPort(
       return "unsupported";
     }
     deps.watchers.add(registered);
+    // The execution may have ended between the sweep's read and this
+    // subscription (for example while a host reload was re-arming). Session
+    // events are not replayed by the subscription, so read the existing log
+    // once and feed a terminal end through the same path.
+    const readExecutionEvents = deps.opts.readExecutionEvents;
+    if (readExecutionEvents !== undefined) {
+      void Promise.resolve()
+        .then(() => readExecutionEvents(entry.executionId))
+        .then((events) => {
+          if (events !== undefined) handleEvents(events);
+        })
+        .catch((error: unknown) => {
+          deps.log.warn("dsh outcome dispatch: reading execution events while arming the watch failed", {
+            executionId: entry.executionId,
+            error: errorText(error),
+          });
+        });
+    }
     return "watching";
   };
 }
