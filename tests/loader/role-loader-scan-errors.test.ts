@@ -36,9 +36,18 @@ afterEach(() => {
 });
 
 function logText(): string {
-  return capturedLogs.flat().map((value) => (
-    typeof value === "string" ? value : JSON.stringify(value)
-  )).join("\n");
+  // Keep string fields verbatim: JSON.stringify escapes Windows backslashes,
+  // which hides the directory string the warning carries.
+  const strings: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") strings.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value !== null && typeof value === "object") {
+      Object.values(value).forEach(collect);
+    }
+  };
+  collect(capturedLogs);
+  return strings.join("\n");
 }
 
 describe("loader scan failure diagnostics", () => {

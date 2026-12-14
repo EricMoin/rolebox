@@ -40,9 +40,7 @@
  * Props are duck-typed structurally, like the dock and the monitor panel: the
  * component receives the `settings.section` owner share (`{ close }`) and the
  * entry's injected business face (`{ openMonitor }`). The only external module
- * imported is `react`, whose type surface is supplied by the temporary
- * `react.stub.d.ts` in this directory; no hook beyond `useState` /
- * `useEffect` is used.
+ * imported is `react`; no hook beyond `useState` / `useEffect` is used.
  *
  * This module is BROWSER code: it must not import node builtins, and it uses
  * the browser `fetch` global with relative (same-origin) paths.
@@ -50,7 +48,7 @@
  * @module
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { rolesClass } from "./rolebox-roles-panel.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
 import { dockCopy, type DockKey, type DockTranslate } from "./dock-locales.ts";
@@ -526,7 +524,7 @@ export function RoleboxRolesPanel(props: RoleboxRolesPanelProps) {
   // only when there is no data to fall back on (a refresh failure with data
   // reports on the status seat instead); otherwise the cards or the explicit
   // empty state.
-  let body: unknown;
+  let body: ReactNode;
   if (loading && roles === null) {
     // The header status seat is the page's ONLY live region, so the skeleton
     // is decorative (aria-hidden) and never double-announces the load.

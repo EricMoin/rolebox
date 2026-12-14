@@ -1,5 +1,5 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { logsClass } from "./rolebox-logs-panel.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
 import { dockCopy, type DockTranslate } from "./dock-locales.ts";
@@ -608,7 +608,7 @@ export function RoleboxLogsPanel(props: RoleboxLogsPanelProps) {
   // Body posture: an error with nothing to fall back on replaces the pane; an
   // error with a buffer keeps the buffer and states the failure in a row above
   // it, so a transient failure never costs the user their history.
-  let body: unknown;
+  let body: ReactNode;
   if (status.error && !hasData) {
     body = (
       <div className={logsClass.error} role="alert">

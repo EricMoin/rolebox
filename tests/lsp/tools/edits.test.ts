@@ -164,8 +164,10 @@ describe("shared workspace edit helpers", () => {
   it("reads baselines from normalized document URIs", () => {
     const getContent = vi.fn(() => "snapshot");
     const docManager = { getContent } as unknown as LspDocumentManager;
-    expect(synchronizedEditBaseline("file:///tmp/../tmp/index.ts", docManager)).toBe("snapshot");
-    expect(getContent).toHaveBeenCalledWith("file:///tmp/index.ts");
+    const canonical = pathToFileURL(join(tmpdir(), "lsp-edits-normalized", "index.ts")).href;
+    const unnormalized = canonical.replace(/\/index\.ts$/, "/./index.ts");
+    expect(synchronizedEditBaseline(unnormalized, docManager)).toBe("snapshot");
+    expect(getContent).toHaveBeenCalledWith(canonical);
   });
 
   it("resyncs each file and logs per-file sync failures", async () => {

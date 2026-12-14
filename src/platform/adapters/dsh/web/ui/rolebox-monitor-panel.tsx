@@ -9,7 +9,7 @@
  * Browser-only: imports must not pull in node builtins or the logging kernel.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { monitorClass } from "./rolebox-monitor-panel.css.ts";
 import { renderLoadingSpinner } from "./loading-indicator.tsx";
 import {
@@ -2358,7 +2358,7 @@ function renderMetricGroup(
   size: number,
   isExpanded: (group: string) => boolean,
   toggleGroup: (group: string) => void,
-  rows: unknown[],
+  rows: ReactNode[],
 ) {
   if (size === 0) return null;
   const expanded = isExpanded(group);
@@ -2736,7 +2736,7 @@ export function RoleboxMonitorPanel(props: RoleboxMonitorPanelProps) {
   // to show, and the empty state when there is not. The RETRY control travels
   // with the message in both error cases — a failed read always has a way back,
   // whether or not the other seat answered.
-  let body: unknown;
+  let body: ReactNode;
   if (loading && statusBody === null && metricsBody === null) {
     // The monitor is a PAGE-LEVEL load, not a list: DSH's loading posture
     // centers one bare shared loader and keeps loading text out of the body.

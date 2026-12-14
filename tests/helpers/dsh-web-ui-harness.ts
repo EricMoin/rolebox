@@ -2,12 +2,11 @@
  * Shared stateful mini-React renderer and virtual-DOM query helpers for the
  * dsh web UI tests.
  *
- * The browser UI modules are written against React + the JSX runtime, but the
- * repository intentionally carries no React dependency (a structural stub
- * under `src/platform/adapters/dsh/web/ui/react.stub.d.ts` covers types). The
- * tests therefore install a synchronous hook-fiber double BEFORE dynamically
- * importing the component under test. This module owns that double and the
- * tree queries once duplicated across the panel tests.
+ * The browser UI modules are written against React + the JSX runtime. React is
+ * a devDependency for the real-browser layout tests, while the unit tests
+ * install a synchronous hook-fiber double BEFORE dynamically importing the
+ * component under test. This module owns that double and the tree queries once
+ * duplicated across the panel tests.
  *
  * Install order is load-bearing: call {@link installReactHarness} (or
  * {@link installJsxRuntimeMock}) before `await import(...)` of the component.

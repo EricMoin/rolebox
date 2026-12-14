@@ -74,10 +74,8 @@
  * `RoleSwitchDockProps` duck-types the composed four-share intersection
  * against the observed `.d.ts` shapes — see the module docstring of
  * `client.ts` for the citation map. The only external module this file
- * imports is `react`, whose type surface is supplied by the temporary
- * `react.stub.d.ts` in this directory — which declares `useState`,
- * `useEffect`, `useRef`, `createElement` and `Fragment`. No hook beyond
- * those five may be used.
+ * imports is `react` (a devDependency for the browser layout tests); no hook
+ * beyond `useState`, `useEffect` and `useRef` is used.
  *
  * This module is BROWSER code: it must not import node builtins, and it uses
  * the browser `fetch` global with relative (same-origin) paths. It touches the
@@ -686,12 +684,12 @@ export function RoleSwitchDock({
    * closes the popover out from under the activated row, and by the Escape
    * handler.
    */
-  const headerRef = useRef<{ focus?: () => void } | null>(null);
+  const headerRef = useRef<HTMLButtonElement | null>(null);
   /**
    * The root element. Backs the outside-pointerdown close: a click anywhere
    * else dismisses the popover, like every other menu in the composer.
    */
-  const rootRef = useRef<HTMLElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   /** Latest session/workspace snapshot for async load completion without extra reloads. */
   const sessionMetaRef = useRef({ blankStatus, subagent, workspaceId, cwd });
   sessionMetaRef.current = { blankStatus, subagent, workspaceId, cwd };

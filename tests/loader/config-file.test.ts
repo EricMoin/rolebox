@@ -105,12 +105,16 @@ describe("rolebox config document layer", () => {
     writeFileSync(parentFile, "not a directory", "utf-8");
     const nested = join(parentFile, "config.json");
     expect(readConfigFile(nested, "json")).toEqual({ kind: "absent" });
-    const narrow = readConfigFile(nested, "json", { absentErrorCodes: ["ENOENT"] });
-    expect(narrow.kind).toBe("invalid");
-    if (narrow.kind === "invalid") {
-      expect(narrow.stage).toBe("read");
-      expect(configErrorCode(narrow.error)).toBe("ENOTDIR");
-      expect(isConfigErrorCode(narrow.error, ["ENOTDIR"])).toBe(true);
+    // Windows reports ENOENT for a child of a regular file, so the narrow
+    // ENOENT classification cannot separate it from a missing path there.
+    if (process.platform !== "win32") {
+      const narrow = readConfigFile(nested, "json", { absentErrorCodes: ["ENOENT"] });
+      expect(narrow.kind).toBe("invalid");
+      if (narrow.kind === "invalid") {
+        expect(narrow.stage).toBe("read");
+        expect(configErrorCode(narrow.error)).toBe("ENOTDIR");
+        expect(isConfigErrorCode(narrow.error, ["ENOTDIR"])).toBe(true);
+      }
     }
   });
 

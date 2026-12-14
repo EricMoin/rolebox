@@ -132,14 +132,18 @@ describe("Pi session id validation", () => {
   });
 
   it("rejects resolved paths that escape a configured root", () => {
-    expect(() => assertPathWithinRoot("/root/sessions", "/root/sessions-other/x.jsonl")).toThrow(
+    // Use an existing temp root so the lstat probe is permitted on every OS
+    // (a literal /root path is unreadable on CI Linux, which is a valid
+    // "cannot verify" refusal rather than the lexical case under test).
+    const sessionsRoot = sessionDir;
+    expect(() => assertPathWithinRoot(sessionsRoot, join(root, "sessions-other", "x.jsonl"))).toThrow(
       RangeError,
     );
-    expect(() => assertPathWithinRoot("/root/sessions", "/root/sessions/../x.jsonl")).toThrow(
+    expect(() => assertPathWithinRoot(sessionsRoot, join(sessionsRoot, "..", "x.jsonl"))).toThrow(
       RangeError,
     );
-    expect(assertPathWithinRoot("/root/sessions", "/root/sessions/ws/id.jsonl")).toBe(
-      resolve("/root/sessions/ws/id.jsonl"),
+    expect(assertPathWithinRoot(sessionsRoot, join(sessionsRoot, "ws", "id.jsonl"))).toBe(
+      resolve(sessionsRoot, "ws", "id.jsonl"),
     );
   });
 

@@ -128,15 +128,20 @@ describe("readCopilotFragmentFromJsonFile", () => {
     expect(warnings).toEqual([]);
   });
 
-  it("warns on a non-directory parent (ENOTDIR) instead of treating it as missing", () => {
-    const warnings = captureWarnings();
-    const parentFile = fixture("plain-file", "not a directory");
-    const path = join(parentFile, "config.json");
+  // Windows reports ENOENT (not ENOTDIR) for a child of a regular file, so the
+  // reader's ENOENT-is-absent classification cannot distinguish this case.
+  it.skipIf(process.platform === "win32")(
+    "warns on a non-directory parent (ENOTDIR) instead of treating it as missing",
+    () => {
+      const warnings = captureWarnings();
+      const parentFile = fixture("plain-file", "not a directory");
+      const path = join(parentFile, "config.json");
 
-    expect(readCopilotFragmentFromJsonFile(path)).toBeUndefined();
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("Failed to read copilot config");
-  });
+      expect(readCopilotFragmentFromJsonFile(path)).toBeUndefined();
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("Failed to read copilot config");
+    },
+  );
 
   it("warns and returns undefined for malformed JSON", () => {
     const warnings = captureWarnings();

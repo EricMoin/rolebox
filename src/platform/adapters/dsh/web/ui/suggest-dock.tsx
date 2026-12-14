@@ -109,8 +109,7 @@ export const SUGGEST_TIMEOUT_MS = 15_000;
 
 /**
  * Monotonic description-id source. A module-level counter rather than `useId`:
- * the structural react stub in this directory exposes only
- * `useState`/`useEffect`/`useRef`.
+ * only `useState`/`useEffect`/`useRef` are used by this component.
  */
 let descriptionSequence = 0;
 

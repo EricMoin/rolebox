@@ -35,8 +35,7 @@ import { beforeEach as resetBeforeEach } from "vitest";
  *     design tokens are `--dsw-*` (no bare `--rolebox-*` consumption).
  *
  * ── Harness ────────────────────────────────────────────────────────────────
- * React is NOT a devDependency of this repo (the temporary
- * `react.stub.d.ts` covers the type surface), so — like the sibling
+ * These unit tests avoid installing React's runtime — like the sibling
  * `dsh-web-ui-monitor-panel.test.ts` — `react` and the JSX runtime are
  * mocked BEFORE the panel module is imported, with the same STATEFUL
  * mini-React double (hook slots per component instance, synchronous re-render
