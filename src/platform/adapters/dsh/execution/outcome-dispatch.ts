@@ -246,22 +246,20 @@ export class DshOutcomeDelivery {
     });
   }
 
+  /**
+   * Detach this delivery instance without cancelling the runs it started.
+   *
+   * A host reload disposes and re-applies the plugin while DSH keeps its
+   * subagent runs alive. Aborting them here turned every in-flight attempt
+   * into a failed one, so the reloaded host could never re-attach and settle
+   * the graph. The reloaded delivery observes the run through the execution
+   * events instead; worker resources are released on `agent/disposed`.
+   */
   close(): void {
     if (this.closed) return;
     this.closed = true;
     stopCompletionWatchers(this.watchers, this.log);
-    const liveRuns = [...this.liveRuns.values()];
     this.liveRuns.clear();
-    for (const live of liveRuns) {
-      try {
-        live.controller.abort("dsh outcome delivery closed");
-      } catch (error) {
-        this.log.warn("dsh outcome dispatch: aborting a live run on close failed", {
-          error: errorText(error),
-        });
-      }
-      this.disposeRunSafely(live.run, "close");
-    }
     this.childListings.clear();
     this.derivedOutcomes.clear();
     this.terminalRuns.clear();

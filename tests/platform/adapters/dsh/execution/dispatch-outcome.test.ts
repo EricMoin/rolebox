@@ -344,7 +344,7 @@ describe("DshOutcomeDelivery close and watch lifecycle", () => {
     return [...fx.service.runs.keys()][0]!;
   }
 
-  it("aborts and disposes live runs on close and ignores their late settlement", async () => {
+  it("detaches live runs on close without aborting them and ignores their late settlement", async () => {
     fx.service.seedProvider("agent.work");
     const settled: unknown[] = [];
     const delivery = new DshOutcomeDelivery({
@@ -359,8 +359,8 @@ describe("DshOutcomeDelivery close and watch lifecycle", () => {
     expect(delivery.observeExecution({ executionId: runId })).toEqual({ kind: "running" });
 
     delivery.close();
-    expect(run.disposeCalls).toBe(1);
-    expect(signal?.aborted).toBe(true);
+    expect(run.disposeCalls).toBe(0);
+    expect(signal?.aborted).toBe(false);
     expect(delivery.observeExecution({ executionId: runId }).kind).toBe("unknown");
 
     run.complete({ stopReason: "completed", output: outputBlock("late") });
@@ -371,7 +371,7 @@ describe("DshOutcomeDelivery close and watch lifecycle", () => {
     expect(fx.service.started).toHaveLength(1);
   });
 
-  it("finishes close despite a live run dispose throwing", async () => {
+  it("keeps a live run intact through close so a reloaded host can observe it", async () => {
     fx.service.seedProvider("agent.work");
     const delivery = new DshOutcomeDelivery({
       subagents: fx.service,
@@ -380,8 +380,13 @@ describe("DshOutcomeDelivery close and watch lifecycle", () => {
       onStartFailed: () => {},
     });
     const runId = await deliverLiveRun(delivery);
-    fx.service.runs.get(runId)!.dispose = () => { throw new Error("dispose failed"); };
+    let disposeCalls = 0;
+    fx.service.runs.get(runId)!.dispose = () => {
+      disposeCalls += 1;
+      throw new Error("dispose failed");
+    };
     expect(() => delivery.close()).not.toThrow();
+    expect(disposeCalls).toBe(0);
     expect(delivery.observeExecution({ executionId: runId }).kind).toBe("unknown");
   });
 
