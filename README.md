@@ -32,11 +32,11 @@
 </p>
 
 <p align="center">
-  <img alt="A 40 second guided tour of rolebox in dsh: the role picker, the 20-role catalog, a declared two-node graph with one bounded repair loop, a worker settling change done, independent verification showing 4 to 6 passing tests, the Rolebox monitor view with change 25s and review 57s, and rolebox monitor in a terminal" src="assets/gifs/rolebox-tour.gif" width="880">
+  <img alt="A 43 second guided tour of rolebox: the problem it solves, a diagram turning one agent into a configured team of YAML roles, a feature overview, a live dsh workflow from role switching through a declared graph and worker outcome to independent verification and monitoring, a second feature map covering skills, LSP, browser/desktop tools, teams, memory and logs, and quick-start commands" src="assets/gifs/rolebox-tour.gif" width="880">
 </p>
 
 <p align="center">
-  <em>A continuous tour over the captures in this README: pick a specialist from the composer, inspect the 20-role catalog, declare a two-node graph with one bounded repair loop, watch worker <code>change</code> settle <code>done</code>, see independent verification take <code>bun test</code> from 4 to 6 passing tests, follow both nodes in the Rolebox view (<code>change</code> 25s, <code>review</code> 57s, repair 0/1), and read the same state from <code>rolebox monitor</code> in a terminal. Captions, highlights and cursor cues are overlays added to the live captures; playback is 8 fps.</em>
+  <em>The tour starts with the problem rolebox solves and what it is: YAML specialist roles with their own prompts, models, skills and permissions, declared graphs, persistent memory and one plugin across five harnesses. It then maps the main advantages before showing them in a real dsh workflow — switching roles in place, inspecting the 20-role catalog, declaring a two-node graph with one bounded repair loop, watching worker <code>change</code> settle <code>done</code>, seeing independent verification take <code>bun test</code> from 4 to 6 passing tests, following the Rolebox view (<code>change</code> 25s, <code>review</code> 57s, repair 0/1), and reading the same state from <code>rolebox monitor</code> in a terminal. It closes with a broader feature map and the quick-start commands. Captions, diagrams, highlights and cursor cues are overlays added to the live captures; playback is 8 fps.</em>
 </p>
 
 <p align="center">
@@ -66,7 +66,10 @@ On DSH, roles can collaborate through [persistent peer teams](docs/team-work.md)
 - **Tools** — 32 `lsp_*` language-server tools, `hashline_*` edits anchored to content hashes, skills, references, custom functions and hooks.
 - **Desktop** — a 14-tool `computer_*` family: `computer_screenshot`, `computer_windows`, `computer_displays`, `computer_focus`, `computer_click`, `computer_move`, `computer_scroll`, `computer_drag`, `computer_type`, `computer_key`, `computer_status`, `computer_permissions`, `computer_record`, `computer_virtual`. Input and capture can stay in the background, or run on an isolated off-screen Xvfb or VNC display.
 - **Browser** — a [24-tool `browse_*` family](docs/browser-use.md) for semantic web-page automation: `browse_status`, `browse_open`, `browse_snapshot`, `browse_read`, `browse_click`, `browse_drag`, `browse_type`, `browse_press`, `browse_select`, `browse_hover`, `browse_scroll`, `browse_wait`, `browse_eval`, `browse_screenshot`, `browse_record`, `browse_upload`, `browse_downloads`, `browse_dialog`, `browse_tabs`, `browse_history`, `browse_console`, `browse_network`, `browse_cookies`, `browse_close`. Gated by `browseUse`; actions need the optional Playwright peer (`npm install playwright`, then `npx playwright install chromium`).
+- **Harnesses** — one plugin for opencode, pi, dsh, Codex and Antigravity, with project or global roles, registry install/sync commands and model aliases.
+- **Evidence & control** — typed graph outcomes, bounded loops, independent verification, dispatch budgets, HITL approvals (`approve_task` / `reject_task`), durable checkpoints, channel-filtered logs and monitor views.
 - **Visibility** — the dsh Rolebox and Logs conversation views, the `rolebox monitor` TUI, and channel-filtered logs.
+- **Open source** — MIT licensed; roles, skills, references, functions and hooks are files you own and can version with your project.
 
 ---
 
