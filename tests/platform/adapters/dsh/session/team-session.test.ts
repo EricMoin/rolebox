@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
@@ -626,6 +626,44 @@ describe("DSH team execution sessions", () => {
     f.sessions.get(id)!.append("working-directory/change", { cwd: join(f.directory, "another-project") });
     expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team workspace-change]" }] })).toBeNull();
     expect(f.pending.get(id)).toEqual([]);
+  });
+
+  it("delivers to a creator session whose recorded cwd reaches the adapter's real workspace through a symlink", async () => {
+    // The benchmark runner creates trial workspaces with mkdtemp and wires the
+    // team adapter with the realpath'd workspace, while the host may record the
+    // session cwd through the symlinked path. A creator misclassified as foreign
+    // silently drops team delivery and pauses the team.
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "rolebox-dsh-team-link-")));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const workspace = join(parent, "workspace"); mkdirSync(workspace);
+    const link = join(parent, "linked-workspace"); symlinkSync(workspace, link, "dir");
+    const f = fixture(workspace); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: workspace, agent: "designer" }))!.id;
+    (f.sessions.get(id) as unknown as { header?: { cwd?: string } }).header = { cwd: link };
+
+    expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team symlinked creator]" }] })).not.toBeNull();
+    expect(f.pending.get(id)!.map(message => message.content)).toEqual([[{ type: "text", text: "[rolebox-team symlinked creator]" }]]);
+    expect(await adapter.prepareResume(id, { agent: "designer" })).toBe(true);
+  });
+
+  it("still refuses a symlinked cwd that resolves to a different workspace", async () => {
+    const parent = realpathSync(mkdtempSync(join(tmpdir(), "rolebox-dsh-team-link-foreign-")));
+    cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+    const workspace = join(parent, "workspace"); mkdirSync(workspace);
+    const foreign = join(parent, "foreign"); mkdirSync(foreign);
+    const foreignLink = join(parent, "foreign-link"); symlinkSync(foreign, foreignLink, "dir");
+    const dangling = join(parent, "dangling-link"); symlinkSync(join(parent, "missing"), dangling, "dir");
+    const f = fixture(workspace); const adapter = f.makeAdapter();
+    const id = (await adapter.create({ directory: workspace, agent: "designer" }))!.id;
+    const session = f.sessions.get(id) as unknown as { header?: { cwd?: string } };
+
+    session.header = { cwd: foreignLink };
+    expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team foreign-link]" }] })).toBeNull();
+    expect(f.pending.get(id)).toEqual([]);
+    session.header = { cwd: dangling };
+    expect(await adapter.prompt(id, { parts: [{ type: "text", text: "[rolebox-team dangling-link]" }] })).toBeNull();
+    expect(f.pending.get(id)).toEqual([]);
+    expect(await adapter.prepareResume(id, { agent: "designer" })).toBe(false);
   });
 
   it("keeps the workspace when a malformed trailing directory change falls back to the header cwd", async () => {

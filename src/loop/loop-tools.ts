@@ -271,7 +271,7 @@ function renderTreePrefix(ancestorsLast: boolean[], isLast: boolean): string {
  */
 export function createLoopStartTool(
   coordinator: LoopCoordinator,
-  opts?: { fallbackAgent?: () => string },
+  opts?: { fallbackAgent?: () => string; resolveAgent?: (ctx: { agent?: string; sessionID?: string }) => string | undefined },
 ): CanonicalToolDef {
   return defineTool({
     description:
@@ -329,10 +329,13 @@ export function createLoopStartTool(
 
       // Resolve the acting agent — mirrors the dispatch tool's pattern
       // (opencode populates context.agent natively; other platforms fall back).
+      const resolved = opts?.resolveAgent?.({ agent: ctx.agent, sessionID: ctx.sessionID });
       const agent =
-        ctx.agent && ctx.agent.length > 0
-          ? ctx.agent
-          : (opts?.fallbackAgent?.() ?? "primary");
+        resolved && resolved.length > 0
+          ? resolved
+          : ctx.agent && ctx.agent.length > 0
+            ? ctx.agent
+            : (opts?.fallbackAgent?.() ?? "primary");
 
       // Register the loop (non-blocking)
       const result = coordinator.register({
@@ -1010,7 +1013,7 @@ export function createLoopListTool(coordinator: LoopCoordinator) {
 export function createLoopTools(
   coordinator: LoopCoordinator,
   sessionClient?: ISessionClient,
-  opts?: { fallbackAgent?: () => string },
+  opts?: { fallbackAgent?: () => string; resolveAgent?: (ctx: { agent?: string; sessionID?: string }) => string | undefined },
 ): Record<string, CanonicalToolDef> {
   return {
     loop_start: createLoopStartTool(coordinator, opts),

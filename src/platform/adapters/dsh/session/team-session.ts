@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { createSubLogger } from "../../../../logger.ts";
 import type { ISessionClient, SessionActivity } from "../../../ports/session-client.ts";
@@ -75,7 +76,15 @@ export class DshTeamSessionAdapter extends DshSessionAdapter {
   private matchesWorkspace(session: DshSessionLike): boolean {
     const directory = sessionWorkingDirectory(session);
     // A session with no working directory must not be treated as process.cwd().
-    return directory !== undefined && resolve(directory) === this.directory;
+    if (directory === undefined) return false;
+    const resolved = resolve(directory);
+    if (resolved === this.directory) return true;
+    // Hosts may record a session cwd through a symlink (macOS temp dirs,
+    // symlinked project roots) while this adapter owns the realpath'd
+    // workspace. Compare the real paths so a creator session is not mistaken
+    // for a foreign session and its team delivery silently dropped.
+    try { return realpathSync(resolved) === this.directory; }
+    catch { return false; }
   }
 
   /** Dispose the per-agent request hook and drop the override record. */

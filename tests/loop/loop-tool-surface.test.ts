@@ -284,3 +284,45 @@ function hookStateReset() {
   hookState.loopStoreMap.clear();
   hookState.activeLoopManager = undefined;
 }
+
+describe("loop acting-agent resolution", () => {
+  beforeEach(() => __resetForTest());
+  afterEach(() => { vi.restoreAllMocks(); __resetForTest(); });
+
+  it("uses ctx.agent when no resolver is supplied (OpenCode/Pi behavior)", async () => {
+    const coordinator = new LoopCoordinator(makeAdapter());
+    const tools = createLoopTools(coordinator, makeSessionClient());
+    await (tools.loop_start as any).execute({ prompt: "work" }, toolContext());
+    expect(coordinator.getLoopState("sess-loop-surface-test")!.agent).toBe("primary");
+  });
+
+  it("lets a host resolver override a session-shaped ctx.agent", async () => {
+    const coordinator = new LoopCoordinator(makeAdapter());
+    const tools = createLoopTools(coordinator, makeSessionClient(), {
+      resolveAgent: context => context.sessionID === "sess-loop-surface-test" ? "role-from-session" : undefined,
+    });
+    await (tools.loop_start as any).execute({ prompt: "work" }, { ...toolContext(), agent: "benchmark-session-id" });
+    expect(coordinator.getLoopState("sess-loop-surface-test")!.agent).toBe("role-from-session");
+  });
+
+  it("falls back to ctx.agent and then fallbackAgent when the resolver yields nothing", async () => {
+    const coordinator = new LoopCoordinator(makeAdapter());
+    const tools = createLoopTools(coordinator, makeSessionClient(), {
+      resolveAgent: () => undefined,
+      fallbackAgent: () => "fallback-role",
+    });
+    await (tools.loop_start as any).execute({ prompt: "work" }, { ...toolContext(), agent: "session-shaped" });
+    expect(coordinator.getLoopState("sess-loop-surface-test")!.agent).toBe("session-shaped");
+
+    const noCtxAgent = { ...toolContext(), sessionID: "sess-loop-fallback", agent: "" };
+    await (tools.loop_start as any).execute({ prompt: "work" }, noCtxAgent);
+    expect(coordinator.getLoopState("sess-loop-fallback")!.agent).toBe("fallback-role");
+  });
+
+  it("ignores an empty resolver result rather than registering an empty agent", async () => {
+    const coordinator = new LoopCoordinator(makeAdapter());
+    const tools = createLoopTools(coordinator, makeSessionClient(), { resolveAgent: () => "" });
+    await (tools.loop_start as any).execute({ prompt: "work" }, toolContext());
+    expect(coordinator.getLoopState("sess-loop-surface-test")!.agent).toBe("primary");
+  });
+});

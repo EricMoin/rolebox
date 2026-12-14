@@ -1033,7 +1033,7 @@ export async function apply(
       roleboxChanges.notify("loop");
     },
   });
-  const loopTools = createLoopTools(loopCoordinator, sessionAdapter);
+  const loopTools = createLoopTools(loopCoordinator, sessionAdapter, { resolveAgent: context => actingRole(context.sessionID ?? "") ?? undefined });
 
   // Tool registration (namespace/family filters, collision planning, the
   // reloadable role-snapshot generation) is owned by `entry/tool-registration.ts`.
