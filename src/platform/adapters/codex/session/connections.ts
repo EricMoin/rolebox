@@ -2,11 +2,10 @@
  * Bounded execution-connection pool for the Codex session adapter.
  *
  * A connection is keyed by the host's complete launch authority, closed after
- * an idle TTL when no worker turn is active, released immediately when its
- * authority is superseded, and bounded by maxConnections (only idle
- * connections may be evicted to make room). All connection closure flows go
- * through release(), which marks managed threads rpcClosed and closes the rpc
- * exactly once.
+ * an idle TTL when neither worker setup nor a turn is active, and released when
+ * its authority is superseded and it becomes idle. At maxConnections, only idle
+ * connections may be evicted. release() marks managed threads rpcClosed and
+ * closes the RPC exactly once.
  */
 
 import type { CodexLaunchAuthority, CodexRpc } from "../app-server/app-server.ts";
@@ -31,18 +30,22 @@ export class CodexConnectionPool {
     this.#options = options;
   }
 
-  find(rpc: CodexRpc): ExecutionConnection | undefined {
+  private find(rpc: CodexRpc): ExecutionConnection | undefined {
     for (const entry of this.#connections.values()) if (entry.rpc === rpc) return entry;
     return undefined;
   }
 
-  schedule(entry: ExecutionConnection): void {
+  private isBusy(entry: ExecutionConnection): boolean {
+    return entry.pendingOperations > 0 || this.#options.hasActiveTurn(entry.rpc);
+  }
+
+  private schedule(entry: ExecutionConnection): void {
     if (this.#options.isClosed() || entry.released) return;
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = undefined;
     }
-    if (this.#options.hasActiveTurn(entry.rpc)) return;
+    if (this.isBusy(entry)) return;
     if (!this.#options.isAuthorityCurrent(entry.key)) {
       this.release(entry);
       return;
@@ -50,11 +53,7 @@ export class CodexConnectionPool {
     const timer = setTimeout(() => {
       entry.idleTimer = undefined;
       if (this.#options.isClosed() || entry.released) return;
-      if (this.#options.hasActiveTurn(entry.rpc)) {
-        this.schedule(entry);
-        return;
-      }
-      this.release(entry);
+      if (!this.isBusy(entry)) this.release(entry);
     }, this.#options.connectionIdleMs);
     timer.unref();
     entry.idleTimer = timer;
@@ -73,7 +72,7 @@ export class CodexConnectionPool {
     }
   }
 
-  release(entry: ExecutionConnection): void {
+  private release(entry: ExecutionConnection): void {
     if (entry.released) return;
     entry.released = true;
     if (entry.idleTimer) {
@@ -95,35 +94,39 @@ export class CodexConnectionPool {
   }
 
   retireObsolete(): void {
-    for (const entry of [...this.#connections.values()]) {
-      if (this.#options.isAuthorityCurrent(entry.key)) {
-        this.schedule(entry);
-        continue;
-      }
-      if (this.#options.hasActiveTurn(entry.rpc)) continue;
-      this.release(entry);
+    for (const entry of [...this.#connections.values()]) this.schedule(entry);
+  }
+
+  async withConnection<T>(authority: CodexLaunchAuthority, operation: (rpc: CodexRpc) => Promise<T>): Promise<T> {
+    const entry = this.open(authority);
+    entry.pendingOperations++;
+    this.schedule(entry);
+    try {
+      return await operation(entry.rpc);
+    } finally {
+      entry.pendingOperations--;
+      this.schedule(entry);
     }
   }
 
-  open(authority: CodexLaunchAuthority): CodexRpc {
+  private open(authority: CodexLaunchAuthority): ExecutionConnection {
     let entry = this.#connections.get(authority.key);
     if (!entry) {
       this.retireObsolete();
       while (this.#connections.size >= this.#options.maxConnections) {
         const idle = [...this.#connections.values()].find(candidate =>
-          !candidate.released && !this.#options.hasActiveTurn(candidate.rpc));
+          !candidate.released && !this.isBusy(candidate));
         if (!idle) {
-          throw new Error(`Codex session runtime reached its ${this.#options.maxConnections}-connection limit while all connections have active worker turns`);
+          throw new Error(`Codex session runtime reached its ${this.#options.maxConnections}-connection limit while all connections are busy`);
         }
         this.release(idle);
       }
       const rpc = this.#options.createRpc(authority);
       this.#options.attachRpc(rpc);
-      entry = { key: authority.key, rpc };
+      entry = { key: authority.key, rpc, pendingOperations: 0 };
       this.#connections.set(authority.key, entry);
     }
-    this.schedule(entry);
-    return entry.rpc;
+    return entry;
   }
 
   closeAll(): void {

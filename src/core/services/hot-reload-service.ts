@@ -6,7 +6,7 @@ import { clearExtensionModuleCache } from "../../extensions/loader.ts";
 import { clearHookModuleCache } from "../../hooks/custom/loader.ts";
 import { clearHandlersCache } from "../../function/handlers-loader.ts";
 import { realpathSync, watch, type FSWatcher } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { discoverRoles } from "../../loader/role-loader.ts";
 import { resolveAllRoles, resolvePublicAgents, type ResolveContext } from "../../resolver/orchestrator.ts";
 import { collectOpenRoles } from "../../resolver/open-roles.ts";
@@ -21,6 +21,7 @@ import type { ResolvedFunction, ResolvedRole } from "../../types.ts";
 import { ROLE_YAML, ROLEBOX_SKILL_PREFIX, ReferenceScope } from "../../constants.ts";
 import { invalidateAssetIndex } from "../../asset/asset-search.ts";
 import { toPosixPath } from "../../utils/paths.ts";
+import { stateDirFor } from "../../utils/state-paths.ts";
 
 const log = createSubLogger(SERVICE_NAMES.hotReload);
 
@@ -242,8 +243,7 @@ export class HotReloadService implements PluginService {
       return { kind: "failed", reason: errorMsg };
     } finally {
       this.isReloading = false;
-      // Absorb late self-generated watcher events; genuine events recorded
-      // during the reload are scheduled after this window.
+      // Settle before scheduling the edits retained during this reload.
       this.reloadSuppressUntil = Date.now() + SETTLE_MS;
       if (!this.disposed && this.pendingChanges.length > 0) {
         this.scheduleReload();
@@ -547,21 +547,23 @@ export class HotReloadService implements PluginService {
 
   /** Record a file change and schedule a reload. */
   private onFileChange(watchedDir: string, filename: string): void {
-    if (this.isSelfSyncedSkillEvent(watchedDir, filename)) return;
+    if (this.isGeneratedChange(watchedDir, filename)) return;
     this.recordChange(watchedDir, filename);
     this.scheduleReload();
   }
 
-  /**
-   * True for watcher events caused by our own skill symlink materialization
-   * under globalSkillsDir. Ignoring those prevents a reload's generated files
-   * from scheduling another reload, while genuine source edits still count.
-   */
-  private isSelfSyncedSkillEvent(watchedDir: string, filename: string): boolean {
-    if (!this.ctx.globalSkillsDir || watchedDir !== this.ctx.globalSkillsDir) return false;
-    const rel = toPosixPath(filename);
-    const firstSegment = rel.split("/")[0] ?? "";
-    return firstSegment.startsWith(ROLEBOX_SKILL_PREFIX);
+  private isGeneratedChange(watchedDir: string, filename: string): boolean {
+    const changedPath = join(watchedDir, filename);
+    // Dispatch writes state during restart. A recursive watcher must not
+    // turn those writes into another service restart.
+    for (const workspace of [this.ctx.directory, this.ctx.rawDirectory]) {
+      const statePath = relative(stateDirFor(workspace), changedPath);
+      if (statePath !== ".." && !statePath.startsWith(`..${sep}`) && !isAbsolute(statePath)) return true;
+    }
+
+    // Recursive watchers rooted above globalSkillsDir also see these links.
+    const skillsDir = this.ctx.globalSkillsDir;
+    return skillsDir !== undefined && relative(skillsDir, changedPath).startsWith(ROLEBOX_SKILL_PREFIX);
   }
 
   private recordChange(watchedDir: string, filename: string): void {

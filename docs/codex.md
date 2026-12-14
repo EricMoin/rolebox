@@ -414,13 +414,13 @@ an old or unusual server that omits `environments` cannot create or fork a worke
 
 Execution app-server connections are bounded independently of retained thread
 history. A session adapter keeps at most 16 live execution connections by default
-(`maxConnections`) and closes a connection with no active turn after 60 seconds
-idle (`connectionIdleMs`). At the connection cap an idle connection is released
-first; if every connection has an active worker turn, a new create or fork is
-refused with a connection-limit error instead of evicting active work. Replacing
-or removing a caller's launch authority releases obsolete idle connections
-immediately, while an active turn on an old-authority connection is released when
-that turn ends. Releasing a connection closes its app-server process and executor.
+(`maxConnections`). A connection stays busy during worker creation, forks, tool
+inventory checks, and active worker turns. It closes after 60 seconds of idle time
+(`connectionIdleMs`). At the connection cap, a create or fork that needs a new
+connection evicts an idle one or returns a connection-limit error if all are busy.
+Replacing or removing a caller's launch authority releases its connections as
+soon as they are idle. Releasing a connection closes its app-server process and
+executor.
 History reads for a released thread (`thread/read`, turns, messages) fall back to
 the reader connection, but new prompts on that thread are refused because its
 owning connection was closed; start a new thread to continue.

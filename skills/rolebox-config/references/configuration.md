@@ -923,8 +923,9 @@ hosts reload roles and aliases automatically; restart when their reload behavior
 is unavailable or unclear. Native skill catalogs may also require a host reload.
 
 On hosts with PluginCore (OpenCode), the asset hot reload watcher remains active
-after a successful reload; it suppresses only the short settle window covering
-its own generated file writes. A reload re-runs role/skill/reference resolution
+after a successful reload. It ignores workspace `.rolebox/state/` files and
+generated `rolebox--` skill entries under the global skills directory. A reload
+re-runs role/skill/reference resolution
 and restarts dependent services. Fast skill-only reloads also re-resolve the
 role's own and skill-contributed references, updating `role.references` and the
 prompt. File changes arriving while a reload is running are retained and trigger

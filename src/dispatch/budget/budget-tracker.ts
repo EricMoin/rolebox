@@ -51,6 +51,18 @@ function isValidUsageAmount(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+function hasUsage(record: UsageRecord): boolean {
+  return record.inputTokens > 0 || record.outputTokens > 0 || record.cost > 0;
+}
+
+function restoreUsage(current: UsageRecord, deducted: UsageRecord): UsageRecord {
+  return {
+    inputTokens: Math.min(Number.MAX_VALUE, current.inputTokens + deducted.inputTokens),
+    outputTokens: Math.min(Number.MAX_VALUE, current.outputTokens + deducted.outputTokens),
+    cost: Math.min(Number.MAX_VALUE, current.cost + deducted.cost),
+  };
+}
+
 /** Parse one persisted [key, record] entry, or null when malformed. */
 function parseUsageRecord(value: unknown): UsageRecord | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
@@ -155,8 +167,7 @@ export class BudgetTracker {
     this._flushFailures = 0;
     this.directory = directory;
     this.dirHash = shortHash(directory);
-    this.requestUsage.clear();
-    this.sessionUsage.clear();
+    this.reset();
     this.restore();
   }
 
@@ -347,30 +358,32 @@ export class BudgetTracker {
    * token/cost from the parent request's cumulative usage. Used by task-retry
    * with reset_budget=true so the retry does not count the old session's usage.
    *
-   * Returns a rollback callback restoring the exact pre-reset session/request
-   * records so a failed retry cannot permanently reduce budget accounting.
-   * Only the given session is affected; concurrent siblings are untouched.
+   * Returns a rollback callback that adds back the amounts this reset removed.
+   * Other usage can be recorded while the retry is waiting for the host.
    */
   resetSessionUsage(sessionId: string, parentSessionId: string): () => void {
     const session = this.sessionUsage.get(sessionId);
     if (!session) return () => {};
 
-    const sessionSnapshot: UsageRecord = { ...session };
-    const parent = this.requestUsage.get(parentSessionId);
-    const parentSnapshot: UsageRecord | undefined = parent ? { ...parent } : undefined;
-
-    // Subtract from parent request's cumulative usage
-    if (parent) {
-      parent.inputTokens = Math.max(0, parent.inputTokens - session.inputTokens);
-      parent.outputTokens = Math.max(0, parent.outputTokens - session.outputTokens);
-      parent.cost = Math.max(0, parent.cost - session.cost);
-      if (parent.inputTokens === 0 && parent.outputTokens === 0 && parent.cost === 0) {
-        this.requestUsage.delete(parentSessionId);
-      }
+    const sessionUsage = this.sessionUsage;
+    const parent = this.getRequestUsage(parentSessionId);
+    const deducted: UsageRecord = {
+      inputTokens: Math.min(parent.inputTokens, session.inputTokens),
+      outputTokens: Math.min(parent.outputTokens, session.outputTokens),
+      cost: Math.min(parent.cost, session.cost),
+    };
+    const remaining: UsageRecord = {
+      inputTokens: parent.inputTokens - deducted.inputTokens,
+      outputTokens: parent.outputTokens - deducted.outputTokens,
+      cost: parent.cost - deducted.cost,
+    };
+    if (hasUsage(remaining)) {
+      this.requestUsage.set(parentSessionId, remaining);
+    } else {
+      this.requestUsage.delete(parentSessionId);
     }
 
-    // Remove the session's own entry
-    this.sessionUsage.delete(sessionId);
+    sessionUsage.delete(sessionId);
 
     this.log.debug(
       "resetSessionUsage session=" + sessionId.slice(0, 12) +
@@ -381,12 +394,15 @@ export class BudgetTracker {
 
     this._debouncedPersist();
 
+    let rolledBack = false;
     return () => {
-      this.setTrackedUsage(this.sessionUsage, sessionId, sessionSnapshot, MAX_TRACKED_SESSIONS, "session");
-      if (parentSnapshot) {
-        this.setTrackedUsage(this.requestUsage, parentSessionId, parentSnapshot, MAX_TRACKED_REQUESTS, "request");
-      } else {
-        this.requestUsage.delete(parentSessionId);
+      if (rolledBack || sessionUsage !== this.sessionUsage) return;
+      rolledBack = true;
+      const restoredSession = restoreUsage(this.getSessionUsage(sessionId), session);
+      this.setTrackedUsage(sessionUsage, sessionId, restoredSession, MAX_TRACKED_SESSIONS, "session");
+      if (hasUsage(deducted)) {
+        const restoredRequest = restoreUsage(this.getRequestUsage(parentSessionId), deducted);
+        this.setTrackedUsage(this.requestUsage, parentSessionId, restoredRequest, MAX_TRACKED_REQUESTS, "request");
       }
       this._debouncedPersist();
     };
@@ -396,8 +412,9 @@ export class BudgetTracker {
    * Reset all tracking data. Called on plugin teardown or full reset.
    */
   reset(): void {
-    this.requestUsage.clear();
-    this.sessionUsage.clear();
+    // A retry from the old ledger may still complete after a workspace switch.
+    this.requestUsage = new Map();
+    this.sessionUsage = new Map();
   }
 
   /** Insert/refresh a usage record and enforce a bounded LRU map size. */

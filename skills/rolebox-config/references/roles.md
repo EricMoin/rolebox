@@ -357,6 +357,8 @@ SQLite on every system-prompt transform; disabling summaries also skips that
 open. `memory_write`, `memory_recall`, `memory_list`,
 `memory_read` and `memory_update` operate within the caller's allowed
 workspace/role scope.
+If a writable memory database opens with a missing synchronization trigger,
+schema repair rebuilds the full-text index from the saved memories.
 Add `functions: [memory]` for optional consolidation instructions where function
 activation is supported. In DSH, request consolidation directly instead of
 assuming `|memory|` activates instructions. A memory setting never grants tools

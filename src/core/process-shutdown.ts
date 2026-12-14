@@ -4,6 +4,7 @@ export type ProcessShutdownSignal = "SIGINT" | "SIGTERM";
 /** Minimal process surface needed by the coordinator (testable). */
 export interface ProcessShutdownTarget {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
+  prependListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   off?(event: string, listener: (...args: unknown[]) => void): unknown;
   removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
   listenerCount?(event: string): number;
@@ -85,7 +86,7 @@ export class ProcessShutdownCoordinator {
 
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       const listener = () => this.handleSignal(signal);
-      this.addListener(signal, listener);
+      this.addListener(signal, listener, true);
     }
   }
 
@@ -147,12 +148,23 @@ export class ProcessShutdownCoordinator {
     }
   }
 
-  private addListener(event: string, listener: (...args: unknown[]) => void): void {
+  private addListener(event: string, listener: (...args: unknown[]) => void, prepend = false): void {
     try {
-      this.target.on(event, listener);
+      // Observe signal ownership before any existing host once-listener has run.
+      if (prepend && this.target.prependListener) this.target.prependListener(event, listener);
+      else this.target.on(event, listener);
       this.listeners.set(event, listener);
     } catch (err) {
       this.onError(`register ${event} listener failed`, err);
+    }
+  }
+
+  private isSoleListener(signal: ProcessShutdownSignal): boolean {
+    try {
+      return this.target.listenerCount?.(signal) === 1;
+    } catch (err) {
+      this.onError("listenerCount failed", err);
+      return false;
     }
   }
 
@@ -160,19 +172,11 @@ export class ProcessShutdownCoordinator {
     if (this.handlingSignal) return;
     this.handlingSignal = true;
     try {
+      const wasSoleListener = this.isSoleListener(signal);
       await this.shutdown();
 
       const listener = this.listeners.get(signal);
-      if (!listener) return;
-
-      let count: number | undefined;
-      try {
-        count = this.target.listenerCount?.(signal);
-      } catch (err) {
-        this.onError("listenerCount failed", err);
-      }
-      // Unknown census or another host listener: the host owns termination.
-      if (count === undefined || count > 1) return;
+      if (!listener || !wasSoleListener || !this.isSoleListener(signal)) return;
 
       const remove = this.target.off?.bind(this.target)
         ?? this.target.removeListener?.bind(this.target);

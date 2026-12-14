@@ -121,7 +121,9 @@ session search applies a per-call timeout, keeps matches from sessions that
 succeeded (appending the skipped count when some session reads fail), and counts
 the truncation marker toward each source's character budget. `task_retry` retries
 only `completed`, `error` and `timeout` tasks; a `cancelled` task is refused
-explicitly, and a failed retry rolls back `reset_budget` accounting.
+explicitly. A failed retry with `reset_budget` adds the retried session's previous
+usage back to the current budget totals, preserving usage recorded by sibling
+tasks in the meantime.
 `task_graph` expands exactly `depth` levels of child tasks (`depth: 1` includes
 direct children). `task_search` and `task_chronology` return explicit errors for
 invalid `from_date`/`to_date` values instead of ignoring the filter;

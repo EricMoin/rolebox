@@ -726,6 +726,48 @@ describe("Codex connection lifecycle hardening (P2-18)", () => {
     expect(messages.at(-1)?.parts).toMatchObject([{ type: "text", text: "Still readable." }]);
   });
 
+  it.each(["create", "fork"])("keeps the execution connection open during %s and worker tool verification", async operation => {
+    vi.useFakeTimers();
+    try {
+      const config = Promise.withResolvers<CodexRecord>();
+      const inventory = Promise.withResolvers<CodexRecord>();
+      const { adapter, reader, connections } = fixture(roles(), [], {
+        connectionIdleMs: 10,
+        maxConnections: 1,
+        configureConnection: rpc => rpc.responses.set("mcpServerStatus/list", () => inventory.promise),
+      });
+      reader.responses.set("config/read", () => config.promise);
+      adapter.rememberInvocation("parent", metadata());
+      const session = adapter.inSession("parent", () => operation === "create"
+        ? adapter.create({ directory: WORKSPACE, agent: "reviewer" })
+        : adapter.fork("parent"));
+
+      await vi.advanceTimersByTimeAsync(40);
+      expect(connections).toHaveLength(1);
+      const { rpc } = connections[0];
+      expect(rpc.closeCount).toBe(0);
+
+      // A different authority cannot evict the only connection while setup holds it.
+      adapter.rememberInvocation("other-parent", metadata("other-parent"));
+      await expect(adapter.inSession("other-parent", () => adapter.create({ directory: WORKSPACE })))
+        .rejects.toThrow("connection limit");
+
+      config.resolve({ config: {} });
+      await vi.advanceTimersByTimeAsync(40);
+      expect(rpc.calls.some(call => call.method === "mcpServerStatus/list")).toBe(true);
+      expect(rpc.closeCount).toBe(0);
+
+      inventory.resolve({ data: [] });
+      await expect(session).resolves.toMatchObject({ id: expect.any(String) });
+      await vi.advanceTimersByTimeAsync(9);
+      expect(rpc.closeCount).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rpc.closeCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not close an actively running connection at the idle TTL and bounds the connection count", async () => {
     vi.useFakeTimers();
     try {

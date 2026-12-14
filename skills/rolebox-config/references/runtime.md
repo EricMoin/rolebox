@@ -779,9 +779,11 @@ fired does not record an extra failure. The adapter does not automatically resta
 the transport or retry a worker.
 
 Each adapter bounds execution connections (at most 16 by default, `maxConnections`
-programmatic override) and closes connections with no running turn after 60 seconds
-idle (`connectionIdleMs` override). Replacing or removing a launch authority
-releases its idle connections immediately and active ones after their turn ends.
+programmatic override). Worker creation, forks, tool inventory checks, and running
+turns keep the connection busy. Idle connections close after 60 seconds
+(`connectionIdleMs` override). At the connection cap, a new execution connection
+requires an idle connection to evict. Replacing or removing a launch authority
+releases its connections as soon as they are idle.
 History for released managed threads falls back to the reader connection, while
 new prompts on a released connection are refused; managed-thread state can be
 evicted at the thread cap after preserving a lightweight summary. An MCP stdio

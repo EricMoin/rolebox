@@ -846,4 +846,30 @@ describe("HotReloadService fast reload references and deferred changes (P2-12/P2
       vi.useRealTimers();
     }
   });
+
+  it("ignores state writes emitted by the recursive watcher during dispatch restart", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const core = makeMockCore();
+    const ctx = makeReloadCtx(makeRole(), core);
+    const svc = new HotReloadService();
+    try {
+      await svc.init(ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      const workspaceWatcher = fakeFsWatch.created.find(entry => entry.path === dir);
+      expect(workspaceWatcher).toBeDefined();
+      core.restartService = vi.fn(async () => {
+        workspaceWatcher!.emit("rename", join(".rolebox", "state", "metrics-example.json"));
+        workspaceWatcher!.emit("change", join(".rolebox", "state", "progress", "task.json"));
+      });
+
+      expect(await svc.triggerReload()).toMatchObject({ kind: "reloaded", scope: "full" });
+
+      expect((svc as any).pendingChanges).toEqual([]);
+      expect((svc as any).debounceTimer).toBeUndefined();
+      expect(core.restartService).toHaveBeenCalledTimes(1);
+    } finally {
+      await svc.dispose();
+      vi.useRealTimers();
+    }
+  });
 });

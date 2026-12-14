@@ -13,10 +13,9 @@ function isEnoent(error: unknown): boolean {
 }
 
 /**
- * Remove a rolebox-managed entry without ever deleting an unmanaged directory
- * tree recursively. A directory is only removed when it is empty or contains
- * exactly the managed wrapper `SKILL.md`; anything else is refused and left
- * untouched.
+ * Remove one of the generated layouts: a directory link or a wrapper whose
+ * sole entry is a SKILL.md link. Ordinary files and folders can use the same
+ * name, so the rolebox prefix alone is insufficient.
  */
 function removeManagedEntry(entryPath: string, context: Record<string, unknown>): boolean {
   let stat;
@@ -28,28 +27,16 @@ function removeManagedEntry(entryPath: string, context: Record<string, unknown>)
     return false;
   }
   try {
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    if (stat.isSymbolicLink()) {
       unlinkSync(entryPath);
       return true;
     }
+    if (!stat.isDirectory()) return false;
     const names = readdirSync(entryPath);
-    const unexpected = names.filter(name => name !== SKILL_MD);
-    if (unexpected.length > 0) {
-      log.warn("Refusing to remove skill directory containing unmanaged files", {
-        ...context,
-        path: entryPath,
-        unexpected,
-      });
-      return false;
-    }
-    if (names.includes(SKILL_MD)) {
-      const inner = path.join(entryPath, SKILL_MD);
-      if (lstatSync(inner).isDirectory()) {
-        log.warn("Refusing to remove nested skill directory", { ...context, path: inner });
-        return false;
-      }
-      unlinkSync(inner);
-    }
+    if (names.length !== 1 || names[0] !== SKILL_MD) return false;
+    const inner = path.join(entryPath, SKILL_MD);
+    if (!lstatSync(inner).isSymbolicLink()) return false;
+    unlinkSync(inner);
     rmdirSync(entryPath);
     return true;
   } catch (error) {
@@ -64,7 +51,11 @@ function removeManagedEntry(entryPath: string, context: Record<string, unknown>)
  * a symlink to `targetPath` (nothing to create), "ready" when the path may be
  * created, and throws when the existing entry cannot safely be replaced.
  */
-function ensureSymlinkTarget(symlinkPath: string, targetPath: string): "ready" | "unchanged" {
+function ensureSymlinkTarget(
+  symlinkPath: string,
+  targetPath: string,
+  kind: "directory" | "file",
+): "ready" | "unchanged" {
   let stat;
   try {
     stat = lstatSync(symlinkPath);
@@ -72,8 +63,11 @@ function ensureSymlinkTarget(symlinkPath: string, targetPath: string): "ready" |
     if (isEnoent(error)) return "ready";
     throw error;
   }
-  if (stat.isSymbolicLink() && readlinkSync(symlinkPath) === targetPath) return "unchanged";
-  if (!removeManagedEntry(symlinkPath, { target: targetPath })) {
+  if (stat.isSymbolicLink()) {
+    const existingTarget = path.resolve(path.dirname(symlinkPath), readlinkSync(symlinkPath));
+    if (path.relative(existingTarget, targetPath) === "") return "unchanged";
+    unlinkSync(symlinkPath);
+  } else if (kind === "file" || !removeManagedEntry(symlinkPath, { target: targetPath })) {
     throw new Error(`Refusing to replace unsafe skill entry: ${symlinkPath}`);
   }
   return "ready";
@@ -103,7 +97,10 @@ function prepareWrapperDirectory(entryPath: string): boolean {
     }
     return true;
   }
-  if (!removeManagedEntry(entryPath, { path: entryPath })) return false;
+  if (!removeManagedEntry(entryPath, {})) {
+    log.warn("Refusing to replace unmanaged skill entry", { path: entryPath });
+    return false;
+  }
   mkdirSync(entryPath, { recursive: true });
   return true;
 }
@@ -112,13 +109,13 @@ function createSkillEntry(entryPath: string, filePath: string): void {
   const isDirectorySkill = path.basename(filePath).toLowerCase() === SKILL_MD.toLowerCase();
   try {
     if (isDirectorySkill) {
-      if (ensureSymlinkTarget(entryPath, path.dirname(filePath)) === "ready") {
+      if (ensureSymlinkTarget(entryPath, path.dirname(filePath), "directory") === "ready") {
         createDirSymlink(path.dirname(filePath), entryPath);
       }
     } else {
       if (!prepareWrapperDirectory(entryPath)) return;
       const innerPath = path.join(entryPath, SKILL_MD);
-      if (ensureSymlinkTarget(innerPath, filePath) === "ready") {
+      if (ensureSymlinkTarget(innerPath, filePath, "file") === "ready") {
         createFileSymlink(filePath, innerPath);
       }
     }
@@ -135,7 +132,7 @@ function eligibleSkillFile(skill: ResolvedSkill): string | undefined {
     return undefined;
   }
   if (!existsSync(skill.filePath)) return undefined;
-  return skill.filePath;
+  return path.resolve(skill.filePath);
 }
 
 /**
@@ -185,7 +182,7 @@ export function syncSkillSymlinks(resolvedRoles: ResolvedRole[], globalSkillsDir
   try {
     const existing = readdirSync(globalSkillsDir);
     for (const entry of existing) {
-      if (!entry.startsWith(ROLEBOX_SKILL_PREFIX)) continue;
+      if (!entry.startsWith(ROLEBOX_SKILL_PREFIX) || entries.has(entry)) continue;
       removeManagedEntry(path.join(globalSkillsDir, entry), { entry });
     }
   } catch (err) {

@@ -63,11 +63,11 @@ or global skills directory — including an external link with the same
 `rolebox-config` name — is warned about and skipped.
 
 Skill synchronization materializes generated role skills in the global skills
-directory under the `rolebox--` prefix. Cleanup removes only symlinks, empty
-directories, or wrapper directories containing just the managed `SKILL.md`;
-a same-named directory containing any other file is preserved with a warning,
-and single-file skills never write `SKILL.md` into a wrapper directory that
-already contains unmanaged files.
+directory under the `rolebox--` prefix. Cleanup removes stale prefixed links
+and wrapper directories whose only entry is a `SKILL.md` link. Ordinary files,
+empty directories, and hand-written `SKILL.md` files are preserved during
+cleanup. When a generated skill name collides with an existing file or
+hand-written skill, that content takes precedence.
 
 ## References
 

@@ -116,12 +116,11 @@ function initializeSchema(db: DatabaseDriver): void {
   // A pre-bigram database has no search_text column, indexes the raw
   // title/content/tags, and its triggers copy those columns. Detect any of the
   // three and rebuild the index in place without losing a row or a field.
-  if (needsMigration(db)) {
+  const ftsSql = ftsDefinition(db, "main");
+  const triggerSql = triggerDefinitions(db, "main");
+  if (needsMigration(db, ftsSql, triggerSql)) {
     migrate(db);
   } else {
-    const ftsExisted = db
-      .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'")
-      .get() !== undefined;
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
         search_text,
@@ -130,7 +129,9 @@ function initializeSchema(db: DatabaseDriver): void {
       )
     `);
     createTriggers(db);
-    if (!ftsExisted) {
+    // Writes made while any sync trigger was missing may have left the index
+    // out of date. Creating the trigger only brings future writes back in sync.
+    if (ftsSql === undefined || Object.keys(TRIGGER_MARKERS).some(name => !triggerSql.has(name))) {
       db.exec("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')");
     }
   }
@@ -150,13 +151,15 @@ function initializeSchema(db: DatabaseDriver): void {
 }
 
 /** True when the table, the FTS index or its triggers predate the bigram index. */
-function needsMigration(db: DatabaseDriver): boolean {
+function needsMigration(
+  db: DatabaseDriver,
+  ftsSql: string | undefined,
+  triggerSql: ReadonlyMap<string, string>,
+): boolean {
   if (!tableColumnNames(db, "main").includes("search_text")) return true;
 
-  const ftsSql = ftsDefinition(db, "main");
   if (ftsSql !== undefined && !ftsSql.includes(CURRENT_FTS_MARKER)) return true;
 
-  const triggerSql = triggerDefinitions(db, "main");
   for (const [name, marker] of Object.entries(TRIGGER_MARKERS)) {
     const sql = triggerSql.get(name);
     if (sql !== undefined && !sql.includes(marker)) return true;

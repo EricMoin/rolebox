@@ -179,9 +179,11 @@ describe("P2-22 task_export path confinement and atomic writes", () => {
 });
 
 describe("P2-20 task_retry budget rollback and status alignment", () => {
-  it("rolls back reset_budget when reopen fails and refuses cancelled tasks", async () => {
+  it("rolls back reset_budget without discarding sibling usage and refuses cancelled tasks", async () => {
     const dir = tempDir("p2a-retry-");
+    let nextSession = 0;
     const client = createMockClient({
+      sessionCreate: () => Promise.resolve(makeSessionInfo({ id: `ses_retry_${++nextSession}` })),
       sessionMessages: () => Promise.resolve([]),
     });
     const manager = makeManager(client, dir);
@@ -190,10 +192,17 @@ describe("P2-20 task_retry budget rollback and status alignment", () => {
       parentContext({ sessionID: "parent-session" }),
     );
     await manager.handleTaskCompleted(task.id);
+    const sibling = await manager.launch(
+      { subagent: "helper", prompt: "sibling work", run_in_background: true },
+      parentContext({ sessionID: task.parentSessionId }),
+    );
     const tracker = manager.getBudgetTracker();
-    tracker.recordUsage(task.sessionId, task.parentSessionId, { input: 10, output: 2 }, 0.2);
+    tracker.recordUsage(task.sessionId, task.parentSessionId, { input: 100, output: 20 }, 0.125);
 
-    (client.prompt as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("spawn failed"));
+    (client.prompt as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      tracker.recordUsage(sibling.sessionId, task.parentSessionId, { input: 40, output: 3 }, 0.25);
+      throw new Error("spawn failed");
+    });
     const tool = createTaskRetryTool(manager);
     const failed = String(await tool.execute(
       { task_id: task.id, reset_budget: true } as never,
@@ -201,8 +210,9 @@ describe("P2-20 task_retry budget rollback and status alignment", () => {
     ));
     expect(failed).toContain("Retry failed");
     expect(failed).toContain("spawn failed");
-    expect(tracker.getSessionUsage(task.sessionId).inputTokens).toBe(10);
-    expect(tracker.getRequestUsage(task.parentSessionId).inputTokens).toBe(10);
+    expect(tracker.getSessionUsage(task.sessionId)).toEqual({ inputTokens: 100, outputTokens: 20, cost: 0.125 });
+    expect(tracker.getSessionUsage(sibling.sessionId)).toEqual({ inputTokens: 40, outputTokens: 3, cost: 0.25 });
+    expect(tracker.getRequestUsage(task.parentSessionId)).toEqual({ inputTokens: 140, outputTokens: 23, cost: 0.375 });
 
     // Align retry states with reopen: cancelled is not advertised as retryable.
     const task2 = await manager.launch(

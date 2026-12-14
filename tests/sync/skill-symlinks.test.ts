@@ -129,27 +129,59 @@ describe("syncSkillSymlinks cleanup safety", () => {
     expect(existsSync(join(existing, "SKILL.md"))).toBe(false);
   });
 
-  it("replaces a managed wrapper directory with a directory symlink when safe", () => {
+  it.skipIf(process.platform === "win32")("replaces a managed wrapper with a directory symlink", () => {
     const root = tmpDir();
     const global = join(root, "global-skills");
     const skill = makeSkill(root, "replaceable");
     const existing = join(global, "rolebox--replaceable");
-    mkdirSync(existing, { recursive: true });
-    writeFileSync(join(existing, "SKILL.md"), "stale wrapper", "utf-8");
+    const singleFile = join(root, "replaceable.md");
+    writeFileSync(singleFile, "# Single", "utf-8");
+    syncSkillSymlinks([makeRole(root, [{ ...skill, filePath: singleFile }])], global);
+    expect(lstatSync(join(existing, "SKILL.md")).isSymbolicLink()).toBe(true);
 
     syncSkillSymlinks([makeRole(root, [skill])], global);
 
     expect(lstatSync(existing).isSymbolicLink()).toBe(true);
   });
 
-  it("cleans stale rolebox-prefixed files", () => {
+  it("preserves prefixed regular files and hand-written skills during cleanup and sync", () => {
     const root = tmpDir();
     const global = join(root, "global-skills");
+    const notes = join(global, "rolebox--notes.md");
+    const conflictingFile = join(global, "rolebox--single");
+    const handWritten = join(global, "rolebox--guarded", "SKILL.md");
+    const empty = join(global, "rolebox--empty");
     mkdirSync(global, { recursive: true });
-    writeFileSync(join(global, "rolebox--stale"), "stale", "utf-8");
+    mkdirSync(join(global, "rolebox--guarded"));
+    mkdirSync(empty);
+    writeFileSync(notes, "personal notes", "utf-8");
+    writeFileSync(conflictingFile, "keep this file", "utf-8");
+    writeFileSync(handWritten, "hand-written skill", "utf-8");
 
-    syncSkillSymlinks([makeRole(root, [makeSkill(root, "fresh")])], global);
+    syncSkillSymlinks([], global);
+    expect(readFileSync(notes, "utf-8")).toBe("personal notes");
 
-    expect(existsSync(join(global, "rolebox--stale"))).toBe(false);
+    const singleFile = join(root, "single.md");
+    writeFileSync(singleFile, "# Single", "utf-8");
+    const single = { ...makeSkill(root, "single"), filePath: singleFile };
+    syncSkillSymlinks([makeRole(root, [makeSkill(root, "guarded"), single])], global);
+
+    expect(readFileSync(conflictingFile, "utf-8")).toBe("keep this file");
+    expect(readFileSync(handWritten, "utf-8")).toBe("hand-written skill");
+    expect(readdirSync(empty)).toEqual([]);
+  });
+
+  it("removes a stale generated directory link while preserving its source", () => {
+    const root = tmpDir();
+    const global = join(root, "global-skills");
+    const skill = makeSkill(root, "stale");
+    const link = join(global, "rolebox--stale");
+    syncSkillSymlinks([makeRole(root, [skill])], global);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+
+    syncSkillSymlinks([], global);
+
+    expect(readdirSync(global)).toEqual([]);
+    expect(readFileSync(skill.filePath, "utf-8")).toBe("# Skill");
   });
 });

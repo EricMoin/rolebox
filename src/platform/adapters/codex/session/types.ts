@@ -33,6 +33,7 @@ export interface ManagedThread {
 export interface ExecutionConnection {
   readonly key: string;
   readonly rpc: CodexRpc;
+  pendingOperations: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   released?: boolean;
 }

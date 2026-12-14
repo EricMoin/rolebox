@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import {
   ProcessShutdownCoordinator,
   type ProcessShutdownTarget,
@@ -135,6 +136,25 @@ describe("ProcessShutdownCoordinator", () => {
 
     expect(kill).not.toHaveBeenCalled();
     expect(listeners.get("SIGTERM")).toHaveLength(2);
+  });
+
+  it.each(["before", "after"])("does not re-raise a signal handled by a host once-listener registered %s rolebox", async order => {
+    const kill = vi.fn();
+    const target = Object.assign(new EventEmitter(), { pid: 4242, kill });
+    const handleHostSignal = vi.fn();
+    if (order === "before") target.once("SIGTERM", handleHostSignal);
+
+    const coordinator = new ProcessShutdownCoordinator({ flush: () => {}, target });
+    const dispose = vi.fn(async () => {});
+    coordinator.register(dispose);
+    if (order === "after") target.once("SIGTERM", handleHostSignal);
+
+    target.emit("SIGTERM");
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(handleHostSignal).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(kill).not.toHaveBeenCalled();
   });
 
   it("disposes a core registered after shutdown and contains errors", async () => {

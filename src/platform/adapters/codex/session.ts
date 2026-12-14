@@ -260,31 +260,32 @@ export class CodexSessionAdapter implements ISessionClient {
     const thread = await this.readThread(id);
     if (!this.matchesDirectory(thread, options?.directory)) return null;
     const origin = this.caller.getStore() ?? id;
-    const rpc = this.executionRpc(origin);
-    let lastTurnId: string | undefined;
-    if (options?.messageID) {
-      const turns = await this.turns(id, thread);
-      const turn = turns.find(candidate => candidate.id === options.messageID || records(candidate.items).some(item => item.id === options.messageID));
-      if (!turn) throw new Error("The Codex message or turn ID was not found");
-      if (turn.status === "inProgress") throw new Error("Codex cannot fork an in-progress turn");
-      if (turn.id !== options.messageID && records(turn.items).at(-1)?.id !== options.messageID) {
-        throw new Error("Codex forks at completed turn boundaries. Use the turn ID or its final message ID.");
+    return this.withExecutionConnection(origin, async rpc => {
+      let lastTurnId: string | undefined;
+      if (options?.messageID) {
+        const turns = await this.turns(id, thread);
+        const turn = turns.find(candidate => candidate.id === options.messageID || records(candidate.items).some(item => item.id === options.messageID));
+        if (!turn) throw new Error("The Codex message or turn ID was not found");
+        if (turn.status === "inProgress") throw new Error("Codex cannot fork an in-progress turn");
+        if (turn.id !== options.messageID && records(turn.items).at(-1)?.id !== options.messageID) {
+          throw new Error("Codex forks at completed turn boundaries. Use the turn ID or its final message ID.");
+        }
+        lastTurnId = text(turn.id);
       }
-      lastTurnId = text(turn.id);
-    }
-    const result = await rpc.request("thread/fork", {
-      threadId: id, cwd: text(thread.cwd),
-      // `excludeTurns: true` asks the server to omit turns from the fork, which
-      // cannot be combined with a `lastTurnId` fork point. Without a fork point
-      // keep the turn-less fork shape; with one, copy turns up to that point.
-      excludeTurns: lastTurnId === undefined,
-      config: await this.workerConfig(),
-      ...(lastTurnId === undefined ? {} : { lastTurnId }),
+      const result = await rpc.request("thread/fork", {
+        threadId: id, cwd: text(thread.cwd),
+        // `excludeTurns: true` asks the server to omit turns from the fork, which
+        // cannot be combined with a `lastTurnId` fork point. Without a fork point
+        // keep the turn-less fork shape; with one, copy turns up to that point.
+        excludeTurns: lastTurnId === undefined,
+        config: await this.workerConfig(),
+        ...(lastTurnId === undefined ? {} : { lastTurnId }),
+      });
+      const forked = this.requireThread(result);
+      await this.verifyWorkerTools(rpc, text(forked.id));
+      this.rememberManaged(forked, rpc, this.agentOf(id), id);
+      return this.projectThread(forked);
     });
-    const forked = this.requireThread(result);
-    await this.verifyWorkerTools(rpc, text(forked.id));
-    this.rememberManaged(forked, rpc, this.agentOf(id), id);
-    return this.projectThread(forked);
   }
 
   async status(id: string, directory?: string): Promise<SessionStatus | null> {
@@ -357,21 +358,22 @@ export class CodexSessionAdapter implements ISessionClient {
 
   async create(options: Parameters<ISessionClient["create"]>[0]): Promise<SessionInfo | null> {
     const origin = options.parentID ?? this.caller.getStore();
-    const rpc = this.executionRpc(origin);
-    const parent = origin ? await this.readThread(origin) : undefined;
-    const descriptor = this.descriptor(options.agent, text(parent?.modelProvider) || undefined);
-    const result = await rpc.request("thread/start", {
-      cwd: options.directory,
-      config: await this.workerConfig(descriptor, text(parent?.reasoningEffort) || undefined),
-      ...(descriptor ? { developerInstructions: descriptor.developerInstructions } : {}),
-      ...(descriptor?.model ?? parent?.model ? { model: descriptor?.model ?? parent?.model } : {}),
-      ...(parent?.modelProvider ? { modelProvider: parent.modelProvider } : {}),
-      dynamicTools: this.workerDescriptors(descriptor?.roleId),
+    return this.withExecutionConnection(origin, async rpc => {
+      const parent = origin ? await this.readThread(origin) : undefined;
+      const descriptor = this.descriptor(options.agent, text(parent?.modelProvider) || undefined);
+      const result = await rpc.request("thread/start", {
+        cwd: options.directory,
+        config: await this.workerConfig(descriptor, text(parent?.reasoningEffort) || undefined),
+        ...(descriptor ? { developerInstructions: descriptor.developerInstructions } : {}),
+        ...(descriptor?.model ?? parent?.model ? { model: descriptor?.model ?? parent?.model } : {}),
+        ...(parent?.modelProvider ? { modelProvider: parent.modelProvider } : {}),
+        dynamicTools: this.workerDescriptors(descriptor?.roleId),
+      });
+      const thread = this.requireThread(result);
+      await this.verifyWorkerTools(rpc, text(thread.id));
+      this.rememberManaged(thread, rpc, options.agent ?? "", options.parentID);
+      return this.projectThread(thread);
     });
-    const thread = this.requireThread(result);
-    await this.verifyWorkerTools(rpc, text(thread.id));
-    this.rememberManaged(thread, rpc, options.agent ?? "", options.parentID);
-    return this.projectThread(thread);
   }
 
   async abort(id: string): Promise<boolean> {
@@ -444,10 +446,10 @@ export class CodexSessionAdapter implements ISessionClient {
     return this.reader;
   }
 
-  private executionRpc(origin?: string): CodexRpc {
+  private withExecutionConnection<T>(origin: string | undefined, operation: (rpc: CodexRpc) => Promise<T>): Promise<T> {
     if (this.closed) throw new Error("Codex session runtime closed");
     const authority = this.assertLaunchable(origin);
-    return this.connectionPool.open(authority);
+    return this.connectionPool.withConnection(authority, operation);
   }
 
   private async readThread(id: string): Promise<CodexRecord> {

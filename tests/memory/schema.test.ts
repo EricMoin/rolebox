@@ -65,4 +65,28 @@ describe("memory schema initialization", () => {
       main.close();
     }
   });
+
+  it("rebuilds the FTS index when a missing synchronization trigger is repaired", () => {
+    const db = createDatabaseSync(":memory:");
+    try {
+      ensureMemorySchema(db);
+      db.exec("DROP TRIGGER memories_ai");
+      db.exec(`
+        INSERT INTO memories (id, scope, title, content, created_at, updated_at, search_text)
+        VALUES ('missed', 'workspace', 'Missed write', 'example', '2026-01-01', '2026-01-01', 'example')
+      `);
+      const matches = () => db.query(`
+        SELECT memories.id FROM memories_fts JOIN memories ON memories.rowid = memories_fts.rowid
+        WHERE memories_fts MATCH 'example'
+      `).all();
+      expect(matches()).toEqual([]);
+
+      ensureMemorySchema(db);
+
+      expect(hasCurrentMemorySchema(db)).toBe(true);
+      expect(matches()).toEqual([{ id: "missed" }]);
+    } finally {
+      db.close();
+    }
+  });
 });
