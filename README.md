@@ -31,12 +31,10 @@
   <em>The role switcher in the composer tool row, left of the model selector: the chip names the active role and carries an <code>Active</code> marker; its list opens upward, and <code>Filter roles</code> searches the 20 loaded roles. Here <code>TypeScript Engineer</code> is active and checked.</em>
 </p>
 
-<p align="center">
-  <img alt="A 43 second guided tour of rolebox: the problem it solves, a diagram turning one agent into a configured team of YAML roles, a feature overview, a live dsh workflow from role switching through a declared graph and worker outcome to independent verification and monitoring, a second feature map covering skills, LSP, browser/desktop tools, teams, memory and logs, and quick-start commands" src="assets/gifs/rolebox-tour.gif" width="880">
-</p>
+https://github.com/user-attachments/assets/70ad7ea8-df8a-4465-ac8f-cf004e820c36
 
 <p align="center">
-  <em>The tour starts with the problem rolebox solves and what it is: YAML specialist roles with their own prompts, models, skills and permissions, declared graphs, persistent memory and one plugin across five harnesses. It then maps the main advantages before showing them in a real dsh workflow — switching roles in place, inspecting the 20-role catalog, declaring a two-node graph with one bounded repair loop, watching worker <code>change</code> settle <code>done</code>, seeing independent verification take <code>bun test</code> from 4 to 6 passing tests, following the Rolebox view (<code>change</code> 25s, <code>review</code> 57s, repair 0/1), and reading the same state from <code>rolebox monitor</code> in a terminal. It closes with a broader feature map and the quick-start commands. Captions, diagrams, highlights and cursor cues are overlays added to the live captures; playback is 8 fps.</em>
+  <em><strong>▶ The 43-second tour.</strong> It starts with the problem rolebox solves and what it is: YAML specialist roles with their own prompts, models, skills and permissions, declared graphs, persistent memory and one plugin across five harnesses. It then maps the main advantages before showing them in a real dsh workflow — switching roles in place, inspecting the 20-role catalog, declaring a two-node graph with one bounded repair loop, watching worker <code>change</code> settle <code>done</code>, seeing independent verification take <code>bun test</code> from 4 to 6 passing tests, following the Rolebox view (<code>change</code> 25s, <code>review</code> 57s, repair 0/1), and reading the same state from <code>rolebox monitor</code> in a terminal. It closes with a broader feature map and the quick-start commands. Captions, diagrams, highlights and cursor cues are overlays added to the live captures. The same file is in the repo: <a href="https://github.com/EricMoin/rolebox/blob/main/assets/videos/rolebox-tour.mp4"><code>assets/videos/rolebox-tour.mp4</code></a> (43 s, 1600×900, H.264, no audio).</em>
 </p>
 
 <p align="center">
@@ -75,7 +73,7 @@ On DSH, roles can collaborate through [persistent peer teams](docs/team-work.md)
 
 ## See it work
 
-Every screenshot and the demo clip in this README was captured from a live dsh session on a demo workspace; the clip adds captions, highlights and cursor cues to those captures. Each caption states only what that capture shows.
+Every screenshot and the demo video in this README was captured from a live dsh session on a demo workspace; the video adds captions, diagrams, highlights and cursor cues to those captures. Each caption states only what that capture shows.
 
 ### 1 · Every loaded role, on one page
 
