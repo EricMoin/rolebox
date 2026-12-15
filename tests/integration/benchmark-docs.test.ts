@@ -350,6 +350,22 @@ describe("benchmark judge-role documentation", () => {
     expect(cleanup).toContain("never rewritten to `infra_error` or `unscored`");
   });
 
+  it("scopes the unconfigured interaction keys around the preset ask-tool diagnostic", async () => {
+    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const paragraph = paragraphsOf(cli).find(entry =>
+      entry.includes("a suite without an `interaction` block"));
+    expect(paragraph).toBeDefined();
+    // The same paragraph names the non-fatal diagnostic, so the unconfigured key
+    // guarantee may only keep "previous keys exactly" apart from that exception.
+    expect(paragraph).toContain("presetMountsAskToolWithoutResponder");
+    expect(paragraph).toContain("presetsMountingAskToolWithoutResponder");
+    const clause = clauseContaining(paragraph!, "a suite without an `interaction` block");
+    expect(clause).toContain("omits those interaction keys");
+    expect(clause).toContain("keeps the previous keys exactly");
+    expect(clause).toContain("apart from the non-fatal preset ask-tool diagnostic");
+    expect(clause).not.toMatch(/keeps the previous keys exactly\./);
+  });
+
   it("resolves every local documentation link and heading anchor", async () => {
     for (const document of documents) {
       const source = resolve(repository, document);

@@ -311,6 +311,128 @@ declare it explicitly if you need it. A preset row that duplicates a module the
 host already mounts globally can conflict; prefer rows the host does not
 provide.
 
+### Interaction responder
+
+A suite can answer the target agent's `ask_user_question` calls. Without an
+`interaction` block the tool is **not mounted**; the suite digest, run record,
+plan, snapshots and HTML report are unchanged from a pre-interaction run, and an
+episode that needs an answer simply fails its assertions: the benchmark never
+fabricates one. Summary JSON (`bench run` and `bench report --format json`)
+always carries an `interactionUsage` block, which is empty for an unconfigured
+suite.
+
+```yaml
+interaction:
+  responder: script              # script | simulator
+  script:                        # suite default; a case may replace it entirely
+    onUnmatched: error           # error | abort | timeout (default error)
+    rules:
+      - id: confirm-write
+        match:                   # every declared criterion is ANDed
+          questionId: confirm
+          questionContains: overwrite
+          # questionRegex: "^Confirm"    # compiled at load
+          # headerContains: Confirm
+          # optionsContainAll: [yes, no]
+          # optionsContainAny: [yes]
+          # batchSize: 1
+          # any: true                    # the only catch-all; must be alone
+        answer:
+          selected: [yes]        # exact labels the question offered
+          # custom: free text     # instead of labels, or alongside them
+      - id: network-trouble
+        match: { questionContains: network }
+        abort: true              # reject the batch; the episode is still graded
+  simulator:                     # responder: simulator only
+    provider: example-provider
+    model: model-name
+    # plugins/env omitted -> inherit host.plugins / host.env
+    timeoutMs: 60000             # default; must not exceed run.timeoutMs / 2
+    role: ./roles/sim-user       # suite-relative directory or a judge-declared role id
+    preset: sim-preset           # must be declared under presets
+```
+
+A case may replace the suite default script without merging it:
+
+```json
+{"id":"case-1","prompt":"Apply the change.","interaction":{"script":{"onUnmatched":"error","rules":[{"id":"confirm","match":{"questionId":"confirm"},"answer":{"selected":["yes"]}}]}},"assertions":[{"kind":"contains","value":"done"}]}
+```
+
+**Script precedence and batch semantics.** Rules are evaluated in authored
+order and the first match per question wins; a later rule never overrides an
+earlier one, and every declared `match` criterion is ANDed. `any: true` is the
+only catch-all and must be the only criterion; `batchSize` matches the whole
+batch. A batch is all-or-nothing: one question without a match (or with an
+answer the question cannot accept) settles it, the tool call receives one error,
+and no partial answer is ever returned. The first non-answer decision in
+question order wins. Answers are returned one item per question id in request
+order; `selected` uses exact offered labels (never option indices), and a
+skipped question is not expressible — every question needs an explicit
+decision. `onUnmatched: error` records an `unmatched` ask and makes the trial
+`invalid` (unscored); `onUnmatched: abort|timeout` records an intentional
+scenario outcome, rejects the batch as a tool error and grades the episode
+normally. Script loads reject duplicate rule ids, an empty `match`, a bad
+`questionRegex`, an unoffered or oversized `selected` label at answer time, and
+more than one of `answer` / `abort` / `timeout`.
+
+**Simulator.** `responder: simulator` runs one isolated child process per ask:
+it boots the same minimal host with the simulator's own provider plugins, an
+optional rolebox role (`role`) and/or DSH agent preset (`preset`), verifies the
+route, the active role and the live preset composition, sends one bounded
+instruction containing the question batch and the scenario prompts (never the
+case assertions or workspace), and requires exactly one strict JSON answer
+block. `role` must be a suite-relative role directory or an id already declared
+by `judge.role`/`judge.roles`; the target role and its teammates can never act
+as the simulated user, so pointing `role` at either is a load error. The
+simulator cannot ask questions itself, and a simulator preset must
+not require the ask tool (that host does not mount it). A roleless simulator is
+allowed but is weak evidence of an independent user, so configure a role and a
+preset for real evidence. Its `timeoutMs` must not exceed half of
+`run.timeoutMs`, and the runtime clamps each ask to half of the remaining trial
+budget (at least 1,000 ms after the 10 s startup allowance); with less than that
+left the ask is recorded as `infra_error` without spawning anything, so a
+simulator can never starve the episode into a `task_timeout` that would be
+scored as a task failure.
+
+**Failure classification.** Script `abort`/`timeout` are intentional scenario
+outcomes and stay graded. An unmatched or invalid script, a simulator
+spawn/route/preset/role/timeout/invalid-answer fault, an unconfirmed simulator
+teardown or an invalid interaction request make the trial `invalid` or
+`infra_error`, which are unscored — never `task_failure` or a zero score. An ask
+cancelled by the trial deadline or an external cancel is recorded as cancelled
+and keeps the existing cancellation behavior. Every attempted ask is recorded
+with its sequence, responder kind, bounded question batch, matched rule ids,
+answers, outcome, duration, diagnostic and simulator identity/usage/activation;
+an unconfirmed teardown sets `result.terminationConfirmed: false`, aborts the run
+and retains the trial directory.
+
+**Isolation and limits.** One responder per trial, one child per ask, and a
+private temporary root for each ask (the child never sees the trial workspace,
+role snapshot or checks). A simulator child is deliberately not detached: it
+stays in the trial worker's process group so a runner group kill reaps it, while
+cancellation signals the direct child only and escalates SIGTERM → SIGKILL.
+Selection adds a simulator dimension: `interaction.simulator.preset` must be
+declared and joins the selected preset set, the role is snapshotted at load and
+re-verified before the run, and both are carried by digest. The interaction
+condition (responder, script digest, simulator provider/model/timeout) is part
+of comparison compatibility; a later simulator-role or preset revision is
+identified by its digest and only adds a warning, like judge roles.
+
+A selected preset that mounts `@deepseek-ai/dsh-tool-ask-user` while the suite
+configures no `interaction` block still loads: the row's `userQuestions`
+injection is unsatisfied, so the tool row stays inactive, and on a host that
+mounts the service without an answerer an ask fails with `NO_PROVIDER`. That is
+intentional and not an error — a suite without a responder keeps its suite
+digest, run record, plan, snapshots, HTML report and ask-tool behavior unchanged
+(summary JSON still gains an empty `interactionUsage` block). `validate` and
+`doctor` surface it as a non-fatal diagnostic only when it applies:
+`presetMountsAskToolWithoutResponder:
+true` plus the sorted `presetsMountingAskToolWithoutResponder` ids. The fields
+are absent otherwise and never change exit codes.
+
+Human-live interaction, approvals and plan review are out of scope; only the
+blocking `ask_user_question` mode is mounted, not timed questions.
+
 
 ### Defaults and limits
 
@@ -335,7 +457,15 @@ Unknown fields are rejected at every level.
 | `presets.local` | `[]` | 0–16 suite-local declaration files (≤ 256 KiB each) |
 | `presets.installed` | `[]` | 0–16 declaration sources, ≤ 8 patches each |
 | `presets.expectPromptContains` | `{}` | ≤ 16 declared preset ids; value 1–200 characters |
-| Selected agent presets (target + judge set) | 0 | 0–16 after resolution |
+| Selected agent presets (target + judge + simulator set) | 0 | 0–16 after resolution |
+| `interaction.responder` | none (ask tool unmounted) | `script` or `simulator` |
+| `interaction.script.rules` | required for the script responder | 1–64 rules |
+| `interaction.script.onUnmatched` | `error` | `error`, `abort` or `timeout` |
+| `interaction.simulator.plugins` | inherited from `host.plugins` | 0–32 |
+| `interaction.simulator.env` | inherited from `host.env` | 0–64 unique names |
+| `interaction.simulator.timeoutMs` | `60000` | 1,000–600,000 ms and ≤ `run.timeoutMs / 2` |
+| `interaction.simulator.role` | none (roleless simulator) | suite-relative directory or judge-declared role id; never the target or a teammate |
+| `interaction.simulator.preset` | none | declared agent preset id |
 | `graders` | none | file ≤ 8 MiB, ≤ 256 tests |
 | `dataset` | `cases.jsonl` | file ≤ 16 MiB, 1–1,000 cases |
 | Case line | — | ≤ 4 MiB |
@@ -497,9 +627,9 @@ fails validation instead of never passing at runtime.
 Selectors are dot-separated segments with optional `[n]` array indices, at most
 200 characters and 12 segments. The first segment must be one of the allowlisted
 roots: `turns`, `tools`, `team`, `graphs`, `loops`, `memory`, `functions`,
-`hooks`, `subagents`, `skills`, `references`. Only own properties are read;
-`__proto__`, `constructor` and `prototype` are rejected, as is an index beyond an
-array.
+`hooks`, `subagents`, `skills`, `references`, `interactions`. Only own properties
+are read; `__proto__`, `constructor` and `prototype` are rejected, as is an index
+beyond an array.
 
 ```jsonl
 {"id":"tool-use","prompt":"Read note.txt.","workspace":{"fixture":"./fixtures/hook"},"assertions":[
@@ -511,7 +641,11 @@ array.
 Evidence stores the selector and the resolved JSON value, capped at 4 KiB with a
 truncation flag. Observations contain only ids, names, enums, counts and
 booleans — never model text, prompts, goals, memory contents, function artifacts
-or tool argument values. `subagents.sessions` counts the unique non-primary
+or tool argument values. `interactions` appears only when the suite configures a
+responder and carries ask counts by outcome plus, for a simulator, the role and
+preset ids, their verified flags and the summed simulator token usage; on an
+unconfigured run an `interactions.*` selector resolves `found: false` and its
+assertion fails. `subagents.sessions` counts the unique non-primary
 sessions observed during the trial, including durable team peers and graph
 worker sessions; `subagents.graphNodes` and `subagents.teamMembers` count the
 graph nodes and team members in the same snapshot. Graphs are ordered by graph
@@ -747,6 +881,20 @@ and `path` only on file assertions. A run is `completed` only when every planned
 trial has a scored verdict and confirmed termination; an unscored trial makes it
 `incomplete`.
 
+A run configured with interaction stores `interaction` (responder, the script
+digest over the default script and every case override, and the simulator
+route/timeout with role and preset digests) and each trial may carry
+`result.interactions` with bounded ask evidence: outcome counts, matched rule
+ids, question ids, answers, durations and simulator identity, usage and
+activation. A completed trial that ran a responder must serialize that evidence;
+a trial that ran the script responder but has no effective script, or a recorded
+`fatal` whose status differs from the final trial status, is unscored evidence
+rather than a trusted result. Observations expose the same counts under the
+optional `interactions` root (ids and booleans only), and the HTML report adds an
+interaction evidence section per trial plus simulator usage rows. Simulator usage
+is aggregated separately from target and judge usage, so it never changes the
+target score or its deltas.
+
 The overall `successRate` is the mean of per-case pass rates and stays `null`
 until the plan is complete. `judgeUsage` aggregates judge input/output/cost
 separately from execution usage. Reports show planned/recorded/scored/unscored/
@@ -772,6 +920,8 @@ RUN_ID/
     roles/
       <roleId>/
     judge-roles/
+      <roleId>/
+    simulator-roles/
       <roleId>/
     presets/
       <presetId>.json
@@ -837,6 +987,14 @@ run.
   the kernel binds no persistence store and writes no `.rolebox/function-state*`
   file.
 - **`|loop|` prefix dispatch** is unsupported; start loops with `loop_start`.
+- **Interaction** requires `@deepseek-ai/dsh-user-questions` and
+  `@deepseek-ai/dsh-tool-ask-user` at the configured runtime version; both are
+  resolved only when a suite configures `interaction`, so a suite without it
+  keeps working on a runtime that does not ship them. `bench doctor` reports
+  their resolvability and exits `2` when they are missing. The host rejects a
+  subagent caller before any answerer runs, so a subagent cannot ask; the
+  benchmark mounts the legacy blocking tool only, and timed questions, approvals
+  and human-live answers are not supported.
 - **Agent presets** are mounted from an explicit declaration source. The minimal
   host mounts the real Loader and anchors preset row resolution to the configured
   runtime, so a trial's working directory cannot inject modules. Rows must name
@@ -855,17 +1013,28 @@ status and `fail` grade, the run stays `completed`, and it exits `1` when real
 task failures are present. Invalid arguments or configuration fail before a run
 exists.
 
-`validate` checks the suite, roles, judge, judge roles, presets, grader file and
-coverage without importing provider plugins or calling a model; its JSON reports
-`judgeRole`, `judgeRoles` and a `presets` block (`target`, `judgeDefault`,
-`judgeSelected`, `declared`, `selected` with digests/modules/prompt flags).
+`validate` checks the suite, roles, judge, judge roles, presets, interaction,
+grader file and coverage without importing provider plugins or calling a model;
+its JSON reports `judgeRole`, `judgeRoles`, a `presets` block (`target`,
+`judgeDefault`, `judgeSelected`, `declared`, `selected` with
+digests/modules/prompt flags) and, only when configured, an `interaction` block
+(`responder`, `scriptDigest`, `casesWithScript`, `rules`, `onUnmatched`, and the
+simulator route, timeout, role/preset digests and plugin/env inheritance).
+Both commands also report, only when a selected preset mounts the ask tool
+without an `interaction` block, `presetMountsAskToolWithoutResponder: true` and
+the sorted `presetsMountingAskToolWithoutResponder` ids. That diagnostic is
+non-fatal and does not affect either exit code: such a suite still loads and the
+tool row stays inactive.
 `doctor` adds static dsh module resolution plus `presetRuntime`, per-preset row
 module resolution (`resolved` and `installation: "runtime" | "other"`),
 `judgeConfigured`, `judgeInheritsHostPlugins`, `judgeRole`, `judgeRoles`,
-primary/teammate routes and grader-test count; it exits `2` when a required
-preset row module cannot be resolved and always reports
+primary/teammate routes, grader-test count and, when interaction is configured,
+`interactionConfigured` with the `interactionRuntime`
+(`available`/`version`/`diagnostic`); it exits `2` when a required preset row
+module or the interaction packages cannot be resolved and always reports
 `liveExecutionVerified: false`. Only a real run proves authentication and route
-availability.
+availability. `test-graders` grades canned samples only: it never mounts the ask
+tool, calls no model and exercises no responder.
 
 This version does not provide paired experiments, confidence intervals, CI
 regression gates, container isolation, replay, benchmark pack import/export,

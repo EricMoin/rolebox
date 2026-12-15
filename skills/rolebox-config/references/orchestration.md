@@ -838,6 +838,87 @@ prompt rendering and tool discovery, and the minimal benchmark host does not
 derive `rolebox-workbench` — declare it explicitly. Judge capability rows can
 still be configured with `judge.plugins`.
 
+### Interaction responder
+
+A suite can answer the target agent's `ask_user_question` calls with a
+case-authored script or an independent simulated user. Add an `interaction`
+block to `suite.yaml`; without it the tool is not mounted, the suite digest,
+run record, plan, snapshots and HTML report are unchanged, and no answer is ever
+fabricated (summary JSON still gains an empty `interactionUsage` block):
+
+```yaml
+interaction:
+  responder: script            # script | simulator
+  script:
+    onUnmatched: error         # error | abort | timeout (default error)
+    rules:
+      - id: confirm
+        match: { questionId: confirm }          # every criterion ANDed
+        answer: { selected: [yes] }             # exact offered labels
+      - id: network
+        match: { questionContains: network }
+        abort: true                             # reject the batch, still graded
+```
+
+A case may replace the suite default script with
+`"interaction":{"script":{...}}` (a full replacement, never a merge). Rules are
+evaluated in authored order and the first match per question wins; `any: true`
+is the only catch-all and must be alone, and `batchSize` targets the whole
+batch. A batch is all-or-nothing: one unmatched question (or an answer the
+question cannot accept) fails the whole call, and no partial answer is returned.
+`onUnmatched: error` makes the trial `invalid`/unscored, while `abort` and
+`timeout` are intentional scenario outcomes: the tool returns an error and the
+episode is graded normally. Answers use exact offered labels; a single-select
+question takes exactly one label or one `custom` string, multi-select may
+combine them, and skipping a question is not expressible.
+
+`responder: simulator` runs one isolated child process per ask with the
+configured `provider`/`model`/`plugins`/`env` (omitted lists inherit
+`host.plugins`/`host.env`), an optional rolebox role (`role`: a suite-relative
+directory or a role id already declared by `judge.role`/`judge.roles`) and/or
+DSH agent preset (`preset`, which must be declared under `presets`). The target
+role and its teammates may never act as the simulated user, so a `role`
+reference that resolves to either is a load error; the simulator must stay
+independent of the role under test. The child verifies its route, the
+active role prompt and the live preset composition before answering, and its
+role is snapshotted, digested and re-verified like a judge role. Configure both
+role and preset for real evidence: a roleless simulator is allowed but is weak
+evidence of an independent user. `timeoutMs` (default 60000) must not exceed
+half of `run.timeoutMs`, and each ask is clamped to half of the remaining trial
+budget; below 1,000 ms of usable budget the ask is recorded as `infra_error`
+without spawning, so a simulator fault is never scored as a task failure. The
+simulator answers exactly one strict JSON block and cannot ask questions itself;
+a simulator preset must not require the ask tool, because that host does not
+mount it.
+
+Every ask is recorded (sequence, responder, bounded question batch, matched rule
+ids, answers, outcome, duration, diagnostic, simulator identity/usage/activation)
+and the trial result carries `interactions` evidence; counts and simulator
+verification flags also appear in observations under the `interactions` root,
+and simulator token usage is reported separately from target and judge usage. A
+recorded `fatal` must match the final trial status: an unmatched/invalid script
+and every simulator fault are `invalid`/`infra_error` (unscored), while an
+unconfirmed responder or host teardown is an unscored `infra_error` with
+`terminationConfirmed: false`. The responder, the script
+digest (default plus every case override) and the simulator route/timeout are
+part of comparison compatibility; simulator role and preset revisions are
+identified by digest and only add a warning. `bench validate` prints the
+interaction summary and `bench doctor` reports `interactionRuntime`, exiting `2`
+when `@deepseek-ai/dsh-user-questions`/`@deepseek-ai/dsh-tool-ask-user` are
+missing at the runtime version. `bench test-graders` never exercises the
+responder.
+
+Limits: only the blocking `ask_user_question` mode is mounted (timed questions
+are out of scope), subagents cannot ask because the host rejects a delegated
+caller, and human-live answers, approvals and plan review are not supported. A
+selected agent preset that mounts `@deepseek-ai/dsh-tool-ask-user` while
+`interaction` is absent still loads: the row's `userQuestions` injection is
+unsatisfied, so the tool row stays inactive (a host that mounts the service
+without an answerer fails an ask with `NO_PROVIDER`). This is intentional and
+never an error; `bench validate`/`bench doctor` only add the non-fatal
+`presetMountsAskToolWithoutResponder: true` and the sorted
+`presetsMountingAskToolWithoutResponder` ids, without changing exit codes.
+
 Durable teams also require a session-persistence service. The benchmark host
 mounts the packaged `dsh-session-persistence-jsonl` module under the trial
 workspace, which makes `stats.teamWired` true. A team case should split the work
