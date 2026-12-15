@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
+import { createBenchmarkInteractionResponder, foldInteractionScript } from "../../src/benchmark/interaction.ts";
 import { parseBenchmarkRunRecord, renderBenchmarkHtml, summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
-import type { BenchmarkRunRecord, BenchmarkTrial } from "../../src/benchmark/types.ts";
+import type { BenchmarkInteractionAsk, BenchmarkRunRecord, BenchmarkTrial } from "../../src/benchmark/types.ts";
 import { completedResult, observations, role, runRecord, trial, withRoles } from "./fixtures/records.ts";
+import { presetActivation } from "./fixtures/presets.ts";
 
 function record(trials: BenchmarkTrial[], overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord {
   return runRecord(trials, overrides);
@@ -717,5 +719,457 @@ describe("benchmark agent preset records", () => {
     expect(parsed.judge?.preset).toBeUndefined();
     expect(parsed.judge?.presets).toBeUndefined();
     expect(JSON.stringify(parsed)).not.toContain("preset");
+  });
+});
+
+describe("benchmark interaction reports", () => {
+  const question = {
+    id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes", "no"], truncated: false,
+  };
+  const answer = { id: "confirm", selected: ["yes"] };
+  const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  const scriptCondition = { responder: "script" as const, scriptDigest: "a".repeat(64), simulator: null };
+  const simulatorCondition = {
+    responder: "simulator" as const,
+    scriptDigest: null,
+    simulator: {
+      provider: "example-provider", model: "model-name", timeoutMs: 5_000,
+      role: { id: "sim-user", digest: "b".repeat(64) },
+      preset: { id: "sim-preset", source: "suite" as const, digest: "c".repeat(64) },
+    },
+  };
+  function ask(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      sequence: 1, questionIds: ["confirm"], questions: [question], ruleIds: ["confirm"],
+      responder: "script", outcome: "answered", answers: [answer], durationMs: 1,
+      ...overrides,
+    };
+  }
+  function evidence(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { responder: "script", asks: [ask()], droppedAsks: 0, counts: { ...counts }, ...overrides };
+  }
+  function runWith(
+    interaction: unknown,
+    interactionEvidence: unknown,
+    overrides: Partial<BenchmarkRunRecord> = {},
+  ): BenchmarkRunRecord {
+    const item = trial("one", 0, true);
+    item.result = { ...item.result, interactions: interactionEvidence as BenchmarkTrial["result"]["interactions"] };
+    return record([item], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      interaction: interaction as BenchmarkRunRecord["interaction"],
+      ...overrides,
+    });
+  }
+  function errorOf(value: unknown): string {
+    try { parseBenchmarkRunRecord(value); return "the record was accepted"; }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  it("accepts a script condition and renders its evidence and rules", () => {
+    const run = runWith(scriptCondition, evidence());
+    const parsed = parseBenchmarkRunRecord(run);
+    expect(parsed.interaction).toEqual(scriptCondition);
+    const summary = summarizeBenchmarkRun(parsed);
+    expect(summary.interactionUsage).toEqual({
+      inputTokens: { observed: null, knownTrials: 0, unknownTrials: 0, complete: false },
+      outputTokens: { observed: null, knownTrials: 0, unknownTrials: 0, complete: false },
+      costUsd: { observed: null, knownTrials: 0, unknownTrials: 0, complete: false },
+    });
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("<dt>Interaction</dt><dd>script; script digest <code>");
+    expect(html).toContain("Interaction evidence");
+    expect(html).toContain("rules: confirm");
+    expect(html).toContain("Answers: confirm: yes");
+  });
+
+  it("keeps simulator usage separate from the target and renders it", () => {
+    const simulatorAsk = ask({
+      responder: "simulator", ruleIds: [],
+      simulator: {
+        roleId: "sim-user", presetId: "sim-preset", roleVerified: true, presetVerified: true,
+        inputTruncated: false, terminationConfirmed: true,
+        usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" },
+        activation: { roleId: "sim-user", provider: "example-provider", model: "model-name", promptDigest: "d".repeat(64) },
+        presetActivation: presetActivation("sim-preset", { digest: "c".repeat(64) }),
+      },
+    });
+    const simulatorEvidence = {
+      responder: "simulator" as const,
+      asks: [simulatorAsk as unknown as BenchmarkInteractionAsk],
+      droppedAsks: 0,
+      counts: { ...counts },
+    };
+    const item = trial("one", 0, true);
+    item.result = {
+      ...item.result,
+      usage: { inputTokens: 20, outputTokens: 10, costUsd: null, source: "host" },
+      interactions: simulatorEvidence,
+    };
+    const run = record([item], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      interaction: simulatorCondition,
+    });
+    const parsed = parseBenchmarkRunRecord(run);
+    const summary = summarizeBenchmarkRun(parsed);
+    // The simulator's tokens never enter the target totals.
+    expect(summary.usage.inputTokens.observed).toBe(20);
+    expect(summary.usage.outputTokens.observed).toBe(10);
+    expect(summary.interactionUsage.inputTokens).toEqual({ observed: 9, knownTrials: 1, unknownTrials: 0, complete: true });
+    expect(summary.interactionUsage.outputTokens).toEqual({ observed: 4, knownTrials: 1, unknownTrials: 0, complete: true });
+    expect(summary.interactionUsage.costUsd).toEqual({ observed: null, knownTrials: 0, unknownTrials: 1, complete: false });
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Simulator input tokens");
+    expect(html).toContain("Simulator usage: 9 input / 4 output tokens");
+    expect(html).toContain("Simulator activation: role sim-user");
+    expect(html).toContain("Simulator preset: sim-preset");
+  });
+
+  it("accepts malformed-batch snapshots as recorded invalid evidence", async () => {
+    const interaction = {
+      responder: "script" as const,
+      workspace: "/workspace",
+      script: foldInteractionScript({
+        onUnmatched: "error",
+        rules: [{ id: "any", match: { any: true }, answer: { selected: ["yes"] } }],
+      }),
+      context: { caseId: "case-1", turns: ["task"] },
+    };
+    const inputQuestion = (id: string) => ({
+      id, question: "Overwrite the existing file?", header: "Confirm",
+      options: [{ label: "yes" }, { label: "no" }],
+    });
+    const longPrefix = "d".repeat(200);
+    const batches: Array<[string, unknown[]]> = [
+      ["zero-question batch", []],
+      ["empty question id", [inputQuestion("")]],
+      ["duplicate question ids", [inputQuestion("dup"), inputQuestion("dup")]],
+      ["more than sixteen questions", Array.from({ length: 17 }, (_, index) => inputQuestion(`q${index}`))],
+      ["over-long ids clipping to duplicates", [inputQuestion(`${longPrefix}x`), inputQuestion(`${longPrefix}y`)]],
+    ];
+    for (const [label, questions] of batches) {
+      const responder = createBenchmarkInteractionResponder(interaction);
+      await expect(responder.respond({ kind: "user_questions", questions: questions as never }))
+        .rejects.toMatchObject({ code: "BENCHMARK_SCRIPT_INVALID" });
+      const snapshot = responder.snapshot();
+      const item = trial("one", 0, false);
+      item.result = {
+        ...completedResult({ status: "invalid", stopReason: "not_started", turns: [], output: "" }),
+        interactions: snapshot,
+      };
+      item.grade = { verdict: "unscored", assertions: [] };
+      const run = record([item], {
+        caseIds: ["one"], repetitions: 1, plannedTrials: 1, status: "incomplete", interaction: scriptCondition,
+      });
+      const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(run)));
+      const evidence = parsed.trials[0]!.result.interactions!;
+      expect(evidence, label).toMatchObject({
+        responder: "script",
+        counts: { invalid: 1 },
+        fatal: { status: "invalid" },
+      });
+      const ask = evidence.asks[0]!;
+      expect(ask.outcome, label).toBe("invalid");
+      expect(ask.answers, label).toBeNull();
+      expect(ask.diagnostic, label).toContain("SCRIPT_INVALID");
+      expect(ask.diagnostic, label).toContain("evidence normalized for schema safety");
+      expect(ask.questionIds.length, label).toBeGreaterThanOrEqual(1);
+      expect(new Set(ask.questionIds).size, label).toBe(ask.questionIds.length);
+      expect(ask.questions.map((entry) => entry.id), label).toEqual(ask.questionIds);
+      expect(ask.ruleIds, label).toHaveLength(ask.questionIds.length);
+    }
+  });
+
+  it("round-trips a malformed nine-option batch with clipped truncated evidence", async () => {
+    const interaction = {
+      responder: "script" as const,
+      workspace: "/workspace",
+      script: foldInteractionScript({
+        onUnmatched: "error",
+        rules: [{ id: "any", match: { any: true }, answer: { selected: ["l0"] } }],
+      }),
+      context: { caseId: "case-1", turns: ["task"] },
+    };
+    const allOptions = Array.from({ length: 9 }, (_, index) => ({ label: `l${index}` }));
+    const responder = createBenchmarkInteractionResponder(interaction);
+    await expect(responder.respond({
+      kind: "user_questions",
+      questions: [{ id: "many", question: "Pick one?", header: "Choice", options: allOptions }],
+    })).rejects.toMatchObject({ code: "BENCHMARK_SCRIPT_INVALID" });
+    const snapshot = responder.snapshot();
+    expect(snapshot.asks[0]!.questions[0]).toMatchObject({
+      id: "many",
+      options: ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"],
+      truncated: true,
+    });
+    const item = trial("one", 0, false);
+    item.result = {
+      ...completedResult({ status: "invalid", stopReason: "not_started", turns: [], output: "" }),
+      interactions: snapshot,
+    };
+    item.grade = { verdict: "unscored", assertions: [] };
+    const run = record([item], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1, status: "incomplete", interaction: scriptCondition,
+    });
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(run)));
+    const ask = parsed.trials[0]!.result.interactions!.asks[0]!;
+    expect(ask.outcome).toBe("invalid");
+    expect(ask.answers).toBeNull();
+    expect(ask.ruleIds).toEqual([null]);
+    expect(ask.questions[0]).toMatchObject({
+      id: "many",
+      options: ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"],
+      truncated: true,
+    });
+  });
+
+  it("counts a simulator ask with absent or unusable usage as unknown", () => {
+    const rolelessCondition = {
+      responder: "simulator" as const,
+      scriptDigest: null,
+      simulator: { provider: "example-provider", model: "model-name", timeoutMs: 5_000, role: null, preset: null },
+    };
+    const detail = (usage?: Record<string, unknown>) => ({
+      roleId: null, presetId: null, roleVerified: false, presetVerified: false,
+      inputTruncated: false, terminationConfirmed: true,
+      ...(usage ? { usage } : {}),
+    });
+    const simulatorAsk = (sequence: number, simulator?: Record<string, unknown>) => ask({
+      sequence, responder: "simulator", ruleIds: [], ...(simulator ? { simulator } : {}),
+    });
+    const item = trial("one", 0, true);
+    item.result = {
+      ...completedResult({ output: "expected" }),
+      interactions: {
+        responder: "simulator",
+        asks: [
+          simulatorAsk(1, detail({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" })),
+          simulatorAsk(2, detail()),
+          simulatorAsk(3, detail({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" })),
+        ] as unknown as BenchmarkInteractionAsk[],
+        droppedAsks: 0,
+        counts: { ...counts, answered: 3 },
+      },
+      observations: observations({ interactions: {
+        responder: "simulator", asks: 3, answered: 3, aborted: 0, timedOut: 0, cancelled: 0,
+        unmatched: 0, invalid: 0, infraError: 0,
+        simulator: { role: null, preset: null, roleVerified: false, presetVerified: false, inputTokens: null, outputTokens: null },
+      } }),
+    };
+    const run = record([item], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1, interaction: rolelessCondition,
+    });
+    const parsed = parseBenchmarkRunRecord(run);
+    const summary = summarizeBenchmarkRun(parsed);
+    const observedAsks = parsed.trials[0]!.result.observations!.interactions!.asks;
+    for (const key of ["inputTokens", "outputTokens", "costUsd"] as const) {
+      const entry = summary.interactionUsage[key];
+      expect(entry.knownTrials + entry.unknownTrials, key).toBe(observedAsks);
+    }
+    expect(summary.interactionUsage.inputTokens).toEqual({ observed: 9, knownTrials: 1, unknownTrials: 2, complete: false });
+    expect(summary.interactionUsage.outputTokens).toEqual({ observed: 4, knownTrials: 1, unknownTrials: 2, complete: false });
+    expect(summary.interactionUsage.costUsd).toEqual({ observed: null, knownTrials: 0, unknownTrials: 3, complete: false });
+    // The partial observation projection keeps token totals unknown too.
+    expect(parsed.trials[0]!.result.observations!.interactions!.simulator).toMatchObject({
+      inputTokens: null, outputTokens: null,
+    });
+  });
+
+  it("counts a simulator ask with no simulator detail as unknown usage", () => {
+    const rolelessCondition = {
+      responder: "simulator" as const,
+      scriptDigest: null,
+      simulator: { provider: "example-provider", model: "model-name", timeoutMs: 5_000, role: null, preset: null },
+    };
+    const item = trial("one", 0, true);
+    item.result = {
+      ...completedResult({ output: "expected" }),
+      interactions: {
+        responder: "simulator",
+        asks: [
+          ask({
+            sequence: 1, responder: "simulator", ruleIds: [],
+            simulator: {
+              roleId: null, presetId: null, roleVerified: false, presetVerified: false,
+              inputTruncated: false, terminationConfirmed: true,
+              usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" },
+            },
+          }),
+          // Recorded by the simulator responder for a rejected batch or a
+          // pre-start cancellation: it is still a simulator ask whose usage
+          // was never observed.
+          ask({
+            sequence: 2, responder: "simulator", ruleIds: [],
+            outcome: "invalid", answers: null,
+            diagnostic: "SIMULATOR_INVALID: question id \"dup\" appears more than once in the batch",
+          }),
+        ] as unknown as BenchmarkInteractionAsk[],
+        droppedAsks: 0,
+        counts: { ...counts, answered: 1, invalid: 1 },
+      },
+    };
+    const run = record([item], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1, interaction: rolelessCondition,
+    });
+    const parsed = parseBenchmarkRunRecord(run);
+    const summary = summarizeBenchmarkRun(parsed);
+    expect(summary.interactionUsage.inputTokens).toEqual({ observed: 9, knownTrials: 1, unknownTrials: 1, complete: false });
+    expect(summary.interactionUsage.outputTokens).toEqual({ observed: 4, knownTrials: 1, unknownTrials: 1, complete: false });
+    expect(summary.interactionUsage.costUsd).toEqual({ observed: null, knownTrials: 0, unknownTrials: 2, complete: false });
+  });
+
+  it("counts dropped simulator asks in the usage denominator and never marks a partial total complete", () => {
+    const rolelessCondition = {
+      responder: "simulator" as const,
+      scriptDigest: null,
+      simulator: { provider: "example-provider", model: "model-name", timeoutMs: 5_000, role: null, preset: null },
+    };
+    const hostUsage = { inputTokens: 9, outputTokens: 4, costUsd: 0.5, source: "host" };
+    const detail = {
+      roleId: null, presetId: null, roleVerified: false, presetVerified: false,
+      inputTruncated: false, terminationConfirmed: true, usage: hostUsage,
+    };
+    const simulatorEvidence = (detailed: number, dropped: number): NonNullable<BenchmarkTrial["result"]["interactions"]> => ({
+      responder: "simulator",
+      asks: Array.from({ length: detailed }, (_, index) => ask({
+        sequence: index + 1, responder: "simulator", ruleIds: [], simulator: detail,
+      }) as unknown as BenchmarkInteractionAsk),
+      droppedAsks: dropped,
+      counts: { ...counts, answered: detailed + dropped },
+    });
+    const runFor = (detailed: number, dropped: number) => {
+      const item = trial("one", 0, true);
+      item.result = {
+        ...completedResult({ output: "expected" }),
+        interactions: simulatorEvidence(detailed, dropped),
+      };
+      return parseBenchmarkRunRecord(record([item], {
+        caseIds: ["one"], repetitions: 1, plannedTrials: 1, interaction: rolelessCondition,
+      }));
+    };
+    // Every one of the 64 detailed asks has usable host usage, but the one ask
+    // omitted by the evidence cap is still an entry in the denominator and
+    // keeps every key incomplete.
+    const capped = summarizeBenchmarkRun(runFor(64, 1));
+    for (const key of ["inputTokens", "outputTokens", "costUsd"] as const) {
+      const entry = capped.interactionUsage[key];
+      expect(entry.knownTrials + entry.unknownTrials, key).toBe(65);
+      expect(entry.complete, key).toBe(false);
+    }
+    expect(capped.interactionUsage.inputTokens).toEqual({ observed: 576, knownTrials: 64, unknownTrials: 1, complete: false });
+    expect(capped.interactionUsage.outputTokens).toEqual({ observed: 256, knownTrials: 64, unknownTrials: 1, complete: false });
+    expect(capped.interactionUsage.costUsd).toEqual({ observed: 32, knownTrials: 64, unknownTrials: 1, complete: false });
+    // Fewer detailed asks than the cap plus dropped asks behaves the same: the
+    // total includes the dropped asks and no key is complete.
+    const short = summarizeBenchmarkRun(runFor(3, 2));
+    for (const key of ["inputTokens", "outputTokens", "costUsd"] as const) {
+      const entry = short.interactionUsage[key];
+      expect(entry.knownTrials + entry.unknownTrials, key).toBe(5);
+      expect(entry.complete, key).toBe(false);
+    }
+    expect(short.interactionUsage.inputTokens).toEqual({ observed: 27, knownTrials: 3, unknownTrials: 2, complete: false });
+    expect(short.interactionUsage.outputTokens).toEqual({ observed: 12, knownTrials: 3, unknownTrials: 2, complete: false });
+    expect(short.interactionUsage.costUsd).toEqual({ observed: 1.5, knownTrials: 3, unknownTrials: 2, complete: false });
+
+    // Script evidence keeps its own behavior: dropped asks are not simulator
+    // usage entries, so all interaction usage stays empty and incomplete.
+    const script = summarizeBenchmarkRun(parseBenchmarkRunRecord(runWith(scriptCondition, evidence({
+      droppedAsks: 2, counts: { ...counts, answered: 3 },
+    }))));
+    for (const key of ["inputTokens", "outputTokens", "costUsd"] as const) {
+      expect(script.interactionUsage[key], key).toEqual({ observed: null, knownTrials: 0, unknownTrials: 0, complete: false });
+    }
+    // An unconfigured run has no interaction usage entries either.
+    const unconfigured = summarizeBenchmarkRun(parseBenchmarkRunRecord(record([trial("one", 0, true)], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+    })));
+    for (const key of ["inputTokens", "outputTokens", "costUsd"] as const) {
+      expect(unconfigured.interactionUsage[key], key).toEqual({ observed: null, knownTrials: 0, unknownTrials: 0, complete: false });
+    }
+  });
+
+  it("rejects inconsistent interaction conditions and evidence", () => {
+    const invalid: Array<[string, unknown]> = [
+      ["script without a digest", runWith({ responder: "script", scriptDigest: null, simulator: null }, evidence())],
+      ["script with a simulator", runWith({ responder: "script", scriptDigest: "a".repeat(64), simulator: simulatorCondition.simulator }, evidence())],
+      ["simulator with a script digest", runWith({ ...simulatorCondition, scriptDigest: "a".repeat(64) }, evidence())],
+      ["simulator without a configuration", runWith({ responder: "simulator", scriptDigest: null, simulator: null }, evidence())],
+      ["evidence under no condition", runWith(undefined, evidence())],
+      ["completed trial without evidence", runWith(scriptCondition, undefined)],
+      ["evidence for another responder", runWith(scriptCondition, { ...evidence(), responder: "simulator" })],
+      ["ask sequence gap", runWith(scriptCondition, evidence({ asks: [ask({ sequence: 2 })] }))],
+      ["script rule ids missing", runWith(scriptCondition, evidence({ asks: [ask({ ruleIds: [] })] }))],
+      ["answers on a non-answered ask", runWith(scriptCondition, evidence({ asks: [ask({ outcome: "aborted", answers: null })] }))],
+      ["answered without answers", runWith(scriptCondition, evidence({ asks: [ask({ answers: null })] }))],
+      ["counts do not cover asks", runWith(scriptCondition, evidence({ counts: { ...counts, answered: 2 } }))],
+      ["counts smaller than details", runWith(scriptCondition, evidence({ counts: { ...counts, answered: 0, invalid: 1 } }))],
+      ["fatal status disagrees with the trial", runWith(scriptCondition, evidence({ fatal: { status: "invalid", diagnostic: "x" } }))],
+      ["question evidence id mismatch", runWith(scriptCondition, evidence({ asks: [ask({ questionIds: ["other"] })] }))],
+      ["answers do not cover questions", runWith(scriptCondition, evidence({ asks: [ask({ answers: [] })] }))],
+      ["observations name another responder", (() => {
+        const run = runWith(scriptCondition, evidence());
+        run.trials[0]!.result.observations = observations({ interactions: {
+          responder: "simulator", asks: 1, answered: 1, aborted: 0, timedOut: 0, cancelled: 0,
+          unmatched: 0, invalid: 0, infraError: 0,
+        } });
+        return run;
+      })()],
+      ["observations counts mismatch", (() => {
+        const run = runWith(scriptCondition, evidence());
+        run.trials[0]!.result.observations = observations({ interactions: {
+          responder: "script", asks: 1, answered: 0, aborted: 1, timedOut: 0, cancelled: 0,
+          unmatched: 0, invalid: 0, infraError: 0,
+        } });
+        return run;
+      })()],
+    ];
+    for (const [label, value] of invalid) {
+      expect(errorOf(value), label).not.toBe("the record was accepted");
+    }
+  });
+
+  it("rejects a simulator detail that contradicts the recorded role or preset", () => {
+    const baseDetail = {
+      roleId: "sim-user", presetId: "sim-preset", roleVerified: true, presetVerified: true,
+      inputTruncated: false, terminationConfirmed: true,
+      activation: { roleId: "sim-user", provider: "example-provider", model: "model-name", promptDigest: "d".repeat(64) },
+      presetActivation: presetActivation("sim-preset", { digest: "c".repeat(64) }),
+    };
+    const simulatorEvidence = (detail: Record<string, unknown>) => ({
+      responder: "simulator",
+      asks: [ask({ responder: "simulator", ruleIds: [], simulator: detail })],
+      droppedAsks: 0,
+      counts: { ...counts },
+    });
+    expect(parseBenchmarkRunRecord(runWith(simulatorCondition, simulatorEvidence(baseDetail))).interaction?.responder).toBe("simulator");
+    for (const [label, detail, message] of [
+      ["role revision", { ...baseDetail, roleId: "other" }, "different role or preset"],
+      ["preset revision", { ...baseDetail, presetId: "other" }, "different role or preset"],
+      ["role verified without activation", { ...baseDetail, activation: undefined }, "role verification is inconsistent"],
+      ["preset digest mismatch", { ...baseDetail, presetActivation: presetActivation("sim-preset", { digest: "e".repeat(64) }) }, "preset verification is inconsistent"],
+    ] as const) {
+      expect(errorOf(runWith(simulatorCondition, simulatorEvidence(detail))), label).toContain(message);
+    }
+    // Observation cross-checks: a verified fact must name an id, and counts
+    // must cover their own ask total.
+    const verifiedWithoutId = runWith(simulatorCondition, simulatorEvidence(baseDetail));
+    verifiedWithoutId.trials[0]!.result.observations = observations({ interactions: {
+      responder: "simulator", asks: 1, answered: 1, aborted: 0, timedOut: 0, cancelled: 0,
+      unmatched: 0, invalid: 0, infraError: 0,
+      simulator: { role: null, preset: null, roleVerified: true, presetVerified: false, inputTokens: null, outputTokens: null },
+    } });
+    expect(errorOf(verifiedWithoutId)).toContain("verify a role without an id");
+    const inconsistent = trial("one", 0, true);
+    inconsistent.result = {
+      ...completedResult({ output: "", turns: [], status: "invalid", stopReason: "not_started" }),
+      observations: observations({ interactions: {
+        responder: "script", asks: 2, answered: 1, aborted: 0, timedOut: 0, cancelled: 0,
+        unmatched: 0, invalid: 0, infraError: 0,
+      } }),
+    };
+    inconsistent.grade = { verdict: "unscored", assertions: [] };
+    expect(errorOf(record([inconsistent], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1, status: "incomplete", interaction: scriptCondition,
+    }))).toContain("not internally consistent");
   });
 });

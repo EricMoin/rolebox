@@ -615,6 +615,8 @@ export async function loadBenchmarkPresets(
 export interface BenchmarkPresetSelectionInput {
   target?: string;
   judge?: { preset?: string; presets?: readonly string[] };
+  /** Preset the interaction simulator composes. */
+  simulator?: string;
   /** Presets named by case assertions and grader self-test samples. */
   assertionPresets: readonly string[];
   /** Whether the suite declares a presets block at all. */
@@ -634,8 +636,9 @@ function requireDeclared(
 }
 
 /**
- * Resolve the suite selection: target preset, default judge preset and the
- * judge preset set (default + explicit + assertion/grader ids), sorted.
+ * Resolve the suite selection: target preset, default judge preset, the judge
+ * preset set (default + explicit + assertion/grader ids) and the simulator
+ * preset.
  */
 export function resolveBenchmarkPresetSelection(
   presets: readonly BenchmarkPreset[],
@@ -644,11 +647,13 @@ export function resolveBenchmarkPresetSelection(
   const explicitlySelected = input.target !== undefined
     || input.judge?.preset !== undefined
     || (input.judge?.presets?.length ?? 0) > 0
+    || input.simulator !== undefined
     || input.assertionPresets.length > 0;
   if (explicitlySelected && !input.configured) {
     fail("Suite configuration selects an agent preset but declares no presets block");
   }
   if (input.target !== undefined) requireDeclared(presets, input.target, "target.preset");
+  if (input.simulator !== undefined) requireDeclared(presets, input.simulator, "interaction.simulator.preset");
   if (input.judge?.preset !== undefined) requireDeclared(presets, input.judge.preset, "judge.preset");
   for (const [index, id] of (input.judge?.presets ?? []).entries()) {
     requireDeclared(presets, id, `judge.presets[${index}]`);
@@ -661,6 +666,7 @@ export function resolveBenchmarkPresetSelection(
   for (const id of input.assertionPresets) selected.add(id);
   const all = new Set<string>(selected);
   if (input.target !== undefined) all.add(input.target);
+  if (input.simulator !== undefined) all.add(input.simulator);
   if (all.size > 16) fail("The suite selects more than 16 agent presets");
   return {
     ...(input.target !== undefined ? { target: input.target } : {}),
@@ -668,6 +674,7 @@ export function resolveBenchmarkPresetSelection(
       ...(input.judge?.preset !== undefined ? { default: input.judge.preset } : {}),
       selected: [...selected].sort(),
     },
+    ...(input.simulator !== undefined ? { simulator: input.simulator } : {}),
   };
 }
 
@@ -683,6 +690,7 @@ export function selectedBenchmarkPresets(
 ): BenchmarkPreset[] {
   const ids = new Set<string>();
   if (loaded.presetSelection?.target !== undefined) ids.add(loaded.presetSelection.target);
+  if (loaded.presetSelection?.simulator !== undefined) ids.add(loaded.presetSelection.simulator);
   for (const id of loaded.presetSelection?.judge.selected ?? []) ids.add(id);
   const presets = loaded.presets ?? [];
   const declared = new Set(presets.map((preset) => preset.id));

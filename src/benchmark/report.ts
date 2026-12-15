@@ -40,6 +40,72 @@ const usageSchema = z.object({
 }).strict();
 const safePath = z.string().max(4096).refine(safeBenchmarkRelativePath);
 
+const interactionResponderSchema = z.enum(["script", "simulator"]);
+const interactionAskSchema = z.object({
+  sequence: z.number().int().min(1),
+  questionIds: z.array(z.string().min(1).max(200)).min(1).max(16),
+  questions: z.array(z.object({
+    id: z.string().min(1).max(200),
+    header: z.string().max(200).nullable(),
+    question: z.string().max(500),
+    multiSelect: z.boolean(),
+    options: z.array(z.string().max(200)).max(8),
+    truncated: z.boolean(),
+  }).strict()).max(16),
+  ruleIds: z.array(z.string().min(1).max(100).nullable()).max(16),
+  responder: interactionResponderSchema,
+  outcome: z.enum(["answered", "aborted", "timed_out", "cancelled", "unmatched", "invalid", "infra_error"]),
+  answers: z.array(z.object({
+    id: z.string().min(1).max(200),
+    selected: z.array(z.string().min(1).max(200)).max(8),
+    custom: z.string().max(4_096).optional(),
+  }).strict()).max(16).nullable(),
+  durationMs: quantity,
+  diagnostic: z.string().max(4_096).optional(),
+  simulator: z.object({
+    roleId: roleIdSchema.nullable(),
+    presetId: presetIdSchema.nullable(),
+    roleVerified: z.boolean(),
+    presetVerified: z.boolean(),
+    inputTruncated: z.boolean(),
+    usage: usageSchema.optional(),
+    activation: z.object({
+      roleId: roleIdSchema,
+      provider: z.string().min(1).max(4_096),
+      model: z.string().min(1).max(4_096),
+      promptDigest: digest,
+    }).strict().optional(),
+    presetActivation: presetActivationSchema.optional(),
+    terminationConfirmed: z.boolean(),
+  }).strict().optional(),
+}).strict();
+
+const interactionEvidenceSchema = z.object({
+  responder: interactionResponderSchema,
+  asks: z.array(interactionAskSchema).max(64),
+  droppedAsks: z.number().int().nonnegative(),
+  counts: z.object({
+    answered: quantity.int(), aborted: quantity.int(), timedOut: quantity.int(), cancelled: quantity.int(),
+    unmatched: quantity.int(), invalid: quantity.int(), infraError: quantity.int(),
+  }).strict(),
+  fatal: z.object({
+    status: z.enum(["invalid", "infra_error"]),
+    diagnostic: z.string().min(1).max(4_096),
+  }).strict().optional(),
+}).strict();
+
+const interactionRecordSchema = z.object({
+  responder: interactionResponderSchema,
+  scriptDigest: digest.nullable(),
+  simulator: z.object({
+    provider: z.string().min(1).max(4_096),
+    model: z.string().min(1).max(4_096),
+    timeoutMs: z.number().int().min(1_000).max(600_000),
+    role: z.object({ id: roleIdSchema, digest }).strict().nullable(),
+    preset: presetRefSchema.nullable(),
+  }).strict().nullable(),
+}).strict();
+
 const jsonValueSchema: z.ZodType<JsonValue> = z.lazy(() => z.union([
   z.string(), z.number().finite(), z.boolean(), z.null(),
   z.array(jsonValueSchema), z.record(z.string(), jsonValueSchema),
@@ -130,6 +196,7 @@ const resultSchema = z.object({
   runtime: z.object({ dshVersion: recordName, roleboxVersion: recordName }).strict().optional(),
   usage: usageSchema,
   observations: benchmarkObservationsSchema.optional(),
+  interactions: interactionEvidenceSchema.optional(),
   durationMs: quantity,
   terminationConfirmed: z.boolean(),
   diagnostic: z.string().max(65_536).optional(),
@@ -168,6 +235,7 @@ const runSchema = z.object({
     presets: z.array(presetRefSchema).min(1).max(16).optional(),
   }).strict().optional(),
   gradersDigest: digest.optional(),
+  interaction: interactionRecordSchema.optional(),
   trials: z.array(z.object({
     id: recordName,
     caseId: recordName,
@@ -239,6 +307,129 @@ function validateRunPlan(run: ParsedBenchmarkRun): void {
       }
     }
   }
+  validateInteractionCondition(run);
+}
+
+function validateInteractionCondition(run: ParsedBenchmarkRun): void {
+  const interaction = run.interaction;
+  if (!interaction) return;
+  if (interaction.responder === "script") {
+    if (interaction.scriptDigest === null) throw new Error("Benchmark script interaction requires a script digest");
+    if (interaction.simulator !== null) throw new Error("Benchmark script interaction must not configure a simulator");
+    return;
+  }
+  if (interaction.scriptDigest !== null) throw new Error("Benchmark simulator interaction must not carry a script digest");
+  if (interaction.simulator === null) throw new Error("Benchmark simulator interaction requires a simulator configuration");
+}
+
+const interactionCountKeys = ["answered", "aborted", "timedOut", "cancelled", "unmatched", "invalid", "infraError"] as const;
+
+function countInteractionOutcomes(
+  asks: ReadonlyArray<{ outcome: string }>,
+): Record<(typeof interactionCountKeys)[number], number> {
+  const counts = { answered: 0, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  for (const ask of asks) {
+    if (ask.outcome === "answered") counts.answered += 1;
+    else if (ask.outcome === "aborted") counts.aborted += 1;
+    else if (ask.outcome === "timed_out") counts.timedOut += 1;
+    else if (ask.outcome === "cancelled") counts.cancelled += 1;
+    else if (ask.outcome === "unmatched") counts.unmatched += 1;
+    else if (ask.outcome === "invalid") counts.invalid += 1;
+    else if (ask.outcome === "infra_error") counts.infraError += 1;
+  }
+  return counts;
+}
+
+function validateInteractionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+  const evidence = trial.result.interactions;
+  const condition = run.interaction;
+  if (evidence === undefined) {
+    // A completed episode that ran a responder must serialize its evidence;
+    // an incomplete trial may legitimately have none.
+    if (condition !== undefined && trial.result.status === "completed") {
+      throw new Error("Benchmark completed trial requires interaction evidence");
+    }
+    return;
+  }
+  if (condition === undefined) throw new Error("Benchmark interaction evidence requires an interaction configuration");
+  if (evidence.responder !== condition.responder) {
+    throw new Error("Benchmark interaction evidence does not name the configured responder");
+  }
+  const total = interactionCountKeys.reduce((sum, key) => sum + evidence.counts[key], 0);
+  if (total !== evidence.asks.length + evidence.droppedAsks) {
+    throw new Error("Benchmark interaction counts do not cover the recorded asks");
+  }
+  const detailed = countInteractionOutcomes(evidence.asks);
+  for (const key of interactionCountKeys) {
+    if (detailed[key] > evidence.counts[key]) {
+      throw new Error("Benchmark interaction counts are smaller than the recorded details");
+    }
+  }
+  for (const [index, ask] of evidence.asks.entries()) {
+    if (ask.sequence !== index + 1) throw new Error("Benchmark interaction asks are not in sequence order");
+    if (ask.responder !== evidence.responder) {
+      throw new Error("Benchmark interaction ask does not name the response responder");
+    }
+    if (ask.questions.length !== ask.questionIds.length
+      || ask.questions.some((question, position) => question.id !== ask.questionIds[position])) {
+      throw new Error("Benchmark interaction question evidence does not match its ids");
+    }
+    if (evidence.responder === "script") {
+      if (ask.ruleIds.length !== ask.questionIds.length) {
+        throw new Error("Benchmark script ask must record one rule id per question");
+      }
+    } else if (ask.ruleIds.length !== 0) {
+      throw new Error("Benchmark simulator ask must not record rule ids");
+    }
+    if (ask.outcome === "answered") {
+      if (ask.answers === null || ask.answers.length !== ask.questionIds.length
+        || ask.answers.some((answer, position) => answer.id !== ask.questionIds[position])) {
+        throw new Error("Benchmark interaction answers do not cover the recorded questions");
+      }
+    } else if (ask.answers !== null) {
+      throw new Error("Benchmark interaction answers are only valid for an answered ask");
+    }
+    const detail = ask.simulator;
+    if (detail !== undefined) {
+      if (evidence.responder !== "simulator" || condition.simulator === null) {
+        throw new Error("Benchmark simulator ask evidence requires a simulator condition");
+      }
+      if (detail.roleId !== (condition.simulator.role?.id ?? null)
+        || detail.presetId !== (condition.simulator.preset?.id ?? null)) {
+        throw new Error("Benchmark simulator ask evidence names a different role or preset");
+      }
+      if (detail.roleVerified && (detail.roleId === null || detail.activation === undefined
+        || detail.activation.roleId !== detail.roleId)) {
+        throw new Error("Benchmark simulator role verification is inconsistent");
+      }
+      if (detail.presetVerified) {
+        const preset = condition.simulator.preset;
+        if (!preset || detail.presetId === null || detail.presetActivation === undefined
+          || detail.presetActivation.id !== preset.id
+          || detail.presetActivation.digest !== preset.digest
+          || detail.presetActivation.source !== preset.source) {
+          throw new Error("Benchmark simulator preset verification is inconsistent");
+        }
+      }
+    }
+  }
+  if (evidence.fatal !== undefined && evidence.fatal.status !== trial.result.status) {
+    throw new Error("Benchmark interaction fatal status does not match the trial status");
+  }
+  const observed = trial.result.observations?.interactions;
+  if (observed !== undefined) {
+    if (observed.responder !== evidence.responder) {
+      throw new Error("Benchmark interaction observations name a different responder");
+    }
+    if (observed.asks !== evidence.asks.length + evidence.droppedAsks) {
+      throw new Error("Benchmark interaction observations do not cover the recorded asks");
+    }
+    for (const key of interactionCountKeys) {
+      if (observed[key] !== evidence.counts[key]) {
+        throw new Error("Benchmark interaction observations do not match the recorded counts");
+      }
+    }
+  }
 }
 
 function validateObservationCrossChecks(observations: BenchmarkObservations, run: ParsedBenchmarkRun): void {
@@ -256,6 +447,25 @@ function validateObservationCrossChecks(observations: BenchmarkObservations, run
   const roleIds = new Set(run.roles.map((role) => role.id));
   for (const hook of Object.values(observations.hooks)) {
     if (!roleIds.has(hook.roleId)) throw new Error("Benchmark hook observations reference an unknown role");
+  }
+  const interactions = observations.interactions;
+  if (interactions === undefined) return;
+  if (!run.interaction) throw new Error("Benchmark interaction observations require an interaction configuration");
+  if (interactions.responder !== run.interaction.responder) {
+    throw new Error("Benchmark interaction observations do not name the configured responder");
+  }
+  const total = interactionCountKeys.reduce((sum, key) => sum + interactions[key], 0);
+  if (total !== interactions.asks) throw new Error("Benchmark interaction observations are not internally consistent");
+  if (interactions.simulator !== undefined) {
+    if (interactions.responder !== "simulator") {
+      throw new Error("Benchmark simulator observations require a simulator responder");
+    }
+    if (interactions.simulator.roleVerified && interactions.simulator.role === null) {
+      throw new Error("Benchmark simulator observations verify a role without an id");
+    }
+    if (interactions.simulator.presetVerified && interactions.simulator.preset === null) {
+      throw new Error("Benchmark simulator observations verify a preset without an id");
+    }
   }
 }
 
@@ -416,6 +626,7 @@ function validateTrials(run: ParsedBenchmarkRun): void {
     validateAssertionEvidence(trial, run);
     validateWorkspaceEvidence(trial);
     validateTrialPresetEvidence(trial, run);
+    validateInteractionEvidence(trial, run);
     validateTurns(trial);
     validateResultClaims(trial, run);
     validateGradeConsistency(trial);
@@ -475,6 +686,7 @@ export interface BenchmarkRunSummary {
   cases: BenchmarkCaseSummary[];
   usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
   judgeUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  interactionUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
 }
 
 type UsageKey = "inputTokens" | "outputTokens" | "costUsd";
@@ -503,6 +715,35 @@ function judgeUsageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsa
     knownTrials: known.length,
     unknownTrials,
     complete: run.status === "completed" && evidence.length > 0 && unknownTrials === 0,
+  };
+}
+
+/**
+ * Simulator usage is reported separately from the target and the judge: an
+ * independent answer channel must never change the target's score or deltas.
+ * Every simulator ask is one entry; an ask without usable host usage stays in
+ * the denominator as unknown so a partial total is never marked complete.
+ */
+function interactionUsageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
+  const usage = run.trials.flatMap((trial) => {
+    const evidence = trial.result.interactions;
+    if (evidence?.responder !== "simulator") return [];
+    const detailed = evidence.asks.map((ask) => ask.simulator?.usage);
+    // Asks omitted by the evidence cap have no simulator detail, so their
+    // usage is unknown but they still count as entries in the denominator.
+    const dropped = Array.from(
+      { length: evidence.droppedAsks },
+      () => undefined as BenchmarkUsage | undefined,
+    );
+    return [...detailed, ...dropped];
+  });
+  const known = usage.filter((entry) => usableUsage(entry, key));
+  const unknownTrials = usage.length - known.length;
+  return {
+    observed: known.length ? known.reduce((sum, entry) => sum + entry[key], 0) : null,
+    knownTrials: known.length,
+    unknownTrials,
+    complete: run.status === "completed" && usage.length > 0 && unknownTrials === 0,
   };
 }
 
@@ -565,6 +806,11 @@ export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSumm
       inputTokens: judgeUsageSummary(run, "inputTokens"),
       outputTokens: judgeUsageSummary(run, "outputTokens"),
       costUsd: judgeUsageSummary(run, "costUsd"),
+    },
+    interactionUsage: {
+      inputTokens: interactionUsageSummary(run, "inputTokens"),
+      outputTokens: interactionUsageSummary(run, "outputTokens"),
+      costUsd: interactionUsageSummary(run, "costUsd"),
     },
   };
 }
@@ -642,6 +888,33 @@ ${functionRows ? `<h4>Functions</h4><p>Active: ${observations.functions.active.m
 ${hookRows ? `<h4>Hooks</h4><ul>${hookRows}</ul>` : ""}`;
 }
 
+function renderInteractions(trial: BenchmarkTrial): string {
+  const evidence = trial.result.interactions;
+  if (!evidence) return "";
+  const counts = evidence.counts;
+  const rows = evidence.asks.map((ask) => {
+    const answers = ask.answers === null
+      ? "none"
+      : ask.answers.map((answer) => `${answer.id}: ${answer.selected.join(", ") || "(no label)"}${answer.custom !== undefined ? ` + "${answer.custom}"` : ""}`).join("; ");
+    const questions = ask.questions.map((question) => `<li><code>${escapeHtml(question.id)}</code>${question.header ? ` [${escapeHtml(question.header)}]` : ""}: ${escapeHtml(question.question)}${question.truncated ? " (truncated)" : ""}</li>`).join("");
+    const simulator = ask.simulator;
+    return `<details><summary>Ask ${ask.sequence} · ${escapeHtml(ask.outcome)} · ${escapeHtml(ask.responder)}</summary>
+<p>Questions: ${ask.questionIds.map(escapeHtml).join(", ")}; rules: ${ask.ruleIds.map((id) => (id === null ? "none" : escapeHtml(id))).join(", ") || "none"}; ${ask.durationMs} ms</p>
+${questions ? `<ul>${questions}</ul>` : ""}
+<p>Answers: ${escapeHtml(answers)}</p>
+${ask.diagnostic ? `<p>${escapeHtml(ask.diagnostic)}</p>` : ""}
+${simulator ? `<p>Simulator: role ${escapeHtml(simulator.roleId ?? "none")} (${simulator.roleVerified ? "verified" : "not verified"}); preset ${escapeHtml(simulator.presetId ?? "none")} (${simulator.presetVerified ? "verified" : "not verified"}); input truncated: ${simulator.inputTruncated ? "yes" : "no"}; termination confirmed: ${simulator.terminationConfirmed ? "yes" : "no"}</p>
+${simulator.activation ? `<p>Simulator activation: role ${escapeHtml(simulator.activation.roleId)}; route ${escapeHtml(simulator.activation.provider)}/${escapeHtml(simulator.activation.model)}; prompt ${escapeHtml(simulator.activation.promptDigest)}</p>` : ""}
+${simulator.presetActivation ? `<p>Simulator preset: ${escapeHtml(simulator.presetActivation.id)} (${escapeHtml(simulator.presetActivation.source)}); digest ${escapeHtml(simulator.presetActivation.digest)}; prompt verified: ${simulator.presetActivation.promptVerified ? "yes" : "no"}</p>` : ""}
+${simulator.usage ? `<p>Simulator usage: ${simulator.usage.source === "host" ? `${simulator.usage.inputTokens ?? "?"} input / ${simulator.usage.outputTokens ?? "?"} output tokens` : "unavailable"}</p>` : ""}` : ""}
+</details>`;
+  }).join("");
+  return `<h3>Interaction evidence</h3>
+<p>Responder: ${escapeHtml(evidence.responder)}; asks: ${evidence.asks.length + evidence.droppedAsks} (${counts.answered} answered, ${counts.aborted} aborted, ${counts.timedOut} timed out, ${counts.cancelled} cancelled, ${counts.unmatched} unmatched, ${counts.invalid} invalid, ${counts.infraError} infrastructure errors)${evidence.droppedAsks ? `; ${evidence.droppedAsks} ask detail(s) omitted` : ""}</p>
+${evidence.fatal ? `<p>Interaction fatal (${escapeHtml(evidence.fatal.status)}): ${escapeHtml(evidence.fatal.diagnostic)}</p>` : ""}
+${rows}`;
+}
+
 function renderTurns(trial: BenchmarkTrial): string {
   if (!trial.result.turns.length) return "";
   return `<h3>Driven turns</h3>${trial.result.turns.map((turn) => `<details><summary>Turn ${turn.index + 1}${turn.truncated ? " (truncated)" : ""}</summary><pre>${escapeHtml(turn.output)}</pre></details>`).join("")}`;
@@ -656,7 +929,7 @@ export function renderBenchmarkHtml(run: BenchmarkRunRecord): string {
 ${trial.result.runtime ? `<p>Runtime: dsh ${escapeHtml(trial.result.runtime.dshVersion)}; rolebox ${escapeHtml(trial.result.runtime.roleboxVersion)}</p>` : "<p>Runtime versions: unknown</p>"}
 ${trial.result.presetActivation ? `<p>Preset: ${escapeHtml(trial.result.presetActivation.id)} (${escapeHtml(trial.result.presetActivation.source)}); digest ${escapeHtml(trial.result.presetActivation.digest)}; ${trial.result.presetActivation.moduleCount} active modules (${escapeHtml(trial.result.presetActivation.modulesDigest)}); prompt verified: ${trial.result.presetActivation.promptVerified ? "yes" : "no"}</p>` : ""}
 ${trial.result.diagnostic ? `<p>${escapeHtml(trial.result.diagnostic)}</p>` : ""}
-${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
+${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderInteractions(trial)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(run.suiteId)} benchmark</title>
 <style>body{font:16px/1.6 system-ui,sans-serif;max-width:1100px;margin:3rem auto;padding:0 1.5rem;color:#182030;background:#fafbfc}h1,h2{line-height:1.2}h3,h4{margin:.5rem 0}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccd2dc}dt{font-weight:600}dd{margin:0 0 .75rem}details{border:1px solid #ccd2dc;border-radius:6px;padding:.75rem;margin:.75rem 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f2f5;padding:1rem}code{overflow-wrap:anywhere}</style></head><body>
@@ -668,6 +941,8 @@ ${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${status}: ${count}`).join("; ")}</dd>
 <dt>Input tokens</dt><dd>${renderUsage(summary.usage.inputTokens)}</dd><dt>Output tokens</dt><dd>${renderUsage(summary.usage.outputTokens)}</dd><dt>Cost (USD)</dt><dd>${renderUsage(summary.usage.costUsd)}</dd>
 <dt>Judge input tokens</dt><dd>${renderUsage(summary.judgeUsage.inputTokens)}</dd><dt>Judge output tokens</dt><dd>${renderUsage(summary.judgeUsage.outputTokens)}</dd><dt>Judge cost (USD)</dt><dd>${renderUsage(summary.judgeUsage.costUsd)}</dd>
+${run.interaction ? `<dt>Interaction</dt><dd>${escapeHtml(run.interaction.responder)}${run.interaction.scriptDigest ? `; script digest <code>${escapeHtml(run.interaction.scriptDigest)}</code>` : ""}${run.interaction.simulator ? `; simulator ${escapeHtml(run.interaction.simulator.provider)}/${escapeHtml(run.interaction.simulator.model)}; timeout ${run.interaction.simulator.timeoutMs} ms${run.interaction.simulator.role ? `; role ${escapeHtml(run.interaction.simulator.role.id)} (${escapeHtml(run.interaction.simulator.role.digest)})` : ""}${run.interaction.simulator.preset ? `; preset ${escapeHtml(run.interaction.simulator.preset.id)} (${escapeHtml(run.interaction.simulator.preset.source)}, ${escapeHtml(run.interaction.simulator.preset.digest)})` : ""}` : ""}</dd>
+<dt>Simulator input tokens</dt><dd>${renderUsage(summary.interactionUsage.inputTokens)}</dd><dt>Simulator output tokens</dt><dd>${renderUsage(summary.interactionUsage.outputTokens)}</dd><dt>Simulator cost (USD)</dt><dd>${renderUsage(summary.interactionUsage.costUsd)}</dd>` : ""}
 <dt>Suite digest</dt><dd><code>${escapeHtml(run.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(run.roleDigest)}</code></dd>
 ${run.targetPreset ? `<dt>Target preset</dt><dd>${escapeHtml(run.targetPreset.id)} (${escapeHtml(run.targetPreset.source)}); <code>${escapeHtml(run.targetPreset.digest)}</code></dd>` : ""}
 ${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms${run.judge.roles ? `; default role ${escapeHtml(run.judge.role ?? "none")}; roles ${run.judge.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ")}` : ""}${run.judge.presets ? `; default preset ${escapeHtml(run.judge.preset ?? "none")}; presets ${run.judge.presets.map((preset) => `${escapeHtml(preset.id)} (${escapeHtml(preset.source)}, ${escapeHtml(preset.digest)})`).join(", ")}` : ""}</dd>` : ""}

@@ -824,3 +824,65 @@ describe("agent preset dialect resolution", () => {
       .toContain("Agent preset declarations require the installed dsh loader packages");
   });
 });
+
+whenDialect("simulator preset selection", () => {
+  async function loadedPresets(): Promise<BenchmarkPreset[]> {
+    const root = await suiteRoot();
+    await declarationFile(root, "focused.patch.yml", presetDeclaration({ id: "focused" }));
+    await declarationFile(root, "reviewer.patch.yml", presetDeclaration({ id: "reviewer", rowId: "preset-reviewer" }));
+    return loadBenchmarkPresets({ local: [
+      { file: "./presets/focused.patch.yml" }, { file: "./presets/reviewer.patch.yml" },
+    ] }, { suiteDirectory: root, dialect: dialect! });
+  }
+
+  it("adds the simulator dimension to the selection and the shared set", async () => {
+    const presets = await loadedPresets();
+    const selection = resolveBenchmarkPresetSelection(presets, {
+      target: "focused",
+      judge: { preset: "reviewer" },
+      simulator: "reviewer",
+      assertionPresets: [],
+      configured: true,
+    });
+    expect(selection).toEqual({
+      target: "focused",
+      judge: { default: "reviewer", selected: ["reviewer"] },
+      simulator: "reviewer",
+    });
+    expect(selectedBenchmarkPresets({ presets, presetSelection: selection }).map((preset) => preset.id))
+      .toEqual(["focused", "reviewer"]);
+    const simulatorOnly = resolveBenchmarkPresetSelection(presets, {
+      simulator: "focused", assertionPresets: [], configured: true,
+    });
+    expect(simulatorOnly).toEqual({ judge: { selected: [] }, simulator: "focused" });
+    expect(selectedBenchmarkPresets({ presets, presetSelection: simulatorOnly }).map((preset) => preset.id))
+      .toEqual(["focused"]);
+  });
+
+  it("rejects an unknown simulator preset and an unconfigured selection", async () => {
+    const presets = await loadedPresets();
+    expect(() => resolveBenchmarkPresetSelection(presets, {
+      simulator: "ghost", assertionPresets: [], configured: true,
+    })).toThrow('interaction.simulator.preset references unknown agent preset "ghost"');
+    expect(() => resolveBenchmarkPresetSelection(presets, {
+      simulator: "focused", assertionPresets: [], configured: false,
+    })).toThrow("selects an agent preset but declares no presets block");
+    expect(() => selectedBenchmarkPresets({
+      presets,
+      presetSelection: { judge: { selected: [] }, simulator: "ghost" },
+    })).toThrow("selects undeclared agent preset(s): ghost");
+  });
+
+  it("materializes the simulator preset in the run snapshot set", async () => {
+    const presets = await loadedPresets();
+    const selection = resolveBenchmarkPresetSelection(presets, {
+      simulator: "focused", assertionPresets: [], configured: true,
+    });
+    const selected = selectedBenchmarkPresets({ presets, presetSelection: selection });
+    const root = await suiteRoot();
+    await materializeBenchmarkPresets(selected, join(root, "snapshot"));
+    const materialized = JSON.parse(await readFile(join(root, "snapshot", "focused.json"), "utf8"));
+    expect(materialized).toEqual(presets.find((preset) => preset.id === "focused")!.definition);
+    expect((await stat(join(root, "snapshot", "focused.json"))).mode & 0o777).toBe(0o400);
+  });
+});

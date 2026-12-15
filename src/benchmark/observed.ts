@@ -11,7 +11,7 @@ import type { BenchmarkObservations } from "./observations.ts";
 
 export const OBSERVED_ROOTS: ReadonlySet<string> = new Set([
   "turns", "tools", "team", "graphs", "loops", "memory", "functions",
-  "hooks", "subagents", "skills", "references",
+  "hooks", "subagents", "skills", "references", "interactions",
 ]);
 
 const RESERVED_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);

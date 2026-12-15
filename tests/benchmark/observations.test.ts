@@ -58,3 +58,61 @@ describe("bounded observation schema", () => {
     }
   });
 });
+
+describe("observation interaction section", () => {
+  const interaction = {
+    responder: "script" as const,
+    asks: 2, answered: 1, aborted: 1, timedOut: 0, cancelled: 0,
+    unmatched: 0, invalid: 0, infraError: 0,
+  };
+  it("accepts bounded interaction counts and simulator identity", () => {
+    expect(parseBenchmarkObservations(observations({ interactions: interaction }))).toBeTruthy();
+    const simulator = observations({
+      interactions: {
+        ...interaction,
+        responder: "simulator",
+        answered: 2,
+        aborted: 0,
+        simulator: {
+          role: "sim-user", preset: "sim-preset", roleVerified: true, presetVerified: false,
+          inputTokens: 9, outputTokens: 4,
+        },
+      },
+    });
+    expect(parseBenchmarkObservations(simulator)).toEqual(simulator);
+  });
+
+  it("accepts ask totals past the 64-entry evidence cap with unknown simulator tokens", () => {
+    const capped = observations({
+      interactions: {
+        ...interaction,
+        responder: "simulator",
+        asks: 65,
+        answered: 65,
+        aborted: 0,
+        simulator: {
+          role: "sim-user", preset: null, roleVerified: true, presetVerified: false,
+          inputTokens: null, outputTokens: null,
+        },
+      },
+    });
+    expect(parseBenchmarkObservations(capped)).toEqual(capped);
+  });
+
+  it("rejects malformed interaction evidence instead of silently dropping it", () => {
+    for (const [label, value] of [
+      ["missing field", observations({ interactions: { ...interaction, infraError: undefined } as never })],
+      ["unknown responder", observations({ interactions: { ...interaction, responder: "human" } as never })],
+      ["negative count", observations({ interactions: { ...interaction, asks: -1 } })],
+      ["unknown field", observations({ interactions: { ...interaction, rules: 1 } as never })],
+      ["negative simulator tokens", observations({ interactions: { ...interaction, simulator: {
+        role: "r", preset: null, roleVerified: true, presetVerified: false, inputTokens: -1, outputTokens: null,
+      } } })],
+      ["long role label", observations({ interactions: { ...interaction, simulator: {
+        role: "r".repeat(201), preset: null, roleVerified: true, presetVerified: false, inputTokens: null, outputTokens: null,
+      } } })],
+    ] as const) {
+      expect(parseBenchmarkObservations(value), label).toBeUndefined();
+    }
+  });
+});

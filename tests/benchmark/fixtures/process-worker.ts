@@ -56,6 +56,31 @@ switch (mode) {
   case "cancelled-turn":
     await write({ ...result, status: "cancelled", turns: [turn(0, "partial")], output: "partial", stopReason: "turn_failed" });
     break;
+  case "interactions": {
+    const interaction = request.interaction!;
+    const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+    const answers = interaction.responder === "script"
+      ? [{ id: "confirm", selected: [], custom: process.env.BENCHMARK_TEST_ALLOWED ?? "yes" }]
+      : [{ id: "confirm", selected: ["yes"] }];
+    await write({
+      ...result,
+      interactions: {
+        responder: interaction.responder,
+        asks: [{
+          sequence: 1, questionIds: ["confirm"],
+          questions: [{ id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes"], truncated: false }],
+          ruleIds: interaction.responder === "script" ? ["confirm"] : [],
+          responder: interaction.responder,
+          outcome: "answered",
+          answers,
+          durationMs: 1,
+        }],
+        droppedAsks: 0,
+        counts,
+      },
+    });
+    break;
+  }
   case "observations": {
     await write({
       ...result,

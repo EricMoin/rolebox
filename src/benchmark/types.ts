@@ -54,6 +54,11 @@ export interface BenchmarkCase {
   stopWhen?: { contains?: string; regex?: string };
   assertions: BenchmarkAssertion[];
   workspace?: { fixture: string; checks?: string };
+  /**
+   * Case-level interaction script; a full replacement of the suite default,
+   * never a merge. Only a script responder accepts a case override.
+   */
+  interaction?: { script: BenchmarkInteractionScriptInput };
 }
 
 export interface BenchmarkHostPlugin {
@@ -100,10 +105,12 @@ export interface BenchmarkPresetRef {
   promptContains?: string;
 }
 
-/** Suite-level preset selection: target preset plus the judge preset set. */
+/** Suite-level preset selection: target preset, judge preset set, simulator. */
 export interface BenchmarkPresetSelection {
   target?: string;
   judge: { default?: string; selected: string[] };
+  /** Preset the interaction simulator composes; absent when unconfigured. */
+  simulator?: string;
 }
 
 /** Child evidence that the selected preset really composed the agent. */
@@ -163,6 +170,202 @@ export interface BenchmarkJudgeConfig {
   presets?: BenchmarkPresetRef[];
 }
 
+export type BenchmarkInteractionResponderKind = "script" | "simulator";
+
+/** One question as the host service presents it to an answerer. */
+export interface BenchmarkInteractionQuestion {
+  id: string;
+  question: string;
+  header?: string;
+  options?: Array<{ label: string; description?: string }>;
+  multiSelect?: boolean;
+}
+
+export interface BenchmarkInteractionMatch {
+  questionId?: string;
+  questionContains?: string;
+  questionRegex?: string;
+  headerContains?: string;
+  optionsContainAll?: string[];
+  optionsContainAny?: string[];
+  batchSize?: number;
+  any?: true;
+}
+
+export type BenchmarkInteractionAction =
+  | { kind: "answer"; selected?: string[]; custom?: string }
+  | { kind: "abort" }
+  | { kind: "timeout" };
+
+/** Normalized script rule: the authored answer/abort/timeout keys are folded into `action`. */
+export interface BenchmarkInteractionRule {
+  id: string;
+  match: BenchmarkInteractionMatch;
+  action: BenchmarkInteractionAction;
+}
+
+/** Folded rule: the authored answer/abort/timeout key is one action. */
+export interface BenchmarkInteractionScript {
+  onUnmatched: "error" | "abort" | "timeout";
+  rules: BenchmarkInteractionRule[];
+}
+
+/** Authored rule form as it appears in suite.yaml and case JSONL. */
+export interface BenchmarkInteractionRuleInput {
+  id: string;
+  match: BenchmarkInteractionMatch;
+  answer?: { selected?: string[]; custom?: string };
+  abort?: true;
+  timeout?: true;
+}
+
+/** Authored script; the loader validates it and the worker folds it. */
+export interface BenchmarkInteractionScriptInput {
+  onUnmatched: "error" | "abort" | "timeout";
+  rules: BenchmarkInteractionRuleInput[];
+}
+
+/** A simulator role frozen at suite load (its directory is never serialized). */
+export interface BenchmarkSimulatorRole {
+  id: string;
+  /** Authored reference: "./roles/x", "roles/x", or a declared role id. */
+  reference: string;
+  source: BenchmarkJudgeRoleSource;
+  /** Absolute role directory. Never serialized into plan/record/report. */
+  directory: string;
+  /** Snapshot digest captured at suite load. */
+  digest: string;
+}
+
+export interface BenchmarkInteractionSimulatorConfig {
+  provider: string;
+  model: string;
+  plugins: BenchmarkHostPlugin[];
+  env: string[];
+  timeoutMs: number;
+  role?: BenchmarkSimulatorRole;
+  preset?: BenchmarkPresetRef;
+}
+
+/** Frozen suite-level interaction condition. Present only when configured. */
+export interface BenchmarkInteractionConfig {
+  responder: BenchmarkInteractionResponderKind;
+  /** Suite default script (script responder only), in authored form. */
+  script?: BenchmarkInteractionScriptInput;
+  /** Simulator condition (simulator responder only). */
+  simulator?: BenchmarkInteractionSimulatorConfig;
+  /** sha256 over the default script and every case override, sorted by case id. */
+  scriptDigest?: string;
+}
+
+/** What the trial worker receives; no directories beyond the run snapshots. */
+export interface BenchmarkInteractionRequest {
+  responder: BenchmarkInteractionResponderKind;
+  /**
+   * The trial workspace. The simulator transport always boots its child in a
+   * private directory instead, so this value never reaches the child host.
+   */
+  workspace: string;
+  /** The same dsh installation anchor the trial host resolved. */
+  moduleRoot?: string;
+  /** Effective script for this case (case override applied). */
+  script?: BenchmarkInteractionScript;
+  /** Simulator route/timeout; role and preset identities travel separately. */
+  simulator?: {
+    provider: string;
+    model: string;
+    plugins: BenchmarkHostPlugin[];
+    env: string[];
+    timeoutMs: number;
+    roleId?: string;
+    preset?: BenchmarkPresetRef;
+  };
+  /** Absolute materialized simulator-role directory (run snapshot). */
+  simulatorRolesDirectory?: string;
+  /** Absolute materialized preset directory (run snapshot). */
+  simulatorPresetsDirectory?: string;
+  /** Scenario context handed to the simulator; never assertions or workspace. */
+  context: { caseId: string; turns: string[] };
+}
+
+export interface BenchmarkInteractionAnswer {
+  id: string;
+  selected: string[];
+  custom?: string;
+}
+
+export type BenchmarkInteractionAskOutcome =
+  | "answered"
+  | "aborted"
+  | "timed_out"
+  | "cancelled"
+  | "unmatched"
+  | "invalid"
+  | "infra_error";
+
+/** Evidence for one ask, bounded by the recording caps. */
+export interface BenchmarkInteractionAsk {
+  sequence: number;
+  questionIds: string[];
+  questions: Array<{
+    id: string;
+    header: string | null;
+    question: string;
+    multiSelect: boolean;
+    options: string[];
+    truncated: boolean;
+  }>;
+  /** Matched rule id per question; null for an unmatched/gated question; [] for a simulator. */
+  ruleIds: Array<string | null>;
+  responder: BenchmarkInteractionResponderKind;
+  outcome: BenchmarkInteractionAskOutcome;
+  /** Present only for `answered`; one item per question id, in request order. */
+  answers: BenchmarkInteractionAnswer[] | null;
+  durationMs: number;
+  diagnostic?: string;
+  simulator?: {
+    roleId: string | null;
+    presetId: string | null;
+    roleVerified: boolean;
+    presetVerified: boolean;
+    inputTruncated: boolean;
+    usage?: BenchmarkUsage;
+    activation?: BenchmarkRoleActivation;
+    presetActivation?: BenchmarkPresetActivation;
+    terminationConfirmed: boolean;
+  };
+}
+
+export interface BenchmarkInteractionEvidence {
+  responder: BenchmarkInteractionResponderKind;
+  /** Detailed asks, in order. At most 64; the rest are counted only. */
+  asks: BenchmarkInteractionAsk[];
+  droppedAsks: number;
+  counts: {
+    answered: number;
+    aborted: number;
+    timedOut: number;
+    cancelled: number;
+    unmatched: number;
+    invalid: number;
+    infraError: number;
+  };
+  fatal?: { status: "invalid" | "infra_error"; diagnostic: string };
+}
+
+/** Record-level condition, parent-owned and derived from the loaded suite. */
+export interface BenchmarkInteractionRecord {
+  responder: BenchmarkInteractionResponderKind;
+  scriptDigest: string | null;
+  simulator: {
+    provider: string;
+    model: string;
+    timeoutMs: number;
+    role: { id: string; digest: string } | null;
+    preset: { id: string; source: BenchmarkPresetSource; digest: string } | null;
+  } | null;
+}
+
 export interface BenchmarkSuite {
   schemaVersion: 2;
   id: string;
@@ -196,6 +399,25 @@ export interface BenchmarkSuite {
     preset?: string;
     /** Optional additional selectable judge agent preset ids. */
     presets?: string[];
+  };
+  /** Optional interaction responder; absent keeps the suite unchanged. */
+  interaction?: {
+    responder: BenchmarkInteractionResponderKind;
+    script?: BenchmarkInteractionScriptInput;
+    simulator?: {
+      provider: string;
+      model: string;
+      plugins: BenchmarkHostPlugin[];
+      env: string[];
+      timeoutMs: number;
+      /**
+       * Suite-relative role directory or a role id already declared by
+       * `judge.role`/`judge.roles`; never the target role or a teammate.
+       */
+      role?: string;
+      /** Declared agent preset id. */
+      preset?: string;
+    };
   };
   graders?: string;
   dataset: string;
@@ -260,8 +482,15 @@ export interface LoadedBenchmarkSuite {
   judge?: BenchmarkJudgeConfig;
   /** Every declared preset, frozen and validated, sorted by id. */
   presets?: BenchmarkPreset[];
-  /** Target/judge preset selection resolved at load time. */
+  /** Target/judge/simulator preset selection resolved at load time. */
   presetSelection?: BenchmarkPresetSelection;
+  /**
+   * Non-fatal diagnostic: selected presets that mount the ask tool while the
+   * suite configures no interaction responder. Sorted ids only; never digested.
+   */
+  presetsMountingAskToolWithoutResponder?: string[];
+  /** Frozen interaction condition; absent when the suite configures none. */
+  interaction?: BenchmarkInteractionConfig;
   digest: string;
   upgradedFromV1: boolean;
 }
@@ -273,12 +502,19 @@ export interface BenchmarkUsage {
   source: "host" | "unavailable";
 }
 
-export interface BenchmarkActivation {
+/**
+ * Verified host activation: the role prompt and wire route the child actually
+ * ran. Shared by the target trial, the judge and the interaction simulator.
+ */
+export interface BenchmarkRoleActivation {
   roleId: string;
   provider: string;
   model: string;
+  /** sha256 of the verified system prompt (+ system messages). */
   promptDigest: string;
 }
+
+export type BenchmarkActivation = BenchmarkRoleActivation;
 
 export interface BenchmarkWorkerRequest {
   protocolVersion: 2;
@@ -297,6 +533,8 @@ export interface BenchmarkWorkerRequest {
   preset?: BenchmarkPresetRef;
   /** Absolute directory holding the materialized preset definition. */
   presetsDirectory?: string;
+  /** Interaction condition for this trial; absent keeps the ask tool unmounted. */
+  interaction?: BenchmarkInteractionRequest;
 }
 
 export interface BenchmarkTurnOutput {
@@ -322,6 +560,8 @@ export interface BenchmarkWorkerResult {
   runtime?: { dshVersion: string; roleboxVersion: string };
   usage: BenchmarkUsage;
   observations?: BenchmarkObservations;
+  /** Ask evidence; present only when the trial had an interaction responder. */
+  interactions?: BenchmarkInteractionEvidence;
   durationMs: number;
   terminationConfirmed: boolean;
   diagnostic?: string;
@@ -343,14 +583,8 @@ export interface BenchmarkObservedEvidence {
   truncated: boolean;
 }
 
-/** What the judge child can actually verify about its own activation. */
-export interface BenchmarkJudgeHostActivation {
-  roleId: string;
-  provider: string;
-  model: string;
-  /** sha256 of the verified system prompt (+ system messages). */
-  promptDigest: string;
-}
+/** What a child can actually verify about its own activation (judge name kept). */
+export type BenchmarkJudgeHostActivation = BenchmarkRoleActivation;
 
 /** Evidence: host activation plus the parent-owned role snapshot digest. */
 export interface BenchmarkJudgeActivation extends BenchmarkJudgeHostActivation {
@@ -430,5 +664,7 @@ export interface BenchmarkRunRecord {
     presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
   };
   gradersDigest?: string;
+  /** Interaction condition; present only when the suite configures one. */
+  interaction?: BenchmarkInteractionRecord;
   trials: BenchmarkTrial[];
 }

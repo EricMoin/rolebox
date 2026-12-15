@@ -1,4 +1,7 @@
 import type {
+  BenchmarkInteractionAnswer,
+  BenchmarkInteractionAsk,
+  BenchmarkInteractionEvidence,
   BenchmarkPresetActivation,
   BenchmarkTurnOutput,
   BenchmarkWorkerRequest,
@@ -6,6 +9,7 @@ import type {
 } from "./types.ts";
 import { parseBenchmarkObservations } from "./observations.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
+import { parseJudgePresetActivation, parseRoleActivation } from "./judge.ts";
 
 const workerStatuses = new Set(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]);
 const stopReasons = new Set(["turns_complete", "stop_when", "turn_failed", "not_started"]);
@@ -44,6 +48,11 @@ export type PresetActivationReading =
 export type RuntimeReading =
   | { readonly kind: "absent" }
   | { readonly kind: "present"; readonly runtime: NonNullable<BenchmarkWorkerResult["runtime"]> }
+  | undefined;
+
+export type InteractionReading =
+  | { readonly kind: "absent" }
+  | { readonly kind: "present"; readonly evidence: BenchmarkInteractionEvidence }
   | undefined;
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -177,6 +186,230 @@ export function parseWorkerRuntime(value: unknown): RuntimeReading {
   };
 }
 
+const interactionResponders = new Set(["script", "simulator"]);
+const interactionOutcomes = new Set([
+  "answered", "aborted", "timed_out", "cancelled", "unmatched", "invalid", "infra_error",
+]);
+const MAX_INTERACTION_ASKS = 64;
+const MAX_INTERACTION_QUESTIONS = 16;
+const MAX_INTERACTION_LABELS = 8;
+const MAX_INTERACTION_LABEL = 200;
+const MAX_INTERACTION_TEXT = 500;
+const MAX_INTERACTION_CUSTOM = 4_096;
+const MAX_INTERACTION_DIAGNOSTIC = 4_096;
+const MAX_RULE_ID = 100;
+
+function isBoundedString(value: unknown, maximum: number, minimum = 0): value is string {
+  return typeof value === "string" && value.length >= minimum && value.length <= maximum;
+}
+
+function parseInteractionAnswer(value: unknown, questionId: string): BenchmarkInteractionAnswer | undefined {
+  if (!isObject(value) || value.id !== questionId) return undefined;
+  if (!Array.isArray(value.selected) || value.selected.length > MAX_INTERACTION_LABELS) return undefined;
+  const selected: string[] = [];
+  for (const label of value.selected) {
+    if (!isBoundedString(label, MAX_INTERACTION_LABEL, 1)) return undefined;
+    selected.push(label);
+  }
+  if (new Set(selected).size !== selected.length) return undefined;
+  if (value.custom !== undefined && !isBoundedString(value.custom, MAX_INTERACTION_CUSTOM)) return undefined;
+  return {
+    id: questionId,
+    selected,
+    ...(typeof value.custom === "string" ? { custom: value.custom } : {}),
+  };
+}
+
+function parseInteractionQuestion(value: unknown): BenchmarkInteractionAsk["questions"][number] | undefined {
+  if (!isObject(value)) return undefined;
+  if (!isBoundedString(value.id, MAX_INTERACTION_LABEL, 1)) return undefined;
+  if (value.header !== null && !isBoundedString(value.header, MAX_INTERACTION_LABEL)) return undefined;
+  if (!isBoundedString(value.question, MAX_INTERACTION_TEXT)) return undefined;
+  if (typeof value.multiSelect !== "boolean" || typeof value.truncated !== "boolean") return undefined;
+  if (!Array.isArray(value.options) || value.options.length > MAX_INTERACTION_LABELS) return undefined;
+  if (!value.options.every((label: unknown) => isBoundedString(label, MAX_INTERACTION_LABEL))) return undefined;
+  return {
+    id: value.id,
+    header: value.header,
+    question: value.question,
+    multiSelect: value.multiSelect,
+    options: [...value.options] as string[],
+    truncated: value.truncated,
+  };
+}
+
+function parseInteractionAsk(
+  value: unknown,
+  responder: BenchmarkInteractionEvidence["responder"],
+  sequence: number,
+  simulator: BenchmarkWorkerRequest["interaction"],
+): BenchmarkInteractionAsk | undefined {
+  if (!isObject(value)) return undefined;
+  if (value.sequence !== sequence) return undefined;
+  if (value.responder !== responder) return undefined;
+  if (typeof value.outcome !== "string" || !interactionOutcomes.has(value.outcome)) return undefined;
+  if (typeof value.durationMs !== "number" || !Number.isFinite(value.durationMs) || value.durationMs < 0) return undefined;
+  if (value.diagnostic !== undefined && !isBoundedString(value.diagnostic, MAX_INTERACTION_DIAGNOSTIC)) return undefined;
+  if (!Array.isArray(value.questionIds) || value.questionIds.length === 0 || value.questionIds.length > MAX_INTERACTION_QUESTIONS) return undefined;
+  if (!value.questionIds.every((id: unknown) => isBoundedString(id, MAX_INTERACTION_LABEL, 1))) return undefined;
+  const questionIds = value.questionIds as string[];
+  if (new Set(questionIds).size !== questionIds.length) return undefined;
+  if (!Array.isArray(value.questions) || value.questions.length > MAX_INTERACTION_QUESTIONS) return undefined;
+  const questions = value.questions.map(parseInteractionQuestion);
+  if (questions.some((question) => question === undefined)) return undefined;
+  const boundedQuestions = questions as BenchmarkInteractionAsk["questions"];
+  if (boundedQuestions.length !== questionIds.length
+    || boundedQuestions.some((question, index) => question.id !== questionIds[index])) return undefined;
+  if (!Array.isArray(value.ruleIds) || value.ruleIds.length > MAX_INTERACTION_QUESTIONS) return undefined;
+  const ruleIds: Array<string | null> = [];
+  for (const ruleId of value.ruleIds) {
+    if (ruleId !== null && !isBoundedString(ruleId, MAX_RULE_ID, 1)) return undefined;
+    ruleIds.push(ruleId);
+  }
+  if (responder === "script") {
+    if (ruleIds.length !== questionIds.length) return undefined;
+  } else if (ruleIds.length !== 0) return undefined;
+  let answers: BenchmarkInteractionAnswer[] | null = null;
+  if (value.outcome === "answered") {
+    if (!Array.isArray(value.answers) || value.answers.length !== questionIds.length) return undefined;
+    const parsed = value.answers.map((answer: unknown, index: number) => parseInteractionAnswer(answer, questionIds[index]!));
+    if (parsed.some((answer) => answer === undefined)) return undefined;
+    answers = parsed as BenchmarkInteractionAnswer[];
+  } else if (value.answers !== null) return undefined;
+  let simulatorDetail: BenchmarkInteractionAsk["simulator"];
+  if (value.simulator !== undefined) {
+    if (responder !== "simulator" || simulator?.simulator === undefined) return undefined;
+    if (!isObject(value.simulator)) return undefined;
+    const detail = value.simulator;
+    const roleId = detail.roleId === null
+      ? null
+      : isBoundedString(detail.roleId, 128, 1) ? detail.roleId : undefined;
+    if (roleId === undefined) return undefined;
+    const presetId = detail.presetId === null
+      ? null
+      : isBoundedString(detail.presetId, 128, 1) ? detail.presetId : undefined;
+    if (presetId === undefined) return undefined;
+    if (roleId !== (simulator.simulator.roleId ?? null)) return undefined;
+    if (presetId !== (simulator.simulator.preset?.id ?? null)) return undefined;
+    if (typeof detail.roleVerified !== "boolean" || typeof detail.presetVerified !== "boolean") return undefined;
+    if (typeof detail.inputTruncated !== "boolean" || typeof detail.terminationConfirmed !== "boolean") return undefined;
+    if (detail.roleVerified && roleId === null) return undefined;
+    if (detail.presetVerified && presetId === null) return undefined;
+    const usage = detail.usage === undefined ? undefined : parseWorkerUsage(detail.usage);
+    if (detail.usage !== undefined && usage === undefined) return undefined;
+    const activation = detail.activation === undefined ? undefined : parseRoleActivation(detail.activation);
+    if (detail.activation !== undefined && activation === undefined) return undefined;
+    if (detail.roleVerified && (activation === undefined || activation.roleId !== roleId)) return undefined;
+    const presetActivation = detail.presetActivation === undefined
+      ? undefined : parseJudgePresetActivation(detail.presetActivation);
+    if (detail.presetActivation !== undefined && presetActivation === undefined) return undefined;
+    if (detail.presetVerified) {
+      const configured = simulator.simulator.preset;
+      if (!configured || !presetActivation
+        || presetActivation.id !== configured.id
+        || presetActivation.digest !== configured.digest) return undefined;
+    }
+    simulatorDetail = {
+      roleId,
+      presetId,
+      roleVerified: detail.roleVerified,
+      presetVerified: detail.presetVerified,
+      inputTruncated: detail.inputTruncated,
+      terminationConfirmed: detail.terminationConfirmed,
+      ...(usage ? { usage } : {}),
+      ...(activation ? { activation } : {}),
+      ...(presetActivation ? { presetActivation } : {}),
+    };
+  }
+  return {
+    sequence,
+    questionIds,
+    questions: boundedQuestions,
+    ruleIds,
+    responder,
+    outcome: value.outcome as BenchmarkInteractionAsk["outcome"],
+    answers,
+    durationMs: value.durationMs,
+    ...(typeof value.diagnostic === "string" ? { diagnostic: value.diagnostic } : {}),
+    ...(simulatorDetail ? { simulator: simulatorDetail } : {}),
+  };
+}
+
+/**
+ * Strictly validate bounded ask evidence. `undefined` is a protocol failure
+ * (the whole worker result is rejected); `absent` means the worker reported no
+ * interaction evidence at all.
+ */
+export function parseWorkerInteractions(
+  value: unknown,
+  request: BenchmarkWorkerRequest,
+  status?: BenchmarkWorkerResult["status"],
+): InteractionReading {
+  if (value === undefined) return { kind: "absent" };
+  const interaction = request.interaction;
+  if (interaction === undefined || !isObject(value)) return undefined;
+  const record = value;
+  if (typeof record.responder !== "string" || !interactionResponders.has(record.responder)) return undefined;
+  const responder = record.responder as BenchmarkInteractionEvidence["responder"];
+  if (responder !== interaction.responder) return undefined;
+  if (!Array.isArray(record.asks) || record.asks.length > MAX_INTERACTION_ASKS) return undefined;
+  if (typeof record.droppedAsks !== "number" || !Number.isSafeInteger(record.droppedAsks) || record.droppedAsks < 0) return undefined;
+  const asks: BenchmarkInteractionAsk[] = [];
+  for (const [index, ask] of record.asks.entries()) {
+    const parsed = parseInteractionAsk(ask, responder, index + 1, interaction);
+    if (!parsed) return undefined;
+    asks.push(parsed);
+  }
+  if (!isObject(record.counts)) return undefined;
+  const countsRecord = record.counts;
+  const countKeys = ["answered", "aborted", "timedOut", "cancelled", "unmatched", "invalid", "infraError"] as const;
+  if (Object.keys(countsRecord).length !== countKeys.length) return undefined;
+  let total = 0;
+  const counts = {} as BenchmarkInteractionEvidence["counts"];
+  for (const key of countKeys) {
+    const count = countsRecord[key];
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined;
+    counts[key] = count;
+    total += count;
+  }
+  // A detailed ask cannot appear in `asks` without its own outcome count.
+  if (total !== asks.length + record.droppedAsks) return undefined;
+  const counted = {
+    answered: asks.filter((ask) => ask.outcome === "answered").length,
+    aborted: asks.filter((ask) => ask.outcome === "aborted").length,
+    timed_out: asks.filter((ask) => ask.outcome === "timed_out").length,
+    cancelled: asks.filter((ask) => ask.outcome === "cancelled").length,
+    unmatched: asks.filter((ask) => ask.outcome === "unmatched").length,
+    invalid: asks.filter((ask) => ask.outcome === "invalid").length,
+    infra_error: asks.filter((ask) => ask.outcome === "infra_error").length,
+  };
+  if (counted.answered > counts.answered || counted.aborted > counts.aborted
+    || counted.timed_out > counts.timedOut || counted.cancelled > counts.cancelled
+    || counted.unmatched > counts.unmatched || counted.invalid > counts.invalid
+    || counted.infra_error > counts.infraError) return undefined;
+  let fatal: BenchmarkInteractionEvidence["fatal"];
+  if (record.fatal !== undefined) {
+    if (!isObject(record.fatal)) return undefined;
+    const fatalRecord = record.fatal;
+    const fatalStatus = fatalRecord.status;
+    if (fatalStatus !== "invalid" && fatalStatus !== "infra_error") return undefined;
+    if (!isBoundedString(fatalRecord.diagnostic, MAX_INTERACTION_DIAGNOSTIC, 1)) return undefined;
+    if (Object.keys(fatalRecord).length !== 2) return undefined;
+    if (status !== undefined && status !== fatalStatus) return undefined;
+    fatal = { status: fatalStatus, diagnostic: fatalRecord.diagnostic };
+  }
+  return {
+    kind: "present",
+    evidence: {
+      responder,
+      asks,
+      droppedAsks: record.droppedAsks,
+      counts,
+      ...(fatal ? { fatal } : {}),
+    },
+  };
+}
+
 export function parseWorkerResult(
   value: unknown,
   request: BenchmarkWorkerRequest,
@@ -193,11 +426,22 @@ export function parseWorkerResult(
   if (presetActivation === undefined) return undefined;
   const runtime = parseWorkerRuntime(record.runtime);
   if (runtime === undefined) return undefined;
+  const interactions = parseWorkerInteractions(record.interactions, request, envelope.status);
+  if (interactions === undefined) return undefined;
+  // A trial that ran a responder but serialized no evidence cannot be trusted
+  // once it claims completion (the record cross-check requires it).
+  if (envelope.status === "completed" && request.interaction !== undefined && interactions.kind === "absent") {
+    return undefined;
+  }
   let observations: BenchmarkWorkerResult["observations"];
   if (record.observations !== undefined) {
     observations = parseBenchmarkObservations(record.observations);
     if (!observations) return undefined;
   }
+  // The observation section and the detailed evidence must describe the same
+  // responder; a mismatch is a protocol failure, not a degraded observation.
+  if (observations?.interactions !== undefined && interactions.kind === "present"
+    && observations.interactions.responder !== interactions.evidence.responder) return undefined;
   return {
     protocolVersion: 2,
     status: envelope.status,
@@ -215,6 +459,7 @@ export function parseWorkerResult(
     ...(activation.kind === "present" ? { activation: activation.activation } : {}),
     ...(presetActivation.kind === "present" ? { presetActivation: presetActivation.activation } : {}),
     ...(runtime.kind === "present" ? { runtime: runtime.runtime } : {}),
+    ...(interactions.kind === "present" ? { interactions: interactions.evidence } : {}),
     ...(observations ? { observations } : {}),
     ...(envelope.diagnostic === undefined ? {} : { diagnostic: envelope.diagnostic }),
   };

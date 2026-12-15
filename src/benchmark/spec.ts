@@ -6,6 +6,11 @@ import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
 import { canonicalJson, sha256Hex } from "./digest.ts";
 import { BenchmarkSpecError } from "./errors.ts";
+import {
+  BENCHMARK_ASK_USER_MODULE,
+  interactionScriptDigest,
+  validateInteractionScript,
+} from "./interaction.ts";
 import { assertJsonSchemaDocument } from "./json-schema.ts";
 import { parseObservedSelector } from "./observed.ts";
 import { benchmarkObservationsSchema } from "./observations.ts";
@@ -23,10 +28,12 @@ import type {
   BenchmarkFileSnapshot,
   BenchmarkGraderTest,
   BenchmarkHostPlugin,
+  BenchmarkInteractionConfig,
   BenchmarkJudgeConfig,
   BenchmarkJudgeRole,
   BenchmarkPreset,
   BenchmarkPresetSelection,
+  BenchmarkSimulatorRole,
   BenchmarkSuite,
   BenchmarkWorkspaceInput,
   LoadedBenchmarkGraders,
@@ -58,6 +65,48 @@ const presetsSchema = z.object({
     patches: z.array(nonempty).max(8).optional(),
   }).strict()).max(16).optional(),
   expectPromptContains: z.record(identifier, presetMarker).optional(),
+}).strict();
+
+/** One interaction rule: exactly one of answer/abort/timeout is validated below. */
+const interactionAnswerSchema = z.object({
+  selected: z.array(z.string().min(1).max(200).refine(validUnicode)).min(1).max(8).optional(),
+  custom: z.string().min(1).max(4_096).refine(validUnicode).optional(),
+}).strict();
+
+const interactionRuleSchema = z.object({
+  id: identifier,
+  match: z.object({
+    questionId: z.string().min(1).max(200).refine(validUnicode).optional(),
+    questionContains: z.string().min(1).max(1_024).refine(validUnicode).optional(),
+    questionRegex: z.string().min(1).max(1_024).refine(validUnicode).optional(),
+    headerContains: z.string().min(1).max(200).refine(validUnicode).optional(),
+    optionsContainAll: z.array(z.string().min(1).max(200).refine(validUnicode)).min(1).max(8).optional(),
+    optionsContainAny: z.array(z.string().min(1).max(200).refine(validUnicode)).min(1).max(8).optional(),
+    batchSize: z.number().int().min(1).max(16).optional(),
+    any: z.literal(true).optional(),
+  }).strict(),
+  answer: interactionAnswerSchema.optional(),
+  abort: z.literal(true).optional(),
+  timeout: z.literal(true).optional(),
+}).strict();
+
+const interactionScriptSchema = z.object({
+  onUnmatched: z.enum(["error", "abort", "timeout"]).default("error"),
+  rules: z.array(interactionRuleSchema).min(1).max(64),
+}).strict();
+
+const interactionSchema = z.object({
+  responder: z.enum(["script", "simulator"]),
+  script: interactionScriptSchema.optional(),
+  simulator: z.object({
+    provider: nonempty,
+    model: nonempty,
+    plugins: z.array(pluginSchema).max(32).default([]),
+    env: z.array(environmentName).max(64).default([]),
+    timeoutMs: z.number().int().min(1_000).max(600_000).default(60_000),
+    role: z.string().trim().min(1).max(1_024).optional(),
+    preset: identifier.optional(),
+  }).strict().optional(),
 }).strict();
 
 const suiteSchema = z.object({
@@ -93,6 +142,7 @@ const suiteSchema = z.object({
     /** Additional selectable judge agent preset ids. */
     presets: z.array(identifier).max(8).optional(),
   }).strict().optional(),
+  interaction: interactionSchema.optional(),
   graders: workspacePath.optional(),
   dataset: nonempty.default("cases.jsonl"),
   run: z.object({
@@ -165,6 +215,7 @@ const caseSchema = z.object({
   }).strict().refine((value) => value.contains !== undefined || value.regex !== undefined, "stopWhen requires contains or regex").optional(),
   assertions: z.array(assertionSchema).min(1).max(64),
   workspace: z.object({ fixture: workspacePath, checks: workspacePath.optional() }).strict().optional(),
+  interaction: z.object({ script: interactionScriptSchema }).strict().optional(),
 }).strict().refine((value) => (value.prompt + (value.turns ?? []).join("")).length <= 262_144,
   "case prompts exceed the 256 KiB prompt budget");
 
@@ -218,6 +269,11 @@ export { BenchmarkSpecError } from "./errors.ts";
 
 function fail(message: string): never {
   throw new BenchmarkSpecError(message);
+}
+
+/** Interaction validation messages are already self-describing. */
+function interactionMessage(error: unknown): string {
+  return error instanceof Error && error.message.length > 0 ? error.message : "the interaction configuration is invalid";
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -507,6 +563,76 @@ function caseDigestPart(item: BenchmarkCase, workspaces: Record<string, Benchmar
     workspace: workspace
       ? { fixture: workspace.fixture.digest, ...(workspace.checks ? { checks: workspace.checks.digest } : {}) }
       : null,
+    ...(item.interaction ? { interaction: item.interaction.script } : {}),
+  };
+}
+
+/**
+ * Resolve and freeze the optional simulator role.
+ *
+ * A reference containing `/` is a suite-relative role directory with the same
+ * rules as `target.role`; any other reference must be a role id already declared
+ * by `judge.role`/`judge.roles`. The target role and its teammates may never act
+ * as the simulated user, so they are excluded from the candidate set: the
+ * simulated user must be independent of the role under test. Its contents enter
+ * the suite digest only as an id, so a role revision is identified by its own
+ * digest (like judge roles).
+ */
+async function freezeSimulatorRole(
+  directory: string,
+  candidates: ReadonlyMap<string, JudgeRoleCandidate>,
+  targetRoles: ReadonlyArray<{ id: string; directory: string }>,
+  reference: string,
+  route: { provider: string; model: string },
+): Promise<BenchmarkSimulatorRole> {
+  const forbiddenIds = new Set(targetRoles.map((role) => role.id));
+  const forbiddenDirectories = new Set(targetRoles.map((role) => resolve(role.directory)));
+  const allowedIds = [...candidates.keys()].filter((id) => !forbiddenIds.has(id)).sort().join(", ") || "none";
+  let candidate: { id: string; reference: string; source: BenchmarkSimulatorRole["source"]; directory: string };
+  if (reference.includes("/")) {
+    const resolved = await resolveSuiteDirectory(directory, reference, "interaction.simulator.role");
+    const id = basename(resolved);
+    if (!isBenchmarkRoleId(id)) fail("Simulator role directory must have a valid role identifier");
+    if (forbiddenDirectories.has(resolve(resolved))) {
+      fail(`The simulated user role must be independent: "${reference}" is the target role or one of its teammates.`);
+    }
+    const clash = candidates.get(id);
+    if (clash && resolve(clash.directory) !== resolve(resolved)) {
+      fail(`Simulator role "${id}" is declared by two different directories`);
+    }
+    candidate = { id, reference, source: "directory", directory: resolved };
+  } else {
+    if (forbiddenIds.has(reference)) {
+      fail(`The simulated user role must be independent: "${reference}" is the target role or one of its teammates.`);
+    }
+    const found = candidates.get(reference);
+    if (found === undefined) {
+      fail(`Unknown simulator role "${reference}"; valid simulator roles: ${allowedIds}`);
+    }
+    candidate = { id: found.id, reference: found.reference, source: "declared", directory: found.directory };
+  }
+  let config: Record<string, unknown>;
+  try {
+    config = await readBenchmarkRoleConfig(candidate.directory);
+  } catch (error) {
+    fail(`Simulator role "${candidate.id}": ${error instanceof Error ? error.message : "role.yaml could not be read"}`);
+  }
+  const model = config.model;
+  if (typeof model === "string" && model !== route.model && model !== `${route.provider}/${route.model}`) {
+    fail(`Simulator role "${candidate.id}" declares model "${model}" but the simulator route is "${route.provider}/${route.model}"`);
+  }
+  let snapshot;
+  try {
+    snapshot = await snapshotBenchmarkRole(candidate.directory);
+  } catch (error) {
+    fail(`Simulator role "${candidate.id}": ${error instanceof Error ? error.message : "the role could not be snapshotted"}`);
+  }
+  return {
+    id: candidate.id,
+    reference: candidate.reference,
+    source: candidate.source,
+    directory: candidate.directory,
+    digest: snapshot.digest,
   };
 }
 
@@ -530,6 +656,20 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   }
   const suite: BenchmarkSuite = parse(suiteSchema, raw, "Suite configuration");
   validateEnvironmentNames(suite.host.env, "host.env");
+  if (suite.interaction?.responder === "script") {
+    if (suite.interaction.script === undefined) fail("interaction.responder=script requires interaction.script");
+    if (suite.interaction.simulator !== undefined) fail("interaction.responder=script must not configure interaction.simulator");
+    try { validateInteractionScript(suite.interaction.script); }
+    catch (error) { fail(interactionMessage(error)); }
+  } else if (suite.interaction !== undefined) {
+    const simulator = suite.interaction.simulator;
+    if (simulator === undefined) fail("interaction.responder=simulator requires interaction.simulator");
+    if (suite.interaction.script !== undefined) fail("interaction.responder=simulator must not configure interaction.script");
+    validateEnvironmentNames(simulator.env, "interaction.simulator.env");
+    if (simulator.timeoutMs > Math.floor(suite.run.timeoutMs / 2)) {
+      fail("interaction.simulator.timeoutMs must not exceed half of run.timeoutMs, so an independent answer cannot consume the target's execution budget");
+    }
+  }
 
   // The module root is resolved before preset declarations: the declaration
   // YAML dialect and the runtime module check both anchor to it.
@@ -573,6 +713,11 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   const roleDirectories = [primaryDirectory, ...teammateDirectories];
   const roleIds = roleDirectories.map((roleDirectory) => roleDirectory.split(sep).pop()!);
   const primaryRoleId = roleIds[0]!;
+  const declaredRoles = roleDirectories.map((roleDirectory, index) => ({
+    id: roleIds[index]!,
+    directory: roleDirectory,
+    reference: index === 0 ? suite.target.role : suite.target.teammates[index - 1]!,
+  }));
   for (const [index, roleId] of roleIds.entries()) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
       fail(`Role directory ${index === 0 ? "target.role" : `target.teammates[${index - 1}]`} must have a valid role identifier`);
@@ -630,15 +775,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   }
   // Candidate judge roles always include the declared target roles, so an
   // assertion (or grader sample) can select one without a duplicate directory.
-  const judgeRoleResolution = await resolveJudgeRoleCandidates(
-    directory,
-    roleDirectories.map((roleDirectory, index) => ({
-      id: roleIds[index]!,
-      directory: roleDirectory,
-      reference: index === 0 ? suite.target.role : suite.target.teammates[index - 1]!,
-    })),
-    suite.judge,
-  );
+  const judgeRoleResolution = await resolveJudgeRoleCandidates(directory, declaredRoles, suite.judge);
 
   const assertionJudgeRoles = new Set<string>();
   const assertionJudgePresets = new Set<string>();
@@ -740,6 +877,16 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
         }
       }
     }
+    if (item.interaction !== undefined) {
+      if (suite.interaction === undefined) {
+        fail(`Case line ${index + 1} declares interaction but the suite configures none`);
+      }
+      if (suite.interaction.responder === "simulator") {
+        fail(`Case line ${index + 1} must not declare interaction for a simulator responder; a case override replaces a script only`);
+      }
+      try { validateInteractionScript(item.interaction.script); }
+      catch (error) { fail(`Case line ${index + 1}: ${interactionMessage(error)}`); }
+    }
     if (item.workspace) {
       const workspace: BenchmarkWorkspaceInput = {
         fixture: await workspaceSnapshot(item.workspace.fixture),
@@ -753,6 +900,61 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     if (cases.length > 1_000) fail("Case dataset exceeds the 1000-case limit");
   }
   if (!cases.length) fail("Case dataset must contain at least one case");
+
+  // Freeze the interaction condition. The default script and every case override
+  // were validated above; the simulator route, role and preset are resolved and
+  // digested here, before any run record can exist.
+  let interaction: BenchmarkInteractionConfig | undefined;
+  let simulatorPreset: BenchmarkPreset | undefined;
+  if (suite.interaction !== undefined) {
+    if (suite.interaction.responder === "script") {
+      const script = suite.interaction.script!;
+      const overrides = cases
+        .filter((item) => item.interaction !== undefined)
+        .map((item) => ({ id: item.id, script: item.interaction!.script }));
+      interaction = { responder: "script", script, scriptDigest: interactionScriptDigest(script, overrides) };
+    } else {
+      const simulator = suite.interaction.simulator!;
+      const simulatorEnv = simulator.env.length > 0 ? simulator.env : suite.host.env;
+      const simulatorPlugins = simulator.plugins.length > 0
+        ? await resolvePlugins(simulator.plugins, new Set(simulatorEnv), "interaction.simulator.plugins", directory)
+        : {
+          resolved: hostPlugins.resolved.map((plugin) => ({ ...plugin, config: { ...plugin.config } })),
+          descriptor: hostPlugins.descriptor,
+        };
+      if (simulatorPlugins.resolved.length === 0) fail("interaction.simulator requires provider plugins");
+      if (simulator.plugins.length === 0) {
+        for (const [index, plugin] of simulatorPlugins.resolved.entries()) {
+          validateConfig(plugin.config, new Set(simulatorEnv), `interaction.simulator.plugins[${index}].config`);
+        }
+      }
+      const role = simulator.role === undefined
+        ? undefined
+        : await freezeSimulatorRole(directory, judgeRoleResolution.candidates, declaredRoles, simulator.role, {
+          provider: simulator.provider,
+          model: simulator.model,
+        });
+      if (simulator.preset !== undefined) {
+        if (suite.presets === undefined) fail("Suite configuration selects an agent preset but declares no presets block");
+        requirePreset(simulator.preset, "interaction.simulator.preset");
+      }
+      simulatorPreset = simulator.preset === undefined
+        ? undefined
+        : presets.find((candidate) => candidate.id === simulator.preset);
+      interaction = {
+        responder: "simulator",
+        simulator: {
+          provider: simulator.provider,
+          model: simulator.model,
+          plugins: simulatorPlugins.resolved,
+          env: simulatorEnv,
+          timeoutMs: simulator.timeoutMs,
+          ...(role !== undefined ? { role } : {}),
+          ...(simulatorPreset !== undefined ? { preset: presetRef(simulatorPreset) } : {}),
+        },
+      };
+    }
+  }
 
   // Freeze the selected judge roles: the configured set plus every role named
   // by a case assertion. Role contents are identified by their own digests, so
@@ -894,6 +1096,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       }
       : {}),
     assertionPresets: [...assertionJudgePresets, ...graderAssertionPresets].sort(),
+    ...(suite.interaction?.simulator?.preset !== undefined ? { simulator: suite.interaction.simulator.preset } : {}),
     configured: suite.presets !== undefined,
   });
   const judgePresets = presetSelection.judge.selected.flatMap((id) => {
@@ -910,6 +1113,21 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   const targetPreset = suite.target.preset !== undefined
     ? presets.find((preset) => preset.id === suite.target.preset)
     : undefined;
+  // A selected preset that mounts the ask tool without an interaction condition
+  // keeps loading: the tool row never activates because its `userQuestions`
+  // injection is unsatisfied, which is the documented no-answerer semantic. The
+  // warning is derived, non-fatal and deliberately outside the suite digest; a
+  // simulator preset cannot exist without interaction, so it is not consulted.
+  const selectedPresetIds = new Set<string>([
+    ...(presetSelection.target !== undefined ? [presetSelection.target] : []),
+    ...presetSelection.judge.selected,
+  ]);
+  const presetsMountingAskToolWithoutResponder = interaction !== undefined
+    ? []
+    : presets
+      .filter((preset) => selectedPresetIds.has(preset.id) && preset.requiredModules.includes(BENCHMARK_ASK_USER_MODULE))
+      .map((preset) => preset.id)
+      .sort();
 
   const suiteDigest = sha256Hex(canonicalJson({
     schemaVersion: suite.schemaVersion,
@@ -946,6 +1164,29 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
           : {}),
       }
       : null,
+    ...(interaction !== undefined ? {
+      interaction: {
+        responder: interaction.responder,
+        script: interaction.script ?? null,
+        simulator: interaction.simulator === undefined
+          ? null
+          : {
+            provider: interaction.simulator.provider,
+            model: interaction.simulator.model,
+            plugins: suite.interaction!.simulator!.plugins.length > 0
+              ? interaction.simulator.plugins.map((plugin) => ({
+                module: plugin.sourceDigest ? `local:${plugin.sourceDigest}` : plugin.module,
+                ...(plugin.sourceDigest ? { sourceDigest: plugin.sourceDigest } : {}),
+                config: plugin.config,
+              }))
+              : hostPlugins.descriptor,
+            env: [...interaction.simulator.env].sort(),
+            timeoutMs: interaction.simulator.timeoutMs,
+            roleId: interaction.simulator.role?.id ?? null,
+            preset: simulatorPreset === undefined ? null : presetDigestRef(simulatorPreset),
+          },
+      },
+    } : {}),
     cases: cases.map((item) => caseDigestPart(item, workspaces)),
     run: suite.run,
   }));
@@ -963,5 +1204,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     ...(judge ? { judge } : {}),
     presets,
     presetSelection,
+    ...(presetsMountingAskToolWithoutResponder.length > 0 ? { presetsMountingAskToolWithoutResponder } : {}),
+    ...(interaction !== undefined ? { interaction } : {}),
   };
 }

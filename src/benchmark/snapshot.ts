@@ -342,23 +342,34 @@ export async function materializeBenchmarkRole(snapshot: BenchmarkRoleSnapshot, 
 }
 
 /**
- * Snapshot each judge role. A role that is also a declared target role reuses
- * that target snapshot; every other role is snapshotted from its own directory.
- * Both paths require the load-time identity and digest, so a judge role edited
- * after the suite was loaded aborts the run instead of grading a stale role.
+ * Snapshot roles that were frozen at load with their own digest.
+ *
+ * A role that is also a declared target role reuses that target snapshot; every
+ * other role is snapshotted from its own directory. Both paths require the
+ * load-time identity and digest, so a role edited after the suite was loaded
+ * aborts the run instead of evaluating a stale role.
  */
-export async function snapshotBenchmarkJudgeRoles(
+export async function snapshotBenchmarkRolesByDigest(
   roles: ReadonlyArray<{ id: string; directory: string; digest: string }>,
   known: ReadonlyMap<string, BenchmarkRoleSnapshot> = new Map(),
+  label = "Judge role",
 ): Promise<BenchmarkRoleSnapshot[]> {
   const snapshots: BenchmarkRoleSnapshot[] = [];
   for (const role of roles) {
     const snapshot = known.get(resolve(role.directory)) ?? await snapshotBenchmarkRole(role.directory);
-    if (snapshot.roleId !== role.id) throw new Error(`Judge role "${role.id}" does not match its snapshot`);
-    if (snapshot.digest !== role.digest) throw new Error(`Judge role "${role.id}" changed after the suite was loaded`);
+    if (snapshot.roleId !== role.id) throw new Error(`${label} "${role.id}" does not match its snapshot`);
+    if (snapshot.digest !== role.digest) throw new Error(`${label} "${role.id}" changed after the suite was loaded`);
     snapshots.push(snapshot);
   }
   return snapshots;
+}
+
+/** Snapshot each judge role (see `snapshotBenchmarkRolesByDigest`). */
+export async function snapshotBenchmarkJudgeRoles(
+  roles: ReadonlyArray<{ id: string; directory: string; digest: string }>,
+  known: ReadonlyMap<string, BenchmarkRoleSnapshot> = new Map(),
+): Promise<BenchmarkRoleSnapshot[]> {
+  return snapshotBenchmarkRolesByDigest(roles, known, "Judge role");
 }
 
 /** Materialize snapshots under `<rolesDirectory>/<roleId>/...`. */

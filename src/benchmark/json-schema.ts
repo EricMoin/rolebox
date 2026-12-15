@@ -307,6 +307,38 @@ export function validateJsonInstance(schema: JsonSchemaDocument, value: unknown)
 export type JsonExtraction = { readonly found: true; readonly value: JsonValue } | { readonly found: false };
 
 /**
+ * Strict single-document extraction for judge and simulator answers.
+ *
+ * Only two forms are accepted: the whole trimmed text is one JSON document, or
+ * the whole trimmed text is exactly one fenced ```json block. Surrounding prose
+ * or a second document is not a partial parse, it is invalid.
+ */
+export function extractExclusiveJsonDocument(text: string): JsonExtraction {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try { return { found: true, value: JSON.parse(trimmed) as JsonValue }; }
+    catch { return { found: false }; }
+  }
+  const lines = text.split(/\r?\n/);
+  const starts: number[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (line.trimEnd() === "```json") starts.push(index);
+  }
+  if (starts.length !== 1) return { found: false };
+  const start = starts[0]!;
+  let end = -1;
+  for (let index = start + 1; index < lines.length; index++) {
+    if (lines[index]!.trimEnd() === "```") { end = index; break; }
+  }
+  if (end < 0) return { found: false };
+  const block = lines.slice(start, end + 1).join("\n").trim();
+  if (trimmed !== block) return { found: false };
+  try {
+    return { found: true, value: JSON.parse(lines.slice(start + 1, end).join("\n")) as JsonValue };
+  } catch { return { found: false }; }
+}
+
+/**
  * Deterministic JSON extraction shared by `json_schema` grading and the judge.
  *
  * 1. Trimmed text starting with `{` or `[` parses as a whole document.

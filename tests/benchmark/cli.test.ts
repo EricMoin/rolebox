@@ -7,15 +7,18 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dump, load } from "js-yaml";
 import { doctorDshRuntime, resolveDshRuntime } from "../../src/benchmark/hosts/dsh.ts";
+import { loadPresetDialect } from "../../src/benchmark/preset.ts";
 import type { BenchmarkComparison } from "../../src/benchmark/compare.ts";
 import type { BenchmarkRunSummary } from "../../src/benchmark/report.ts";
 import type { BenchmarkRunRecord, BenchmarkSuite } from "../../src/benchmark/types.ts";
+import { presetDeclaration } from "./fixtures/presets.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const entry = process.env.ROLEBOX_BENCH_TEST_ENTRY ? resolve(process.env.ROLEBOX_BENCH_TEST_ENTRY) : join(repository, "src", "cli", "main.ts");
 const provider = fileURLToPath(new URL("./fixtures/scripted-dsh-provider.mjs", import.meta.url));
 const packageVersion = (JSON.parse(await readFile(join(repository, "package.json"), "utf8")) as { version: string }).version;
 const available = doctorDshRuntime().available;
+const presetCliAvailable = await loadPresetDialect().then(() => true, () => false);
 let root: string;
 let suiteDirectory: string;
 let env: Record<string, string>;
@@ -339,4 +342,110 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
       finally { clearTimeout(timer); }
     }
   }, 120_000);
+});
+
+describe.skipIf(!available)("benchmark CLI interaction output", () => {
+  it("prints the interaction condition, runtime availability and no keys when unconfigured", async () => {
+    await initialize();
+    await configure();
+    const suitePath = join(suiteDirectory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    suite.interaction = {
+      responder: "script",
+      script: {
+        onUnmatched: "error",
+        rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
+      },
+    };
+    await writeFile(suitePath, dump(suite));
+
+    const validation = await cli("validate", suiteDirectory);
+    expect(validation.code, validation.stderr).toBe(0);
+    const validationJson = jsonOutput<{ interaction: Record<string, unknown> }>(validation.stdout);
+    expect(validationJson.interaction).toEqual({
+      responder: "script",
+      scriptDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      casesWithScript: 0,
+      rules: 1,
+      onUnmatched: "error",
+      simulator: null,
+    });
+
+    const doctor = await cli("doctor", suiteDirectory);
+    expect(doctor.code, doctor.stderr).toBe(0);
+    const doctorJson = jsonOutput<{ interactionConfigured: boolean; interactionRuntime: Record<string, unknown> }>(doctor.stdout);
+    expect(doctorJson.interactionConfigured).toBe(true);
+    expect(doctorJson.interactionRuntime).toMatchObject({ available: true, version: expect.any(String) });
+    expect(doctorJson.interactionRuntime).not.toHaveProperty("diagnostic");
+
+    delete suite.interaction;
+    await writeFile(suitePath, dump(suite));
+    const unconfigured = await cli("validate", suiteDirectory);
+    expect(unconfigured.code, unconfigured.stderr).toBe(0);
+    expect(jsonOutput(unconfigured.stdout)).not.toHaveProperty("interaction");
+    const unconfiguredDoctor = await cli("doctor", suiteDirectory);
+    expect(unconfiguredDoctor.code, unconfiguredDoctor.stderr).toBe(0);
+    const unconfiguredJson = jsonOutput(unconfiguredDoctor.stdout);
+    expect(unconfiguredJson).not.toHaveProperty("interactionConfigured");
+    expect(unconfiguredJson).not.toHaveProperty("interactionRuntime");
+  }, 45_000);
+});
+
+describe.skipIf(!available || !presetCliAvailable)("benchmark CLI preset ask-tool diagnostics", () => {
+  it("reports a selected preset that mounts the ask tool without a responder and keeps exit 0", async () => {
+    await initialize();
+    await configure();
+    const suitePath = join(suiteDirectory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    const presetRoot = join(suiteDirectory, "presets");
+    await mkdir(presetRoot, { recursive: true });
+    await writeFile(join(presetRoot, "ask.patch.yml"), presetDeclaration({
+      id: "ask-preset",
+      rowId: "preset-ask",
+      plugins: [{ name: "@deepseek-ai/dsh-tool-ask-user", config: {} }],
+    }));
+    suite.presets = { local: [{ file: "./presets/ask.patch.yml" }] };
+    suite.target.preset = "ask-preset";
+    await writeFile(suitePath, dump(suite));
+
+    const validation = await cli("validate", suiteDirectory);
+    expect(validation.code, validation.stderr).toBe(0);
+    const validationJson = jsonOutput<Record<string, unknown>>(validation.stdout);
+    expect(validationJson).toMatchObject({
+      valid: true,
+      presetMountsAskToolWithoutResponder: true,
+      presetsMountingAskToolWithoutResponder: ["ask-preset"],
+    });
+    expect(validationJson).not.toHaveProperty("interaction");
+
+    const doctor = await cli("doctor", suiteDirectory);
+    expect(doctor.code, doctor.stderr).toBe(0);
+    const doctorJson = jsonOutput<Record<string, unknown>>(doctor.stdout);
+    expect(doctorJson).toMatchObject({
+      presetMountsAskToolWithoutResponder: true,
+      presetsMountingAskToolWithoutResponder: ["ask-preset"],
+    });
+    expect(doctorJson).not.toHaveProperty("interactionConfigured");
+
+    // Configuring a responder removes the non-fatal diagnostic without
+    // changing the exit code or the selected preset.
+    suite.interaction = {
+      responder: "script",
+      script: {
+        onUnmatched: "error",
+        rules: [{ id: "confirm", match: { any: true }, answer: { selected: ["yes"] } }],
+      },
+    };
+    await writeFile(suitePath, dump(suite));
+    const answered = await cli("validate", suiteDirectory);
+    expect(answered.code, answered.stderr).toBe(0);
+    const answeredJson = jsonOutput<Record<string, unknown>>(answered.stdout);
+    expect(answeredJson).not.toHaveProperty("presetMountsAskToolWithoutResponder");
+    expect(answeredJson).not.toHaveProperty("presetsMountingAskToolWithoutResponder");
+    expect(answeredJson).toMatchObject({
+      valid: true,
+      interaction: { responder: "script" },
+      presets: { target: "ask-preset" },
+    });
+  }, 60_000);
 });

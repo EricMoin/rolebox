@@ -24,6 +24,18 @@ export function isOverriddenEnvironment(name: string): boolean {
 }
 
 /**
+ * The allowed environment values that are actually set, deduplicated and
+ * longest-first so a shorter value cannot mask a longer one during a scan.
+ * Judge and simulator transports share this so both redact the same values.
+ */
+export function resolvedEnvironmentValues(names: readonly string[]): string[] {
+  return [...new Set(names.filter((name) => !isOverriddenEnvironment(name))
+    .map((name) => process.env[name])
+    .filter((value): value is string => typeof value === "string" && value.length > 0))]
+    .sort((left, right) => right.length - left.length);
+}
+
+/**
  * Every raw and JSON-escaped form a value can take inside a serialized payload.
  * Worker and judge redaction both use this so escaped characters cannot evade a
  * scan.
@@ -59,6 +71,27 @@ export async function createIsolatedEnvironment(root: string, allowed: readonly 
     ROLEBOX_HOT_RELOAD: "false",
     ROLEBOX_ENGINE_RECOVERY: "off",
   };
+}
+
+/**
+ * Poll one direct child pid until it disappears or the budget expires.
+ *
+ * A simulator child is deliberately not detached (it must stay in the trial
+ * worker's process group so a runner group kill also reaps it), so cancellation
+ * signals the direct child only and confirms with this residency check. It is
+ * never used for the detached worker/judge process groups.
+ */
+export async function waitForProcessExit(pid: number, milliseconds: number): Promise<boolean> {
+  const deadline = Date.now() + milliseconds;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 /** Whether a benchmark child's detached process group still exists. */

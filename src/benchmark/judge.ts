@@ -20,7 +20,7 @@ import type {
   JsonValue,
 } from "./types.ts";
 import { parseBenchmarkObservations } from "./observations.ts";
-import { extractJsonDocument } from "./json-schema.ts";
+import { extractExclusiveJsonDocument, extractJsonDocument } from "./json-schema.ts";
 import { sha256Hex } from "./digest.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
@@ -28,7 +28,7 @@ import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
   environmentValueForms,
-  isOverriddenEnvironment,
+  resolvedEnvironmentValues,
   stopProcessGroup,
   waitForProcessGroupExit,
 } from "./process-control.ts";
@@ -181,7 +181,7 @@ export function parseJudgeText(text: string): { ok: true; verdict: BenchmarkJudg
 }
 
 /** Strict activation envelope: exactly the four verified host facts. */
-function parseJudgeActivation(value: unknown): BenchmarkJudgeHostActivation | undefined {
+export function parseRoleActivation(value: unknown): BenchmarkJudgeHostActivation | undefined {
   if (!isRecord(value)) return undefined;
   const keys = Object.keys(value);
   if (keys.length !== 4 || !["roleId", "provider", "model", "promptDigest"].every(key => Object.hasOwn(value, key))) return undefined;
@@ -239,7 +239,7 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
   }
   let activation: BenchmarkJudgeHostActivation | undefined;
   if (value.activation !== undefined) {
-    activation = parseJudgeActivation(value.activation);
+    activation = parseRoleActivation(value.activation);
     if (!activation) return undefined;
   }
   let presetActivation: BenchmarkPresetActivation | undefined;
@@ -270,13 +270,6 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
 function failure(status: BenchmarkJudgeResponse["status"], diagnostic: string, started: number,
   terminationConfirmed = true): BenchmarkJudgeResponse {
   return { protocolVersion: 1, status, durationMs: Date.now() - started, terminationConfirmed, diagnostic };
-}
-
-function resolvedEnvironmentValues(names: readonly string[]): string[] {
-  return [...new Set(names.filter((name) => !isOverriddenEnvironment(name))
-    .map((name) => process.env[name])
-    .filter((value): value is string => typeof value === "string" && value.length > 0))]
-    .sort((left, right) => right.length - left.length);
 }
 
 function redactJudgeResponse(response: BenchmarkJudgeResponse, values: readonly string[]): BenchmarkJudgeResponse {

@@ -18,7 +18,11 @@ import type { TeamRuntimeObservation } from "../../team/runtime-observe.ts";
 import type { DshFunctionObservation } from "../../platform/adapters/dsh/hooks/function-kernel.ts";
 import type { DshHookObservation } from "../../platform/adapters/dsh/hooks/turn-runtime.ts";
 import type { DshHostContext } from "./dsh-runtime.ts";
-import type { BenchmarkObservations } from "../types.ts";
+import type {
+  BenchmarkInteractionEvidence,
+  BenchmarkInteractionRequest,
+  BenchmarkObservations,
+} from "../types.ts";
 import { parseBenchmarkObservations } from "../observations.ts";
 
 export interface ObservationAccessors {
@@ -42,6 +46,8 @@ export interface ObservationInput {
   references: ReadonlySet<string>;
   /** Session ids seen by the trial's own observers (team peers, graph workers). */
   observedSessionIds?: readonly string[];
+  /** Interaction condition and its bounded ask evidence; absent when unconfigured. */
+  interaction?: { request: BenchmarkInteractionRequest; evidence: BenchmarkInteractionEvidence };
   log?: (message: string) => void;
 }
 
@@ -113,6 +119,53 @@ async function observeMemory(workspace: string, primaryRoleId: string): Promise<
   } catch {
     return { available: false, total: 0, byScope: {} };
   }
+}
+
+/**
+ * Project bounded ask evidence into the observation tree.
+ *
+ * Only counts and ids leave the responder: question text, answers and simulator
+ * diagnostics stay in `result.interactions`. Simulator usage is summed only when
+ * every simulator ask, including asks whose detail was dropped by the evidence
+ * cap, reported complete host usage, so a partial sum is never presented as the
+ * simulator's total.
+ */
+function observeInteractions(
+  input: NonNullable<ObservationInput["interaction"]>,
+): NonNullable<BenchmarkObservations["interactions"]> {
+  const { evidence } = input;
+  const counts = evidence.counts;
+  const base = {
+    responder: evidence.responder,
+    asks: evidence.asks.length + evidence.droppedAsks,
+    answered: counts.answered,
+    aborted: counts.aborted,
+    timedOut: counts.timedOut,
+    cancelled: counts.cancelled,
+    unmatched: counts.unmatched,
+    invalid: counts.invalid,
+    infraError: counts.infraError,
+  };
+  const simulator = input.request.simulator;
+  if (evidence.responder === "script" || simulator === undefined) return base;
+  const asks = evidence.asks.map((ask) => ask.simulator);
+  const usage = asks.flatMap((ask) => (ask?.usage !== undefined
+    && ask.usage.source === "host"
+    && typeof ask.usage.inputTokens === "number"
+    && typeof ask.usage.outputTokens === "number" ? [ask.usage] : []));
+  const totalAsks = evidence.asks.length + evidence.droppedAsks;
+  const complete = totalAsks > 0 && usage.length === totalAsks;
+  return {
+    ...base,
+    simulator: {
+      role: simulator.roleId ?? null,
+      preset: simulator.preset?.id ?? null,
+      roleVerified: simulator.roleId !== undefined && asks.some((ask) => ask?.roleVerified === true),
+      presetVerified: simulator.preset !== undefined && asks.some((ask) => ask?.presetVerified === true),
+      inputTokens: complete ? usage.reduce((total, entry) => total + (entry.inputTokens ?? 0), 0) : null,
+      outputTokens: complete ? usage.reduce((total, entry) => total + (entry.outputTokens ?? 0), 0) : null,
+    },
+  };
 }
 
 export async function collectBenchmarkObservations(input: ObservationInput): Promise<BenchmarkObservations> {
@@ -251,6 +304,7 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
   }
 
   const memory = await observeMemory(input.workspace, input.primaryRoleId);
+  const interactions = input.interaction === undefined ? undefined : observeInteractions(input.interaction);
   const nonPrimarySessions = new Set(allSessionIds.filter((id) => id !== input.primarySessionId));
   const graphNodes = graphs.reduce((sum, graph) => sum + graph.nodes.length, 0);
   const teamMembers = team.members;
@@ -268,6 +322,7 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
     subagents: { sessions: nonPrimarySessions.size, graphNodes, teamMembers },
     skills: { loaded: boundedNames(input.skills) },
     references: { loaded: boundedNames(input.references) },
+    ...(interactions !== undefined ? { interactions } : {}),
   };
   // The parent rejects a whole worker result when observation parsing fails, so
   // a shape outside the documented bounds must degrade to a valid tree instead

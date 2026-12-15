@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseBenchmarkRunRecord, summarizeBenchmarkRun, type BenchmarkCaseSummary, type BenchmarkRunSummary, type BenchmarkUsageSummary } from "./report.ts";
-import type { BenchmarkPresetSource, BenchmarkRunRecord } from "./types.ts";
+import type { BenchmarkInteractionRecord, BenchmarkPresetSource, BenchmarkRunRecord } from "./types.ts";
 
 export interface BenchmarkComparisonSide {
   runId: string;
@@ -20,6 +20,7 @@ export interface BenchmarkComparisonSide {
     preset?: string | null;
     presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
   };
+  interaction?: BenchmarkInteractionRecord;
   startedAt: string;
   status: BenchmarkRunRecord["status"];
   summary: BenchmarkRunSummary;
@@ -103,6 +104,7 @@ function side(record: BenchmarkRunRecord): BenchmarkComparisonSide {
     roleDigest: record.roleDigest,
     ...(record.targetPreset ? { targetPreset: record.targetPreset } : {}),
     ...(record.judge ? { judge: record.judge } : {}),
+    ...(record.interaction ? { interaction: record.interaction } : {}),
     startedAt: record.startedAt, status: record.status, summary,
   };
 }
@@ -132,6 +134,25 @@ function compatibility(baseline: BenchmarkRunRecord, candidate: BenchmarkRunReco
     ? canonical({ provider: record.judge.provider, model: record.judge.model, timeoutMs: record.judge.timeoutMs })
     : null;
   if (judgeCondition(baseline) !== judgeCondition(candidate)) incompatible.push("Judge configurations differ.");
+  // The interaction *condition* is the responder, the script digest and the
+  // simulator route/timeout. Simulator role/preset revisions stay identified by
+  // their own digests (warned below), exactly like judge roles.
+  const interactionCondition = (record: BenchmarkRunRecord): string | null => record.interaction
+    ? canonical({
+      responder: record.interaction.responder,
+      scriptDigest: record.interaction.scriptDigest,
+      simulator: record.interaction.simulator
+        ? {
+          provider: record.interaction.simulator.provider,
+          model: record.interaction.simulator.model,
+          timeoutMs: record.interaction.simulator.timeoutMs,
+        }
+        : null,
+    })
+    : null;
+  if (interactionCondition(baseline) !== interactionCondition(candidate)) {
+    incompatible.push("Interaction configurations differ.");
+  }
   if (baseline.repetitions !== candidate.repetitions || baseline.plannedTrials !== candidate.plannedTrials
     || canonical([...baseline.caseIds].sort(compareStrings)) !== canonical([...candidate.caseIds].sort(compareStrings))) {
     incompatible.push("Case plans or repetition counts differ.");
@@ -217,6 +238,21 @@ export function compareBenchmarkRuns(baselineRecord: BenchmarkRunRecord, candida
     && baselineJudgeRoles.some((role, index) => role.digest !== candidateJudgeRoles[index]!.digest)) {
     warnings.push("Both runs configure the same judge role ids with different revisions; per-role digests identify the revisions actually observed.");
   }
+  const baselineSimulator = baselineRun.interaction?.simulator;
+  const candidateSimulator = candidateRun.interaction?.simulator;
+  if (baselineSimulator && candidateSimulator) {
+    const baselineRole = baselineSimulator.role;
+    const candidateRole = candidateSimulator.role;
+    if (baselineRole && candidateRole && baselineRole.id === candidateRole.id && baselineRole.digest !== candidateRole.digest) {
+      warnings.push("Both runs use the same simulator role id with different revisions; digests identify the revisions actually observed.");
+    }
+    const baselinePreset = baselineSimulator.preset;
+    const candidatePreset = candidateSimulator.preset;
+    if (baselinePreset && candidatePreset && baselinePreset.id === candidatePreset.id
+      && baselinePreset.source === candidatePreset.source && baselinePreset.digest !== candidatePreset.digest) {
+      warnings.push("Both runs use the same simulator preset id with different revisions; digests identify the revisions actually observed.");
+    }
+  }
   return {
     schemaVersion: 2, mode: "historical", comparable, compatibility: conditions, complete, baseline, candidate,
     successRateDelta: canCompare ? candidate.summary.successRate! - baseline.summary.successRate! : null,
@@ -253,6 +289,7 @@ function renderSide(side: BenchmarkComparisonSide, title: string): string {
 <dt>Role digest</dt><dd><code>${escapeHtml(side.roleDigest)}</code></dd>
 <dt>Target preset</dt><dd>${side.targetPreset ? `${escapeHtml(side.targetPreset.id)} (${escapeHtml(side.targetPreset.source)}); <code>${escapeHtml(side.targetPreset.digest)}</code>` : "none"}</dd>
 <dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}${side.judge.role !== undefined && side.judge.role !== null ? ` (role: ${escapeHtml(side.judge.role)})` : ""}${side.judge.presets ? ` (presets: ${side.judge.presets.map((preset) => `${escapeHtml(preset.id)}/${escapeHtml(preset.digest)}`).join(", ")}; default ${escapeHtml(side.judge.preset ?? "none")})` : ""}` : "none"}</dd>
+<dt>Interaction</dt><dd>${side.interaction ? `${escapeHtml(side.interaction.responder)}${side.interaction.scriptDigest ? `; script digest <code>${escapeHtml(side.interaction.scriptDigest)}</code>` : ""}${side.interaction.simulator ? `; simulator ${escapeHtml(side.interaction.simulator.provider)}/${escapeHtml(side.interaction.simulator.model)}; timeout ${side.interaction.simulator.timeoutMs} ms${side.interaction.simulator.role ? `; role ${escapeHtml(side.interaction.simulator.role.id)}/${escapeHtml(side.interaction.simulator.role.digest)}` : ""}${side.interaction.simulator.preset ? `; preset ${escapeHtml(side.interaction.simulator.preset.id)}/${escapeHtml(side.interaction.simulator.preset.digest)}` : ""}` : ""}` : "none"}</dd>
 <dt>Overall success</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " (partial observations)" : ""}</dd>
 <dt>Scored coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials}; ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${escapeHtml(status)}: ${count}`).join("; ")}</dd></dl></section>`;

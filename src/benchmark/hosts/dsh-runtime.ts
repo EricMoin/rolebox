@@ -90,6 +90,79 @@ export function doctorDshRuntime(moduleRoot?: string, workspaceTools = false): {
   }
 }
 
+/** Packages the minimal host mounts only when a suite configures interaction. */
+export const interactionRuntimePackages = [
+  "@deepseek-ai/dsh-user-questions",
+  "@deepseek-ai/dsh-tool-ask-user",
+] as const;
+
+export interface InteractionRuntime {
+  /** Resolved package entry points: the service first, then the tool. */
+  modules: { userQuestions: string; askUser: string };
+  version: string;
+}
+
+/**
+ * Resolve the interaction packages from the configured runtime anchor and
+ * require them to be the runtime's own release.
+ *
+ * They are deliberately not part of `corePackages`: a suite without interaction
+ * must keep working on a runtime that does not ship them, and joining the core
+ * list would make every benchmark require the two extra packages.
+ */
+export function resolveInteractionRuntime(moduleRoot?: string): InteractionRuntime {
+  const runtime = resolveDshRuntime(moduleRoot);
+  return {
+    modules: interactionModulesFor(runtime, createRequire(runtime.anchor)),
+    version: runtime.version,
+  };
+}
+
+/**
+ * Resolve both package entry points from an already-resolved runtime. The
+ * bootstrap reuses its own runtime handle so a configured interaction suite
+ * does not resolve the whole host twice.
+ */
+function interactionModulesFor(
+  runtime: DshRuntime,
+  hostRequire: ReturnType<typeof createRequire>,
+): InteractionRuntime["modules"] {
+  const resolveOne = (name: string): string => {
+    let resolved: string;
+    try {
+      resolved = hostRequire.resolve(name);
+    } catch {
+      throw new DshRuntimeError("The dsh runtime does not provide the benchmark interaction packages; install them at the runtime version.");
+    }
+    let manifest: { version?: string };
+    try {
+      manifest = JSON.parse(readFileSync(join(dirname(resolved), "../package.json"), "utf8")) as { version?: string };
+    } catch {
+      throw new DshRuntimeError("An installed benchmark interaction package could not be inspected.");
+    }
+    if (manifest.version !== runtime.version) {
+      throw new DshRuntimeError("The installed benchmark interaction packages do not match the dsh runtime version.");
+    }
+    return resolved;
+  };
+  return {
+    userQuestions: resolveOne(interactionRuntimePackages[0]),
+    askUser: resolveOne(interactionRuntimePackages[1]),
+  };
+}
+
+export function doctorInteractionRuntime(moduleRoot?: string): { available: boolean; version?: string; diagnostic?: string } {
+  try {
+    const runtime = resolveInteractionRuntime(moduleRoot);
+    return { available: true, version: runtime.version };
+  } catch (error) {
+    return {
+      available: false,
+      diagnostic: error instanceof DshRuntimeError ? error.message : "Benchmark interaction runtime inspection failed.",
+    };
+  }
+}
+
 /** Packages the minimal host needs to mount a real agent-preset composition. */
 export const presetRuntimePackages = [
   "@deepseek-ai/cordis-plugin-loader",
@@ -182,6 +255,23 @@ export interface DshToolResultLike {
   content?: readonly unknown[];
 }
 
+/** One question as the host's user-questions service presents it. */
+export interface DshUserQuestionItem {
+  id: string;
+  question: string;
+  detail?: string;
+  header?: string;
+  options?: Array<{ label: string; description?: string }>;
+  multiSelect?: boolean;
+}
+
+/** The agent-scoped request an answerer receives from the waterfall. */
+export interface DshUserQuestionsRequest {
+  questions: DshUserQuestionItem[];
+  agent?: { id: string };
+  signal?: AbortSignal;
+}
+
 export interface DshLoaderLike {
   builtins: Record<string, unknown>;
   internal?: unknown;
@@ -210,6 +300,10 @@ export interface DshHostContext {
   on(event: "tools/post-execute", listener: (exec: DshToolExecutionLike, result: DshToolResultLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "agent/pre-step", listener: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "agent/inbox/claimed", listener: (payload: { agent: { id: string }; message: { id: string }; turn: number }) => void): () => void;
+  on(
+    event: "user-questions/request",
+    listener: (request: DshUserQuestionsRequest, next: () => Promise<unknown>) => Promise<unknown>,
+  ): () => void;
   on(event: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
   agents: { create(options: unknown): Promise<DshAgentHandle>; list(): DshAgentLike[] };
   llm: { listProviders(): Array<{ id: string }> };
@@ -297,6 +391,13 @@ export interface DshHostBootstrapOptions {
    * for a host service as permanently broken.
    */
   presetRuntime?: boolean;
+  /**
+   * Mount the benchmark interaction seam: the `userQuestions` service and the
+   * legacy blocking `ask_user_question` tool. Both packages are resolved lazily
+   * from the configured runtime and mounted after the core fibers settle, so a
+   * suite without interaction never requires or mounts them.
+   */
+  interaction?: boolean;
 }
 
 export interface DshHostBootstrap {
@@ -351,6 +452,25 @@ export async function bootstrapDshHost(options: DshHostBootstrapOptions): Promis
   mount(modules["dsh-subagent-spawn"]!.default ?? modules["dsh-subagent-spawn"], { providerName: "spawn" });
   mount(modules["dsh-tool-skill"]!.default ?? modules["dsh-tool-skill"], {});
   await awaitFibers();
+  if (options.interaction === true) {
+    // The service must be live before the tool row resolves `inject`, and both
+    // must be mounted before the preset loader so a preset row that shadows the
+    // ask tool composes over the root registration.
+    const interactionModules = interactionModulesFor(runtime, hostRequire);
+    mount(
+      await importRuntimePlugin(interactionModules.userQuestions, "The configured dsh runtime cannot load the benchmark interaction service."),
+      {},
+    );
+    await awaitFibers();
+    if (ctx.get?.("userQuestions") === undefined) {
+      throw new BenchmarkHostError("infra_error", "The benchmark interaction service did not mount.");
+    }
+    mount(
+      await importRuntimePlugin(interactionModules.askUser, "The configured dsh runtime cannot load the benchmark ask-user tool."),
+      { mode: "legacy" },
+    );
+    await awaitFibers();
+  }
   if (options.presetRuntime === true) {
     // A real Loader owns entry semantics (groups, includes, `!!js`); the stub
     // cannot compose preset rows and a facade would fork the Loader's rules.
@@ -402,4 +522,15 @@ async function importRuntimePackage(
   } catch {
     throw new BenchmarkHostError("infra_error", "The configured dsh runtime cannot mount agent presets.");
   }
+}
+
+/** Import one already-resolved runtime package, keeping the failure an infra fault. */
+async function importRuntimePlugin(path: string, diagnostic: string): Promise<unknown> {
+  let imported: Record<string, unknown>;
+  try {
+    imported = await import(pathToFileURL(path).href) as Record<string, unknown>;
+  } catch {
+    throw new BenchmarkHostError("infra_error", diagnostic);
+  }
+  return imported.default ?? imported;
 }

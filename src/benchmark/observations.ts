@@ -111,6 +111,29 @@ const observationSchema = z.object({
   }).strict(),
   skills: z.object({ loaded: z.array(label).max(64) }).strict(),
   references: z.object({ loaded: z.array(label).max(64) }).strict(),
+  /**
+   * Interaction evidence, present only when the suite configures a responder.
+   * Counts and ids only: never a question string, answer or model text.
+   */
+  interactions: z.object({
+    responder: z.enum(["script", "simulator"]),
+    asks: counter,
+    answered: counter,
+    aborted: counter,
+    timedOut: counter,
+    cancelled: counter,
+    unmatched: counter,
+    invalid: counter,
+    infraError: counter,
+    simulator: z.object({
+      role: label.nullable(),
+      preset: label.nullable(),
+      roleVerified: z.boolean(),
+      presetVerified: z.boolean(),
+      inputTokens: counter.nullable(),
+      outputTokens: counter.nullable(),
+    }).strict().optional(),
+  }).strict().optional(),
 }).strict();
 
 export type BenchmarkObservations = z.infer<typeof observationSchema>;

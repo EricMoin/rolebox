@@ -19,6 +19,44 @@ import {
 const startupAllowanceMs = 10_000;
 const maximumResultBytes = 16 * 1024 * 1024;
 
+/**
+ * Preflight the per-trial interaction request.
+ *
+ * The parent validated the suite, so this only prevents a worker from booting a
+ * host with a half-described answer channel (which the responder factory would
+ * reject anyway). A script needs its effective script; a simulator needs its
+ * block and every id paired with its materialized absolute directory.
+ */
+function interactionRequestProblem(request: BenchmarkWorkerRequest): string | undefined {
+  const interaction = request.interaction;
+  if (interaction === undefined) return undefined;
+  if (interaction.responder === "script") {
+    if (interaction.script === undefined) return "The interaction request is missing its effective script.";
+    if (interaction.simulator !== undefined) return "A script interaction request must not carry a simulator configuration.";
+    if (interaction.simulatorRolesDirectory !== undefined || interaction.simulatorPresetsDirectory !== undefined) {
+      return "A script interaction request must not carry simulator directories.";
+    }
+    return undefined;
+  }
+  if (interaction.responder !== "simulator") return "The interaction responder is invalid.";
+  const simulator = interaction.simulator;
+  if (simulator === undefined) return "The simulator interaction request is missing its simulator configuration.";
+  if (interaction.script !== undefined) return "A simulator interaction request must not carry a script.";
+  if ((simulator.roleId === undefined) !== (interaction.simulatorRolesDirectory === undefined)) {
+    return "The simulator role id must be paired with a materialized simulator-roles directory.";
+  }
+  if (interaction.simulatorRolesDirectory !== undefined && !isAbsolute(interaction.simulatorRolesDirectory)) {
+    return "The simulator roles directory must be an absolute path.";
+  }
+  if ((simulator.preset === undefined) !== (interaction.simulatorPresetsDirectory === undefined)) {
+    return "The simulator preset must be paired with a materialized presets directory.";
+  }
+  if (interaction.simulatorPresetsDirectory !== undefined && !isAbsolute(interaction.simulatorPresetsDirectory)) {
+    return "The simulator presets directory must be an absolute path.";
+  }
+  return undefined;
+}
+
 export interface BenchmarkWorkerOptions {
   signal?: AbortSignal;
   workerPath?: string;
@@ -127,6 +165,8 @@ function workerPreflight(
   if (request.presetsDirectory !== undefined && !isAbsolute(request.presetsDirectory)) {
     return failure("invalid", "The target presets directory must be an absolute path.", started);
   }
+  const interactionProblem = interactionRequestProblem(request);
+  if (interactionProblem !== undefined) return failure("invalid", interactionProblem, started);
   return undefined;
 }
 

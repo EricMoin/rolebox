@@ -7,9 +7,11 @@
  * undefined failure semantics and getter-observable short-circuiting.
  */
 import { describe, expect, it } from "vitest";
+import { createBenchmarkInteractionResponder } from "../../src/benchmark/interaction.ts";
 import {
   parseWorkerActivation,
   parseWorkerEnvelope,
+  parseWorkerInteractions,
   parseWorkerPresetActivation,
   parseWorkerResult,
   parseWorkerRuntime,
@@ -21,6 +23,7 @@ import type {
   BenchmarkWorkerResult,
 } from "../../src/benchmark/types.ts";
 import { observations } from "./fixtures/records.ts";
+import { presetActivation } from "./fixtures/presets.ts";
 
 const MAX_TURN = 1_048_576;
 const MAX_TOTAL_TURNS = 7 * 1_048_576;
@@ -752,5 +755,338 @@ describe("parseWorkerPresetActivation", () => {
     const input = validResult({ presetActivation: { ...PRESET, moduleCount: -2 } });
     Object.defineProperty(input, "runtime", { enumerable: true, get: throwingGetter("runtime") });
     expect(parseWorkerResult(input, REQUEST)).toBeUndefined();
+  });
+});
+
+describe("parseWorkerInteractions", () => {
+  const question = {
+    id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes", "no"], truncated: false,
+  };
+  const answer = { id: "confirm", selected: ["yes"] };
+  const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  const scriptRequest: BenchmarkWorkerRequest = {
+    ...REQUEST,
+    interaction: {
+      responder: "script",
+      workspace: "/workspace",
+      script: {
+        onUnmatched: "error",
+        rules: [{ id: "r1", match: { questionId: "confirm" }, action: { kind: "answer", selected: ["yes"] } }],
+      },
+      context: { caseId: "case-1", turns: ["task"] },
+    },
+  };
+  function ask(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      sequence: 1, questionIds: ["confirm"], questions: [question], ruleIds: ["r1"],
+      responder: "script", outcome: "answered", answers: [answer], durationMs: 1,
+      ...overrides,
+    };
+  }
+  function evidence(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { responder: "script", asks: [ask()], droppedAsks: 0, counts: { ...counts }, ...overrides };
+  }
+
+  it("accepts a complete script evidence tree and rejects every protocol violation", () => {
+    expect(parseWorkerInteractions(evidence(), scriptRequest)).toEqual({
+      kind: "present",
+      evidence: {
+        responder: "script",
+        asks: [{
+          sequence: 1, questionIds: ["confirm"], questions: [question], ruleIds: ["r1"],
+          responder: "script", outcome: "answered", answers: [answer], durationMs: 1,
+        }],
+        droppedAsks: 0,
+        counts,
+      },
+    });
+    expect(parseWorkerInteractions(undefined, scriptRequest)).toEqual({ kind: "absent" });
+    // Evidence without a configured responder is a protocol failure, not absent.
+    expect(parseWorkerInteractions(evidence(), REQUEST)).toBeUndefined();
+    const invalid: Array<[string, Record<string, unknown>]> = [
+      ["wrong responder", { responder: "simulator" }],
+      ["sequence gap", { asks: [ask({ sequence: 2 })] }],
+      ["unknown outcome", { asks: [ask({ outcome: "done" })] }],
+      ["question id mismatch", { asks: [ask({ questionIds: ["other"] })] }],
+      ["script rule ids missing", { asks: [ask({ ruleIds: [] })] }],
+      ["script rule id long", { asks: [ask({ ruleIds: ["r".repeat(101)] })] }],
+      ["answers on a non-answered ask", { asks: [ask({ outcome: "aborted", answers: null })] }],
+      ["answered without answers", { asks: [ask({ answers: null })] }],
+      ["answer count", { asks: [ask({ answers: [] })] }],
+      ["answer id", { asks: [ask({ answers: [{ id: "other", selected: ["yes"] }] })] }],
+      ["duplicate answer labels", { asks: [ask({ answers: [{ id: "confirm", selected: ["yes", "yes"] }] })] }],
+      ["counts sum", { droppedAsks: 1 }],
+      ["counts smaller than details", { counts: { ...counts, answered: 0, invalid: 1 } }],
+      ["missing count key", { counts: { answered: 1 } }],
+      ["negative count", { counts: { ...counts, answered: -1 } }],
+      ["unknown fatal status", { fatal: { status: "cancelled", diagnostic: "x" } }],
+      ["empty fatal diagnostic", { fatal: { status: "invalid", diagnostic: "" } }],
+      ["extra fatal field", { fatal: { status: "invalid", diagnostic: "x", extra: 1 } }],
+      ["question missing truncated flag", { asks: [ask({ questions: [{ ...question, truncated: undefined }] })] }],
+      ["question option label long", { asks: [ask({ questions: [{ ...question, options: ["y".repeat(201)] }] })] }],
+      ["too many questions", { asks: [ask({ questionIds: Array.from({ length: 17 }, (_, index) => `q${index}`) })] }],
+      ["duplicate question ids", { asks: [ask({ questionIds: ["confirm", "confirm"] })] }],
+    ];
+    for (const [label, overrides] of invalid) {
+      expect(parseWorkerInteractions(evidence(overrides), scriptRequest), label).toBeUndefined();
+    }
+    // A recorded fatal must agree with the final trial status.
+    const fatal = evidence({ fatal: { status: "invalid", diagnostic: "x" } });
+    expect(parseWorkerInteractions(fatal, scriptRequest, "completed")).toBeUndefined();
+    expect(parseWorkerInteractions(fatal, scriptRequest, "invalid")).toMatchObject({ kind: "present" });
+  });
+
+  it("accepts every schema-safe malformed-batch snapshot the responders record", async () => {
+    const inputQuestion = (id: string) => ({
+      id, question: "Overwrite the existing file?", header: "Confirm",
+      options: [{ label: "yes" }, { label: "no" }],
+    });
+    const longPrefix = "c".repeat(200);
+    const cases: Array<[string, unknown[]]> = [
+      ["zero-question batch", []],
+      ["empty question id", [inputQuestion("")]],
+      ["duplicate question ids", [inputQuestion("dup"), inputQuestion("dup")]],
+      ["more than sixteen questions", Array.from({ length: 17 }, (_, index) => inputQuestion(`q${index}`))],
+      ["over-long ids clipping to duplicates", [inputQuestion(`${longPrefix}x`), inputQuestion(`${longPrefix}y`)]],
+    ];
+    for (const [label, questions] of cases) {
+      const responder = createBenchmarkInteractionResponder(scriptRequest.interaction!);
+      await expect(responder.respond({ kind: "user_questions", questions: questions as never }))
+        .rejects.toMatchObject({ code: "BENCHMARK_SCRIPT_INVALID" });
+      const snapshot = responder.snapshot();
+      const reading = parseWorkerInteractions(snapshot, scriptRequest, "invalid");
+      expect(reading, label).toMatchObject({
+        kind: "present",
+        evidence: {
+          responder: "script",
+          counts: { invalid: 1 },
+          fatal: { status: "invalid" },
+          asks: [{ sequence: 1, responder: "script", outcome: "invalid", answers: null }],
+        },
+      });
+      if (!reading || reading.kind !== "present") throw new Error("expected present interaction evidence");
+      const ask = reading.evidence.asks[0]!;
+      expect(ask.questionIds.length, label).toBeGreaterThanOrEqual(1);
+      expect(ask.questionIds.length, label).toBeLessThanOrEqual(16);
+      expect(new Set(ask.questionIds).size, label).toBe(ask.questionIds.length);
+      expect(ask.questions.map((item) => item.id), label).toEqual(ask.questionIds);
+      expect(ask.ruleIds, label).toHaveLength(ask.questionIds.length);
+      expect(ask.diagnostic, label).toContain("SCRIPT_INVALID");
+      expect(ask.diagnostic, label).toContain("evidence normalized for schema safety");
+      const result = parseWorkerResult(validResult({
+        status: "invalid", stopReason: "not_started", turns: [], output: "",
+        interactions: snapshot,
+      }), scriptRequest);
+      expect(result, label).toBeDefined();
+      expect(result!.status, label).toBe("invalid");
+      expect(result!.interactions?.asks[0], label).toMatchObject({
+        outcome: "invalid", answers: null, questionIds: ask.questionIds,
+        diagnostic: expect.stringContaining("SCRIPT_INVALID"),
+      });
+      expect(result!.interactions?.fatal, label).toMatchObject({ status: "invalid" });
+    }
+    // The simulator responder records the same schema-safe shape (no simulator
+    // detail, empty rule ids) and never spawns for a malformed batch.
+    const simulatorRequest: BenchmarkWorkerRequest = {
+      ...REQUEST,
+      interaction: {
+        responder: "simulator",
+        workspace: "/workspace",
+        simulator: { provider: "provider-a", model: "model-a", plugins: [], env: [], timeoutMs: 5_000 },
+        context: { caseId: "case-1", turns: ["task"] },
+      },
+    };
+    const simulator = createBenchmarkInteractionResponder(simulatorRequest.interaction!, {
+      simulatorTransport: async () => { throw new Error("a malformed batch must not spawn a simulator"); },
+    });
+    await expect(simulator.respond({
+      kind: "user_questions",
+      questions: [inputQuestion("dup"), inputQuestion("dup")],
+    })).rejects.toMatchObject({ code: "BENCHMARK_SIMULATOR_INVALID" });
+    const simulatorSnapshot = simulator.snapshot();
+    expect(parseWorkerInteractions(simulatorSnapshot, simulatorRequest, "invalid")).toMatchObject({
+      kind: "present",
+      evidence: {
+        responder: "simulator",
+        counts: { invalid: 1 },
+        fatal: { status: "invalid" },
+        asks: [{ outcome: "invalid", answers: null, ruleIds: [], questionIds: ["dup", "invalid-question-2"] }],
+      },
+    });
+    const simulatorResult = parseWorkerResult(validResult({
+      status: "invalid", stopReason: "not_started", turns: [], output: "",
+      interactions: simulatorSnapshot,
+    }), simulatorRequest);
+    expect(simulatorResult).toBeDefined();
+    expect(simulatorResult!.status).toBe("invalid");
+    expect(simulatorResult!.interactions?.asks[0]).toMatchObject({
+      outcome: "invalid", answers: null, questionIds: ["dup", "invalid-question-2"], ruleIds: [],
+    });
+  });
+
+  it("round-trips a malformed nine-option batch with clipped truncated evidence", async () => {
+    const eight = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"];
+    const inputQuestion = {
+      id: "many", question: "Pick one?", header: "Choice",
+      options: Array.from({ length: 9 }, (_, index) => ({ label: `l${index}` })),
+    };
+    const responder = createBenchmarkInteractionResponder(scriptRequest.interaction!);
+    await expect(responder.respond({ kind: "user_questions", questions: [inputQuestion] }))
+      .rejects.toMatchObject({ code: "BENCHMARK_SCRIPT_INVALID" });
+    const snapshot = responder.snapshot();
+    expect(snapshot.asks[0]!.questions[0]).toMatchObject({ id: "many", options: eight, truncated: true });
+    const reading = parseWorkerInteractions(snapshot, scriptRequest, "invalid");
+    expect(reading).toMatchObject({
+      kind: "present",
+      evidence: {
+        responder: "script",
+        counts: { invalid: 1 },
+        fatal: { status: "invalid" },
+        asks: [{
+          sequence: 1, outcome: "invalid", answers: null, ruleIds: [null],
+          questions: [{ id: "many", options: eight, truncated: true }],
+        }],
+      },
+    });
+    if (!reading || reading.kind !== "present") throw new Error("expected present interaction evidence");
+    expect(reading.evidence.asks[0]!.questions[0]).toMatchObject({ options: eight, truncated: true });
+    const result = parseWorkerResult(validResult({
+      status: "invalid", stopReason: "not_started", turns: [], output: "",
+      interactions: snapshot,
+    }), scriptRequest);
+    expect(result).toBeDefined();
+    expect(result!.status).toBe("invalid");
+    expect(result!.interactions?.asks[0]!.questions[0]).toMatchObject({ options: eight, truncated: true });
+    // The strict parser still rejects hand-built evidence that retains the
+    // ninth option; the truncation flag never weakens the option cap.
+    const ninth = {
+      ...snapshot,
+      asks: [{
+        ...snapshot.asks[0]!,
+        questions: [{ ...snapshot.asks[0]!.questions[0]!, options: [...eight, "l8"] }],
+      }],
+    };
+    expect(parseWorkerInteractions(ninth, scriptRequest, "invalid")).toBeUndefined();
+
+    const simulatorRequest: BenchmarkWorkerRequest = {
+      ...REQUEST,
+      interaction: {
+        responder: "simulator",
+        workspace: "/workspace",
+        simulator: { provider: "provider-a", model: "model-a", plugins: [], env: [], timeoutMs: 5_000 },
+        context: { caseId: "case-1", turns: ["task"] },
+      },
+    };
+    const simulator = createBenchmarkInteractionResponder(simulatorRequest.interaction!, {
+      simulatorTransport: async () => { throw new Error("a malformed batch must not spawn a simulator"); },
+    });
+    await expect(simulator.respond({ kind: "user_questions", questions: [inputQuestion] }))
+      .rejects.toMatchObject({ code: "BENCHMARK_SIMULATOR_INVALID" });
+    const simulatorSnapshot = simulator.snapshot();
+    expect(simulatorSnapshot.asks[0]!.questions[0]).toMatchObject({ options: eight, truncated: true });
+    expect(parseWorkerInteractions(simulatorSnapshot, simulatorRequest, "invalid")).toMatchObject({
+      kind: "present",
+      evidence: {
+        responder: "simulator",
+        counts: { invalid: 1 },
+        fatal: { status: "invalid" },
+        asks: [{ outcome: "invalid", answers: null, ruleIds: [], questions: [{ options: eight, truncated: true }] }],
+      },
+    });
+    const simulatorResult = parseWorkerResult(validResult({
+      status: "invalid", stopReason: "not_started", turns: [], output: "",
+      interactions: simulatorSnapshot,
+    }), simulatorRequest);
+    expect(simulatorResult?.interactions?.asks[0]!.questions[0]).toMatchObject({ options: eight, truncated: true });
+  });
+
+  it("accepts simulator activation evidence only when it matches the configured role and preset", () => {
+    const simulatorRequest: BenchmarkWorkerRequest = {
+      ...REQUEST,
+      interaction: {
+        responder: "simulator",
+        workspace: "/workspace",
+        simulator: {
+          provider: "provider-a", model: "model-a", plugins: [], env: [], timeoutMs: 5_000,
+          roleId: "sim-user", preset: { id: "sim-preset", source: "suite", digest: "a".repeat(64) },
+        },
+        simulatorRolesDirectory: "/workspace/simulator-roles",
+        simulatorPresetsDirectory: "/workspace/simulator-presets",
+        context: { caseId: "case-1", turns: ["task"] },
+      },
+    };
+    const detail = {
+      roleId: "sim-user", presetId: "sim-preset", roleVerified: true, presetVerified: true,
+      inputTruncated: false, terminationConfirmed: true,
+      usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" },
+      activation: { roleId: "sim-user", provider: "provider-a", model: "model-a", promptDigest: DIGEST },
+      presetActivation: presetActivation("sim-preset", { digest: "a".repeat(64) }),
+    };
+    const simulatorEvidence = (overrides: Record<string, unknown> = {}) => ({
+      responder: "simulator",
+      asks: [ask({ responder: "simulator", ruleIds: [], simulator: detail })],
+      droppedAsks: 0,
+      counts,
+      ...overrides,
+    });
+    expect(parseWorkerInteractions(simulatorEvidence(), simulatorRequest)).toMatchObject({
+      kind: "present",
+      evidence: { responder: "simulator", asks: [{ simulator: { roleVerified: true, presetVerified: true } }] },
+    });
+    const invalid: Array<[string, Record<string, unknown>]> = [
+      ["rule ids on a simulator ask", { asks: [ask({ responder: "simulator", ruleIds: ["r1"], simulator: detail })] }],
+      ["detail without a simulator request", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: detail })] }],
+      ["different role id", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, roleId: "other" } })] }],
+      ["different preset id", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, presetId: "other" } })] }],
+      ["verified role without activation", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, activation: undefined } })] }],
+      ["verified role with wrong activation role", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, activation: { ...detail.activation, roleId: "other" } } })] }],
+      ["verified preset with the wrong digest", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, presetActivation: presetActivation("sim-preset", { digest: "b".repeat(64) }) } })] }],
+      ["verified preset without preset activation", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, presetActivation: undefined } })] }],
+      ["verified role without an id", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, roleId: null, roleVerified: true } })] }],
+      ["bad simulator usage", { asks: [ask({ responder: "simulator", ruleIds: [], simulator: { ...detail, usage: { ...detail.usage, source: "other" } } })] }],
+    ];
+    for (const [label, value] of invalid) {
+      expect(parseWorkerInteractions(value, simulatorRequest), label).toBeUndefined();
+    }
+    // Evidence-only flags stay false when nothing was requested.
+    const roleless = {
+      ...simulatorRequest,
+      interaction: {
+        ...simulatorRequest.interaction!,
+        simulator: { provider: "provider-a", model: "model-a", plugins: [], env: [], timeoutMs: 5_000 },
+        simulatorRolesDirectory: undefined,
+        simulatorPresetsDirectory: undefined,
+      },
+    } as BenchmarkWorkerRequest;
+    expect(parseWorkerInteractions({
+      responder: "simulator",
+      asks: [ask({
+        responder: "simulator", ruleIds: [],
+        simulator: { ...detail, roleId: null, presetId: null, roleVerified: false, presetVerified: false, activation: undefined, presetActivation: undefined },
+      })],
+      droppedAsks: 0,
+      counts,
+    }, roleless)).toMatchObject({ kind: "present" });
+  });
+
+  it("requires interaction evidence for a completed trial and agrees with observations", () => {
+    const completed = validResult({ interactions: evidence() });
+    expect(parseWorkerResult(completed, scriptRequest)).toMatchObject({ interactions: { responder: "script" } });
+    expect(parseWorkerResult({ ...completed, interactions: undefined }, scriptRequest)).toBeUndefined();
+    expect(parseWorkerResult(completed, REQUEST)).toBeUndefined();
+    // A fatal status must agree with the final status the envelope reports.
+    expect(parseWorkerResult(validResult({
+      status: "invalid", stopReason: "turn_failed", output: "", turns: [],
+      interactions: evidence({ fatal: { status: "infra_error", diagnostic: "x" } }),
+    }), scriptRequest)).toBeUndefined();
+    // Observation evidence must describe the same responder.
+    const mismatched = validResult({
+      interactions: evidence(),
+      observations: observations({ interactions: {
+        responder: "simulator", asks: 1, answered: 1, aborted: 0, timedOut: 0, cancelled: 0,
+        unmatched: 0, invalid: 0, infraError: 0,
+      } }),
+    });
+    expect(parseWorkerResult(mismatched, scriptRequest)).toBeUndefined();
   });
 });

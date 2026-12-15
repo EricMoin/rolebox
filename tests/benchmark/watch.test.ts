@@ -505,3 +505,84 @@ describe("benchmark watch agent presets", () => {
     expect(calls).toBe(2);
   }, 20_000);
 });
+
+describe("benchmark watch interaction responder", () => {
+  async function withSimulatorRole(directory: string): Promise<string> {
+    const suitePath = join(directory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    await mkdir(join(directory, "roles", "sim-user"), { recursive: true });
+    await writeFile(join(directory, "roles", "sim-user", "role.yaml"), [
+      "name: sim-user", "description: Independent simulated user",
+      "prompt: You are an independent simulated end user.", "model: example-provider/model-name", "",
+    ].join("\n"));
+    suite.interaction = {
+      responder: "simulator",
+      simulator: {
+        provider: "example-provider", model: "model-name", plugins: [{ module: "example-plugin", config: {} }],
+        env: [], timeoutMs: 20_000, role: "./roles/sim-user",
+      },
+    };
+    await writeFile(suitePath, dump(suite));
+    return join(directory, "roles", "sim-user", "role.yaml");
+  }
+
+  function withSimulatorEvidence(result: Awaited<ReturnType<typeof resultFor>>): void {
+    const record = result.record;
+    const role = record.interaction?.simulator?.role;
+    if (!role) return;
+    const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+    for (const trial of record.trials) {
+      trial.result.interactions = {
+        responder: "simulator",
+        asks: [{
+          sequence: 1, questionIds: ["confirm"],
+          questions: [{ id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes"], truncated: false }],
+          ruleIds: [], responder: "simulator", outcome: "answered",
+          answers: [{ id: "confirm", selected: ["yes"] }], durationMs: 1,
+          simulator: {
+            roleId: role.id, presetId: null, roleVerified: true, presetVerified: false,
+            inputTruncated: false, terminationConfirmed: true,
+            activation: { roleId: role.id, provider: "example-provider", model: "model-name", promptDigest: "a".repeat(64) },
+          },
+        }],
+        droppedAsks: 0,
+        counts,
+      };
+    }
+  }
+
+  it("reruns when only the simulator role revision changes without changing the suite digest", async () => {
+    const target = await fixture();
+    const roleFile = await withSimulatorRole(target.directory);
+    const loadedAtStart = await loadBenchmarkSuite(target.directory);
+    const completed: BenchmarkWatchResult[] = [];
+    let calls = 0;
+    start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
+      run: async loaded => {
+        const result = await resultFor(loaded, ++calls);
+        const role = loaded.interaction?.simulator?.role;
+        result.record.interaction = {
+          responder: "simulator", scriptDigest: null,
+          simulator: {
+            provider: "example-provider", model: "model-name", timeoutMs: 20_000,
+            role: { id: role!.id, digest: role!.digest }, preset: null,
+          },
+        };
+        withSimulatorEvidence(result);
+        return result;
+      }, onRun: value => completed.push(value) });
+    await until(() => completed.length === 1);
+    expect(completed[0]!.current).toBe(true);
+    const before = completed[0]!.record;
+    expect(before.interaction?.simulator?.role?.digest).toBe(loadedAtStart.interaction?.simulator?.role?.digest);
+    await appendFile(roleFile, "\n# Revised simulated user\n");
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    // The suite condition keys only the simulator role id; its revision is a
+    // role digest, exactly like judge roles.
+    expect(completed[1]!.record.suiteDigest).toBe(before.suiteDigest);
+    expect(completed[1]!.record.interaction?.simulator?.role?.digest)
+      .not.toBe(before.interaction?.simulator?.role?.digest);
+    expect(calls).toBe(2);
+  });
+});

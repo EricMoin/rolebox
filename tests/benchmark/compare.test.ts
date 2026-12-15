@@ -410,3 +410,107 @@ describe("benchmark agent preset compatibility", () => {
     expect(result.warnings.join(" ")).not.toContain("preset");
   });
 });
+
+describe("benchmark interaction comparability", () => {
+  const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  const scriptCondition = { responder: "script" as const, scriptDigest: "a".repeat(64), simulator: null };
+  const simulatorCondition = (overrides: Partial<NonNullable<BenchmarkRunRecord["interaction"]>["simulator"] & object> = {}) => ({
+    responder: "simulator" as const,
+    scriptDigest: null,
+    simulator: {
+      provider: "example-provider", model: "model-name", timeoutMs: 5_000,
+      role: { id: "sim-user", digest: "b".repeat(64) },
+      preset: { id: "sim-preset", source: "suite" as const, digest: "c".repeat(64) },
+      ...overrides,
+    },
+  });
+  function answerEvidence(): Record<string, unknown> {
+    return {
+      responder: "script",
+      asks: [{
+        sequence: 1, questionIds: ["confirm"],
+        questions: [{ id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes"], truncated: false }],
+        ruleIds: ["confirm"], responder: "script", outcome: "answered",
+        answers: [{ id: "confirm", selected: ["yes"] }], durationMs: 1,
+      }],
+      droppedAsks: 0,
+      counts,
+    };
+  }
+  function simulatorEvidence(interaction: NonNullable<BenchmarkRunRecord["interaction"]>): Record<string, unknown> {
+    const simulator = interaction.simulator!;
+    return {
+      responder: "simulator",
+      asks: [{
+        sequence: 1, questionIds: ["confirm"],
+        questions: [{ id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes"], truncated: false }],
+        ruleIds: [], responder: "simulator", outcome: "answered",
+        answers: [{ id: "confirm", selected: ["yes"] }], durationMs: 1,
+        simulator: {
+          roleId: simulator.role?.id ?? null, presetId: simulator.preset?.id ?? null,
+          roleVerified: simulator.role !== null, presetVerified: simulator.preset !== null,
+          inputTruncated: false, terminationConfirmed: true,
+          ...(simulator.role ? { activation: {
+            roleId: simulator.role.id, provider: simulator.provider, model: simulator.model, promptDigest: "d".repeat(64),
+          } } : {}),
+          ...(simulator.preset ? { presetActivation: {
+            id: simulator.preset.id, source: simulator.preset.source, digest: simulator.preset.digest,
+            modulesDigest: "e".repeat(64), moduleCount: 1, promptVerified: true,
+          } } : {}),
+        },
+      }],
+      droppedAsks: 0,
+      counts,
+    };
+  }
+  function runWithInteraction(
+    id: string,
+    interaction: BenchmarkRunRecord["interaction"],
+    responder: "script" | "simulator" = "script",
+    outcomes = [true, false, false, false],
+  ): BenchmarkRunRecord {
+    const record = run(id, outcomes);
+    const evidence = responder === "script" ? answerEvidence() : simulatorEvidence(interaction!);
+    for (const item of record.trials) item.result = { ...item.result, interactions: evidence as never };
+    record.interaction = interaction;
+    return record;
+  }
+
+  it("compares identical interaction conditions and rejects every condition change", () => {
+    const baseline = runWithInteraction("baseline", scriptCondition);
+    expect(compareBenchmarkRuns(baseline, runWithInteraction("candidate", scriptCondition)).compatibility).toEqual({
+      status: "comparable", reasons: [],
+    });
+    const changedScript = runWithInteraction("candidate", { ...scriptCondition, scriptDigest: "f".repeat(64) });
+    expect(compareBenchmarkRuns(baseline, changedScript).compatibility).toMatchObject({
+      status: "incompatible", reasons: expect.arrayContaining(["Interaction configurations differ."]),
+    });
+    const simulator = runWithInteraction("baseline", simulatorCondition(), "simulator");
+    const changedRoute = runWithInteraction("candidate", simulatorCondition({ model: "other-model" }), "simulator");
+    expect(compareBenchmarkRuns(simulator, changedRoute).compatibility.reasons)
+      .toContain("Interaction configurations differ.");
+    const changedTimeout = runWithInteraction("candidate", simulatorCondition({ timeoutMs: 6_000 }), "simulator");
+    expect(compareBenchmarkRuns(simulator, changedTimeout).compatibility.reasons)
+      .toContain("Interaction configurations differ.");
+    const configured = runWithInteraction("candidate", scriptCondition);
+    const plain = run("baseline");
+    expect(compareBenchmarkRuns(plain, configured).compatibility.reasons)
+      .toContain("Interaction configurations differ.");
+  });
+
+  it("identifies simulator role and preset revisions by digest without blocking the comparison", () => {
+    const baseline = runWithInteraction("baseline", simulatorCondition(), "simulator");
+    const candidate = runWithInteraction("candidate", simulatorCondition({
+      role: { id: "sim-user", digest: "f".repeat(64) },
+      preset: { id: "sim-preset", source: "suite", digest: "a".repeat(64) },
+    }), "simulator");
+    const comparison = compareBenchmarkRuns(baseline, candidate);
+    expect(comparison.compatibility.status).toBe("comparable");
+    expect(comparison.warnings.join(" ")).toContain("same simulator role id with different revisions");
+    expect(comparison.warnings.join(" ")).toContain("same simulator preset id with different revisions");
+    const html = renderBenchmarkComparisonHtml(comparison);
+    expect(html).toContain("Interaction");
+    expect(html).toContain("simulator example-provider/model-name");
+    expect(html).toContain("role sim-user");
+  });
+});

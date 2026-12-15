@@ -114,6 +114,38 @@ describe("observed comparator evaluation", () => {
     expect(result.detail).toContain("did not resolve");
   });
 
+  it("resolves and evaluates the interactions root and fails it when unconfigured", () => {
+    const configured = observations({
+      interactions: {
+        responder: "simulator",
+        asks: 2, answered: 1, aborted: 0, timedOut: 0, cancelled: 1,
+        unmatched: 0, invalid: 0, infraError: 0,
+        simulator: {
+          role: "sim-user", preset: "sim-preset", roleVerified: true, presetVerified: false,
+          inputTokens: 9, outputTokens: 4,
+        },
+      },
+    });
+    expect(resolveObservedValue(configured, "interactions.asks")).toEqual({ found: true, value: 2 });
+    expect(resolveObservedValue(configured, "interactions.cancelled")).toEqual({ found: true, value: 1 });
+    expect(resolveObservedValue(configured, "interactions.simulator.role")).toEqual({ found: true, value: "sim-user" });
+    expect(resolveObservedValue(configured, "interactions.simulator.roleVerified")).toEqual({ found: true, value: true });
+    expect(evaluateObservedAssertion({ selector: "interactions.answered", equals: 1 }, configured))
+      .toMatchObject({ passed: true, actual: 1, truncated: false });
+    expect(evaluateObservedAssertion({ selector: "interactions.asks", gte: 2 }, configured).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "interactions.cancelled", lte: 1 }, configured).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "interactions.simulator.role", contains: "sim" }, configured).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "interactions.answered", equals: 2 }, configured).passed).toBe(false);
+    expect(evaluateObservedAssertion({ selector: "interactions.asks", gte: 3 }, configured).passed).toBe(false);
+
+    const unconfigured = observations();
+    expect(resolveObservedValue(unconfigured, "interactions.asks")).toEqual({ found: false });
+    expect(resolveObservedValue(unconfigured, "interactions.simulator.role")).toEqual({ found: false });
+    const missing = evaluateObservedAssertion({ selector: "interactions.asks", gte: 1 }, unconfigured);
+    expect(missing).toMatchObject({ passed: false, actual: null, truncated: false });
+    expect(missing.detail).toContain("did not resolve");
+  });
+
   it("bounds large evidence values so the record schema remains satisfiable", () => {
     const value = observations({ skills: { loaded: Array.from({ length: 64 }, (_, index) => `${index}-${"x".repeat(190)}`) } });
     const result = evaluateObservedAssertion({ selector: "skills.loaded", contains: "missing" }, value);

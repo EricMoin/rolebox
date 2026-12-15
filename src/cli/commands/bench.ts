@@ -5,7 +5,8 @@ import { loadBenchmarkSuite } from "../../benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../benchmark/scaffold.ts";
 import { readBenchmarkRoleConfig, snapshotBenchmarkRoles } from "../../benchmark/snapshot.ts";
 import { doctorDshRuntime, resolveDshRuntime } from "../../benchmark/hosts/dsh.ts";
-import { doctorPresetRuntime } from "../../benchmark/hosts/dsh-runtime.ts";
+import { doctorInteractionRuntime, doctorPresetRuntime } from "../../benchmark/hosts/dsh-runtime.ts";
+import { describeBenchmarkInteraction } from "../../benchmark/interaction.ts";
 import {
   describeBenchmarkPresetModules,
   describeBenchmarkPresetSelection,
@@ -65,6 +66,13 @@ export default defineCommand({
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
           presets: describeBenchmarkPresetSelection(loaded),
+          ...(loaded.presetsMountingAskToolWithoutResponder !== undefined
+            ? {
+              presetMountsAskToolWithoutResponder: true,
+              presetsMountingAskToolWithoutResponder: loaded.presetsMountingAskToolWithoutResponder,
+            }
+            : {}),
+          ...(loaded.interaction !== undefined ? { interaction: describeBenchmarkInteraction(loaded) } : {}),
           graders,
         }, null, 2));
       },
@@ -106,6 +114,10 @@ export default defineCommand({
         });
         const unresolvedPresetModule = presets.some((preset) => preset.modules.some((module) => !module.resolved));
         const presetRuntime = doctorPresetRuntime(loaded.suite.host.moduleRoot);
+        const interactionConfigured = loaded.interaction !== undefined;
+        const interactionRuntime = interactionConfigured
+          ? doctorInteractionRuntime(loaded.suite.host.moduleRoot)
+          : undefined;
         console.log(JSON.stringify({
           ...result,
           presetRuntime,
@@ -115,15 +127,23 @@ export default defineCommand({
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
           presets,
+          ...(loaded.presetsMountingAskToolWithoutResponder !== undefined
+            ? {
+              presetMountsAskToolWithoutResponder: true,
+              presetsMountingAskToolWithoutResponder: loaded.presetsMountingAskToolWithoutResponder,
+            }
+            : {}),
           primaryRoleId: loaded.primaryRoleId,
           teammates,
           gradersTests: loaded.graders?.tests.length ?? 0,
+          ...(interactionRuntime !== undefined ? { interactionConfigured: true, interactionRuntime } : {}),
           liveExecutionVerified: false,
         }, null, 2));
         const presetRuntimeUnusable = selectedPresets.length > 0
           && (!presetRuntime.loaderResolvable || !presetRuntime.registryResolvable || !presetRuntime.declarationResolvable);
         if (!result.available || loaded.suite.host.plugins.length === 0
-          || presetRuntimeUnusable || unresolvedPresetModule) process.exitCode = 2;
+          || presetRuntimeUnusable || unresolvedPresetModule
+          || (interactionRuntime !== undefined && !interactionRuntime.available)) process.exitCode = 2;
       },
     }),
     run: defineCommand({

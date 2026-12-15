@@ -5,8 +5,14 @@ import { join } from "node:path";
 import { dump } from "js-yaml";
 import { compareBenchmarkRuns } from "../../src/benchmark/compare.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
+import { effectiveInteractionScript, foldInteractionScript } from "../../src/benchmark/interaction.ts";
 import { describeBenchmarkPresetSelection, loadPresetDialect, selectedBenchmarkPresets } from "../../src/benchmark/preset.ts";
-import type { BenchmarkCase } from "../../src/benchmark/types.ts";
+import type {
+  BenchmarkCase,
+  BenchmarkInteractionMatch,
+  BenchmarkInteractionRuleInput,
+  BenchmarkInteractionScriptInput,
+} from "../../src/benchmark/types.ts";
 import { presetDeclaration, PRESET_TOOL_MODULE } from "./fixtures/presets.ts";
 import { runRecord, trial } from "./fixtures/records.ts";
 
@@ -1148,5 +1154,298 @@ describe.skipIf(!presetDialect)("benchmark agent presets", () => {
       judge: { provider: "example-provider", model: "model-name", preset: "focused" },
       graders: [sample({ preset: "focused", activatedPreset: "ghost" })],
     })).toBe('Grader line 1 references unknown agent preset "ghost"; available agent presets: focused');
+  });
+});
+
+describe("benchmark suite interaction validation", () => {
+  const rule = (
+    id: string,
+    match: BenchmarkInteractionMatch,
+    selected: string[] = ["yes"],
+  ): BenchmarkInteractionRuleInput => ({
+    id, match, answer: { selected },
+  });
+  const script = (
+    rules: BenchmarkInteractionRuleInput[],
+    onUnmatched: BenchmarkInteractionScriptInput["onUnmatched"] = "error",
+  ): BenchmarkInteractionScriptInput => ({ onUnmatched, rules });
+  const simulator = (overrides: Record<string, unknown> = {}) => ({
+    provider: "example-provider", model: "model-name", plugins: [], env: [], timeoutMs: 60_000, ...overrides,
+  });
+
+  async function role(name: string, options: { model?: string; prompt?: string } = {}): Promise<string> {
+    const target = join(directory, name);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "role.yaml"), [
+      `name: ${name}`,
+      "description: Fixture simulator role.",
+      `prompt: ${JSON.stringify(options.prompt ?? `You are the ${name} role.`)}`,
+      ...(options.model === undefined ? [] : [`model: ${options.model}`]),
+      "",
+    ].join("\n"));
+    return `./${name}`;
+  }
+
+  async function load(options: {
+    interaction?: unknown;
+    cases?: unknown[];
+    teammates?: string[];
+    judge?: unknown;
+    presets?: unknown;
+    run?: unknown;
+    host?: unknown;
+    target?: Record<string, unknown>;
+  } = {}): Promise<Awaited<ReturnType<typeof loadBenchmarkSuite>>> {
+    source = {
+      ...source,
+      target: { ...source.target, ...(options.target ?? {}), teammates: options.teammates ?? [] },
+      host: options.host ?? { plugins: [{ module: "example-plugin", config: {} }], env: [] },
+      ...(options.judge !== undefined ? { judge: options.judge } : {}),
+      ...(options.presets !== undefined ? { presets: options.presets } : {}),
+      ...(options.interaction !== undefined ? { interaction: options.interaction } : {}),
+      ...(options.run !== undefined ? { run: options.run } : {}),
+    };
+    if (options.interaction === undefined) delete source.interaction;
+    if (options.judge === undefined) delete source.judge;
+    if (options.presets === undefined) delete source.presets;
+    if (options.run === undefined) delete source.run;
+    await save();
+    await writeFile(join(directory, "cases.jsonl"), `${(options.cases ?? [exampleCase]).map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    return loadBenchmarkSuite(directory);
+  }
+
+  async function loadError(options: Parameters<typeof load>[0] = {}): Promise<string> {
+    try { await load(options); return "the suite was accepted"; }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  it("freezes a script condition, its per-case effective script and the script digest", async () => {
+    const override = script([rule("override", { any: true }, ["no"])], "abort");
+    const base = script([
+      rule("confirm", { questionId: "confirm" }, ["yes"]),
+      rule("network", { questionContains: "network" }),
+    ], "timeout");
+    const loaded = await load({
+      interaction: { responder: "script", script: base },
+      cases: [exampleCase, { ...exampleCase, id: "two", interaction: { script: override } }],
+    });
+    expect(loaded.interaction).toMatchObject({
+      responder: "script",
+      script: base,
+      scriptDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(loaded.interaction?.simulator).toBeUndefined();
+    expect(loaded.cases[0]!.interaction).toBeUndefined();
+    expect(loaded.cases[1]!.interaction?.script).toEqual(override);
+    // A case override is a full replacement, not a merge of the two rule sets.
+    const effective = effectiveInteractionScript(loaded.interaction!, loaded.cases[1]!.interaction?.script);
+    expect(effective).toEqual(foldInteractionScript(override));
+
+    const withDefaultOnly = await load({ interaction: { responder: "script", script: base } });
+    expect(withDefaultOnly.interaction?.scriptDigest).not.toBe(loaded.interaction?.scriptDigest);
+    await writeFile(join(directory, "cases.jsonl"), `${JSON.stringify({ ...exampleCase, id: "two", interaction: { script: override } })}\n`);
+    const overrideOnly = await loadBenchmarkSuite(directory);
+    expect(overrideOnly.interaction?.scriptDigest).not.toBe(withDefaultOnly.interaction?.scriptDigest);
+  });
+
+  it("changes the suite digest for interaction edits and keeps case overrides out when absent", async () => {
+    const base = script([rule("any", { any: true })]);
+    const plain = await load({ judge: { provider: "judge-provider", model: "judge-model" } });
+    expect(plain.interaction).toBeUndefined();
+    expect(plain.digest).toBe("04290d56e107885d252edca252e387b0d65eaa2529cf3ecd9e0b41e2a31e1d76");
+    await writeFile(join(directory, "role", "role.yaml"), "name: Example\ndescription: Example role\n");
+    const scripted = await load({ interaction: { responder: "script", script: base } });
+    expect(scripted.digest).not.toBe(plain.digest);
+    const overridden = await load({
+      interaction: { responder: "script", script: base },
+      cases: [{ ...exampleCase, interaction: { script: script([rule("other", { any: true })]) } }],
+    });
+    expect(overridden.digest).not.toBe(scripted.digest);
+    // A suite without interaction never gained a digest key for one.
+    expect((await load({ judge: { provider: "judge-provider", model: "judge-model" } })).digest).toBe(plain.digest);
+  });
+
+  it("rejects every invalid interaction shape at load with a located message", async () => {
+    const validScript = script([rule("any", { any: true })]);
+    const invalid: Array<[string, string, Parameters<typeof load>[0]]> = [
+      ["missing responder", "invalid or unsupported fields", { interaction: { script: validScript } }],
+      ["script without script", "requires interaction.script", { interaction: { responder: "script" } }],
+      ["script with simulator", "must not configure interaction.simulator", {
+        interaction: { responder: "script", script: validScript, simulator: simulator() },
+      }],
+      ["simulator without simulator", "requires interaction.simulator", { interaction: { responder: "simulator" } }],
+      ["simulator with script", "must not configure interaction.script", {
+        interaction: { responder: "simulator", script: validScript, simulator: simulator() },
+      }],
+      ["invalid script", "SCRIPT_INVALID", {
+        interaction: { responder: "script", script: script([{ id: "empty", match: {}, answer: { selected: ["yes"] } }]) },
+      }],
+      ["simulator timeout above half", "must not exceed half of run.timeoutMs", {
+        interaction: { responder: "simulator", simulator: simulator({ timeoutMs: 60_001 }) },
+      }],
+      ["simulator without plugins", "requires provider plugins", {
+        interaction: { responder: "simulator", simulator: simulator() }, host: { plugins: [], env: [] },
+      }],
+      ["duplicate simulator env", "must not contain duplicate names", {
+        interaction: { responder: "simulator", simulator: simulator({ env: ["A", "A"] }) },
+      }],
+      ["reserved simulator env", "isolation variables", {
+        interaction: { responder: "simulator", simulator: simulator({ env: ["HOME"] }) },
+      }],
+      ["case override without a suite responder", "declares interaction but the suite configures none", {
+        cases: [{ ...exampleCase, interaction: { script: validScript } }],
+      }],
+      ["case override under a simulator", "must not declare interaction for a simulator responder", {
+        interaction: { responder: "simulator", simulator: simulator() },
+        cases: [{ ...exampleCase, interaction: { script: validScript } }],
+      }],
+    ];
+    for (const [label, message, options] of invalid) {
+      const error = await loadError(options);
+      expect(error, label).toContain(message);
+    }
+  });
+
+  it("rejects a simulator role that is the target or a teammate, by path or id", async () => {
+    const reviewer = await role("roles/reviewer", { model: "example-provider/model-name" });
+    await writeFile(join(directory, "role", "role.yaml"),
+      "name: Example\ndescription: Example role\nprompt: Target role prompt.\n");
+    for (const [label, reference] of [
+      ["target directory", "./role"],
+      ["target id", "role"],
+      ["teammate directory", reviewer],
+      ["teammate id", "reviewer"],
+    ] as const) {
+      const error = await loadError({
+        teammates: [reviewer],
+        interaction: { responder: "simulator", simulator: simulator({ role: reference }) },
+      });
+      expect(error, label).toContain("simulated user");
+      expect(error, label).toContain("target role");
+    }
+  });
+
+  it("allows a suite-relative simulator role and a role already declared for the judge", async () => {
+    const simulatorRole = await role("roles/sim-user", { model: "example-provider/model-name" });
+    const directoryForm = await load({
+      interaction: { responder: "simulator", simulator: simulator({ role: simulatorRole }) },
+    });
+    expect(directoryForm.interaction).toMatchObject({
+      responder: "simulator",
+      simulator: {
+        provider: "example-provider",
+        model: "model-name",
+        role: { id: "sim-user", reference: simulatorRole, source: "directory", digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      },
+    });
+    expect(directoryForm.interaction?.simulator?.plugins).toEqual([{ module: "example-plugin", config: {} }]);
+    expect(directoryForm.interaction?.simulator?.env).toEqual([]);
+
+    const judgeRole = await role("roles/judge", { model: "example-provider/model-name" });
+    const declared = await load({
+      judge: { provider: "example-provider", model: "model-name", roles: [judgeRole] },
+      interaction: { responder: "simulator", simulator: simulator({ role: "judge" }) },
+    });
+    expect(declared.interaction?.simulator?.role).toMatchObject({ id: "judge", source: "declared" });
+  });
+
+  it("rejects unknown, escaping, symlinked and model-conflicting simulator roles", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "rolebox-benchmark-outside-"));
+    try {
+      await writeFile(join(outside, "role.yaml"), "name: Outside\nprompt: Outside role.\n");
+      expect(await loadError({
+        interaction: { responder: "simulator", simulator: simulator({ role: `../${outside.split("/").pop()}` }) },
+      })).toContain("inside the suite directory");
+
+      await mkdir(join(directory, "roles"), { recursive: true });
+      await symlink(outside, join(directory, "roles", "linked"));
+      expect(await loadError({
+        interaction: { responder: "simulator", simulator: simulator({ role: "./roles/linked" }) },
+      })).toContain("without symlinks");
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+
+    expect(await loadError({
+      interaction: { responder: "simulator", simulator: simulator({ role: "missing-role" }) },
+    })).toContain("Unknown simulator role");
+
+    await role("roles/conflict", { model: "other-provider/other-model" });
+    expect(await loadError({
+      interaction: { responder: "simulator", simulator: simulator({ role: "./roles/conflict" }) },
+    })).toContain("declares model");
+  });
+
+  it("inherits host plugins and env only when the simulator omits them, and digests the revision", async () => {
+    const host = { plugins: [{ module: "example-plugin", config: { marker: 1 } }], env: ["EXAMPLE_KEY"] };
+    const inherited = await load({
+      host,
+      interaction: { responder: "simulator", simulator: simulator({ plugins: [], env: [] }) },
+    });
+    expect(inherited.interaction?.simulator?.plugins).toEqual([{ module: "example-plugin", config: { marker: 1 } }]);
+    expect(inherited.interaction?.simulator?.env).toEqual(["EXAMPLE_KEY"]);
+
+    const explicit = await load({
+      host,
+      interaction: { responder: "simulator", simulator: simulator({
+        plugins: [{ module: "other-plugin", config: {} }],
+        env: ["OTHER_KEY"],
+      }) },
+    });
+    expect(explicit.interaction?.simulator?.plugins).toEqual([{ module: "other-plugin", config: {} }]);
+    expect(explicit.interaction?.simulator?.env).toEqual(["OTHER_KEY"]);
+    expect(explicit.digest).not.toBe(inherited.digest);
+
+    // A simulator-role revision is a role digest, not a suite-condition change.
+    const simulatorRole = await role("roles/sim-user", { prompt: "First prompt." });
+    const first = await load({ interaction: { responder: "simulator", simulator: simulator({ role: simulatorRole }) } });
+    await writeFile(join(directory, "roles", "sim-user", "role.yaml"),
+      "name: sim-user\ndescription: Fixture simulator role.\nprompt: Second prompt.\n");
+    const revised = await load({ interaction: { responder: "simulator", simulator: simulator({ role: simulatorRole }) } });
+    expect(revised.digest).toBe(first.digest);
+    expect(revised.interaction?.simulator?.role?.digest).not.toBe(first.interaction?.simulator?.role?.digest);
+  });
+
+  it.skipIf(!presetDialect)("selects and verifies a declared simulator preset", async () => {
+    const root = join(directory, "presets");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "sim.patch.yml"), presetDeclaration({ id: "sim-preset", rowId: "preset-sim" }));
+    const loaded = await load({
+      presets: { local: [{ file: "./presets/sim.patch.yml" }] },
+      interaction: { responder: "simulator", simulator: simulator({ preset: "sim-preset" }) },
+    });
+    expect(loaded.presetSelection?.simulator).toBe("sim-preset");
+    expect(selectedBenchmarkPresets(loaded).map((preset) => preset.id)).toEqual(["sim-preset"]);
+    expect(loaded.interaction?.simulator?.preset).toMatchObject({
+      id: "sim-preset", source: "suite", digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(await loadError({
+      presets: { local: [{ file: "./presets/sim.patch.yml" }] },
+      interaction: { responder: "simulator", simulator: simulator({ preset: "undeclared" }) },
+    })).toContain("unknown agent preset");
+  });
+
+  it.skipIf(!presetDialect)("loads a selected preset that mounts the ask tool without a responder and reports a non-fatal diagnostic", async () => {
+    const root = join(directory, "presets");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "ask.patch.yml"), presetDeclaration({
+      id: "ask-preset", rowId: "preset-ask", plugins: [{ name: "@deepseek-ai/dsh-tool-ask-user", config: {} }],
+    }));
+    // A legacy suite must keep loading: the tool row never activates without a
+    // `userQuestions` service, which is the documented DSH no-answerer semantic.
+    const legacy = await load({
+      presets: { local: [{ file: "./presets/ask.patch.yml" }] },
+      target: { preset: "ask-preset" },
+    });
+    expect(legacy.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(legacy.presetsMountingAskToolWithoutResponder).toEqual(["ask-preset"]);
+    expect(legacy.interaction).toBeUndefined();
+    const answered = await load({
+      presets: { local: [{ file: "./presets/ask.patch.yml" }] },
+      interaction: { responder: "script", script: script([rule("any", { any: true })]) },
+      target: { preset: "ask-preset" },
+    });
+    expect(answered.interaction?.responder).toBe("script");
+    expect(answered.presetsMountingAskToolWithoutResponder).toBeUndefined();
   });
 });

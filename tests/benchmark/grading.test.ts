@@ -160,6 +160,34 @@ describe("benchmark observed grading", () => {
     expect(pass.assertions.every(assertion => assertion.observed?.truncated === false)).toBe(true);
   });
 
+  it("grades an interactions selector and fails it when the trial ran no responder", async () => {
+    const configured = observations({
+      interactions: {
+        responder: "script", asks: 1, answered: 1, aborted: 0, timedOut: 0, cancelled: 0,
+        unmatched: 0, invalid: 0, infraError: 0,
+      },
+    });
+    const pass = await gradeBenchmarkTrial(
+      caseWith({ kind: "observed", selector: "interactions.answered", gte: 1 }),
+      completedResult({ observations: configured }),
+    );
+    expect(pass.verdict).toBe("pass");
+    expect(pass.assertions[0]).toMatchObject({
+      kind: "observed", passed: true,
+      observed: { selector: "interactions.answered", actual: 1, truncated: false },
+    });
+    const unconfigured = await gradeBenchmarkTrial(
+      caseWith({ kind: "observed", selector: "interactions.answered", gte: 1 }),
+      completedResult({ observations: observations() }),
+    );
+    expect(unconfigured.verdict).toBe("fail");
+    expect(unconfigured.assertions[0]).toMatchObject({
+      kind: "observed", passed: false,
+      observed: { selector: "interactions.answered", actual: null, truncated: false },
+    });
+    expect(unconfigured.assertions[0]!.detail).toContain("did not resolve");
+  });
+
   it("fails a missing selector but leaves a missing observation tree unscored", async () => {
     const observed = observations();
     const missing = await gradeBenchmarkTrial(caseWith({ kind: "observed", selector: "loops[2].phase", equals: "complete" }), completedResult({ observations: observed }));

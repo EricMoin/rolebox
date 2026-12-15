@@ -178,3 +178,173 @@ describe("benchmark observation mapping", () => {
     expect(observed.subagents.sessions).toBe(0);
   });
 });
+
+describe("benchmark observation interaction projection", () => {
+  const question = {
+    id: "confirm", header: null, question: "Overwrite?", multiSelect: false, options: ["yes"], truncated: false,
+  };
+  const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  function scriptInteraction(): NonNullable<Parameters<typeof collectBenchmarkObservations>[0]>["interaction"] {
+    return {
+      request: {
+        responder: "script", workspace: "/workspace",
+        script: { onUnmatched: "error", rules: [{ id: "confirm", match: { questionId: "confirm" }, action: { kind: "answer", selected: ["yes"] } }] },
+        context: { caseId: "case-1", turns: ["task"] },
+      },
+      evidence: {
+        responder: "script",
+        asks: [{
+          sequence: 1, questionIds: ["confirm"], questions: [question], ruleIds: ["confirm"],
+          responder: "script", outcome: "answered", answers: [{ id: "confirm", selected: ["yes"] }], durationMs: 1,
+        }],
+        droppedAsks: 0,
+        counts,
+      },
+    };
+  }
+  const simulatorRequest = {
+    responder: "simulator" as const,
+    workspace: "/workspace",
+    simulator: {
+      provider: "example-provider", model: "model-name", plugins: [], env: [], timeoutMs: 5_000,
+      roleId: "sim-user", preset: { id: "sim-preset", source: "suite" as const, digest: "a".repeat(64) },
+    },
+    simulatorRolesDirectory: "/workspace/roles",
+    simulatorPresetsDirectory: "/workspace/presets",
+    context: { caseId: "case-1", turns: ["task"] },
+  };
+  function simulatorAsk(usage?: Record<string, unknown>, sequence = 1): Record<string, unknown> {
+    return {
+      sequence, questionIds: ["confirm"], questions: [question], ruleIds: [],
+      responder: "simulator", outcome: "answered", answers: [{ id: "confirm", selected: ["yes"] }], durationMs: 1,
+      simulator: {
+        roleId: "sim-user", presetId: "sim-preset", roleVerified: true, presetVerified: true,
+        inputTruncated: false, terminationConfirmed: true,
+        ...(usage ? { usage } : {}),
+      },
+    };
+  }
+  function simulatorEvidence(usage?: Record<string, unknown>): BenchObservationEvidence {
+    return {
+      responder: "simulator", asks: [simulatorAsk(usage) as never], droppedAsks: 0, counts,
+    };
+  }
+  type BenchObservationEvidence = NonNullable<NonNullable<Parameters<typeof collectBenchmarkObservations>[0]>["interaction"]>["evidence"];
+
+  it("maps only counts and simulator identity from ask evidence", async () => {
+    const script = await collectBenchmarkObservations(input({ interaction: scriptInteraction() }));
+    expect(script.interactions).toEqual({
+      responder: "script", asks: 1, answered: 1, aborted: 0, timedOut: 0,
+      cancelled: 0, unmatched: 0, invalid: 0, infraError: 0,
+    });
+    const simulator = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: simulatorEvidence({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" }),
+      },
+    }));
+    expect(simulator.interactions).toEqual({
+      responder: "simulator", asks: 1, answered: 1, aborted: 0, timedOut: 0,
+      cancelled: 0, unmatched: 0, invalid: 0, infraError: 0,
+      simulator: {
+        role: "sim-user", preset: "sim-preset", roleVerified: true, presetVerified: true,
+        inputTokens: 9, outputTokens: 4,
+      },
+    });
+    // A configured but unused simulator still reports its identity.
+    const zeroAsk = await collectBenchmarkObservations(input({
+      interaction: { request: simulatorRequest, evidence: { responder: "simulator", asks: [], droppedAsks: 0, counts: { ...counts, answered: 0 } } },
+    }));
+    expect(zeroAsk.interactions).toMatchObject({
+      asks: 0,
+      simulator: { role: "sim-user", preset: "sim-preset", roleVerified: false, presetVerified: false, inputTokens: null, outputTokens: null },
+    });
+    // A partial usage set is never presented as a total.
+    const partial = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: { responder: "simulator", asks: [simulatorAsk() as never, simulatorAsk({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" }) as never], droppedAsks: 0, counts: { ...counts, answered: 2 } },
+      },
+    }));
+    expect(partial.interactions?.simulator).toMatchObject({ inputTokens: null, outputTokens: null });
+    // A simulator ask recorded without simulator detail (rejected batch or a
+    // pre-start cancellation) still has unobserved usage: the total must stay
+    // unknown rather than reporting only the asks that carried a detail.
+    const missingDetail = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: {
+          responder: "simulator",
+          asks: [
+            simulatorAsk({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" }) as never,
+            {
+              sequence: 2, questionIds: ["confirm"], questions: [question], ruleIds: [],
+              responder: "simulator", outcome: "invalid", answers: null, durationMs: 1,
+            } as never,
+          ],
+          droppedAsks: 0,
+          counts: { ...counts, answered: 1, invalid: 1 },
+        },
+      },
+    }));
+    expect(missingDetail.interactions?.simulator).toMatchObject({ inputTokens: null, outputTokens: null });
+    // Unconfigured trials carry no interaction section at all.
+    expect((await collectBenchmarkObservations(input())).interactions).toBeUndefined();
+  });
+
+  it("counts dropped simulator asks and never reports a partial simulator token total", async () => {
+    const hostUsage = { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" };
+    // All 64 detailed asks carry usable host usage, but the ask omitted by the
+    // evidence cap still counts in `asks` and keeps both token totals unknown.
+    const capped = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: {
+          responder: "simulator",
+          asks: Array.from({ length: 64 }, (_, index) => simulatorAsk(hostUsage, index + 1) as never),
+          droppedAsks: 1,
+          counts: { ...counts, answered: 65 },
+        },
+      },
+    }));
+    expect(capped.interactions).toMatchObject({
+      responder: "simulator", asks: 65, answered: 65,
+      simulator: { inputTokens: null, outputTokens: null },
+    });
+    // Fewer detailed asks than the cap plus dropped asks still counts every ask.
+    const short = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: {
+          responder: "simulator",
+          asks: [simulatorAsk(hostUsage, 1) as never, simulatorAsk(hostUsage, 2) as never],
+          droppedAsks: 2,
+          counts: { ...counts, answered: 4 },
+        },
+      },
+    }));
+    expect(short.interactions).toMatchObject({ asks: 4, simulator: { inputTokens: null, outputTokens: null } });
+    // Dropped asks with no detailed ask at all still count and stay unknown.
+    const allDropped = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: { responder: "simulator", asks: [], droppedAsks: 3, counts: { ...counts, answered: 3 } },
+      },
+    }));
+    expect(allDropped.interactions).toMatchObject({ asks: 3, simulator: { inputTokens: null, outputTokens: null } });
+    // Script evidence counts dropped asks too and never grows a simulator block.
+    const script = scriptInteraction()!;
+    const scriptDropped = await collectBenchmarkObservations(input({
+      interaction: {
+        request: script.request,
+        evidence: {
+          ...script.evidence,
+          droppedAsks: 2,
+          counts: { ...counts, answered: 3 },
+        },
+      },
+    }));
+    expect(scriptDropped.interactions).toMatchObject({ responder: "script", asks: 3 });
+    expect(scriptDropped.interactions).not.toHaveProperty("simulator");
+  });
+});

@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { access, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -47,6 +47,56 @@ function messageText(messages) {
     (message.content ?? []).filter(block => block.type === "text").map(block => block.text)).join("\n");
 }
 
+/** Tool result text, newest last. */
+function toolTexts(messages) {
+  return (messages ?? []).filter(message => message.role === "tool")
+    .map(message => typeof message.content === "string" ? message.content : messageText([message]));
+}
+
+function lastToolText(messages) {
+  return toolTexts(messages).at(-1) ?? "";
+}
+
+/** System prompt plus system-role messages: the real prompt a host proved. */
+function systemPrompt(options) {
+  const parts = [options.system ?? ""];
+  for (const message of options.messages ?? []) {
+    if (message.role === "system") parts.push(messageText([message]));
+  }
+  return parts.filter(Boolean).join("\n");
+}
+
+function withDeadline(promise, milliseconds, label) {
+  return Promise.race([promise, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error(`fixture ${label} timed out`)), milliseconds);
+    timer.unref?.();
+  })]);
+}
+
+function toolCallEvents(name, args, usage = { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 }) {
+  const events = [
+    { type: "block-start", index: 0, blockType: "tool-call" },
+    { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name, arguments: JSON.stringify(args) } },
+  ];
+  if (usage) events.push({ type: "usage", usage });
+  events.push({ type: "finish", reason: { kind: "tool-calls" } });
+  return events;
+}
+
+function textEvents(text, usage = { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 }) {
+  const events = [
+    { type: "block-start", index: 0, blockType: "text" },
+    { type: "block-end", index: 0, block: { type: "text", text } },
+  ];
+  if (usage) events.push({ type: "usage", usage });
+  events.push({ type: "finish", reason: { kind: "stop" } });
+  return events;
+}
+
+function askToolEvents(questions) {
+  return toolCallEvents("ask_user_question", { questions });
+}
+
 function teamIdFromMessages(messages) {
   for (const message of [...(messages ?? [])].reverse()) {
     if (message.role !== "tool") continue;
@@ -66,6 +116,157 @@ export async function apply(ctx, config) {
   const { LlmAdapter } = await import(pathToFileURL(hostRequire.resolve("@deepseek-ai/dsh-llm")).href);
   class ScriptedAdapter extends LlmAdapter {
     async *stream(options) {
+      if (config.mode === "ask" || config.mode === "ask-rounds") {
+        // One real ask_user_question call, then a marker derived from the tool
+        // result: the surface the interaction responder actually answered.
+        const history = JSON.stringify(options.messages ?? []);
+        const question = {
+          id: "confirm",
+          header: "Confirm",
+          question: "Overwrite the existing file?",
+          options: [{ label: "yes" }, { label: "no" }],
+        };
+        const rounds = config.rounds ?? [[question]];
+        if (config.mode === "ask-rounds") {
+          const asked = (history.match(/"name":"ask_user_question"/g) ?? []).length;
+          if (asked < rounds.length) {
+            for (const event of askToolEvents(rounds[asked])) yield event;
+            return;
+          }
+          const toolText = lastToolText(options.messages).replace(/\s+/g, " ");
+          for (const event of textEvents(toolText.includes('"yes"') ? "MULTI_ROUND_YES" : `MULTI_ROUND_OTHER:${toolText.slice(0, 200)}`)) yield event;
+          return;
+        }
+        if (!history.includes('"name":"ask_user_question"')) {
+          for (const event of askToolEvents(config.questions ?? [question])) yield event;
+          return;
+        }
+        const toolText = lastToolText(options.messages);
+        const marker = /"code"\s*:\s*"ASK_ABORTED"|SCRIPT_ABORT/.test(toolText) ? "USER_ABORTED"
+          : /"code"\s*:\s*"ASK_TIMED_OUT"|SCRIPT_TIMEOUT/.test(toolText) ? "USER_TIMED_OUT"
+            : /SCRIPT_INVALID|SCRIPT_ON_UNMATCHED|SIMULATOR_INVALID|SIMULATOR_TIMEOUT|SIMULATOR_INFRA|simulated answer|simulator/i.test(toolText) ? "USER_INVALID"
+              : toolText.includes('"yes"') ? "USER_ANSWERED_YES"
+                : `USER_OTHER:${toolText.replace(/\s+/g, " ").slice(0, 300)}`;
+        for (const event of textEvents(marker)) yield event;
+        return;
+      }
+      if (config.mode === "ask-delegated") {
+        // Exercise the real gated answerer: a subagent caller must be rejected
+        // by the host rule before the waterfall, and a non-primary peer must be
+        // delegated (there is no other answerer, so the service reports it).
+        const service = typeof ctx.get === "function" ? ctx.get("userQuestions") : undefined;
+        if (!service) {
+          for (const event of textEvents("NO_QUESTION_SERVICE")) yield event;
+          return;
+        }
+        const probes = {};
+        const parent = ctx.agents.get(options.sessionId);
+        let child;
+        try {
+          child = await ctx.agents.create({
+            sessionId: `child-${randomUUID()}`,
+            parentAgent: parent,
+            meta: { cwd: process.cwd(), parentSession: options.sessionId, origin: "subagent" },
+            agentOptions: { provider: "example-provider", model: "scripted" },
+            setup: scope => { scope.tools.presentAs?.("native"); },
+          });
+          try {
+            await withDeadline(service.ask({ questions: [{ id: "child-q", question: "May the child ask?" }], agent: child.agent }), 5_000, "child ask");
+            probes.child = { accepted: true };
+          } catch (error) {
+            probes.child = { accepted: false, code: error?.code ?? null, name: error?.name ?? null };
+          }
+        } finally {
+          try { await child?.dispose(); } catch { /* evidence only */ }
+        }
+        let peer;
+        try {
+          peer = await ctx.agents.create({
+            sessionId: `peer-${randomUUID()}`,
+            meta: { cwd: process.cwd() },
+            agentOptions: { provider: "example-provider", model: "scripted" },
+            setup: scope => { scope.tools.presentAs?.("native"); },
+          });
+          try {
+            await withDeadline(service.ask({ questions: [{ id: "peer-q", question: "May the peer ask?" }], agent: peer.agent }), 5_000, "peer ask");
+            probes.peer = { accepted: true };
+          } catch (error) {
+            probes.peer = { accepted: false, code: error?.code ?? null, name: error?.name ?? null };
+          }
+        } finally {
+          try { await peer?.dispose(); } catch { /* evidence only */ }
+        }
+        await writeFile(join(process.cwd(), "ask-delegated.json"), JSON.stringify(probes));
+        for (const event of textEvents("DELEGATED_PROBE_DONE")) yield event;
+        return;
+      }
+      if (config.mode === "ask-cancel") {
+        // One real ask_user_question call; once the simulator child signals it
+        // started, cancel the target agent so the pending ask is aborted while
+        // the child is in flight (host-level cancellation seam).
+        const history = JSON.stringify(options.messages ?? []);
+        if (!history.includes('"name":"ask_user_question"')) {
+          const question = {
+            id: "confirm",
+            header: "Confirm",
+            question: "Overwrite the existing file?",
+            options: [{ label: "yes" }, { label: "no" }],
+          };
+          for (const event of askToolEvents(config.questions ?? [question])) yield event;
+          if (typeof config.cancelMarker === "string") {
+            const marker = config.cancelMarker;
+            const sessionId = options.sessionId;
+            void (async () => {
+              const deadline = Date.now() + 30_000;
+              let found = false;
+              while (Date.now() < deadline) {
+                try { await access(marker); found = true; break; } catch { await new Promise(resolve => setTimeout(resolve, 20)); }
+              }
+              if (!found) return;
+              ctx.agents.get(sessionId)?.cancel?.({ kind: "user" });
+            })();
+          }
+          return;
+        }
+        for (const event of textEvents("ASK_CANCEL_DONE")) yield event;
+        return;
+      }
+      if (config.mode === "simulator" || config.mode === "simulator-timeout") {
+        if (typeof config.startedFile === "string") {
+          await writeFile(config.startedFile, JSON.stringify({ pid: process.pid, at: Date.now() }));
+        }
+        if (config.mode === "simulator-timeout") {
+          await new Promise((resolve, reject) => {
+            if (options.signal?.aborted) return reject(options.signal.reason);
+            options.signal?.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+          });
+          return;
+        }
+        const prompt = systemPrompt(options);
+        let text;
+        if (config.rawText !== undefined) {
+          text = config.rawText;
+        } else if (config.roleMarker && !prompt.includes(config.roleMarker)) {
+          text = "ROLE_MARKER_MISSING";
+        } else if (config.presetMarker && !prompt.includes(config.presetMarker)) {
+          text = "PRESET_MARKER_MISSING";
+        } else {
+          let answers = config.answers;
+          if (!answers) {
+            const instruction = messageText(options.messages);
+            const questions = JSON.parse((instruction.match(/Questions: (\[.*\])\n/) ?? [])[1] ?? "[]");
+            answers = questions.map(question => ({
+              id: question.id,
+              selected: [(question.options ?? ["ok"])[0]],
+            }));
+          }
+          text = "```json\n" + JSON.stringify({ answers }) + "\n```";
+        }
+        for (const event of textEvents(text, config.usage === null
+          ? undefined
+          : { inputTokens: 9, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4 })) yield event;
+        return;
+      }
       if (config.mode === "workspace" && JSON.stringify(options.messages).includes("APPLY_WORKSPACE_FIX")) {
         const history = JSON.stringify(options.messages);
         const name = !history.includes('"name":"read"') ? "read" : !history.includes('"name":"edit"') ? "edit" : undefined;

@@ -66,10 +66,14 @@ async function probe(path: string, outputDirectory: string): Promise<Revision> {
   const presets = selectedBenchmarkPresets(loaded)
     .map((preset) => `${preset.id}=${preset.digest}@${preset.source}`)
     .join(",");
+  // The simulator role is identified by its own digest (it is not part of the
+  // suite digest), so editing it must trigger a re-run.
+  const simulatorRole = loaded.interaction?.simulator?.role;
+  const simulator = simulatorRole === undefined ? "" : `:simulator=${simulatorRole.id}=${simulatorRole.digest}`;
   return {
     loaded,
     roleDigest: snapshot.digest,
-    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}:${presets}`,
+    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}:${presets}${simulator}`,
   };
 }
 

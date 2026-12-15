@@ -334,3 +334,91 @@ describe.skipIf(process.platform === "win32")("benchmark process preset prefligh
     }
   });
 });
+
+describe.skipIf(process.platform === "win32")("benchmark process interaction preflight", () => {
+  function withInteraction(interaction: unknown): BenchmarkWorkerRequest {
+    const input = request("interactions");
+    return { ...input, interaction: interaction as never };
+  }
+  const script = {
+    onUnmatched: "error" as const,
+    rules: [{ id: "confirm", match: { questionId: "confirm" }, action: { kind: "answer", custom: "yes" } as const }],
+  };
+  const simulator = {
+    provider: "example-provider", model: "model-name", plugins: [], env: [], timeoutMs: 5_000,
+  };
+
+  it("rejects every inconsistent interaction request before spawning a worker", async () => {
+    const invalid: Array<[string, unknown, string]> = [
+      ["script without a script", { responder: "script", workspace, context: { caseId: "one", turns: ["t"] } }, "missing its effective script"],
+      ["script with a simulator", { responder: "script", workspace, script, simulator }, "must not carry a simulator"],
+      ["script with simulator directories", {
+        responder: "script", workspace, script, simulatorRolesDirectory: "/tmp/roles", simulatorPresetsDirectory: "/tmp/presets",
+      }, "must not carry simulator directories"],
+      ["unknown responder", { responder: "human", workspace }, "responder is invalid"],
+      ["simulator without a configuration", { responder: "simulator", workspace }, "missing its simulator configuration"],
+      ["simulator with a script", { responder: "simulator", workspace, script, simulator }, "must not carry a script"],
+      ["role without a directory", {
+        responder: "simulator", workspace, simulator: { ...simulator, roleId: "sim-user" },
+      }, "must be paired"],
+      ["directory without a role", {
+        responder: "simulator", workspace, simulator, simulatorRolesDirectory: "/tmp/roles",
+      }, "must be paired"],
+      ["relative roles directory", {
+        responder: "simulator", workspace, simulator: { ...simulator, roleId: "sim-user" }, simulatorRolesDirectory: "roles",
+      }, "absolute path"],
+      ["preset without a directory", {
+        responder: "simulator", workspace, simulator: { ...simulator, preset: { id: "sim-preset", source: "suite", digest: "a".repeat(64) } },
+      }, "must be paired"],
+      ["preset directory without a preset", {
+        responder: "simulator", workspace, simulator, simulatorPresetsDirectory: "/tmp/presets",
+      }, "must be paired"],
+      ["relative presets directory", {
+        responder: "simulator", workspace,
+        simulator: { ...simulator, preset: { id: "sim-preset", source: "suite", digest: "a".repeat(64) } },
+        simulatorPresetsDirectory: "presets",
+      }, "absolute path"],
+    ];
+    for (const [label, interaction, diagnostic] of invalid) {
+      const result = await runBenchmarkWorker(withInteraction(interaction), { workerPath });
+      expect(result.status, label).toBe("invalid");
+      expect(result.diagnostic, label).toContain(diagnostic);
+      expect(result.interactions, label).toBeUndefined();
+    }
+  });
+
+  it("accepts valid script and simulator requests and validates their evidence", async () => {
+    const scripted = await runBenchmarkWorker(withInteraction({
+      responder: "script", workspace, script, context: { caseId: "one", turns: ["t"] },
+    }), { workerPath });
+    expect(scripted.status, scripted.diagnostic).toBe("completed");
+    expect(scripted.interactions).toMatchObject({
+      responder: "script",
+      asks: [{ ruleIds: ["confirm"], outcome: "answered", answers: [{ id: "confirm", selected: [], custom: "yes" }] }],
+    });
+    const simulated = await runBenchmarkWorker(withInteraction({
+      responder: "simulator", workspace, simulator, context: { caseId: "one", turns: ["t"] },
+    }), { workerPath });
+    expect(simulated.status, simulated.diagnostic).toBe("completed");
+    expect(simulated.interactions).toMatchObject({
+      responder: "simulator", asks: [{ ruleIds: [], outcome: "answered", answers: [{ id: "confirm", selected: ["yes"] }] }],
+    });
+  });
+
+  it("drops interaction evidence that exposed an explicitly allowed environment value", async () => {
+    process.env.BENCHMARK_TEST_ALLOWED = "benchmark-leak-value";
+    try {
+      const interaction = {
+        responder: "script", workspace, script,
+        context: { caseId: "one", turns: ["t"] },
+      };
+      const input = { ...withInteraction(interaction), host: { plugins: [], env: ["BENCHMARK_TEST_ALLOWED"] } };
+      const result = await runBenchmarkWorker(input, { workerPath });
+      expect(result.status).toBe("invalid");
+      expect(result.interactions).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain("benchmark-leak-value");
+    } finally {
+      delete process.env.BENCHMARK_TEST_ALLOWED;
+    }
+  });
+});

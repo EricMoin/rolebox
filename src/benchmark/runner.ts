@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { gradeBenchmarkResult, gradeBenchmarkTrial, type BenchmarkGradingOptions } from "./grading.ts";
+import { effectiveInteractionScript } from "./interaction.ts";
 import {
   assertBenchmarkPresets,
   materializeBenchmarkPresets,
@@ -16,6 +17,7 @@ import {
   materializeBenchmarkRoles,
   snapshotBenchmarkJudgeRoles,
   snapshotBenchmarkRoles,
+  snapshotBenchmarkRolesByDigest,
   type BenchmarkRoleSnapshot,
 } from "./snapshot.ts";
 import { BenchmarkStore } from "./store.ts";
@@ -25,6 +27,8 @@ import type {
   BenchmarkFileSnapshot,
   BenchmarkGrade,
   BenchmarkHostPlugin,
+  BenchmarkInteractionRecord,
+  BenchmarkInteractionRequest,
   BenchmarkRunRecord,
   BenchmarkTrial,
   BenchmarkWorkerRequest,
@@ -109,6 +113,7 @@ export async function assertBenchmarkInputsOutputDirectory(loaded: LoadedBenchma
     loaded.roleDirectory,
     ...loaded.roleDirectories,
     ...(loaded.judge?.roles.map((role) => role.directory) ?? []),
+    ...(loaded.interaction?.simulator?.role !== undefined ? [loaded.interaction.simulator.role.directory] : []),
   ])];
   for (const roleDirectory of roleDirectories) {
     directory = await assertBenchmarkOutputDirectory(roleDirectory, directory);
@@ -183,8 +188,38 @@ export async function runBenchmark(
   const judgeRoleSnapshots = loaded.judge?.roles.length
     ? await snapshotBenchmarkJudgeRoles(loaded.judge.roles, knownRoleSnapshots)
     : undefined;
+  // The simulator role is re-verified exactly like a judge role: a role edited
+  // after the suite was loaded aborts before a run record exists.
+  const simulatorRole = loaded.interaction?.simulator?.role;
+  const simulatorRoleSnapshots = simulatorRole === undefined
+    ? undefined
+    : await snapshotBenchmarkRolesByDigest([simulatorRole], knownRoleSnapshots, "Simulator role");
+  const interaction = loaded.interaction;
+  const interactionRecord: BenchmarkInteractionRecord | undefined = interaction === undefined
+    ? undefined
+    : {
+      responder: interaction.responder,
+      scriptDigest: interaction.responder === "script" ? interaction.scriptDigest ?? null : null,
+      simulator: interaction.simulator === undefined
+        ? null
+        : {
+          provider: interaction.simulator.provider,
+          model: interaction.simulator.model,
+          timeoutMs: interaction.simulator.timeoutMs,
+          role: interaction.simulator.role === undefined
+            ? null
+            : { id: interaction.simulator.role.id, digest: interaction.simulator.role.digest },
+          preset: interaction.simulator.preset === undefined
+            ? null
+            : {
+              id: interaction.simulator.preset.id,
+              source: interaction.simulator.preset.source,
+              digest: interaction.simulator.preset.digest,
+            },
+        },
+    };
   const { suite, cases, workspaces } = structuredClone(loaded);
-  const secretValues = [...new Set([...suite.host.env, ...(loaded.judge?.env ?? [])]
+  const secretValues = [...new Set([...suite.host.env, ...(loaded.judge?.env ?? []), ...(interaction?.simulator?.env ?? [])]
     .map(name => process.env[name])
     .filter((value): value is string => !!value))];
   for (const item of cases) {
@@ -223,6 +258,7 @@ export async function runBenchmark(
       },
     } : {}),
     ...(loaded.graders ? { gradersDigest: loaded.graders.digest } : {}),
+    ...(interactionRecord !== undefined ? { interaction: interactionRecord } : {}),
     trials: [],
   };
   const directory = join(outputDirectory, record.id);
@@ -292,8 +328,42 @@ export async function runBenchmark(
     if (selectedPresets.length > 0) await materializeBenchmarkPresets(selectedPresets, join(root, "presets"));
   }
 
+  /** The interaction condition for one trial, with the effective case script. */
+  function interactionFor(job: BenchmarkTrialJob, root: string): BenchmarkInteractionRequest | undefined {
+    if (interaction === undefined) return undefined;
+    const simulator = interaction.simulator;
+    const script = effectiveInteractionScript(interaction, job.item.interaction?.script);
+    return {
+      responder: interaction.responder,
+      workspace: join(root, "workspace"),
+      ...(suite.host.moduleRoot !== undefined ? { moduleRoot: suite.host.moduleRoot } : {}),
+      ...(script !== undefined ? { script } : {}),
+      ...(simulator !== undefined
+        ? {
+          simulator: {
+            provider: simulator.provider,
+            model: simulator.model,
+            plugins: simulator.plugins,
+            env: simulator.env,
+            timeoutMs: simulator.timeoutMs,
+            ...(simulator.role !== undefined ? { roleId: simulator.role.id } : {}),
+            ...(simulator.preset !== undefined ? { preset: simulator.preset } : {}),
+          },
+        }
+        : {}),
+      ...(simulatorRoleSnapshots !== undefined
+        ? { simulatorRolesDirectory: join(directory, "snapshot", "simulator-roles") }
+        : {}),
+      ...(simulator?.preset !== undefined
+        ? { simulatorPresetsDirectory: join(directory, "snapshot", "presets") }
+        : {}),
+      context: { caseId: job.item.id, turns: [job.item.prompt, ...(job.item.turns ?? [])] },
+    };
+  }
+
   function requestFor(job: BenchmarkTrialJob, root: string): BenchmarkWorkerRequest {
     const input = job.item.workspace ? workspaces?.[job.item.id] : undefined;
+    const interactionRequest = interactionFor(job, root);
     return {
       protocolVersion: 2,
       workspace: join(root, "workspace"),
@@ -309,6 +379,7 @@ export async function runBenchmark(
       ...(targetPresetRef !== undefined
         ? { preset: targetPresetRef, presetsDirectory: join(root, "presets") }
         : {}),
+      ...(interactionRequest !== undefined ? { interaction: interactionRequest } : {}),
     };
   }
 
@@ -619,6 +690,9 @@ export async function runBenchmark(
     if (judgeRoleSnapshots) {
       await materializeBenchmarkRoleSnapshots(judgeRoleSnapshots, join(directory, "snapshot", "judge-roles"));
     }
+    if (simulatorRoleSnapshots) {
+      await materializeBenchmarkRoleSnapshots(simulatorRoleSnapshots, join(directory, "snapshot", "simulator-roles"));
+    }
     const workspaceDirectories: Record<string, { fixtureDirectory: string; checksDirectory?: string }> = Object.create(null);
     for (const [caseIndex, item] of cases.entries()) {
       const input = item.workspace ? workspaces?.[item.id] : undefined;
@@ -689,6 +763,7 @@ export async function runBenchmark(
         }
         : null,
       gradersDigest: loaded.graders?.digest ?? null,
+      ...(interactionRecord !== undefined ? { interaction: interactionRecord } : {}),
       cases,
       run: suite.run,
       isolation: record.isolation,

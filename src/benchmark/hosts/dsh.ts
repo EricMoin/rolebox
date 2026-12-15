@@ -6,7 +6,15 @@ import { getDataDir } from "../../cli/paths.ts";
 import { queryGraphs } from "../../graph/query/graph-query.ts";
 import { graphStoreRoot } from "../../graph/store/schema.ts";
 import { isTerminalPhase } from "../../loop/loop-store.ts";
+import {
+  BenchmarkInteractionError,
+  createBenchmarkInteractionResponder,
+  type BenchmarkInteractionFailureCode,
+  type BenchmarkInteractionResponder,
+} from "../interaction.ts";
 import type {
+  BenchmarkInteractionEvidence,
+  BenchmarkInteractionRequest,
   BenchmarkPresetRef,
   BenchmarkStopReason,
   BenchmarkTurnOutput,
@@ -99,6 +107,10 @@ interface DshRunState {
   skills: Set<string>;
   references: Set<string>;
   stopWhen?: { contains?: string; regex?: string };
+  /** One answer channel per trial; absent keeps the ask tool unmounted. */
+  responder?: BenchmarkInteractionResponder;
+  /** The responder snapshot this trial already serialized or classified with. */
+  interactionEvidence?: BenchmarkInteractionEvidence;
 }
 
 function createDshRunState(request: BenchmarkWorkerRequest): DshRunState {
@@ -287,6 +299,41 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
     if (typeof payload.turn === "number") run.drivenTurns.add(payload.turn);
   });
   if (claimed) run.listeners.push(claimed);
+}
+
+/**
+ * Register the trial's single answerer on the root context.
+ *
+ * The waterfall is agent-scoped but an untagged listener is admitted globally
+ * and therefore sees every agent in the host (teammates, graph workers, the
+ * judge is a separate process). Only the trial's own primary session may be
+ * answered; everything else is delegated with `next()`. A request without an
+ * agent belongs to the service caller and is delegated too.
+ */
+function registerAnswerer(ctx: DshHostContext, run: DshRunState): void {
+  const responder = run.responder!;
+  const off = ctx.on("user-questions/request", (request, next) => {
+    if (request.agent?.id !== run.sessionId) return next();
+    return responder.respond({
+      kind: "user_questions",
+      questions: request.questions,
+      ...(request.signal !== undefined ? { signal: request.signal } : {}),
+    });
+  });
+  if (off) run.listeners.push(off);
+}
+
+/**
+ * Classify a responder-level failure that escaped the ask tool executor (a
+ * request that failed validation before any host boot). Simulator
+ * infrastructure and timeout faults are unscored `infra_error`; script and
+ * simulator contract violations are unscored `invalid`; a cancelled ask keeps
+ * the existing cancellation behavior. None may become a target task failure.
+ */
+function interactionErrorStatus(code: BenchmarkInteractionFailureCode): BenchmarkWorkerResult["status"] {
+  if (code === "BENCHMARK_SIMULATOR_INFRA" || code === "BENCHMARK_SIMULATOR_TIMEOUT") return "infra_error";
+  if (code === "BENCHMARK_INTERACTION_CANCELLED") return "cancelled";
+  return "invalid";
 }
 
 async function createActivatedAgent(
@@ -483,8 +530,17 @@ function applyFinalStatus(
   result: BenchmarkWorkerResult,
   run: DshRunState,
   observation: SettlementObservation,
+  interactionFatal?: BenchmarkInteractionEvidence["fatal"],
 ): void {
-  if (run.timedOut) {
+  // A recorded responder fatal is authoritative before any other branch: the
+  // report cross-check requires `fatal.status === result.status`, and a
+  // simulator or invalid-script fault must never become a graded
+  // task_failure/task_timeout. The trial deadline only owns the classification
+  // when the responder completed cleanly (`cancelled`, which records no fatal).
+  if (interactionFatal !== undefined) {
+    result.status = interactionFatal.status;
+    result.diagnostic = interactionFatal.diagnostic;
+  } else if (run.timedOut) {
     result.status = "task_timeout";
     result.diagnostic = "The primary session exceeded its execution deadline.";
   } else if (run.activationProblem || !result.activation) {
@@ -534,6 +590,7 @@ async function collectRunObservations(
   ctx: DshHostContext,
   request: BenchmarkWorkerRequest,
   run: DshRunState,
+  interaction?: BenchmarkInteractionEvidence,
 ): Promise<BenchmarkWorkerResult["observations"]> {
   return collectBenchmarkObservations({
     context: ctx,
@@ -546,6 +603,9 @@ async function collectRunObservations(
     skills: run.skills,
     references: run.references,
     observedSessionIds: [...run.observedSessions],
+    ...(interaction !== undefined && request.interaction !== undefined
+      ? { interaction: { request: request.interaction, evidence: interaction } }
+      : {}),
   });
 }
 
@@ -554,6 +614,14 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
   const run = createDshRunState(request);
   let booted = false;
   try {
+    // The responder exists before any host boot, so an invalid interaction
+    // request fails as unscored evidence instead of mounting an ask tool with
+    // no answerer.
+    if (request.interaction !== undefined) {
+      run.responder = createBenchmarkInteractionResponder(request.interaction, {
+        deadlineAt: started + request.timeoutMs,
+      });
+    }
     if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
       throw new BenchmarkHostError("invalid", "The agent preset request is incomplete.");
     }
@@ -565,6 +633,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
       ...(request.host.moduleRoot ? { moduleRoot: request.host.moduleRoot } : {}),
       ...(request.workspaceTask ? { workspaceTools: true } : {}),
       ...(request.preset !== undefined ? { presetRuntime: true } : {}),
+      ...(request.interaction !== undefined ? { interaction: true } : {}),
       timeoutMs: request.timeoutMs,
     });
     run.fibers = host.fibers;
@@ -589,6 +658,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     }
     await activateRoleboxHost(request, ctx, run);
     attachObservers(ctx, request, run);
+    if (run.responder !== undefined) registerAnswerer(ctx, run);
     const handle = await createActivatedAgent(ctx, request, run);
     if (request.preset !== undefined) {
       const composition = verifyBenchmarkPresetComposition({
@@ -605,32 +675,79 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     try { await bounded(handle.agent.whenIdle(), remaining); }
     catch { run.timedOut = true; }
     const observation = await observeSettlement(ctx, request, run);
-    applyFinalStatus(run.result, run, observation);
+    // The responder is the single source of truth for ask classification; the
+    // snapshot is taken once, classified once and serialized once.
+    run.interactionEvidence = run.responder?.snapshot();
+    applyFinalStatus(run.result, run, observation, run.interactionEvidence?.fatal);
+    if (run.interactionEvidence !== undefined) run.result.interactions = run.interactionEvidence;
     try {
-      run.result.observations = await collectRunObservations(ctx, request, run);
+      run.result.observations = await collectRunObservations(ctx, request, run, run.interactionEvidence);
     } catch { /* observations are evidence, never an execution failure */ }
   } catch (error) {
-    run.result.status = run.timedOut ? "task_timeout" : error instanceof BenchmarkHostError ? error.status : "infra_error";
-    run.result.diagnostic = error instanceof BenchmarkHostError
+    run.result.status = run.timedOut ? "task_timeout"
+      : error instanceof BenchmarkHostError ? error.status
+        : error instanceof BenchmarkInteractionError ? interactionErrorStatus(error.code)
+          : "infra_error";
+    run.result.diagnostic = error instanceof BenchmarkHostError || error instanceof BenchmarkInteractionError
       ? error.message
       : `DSH execution failed during runtime initialization or execution. ${error instanceof Error ? error.message : String(error)}`;
     run.result.turns = run.turnOutputs;
     run.result.output = run.turnOutputs.at(-1)?.output ?? "";
     run.result.stopReason = run.turnOutputs.length > 0 ? "turn_failed" : "not_started";
+    run.interactionEvidence = run.responder?.snapshot();
+    if (run.interactionEvidence !== undefined) {
+      run.result.interactions = run.interactionEvidence;
+      // A fatal already classifies the episode; the thrown error must not
+      // contradict the recorded evidence (report cross-check).
+      if (run.interactionEvidence.fatal !== undefined) {
+        run.result.status = run.interactionEvidence.fatal.status;
+        run.result.diagnostic = run.interactionEvidence.fatal.diagnostic;
+      }
+    }
     if (booted && run.rolebox) {
       try {
         await run.rolebox.whenTurnRuntimeSettled?.();
-        run.result.observations = await collectRunObservations(run.context!, request, run);
+        run.result.observations = await collectRunObservations(run.context!, request, run, run.interactionEvidence);
       } catch { /* evidence degradation only */ }
     }
   } finally {
     clearTimeout(run.deadlineTimer);
+    // The responder goes first: no new simulator child may start while the
+    // trial unwinds, and its confirmation is part of the trial's termination.
+    let interactionTerminationConfirmed = true;
+    if (run.responder !== undefined) {
+      try {
+        // A transport that fails to settle on abort must not hang the worker;
+        // an unbounded dispose is an unconfirmed termination, not a clean end.
+        interactionTerminationConfirmed = await bounded(run.responder.dispose(), 5_000);
+      } catch { interactionTerminationConfirmed = false; }
+    }
     const teardownFailed = await teardownDshRun(run);
-    run.result.terminationConfirmed = !teardownFailed;
-    if (teardownFailed && run.result.status === "completed") {
+    const terminationConfirmed = !teardownFailed && interactionTerminationConfirmed;
+    run.result.terminationConfirmed = terminationConfirmed;
+    if (run.responder !== undefined) {
+      const evidence = run.result.interactions ?? run.responder.snapshot();
+      // An unconfirmed teardown outranks every recorded ask outcome: the trial
+      // is an unscored infrastructure fault, and the evidence's fatal must
+      // agree with the final status (report cross-check).
+      run.result.interactions = terminationConfirmed
+        ? evidence
+        : {
+          ...evidence,
+          fatal: {
+            status: "infra_error",
+            diagnostic: "The interaction responder or its host teardown did not confirm termination.",
+          },
+        };
+    }
+    // An unconfirmed termination can never stay a graded outcome: it becomes an
+    // unscored infrastructure fault, exactly as the runner will rewrite it.
+    if (!terminationConfirmed && run.result.status !== "infra_error") {
       run.result.status = "infra_error";
-      run.result.diagnostic = "DSH teardown did not confirm that all agents stopped.";
-      run.result.stopReason = "turn_failed";
+      run.result.diagnostic = interactionTerminationConfirmed
+        ? "DSH teardown did not confirm that all agents stopped."
+        : "The interaction responder did not confirm simulator termination.";
+      run.result.stopReason = run.result.turns.length > 0 ? "turn_failed" : "not_started";
     }
     if (run.calls > 0 && run.calls === run.accountedCalls) {
       run.result.usage = { inputTokens: run.inputTokens, outputTokens: run.outputTokens, costUsd: null, source: "host" };

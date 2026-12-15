@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { dump, load } from "js-yaml";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
+import { foldInteractionScript } from "../../src/benchmark/interaction.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { createDatabaseSync } from "../../src/memory/db-driver.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
@@ -1064,5 +1065,191 @@ describe.skipIf(!presetRuntimeAvailable)("benchmark run agent presets", () => {
     expect(result.record.trials.every((trial) => trial.grade.verdict === "unscored")).toBe(true);
     expect(result.record.trials[0]!.grade.error).toBe("The trial did not report the selected agent preset.");
     expect(result.record.trials[0]!.result.status).toBe("completed");
+  });
+});
+
+describe("benchmark run interaction plumbing", () => {
+  const confirmQuestion = {
+    id: "confirm", header: "Confirm", question: "Overwrite?", options: [{ label: "yes" }, { label: "no" }],
+  };
+  const counts = { answered: 1, aborted: 0, timedOut: 0, cancelled: 0, unmatched: 0, invalid: 0, infraError: 0 };
+  function evidenceFor(request: BenchmarkWorkerRequest) {
+    const interaction = request.interaction!;
+    const responder = interaction.responder;
+    return {
+      responder,
+      asks: [{
+        sequence: 1, questionIds: ["confirm"], questions: [{
+          id: "confirm", header: "Confirm", question: "Overwrite?", multiSelect: false,
+          options: ["yes", "no"], truncated: false,
+        }],
+        ruleIds: responder === "script" ? ["confirm"] : [],
+        responder,
+        outcome: "answered",
+        answers: [{ id: "confirm", selected: ["yes"] }],
+        durationMs: 1,
+        ...(responder === "simulator" ? {
+          simulator: {
+            roleId: interaction.simulator?.roleId ?? null,
+            presetId: interaction.simulator?.preset?.id ?? null,
+            roleVerified: interaction.simulator?.roleId !== undefined,
+            presetVerified: interaction.simulator?.preset !== undefined,
+            inputTruncated: false,
+            terminationConfirmed: true,
+            usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" as const },
+            ...(interaction.simulator?.roleId !== undefined ? {
+              activation: {
+                roleId: interaction.simulator.roleId,
+                provider: interaction.simulator.provider,
+                model: interaction.simulator.model,
+                promptDigest: "a".repeat(64),
+              },
+            } : {}),
+          },
+        } : {}),
+      }],
+      droppedAsks: 0,
+      counts,
+    };
+  }
+
+  async function interactionFixture(options: { simulator?: boolean; cases?: unknown[] } = {}) {
+    const root = await mkdtemp(join(tmpdir(), "bench-run-interaction-"));
+    roots.push(root);
+    const directory = await scaffoldBenchmark(join(root, "example"));
+    const suite = load(await readFile(join(directory, "suite.yaml"), "utf8")) as BenchmarkSuite;
+    if (options.simulator) {
+      await mkdir(join(directory, "roles", "sim-user"), { recursive: true });
+      await writeFile(join(directory, "roles", "sim-user", "role.yaml"), [
+        "name: sim-user", "description: Independent simulated user",
+        "prompt: You are an independent simulated end user.", "model: example-provider/model-name", "",
+      ].join("\n"));
+      suite.interaction = {
+        responder: "simulator",
+        simulator: {
+          provider: "example-provider", model: "model-name", plugins: [{ module: "example-plugin", config: {} }],
+          env: [], timeoutMs: 20_000, role: "./roles/sim-user",
+        },
+      };
+    } else {
+      suite.interaction = {
+        responder: "script",
+        script: {
+          onUnmatched: "error",
+          rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
+        },
+      };
+    }
+    await writeFile(join(directory, "suite.yaml"), dump(suite));
+    await writeFile(join(directory, "cases.jsonl"), `${(options.cases ?? [
+      { id: "one", prompt: "Ask and reply.", assertions: [{ kind: "equals", value: "yes" }] },
+      {
+        id: "two", prompt: "Ask again and reply.", assertions: [{ kind: "equals", value: "yes" }],
+        interaction: {
+          script: {
+            onUnmatched: "timeout",
+            rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
+          },
+        },
+      },
+    ]).map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    return { loaded: await loadBenchmarkSuite(directory), output: join(root, "runs"), directory };
+  }
+
+  it("sends the effective per-case script to isolated concurrent trials and records the condition", async () => {
+    const { loaded, output, directory } = await interactionFixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const requests: BenchmarkWorkerRequest[] = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        requests.push(structuredClone(request));
+        return { ...completed(request), interactions: evidenceFor(request) as never };
+      },
+    });
+    expect(requests).toHaveLength(4);
+    expect(new Set(requests.map((request) => request.workspace)).size).toBe(4);
+    expect(new Set(requests.map((request) => request.interaction!.workspace)).size).toBe(4);
+    for (const request of requests) {
+      expect(request.interaction?.workspace).toBe(request.workspace);
+    }
+    expect(new Set(requests.map((request) => request.interaction!.context.caseId))).toEqual(new Set(["one", "two"]));
+    const byCase = new Map(requests.map((request) => [request.interaction!.context.caseId, request.interaction!]));
+    expect(byCase.get("one")?.script).toEqual(foldedDefault);
+    expect(byCase.get("two")?.script).toEqual(foldedOverride);
+    expect(byCase.get("one")?.script).not.toEqual(byCase.get("two")?.script);
+    expect(result.record.interaction).toEqual({
+      responder: "script",
+      scriptDigest: loaded.interaction!.scriptDigest,
+      simulator: null,
+    });
+    const plan = JSON.parse(await readFile(join(result.directory, "plan.json"), "utf8"));
+    expect(plan.interaction).toEqual(result.record.interaction);
+    expect(JSON.stringify(result.record)).not.toContain(directory);
+    expect(JSON.stringify(plan)).not.toContain(directory);
+    await expect(access(join(result.directory, "snapshot", "simulator-roles"))).rejects.toThrow();
+    // The saved record round-trips through the strict report reader.
+    expect(readBenchmarkRun(result.directory).interaction).toEqual(result.record.interaction);
+  });
+
+  it("materializes an independent simulator role and records its revision digest", async () => {
+    const { loaded, output, directory } = await interactionFixture({
+      simulator: true,
+      cases: [
+        { id: "one", prompt: "Ask and reply.", assertions: [{ kind: "equals", value: "yes" }] },
+        { id: "two", prompt: "Ask again and reply.", assertions: [{ kind: "equals", value: "yes" }] },
+      ],
+    });
+    const requests: BenchmarkWorkerRequest[] = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        requests.push(request);
+        expect(request.interaction?.simulatorRolesDirectory).toMatch(/snapshot[/\\]simulator-roles$/);
+        expect(await readFile(join(request.interaction!.simulatorRolesDirectory!, "sim-user", "role.yaml"), "utf8"))
+          .toContain("independent simulated end user");
+        return { ...completed(request), interactions: evidenceFor(request) as never };
+      },
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.interaction?.simulator).toMatchObject({
+      provider: "example-provider", model: "model-name", timeoutMs: 20_000, roleId: "sim-user",
+    });
+    expect(requests[0]!.interaction?.simulator?.preset).toBeUndefined();
+    expect(result.record.interaction).toMatchObject({
+      responder: "simulator",
+      scriptDigest: null,
+      simulator: {
+        provider: "example-provider", model: "model-name", timeoutMs: 20_000,
+        role: { id: "sim-user", digest: loaded.interaction?.simulator?.role?.digest },
+        preset: null,
+      },
+    });
+    expect(readBenchmarkRun(result.directory).interaction).toEqual(result.record.interaction);
+    await access(join(result.directory, "snapshot", "simulator-roles", "sim-user", "role.yaml"));
+    expect(JSON.stringify(result.record)).not.toContain(directory);
+  });
+
+  it("aborts before a record when the simulator role changed after load", async () => {
+    const { loaded, output, directory } = await interactionFixture({
+      simulator: true,
+      cases: [{ id: "one", prompt: "Ask and reply.", assertions: [{ kind: "equals", value: "yes" }] }],
+    });
+    await writeFile(join(directory, "roles", "sim-user", "role.yaml"),
+      "name: sim-user\ndescription: changed\nprompt: A different simulated user.\nmodel: example-provider/model-name\n");
+    await expect(runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => ({ ...completed(request), interactions: evidenceFor(request) as never }),
+    })).rejects.toThrow('Simulator role "sim-user" changed after the suite was loaded');
+  });
+
+  const foldedDefault = foldInteractionScript({
+    onUnmatched: "error",
+    rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
+  });
+  const foldedOverride = foldInteractionScript({
+    onUnmatched: "timeout",
+    rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
   });
 });

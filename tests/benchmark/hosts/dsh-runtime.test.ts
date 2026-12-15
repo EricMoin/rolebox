@@ -1,17 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BenchmarkHostError,
   bounded,
   corePackages,
   doctorDshRuntime,
+  doctorInteractionRuntime,
   doctorPresetRuntime,
   loadConfiguredPlugins,
   resolveDshRuntime,
+  resolveInteractionRuntime,
   resolvePluginConfig,
   resolvePluginModulePath,
   verifyPluginSource,
@@ -125,9 +128,12 @@ describe("dsh runtime plugin config", () => {
 });
 
 /** Build a statically resolvable dsh runtime tree; no package code is imported. */
-async function fakeRuntimeTree(runtimeDeclaration?: string): Promise<string> {
+async function fakeRuntimeTree(
+  runtimeDeclaration?: string,
+  options: { version?: string; interactionVersion?: string | null } = {},
+): Promise<string> {
   const root = await tempDir();
-  const version = "9.9.9";
+  const version = options.version ?? "9.9.9";
   await writeFile(join(root, "package.json"), "{}");
   const names = [
     ...corePackages.map(name => name === "cordis" ? "@deepseek-ai/cordis" : `@deepseek-ai/${name}`),
@@ -146,6 +152,15 @@ async function fakeRuntimeTree(runtimeDeclaration?: string): Promise<string> {
     const agentTypes = join(root, "node_modules/@deepseek-ai/dsh-agent/lib/types");
     await mkdir(agentTypes, { recursive: true });
     await writeFile(join(agentTypes, "runtime-types.d.ts"), runtimeDeclaration);
+  }
+  if (options.interactionVersion !== undefined && options.interactionVersion !== null) {
+    for (const name of ["@deepseek-ai/dsh-user-questions", "@deepseek-ai/dsh-tool-ask-user"]) {
+      const directory = join(root, "node_modules", name);
+      await mkdir(join(directory, "lib"), { recursive: true });
+      await writeFile(join(directory, "package.json"),
+        JSON.stringify({ name, version: options.interactionVersion, main: "lib/index.js" }));
+      await writeFile(join(directory, "lib", "index.js"), "export default {};\n");
+    }
   }
   return root;
 }
@@ -189,4 +204,36 @@ describe("preset runtime capability reporting", () => {
       includeResolvable: true,
     });
   });
+});
+
+describe("dsh interaction runtime resolution", () => {
+  it("resolves both interaction packages only at the runtime release", async () => {
+    // Each transition uses its own temp root: Node caches a failed package
+    // resolution in-process, so rewriting a package into the same root would
+    // keep reporting the earlier negative result.
+    const version = "0.2.2-rc.5";
+
+    // A runtime without the two packages is unavailable, not a silent fallback.
+    const absent = await fakeRuntimeTree(undefined, { version, interactionVersion: null });
+    expect(doctorInteractionRuntime(absent)).toMatchObject({
+      available: false,
+      diagnostic: expect.stringContaining("does not provide the benchmark interaction packages"),
+    });
+    expect(() => resolveInteractionRuntime(absent)).toThrow("does not provide");
+
+    // A mismatched release is refused: both packages must be the runtime's own.
+    const mismatched = await fakeRuntimeTree(undefined, { version, interactionVersion: "0.0.0" });
+    expect(doctorInteractionRuntime(mismatched)).toMatchObject({
+      available: false,
+      diagnostic: expect.stringContaining("do not match the dsh runtime version"),
+    });
+    expect(() => resolveInteractionRuntime(mismatched)).toThrow("do not match");
+
+    const matching = await fakeRuntimeTree(undefined, { version, interactionVersion: version });
+    expect(doctorInteractionRuntime(matching)).toEqual({ available: true, version });
+    const resolved = resolveInteractionRuntime(matching);
+    expect(resolved.version).toBe(version);
+    expect(resolved.modules.userQuestions).toContain("dsh-user-questions");
+    expect(resolved.modules.askUser).toContain("dsh-tool-ask-user");
+  }, 30_000);
 });
