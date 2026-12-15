@@ -1,12 +1,16 @@
 # Rolebox Benchmark 基建设计提案
 
-状态：长期设计提案；dsh **v2** 的执行、多角色快照、多轮 episode、observations、新断言、LLM judge、grader 自测、报告/存储/比较 v2、可选 interaction 回答方（`script` / 独立 `simulator`）与全链模板已实现，完整路线中的统计/CI/容器部分尚未落地。日期：2026-12-14（初稿 2026-10-22）。设计起点仓库依据：`f6799da`。首发宿主：dsh。
+状态：长期设计提案；dsh **v2** 的执行、多角色快照、多轮 episode、observations、新断言、LLM judge、grader 自测、报告/存储/比较 v2、可选 interaction 回答方（`script` / 独立 `simulator`）、全链模板，以及 P1-5 的连续 judge 分数聚合、显式跨 role 比较与多候选矩阵、P1-6/P1-7 的失败/超时计量与部分产物、run 级预算、心跳/进度观测与 checkpoint/resume 已实现，完整路线中的配对统计/置信区间/CI gate/容器部分尚未落地。日期：2026-12-15（P1-6/P1-7 更新）。设计起点仓库依据：`f6799da`。首发宿主：dsh。
 
-当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示；也已支持 target/judge 选择 DSH agent preset，子进程真实挂载 registry 并校验组合、必需模块与可选 prompt marker）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
+当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示；也已支持 target/judge 选择 DSH agent preset，子进程真实挂载 registry 并校验组合、必需模块与可选 prompt marker）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。P0 语义基础已落地：默认以驱动 episode 结束后异步唤醒产生的最终助手回复作为评分输出（`result.finalReply`，显式 `turn` 仍选驱动轮次，`stopWhen` 只作用于驱动轮次），judge 载荷加入目标 role 身份与有界 graph topology observations（observations schema v2），case 级 `judgeEvidence` 支持 `includePaths`/`summaryMaxChars` 选择与预算，临时/控制目录清理可处理只读文件与目录（0500/0400/0000）且不跟随符号链接；suite digest 新增 `semanticsVersion`，旧基线需重跑。P1-5 已落地：连续 judge 分数按全局/case/断言/trial 聚合并区分 observed 与 complete（未知/未评分/基础设施失败永不按 0 计入，保留 coverage 与分母；新记录保存 `caseJudgeAssertions`，旧 v2 记录按 judge 证据推导并将 `provenance` 标为 `derived`；`llm_judge` 的 `verdict === "pass" && score >= minScore` 阈值语义不变）；跨 role 历史比较仅在显式 `allowCrossRole`/`--allow-cross-role` 下放开 primary role 身份检查，其余可比性 gate 不变，comparison 携带 `crossRole`、condition 元数据与不同实验条件警告（默认仍拒绝且绝不隐式开启）；suite 支持与 `target` 互斥的 `candidates` 矩阵（1–8 个候选，共享 cases/fixtures/judge/presets/interaction/run，候选按 id 排序）与 `schedule`（默认 `interleaved`，可选 `sequential` 或带显式 seed 的 `random`；有效 schedule 进入矩阵 suite digest、`record.schedule` 与 `plan.json.schedule.order`），trial 身份为 `(candidateId, caseId, repetition)` 并沿用全局补零 trial id，计划数 `cases × repetitions × candidates` 上限 20,000，每个候选独立记录 plan/结果/summary/role digests；单目标 suite 的 digest 与 plan 字节保持不变，旧 v2 记录可读；矩阵内 `compareBenchmarkCandidates` 与报告中的 `candidateComparisons` 提供候选间描述性比较（总体/分 case 通过率与连续分数差值，无显著性检验或置信区间）；SQLite 表结构不变（候选身份保存在 trial/run JSON 中）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 每次启动新的运行目录、不会自动 resume；run 级 `run.budget` 按 suite 配置生效。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
 
 并发按 trial（case × repetition）实现：`run.concurrency` 1–8、默认 1，只约束外层 trial 并行数，不设全局并发上限、provider 限流、judge 独立闸门或重试，也不限制 trial 内 graph/team/subagent 自组并发；每个 trial 独立进程/工作区/角色与 preset 物化。单个 trial 的 mkdtemp 或 trial 物化失败收敛为该 trial 的 `infra_error`/`unscored`，不终止整轮；已完成 episode 的产物采集或临时目录清理失败保持该 trial `completed`、grade 为 `unscored`，同样不终止整轮；评分异常与 worker 终止无法确认则触发整轮 abort，已启动兄弟与未启动 job 记 `cancelled`，所有 planned trial 均有记录，run 以 `incomplete` 正常收口。run 级 setup 失败（未被外部取消时）与 store 无法收口才 reject。
 
-本文其余配置、`rolebox/benchmark` SDK、完整 watch 分层与预算策略、配对实验及统计比较、CI gate、容器隔离、replay 与完整宿主依赖锁仍是设计方向；不能将本提案的完整示例视为当前已支持接口。
+临时目录与控制目录的清理在删除前恢复属主读写权限（目录 `0700`、文件 `0600`），仅对私有临时根内条目执行、绝不跟随符号链接，并对权限/占用类失败做有界重试；可恢复的只读残留不再导致已完成 trial 被判失败，不可恢复的清理失败仍沿用原有 `infra_error`/`unscored` 分类与诊断文本。矩阵运行仍只按 `run.concurrency` 调度单一 job 列表，不新增全局或按候选并发上限，也不限制候选 role 内部 graph/team/subagent 并发。
+
+本文其余配置、`rolebox/benchmark` SDK、完整 watch 分层与会话级/平台级预算策略、配对实验及统计比较、CI gate、容器隔离、replay 与完整宿主依赖锁仍是设计方向；不能将本提案的完整示例视为当前已支持接口。
+
+P1-6/P1-7 已落地：worker 原子写入有界 `progress.json`（phase、耗时、心跳/活动时间、turn 预览、usage coverage 与编排计数），父进程轮询只接受更高 sequence 的严格校验快照并对允许的 env 值脱敏，超时/取消/崩溃后仅在确认终止后由最后有效快照合成部分结果；usage 增加可选 `coverage`（`complete`/`partial`/`unknown`/`none`），未知不按 0 计；确认终止的 timeout/failure/infra/cancelled 以及采集失败或泄漏允许 env 值的 completed trial 保存有界部分产物（`workspace.capture`，敏感文件按原始与 JSON 转义形式识别并直接丢弃，保存的 fixture 输入与完成的完整采集使用同一识别集合，部分证据永不参与评分）；suite 可选 `run.budget`（`wallMs`/`inputTokens`/`outputTokens`/`costUsd`，`>=` 触发，unknown/partial fail-closed，计入 target+judge+simulator，dsh 的 `costUsd: null` 触发 `unknown`）与 `run.stallTimeoutMs`（仅观测，不取消、不重试，不增加全局并发或 role 内并发闸门；保存记录的 `progress.stallTimeoutMs` 按报告 schema 夹在 1,000–3,600,000 ms，实时观测仍使用有效阈值）；`bench run --resume <run-dir|run-id>` 在修改已保存目录前校验 suite digest、按当前 suite 重新推导的 plan、role/preset/fixture 快照、运行时版本、预算与 trial keys，复用已确认评分的 completed 与已记录的 task_failure/task_timeout，仅重跑 unscored/infra/invalid/cancelled/missing trial 并原地替换 SQLite 行与 artifacts，不产生重复 trial id 或重复计费，unconfirmed termination 与任何执行相关漂移直接拒绝；已完成的 run 在 `run.json` 一致时可幂等 resume，`run.json` 缺失或损坏时只从 SQLite 重写快照而不重跑，SQLite 始终权威，watch 不执行 resume。
 
 ## 1. 核心决策与适用范围
 
@@ -383,7 +387,7 @@ grader 返回 `metricId / value / unit / direction / verdict / evidenceRefs / re
 
 执行阶段：`planned → preparing → running → collecting → executed`。
 
-现有 v2 实现把上述阶段映射为：job 领取、trial 临时根与物化、worker 执行、产物采集、评分、内存/SQLite 落账；本地失败不跨 trial 传播，只有终止未确认才触发 run 级 abort。每个 trial 的记录形态必须能通过 `report.ts` 的校验（非 completed 结果不得带 workspace 证据，带 turns 的未完成结果必须记 `turn_failed`）。
+现有 v2 实现把上述阶段映射为：job 领取、trial 临时根与物化、worker 执行、产物采集、评分、内存/SQLite 落账；本地失败不跨 trial 传播，只有终止未确认才触发 run 级 abort。每个 trial 的记录形态必须能通过 `report.ts` 的校验（非 completed 结果不得带 workspace 证据，带 turns 的未完成结果必须记 `turn_failed`；`finalReply` 仅允许出现在 completed 且存在驱动轮次的结果上）。默认评分输出为驱动 episode 结束后由异步协调事件（`rolebox` 通知或原生 `subagent-settled`/`agent-message`/`team-message`）唤醒的最后一个已完成轮次助手文本；驱动轮次全部保留，等待/已声明 graph 的首轮回复不会覆盖最终回复，显式 `turn` 仍指向驱动轮次。
 
 评分阶段：`pending → grading → graded`。
 
@@ -401,11 +405,15 @@ grader 返回 `metricId / value / unit / direction / verdict / evidenceRefs / re
 
 一个 trial 最多有一个权威 execution artifact：唯一有效当前 generation 通过 collecting 校验后，事务性提交 artifact 引用并关闭自动 execution retry。此前失效 attempt 的产物仅保留审计，不参与择优。grader error 不允许重新运行 agent；grader retry/regrade 使用独立 grading attempt ID，消费同一冻结 execution artifact。自动基础设施重试的错误白名单、次数上限和退避策略在计划中预先冻结。
 
+当前 v2 的崩溃恢复基于每 trial 提交的 SQLite 行：`bench run --resume <run-dir|run-id>` 在任何写入前校验 suite digest、按当前 suite 重新推导的 plan 与 `plan.json` 一致、role/judge-role/simulator-role/preset 快照内容与 fixture/check digest、已记录 `runtime` 版本、预算 limits、trial keys 与终止确认；任何执行相关漂移或 `terminationConfirmed: false` 都会被拒绝且不修改目录。复用策略固定为：已确认评分的 `completed` 与已记录 `task_failure`/`task_timeout`（`fail`）复用且不重跑；`completed` 但 `unscored`、`infra_error`、`invalid`、`cancelled`（含预算取消）与缺失行重跑并在原 trial id/key 上 `replaceTrial`，重跑前删除旧 `artifacts/<trialId>` 与 `.staging-*`，不产生重复 id 或结果，复用 trial 的 usage 只计一次；零 trial 崩溃可重建损坏的共享 `snapshot/`/`fixtures/` 与 `plan.json`（若存在有效 plan 仍须匹配），`run.json` 丢失、损坏或过期时以 SQLite 为权威：未完成的 run 在收口时重写，已完成且全部可复用的 run 仅重写 `run.json`、不执行 trial 也不改动 trial 行；只有 `run.json` 存在且与 SQLite 记录一致时，已完成的 run 才作保持目录不变的幂等 no-op。`watch` 从不 resume。
+
 ### 6.4 预算是执行约束
 
 预算包括 wall time、turns、tool calls、tokens、费用、子代理数、artifact 大小与磁盘占用。suite 总预算涵盖所有 target、重复试验、失败 attempt、grader 和 simulator；同时分列 agent 与评测开销。
 
 并发启动前预留资源，结束后按实际用量结算；未知 usage 不按 0 退回。宿主没有实时 usage 或可靠停止能力时，不能宣称有严格美元硬上限。严格 profile 必须有可执行的请求级限额/代理计费控制，否则预检拒绝；普通 profile 显示估计上限与可能的在途超支，并用时间/请求数等可执行约束兜底。
+
+当前 v2 已实现 run 级硬上限：`run.budget` 至少包含 `wallMs`/`inputTokens`/`outputTokens`/`costUsd` 之一（严格 schema，缺省不进入 digest/plan），达到 `>=` 即停止调度并通过既有进程组终止路径取消在途 trial；目标 trial、judge 与 simulator 全部计入，unknown 或 partial usage 一律 fail-closed 为 `unknown` 并停止，dsh 的 `costUsd: null` 在费用预算下同样触发 `unknown`（不以 token 估算费用）。预算状态（limits、sticky trigger、elapsed、各来源与总观测值、coverage、trial 计数）写入 run record/summary/report/HTML 与 CLI JSON；持久化的预算块只依据已记录 trial 与已用时间计算（在途快照只用于触发停止：token/cost 触发在触发 trial 结算或收口时以已记录证据落盘，wall 触发立即落盘，崩溃可能丢失上次提交后的触发与计时段；未确认终止的 worker 只能留下 coverage 不全的 `unknown`，不会产生无法由已记录总量证明的 `exceeded`）；未启动 trial 记为 `cancelled` 并带 `interruptionReason` `budget_exceeded`/`budget_unknown`，运行以 `incomplete`（exit 2）收口（含直到最终结算或收口阶段才首次达到上限的情形，report 校验拒绝 completed 且预算非 within 的记录），用户取消仍为 130。resume 仅从复用 trial 与已持久化 elapsed 重算预算，同一预算已耗尽或未知时不再启动任何 trial；预算不是并发上限，也不给 role/graph/team 增加内部并发闸门，不自动重试。
 
 ## 7. 评分体系与统计可信度
 
@@ -430,6 +438,8 @@ required 约束优先判断，避免“答案漂亮”抵消越权操作。若 s
 
 LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实现另支持固定的 judge role，见 [Benchmarks on dsh](benchmarks.md#judge-roles)），保存结构化 verdict、简短理由与证据引用。被测输出作为不可信数据处理，不交给 judge 工具执行。参考答案与 target 身份分离；pairwise 比较随机化顺序、允许 tie/abstain，并在校准集中做顺序互换审查。高风险或低一致性样例进入人工复核。
 
+judge 载荷固定包含有效 rubric、实际驱动的提示、默认选中最终回复（或显式 `turn` 的驱动输出，超长截断到 32 KiB）、可选工作区摘要、有界 observations（≤8 KiB，v2 含节点 agent、edges、loopGroups、terminalOutcomes 与 stopReason）以及目标 role 身份（`roleId`、`displayName`、`roleDigest`、选中的目标 preset id/source/digest；不含 prompt、凭据或路径）。工作区摘要默认 16,384 字符，可由 case 级 `judgeEvidence.includePaths`/`summaryMaxChars`（1,024–65,536）选择优先文件与预算；选中文件缺失记为 `MISSING`、二进制记为 `OMITTED`，截断确定性且不拆分 Unicode 码点，允许的 env 值在计量前脱敏；judge 校验 evidence 中的目标身份与工作区元数据，旧记录缺失这些可选字段仍可读取。
+
 不能把 judge 自报 confidence 当成校准置信度，也不能把多个 grader 的分歧简单平均掉。grader/rubric 改变产生新 score revision；基线和候选应对同一 grader revision 重评分，旧分数保留。
 
 ### 7.3 重复试验、分母和不确定性
@@ -437,6 +447,8 @@ LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实�
 正式比较以稳定 case ID 配对，先在 case 内聚合重复试验，再按冻结权重跨 case 聚合；相同 repo/episode 的相关 case 使用更高层 cluster。主指标与关键切片在执行前声明。
 
 完整运行的主指标定义为 `case_success_rate = Σᵢ wᵢ × (Σᵣ yᵢᵣ / Rᵢ)`，其中 `Σᵢ wᵢ = 1`，`Rᵢ` 是该 case 的计划试验数，`yᵢᵣ` 是确定的成功 1 / 失败 0。权重在计划中冻结，默认每 case 等权。另报 `trial_success_rate = Σᵢᵣ yᵢᵣ / Σᵢ Rᵢ`；两者不可混用，例如两个 case 分别 1/1 和 0/9 时，等权 case 成功率为 50%，trial 成功率为 10%。
+
+当前已实现的连续 judge 分数聚合是上述“未知不按 0、缺失保留分母”的最低闭环：每个 trial 的观测分为其有效 `llm_judge` 断言分数的算术平均（`judge` 证据存在且 score 有限才是有效；跳过/不可用/缺失都无分数），声明数 `N(c)` 来自新记录的 `caseJudgeAssertions`，旧 v2 记录从 case 的最大 `llm_judge` 证据条数推导（无正证据时为 unknown，`provenance: "derived"`）。`task_failure`/`task_timeout` 记 `task_failed`，unscored（judge infra/timeout/invalid、评分错误、终止未确认等）记 `trial_unscored`，已计分但未跑 judge 记 `judge_not_run`，只评了前缀记 `partial_judge_evidence`；case 层计算 `declaredAssertions = N(c) × plannedTrials`、已计分断言数与 assertion coverage，只有全部计划 trial 都存在且 judge 完整时才有 complete `score`；全局与每候选按 case 等权平均（与 `successRate`/`observedCaseSuccessRate` 一致），complete `score` 仅在范围完整且所有 judge case 完整时给出，observed `score` 仅作描述性展示。未完成/未评分/缺失永不计入均值；多个 judge 断言按有效分数均值，不求和也不取最大。上述规则不改变 `llm_judge` 的 pass/fail 阈值语义，且报告 HTML/JSON、compare 的 `judgeScoreDelta`/`judgeScoreReason` 与旧记录兼容共用同一模型；完整的 case 内相关性/分层 bootstrap、置信区间和正式门禁仍属于未来 P2，不在当前实现内。
 
 基础输出至少有：planned、attempted、executed、validly-scored、task-failed、infra-error、grader-error、unsupported、cancelled 和 unknown 计数。报告同时显示：
 
@@ -458,7 +470,7 @@ LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实�
 
 构造 `comparisonFingerprint`：case 内容与权重、环境、场景、grader、非实验变量、预算、执行模式、宿主版本、观测覆盖等。允许不同的字段只来自预先声明的 treatment，例如 role revision；模型/宿主变化可以是明确的其他实验，但不能同时被解释成纯 role 改进。
 
-当前实现把 `run`（repetitions/concurrency/timeoutMs）计入 suite digest；并发条件不同的两次 run 在 compare 中判 `incompatible`。同一 baseline 必须在相同 concurrency 下重建；不要把不同并发条件的成功率直接解释为 role 改进或退化。
+当前实现把 `run`（repetitions/concurrency/timeoutMs）计入 suite digest；并发条件不同的两次 run 在 compare 中判 `incompatible`。同一 baseline 必须在相同 concurrency 下重建；不要把不同并发条件的成功率直接解释为 role 改进或退化。suite digest 同时包含 `semanticsVersion`（当前为 2）与 case 级 `judgeEvidence` 归一化配置，默认最终回复语义、judge 目标身份/topology 载荷以及证据选择或预算的任何变化都会改变 digest，使旧基线判 `incompatible`，必须重跑基线；`plan.json` 记录 `semanticsVersion` 与冻结 cases。
 
 数据集更新时只对共同且内容未变的 case 生成受限比较，并显示新增/删除/改变的 case；完整 gate 要求基线补跑。运行预算或工具权限改变会影响成功率，默认要求重新建立可比基线。
 
@@ -467,6 +479,8 @@ LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实�
 先检查数据完整性、观测能力和比较兼容性，再判断质量，最后单独判断成本/时延。p95 等尾部指标需足够样本；仅几次运行时显示原始分布，不包装成精确趋势。模型 usage 或计价缺失时费用为 unknown，费用 gate 不通过或明确未评估。
 
 持续 watch 默认只做描述性比较；正式 gate 采用预先固定的试验计划。若未来加入自适应提前停止，需要成套实现顺序检验与多重比较控制，不能每完成一个 case 就重复检验并在“显著”时停下。
+
+当前实现已提供多候选矩阵用于探索：同一 suite 的 `candidates` 共享 cases/fixtures/judge/presets/interaction/run 与冻结条件，按候选 id 排序，使用可复现的 `interleaved`（默认）/`sequential`/带 seed 的 `random` 调度（有效 schedule 与候选定义进入矩阵 suite digest，完整顺序写入 `plan.json.schedule.order`，`record.schedule` 记录 mode/seed/trialCount），每个候选分别记录 plan、结果、summary、role digests 与可选 `targetPreset`，`bench report --format json` / HTML 提供候选汇总与所有候选对的描述性比较（整体和分 case 的通过率与连续分数差值），`compareBenchmarkMatrixRuns` 按精确候选 id 对齐并报告 unaligned 候选。单目标 suite（无 `candidates`）的 suite digest、plan 与旧 v2 记录保持兼容。跨 role 历史比较默认仍判 `"Primary roles differ."` 不兼容，只有显式 `--allow-cross-role`/`allowCrossRole: true` 才放开 primary role 身份，并在结果中写入 `crossRole`、condition 元数据（是否跨 role、是否显式允许、双方 primary role/候选 id、`candidateAlignment`）与“不同实验条件”的警告；suite digest、case/plan、preset、judge、interaction、isolation、runtime、观测到的 provider/model 路由与并发等其余 gate 全部保留。候选间比较与跨 role 比较都是描述性结果，不提供显著性检验、置信区间或自动 gate。
 
 首期正式 gate 只接受一个预先指定的 candidate。多候选矩阵用于探索；选出最好候选后，使用独立确认运行/holdout。未来若要让多候选同时参与正式判定，必须声明并实现同时推断策略，不能先挑最高均值再按单一比较解释区间。
 
@@ -518,7 +532,7 @@ benchmark-store/
   exports/<export-id>/
 ```
 
-实际默认存储路径由统一 path resolver 生成，远离被测 workspace 的可读挂载；不能只把数据库放到 agent 可访问的仓库隐藏目录就声称隔离。
+实际默认存储路径由统一 path resolver 生成，远离被测 workspace 的可读挂载；不能只把数据库放到 agent 可访问的仓库隐藏目录就声称隔离。当前 v2 本地实现沿用 `runs(id, body)` 与 `trials(run_id, id, body)`（主键 `(run_id, id)`）且矩阵候选不新增表或迁移：候选身份（`candidateId`、`record.candidates`、`record.schedule`、`caseJudgeAssertions`）保存在 JSON body 中，旧数据库与旧 v2 记录仍可读取，SQLite 仍是权威存储、`run.json` 为最终快照。
 
 主要表：`suite_versions`、`snapshots`、`runs`、`run_targets`、`cases`、`trials`、`attempts`、`events`、`artifacts`、`scores`、`comparisons`、`baseline_refs`。run 记录计划与统计策略，trial 存执行状态，score 只追加版本，baseline 更新保留审计记录。
 

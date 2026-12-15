@@ -729,10 +729,11 @@ The primary role may omit it because the benchmark supplies activation options.
 ### Concurrency and failure isolation
 
 `run.concurrency` (default `1`, range 1–8) is the number of trials
-(`case × repetition`) processed at once. It is not a role-level or provider
-limit: one `bench run` measures one `target.role`, teammates are dispatched
-inside a trial, and each trial's graph, team and subagent activity keeps its own
-concurrency. There is no global cap, provider rate limit, judge limit or retry;
+(`case × repetition`, or `candidate × case × repetition` for a matrix) processed
+at once. It is not a role-level or provider limit: one trial measures one target
+(or one matrix candidate) role, teammates are dispatched inside a trial, and
+each trial's graph, team and subagent activity keeps its own concurrency. There
+is no global cap, provider rate limit, judge limit or retry;
 raise concurrency only when the provider quota and the cost budget can absorb
 it. Provider throttling and upstream request timeouts belong to provider capacity
 and caller tolerance, not to a benchmark concurrency limit.
@@ -766,6 +767,56 @@ a different concurrency makes historical comparisons incompatible; re-run the
 baseline at the same concurrency after changing it. Under concurrency the
 per-trial progress lines from `bench run` appear in completion order.
 
+Temporary and control-directory cleanup restores owner permissions before
+removing read-only files and directories (`0500`/`0400`/`0000`) without
+following symbolic links, so recoverable read-only trial artifacts no longer
+discard a completed result; unrecoverable cleanup failures keep the existing
+classifications above.
+
+### Final reply, topology and judge workspace evidence
+
+A driven trial's default graded output is the final assistant text of the last
+completed asynchronous wake turn after the driven episode: a graph/loop
+completion notice (`rolebox`), a team delivery, or a native `subagent-settled`
+or `agent-message` wake. `result.finalReply` records that reply (`output`,
+`source`, `turn`, truncation flags) while `result.turns` and `result.output`
+keep every driven turn and the last driven output unchanged. Assertions without
+`turn` grade the final reply when present and otherwise fall back to the last
+driven turn; explicit `turn` assertions still address driven turns, and
+`stopWhen` applies only to driven turns. A waiting or graph-declared first reply
+never overwrites the final reply. Non-waking context injection, `[RECOVERY]`
+notices, turns from other sessions, and empty, tool-only, aborted or
+unattributable wake turns never become the final reply; a `rolebox` notice is
+accepted only when the trial observed async orchestration state.
+
+Judge payloads include the target role (or, in a matrix, the trial candidate's
+primary role) identity (`roleId`, `displayName` when declared, `roleDigest`, and
+that candidate's selected target preset id/source/digest when configured — no
+prompt text, credentials or paths), bounded graph topology
+observations (`graphs[0].nodes[0].agent`, `graphs[0].edges[0]`, `loopGroups`,
+`terminalOutcomes`, `stopReason` in observation version 2; version 1 records
+stay readable and those paths resolve `found: false`), and a bounded workspace
+summary. By default the summary is path-sorted changed files capped at 16,384
+characters; a case can select priority files and a budget with `judgeEvidence`
+(requires a `workspace` fixture):
+
+```jsonl
+{"id":"core-evidence","prompt":"Fix src/core.mjs.","workspace":{"fixture":"./fixtures/core"},"judgeEvidence":{"includePaths":["src/core.mjs"],"summaryMaxChars":2048},"assertions":[{"kind":"llm_judge","rubric":"Does the summary show the final core implementation?","includeWorkspace":true}]}
+```
+
+`includePaths` accepts up to 64 unique workspace-relative paths in priority
+order (no absolute paths, `..`, `.rolebox`, backslashes or control characters);
+`summaryMaxChars` accepts 1,024–65,536 (default 16,384). Selected files come
+first from the final workspace snapshot (unchanged files included), followed by
+remaining changed files; a missing selected file becomes `MISSING <path>` and a
+binary/non-UTF-8 file becomes `OMITTED <path>` with metadata instead of a trial
+failure. Truncation is deterministic and bounded; allowed environment values are
+redacted before measuring the budget. The judge still runs in an empty private
+workspace (no mounted read-only copy). Absent `judgeEvidence` keeps the legacy
+summary byte-for-byte. `judgeEvidence`, `semanticsVersion` (currently `2`) and
+the changed final-reply/judge semantics are part of the suite digest, so earlier
+baselines are incompatible and must be re-run.
+
 ### Judge roles
 
 The LLM judge can run a real rolebox role. Set `judge.role` to a suite-relative
@@ -775,9 +826,11 @@ the default for one assertion with
 `{"kind":"llm_judge","rubric":"...","role":"strict-judge"}`. A reference
 containing `/` is a directory resolved like `target.role` (inside the suite, no
 symlink escape, no `.rolebox` segment); any other reference must already be
-declared by `target.role`, `target.teammates` or the same `judge` block. Two
-different directories claiming one id is an error, an unknown id fails at load
-with the valid ids, and an id never creates a role.
+declared by `target.role`, `target.teammates`, one of a matrix candidate's
+`role`/`teammates`, or the same `judge` block. A role id shared by several
+candidates is allowed only when every reference resolves to the same real
+directory. Two different directories claiming one id is an error, an unknown id
+fails at load with the valid ids, and an id never creates a role.
 
 Every selected judge role is snapshotted and digested at load and re-verified at
 run start. The judge child applies rolebox against the materialized judge-role
@@ -812,12 +865,13 @@ no credential source is touched. A declaration is a Loader YAML list: the
 `@deepseek-ai/dsh-agent-preset` row may be named directly or wrapped in
 `insert`, and every `insert` or by-id patch — inline or from `patches` — must
 match a declared entry, otherwise the load fails instead of leaving the preset
-unpatched. Select with `target.preset`, `judge.preset` (suite default) and
-`judge.presets` (extra selectable ids); override the judge default for one
-assertion with `{"kind":"llm_judge","rubric":"...","preset":"focused"}`.
-Unknown, duplicate or conflicting ids fail at load, and so does a patch that
-matches no declared entry; there is no fallback to the default preset, to no
-preset or to an unpatched definition.
+unpatched. Select with `target.preset` (or `candidates[].preset` per matrix candidate),
+`judge.preset` (suite default) and `judge.presets` (extra selectable ids);
+override the judge default for one assertion with
+`{"kind":"llm_judge","rubric":"...","preset":"focused"}`. Unknown, duplicate or
+conflicting ids fail at load, and so does a patch that matches no declared
+entry; there is no fallback to the default preset, to no preset or to an
+unpatched definition.
 
 The judge preset and the judge role stack. The child mounts the `agentPresets`
 registry and the selected declaration, writes `meta.agentPreset`, calls `mount`
@@ -837,6 +891,160 @@ Preset rows must name packages resolvable from the configured dsh runtime (or
 prompt rendering and tool discovery, and the minimal benchmark host does not
 derive `rolebox-workbench` — declare it explicitly. Judge capability rows can
 still be configured with `judge.plugins`.
+
+### Candidate matrices and continuous judge scores
+
+A suite can measure one `target` or a `candidates` matrix instead: 1–8
+candidates share the cases, fixtures, judge, presets, interaction condition and
+`run` settings, so one run compares several role configurations under the same
+frozen evaluation conditions:
+
+```yaml
+schemaVersion: 2
+id: review-quality
+presets:
+  local:
+    - file: ./presets/focused.patch.yml
+candidates:
+  - id: concise
+    role: ./roles/concise
+    teammates: [./roles/reviewer]
+    provider: example-provider
+    model: model-name
+    preset: focused
+  - id: thorough
+    role: ./roles/thorough
+    teammates: []
+    provider: example-provider
+    model: model-name
+schedule:
+  mode: interleaved        # interleaved (default) | sequential | random
+  # seed: 12345            # required iff mode is random; forbidden otherwise
+host:
+  plugins:
+    - module: example-provider-plugin
+      config:
+        apiKey: { $env: EXAMPLE_API_KEY }
+  env: [EXAMPLE_API_KEY]
+judge:
+  provider: example-provider
+  model: model-name
+dataset: cases.jsonl
+run:
+  repetitions: 2
+  concurrency: 2
+```
+
+`target` and `candidates` are mutually exclusive; `schedule` is valid only with
+`candidates`; `candidates` on a v1 suite fails. Candidate ids are unique and all
+canonical outputs sort candidates by id. Each candidate's `role`/`teammates`
+follow the same suite-tree rules as `target`; role ids must be unique within one
+candidate, and the same role id may be shared across candidates only when every
+reference resolves to the same real directory (two different directories fail
+with `Role id "<id>" is declared by two candidates with different directories`).
+Candidate presets must be declared under `presets`; the judge role set unions
+every candidate's roles, and the interaction simulator may never resolve to any
+candidate's role or teammate. The planned trial count is `cases × repetitions ×
+candidates` and is capped at 20,000 at load; SQLite tables and primary keys are
+unchanged, with candidate identity stored in plan/record/trial JSON.
+
+`schedule.mode` is `interleaved` (default), `sequential`, or `random`; `random`
+requires an explicit integer `seed` and the other modes forbid one. `interleaved`
+rotates candidates across every `(case, repetition)` slot so each block of `C`
+scheduled jobs covers all candidates; `random` is a seeded Fisher–Yates shuffle
+of the sequential order. The effective schedule (`mode` plus optional `seed`)
+enters the matrix suite digest, `record.schedule` and `plan.json.schedule`, and
+`plan.json.schedule.order` records the full ordered plan. Trial identity is
+`(candidateId, caseId, repetition)` with the existing zero-padded global trial
+id; each candidate records its own roles, role digests, optional `targetPreset`,
+trials, summary (`candidates[]` in `summarizeBenchmarkRun`) and artifacts. A
+single-target suite keeps its exact pre-P1 suite digest, plan and job order, and
+old v2 records remain readable; matrix definitions/schedule changes require a
+fresh baseline because they are in the suite digest, while role file revisions
+are identified by per-candidate role digests.
+
+`bench validate` reports matrix `candidates` (sorted, with primary role, roles,
+role digest, route and optional `targetPreset`) and `schedule` in place of the
+single primary/teammate fields, with `trials = cases × repetitions ×
+candidates` and `presets.candidates`; `bench doctor` reports per-candidate
+`{ id, primaryRoleId, provider, model, preset?, teammates }` and `schedule`.
+`bench run`/`watch` progress lines prefix the candidate id when present.
+
+Continuous judge scores are additive summary fields (`judgeScore` on the
+run/candidate/case summary; `bench report --format json` also emits
+`judgeScores.trials`). `llm_judge` still passes only when `verdict === "pass"`
+and `score >= minScore`; deterministic grading and judge stopping order are
+unchanged. A trial's observed score is the unweighted mean of its valid
+`llm_judge` assertion scores (`judge` evidence with a finite score) when the
+trial has a scored pass/fail verdict; skipped, unavailable, missing, unscored,
+task-failure/timeout, infra/invalid/cancelled values are unknown and never
+counted as zero. Reasons are `task_failed`, `trial_unscored`, `judge_not_run`
+and `partial_judge_evidence`. Per case, `declaredAssertions = N(c) ×
+plannedTrials(c)`, `assertionCoverage = scoredAssertions /
+declaredAssertions`, `observedScore` averages recorded observed trial scores,
+and the complete `score` is the mean over all planned trials only when every
+planned trial is recorded and judge-complete; otherwise it is `null`. Globally
+and per candidate, weighting is equal per case (mirroring `successRate` vs
+`observedCaseSuccessRate`), complete `score` requires every judge-eligible case
+and the scope itself to be complete, and incomplete observations never become an
+authoritative overall score. New records store `caseJudgeAssertions`; old v2
+records derive `N(c)` from the maximum judge evidence count per case, report
+`provenance: "derived"` (new records `"recorded"`), and use `null` when no
+positive evidence exists. Summary fields include `weighting`, `provenance`,
+`eligible`, trial/assertion counts, `unknownReasons`, `observedScore`, `score`
+and `complete`; `caseJudgeAssertions`/matrix fields are additive, so single-target
+records keep their previous pass/fail summaries. Comparison judge deltas use the
+complete score only and are `null` with a fixed `judgeScoreReason` (`conditions
+not comparable`, `at least one side is incomplete`, `one or both sides have no
+judge assertions`, `legacy record has no authoritative judge score`, or `judge
+score coverage incomplete`) unless both sides are comparable, complete and have
+complete judge scores. HTML reports render both scores, coverage, unknown
+reasons and per-trial/per-assertion judge detail; new score detail fields hold
+only indices, fixed enums, numbers and booleans, never prompt/rubric/output text.
+
+For matrix runs, `compareBenchmarkCandidates(run, baselineCandidateId,
+candidateCandidateId)` gives a descriptive within-run candidate-to-candidate
+comparison (overall and per-case pass rate and judge score with unknown/coverage
+reasons, cross-role/cross-candidate warnings); report JSON includes all
+unordered pairs as `candidateComparisons` and the HTML report renders candidate
+tables and per-pair case details. Declaring the matrix is the explicit opt-in
+for this within-run view; it is always labeled descriptive and has no
+significance tests, confidence intervals or CI gate. `compareBenchmarkMatrixRuns`
+aligns historical matrices by exact candidate id, reports unaligned ids, and
+never pairs by position or role id.
+
+### Cross-role comparisons
+
+Historical comparisons reject different primary roles by default (`Primary roles
+differ.`). Cross-role comparison is explicit opt-in only:
+`compareBenchmarkRuns(baseline, candidate, { allowCrossRole: true,
+baselineCandidate?, candidateCandidate? })` or the CLI flag
+`--allow-cross-role` on `bench compare`, `bench run --baseline` and `bench watch
+--baseline` (default `false` on every path; `run`/`watch` never enable it
+implicitly). Only the primary-role identity check is relaxed: suite
+identity/digest, cases/repetitions/effective plan, preset declarations, judge
+condition, interaction condition, isolation, runtime versions, observed
+provider/model routes, candidate definitions and `run.concurrency` remain gates.
+The comparison carries `crossRole`, condition metadata (`samePrimaryRole`,
+`crossRole`, `allowCrossRole`, both primary role ids, optional candidate ids and
+`candidateAlignment: "single-target" | "same-candidate" | "cross-candidate" |
+"mixed"`) and a warning that the sides are different experimental conditions;
+without opt-in it warns that cross-role comparison is disabled by default. JSON
+and HTML show the condition, warnings, side judge summaries and per-case judge
+deltas.
+
+For a matrix side `bench compare` selects one comparison pair per invocation:
+a one-candidate side auto-selects, a multi-candidate side requires
+`--baseline-candidate <id>` / `--candidate <id>`, and an unknown or omitted
+selection throws a clear error instead of choosing silently. Different selected
+candidate ids are allowed as an explicitly requested cross-candidate comparison
+and labeled (`candidateAlignment: "cross-candidate"` plus warning); differing
+primary roles still require `--allow-cross-role`. `run --baseline` and `watch
+--baseline` emit `mode: "historical-matrix"` when either record is a matrix;
+watch pins the baseline at startup, includes candidate ids/primary roles/role
+digests and the effective schedule in its fingerprint/current check, and never
+pairs mismatched candidate sets. No significance statistics, confidence
+intervals or automatic CI gate are implemented.
 
 ### Interaction responder
 
@@ -877,9 +1085,10 @@ configured `provider`/`model`/`plugins`/`env` (omitted lists inherit
 `host.plugins`/`host.env`), an optional rolebox role (`role`: a suite-relative
 directory or a role id already declared by `judge.role`/`judge.roles`) and/or
 DSH agent preset (`preset`, which must be declared under `presets`). The target
-role and its teammates may never act as the simulated user, so a `role`
-reference that resolves to either is a load error; the simulator must stay
-independent of the role under test. The child verifies its route, the
+role and its teammates — or, in a matrix suite, any candidate's role or
+teammate — may never act as the simulated user, so a `role` reference that
+resolves to any of them is a load error; the simulator must stay independent of
+every role under test. The child verifies its route, the
 active role prompt and the live preset composition before answering, and its
 role is snapshotted, digested and re-verified like a judge role. Configure both
 role and preset for real evidence: a roleless simulator is allowed but is weak
@@ -933,3 +1142,28 @@ loop terminal state maps to an infrastructure error. Loop dispatch resolves the
 acting role id (not the live session id), so a two-round loop completes normally.
 Observations record ids, phases, round counts, member/turn/event counts and node
 statuses only — never prompts, goals, summaries or memory contents.
+
+### Run budgets, partial evidence, heartbeat and resume
+
+Suites may add a run-level resource ceiling and an observational stall threshold under `run`; both are optional and are not injected into the suite digest or plan unless authored:
+
+```yaml
+run:
+  repetitions: 2
+  concurrency: 2
+  timeoutMs: 120000
+  stallTimeoutMs: 60000
+  budget:
+    wallMs: 900000
+    inputTokens: 500000
+    outputTokens: 100000
+    costUsd: 5
+```
+
+`run.budget` requires at least one of `wallMs` (100–2,147,483,647), `inputTokens`/`outputTokens` (1–1,000,000,000,000) or `costUsd` (positive, ≤ 1,000,000,000). Reaching `>=` a limit stops scheduling, cancels in-flight trials with confirmed termination, and records unstarted trials as `cancelled` with `interruptionReason` `budget_exceeded`/`budget_unknown` and a fixed diagnostic. Target, judge and simulator usage all count; unknown or partial metering fails closed to `unknown` (including dsh's `costUsd: null` when a cost limit is authored, because costs are never estimated from tokens). The trigger is sticky while recorded evidence or elapsed time supports it; the saved budget block is computed from recorded trials and elapsed time only (in-flight snapshots just drive stopping: a snapshot-triggered token/cost stop is persisted at the triggering settlement/finalize when recorded usage proves it, wall triggers immediately, so a crash before that commit keeps the last valid state, and unconfirmed termination leaves `unknown` rather than an unprovable `exceeded`). The run record and summary carry a `budget` block, and a budget-stopped run ends `incomplete` (exit `2`), including a limit reached only at final settlement or finalization (report validation rejects a `completed` record with a non-`within` budget); user cancellation stays `130`. The budget is a run-level cap only: `run.concurrency` stays the scheduling parallelism with no global cap or role-internal concurrency gate, and no automatic retry is added. `run.stallTimeoutMs` (1,000–3,600,000; effective default `min(run.timeoutMs, 60_000)`) only observes heartbeat/activity silence — it never cancels or retries. Saved `result.progress.stallTimeoutMs` is clamped to 1,000–3,600,000 ms, while live observation and the CLI stall marker use the effective threshold.
+
+Usage results from new workers, judges and simulators carry additive `coverage` (`started`, `accounted`, status `none`/`complete`/`partial`/`unknown`); `none` is a confirmed zero, `partial` is a lower bound, and unknown is never reported as zero. Usage summaries add a `coverage` block only when coverage is present. After confirmed termination, timeout/failure/infra/invalid/cancelled trials and completed trials whose capture failed or leaked an allowed env value keep a bounded partial workspace artifact at `artifacts/<trialId>/workspace` with `workspace.capture` (`completeness`, `trialStatus`, counts, `reason`, bounded `omittedPaths`); secret files matching an allowed env value in raw or JSON-escaped form are dropped rather than redacted (the same forms guard saved fixture inputs and completed full captures), partial evidence never feeds grading, and a completed trial with partial capture is `unscored`.
+
+Workers atomically rewrite a bounded `progress.json` (phases `boot`/`activate`/`drive`/`settle`/`teardown`, elapsed/heartbeat/activity timestamps, started/completed turn counters with bounded output previews, usage with coverage, orchestration counts only — no prompts, tool args, paths or ids). The parent keeps the last valid snapshot across corrupt writes and termination and stores only a summary in `result.progress`; live `bench run` progress lines are throttled (first snapshot, phase change, stall transition, then at most every 5 seconds) and never replace the completion line.
+
+`rolebox bench run <suite> --resume <run-directory|run-id>` continues a saved run (id resolved under `--output`, default `<dataDir>/benchmarks`). Before any mutation it validates suite digest, derived plan vs `plan.json`, role/preset/fixture snapshots, recorded runtime versions, budget equality, trial keys and termination confirmation; execution-relevant drift or unconfirmed termination is rejected. Confirmed scored `completed` and recorded `task_failure`/`task_timeout` trials are reused without a worker or store write; `completed`+`unscored`, `infra_error`, `invalid`, `cancelled` and missing trials rerun in place (same trial id/key, row replaced, old `artifacts/<trialId>` and `.staging-*` removed) and reused usage counts once toward the budget. Budget-cancelled trials rerun only when the recomputed budget is within; resuming with the same exhausted budget starts nothing and finalizes `incomplete`, so continuing with more budget needs a fresh run. An already completed fully reusable run is a validated no-op only when `run.json` is present and consistent with SQLite; a missing, corrupt or stale `run.json` is rewritten from the authoritative SQLite record without running trials or changing rows; `watch` never resumes.

@@ -154,6 +154,72 @@ describe("benchmark judge-role documentation", () => {
     }
   });
 
+  it("documents the P0 final-reply, topology and judge-evidence contract with valid examples", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    for (const phrase of [
+      "result.finalReply", "finalReply", "explicit `turn`", "stopWhen",
+      "`[RECOVERY]`", "MISSING <path>", "OMITTED <path>", "judgeEvidence",
+      "includePaths", "summaryMaxChars", "`semanticsVersion`", "Each graph node",
+    ]) {
+      expect(benchmarks, `docs/benchmarks.md -> ${phrase}`).toContain(phrase);
+    }
+    expect(benchmarks).toContain("### Judge workspace evidence");
+    const examples = fences(benchmarks)
+      .filter(fence => fence.language === "jsonl" && fence.body.includes("judgeEvidence"))
+      .map(fence => JSON.parse(fence.body.trim()) as {
+        workspace?: { fixture?: string };
+        judgeEvidence?: { includePaths?: string[]; summaryMaxChars?: number };
+      });
+    expect(examples.length).toBeGreaterThan(0);
+    for (const example of examples) {
+      expect(example.workspace?.fixture).toBeDefined();
+      expect(Array.isArray(example.judgeEvidence?.includePaths)).toBe(true);
+      expect(typeof example.judgeEvidence?.summaryMaxChars).toBe("number");
+      expect(example.judgeEvidence!.summaryMaxChars!).toBeGreaterThanOrEqual(1_024);
+      expect(example.judgeEvidence!.summaryMaxChars!).toBeLessThanOrEqual(65_536);
+    }
+
+    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    expect(orchestration).toContain("### Final reply, topology and judge workspace evidence");
+    for (const phrase of [
+      "result.finalReply", "explicit `turn`", "stopWhen", "judgeEvidence",
+      "includePaths", "summaryMaxChars", "`semanticsVersion`", "`[RECOVERY]`",
+    ]) {
+      expect(orchestration, `orchestration.md -> ${phrase}`).toContain(phrase);
+    }
+    for (const fence of fences(orchestration).filter(entry => entry.language === "jsonl" && entry.body.includes("judgeEvidence"))) {
+      const example = JSON.parse(fence.body.trim()) as { workspace?: { fixture?: string }; judgeEvidence?: { includePaths?: string[] } };
+      expect(example.workspace?.fixture).toBeDefined();
+      expect(Array.isArray(example.judgeEvidence?.includePaths)).toBe(true);
+    }
+
+    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    for (const phrase of ["judgeEvidence", "semanticsVersion", "0500/0400/0000", "finalReply"]) {
+      expect(cli, `docs/cli.md -> ${phrase}`).toContain(phrase);
+    }
+
+    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const entry = paragraphsOf(changelog).find(paragraph => paragraph.includes("docs/benchmarks.md#judge-workspace-evidence"));
+    expect(entry).toBeDefined();
+    const links = [...entry!.matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!);
+    for (const target of [
+      "docs/benchmarks.md#cases-and-episodes",
+      "docs/benchmarks.md#observed-selectors",
+      "docs/benchmarks.md#llm-judge",
+      "docs/benchmarks.md#judge-workspace-evidence",
+      "docs/cli.md#bench-subcommand",
+      "skills/rolebox-config/references/orchestration.md#final-reply-topology-and-judge-workspace-evidence",
+    ]) {
+      expect(links, `CHANGELOG entry link -> ${target}`).toContain(target);
+    }
+    for (const link of links) {
+      const [path, anchor] = link.split("#") as [string, string | undefined];
+      const destination = resolve(repository, path);
+      expect(existsSync(destination), `CHANGELOG -> ${link}`).toBe(true);
+      if (anchor) expect((await anchors(destination)).has(anchor), `CHANGELOG -> ${link} anchor`).toBe(true);
+    }
+  });
+
   it("documents trial-level concurrency, failure isolation and the digest consequence", async () => {
     const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
     expect(benchmarks).toContain("### Concurrency and cancellation");
@@ -382,4 +448,93 @@ describe("benchmark judge-role documentation", () => {
       }
     }
   });
+
+  it("documents P1.6/P1.7 budgets, partial evidence, heartbeat and resume with valid examples", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    for (const heading of [
+      "### Run budgets",
+      "### Partial artifacts and incremental usage",
+      "### Heartbeat and stall observation",
+      "### Resume",
+    ]) {
+      expect(benchmarks).toContain(heading);
+    }
+    for (const phrase of [
+      "run.budget", "run.stallTimeoutMs", "at least one limit", "costUsd: null", "`>=`",
+      "interruptionReason", "budget_exceeded", "budget_unknown", "artifacts/<trialId>/workspace",
+      "coverage", "Unknown is never reported as `0`", "symbolic links, unsafe entries",
+      "progress.json", "262,144", "boot", "activate", "drive", "settle", "teardown",
+      "never aborts, retries or changes concurrency", "no automatic retry",
+      "rolebox bench run <suite> --resume", "validated no-op",
+    ]) {
+      expect(benchmarks, `docs/benchmarks.md -> ${phrase}`).toContain(phrase);
+    }
+    // New YAML examples are valid run configs with a bounded budget and stall threshold.
+    const budgetFences = fences(benchmarks)
+      .filter((fence) => fence.language === "yaml" && fence.body.includes("budget:"))
+      .map((fence) => loadYaml(fence.body, { schema: JSON_SCHEMA }))
+      .map((value) => (value as { run?: Record<string, unknown> }).run)
+      .filter((run): run is Record<string, unknown> => run !== undefined && typeof run.budget === "object" && run.budget !== null);
+    expect(budgetFences.length).toBeGreaterThan(0);
+    for (const run of budgetFences) {
+      expect(run.stallTimeoutMs).toBe(60_000);
+      expect(run.budget).toMatchObject({ wallMs: 900_000, inputTokens: 500_000, outputTokens: 100_000, costUsd: 5 });
+    }
+    expect(benchmarks).not.toMatch(/does not provide[^.]*\b(budgets|artifact preservation|heartbeat|resume)\b/i);
+    expect(benchmarks).toContain("bench run --resume` continues");
+
+    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    for (const phrase of [
+      "--resume", "reusedTrials", "rerunTrials", "unstartedTrials", "budgetBlocked",
+      "run.stallTimeoutMs", "budget_exceeded", "budget_unknown", "result.progress",
+      "workspace.capture", "progress lines", "throttled", "Watch starts fresh runs",
+    ]) {
+      expect(cli, `docs/cli.md -> ${phrase}`).toContain(phrase);
+    }
+    expect(cli).not.toContain("Watch has no cumulative cost budget");
+
+    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    expect(orchestration).toContain("### Run budgets, partial evidence, heartbeat and resume");
+    for (const phrase of [
+      "run.budget", "run.stallTimeoutMs", "interruptionReason", "budget_exceeded", "budget_unknown",
+      "artifacts/<trialId>/workspace", "coverage", "progress.json", "boot`/`activate`/`drive`/`settle`/`teardown",
+      "--resume", "validated no-op", "watch` never resumes",
+    ]) {
+      expect(orchestration, `orchestration.md -> ${phrase}`).toContain(phrase);
+    }
+    const skillBudgetFences = fences(orchestration)
+      .filter((fence) => fence.language === "yaml" && fence.body.includes("budget:"))
+      .map((fence) => loadYaml(fence.body, { schema: JSON_SCHEMA }))
+      .map((value) => (value as { run?: Record<string, unknown> }).run)
+      .filter((run): run is Record<string, unknown> => run !== undefined && typeof run.budget === "object" && run.budget !== null);
+    expect(skillBudgetFences.length).toBeGreaterThan(0);
+    expect(skillBudgetFences[0]!.budget).toMatchObject({ wallMs: 900_000, inputTokens: 500_000, outputTokens: 100_000, costUsd: 5 });
+
+    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    for (const phrase of ["P1-6/P1-7", "run.budget", "run.stallTimeoutMs", "progress.json", "workspace.capture", "costUsd: null", "replaceTrial", "terminationConfirmed: false"]) {
+      expect(infrastructure, `docs/benchmark-infrastructure-design.md -> ${phrase}`).toContain(phrase);
+    }
+
+    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const entry = paragraphsOf(changelog).find((paragraph) => paragraph.includes("docs/benchmarks.md#run-budgets"));
+    expect(entry).toBeDefined();
+    const links = [...entry!.matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]!);
+    for (const target of [
+      "docs/benchmarks.md#run-budgets",
+      "docs/benchmarks.md#partial-artifacts-and-incremental-usage",
+      "docs/benchmarks.md#heartbeat-and-stall-observation",
+      "docs/benchmarks.md#resume",
+      "docs/cli.md#bench-subcommand",
+      "skills/rolebox-config/references/orchestration.md#run-budgets-partial-evidence-heartbeat-and-resume",
+    ]) {
+      expect(links, `CHANGELOG P1.6/P1.7 entry link -> ${target}`).toContain(target);
+    }
+    for (const link of links) {
+      const [path, anchor] = link.split("#") as [string, string | undefined];
+      const destination = resolve(repository, path);
+      expect(existsSync(destination), `CHANGELOG -> ${link}`).toBe(true);
+      if (anchor) expect((await anchors(destination)).has(anchor), `CHANGELOG -> ${link} anchor`).toBe(true);
+    }
+  });
+
 });
