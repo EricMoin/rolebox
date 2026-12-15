@@ -3,10 +3,12 @@ import { chmod, cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dump } from "js-yaml";
+import { compareBenchmarkRuns } from "../../src/benchmark/compare.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { describeBenchmarkPresetSelection, loadPresetDialect, selectedBenchmarkPresets } from "../../src/benchmark/preset.ts";
 import type { BenchmarkCase } from "../../src/benchmark/types.ts";
 import { presetDeclaration, PRESET_TOOL_MODULE } from "./fixtures/presets.ts";
+import { runRecord, trial } from "./fixtures/records.ts";
 
 const presetDialect = await loadPresetDialect().then(() => true, () => false);
 let directory: string;
@@ -586,6 +588,33 @@ describe("benchmark suite v2 extensions", () => {
     const judged = await loadBenchmarkSuite(directory);
     await saveSuite({ judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 60_000 } });
     expect((await loadBenchmarkSuite(directory)).digest).not.toBe(judged.digest);
+  });
+
+  it("keys run.concurrency into the suite digest and blocks cross-concurrency comparison", async () => {
+    await saveSuite();
+    const single = await loadBenchmarkSuite(directory);
+    expect(single.suite.run.concurrency).toBe(1);
+    // Only the concurrency spelling changes; repetitions, timeout and every
+    // other frozen field stay identical.
+    await saveSuite({ run: { repetitions: 1, concurrency: 2, timeoutMs: 120_000 } });
+    const parallel = await loadBenchmarkSuite(directory);
+    expect(parallel.suite.run).toEqual({ repetitions: 1, concurrency: 2, timeoutMs: 120_000 });
+    expect(parallel.suite).toEqual({ ...single.suite, run: parallel.suite.run });
+    expect(parallel.cases).toEqual(single.cases);
+    expect(parallel.digest).not.toBe(single.digest);
+    expect((await loadBenchmarkSuite(directory)).digest).toBe(parallel.digest);
+
+    // Concurrency is part of the frozen execution condition: two otherwise
+    // identical runs are not comparable and need a fresh same-concurrency
+    // baseline.
+    const plan = { repetitions: 1, plannedTrials: 1, caseIds: ["one"] };
+    const baseline = { ...runRecord([trial("one", 0, true)], plan), suiteDigest: single.digest };
+    const candidate = { ...runRecord([trial("one", 0, true)], plan), suiteDigest: parallel.digest };
+    const comparison = compareBenchmarkRuns(baseline, candidate);
+    expect(comparison.comparable).toBe(false);
+    expect(comparison.compatibility.status).toBe("incompatible");
+    expect(comparison.compatibility.reasons).toContain("Suite identity or frozen non-role conditions differ.");
+    expect(comparison.successRateDelta).toBeNull();
   });
 });
 

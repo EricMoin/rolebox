@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { access, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
@@ -29,6 +29,30 @@ function completed(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
     runtime: { dshVersion: "1.0.0", roleboxVersion: "1.0.0" },
     usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
   };
+}
+
+/** A one-shot barrier that only releases once `size` callers have arrived. */
+function startedBarrier(size: number): { reached: Promise<void>; arrive: () => void } {
+  let arrived = 0;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    reached,
+    arrive: () => { arrived += 1; if (arrived >= size) release(); },
+  };
+}
+
+/** Resolve when the shared run signal aborts; tolerate an already-aborted signal. */
+function waitForAbort(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+/** A cancelled worker result with no driven turn. */
+function cancelled(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
+  return { ...completed(request), status: "cancelled", output: "", turns: [] };
 }
 
 describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", () => {
@@ -75,6 +99,125 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
     expect(error.record.trials[0]!.result.status).toBe("completed");
     expect(readBenchmarkRun(error.directory).trials[0]!.grade).toMatchObject({ verdict: "unscored" });
     expect(summarizeBenchmarkRun(error.record).successRate).toBeNull();
+  });
+
+  it("keeps completed workspace evidence when the judge cannot confirm termination", async () => {
+    const target = await fixture();
+    const source = join(target.directory, "fixtures", "sum", "src", "sum.mjs");
+    const before = await readFile(source, "utf8");
+    target.loaded.judge = {
+      provider: "judge-provider", model: "judge-model",
+      plugins: [], env: [], timeoutMs: 5_000, roles: [],
+    };
+    target.loaded.cases[0]!.assertions.push({
+      kind: "llm_judge", rubric: "The fix is correct.", minScore: 0.5, includeWorkspace: false,
+    });
+    let judgeCalls = 0;
+    const result = await runBenchmark(target.loaded, {
+      outputDirectory: target.outputDirectory,
+      execute: async request => {
+        roots.push(join(request.workspace, ".."));
+        const file = join(request.workspace, "src", "sum.mjs");
+        expect(await readFile(file, "utf8")).toBe(before);
+        await writeFile(file, before.replace("total + value);", "total + value, 0);"));
+        return completed(request);
+      },
+      judgeTransport: async () => {
+        judgeCalls += 1;
+        return { protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: false };
+      },
+    });
+    expect(judgeCalls).toBe(1);
+    const trial = result.record.trials[0]!;
+    // A grader that only fails to confirm its own teardown keeps the completed
+    // episode and its workspace evidence; rewriting the trial to an
+    // infrastructure error would make that evidence unparseable.
+    expect(trial.result).toMatchObject({ status: "completed", terminationConfirmed: true });
+    expect(trial.grade).toMatchObject({ verdict: "unscored", terminationConfirmed: false });
+    expect(trial.grade.error).toBe("The LLM judge did not confirm termination.");
+    expect(trial.workspace?.changes[0]).toMatchObject({ path: "src/sum.mjs", kind: "modified" });
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory)).toEqual(result.record);
+  });
+
+  it("keeps a workspace trial's completed evidence and aborts when grading throws", async () => {
+    const target = await fixture();
+    const source = join(target.directory, "fixtures", "sum", "src", "sum.mjs");
+    const before = await readFile(source, "utf8");
+    const fixed = before.replace("total + value);", "total + value, 0);");
+    // One workspace case driven three times under two consumers: one triggering
+    // trial grades, one started sibling observes the abort, one job never starts.
+    target.loaded.suite.run.repetitions = 3;
+    target.loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    let gradeCalls = 0;
+    let triggerRoot = "";
+    const result = await runBenchmark(target.loaded, {
+      outputDirectory: target.outputDirectory,
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        const root = dirname(request.workspace);
+        // Register every started trial root so the hook still removes it if this
+        // test fails before the runner's own cleanup.
+        roots.push(root);
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) {
+          triggerRoot = root;
+          await writeFile(join(request.workspace, "src", "sum.mjs"), fixed);
+          return completed(request);
+        }
+        await waitForAbort(signal);
+        return cancelled(request);
+      },
+      // The workspace grading branch must behave exactly like the
+      // no-workspace branch: a thrown grader cannot confirm its own teardown.
+      gradeTrial: async () => {
+        gradeCalls += 1;
+        throw new Error("private grader diagnostic");
+      },
+    });
+    expect(calls).toBe(2);
+    expect(gradeCalls).toBe(1);
+    expect(result.record.trials).toHaveLength(3);
+    // Which consumer reaches `execute` first is a scheduling detail, so the
+    // trigger is identified by its completed episode instead of a fixed id.
+    const completedTrials = result.record.trials.filter(trial => trial.result.status === "completed");
+    expect(completedTrials).toHaveLength(1);
+    const trigger = completedTrials[0]!;
+    // The completed episode and its workspace evidence survive the grader
+    // exception; only the grade is demoted with the runner-owned diagnostic.
+    expect(trigger.result).toMatchObject({ status: "completed", terminationConfirmed: true });
+    expect(trigger.grade).toMatchObject({
+      verdict: "unscored",
+      terminationConfirmed: false,
+      error: "Grading failed; cleanup could not be verified.",
+    });
+    expect(trigger.workspace?.changes[0]).toMatchObject({
+      path: "src/sum.mjs", kind: "modified", beforeText: before,
+    });
+    expect(await readFile(join(result.directory, trigger.workspace!.artifactDirectory, "src", "sum.mjs"), "utf8"))
+      .toBe(fixed);
+    const sibling = result.record.trials.find(trial =>
+      trial.id !== trigger.id && trial.id !== "000002")!;
+    expect(["000000", "000001"]).toContain(sibling.id);
+    expect(sibling.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    expect(sibling.grade.verdict).toBe("unscored");
+    // The third planned job never started because the abort happened first.
+    const unstarted = result.record.trials.find(trial => trial.id === "000002")!;
+    expect(unstarted.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+    const persisted = await readFile(join(result.directory, "run.json"), "utf8");
+    expect(JSON.parse(persisted).status).toBe("incomplete");
+    // A thrown grader retains the triggering trial's temporary root for
+    // inspection; the afterEach hook removes it.
+    await access(triggerRoot);
+    expect(JSON.stringify(result.record)).not.toContain("private grader diagnostic");
+    expect(persisted).not.toContain("private grader diagnostic");
   });
 
   it("keeps case-sensitive IDs distinct in saved fixture directories", async () => {

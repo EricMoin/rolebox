@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { dump, load } from "js-yaml";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
-import { readBenchmarkRun } from "../../src/benchmark/store.ts";
+import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
+import { createDatabaseSync } from "../../src/memory/db-driver.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
 import type { BenchmarkJudgeRequest, BenchmarkJudgeResponse } from "../../src/benchmark/judge.ts";
 import { doctorDshRuntime } from "../../src/benchmark/hosts/dsh-runtime.ts";
 import { loadPresetDialect } from "../../src/benchmark/preset.ts";
-import type { BenchmarkCase, BenchmarkSuite } from "../../src/benchmark/types.ts";
+import type { BenchmarkCase, BenchmarkRunRecord, BenchmarkSuite } from "../../src/benchmark/types.ts";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
 import { presetDeclaration } from "./fixtures/presets.ts";
 
@@ -34,6 +35,30 @@ function completed(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
     durationMs: 1, terminationConfirmed: true,
     activation: { roleId: request.roleId, provider: request.provider, model: request.model, promptDigest: "a".repeat(64) },
   };
+}
+
+/** A one-shot barrier that only releases once `size` callers have arrived. */
+function startedBarrier(size: number): { reached: Promise<void>; arrive: () => void } {
+  let arrived = 0;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    reached,
+    arrive: () => { arrived += 1; if (arrived >= size) release(); },
+  };
+}
+
+/** Resolve when the shared run signal aborts; tolerate an already-aborted signal. */
+function waitForAbort(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    signal?.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+/** A cancelled worker result with no driven turn. */
+function cancelled(request: BenchmarkWorkerRequest): BenchmarkWorkerResult {
+  return { ...completed(request), status: "cancelled", output: "", turns: [] };
 }
 
 describe("benchmark run lifecycle", () => {
@@ -202,6 +227,37 @@ describe("benchmark run lifecycle", () => {
     await expect(runBenchmark(loaded, { outputDirectory: join(loaded.roleDirectory, "results") })).rejects.toThrow("outside role directories");
   });
 
+  it("rejects without publishing a fabricated completed snapshot when the store cannot finish", async () => {
+    const { loaded, output } = await fixture();
+    let directory = "";
+    class UnwritableStore extends BenchmarkStore {
+      override finish(_record: BenchmarkRunRecord): void {
+        throw new Error("private store finish failure");
+      }
+    }
+    const running = runBenchmark(loaded, {
+      outputDirectory: output,
+      createStore: (path) => { directory = path; return new UnwritableStore(path); },
+      execute: async (request) => completed(request),
+    });
+    await expect(running).rejects.toThrow("private store finish failure");
+    expect(directory).not.toBe("");
+    // `finish` is the only writer of the final snapshot: a store that throws must
+    // not leak the in-memory record, which was scored `completed`, to disk.
+    await expect(access(join(directory, "run.json"))).rejects.toThrow();
+    // The committed run row is still the pre-run record; the in-memory
+    // `completed` snapshot was never written by the throwing `finish`.
+    const db = createDatabaseSync(join(directory, "benchmark.sqlite"), { readonly: true });
+    try {
+      const rows = db.query("SELECT body FROM runs").all() as Array<{ body: string }>;
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0]!.body).status).toBe("running");
+    } finally { db.close(); }
+    const committed = readBenchmarkRun(directory);
+    expect(committed.status).toBe("incomplete");
+    expect(JSON.stringify(committed)).not.toContain("private store finish failure");
+  });
+
   it("records per-assertion judge role overrides and their distinct digests", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-run-judge-override-"));
     roots.push(root);
@@ -366,6 +422,397 @@ run:
       .toEqual(new Set([join(result.directory, "snapshot", "judge-roles")]));
     expect(result.record.trials.every((trial) => trial.grade.verdict === "pass")).toBe(true);
     expect(result.record.status).toBe("completed");
+  });
+});
+
+describe("benchmark run concurrency and failure isolation", () => {
+  it("keeps exactly run.concurrency trials in flight and never starts a third", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    let active = 0;
+    let peak = 0;
+    let announceBoth!: () => void;
+    const bothInFlight = new Promise<void>((resolve) => { announceBoth = resolve; });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const running = runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        if (active === 2) announceBoth();
+        try {
+          await held;
+          return completed(request);
+        } finally {
+          active -= 1;
+        }
+      },
+    });
+    await bothInFlight;
+    // Two trials are held mid-flight. Give a hypothetical third consumer a full
+    // macrotask of scheduling opportunities; the upper bound must still hold.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(active).toBe(2);
+    expect(peak).toBe(2);
+    release();
+    const result = await running;
+    expect(peak).toBe(2);
+    expect(result.record.trials).toHaveLength(4);
+    expect(result.record.status).toBe("completed");
+  });
+
+  it("runs trials strictly one at a time when run.concurrency is 1", async () => {
+    const { loaded, output } = await fixture();
+    loaded.cases = ["first", "second"].map((id): BenchmarkCase => ({
+      id, prompt: `Answer ${id}`, assertions: [{ kind: "equals", value: "yes" }],
+    }));
+    loaded.suite.run.repetitions = 1;
+    loaded.suite.run.concurrency = 1;
+    const order: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        // A second concurrent trial would already be visible here.
+        expect(active).toBe(1);
+        order.push(request.turns[0]!);
+        try {
+          // Yield a macrotask so a concurrency bug has a chance to overlap.
+          await new Promise((resolve) => setImmediate(resolve));
+          return completed(request);
+        } finally {
+          active -= 1;
+        }
+      },
+    });
+    expect(peak).toBe(1);
+    expect(order).toEqual(["Answer first", "Answer second"]);
+    expect(result.record.trials.map(trial => trial.caseId)).toEqual(["first", "second"]);
+    expect(result.record.trials.every(trial => trial.grade.verdict === "pass")).toBe(true);
+    expect(result.record.status).toBe("completed");
+  });
+
+  it("never over-starts when run.concurrency exceeds the planned trials", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 1;
+    loaded.suite.run.concurrency = 8;
+    const barrier = startedBarrier(2);
+    let active = 0;
+    let peak = 0;
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        calls += 1;
+        active += 1;
+        peak = Math.max(peak, active);
+        barrier.arrive();
+        try {
+          // Both planned trials must still be able to overlap even though eight
+          // consumers were started.
+          await barrier.reached;
+          return completed(request);
+        } finally {
+          active -= 1;
+        }
+      },
+    });
+    expect(calls).toBe(2);
+    expect(peak).toBe(2);
+    expect(result.record.plannedTrials).toBe(2);
+    expect(result.record.trials.map(trial => trial.id)).toEqual(["000000", "000001"]);
+    expect(new Set(result.record.trials.map(trial => `${trial.caseId}#${trial.repetition}`)).size).toBe(2);
+    expect(result.record.trials.every(trial => trial.grade.verdict === "pass")).toBe(true);
+    expect(result.record.status).toBe("completed");
+  });
+
+  it("claims every planned job exactly once under concurrency", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const observed: string[] = [];
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => { calls += 1; return completed(request); },
+      onTrial: (trial) => { observed.push(`${trial.caseId}#${trial.repetition}`); },
+    });
+    const planned = loaded.cases.flatMap(item =>
+      Array.from({ length: loaded.suite.run.repetitions }, (_, repetition) => `${item.id}#${repetition}`));
+    expect(calls).toBe(planned.length);
+    // Observation order is completion order, so compare the multiset of claims
+    // rather than a positional list: a duplicated or skipped job shows up here.
+    expect([...observed].sort()).toEqual([...planned].sort());
+    expect(result.record.trials.map(trial => trial.id)).toEqual(["000000", "000001", "000002", "000003"]);
+    expect(result.record.trials.map(trial => `${trial.caseId}#${trial.repetition}`).sort())
+      .toEqual([...planned].sort());
+  });
+
+  it("aborts on unconfirmed termination and cancels a started sibling", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        // A triggering trial keeps its temporary directory for inspection.
+        roots.push(dirname(request.workspace));
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) return { ...completed(request), terminationConfirmed: false };
+        await waitForAbort(signal);
+        return cancelled(request);
+      },
+    });
+    expect(calls).toBe(2);
+    const byId = new Map(result.record.trials.map(trial => [trial.id, trial]));
+    expect([...byId.keys()]).toEqual(["000000", "000001", "000002", "000003"]);
+    const started = ["000000", "000001"].map(id => byId.get(id)!);
+    expect(started.filter(trial => trial.result.status === "infra_error")).toHaveLength(1);
+    const trigger = started.find(trial => trial.result.status === "infra_error")!;
+    const observer = started.find(trial => trial.result.status !== "infra_error")!;
+    expect(trigger.result.terminationConfirmed).toBe(false);
+    expect(observer.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    for (const id of ["000002", "000003"]) {
+      expect(byId.get(id)!.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    }
+    expect(result.record.trials.every(trial => trial.grade.verdict === "unscored")).toBe(true);
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+  });
+
+  it("downgrades a started sibling's completed episode to cancelled and keeps its evidence", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        roots.push(dirname(request.workspace));
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) return { ...completed(request), terminationConfirmed: false };
+        await waitForAbort(signal);
+        // The sibling finished its episode before processing the abort; the
+        // record must keep its turns/output/usage as cancelled evidence instead
+        // of claiming a completed observation.
+        return completed(request);
+      },
+    });
+    expect(calls).toBe(2);
+    const observer = result.record.trials.find(trial => trial.result.status === "cancelled")!;
+    expect(observer.result).toMatchObject({
+      status: "cancelled",
+      terminationConfirmed: true,
+      output: "yes",
+      stopReason: "turn_failed",
+      usage: { source: "unavailable" },
+    });
+    expect(observer.result.turns).toEqual([{ index: 0, output: "yes", chars: 3, truncated: false }]);
+    expect(observer.grade.verdict).toBe("unscored");
+    expect(result.record.trials.filter(trial => trial.result.status === "infra_error")).toHaveLength(1);
+    expect(result.record.trials.filter(trial => trial.result.status === "cancelled")).toHaveLength(3);
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+  });
+
+  it("classifies a sibling rejection as cancellation, not another infrastructure error", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        roots.push(dirname(request.workspace));
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) throw new Error("private worker diagnostic");
+        await waitForAbort(signal);
+        throw new Error("sibling observed the abort");
+      },
+    });
+    expect(calls).toBe(2);
+    const byId = new Map(result.record.trials.map(trial => [trial.id, trial]));
+    const started = ["000000", "000001"].map(id => byId.get(id)!);
+    const trigger = started.find(trial => trial.result.status === "infra_error")!;
+    const observer = started.find(trial => trial.result.status === "cancelled")!;
+    expect(trigger.result.terminationConfirmed).toBe(false);
+    // The observer saw the run abort while its worker was still running, so the
+    // unknown teardown state is preserved without being blamed as the trigger.
+    expect(observer.result.terminationConfirmed).toBe(false);
+    expect(started.filter(trial => trial.result.status === "infra_error")).toHaveLength(1);
+    for (const id of ["000002", "000003"]) {
+      expect(byId.get(id)!.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    }
+    expect(result.record.trials.every(trial => trial.grade.verdict === "unscored")).toBe(true);
+    expect(result.record.status).toBe("incomplete");
+    expect(JSON.stringify(result.record)).not.toContain("private worker diagnostic");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+  });
+
+  it("aborts when the grader cannot confirm termination and keeps the completed episode", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bench-run-concurrent-grader-"));
+    roots.push(root);
+    const directory = await scaffoldBenchmark(join(root, "full-chain"), "full-chain");
+    const loaded = await loadBenchmarkSuite(directory);
+    loaded.cases = ["first", "second"].map((id) => ({
+      id,
+      prompt: "Explain the change.",
+      assertions: [{ kind: "llm_judge", rubric: "A clear explanation.", minScore: 0.5, includeWorkspace: false }],
+    }));
+    loaded.suite.run.repetitions = 1;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    let judgeCalls = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: join(root, "runs"),
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        roots.push(dirname(request.workspace));
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) return completed(request);
+        await waitForAbort(signal);
+        return cancelled(request);
+      },
+      judgeTransport: async () => {
+        judgeCalls += 1;
+        return { protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: false };
+      },
+    });
+    expect(judgeCalls).toBe(1);
+    expect(result.record.trials).toHaveLength(2);
+    const graded = result.record.trials.find(trial => trial.result.status === "completed")!;
+    // A grader that only fails to confirm its own teardown keeps the completed
+    // episode but is unscored; it is never rewritten into an infrastructure
+    // error, because that would invalidate the episode's own evidence.
+    expect(graded.grade).toMatchObject({ verdict: "unscored", terminationConfirmed: false });
+    expect(graded.grade.error).toBe("The LLM judge did not confirm termination.");
+    const observer = result.record.trials.find(trial => trial.result.status === "cancelled")!;
+    expect(observer.result.terminationConfirmed).toBe(true);
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+  });
+
+  it("aborts the run when grading throws, cancelling started and unstarted siblings", async () => {
+    const { loaded, output } = await fixture();
+    // Four planned trials, but only two consumers: the triggering trial grades
+    // while one sibling is still in flight and two jobs never start.
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    let calls = 0;
+    let gradeCalls = 0;
+    let triggerRoot = "";
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request, { signal }) => {
+        const index = calls++;
+        if (index === 0) {
+          // A throwing grader cannot confirm its own teardown, so the triggering
+          // trial's temporary directory is retained for inspection.
+          triggerRoot = dirname(request.workspace);
+          roots.push(triggerRoot);
+        }
+        barrier.arrive();
+        await barrier.reached;
+        if (index === 0) return completed(request);
+        // The sibling only settles once the shared abort is observable.
+        await waitForAbort(signal);
+        return cancelled(request);
+      },
+      // The contract's grading seam is the deterministic equivalent of mocking
+      // `gradeBenchmarkTrial`: the first grade call throws, which must abort the
+      // whole run instead of converging as a trial-local failure.
+      gradeTrial: async () => {
+        gradeCalls += 1;
+        throw new Error("private grader diagnostic");
+      },
+    });
+    // Only the triggering trial reached grading; neither the observed sibling nor
+    // the two unstarted jobs may call `execute`.
+    expect(gradeCalls).toBe(1);
+    expect(calls).toBe(2);
+    const byId = new Map(result.record.trials.map(trial => [trial.id, trial]));
+    expect([...byId.keys()]).toEqual(["000000", "000001", "000002", "000003"]);
+    const started = ["000000", "000001"].map(id => byId.get(id)!);
+    const trigger = started.find(trial => trial.result.status === "completed")!;
+    expect(trigger.result.terminationConfirmed).toBe(true);
+    // The completed episode survives, but its grade cannot claim a clean teardown
+    // and must carry the runner-owned fixed diagnostic.
+    expect(trigger.grade).toMatchObject({
+      verdict: "unscored",
+      terminationConfirmed: false,
+      error: "Grading failed; cleanup could not be verified.",
+    });
+    const observer = started.find(trial => trial !== trigger)!;
+    expect(observer.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    for (const id of ["000002", "000003"]) {
+      expect(byId.get(id)!.result).toMatchObject({ status: "cancelled", terminationConfirmed: true });
+    }
+    // Every planned trial is recorded and unscored, and the run never rejects.
+    expect(result.record.trials).toHaveLength(4);
+    expect(result.record.trials.every(trial => trial.grade.verdict === "unscored")).toBe(true);
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
+    // The retained trigger root is a real directory; the afterEach hook removes it.
+    await access(triggerRoot);
+    // The runner-owned diagnostic replaces the private exception everywhere,
+    // including the persisted snapshot.
+    expect(JSON.stringify(result.record)).not.toContain("private grader diagnostic");
+    expect(await readFile(join(result.directory, "run.json"), "utf8"))
+      .not.toContain("private grader diagnostic");
+  });
+
+  it("propagates an external abort to started and unstarted trials", async () => {
+    const { loaded, output } = await fixture();
+    loaded.suite.run.repetitions = 2;
+    loaded.suite.run.concurrency = 2;
+    const barrier = startedBarrier(2);
+    const controller = new AbortController();
+    let calls = 0;
+    const running = runBenchmark(loaded, {
+      outputDirectory: output,
+      signal: controller.signal,
+      execute: async (request, { signal }) => {
+        calls += 1;
+        barrier.arrive();
+        await barrier.reached;
+        await waitForAbort(signal);
+        return cancelled(request);
+      },
+    });
+    await barrier.reached;
+    controller.abort();
+    const result = await running;
+    expect(calls).toBe(2);
+    expect(result.record.trials).toHaveLength(4);
+    expect(result.record.trials.every(trial =>
+      trial.result.status === "cancelled" && trial.result.terminationConfirmed)).toBe(true);
+    expect(result.record.trials.every(trial => trial.grade.verdict === "unscored")).toBe(true);
+    expect(result.record.status).toBe("incomplete");
+    await access(join(result.directory, "run.json"));
+    expect(readBenchmarkRun(result.directory).status).toBe("incomplete");
   });
 });
 
