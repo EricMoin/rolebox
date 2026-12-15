@@ -4,6 +4,8 @@
 
 当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示；也已支持 target/judge 选择 DSH agent preset，子进程真实挂载 registry 并校验组合、必需模块与可选 prompt marker）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
 
+并发按 trial（case × repetition）实现：`run.concurrency` 1–8、默认 1，只约束外层 trial 并行数，不设全局并发上限、provider 限流、judge 独立闸门或重试，也不限制 trial 内 graph/team/subagent 自组并发；每个 trial 独立进程/工作区/角色与 preset 物化。单个 trial 的 mkdtemp 或 trial 物化失败收敛为该 trial 的 `infra_error`/`unscored`，不终止整轮；已完成 episode 的产物采集或临时目录清理失败保持该 trial `completed`、grade 为 `unscored`，同样不终止整轮；评分异常与 worker 终止无法确认则触发整轮 abort，已启动兄弟与未启动 job 记 `cancelled`，所有 planned trial 均有记录，run 以 `incomplete` 正常收口。run 级 setup 失败（未被外部取消时）与 store 无法收口才 reject。
+
 本文其余配置、`rolebox/benchmark` SDK、完整 watch 分层与预算策略、配对实验及统计比较、CI gate、容器隔离、replay 与完整宿主依赖锁仍是设计方向；不能将本提案的完整示例视为当前已支持接口。
 
 ## 1. 核心决策与适用范围
@@ -371,6 +373,8 @@ grader 返回 `metricId / value / unit / direction / verdict / evidenceRefs / re
 
 执行阶段：`planned → preparing → running → collecting → executed`。
 
+现有 v2 实现把上述阶段映射为：job 领取、trial 临时根与物化、worker 执行、产物采集、评分、内存/SQLite 落账；本地失败不跨 trial 传播，只有终止未确认才触发 run 级 abort。每个 trial 的记录形态必须能通过 `report.ts` 的校验（非 completed 结果不得带 workspace 证据，带 turns 的未完成结果必须记 `turn_failed`）。
+
 评分阶段：`pending → grading → graded`。
 
 执行终止原因单列：`completed / task_timeout / budget_exceeded / policy_violation / infra_error / cancelled / unsupported / interrupted`。评分终止原因也单列。业务通过与否是评分结果，不能用执行进程 exit 0 或 graph 完成状态代替。
@@ -443,6 +447,8 @@ LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实�
 ### 7.4 可比性与 gate
 
 构造 `comparisonFingerprint`：case 内容与权重、环境、场景、grader、非实验变量、预算、执行模式、宿主版本、观测覆盖等。允许不同的字段只来自预先声明的 treatment，例如 role revision；模型/宿主变化可以是明确的其他实验，但不能同时被解释成纯 role 改进。
+
+当前实现把 `run`（repetitions/concurrency/timeoutMs）计入 suite digest；并发条件不同的两次 run 在 compare 中判 `incompatible`。同一 baseline 必须在相同 concurrency 下重建；不要把不同并发条件的成功率直接解释为 role 改进或退化。
 
 数据集更新时只对共同且内容未变的 case 生成受限比较，并显示新增/删除/改变的 case；完整 gate 要求基线补跑。运行预算或工具权限改变会影响成功率，默认要求重新建立可比基线。
 

@@ -344,8 +344,79 @@ Unknown fields are rejected at every level.
 | Assertions per case | required | 1–64 |
 | `llm_judge` per case | — | 0–4 |
 | `run.repetitions` | `1` | 1–20 |
-| `run.concurrency` | `1` | 1–8 |
+| `run.concurrency` | `1` | 1–8; number of trials in flight, not roles |
 | `run.timeoutMs` | `120000` | 100–3,600,000 ms (whole episode) |
+
+### Concurrency and cancellation
+
+`run.concurrency` (default `1`, range 1–8) bounds how many **trials**
+(`case × repetition`) are processed at once. It is a trial scheduler, not a role
+scheduler: a suite measures one `target.role`, and teammates are roles that an
+individual trial may dispatch internally. Each executing trial gets its own
+worker process, temporary workspace, copied role and preset snapshots and
+private state roots; concurrent trials share only the read-only run snapshot
+directories, the run store and the in-memory record. The runner starts exactly
+`run.concurrency` consumers and claims each planned job once, so at most
+`min(run.concurrency, plannedTrials)` trials are in flight.
+
+There is deliberately no global concurrency cap, provider rate limit, judge
+limit or automatic retry: graph, team and subagent activity inside a trial is
+managed by the worker and multiplies with the outer trial concurrency. Choose a
+concurrency that the provider quota and the cost budget can absorb. Provider
+throttling — a rate-limit response or an upstream request timeout, for example —
+belongs to provider capacity and external-caller tolerance: it is recorded as
+that trial's task or infrastructure evidence, is never attributed to a role
+concurrency policy, and never becomes a runner-side retry or limit.
+
+`run.concurrency` is part of the frozen suite condition: it enters the suite
+digest together with `repetitions` and `timeoutMs`. Changing it changes resource
+contention, throttling exposure and trial-internal orchestration timing, so
+historical comparisons are `incompatible` and a baseline must be re-run at the
+same concurrency.
+
+A trial-local infrastructure failure that prevents scoring —
+temporary-directory creation, trial workspace/role/preset materialization,
+artifact capture or temporary-directory cleanup after an already completed
+episode — never aborts the run: sibling trials keep running. A creation or
+materialization failure leaves the trial unscorable and is recorded as
+`infra_error`/`unscored`, settling the run as `incomplete` with the full planned
+denominator. Artifact capture or temporary-directory cleanup failure in an
+already completed episode keeps the completed episode and downgrades its grade
+to `unscored`, recording `completed` + `unscored` when the episode itself
+completed, and likewise settling the run as `incomplete`. A cleanup failure
+after an already scored `task_failure` or `task_timeout` episode is not a
+scoring-preventing failure: the trial keeps its real task status and `fail`
+grade, appends only the `Trial workspace cleanup failed.` diagnostic, and the
+run remains `completed` because every planned trial has a scored verdict and
+confirmed termination; the leaked temporary directory is never counted as a
+`task_failure`, a zero score or an unscored trial.
+
+A run aborts when worker termination cannot be confirmed: an execute rejection
+with no prior abort, a worker or grader reporting `terminationConfirmed: false`,
+or a thrown grader exception, which cannot confirm its own teardown either. The
+triggering trial is `infra_error` with `terminationConfirmed: false` and keeps
+its temporary directory for inspection. A grader that only fails to confirm its
+own teardown, or a grader that throws, keeps its `completed` episode — and, for
+a workspace case, its workspace evidence — and is `unscored` with
+`grade.terminationConfirmed: false`; a thrown grader exception records
+`Grading failed; cleanup could not be verified.` in `grade.error` and retains
+the trial's temporary directory. Started siblings
+observe the shared abort and are recorded as `cancelled`, and every unstarted job
+is recorded as `cancelled` without executing. An external `AbortSignal` or
+`SIGINT` propagates the same way without a triggering trial. The run resolves as
+`incomplete` and still writes `run.json`; `bench run` exits `130` when interrupted
+through its `SIGINT` handler (an aborted programmatic run is an incomplete
+result, exit `2`).
+
+A run-level setup failure after the run record exists — shared snapshot
+materialization, frozen fixture copies or `plan.json` writing — records every
+planned trial as `cancelled`, writes the final snapshot when the store can
+settle, and rejects unless the run was already externally cancelled. A failed
+`store.recordTrial` write keeps the trial in memory, continues the remaining jobs
+and marks the run `incomplete`; the store stays authoritative and `run.json` is
+still written when the store can settle. Only a run-level setup failure or a
+store that cannot write the final snapshot rejects the call. `onTrial` callback
+exceptions are isolated from records, scores and the run status.
 
 ### Credentials and trusted plugins
 
@@ -629,7 +700,10 @@ preserved; ordinary snapshot files are read-only. The suite digest covers cases,
 fixture/check contents, provider/model, the effective judge configuration and —
 only when judge roles are configured — the judge default role and role id set,
 but deliberately not role file contents (that is the role digest), so two role
-revisions can share one suite.
+revisions can share one suite. The digest also covers `run` (`repetitions`,
+`concurrency`, `timeoutMs`), so changing the number of parallel trials changes
+the frozen execution condition and makes historical comparisons incompatible;
+re-run the baseline at the same concurrency.
 
 ## Reading results
 
@@ -643,6 +717,14 @@ Execution status and grade stay separate:
 | `infra_error` | `unscored` | Startup, graph ledger, loop, observation or shutdown could not establish a valid trial |
 | `invalid` | `unscored` | Target role or provider route could not be activated as specified |
 | `cancelled` | `unscored` | Cancelled |
+
+Trial-local infrastructure failures that prevent a trial from being scored, and
+cancellation, leave the run `incomplete` with a full planned denominator; they
+are never `task_failure` or a zero score.
+A grader that cannot confirm its own teardown keeps the `completed` episode but
+is `unscored` with `grade.terminationConfirmed: false`; a thrown grader exception
+cannot confirm its teardown either, aborts the run and records the same shape. An
+`onTrial` callback exception is isolated from records and scores.
 
 For completed trials, `turns` lists each driven turn, `output` is the final
 driven turn, and `stopReason` is `turns_complete` or `stop_when`. Failed episodes
@@ -706,6 +788,11 @@ RUN_ID/
 ```
 
 SQLite is the authoritative run/trial store; `run.json` is the final snapshot.
+If a per-trial SQLite write fails, the trial is retained in memory and in the
+final `run.json`, the run is `incomplete`, and the SQLite view may report that
+trial as missing; `bench report` still reads the committed SQLite rows. A run
+rejected by a shared setup failure may still leave a final `run.json` when the
+store could settle.
 `plan.json` stores role ids/digests, local plugin entries as
 `local:<sourceDigest>`, the effective judge config with `$env` references
 unresolved plus judge role ids/references/sources/digests when configured,
@@ -759,9 +846,14 @@ run.
 ## Scope
 
 Exit code `0` means every planned trial passed; `1` means the complete run
-contains task failures; `2` means incomplete results (including unscored
-infrastructure, invalid or cancelled trials); `130` means cancellation. Invalid
-arguments or configuration fail before a run exists.
+contains real task failures; `2` means incomplete results, including unscored
+infrastructure, invalid or cancelled trials, concurrency cancellation and
+trial-local infrastructure failures that prevent scoring; `130` means
+cancellation. A cleanup failure after an already scored `task_failure` or
+`task_timeout` does not make the run `incomplete`: the trial keeps its real
+status and `fail` grade, the run stays `completed`, and it exits `1` when real
+task failures are present. Invalid arguments or configuration fail before a run
+exists.
 
 `validate` checks the suite, roles, judge, judge roles, presets, grader file and
 coverage without importing provider plugins or calling a model; its JSON reports

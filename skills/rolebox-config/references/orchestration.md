@@ -726,6 +726,46 @@ Because the headless benchmark host has no default model picker, **each teammate
 role must declare `model` equal to the suite's `provider/model` or `model`**.
 The primary role may omit it because the benchmark supplies activation options.
 
+### Concurrency and failure isolation
+
+`run.concurrency` (default `1`, range 1–8) is the number of trials
+(`case × repetition`) processed at once. It is not a role-level or provider
+limit: one `bench run` measures one `target.role`, teammates are dispatched
+inside a trial, and each trial's graph, team and subagent activity keeps its own
+concurrency. There is no global cap, provider rate limit, judge limit or retry;
+raise concurrency only when the provider quota and the cost budget can absorb
+it. Provider throttling and upstream request timeouts belong to provider capacity
+and caller tolerance, not to a benchmark concurrency limit.
+
+Each executing trial runs in its own process with a private temporary workspace,
+copied role and preset snapshots and state roots; concurrent trials share only
+the read-only run snapshot directories, the run store and the in-memory record.
+A temporary-directory or trial workspace/role/preset materialization failure is
+recorded as that trial's `infra_error`/`unscored` and does not stop the run. An
+artifact-capture or temporary-directory cleanup failure in an already completed
+episode keeps that trial `completed` with an `unscored` grade (fixed
+`grade.error`) and does not stop the run either, so the completed episode is
+never discarded. A cleanup failure after an already scored `task_failure` or
+`task_timeout` keeps the real task status and `fail` grade, appends only the
+cleanup diagnostic and leaves the run `completed`; such a failure is never
+rewritten to `infra_error` or `unscored` and does not stop a watcher. A worker
+whose termination cannot be confirmed aborts the run,
+and a thrown grader exception cannot confirm its own teardown, so it aborts the
+same way: the triggering trial is `infra_error` for a worker, or keeps its
+completed episode and records `unscored` with
+`grade.terminationConfirmed: false` for a grader, and retains its
+temporary directory; started siblings observe the abort and become `cancelled`,
+unstarted jobs are recorded as `cancelled` without running, every planned trial
+is recorded and the run settles as `incomplete`; `SIGINT` behaves the same way.
+A run-level setup failure after the record exists records the planned trials as
+cancelled and rejects unless the run was already externally cancelled, and a
+store that cannot write the final snapshot also rejects.
+
+`run.concurrency` is part of the suite digest (with repetitions and timeout), so
+a different concurrency makes historical comparisons incompatible; re-run the
+baseline at the same concurrency after changing it. Under concurrency the
+per-trial progress lines from `bench run` appear in completion order.
+
 ### Judge roles
 
 The LLM judge can run a real rolebox role. Set `judge.role` to a suite-relative

@@ -39,6 +39,27 @@ function githubSlug(heading: string): string {
     .replace(/\s+/g, "-");
 }
 
+/** Normalize whitespace and split a document into blank-line separated blocks. */
+function paragraphsOf(text: string): string[] {
+  return text
+    .split(/\n\s*\n/)
+    .map((paragraph) => paragraph.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+}
+
+/**
+ * The single clause that starts at `marker`. Prose does not put a space after
+ * every separator (Chinese uses `。`/`；` without one), so the boundary is the
+ * next sentence or list separator instead of a whitespace split.
+ */
+function clauseContaining(text: string, marker: string): string {
+  const start = text.indexOf(marker);
+  if (start < 0) return "";
+  const tail = text.slice(start);
+  const end = tail.search(/[。．；;]|\.\s/);
+  return end < 0 ? tail : tail.slice(0, end);
+}
+
 async function anchors(path: string): Promise<Set<string>> {
   const text = await readFile(path, "utf8");
   return new Set([...text.matchAll(/^#{1,6}\s+(.+)$/gm)].map((match) => githubSlug(match[1]!)));
@@ -131,6 +152,202 @@ describe("benchmark judge-role documentation", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("documents trial-level concurrency, failure isolation and the digest consequence", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    expect(benchmarks).toContain("### Concurrency and cancellation");
+    for (const phrase of [
+      "run.concurrency",
+      "(default `1`, range 1–8)",
+      "case × repetition",
+      "trial-local infrastructure failure",
+      "terminationConfirmed: false",
+      "re-run the baseline at the same concurrency",
+      "`onTrial` callback",
+    ]) {
+      expect(benchmarks, phrase).toContain(phrase);
+    }
+
+    // A thrown grader exception must be described on the abort path, not in the
+    // trial-local convergence narrative. Split by paragraph so the assertion
+    // tracks which paragraph owns the exception instead of a line offset.
+    const paragraphs = benchmarks.split(/\n\s*\n/).map(paragraph => paragraph.replace(/\s+/g, " "));
+    const graderAbort = paragraphs.filter(paragraph => paragraph.includes("thrown grader exception"));
+    expect(graderAbort.length).toBeGreaterThan(0);
+    expect(graderAbort.some(paragraph =>
+      paragraph.includes("aborts")
+      && paragraph.includes("terminationConfirmed: false")
+      && paragraph.includes("Grading failed; cleanup could not be verified.")
+      && paragraph.includes("temporary directory"))).toBe(true);
+    // The trial-local failure enumeration must not claim grader exceptions again.
+    const localFailures = paragraphs.filter(paragraph =>
+      paragraph.includes("temporary-directory cleanup") && paragraph.includes("never aborts the run"));
+    expect(localFailures).toHaveLength(1);
+    expect(localFailures[0]).not.toContain("grader exception");
+
+    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    expect(cli).toContain("no `--concurrency` flag");
+    expect(cli).toContain("trial-local infrastructure failures");
+    expect(cli).toContain("runs with a different concurrency are incompatible");
+    // The CLI narrative keeps the grader exception on the abort path as well.
+    expect(cli).toContain("a thrown grader exception cannot confirm its own teardown and aborts the same way");
+
+    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    expect(orchestration).toContain("### Concurrency and failure isolation");
+    for (const phrase of [
+      "not a role-level or provider",
+      "trial's `infra_error`/`unscored`",
+      "historical comparisons incompatible",
+      "same concurrency",
+    ]) {
+      expect(orchestration, phrase).toContain(phrase);
+    }
+    expect(orchestration).toContain("a thrown grader exception cannot confirm");
+
+    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    expect(infrastructure).toContain("并发按 trial");
+    expect(infrastructure).toContain("计入 suite digest");
+
+    // The changelog entry must point at both concurrency sections. CHANGELOG.md
+    // is not part of `documents` (its fenced blocks are release notes, not
+    // configuration examples), so resolve the entry's own links here.
+    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const changelogEntry = paragraphsOf(changelog).find(paragraph =>
+      paragraph.includes("docs/benchmarks.md#concurrency-and-cancellation"));
+    expect(changelogEntry).toBeDefined();
+    const entryLinks = [...changelogEntry!.matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!);
+    for (const target of [
+      "docs/benchmarks.md#concurrency-and-cancellation",
+      "skills/rolebox-config/references/orchestration.md#benchmarking-durable-orchestration",
+    ]) {
+      expect(entryLinks, `CHANGELOG entry link -> ${target}`).toContain(target);
+    }
+    for (const link of entryLinks) {
+      const [path, anchor] = link.split("#") as [string, string | undefined];
+      const destination = resolve(repository, path);
+      expect(existsSync(destination), `CHANGELOG -> ${link}`).toBe(true);
+      if (anchor) {
+        expect((await anchors(destination)).has(anchor), `CHANGELOG -> ${link} anchor`).toBe(true);
+      }
+    }
+  });
+
+  it("separates trial-local creation failures from post-episode capture and cleanup failures", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const localFailureParagraphs = paragraphsOf(benchmarks)
+      .filter(paragraph => paragraph.includes("trial-local infrastructure failure")
+        && paragraph.includes("temporary-directory creation"));
+    expect(localFailureParagraphs).toHaveLength(1);
+    const localFailures = localFailureParagraphs[0]!;
+    // Both shapes must stay visible in the trial-local narrative: creation or
+    // materialization cannot reach a worker, while capture and cleanup happen
+    // after a completed episode and must preserve it.
+    for (const phrase of [
+      "temporary-directory creation",
+      "trial workspace/role/preset materialization",
+      "artifact capture",
+      "temporary-directory cleanup",
+      "`infra_error`/`unscored`",
+      "`completed` + `unscored`",
+      "never aborts the run",
+    ]) {
+      expect(localFailures, phrase).toContain(phrase);
+    }
+    // The second shape is only valid for an episode that already completed.
+    expect(clauseContaining(localFailures, "`completed` + `unscored`"))
+      .toContain("when the episode itself completed");
+
+    // The documents that previously conflated both shapes must bind each failure
+    // class to its own record shape, in its own clause.
+    const documentsWithSplitNarrative = [
+      {
+        document: "CHANGELOG.md",
+        creation: "Temporary-directory creation or trial workspace/role/preset materialization failure",
+        postEpisode: "Artifact capture or temporary-directory cleanup failure in an already completed episode",
+      },
+      {
+        document: "skills/rolebox-config/references/orchestration.md",
+        creation: "temporary-directory or trial workspace/role/preset materialization failure",
+        postEpisode: "artifact-capture or temporary-directory cleanup failure in an already completed episode",
+      },
+      {
+        document: "docs/benchmark-infrastructure-design.md",
+        creation: "mkdtemp 或 trial 物化失败",
+        postEpisode: "已完成 episode 的产物采集或临时目录清理失败",
+      },
+    ];
+    for (const { document, creation, postEpisode } of documentsWithSplitNarrative) {
+      const text = await readFile(resolve(repository, document), "utf8");
+      const paragraphs = paragraphsOf(text);
+      const creationParagraphs = paragraphs.filter(paragraph => paragraph.includes(creation));
+      expect(creationParagraphs, `${document}: ${creation}`).toHaveLength(1);
+      const creationClause = clauseContaining(creationParagraphs[0]!, creation);
+      expect(creationClause, `${document}: creation -> infra_error`).toContain("`infra_error`/`unscored`");
+      // Creation/materialization never produces a completed episode.
+      expect(creationClause, `${document}: creation is not a completed episode`).not.toContain("`completed`");
+
+      const postEpisodeParagraphs = paragraphs.filter(paragraph => paragraph.includes(postEpisode));
+      expect(postEpisodeParagraphs, `${document}: ${postEpisode}`).toHaveLength(1);
+      const postEpisodeClause = clauseContaining(postEpisodeParagraphs[0]!, postEpisode);
+      expect(postEpisodeClause, `${document}: post-episode -> completed`).toContain("`completed`");
+      expect(postEpisodeClause, `${document}: post-episode -> unscored`).toContain("`unscored`");
+      // The completed-episode clause may not also claim an infrastructure error.
+      expect(postEpisodeClause, `${document}: post-episode must not be infra_error`).not.toContain("infra_error");
+    }
+  });
+
+  it("scopes scoring-preventing trial failures apart from an already scored cleanup failure", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    const scopeParagraphs = paragraphsOf(benchmarks).filter(paragraph =>
+      paragraph.includes("trial-local infrastructure failures that prevent scoring"));
+    expect(scopeParagraphs).toHaveLength(1);
+    const scope = scopeParagraphs[0]!;
+    expect(scope).toContain("Exit code `0` means every planned trial passed");
+    // Only failures that prevent scoring may send the run to exit 2.
+    expect(scope).toContain("trial-local infrastructure failures that prevent scoring");
+    const scoredCleanup = clauseContaining(scope, "already scored `task_failure` or `task_timeout`");
+    expect(scoredCleanup).toContain("`fail` grade");
+    expect(scoredCleanup).toContain("stays `completed`");
+    expect(scoredCleanup).toContain("exits `1`");
+    // The blanket "trial-local failures are incomplete" wording is gone.
+    expect(benchmarks).not.toContain("as well as trial-local");
+
+    const cli = await readFile(resolve(repository, "docs/cli.md"), "utf8");
+    const cliParagraphs = paragraphsOf(cli);
+    const runParagraphs = cliParagraphs.filter(paragraph =>
+      paragraph.includes("Local trial failures that prevent scoring"));
+    const exitParagraphs = cliParagraphs.filter(paragraph =>
+      paragraph.includes("For runs that reach result reporting"));
+    const watchParagraphs = cliParagraphs.filter(paragraph =>
+      paragraph.includes("Watch polls content every 500 ms"));
+    expect(runParagraphs).toHaveLength(1);
+    expect(exitParagraphs).toHaveLength(1);
+    expect(watchParagraphs).toHaveLength(1);
+    // run, exit and watch each bind the incomplete path to scoring prevention.
+    for (const [label, paragraph] of [
+      ["run", runParagraphs[0]!],
+      ["exit", exitParagraphs[0]!],
+      ["watch", watchParagraphs[0]!],
+    ] as const) {
+      expect(paragraph, `${label} -> that prevent scoring`).toContain("that prevent scoring");
+    }
+    const cliCleanup = clauseContaining(exitParagraphs[0]!, "already scored `task_failure` or `task_timeout`");
+    expect(cliCleanup).toContain("is not an incomplete result");
+    expect(cliCleanup).toContain("`completed`");
+    expect(cliCleanup).toContain("exits `1`");
+    const watchCleanup = clauseContaining(watchParagraphs[0]!, "already scored `task_failure` or `task_timeout`");
+    expect(watchCleanup).toContain("does not stop the watcher");
+    expect(cli).not.toContain("trial-local infrastructure failures and concurrency cancellation");
+
+    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    const cleanupParagraphs = paragraphsOf(orchestration).filter(paragraph =>
+      paragraph.includes("cleanup failure after an already scored `task_failure` or `task_timeout`"));
+    expect(cleanupParagraphs).toHaveLength(1);
+    const cleanup = cleanupParagraphs[0]!;
+    expect(cleanup).toContain("`fail` grade");
+    expect(cleanup).toContain("leaves the run `completed`");
+    expect(cleanup).toContain("never rewritten to `infra_error` or `unscored`");
   });
 
   it("resolves every local documentation link and heading anchor", async () => {
