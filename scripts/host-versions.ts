@@ -75,6 +75,7 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
   { name: "@deepseek-ai/dsh-bash-local", channel: "next" },
   { name: "@deepseek-ai/dsh-bash-sandbox", channel: "next" },
   { name: "@deepseek-ai/dsh-shell-env", channel: "next" },
+  { name: "@deepseek-ai/dsh-tool-ask-user", channel: "next" },
   { name: "@deepseek-ai/dsh-tool-bash", channel: "next" },
   { name: "@deepseek-ai/dsh-client-locale", channel: "next" },
   { name: "@deepseek-ai/dsh-client-ui-conversation", channel: "next" },
@@ -100,6 +101,7 @@ export const HOST_PACKAGES: readonly HostPackage[] = [
   { name: "@deepseek-ai/dsh-tool-executor-native", channel: "next" },
   { name: "@deepseek-ai/dsh-tool-skill", channel: "next" },
   { name: "@deepseek-ai/dsh-tools", channel: "next" },
+  { name: "@deepseek-ai/dsh-user-questions", channel: "next" },
   { name: "@deepseek-ai/dsh-working-directory", channel: "next" },
   // pi host — published to `latest`.
   { name: "@earendil-works/pi-coding-agent", channel: "latest" },
