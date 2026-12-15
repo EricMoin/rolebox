@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { access, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -347,7 +347,7 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
-      if (config.mode === "graph") {
+      if (config.mode === "graph" || config.mode === "graph-empty-wake" || config.mode === "graph-aborted-wake") {
         const history = JSON.stringify(options.messages);
         const text = (options.messages ?? []).flatMap(message => typeof message.content === "string" ? [message.content] :
           (message.content ?? []).filter(block => block.type === "text").map(block => block.text)).join("\n");
@@ -381,6 +381,120 @@ export async function apply(ctx, config) {
           yield { type: "finish", reason: { kind: "stop" } };
           return;
         }
+        if (config.mode === "graph-empty-wake") {
+          // The wake turn completes without assistant text (tool-only/empty).
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (config.mode === "graph-aborted-wake") {
+          // The wake turn ends unsuccessfully after emitting an assistant reply
+          // candidate; the reply must not become the default final reply.
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "ABORTED_WAKE_TEXT" } };
+          yield { type: "finish", reason: { kind: "error", failure: { code: "FIXTURE_WAKE_ABORT", message: "Scripted wake abort" } } };
+          return;
+        }
+      }
+      if (config.mode === "graph-multi") {
+        const history = JSON.stringify(options.messages);
+        const text = messageText(options.messages);
+        const isPrimary = options.sessionId?.startsWith("benchmark-") ?? false;
+        const graphId = text.match(/graph_id:\s+([^\s]+)/)?.[1];
+        const nodeId = text.match(/node_id:\s+([^\s]+)/)?.[1];
+        const credential = text.match(/credential:\s+([^\s]+)/)?.[1];
+        if (!isPrimary && graphId && nodeId) {
+          if (!history.includes('"name":"graph_submit_outcome"')) {
+            const marker = join(process.cwd(), "driven-done.txt");
+            const deadline = Date.now() + 8_000;
+            while (!existsSync(marker) && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            // Give the second driven turn time to finish before the graph
+            // completes, so the wake turn strictly follows the episode.
+            await new Promise(resolve => setTimeout(resolve, 150));
+            yield { type: "block-start", index: 0, blockType: "tool-call" };
+            yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_submit_outcome",
+              arguments: JSON.stringify({ graph_id: graphId, node_id: nodeId, outcome_id: "done", credential,
+                data: { marker: nodeId === "produce" ? "accepted-input" : "consumed-input" } }) } };
+            yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+            yield { type: "finish", reason: { kind: "tool-calls" } };
+            return;
+          }
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "WORKER_DONE" } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (!isPrimary) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "WORKER_IDLE" } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (!history.includes('"name":"graph_declare"')) {
+          yield { type: "block-start", index: 0, blockType: "tool-call" };
+          yield { type: "block-end", index: 0, block: { type: "tool-call", id: randomUUID(), name: "graph_declare",
+            arguments: JSON.stringify({ declaration: { version: 3, name: "benchmark.multi", nodes: [
+              { id: "produce", agent: "fixture--worker", prompt: "Produce a fixture result.", outcomes: [{ id: "done" }] },
+              { id: "consume", agent: "fixture--worker", prompt: "Consume the producer result.", inputs: [{ from: "produce", outcome: "done" }], outcomes: [{ id: "done" }] },
+            ], edges: [{ from: "produce", to: "consume", outcome: "done" }] } }) } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "tool-calls" } };
+          return;
+        }
+        if (text.includes("[GRAPH COMPLETE]")) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "GRAPH_WAKE_FINAL" } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        const drivenTurn = Math.max(1, (options.messages ?? []).filter(message => message.role === "user").length - 1);
+        if (drivenTurn >= 2) {
+          await writeFile(join(process.cwd(), "driven-done.txt"), "done");
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: "SECOND_DRIVEN" } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "WAITING_FIRST" } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "stray-notice") {
+        const notice = config.notice;
+        const text = messageText(options.messages);
+        if (notice && text.includes(notice.text)) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "block-end", index: 0, block: { type: "text", text: notice.reply } };
+          yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        if (notice && !config.noticeScheduled) {
+          config.noticeScheduled = true;
+          const sessionId = options.sessionId;
+          setTimeout(() => {
+            const agent = ctx.agents.get?.(sessionId);
+            if (!agent?.followup) return;
+            agent.followup({
+              role: "user",
+              source: notice.source,
+              id: randomUUID(),
+              content: [{ type: "text", text: notice.text }],
+            });
+          }, config.noticeDelayMs ?? 100);
+        }
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text: "fixture complete" } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
       }
       if (config.mode === "multi-turn") {
         // DSH forwards one harness context reminder as a second user message;
@@ -607,6 +721,9 @@ export async function apply(ctx, config) {
       if (config.mode === "failure") {
         yield { type: "finish", reason: { kind: "error", failure: { code: "FIXTURE_FAILURE", message: "Scripted request failure" } } };
         return;
+      }
+      if (config.mode === "slow") {
+        await new Promise(resolve => setTimeout(resolve, config.delayMs ?? 1_500));
       }
       yield { type: "block-start", index: 0, blockType: "text" };
       yield { type: "block-end", index: 0, block: { type: "text", text: config.response ?? "fixture complete" } };

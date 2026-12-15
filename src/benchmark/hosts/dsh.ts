@@ -13,14 +13,25 @@ import {
   type BenchmarkInteractionResponder,
 } from "../interaction.ts";
 import type {
+  BenchmarkAsyncWakeSource,
+  BenchmarkFinalReply,
   BenchmarkInteractionEvidence,
   BenchmarkInteractionRequest,
   BenchmarkPresetRef,
+  BenchmarkProgressPhase,
+  BenchmarkProgressSnapshot,
   BenchmarkStopReason,
   BenchmarkTurnOutput,
+  BenchmarkUsage,
   BenchmarkWorkerRequest,
   BenchmarkWorkerResult,
 } from "../types.ts";
+import {
+  PROGRESS_INVENTORY_MS,
+  type ProgressSnapshotDraft,
+  type ProgressWriter,
+} from "../progress.ts";
+import { usageFromCounters } from "../usage.ts";
 import {
   BenchmarkHostError,
   bounded,
@@ -102,6 +113,20 @@ interface DshRunState {
   claimedSupported: boolean;
   fallbackLogged: boolean;
   observedSessions: Set<string>;
+  /** True once the driven episode (all driven turns) has concluded. */
+  episodeFinished: boolean;
+  /** Latest primary turn number seen by the event observer. */
+  currentTurn?: number;
+  /** Per-turn accepted async wake source kinds from user message events. */
+  turnSourceKinds: Map<number, Set<string>>;
+  /** First accepted async wake source per turn from inbox claim events. */
+  wakeSources: Map<number, BenchmarkAsyncWakeSource>;
+  /** First async wake reply observed after the driven episode. */
+  finalReplyCandidate?: BenchmarkFinalReply;
+  /** A native subagent/agent-message/team-message wake source was seen. */
+  nativeWakeSeen: boolean;
+  /** True while a driven turn is in progress (its text may be captured partially). */
+  drivenTurnActive: boolean;
   currentWaiter?: (reason: string) => void;
   tools: { total: number; errors: number; byName: Map<string, number> };
   skills: Set<string>;
@@ -111,9 +136,15 @@ interface DshRunState {
   responder?: BenchmarkInteractionResponder;
   /** The responder snapshot this trial already serialized or classified with. */
   interactionEvidence?: BenchmarkInteractionEvidence;
+  /** Worker-measured progress phase. */
+  phase: BenchmarkProgressPhase;
+  /** Epoch ms of the last observable host activity. */
+  lastActivityAt: number;
+  /** Bounded inventory cache refreshed at most once per second. */
+  activityCache?: { sampledAt: number; activity: NonNullable<BenchmarkProgressSnapshot["activity"]> };
 }
 
-function createDshRunState(request: BenchmarkWorkerRequest): DshRunState {
+function createDshRunState(request: BenchmarkWorkerRequest, started: number): DshRunState {
   return {
     ...(request.preset !== undefined ? { preset: request.preset } : {}),
     result: {
@@ -141,15 +172,69 @@ function createDshRunState(request: BenchmarkWorkerRequest): DshRunState {
     claimedSupported: false,
     fallbackLogged: false,
     observedSessions: new Set(),
+    episodeFinished: false,
+    turnSourceKinds: new Map(),
+    wakeSources: new Map(),
+    nativeWakeSeen: false,
+    drivenTurnActive: false,
     tools: { total: 0, errors: 0, byName: new Map() },
     skills: new Set(),
     references: new Set(),
+    phase: "boot",
+    lastActivityAt: started,
     ...(request.stopWhen ? { stopWhen: request.stopWhen } : {}),
   };
 }
 
+/** Refresh the observable host-activity timestamp. */
+function touch(run: DshRunState): void {
+  run.lastActivityAt = Date.now();
+}
+
+/** Build the metered usage for the counters observed so far. */
+function runUsage(run: DshRunState): BenchmarkUsage {
+  return usageFromCounters({
+    calls: run.calls,
+    accountedCalls: run.accountedCalls,
+    inputTokens: run.inputTokens,
+    outputTokens: run.outputTokens,
+    costUsd: null,
+  });
+}
+
 function listener<T extends () => void>(off: T | void): T | undefined {
   return typeof off === "function" ? off : undefined;
+}
+
+const ASYNC_WAKE_SOURCES = new Set<BenchmarkAsyncWakeSource>([
+  "rolebox", "subagent-settled", "agent-message", "team-message",
+]);
+const MAX_TRACKED_TURNS = 64;
+
+/**
+ * Classify a host inbox message source as an asynchronous orchestration wake.
+ * Only the bounded source kind is returned (never message text/summary/path);
+ * the known rolebox recovery prompt is rejected by its summary prefix.
+ */
+function asyncWakeSourceOf(source: unknown): BenchmarkAsyncWakeSource | undefined {
+  if (!source || typeof source !== "object") return undefined;
+  const record = source as Record<string, unknown>;
+  const kind = record.kind;
+  if (typeof kind !== "string" || !ASYNC_WAKE_SOURCES.has(kind as BenchmarkAsyncWakeSource)) return undefined;
+  if (kind === "rolebox") {
+    const summary = record.summary;
+    if (typeof summary === "string" && summary.startsWith("[RECOVERY]")) return undefined;
+  }
+  return kind as BenchmarkAsyncWakeSource;
+}
+
+/** Bound a per-turn tracking map by dropping the oldest turn entries. */
+function boundTurns<T>(map: Map<number, T>): void {
+  while (map.size > MAX_TRACKED_TURNS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) return;
+    map.delete(oldest);
+  }
 }
 
 async function activateRoleboxHost(
@@ -182,7 +267,9 @@ function handleSessionEvent(
   if (event.type === "turn/start") {
     run.turnStarts += 1;
     run.turnText = "";
+    touch(run);
     const turn = count(event.data.turn);
+    if (turn !== undefined) run.currentTurn = turn;
     if (turn !== undefined && run.pendingMessageId !== undefined && run.followupSent
       && !run.claimedSupported && !run.drivenTurns.has(turn)) {
       // Weaker guarantee, only when the runtime does not declare
@@ -197,12 +284,29 @@ function handleSessionEvent(
       }
     }
   }
+  if (event.type === "user/message") {
+    // Fallback attribution for runtimes without `agent/inbox/claimed`: only the
+    // bounded source kind is retained, never the message content.
+    const source = asyncWakeSourceOf(event.data.source);
+    if (source !== undefined && run.currentTurn !== undefined) {
+      let kinds = run.turnSourceKinds.get(run.currentTurn);
+      if (!kinds) {
+        kinds = new Set();
+        run.turnSourceKinds.set(run.currentTurn, kinds);
+        boundTurns(run.turnSourceKinds);
+      }
+      kinds.add(source);
+      if (source !== "rolebox") run.nativeWakeSeen = true;
+    }
+  }
   if (event.type === "assistant/message") {
     const message = event.data.message as { content?: unknown } | undefined;
     run.turnText = textContent(message?.content);
+    touch(run);
   }
   if (event.type === "turn/end") {
     run.turnEnds += 1;
+    touch(run);
     const reason = event.data.reason as { kind?: unknown } | undefined;
     const kind = typeof reason?.kind === "string" ? reason.kind : "unknown";
     const turn = count(event.data.turn);
@@ -210,6 +314,29 @@ function handleSessionEvent(
       const waiter = run.currentWaiter;
       run.currentWaiter = undefined;
       waiter(kind);
+    }
+    // Only turns completing after the driven episode ended can contribute the
+    // default final reply. A waiting/declared driven reply stays in the driven
+    // turns and is never promoted here.
+    if (turn !== undefined && run.episodeFinished && !run.drivenTurns.has(turn) && kind === "completed") {
+      const source = run.wakeSources.get(turn)
+        ?? [...(run.turnSourceKinds.get(turn) ?? [])].find((kind): kind is BenchmarkAsyncWakeSource =>
+          ASYNC_WAKE_SOURCES.has(kind as BenchmarkAsyncWakeSource));
+      if (source !== undefined && run.turnText.trim().length > 0) {
+        const truncated = run.turnText.length > MAX_TURN_OUTPUT;
+        const output = truncated ? run.turnText.slice(0, MAX_TURN_OUTPUT) : run.turnText;
+        run.finalReplyCandidate = {
+          output: output,
+          chars: output.length,
+          truncated,
+          source,
+          turn,
+        };
+      }
+    }
+    if (turn !== undefined) {
+      run.wakeSources.delete(turn);
+      run.turnSourceKinds.delete(turn);
     }
   }
 }
@@ -233,6 +360,7 @@ async function* interceptStream(
   run: DshRunState,
 ): AsyncGenerator<DshStreamChunk> {
   run.calls++;
+  touch(run);
   if (options.sessionId) run.observedSessions.add(options.sessionId);
   if (options.sessionId === run.sessionId && options.purpose === undefined) {
     const prompt = [options.system ?? "", ...(options.messages ?? [])
@@ -263,6 +391,7 @@ async function* interceptStream(
     }
   } finally {
     if (usage) recordStreamUsage(usage, run);
+    touch(run);
   }
 }
 
@@ -281,6 +410,7 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
   const stream = ctx.on("llm/stream", (options, next) => interceptStream(options, next, request, run));
   if (stream) run.listeners.push(stream);
   const toolResult = ctx.on("tools/result", (exec, result) => {
+    touch(run);
     run.tools.total += 1;
     if (result.isError) run.tools.errors += 1;
     const name = exec.name || "unknown";
@@ -292,11 +422,25 @@ function attachObservers(ctx: DshHostContext, request: BenchmarkWorkerRequest, r
   if (toolResult) run.listeners.push(toolResult);
   const claimed = ctx.on("agent/inbox/claimed", (payload) => {
     if (payload.agent?.id !== run.sessionId) return;
+    touch(run);
     // A claim that does arrive proves availability even if the runtime
     // declaration could not be read; later turns then rely on it exclusively.
     run.claimedSupported = true;
-    if (payload.message?.id !== run.pendingMessageId) return;
-    if (typeof payload.turn === "number") run.drivenTurns.add(payload.turn);
+    const turn = typeof payload.turn === "number" && Number.isSafeInteger(payload.turn) ? payload.turn : undefined;
+    if (payload.message?.id === run.pendingMessageId) {
+      if (turn !== undefined) run.drivenTurns.add(turn);
+      return;
+    }
+    if (turn === undefined) return;
+    // A non-driven claim from an asynchronous producer starts a wake turn; only
+    // the bounded source kind is retained (first accepted source wins).
+    const source = asyncWakeSourceOf(payload.message?.source);
+    if (source === undefined) return;
+    if (!run.wakeSources.has(turn)) {
+      run.wakeSources.set(turn, source);
+      boundTurns(run.wakeSources);
+    }
+    if (source !== "rolebox") run.nativeWakeSeen = true;
   });
   if (claimed) run.listeners.push(claimed);
 }
@@ -314,11 +458,13 @@ function registerAnswerer(ctx: DshHostContext, run: DshRunState): void {
   const responder = run.responder!;
   const off = ctx.on("user-questions/request", (request, next) => {
     if (request.agent?.id !== run.sessionId) return next();
-    return responder.respond({
+    touch(run);
+    const pending = responder.respond({
       kind: "user_questions",
       questions: request.questions,
       ...(request.signal !== undefined ? { signal: request.signal } : {}),
     });
+    return Promise.resolve(pending).finally(() => touch(run));
   });
   if (off) run.listeners.push(off);
 }
@@ -388,6 +534,18 @@ function appendTurnOutput(run: DshRunState, index: number, text: string): void {
   run.turnOutputs.push({ index, output, chars: output.length, truncated });
 }
 
+/**
+ * Preserve an in-progress driven turn's bounded text before a non-completed
+ * final status discards it. Clears `turnText` so the partial turn is never
+ * appended twice; never manufactures a turn when no text was produced.
+ */
+function appendInProgressTurn(run: DshRunState): void {
+  if (!run.turnText || !run.drivenTurnActive) return;
+  const text = run.turnText;
+  run.turnText = "";
+  appendTurnOutput(run, run.turnOutputs.length, text);
+}
+
 async function waitForDrivenTurn(
   agent: DshAgentLike,
   messageId: string,
@@ -423,55 +581,68 @@ async function driveEpisode(
   run: DshRunState,
   started: number,
 ): Promise<void> {
-  const prompts = request.turns;
-  if (prompts.length === 0) {
-    run.stopReason = "not_started";
-    return;
-  }
-  for (const [index, prompt] of prompts.entries()) {
-    if (run.timedOut) break;
-    const remaining = request.timeoutMs - (Date.now() - started);
-    if (remaining <= 0) {
-      run.timedOut = true;
-      break;
-    }
-    const messageId = randomUUID();
-    run.pendingMessageId = messageId;
-    let outcome: { kind: "turn_end"; reason: string } | { kind: "timeout" };
-    try {
-      outcome = await waitForDrivenTurn(agent, messageId, prompt, run, remaining);
-    } catch {
-      run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+  try {
+    const prompts = request.turns;
+    if (prompts.length === 0) {
+      run.stopReason = "not_started";
       return;
-    } finally {
-      run.pendingMessageId = undefined;
     }
-    if (outcome.kind === "timeout" || run.timedOut) {
+    for (const [index, prompt] of prompts.entries()) {
+      if (run.timedOut) break;
+      const remaining = request.timeoutMs - (Date.now() - started);
+      if (remaining <= 0) {
+        run.timedOut = true;
+        break;
+      }
+      const messageId = randomUUID();
+      run.pendingMessageId = messageId;
+      run.drivenTurnActive = true;
+      let outcome: { kind: "turn_end"; reason: string } | { kind: "timeout" };
+      try {
+        outcome = await waitForDrivenTurn(agent, messageId, prompt, run, remaining);
+      } catch {
+        appendInProgressTurn(run);
+        run.drivenTurnActive = false;
+        run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+        return;
+      } finally {
+        run.pendingMessageId = undefined;
+      }
+      if (outcome.kind === "timeout" || run.timedOut) {
+        appendInProgressTurn(run);
+        run.drivenTurnActive = false;
+        run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
+        break;
+      }
+      if (outcome.reason !== "completed") {
+        appendInProgressTurn(run);
+        run.drivenTurnActive = false;
+        run.terminal = outcome.reason;
+        run.stopReason = "turn_failed";
+        break;
+      }
+      run.terminal = "completed";
+      appendTurnOutput(run, index, run.turnText);
+      run.turnText = "";
+      run.drivenTurnActive = false;
+      const final = run.turnOutputs.at(-1);
+      if (final && stopWhenMatches(run, final.output)) {
+        run.stopReason = "stop_when";
+        break;
+      }
+      if (index === prompts.length - 1) run.stopReason = "turns_complete";
+      if (run.turnOutputBytes >= MAX_TOTAL_TURNS) {
+        run.stopReason = run.stopReason === "turns_complete" ? "turns_complete" : "turn_failed";
+        break;
+      }
+    }
+    if (run.timedOut) {
       run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
-      break;
+    } else if (run.stopReason === "not_started" && run.turnOutputs.length > 0) {
+      run.stopReason = "turns_complete";
     }
-    if (outcome.reason !== "completed") {
-      run.terminal = outcome.reason;
-      run.stopReason = "turn_failed";
-      break;
-    }
-    run.terminal = "completed";
-    appendTurnOutput(run, index, run.turnText);
-    const final = run.turnOutputs.at(-1);
-    if (final && stopWhenMatches(run, final.output)) {
-      run.stopReason = "stop_when";
-      break;
-    }
-    if (index === prompts.length - 1) run.stopReason = "turns_complete";
-    if (run.turnOutputBytes >= MAX_TOTAL_TURNS) {
-      run.stopReason = run.stopReason === "turns_complete" ? "turns_complete" : "turn_failed";
-      break;
-    }
-  }
-  if (run.timedOut) {
-    run.stopReason = run.turnOutputs.length ? "turn_failed" : "not_started";
-  } else if (run.stopReason === "not_started" && run.turnOutputs.length > 0) {
-    run.stopReason = "turns_complete";
+  } finally {
+    run.episodeFinished = true;
   }
 }
 
@@ -479,6 +650,8 @@ interface SettlementObservation {
   graphFailure: boolean;
   loopFailure?: string;
   teamFailure?: string;
+  /** Observed asynchronous orchestration state existed for this trial. */
+  asyncWork: boolean;
 }
 
 async function observeSettlement(
@@ -490,16 +663,20 @@ async function observeSettlement(
   const accessors = rolebox as ObservationAccessors;
   let quietPolls = 0;
   let graphFailure = false;
+  let graphPresent = false;
+  let loopPresent = false;
   let loopFailure: string | undefined;
   while (!run.timedOut && quietPolls < SETTLEMENT_QUIET_POLLS) {
     const inventory = queryGraphs(graphStoreRoot(getDataDir(), request.workspace));
     if (inventory.blocked || inventory.refused.length > 0) {
       throw new BenchmarkHostError("infra_error", "The graph ledger could not establish the trial's terminal state.");
     }
+    if (inventory.graphs.length > 0) graphPresent = true;
     const graphsSettled = inventory.graphs.every(graph =>
       ["complete", "stopped"].includes(graph.phase) && (graph.current?.unsettledEffects.length ?? 0) === 0);
     graphFailure = inventory.graphs.some(graph => graph.phase === "stopped");
     const loopPhases = rolebox.getLoopPhases();
+    if (loopPhases.length > 0) loopPresent = true;
     const loopsSettled = loopPhases.every(isTerminalPhase);
     const unsuccessful = [...new Set(loopPhases.filter(phase => isTerminalPhase(phase) && phase !== "complete"))];
     loopFailure = unsuccessful.length ? `The native dsh loop ended in an unsuccessful terminal state (${unsuccessful.join(", ")}).` : undefined;
@@ -516,14 +693,30 @@ async function observeSettlement(
     catch { /* evidence degradation only */ }
   }
   let teamFailure: string | undefined;
+  let teamPresent = false;
   try {
     const snapshots = rolebox.getTeamSnapshots?.() ?? [];
+    if (snapshots.length > 0) teamPresent = true;
     const paused = snapshots.filter(team => team.status === "paused");
     if (paused.some(team => team.members.some(member => member.error))) {
       teamFailure = "A team member failed; the team paused";
     }
   } catch { /* evidence degradation only */ }
-  return { graphFailure, ...(loopFailure ? { loopFailure } : {}), ...(teamFailure ? { teamFailure } : {}) };
+  // Async orchestration evidence decides whether a rolebox wake notice can
+  // become the graded final reply; every accessor degrades to false.
+  let asyncWork = graphPresent || loopPresent || teamPresent || run.nativeWakeSeen
+    || run.observedSessions.size > 1;
+  if (!asyncWork) {
+    try {
+      asyncWork = ctx.agents.list().some(agent => agent.id !== run.sessionId);
+    } catch { /* evidence degradation only */ }
+  }
+  return {
+    graphFailure,
+    ...(loopFailure ? { loopFailure } : {}),
+    ...(teamFailure ? { teamFailure } : {}),
+    asyncWork,
+  };
 }
 
 function applyFinalStatus(
@@ -560,11 +753,19 @@ function applyFinalStatus(
       : ["blocked", "max-tokens"].includes(run.terminal ?? "") ? "task_failure" : "infra_error";
     result.diagnostic = `The primary dsh turn did not complete successfully (${run.terminal ?? "missing terminal event"}).`;
   }
+  if (result.status !== "completed") appendInProgressTurn(run);
   result.turns = run.turnOutputs;
   result.output = run.turnOutputs.at(-1)?.output ?? "";
   result.stopReason = result.status === "completed"
     ? (run.stopReason === "turn_failed" || run.stopReason === "not_started" ? "turns_complete" : run.stopReason)
     : run.turnOutputs.length > 0 ? "turn_failed" : "not_started";
+  const candidate = run.finalReplyCandidate;
+  if (result.status === "completed" && result.turns.length > 0 && candidate !== undefined
+    && (candidate.source !== "rolebox" || observation.asyncWork)) {
+    result.finalReply = candidate;
+  } else {
+    delete result.finalReply;
+  }
 }
 
 async function teardownDshRun(run: DshRunState): Promise<boolean> {
@@ -609,9 +810,109 @@ async function collectRunObservations(
   });
 }
 
-export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Promise<BenchmarkWorkerResult> {
+function clampInventory(value: number): number {
+  return Math.max(0, Math.min(1_000_000, Math.trunc(value)));
+}
+
+/**
+ * Bounded orchestration inventory counts only (no ids, no prompts, no paths).
+ * Failures degrade to the last cached inventory or omit the block entirely.
+ */
+function progressActivity(
+  ctx: DshHostContext,
+  request: BenchmarkWorkerRequest,
+  run: DshRunState,
+): BenchmarkProgressSnapshot["activity"] | undefined {
+  const sampledAt = Date.now();
+  const cached = run.activityCache;
+  if (cached !== undefined && sampledAt - cached.sampledAt < PROGRESS_INVENTORY_MS) return cached.activity;
+  try {
+    const inventory = queryGraphs(graphStoreRoot(getDataDir(), request.workspace));
+    if (inventory.blocked !== undefined || inventory.refused.length > 0) return cached?.activity;
+    let graphTotal = 0;
+    let graphActive = 0;
+    let nodeTotal = 0;
+    let nodeActive = 0;
+    for (const graph of inventory.graphs) {
+      graphTotal += 1;
+      if (!["complete", "stopped"].includes(graph.phase)) graphActive += 1;
+      for (const node of graph.nodes) {
+        nodeTotal += 1;
+        if (node.status !== "settled") nodeActive += 1;
+      }
+    }
+    const loopPhases = run.rolebox?.getLoopPhases?.() ?? [];
+    const teams = run.rolebox?.getTeamSnapshots?.() ?? [];
+    const agents = ctx.agents.list();
+    const activity: NonNullable<BenchmarkProgressSnapshot["activity"]> = {
+      graphs: { total: clampInventory(graphTotal), active: clampInventory(graphActive) },
+      nodes: { total: clampInventory(nodeTotal), active: clampInventory(nodeActive) },
+      loops: {
+        total: clampInventory(loopPhases.length),
+        active: clampInventory(loopPhases.filter((phase) => !isTerminalPhase(phase)).length),
+      },
+      teams: {
+        total: clampInventory(teams.length),
+        active: clampInventory(teams.filter((team) => team.status !== "deleted").length),
+      },
+      agents: {
+        total: clampInventory(agents.length),
+        active: clampInventory(agents.filter((agent) => agent.status !== "idle").length),
+      },
+    };
+    if (cached !== undefined && JSON.stringify(cached.activity) !== JSON.stringify(activity)) touch(run);
+    run.activityCache = { sampledAt, activity };
+    return activity;
+  } catch {
+    return cached?.activity;
+  }
+}
+
+function progressDraft(
+  ctx: DshHostContext | undefined,
+  request: BenchmarkWorkerRequest,
+  run: DshRunState,
+  started: number,
+): ProgressSnapshotDraft {
+  const activity = ctx === undefined ? undefined : progressActivity(ctx, request, run);
+  return {
+    phase: run.phase,
+    elapsedMs: Date.now() - started,
+    lastActivityAt: run.lastActivityAt,
+    turnStarted: run.turnStarts,
+    turnCompleted: run.turnEnds,
+    turnOutputs: run.turnOutputs.map((turn) => ({ index: turn.index, output: turn.output })),
+    ...(run.drivenTurnActive && run.turnText.length > 0
+      ? { currentTurn: { index: run.turnOutputs.length, output: run.turnText } }
+      : {}),
+    usage: runUsage(run),
+    ...(activity !== undefined ? { activity } : {}),
+  };
+}
+
+export interface DshBenchmarkOptions {
+  /** Bounded progress writer owned by the worker entry; absent keeps the trial unchanged. */
+  progress?: ProgressWriter;
+}
+
+export async function executeDshBenchmark(
+  request: BenchmarkWorkerRequest,
+  options: DshBenchmarkOptions = {},
+): Promise<BenchmarkWorkerResult> {
   const started = Date.now();
-  const run = createDshRunState(request);
+  const run = createDshRunState(request, started);
+  const progress = options.progress;
+  const setPhase = (phase: BenchmarkProgressPhase): void => {
+    if (run.phase === phase) return;
+    run.phase = phase;
+    touch(run);
+    progress?.requestWrite();
+  };
+  if (progress !== undefined) {
+    progress.setProvider(() => progressDraft(run.context, request, run, started));
+    progress.start();
+    progress.requestWrite();
+  }
   let booted = false;
   try {
     // The responder exists before any host boot, so an invalid interaction
@@ -639,6 +940,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     run.fibers = host.fibers;
     const ctx = host.context;
     run.context = ctx;
+    setPhase("activate");
     run.claimedSupported = host.runtime.capabilities.inboxClaimed;
     const packageInfo = JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as { version: string };
     run.result.runtime = { dshVersion: host.runtime.version, roleboxVersion: packageInfo.version };
@@ -670,10 +972,15 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
       run.result.presetActivation = presetActivationEvidence(request.preset, composition);
     }
     armDeadline(ctx, request, run, started);
+    setPhase("drive");
     await driveEpisode(handle.agent, request, run, started);
+    // Defensive: the driven episode has already concluded, so any later turn
+    // completing with async orchestration evidence may be the final reply.
+    run.episodeFinished = true;
     const remaining = Math.max(1, request.timeoutMs - (Date.now() - started));
     try { await bounded(handle.agent.whenIdle(), remaining); }
     catch { run.timedOut = true; }
+    setPhase("settle");
     const observation = await observeSettlement(ctx, request, run);
     // The responder is the single source of truth for ask classification; the
     // snapshot is taken once, classified once and serialized once.
@@ -684,6 +991,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
       run.result.observations = await collectRunObservations(ctx, request, run, run.interactionEvidence);
     } catch { /* observations are evidence, never an execution failure */ }
   } catch (error) {
+    appendInProgressTurn(run);
     run.result.status = run.timedOut ? "task_timeout"
       : error instanceof BenchmarkHostError ? error.status
         : error instanceof BenchmarkInteractionError ? interactionErrorStatus(error.code)
@@ -694,6 +1002,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     run.result.turns = run.turnOutputs;
     run.result.output = run.turnOutputs.at(-1)?.output ?? "";
     run.result.stopReason = run.turnOutputs.length > 0 ? "turn_failed" : "not_started";
+    delete run.result.finalReply;
     run.interactionEvidence = run.responder?.snapshot();
     if (run.interactionEvidence !== undefined) {
       run.result.interactions = run.interactionEvidence;
@@ -711,6 +1020,7 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
       } catch { /* evidence degradation only */ }
     }
   } finally {
+    setPhase("teardown");
     clearTimeout(run.deadlineTimer);
     // The responder goes first: no new simulator child may start while the
     // trial unwinds, and its confirmation is part of the trial's termination.
@@ -749,9 +1059,8 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
         : "The interaction responder did not confirm simulator termination.";
       run.result.stopReason = run.result.turns.length > 0 ? "turn_failed" : "not_started";
     }
-    if (run.calls > 0 && run.calls === run.accountedCalls) {
-      run.result.usage = { inputTokens: run.inputTokens, outputTokens: run.outputTokens, costUsd: null, source: "host" };
-    }
+    run.result.usage = runUsage(run);
+    if (run.result.status !== "completed" || run.result.turns.length === 0) delete run.result.finalReply;
     run.result.durationMs = Date.now() - started;
   }
   return run.result;

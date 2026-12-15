@@ -11,6 +11,7 @@ import { createBenchmarkInteractionResponder } from "../../src/benchmark/interac
 import {
   parseWorkerActivation,
   parseWorkerEnvelope,
+  parseWorkerFinalReply,
   parseWorkerInteractions,
   parseWorkerPresetActivation,
   parseWorkerResult,
@@ -489,6 +490,60 @@ describe("parseWorkerRuntime", () => {
   });
 });
 
+describe("parseWorkerFinalReply", () => {
+  function finalReply(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { output: "wake final", chars: 10, truncated: false, source: "rolebox", turn: 1, ...overrides };
+  }
+  const completedTurns = [turn(0, "driven")];
+
+  it("parses absent and every legal completed final reply shape", () => {
+    expect(parseWorkerFinalReply(undefined, "completed", completedTurns)).toEqual({ kind: "absent" });
+    for (const source of ["rolebox", "subagent-settled", "agent-message", "team-message"] as const) {
+      expect(parseWorkerFinalReply(finalReply({ source }), "completed", completedTurns)).toEqual({
+        kind: "present",
+        reply: { output: "wake final", chars: 10, truncated: false, source, turn: 1 },
+      });
+    }
+    expect(parseWorkerFinalReply(finalReply({ turn: 0, truncated: true }), "completed", completedTurns))
+      .toEqual({ kind: "present", reply: { output: "wake final", chars: 10, truncated: true, source: "rolebox", turn: 0 } });
+  });
+
+  it("rejects non-objects and incomplete or extra keys", () => {
+    for (const value of [null, [], "text", 1, true]) {
+      expect(parseWorkerFinalReply(value, "completed", completedTurns), JSON.stringify(value)).toBeUndefined();
+    }
+    for (const key of ["output", "chars", "truncated", "source", "turn"]) {
+      const missing = finalReply();
+      delete missing[key];
+      expect(parseWorkerFinalReply(missing, "completed", completedTurns), `missing ${key}`).toBeUndefined();
+    }
+    expect(parseWorkerFinalReply(finalReply({ extra: 1 }), "completed", completedTurns)).toBeUndefined();
+  });
+
+  it("rejects final replies on non-completed statuses or without driven turns", () => {
+    for (const status of ["task_failure", "task_timeout", "infra_error", "invalid", "cancelled"] as const) {
+      expect(parseWorkerFinalReply(finalReply(), status, completedTurns), status).toBeUndefined();
+    }
+    expect(parseWorkerFinalReply(finalReply(), "completed", [])).toBeUndefined();
+  });
+
+  it.each([
+    ["empty output", finalReply({ output: "", chars: 0 })],
+    ["oversized output", finalReply({ output: "x".repeat(MAX_TURN + 1), chars: MAX_TURN + 1 })],
+    ["chars mismatch", finalReply({ chars: 9 })],
+    ["chars non-integer", finalReply({ chars: 10.5 })],
+    ["chars string", finalReply({ chars: "10" })],
+    ["truncated non-boolean", finalReply({ truncated: "no" })],
+    ["unknown source", finalReply({ source: "user" })],
+    ["negative turn", finalReply({ turn: -1 })],
+    ["fractional turn", finalReply({ turn: 1.5 })],
+    ["unsafe turn", finalReply({ turn: Number.MAX_SAFE_INTEGER + 1 })],
+    ["non-string output", finalReply({ output: 1, chars: 1 })],
+  ] as const)("rejects %s", (_label, value) => {
+    expect(parseWorkerFinalReply(value, "completed", completedTurns)).toBeUndefined();
+  });
+});
+
 describe("parseWorkerResult assembly", () => {
   it("assembles the full result with the exact root and usage key order", () => {
     const input = validResult({ diagnostic: "" });
@@ -682,6 +737,43 @@ describe("parseWorkerResult assembly", () => {
     expect(parseWorkerResult(runtimeFail, REQUEST)).toBeUndefined();
 
     expect(parseWorkerResult(validResult({ observations: { version: 1 } }), REQUEST)).toBeUndefined();
+  });
+
+  it("carries an optional final reply without changing the driven output invariant", () => {
+    const value = validResult({
+      turns: [turn(0, "driven wait")],
+      output: "driven wait",
+      finalReply: { output: "wake final", chars: 10, truncated: false, source: "rolebox", turn: 1 },
+    });
+    const result = parsed(value);
+    expect(result.finalReply).toEqual({ output: "wake final", chars: 10, truncated: false, source: "rolebox", turn: 1 });
+    expect(result.output).toBe("driven wait");
+    expect(result.turns).toEqual([turn(0, "driven wait")]);
+    expect(Object.keys(result)).toEqual([
+      "protocolVersion", "status", "output", "turns", "stopReason", "durationMs",
+      "terminationConfirmed", "usage", "activation", "runtime", "finalReply",
+    ]);
+    // The last-driven invariant is unchanged: a result whose final reply differs
+    // from the last turn is valid, while output mismatch stays a protocol error.
+    expect(parseWorkerResult(validResult({
+      turns: [turn(0, "result")],
+      output: "other",
+      finalReply: { output: "wake", chars: 4, truncated: false, source: "rolebox", turn: 1 },
+    }), REQUEST)).toBeUndefined();
+    // A malformed final reply rejects the whole worker envelope.
+    expect(parseWorkerResult(validResult({
+      finalReply: { output: "wake", chars: 5, truncated: false, source: "rolebox", turn: 1 },
+    }), REQUEST)).toBeUndefined();
+    expect(parseWorkerResult(validResult({
+      status: "task_failure",
+      stopReason: "turn_failed",
+      finalReply: { output: "wake", chars: 4, truncated: false, source: "rolebox", turn: 1 },
+    }), REQUEST)).toBeUndefined();
+    expect(parseWorkerResult(validResult({
+      turns: [],
+      output: "",
+      finalReply: { output: "wake", chars: 4, truncated: false, source: "rolebox", turn: 1 },
+    }), REQUEST)).toBeUndefined();
   });
 
   it("allows runtime and activation to be independently omitted on a non-completed status", () => {
@@ -1088,5 +1180,74 @@ describe("parseWorkerInteractions", () => {
       } }),
     });
     expect(parseWorkerResult(mismatched, scriptRequest)).toBeUndefined();
+  });
+});
+
+describe("benchmark worker usage coverage and interruption metadata", () => {
+  it("round-trips additive coverage through the worker usage parser", () => {
+    for (const coverage of [
+      { started: 1, accounted: 1, status: "complete" },
+      { started: 2, accounted: 1, status: "partial" },
+      { started: 2, accounted: 0, status: "unknown" },
+      { started: 0, accounted: 0, status: "none" },
+    ] as const) {
+      const usage = coverage.status === "none" || coverage.status === "unknown"
+        ? { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" as const, coverage }
+        : { inputTokens: 10, outputTokens: 5, costUsd: null, source: "host" as const, coverage };
+      expect(parseWorkerUsage(usage)).toEqual(usage);
+      expect(parseWorkerResult(validResult({ usage }), REQUEST)?.usage).toEqual(usage);
+    }
+    // Legacy usage without coverage is still accepted unchanged.
+    expect(parseWorkerUsage(validUsage())).toEqual(validUsage());
+  });
+
+  it("rejects inconsistent, incomplete or extra coverage objects", () => {
+    const invalid: unknown[] = [
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 2, accounted: 1, status: "complete" } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 2, accounted: 3, status: "partial" } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 0, accounted: 0, status: "none" } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "unknown" } },
+      { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 1, accounted: 1, status: "complete" } },
+      { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 1, accounted: 1, status: "partial" } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete", extra: true } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: 1, accounted: 1 } },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: null },
+      { inputTokens: 1, outputTokens: 1, costUsd: null, source: "host", coverage: { started: -1, accounted: 0, status: "unknown" } },
+    ];
+    for (const usage of invalid) {
+      expect(parseWorkerUsage(usage), JSON.stringify(usage)).toBeUndefined();
+      expect(parseWorkerResult(validResult({ usage }), REQUEST), JSON.stringify(usage)).toBeUndefined();
+    }
+  });
+
+  it("accepts a cancelled-only interruption reason and ignores unsolicited progress from the worker", () => {
+    for (const reason of ["user_cancelled", "budget_exceeded", "budget_unknown", "run_aborted"]) {
+      const parsed = parseWorkerResult(validResult({
+        status: "cancelled", output: "", turns: [], stopReason: "not_started", interruptionReason: reason,
+      }), REQUEST);
+      expect(parsed, reason).toBeDefined();
+      expect(parsed!.interruptionReason, reason).toBe(reason);
+    }
+    // A reason on a non-cancelled result is ignored, not copied.
+    const completed = parseWorkerResult(validResult({ interruptionReason: "budget_exceeded" }), REQUEST);
+    expect(completed).toBeDefined();
+    expect(completed!.interruptionReason).toBeUndefined();
+    // Unknown reason strings are ignored rather than failing the whole result.
+    const cancelled = parseWorkerResult(validResult({
+      status: "cancelled", output: "", turns: [], stopReason: "not_started", interruptionReason: "private reason",
+    }), REQUEST);
+    expect(cancelled).toBeDefined();
+    expect(cancelled!.interruptionReason).toBeUndefined();
+    // The parent owns progress evidence; a worker-written progress object is ignored.
+    const progress = {
+      snapshots: 1, stalled: true, stallTimeoutMs: 1_000,
+      last: {
+        phase: "drive", elapsedMs: 1, heartbeatAt: new Date(0).toISOString(), lastActivityAt: new Date(0).toISOString(),
+        turns: { started: 0, completed: 0 }, usage: validUsage(),
+      },
+    };
+    const ignored = parseWorkerResult(validResult({ progress }), REQUEST);
+    expect(ignored).toBeDefined();
+    expect(ignored!.progress).toBeUndefined();
   });
 });

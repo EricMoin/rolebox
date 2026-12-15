@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BenchmarkBaselineInfo } from "../../src/benchmark/baseline.ts";
-import type { BenchmarkComparison } from "../../src/benchmark/compare.ts";
+import type { BenchmarkComparison, BenchmarkMatrixComparison } from "../../src/benchmark/compare.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
+import { matrixRunRecord } from "./fixtures/records.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const entry = process.env.ROLEBOX_BENCH_TEST_ENTRY ? resolve(process.env.ROLEBOX_BENCH_TEST_ENTRY) : join(repository, "src", "cli", "main.ts");
@@ -205,5 +206,201 @@ describe("benchmark baseline and comparison CLI", () => {
     const show = await cli("baseline", "show", "stable");
     expect(show.code, show.stderr).toBe(0);
     expect(JSON.parse(show.stdout)).toMatchObject({ revision: 1, runId: "baseline" });
+  });
+});
+
+
+describe("benchmark baseline and comparison CLI with candidate matrices", () => {
+  async function savedMatrixRun(name: string, options: {
+    candidates?: Array<{ id: string; primaryRoleId?: string; provider?: string; model?: string; teammates?: string[] }>;
+    suiteDigest?: string;
+    failCandidates?: string[];
+    unscoredCandidates?: string[];
+    status?: BenchmarkRunRecord["status"];
+  } = {}): Promise<string> {
+    const candidates = options.candidates ?? [
+      { id: "alpha", primaryRoleId: `role-${name}-alpha` },
+      { id: "beta", primaryRoleId: `role-${name}-beta` },
+    ];
+    const record = matrixRunRecord({
+      id: name,
+      suiteId: "offline-suite",
+      suiteDigest: options.suiteDigest ?? "a".repeat(64),
+      candidates,
+      caseIds: ["case"], repetitions: 1,
+      status: options.status ?? "completed",
+      trial: (trial, context) => {
+        if (options.failCandidates?.includes(context.candidate.id)) {
+          trial.grade = { verdict: "fail", assertions: [{ kind: "equals", passed: false }] };
+        }
+        if (options.unscoredCandidates?.includes(context.candidate.id)) {
+          trial.result = { ...trial.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
+          trial.grade = { verdict: "unscored", assertions: [] };
+        }
+      },
+    });
+    const directory = join(root, name);
+    const store = new BenchmarkStore(directory);
+    try {
+      store.create({ ...record, status: "running", trials: [] });
+      for (const trial of record.trials) store.recordTrial(record.id, trial);
+      store.finish(record);
+    } finally { store.close(); }
+    await writeFile(join(directory, "plan.json"), "{\"fixture\":true}\n");
+    return directory;
+  }
+
+  it("selects matrix candidates explicitly, labels cross-candidate runs and requires --allow-cross-role", async () => {
+    const baseline = await savedMatrixRun("baseline", {
+      candidates: [
+        { id: "alpha", primaryRoleId: "baseline-alpha" },
+        { id: "beta", primaryRoleId: "baseline-beta" },
+      ],
+    });
+    const candidate = await savedMatrixRun("candidate", {
+      candidates: [
+        { id: "alpha", primaryRoleId: "candidate-alpha" },
+        { id: "beta", primaryRoleId: "candidate-beta" },
+      ],
+      failCandidates: ["beta"],
+    });
+    // Multi-candidate sides require explicit selection flags.
+    const missing = await cli("compare", candidate, "--against", baseline);
+    expect(missing.code).not.toBe(0);
+    expect(missing.stderr).toContain("select one with --baseline-candidate");
+    const unknown = await cli("compare", candidate, "--against", baseline, "--baseline-candidate", "ghost", "--candidate", "alpha");
+    expect(unknown.code).not.toBe(0);
+    expect(unknown.stderr).toContain('Baseline run has no candidate "ghost"; available candidates: alpha, beta');
+    // Default comparison still rejects differing primary roles with exit 2.
+    const denied = await cli("compare", candidate, "--against", baseline, "--baseline-candidate", "alpha", "--candidate", "alpha");
+    expect(denied.code, denied.stderr).toBe(2);
+    const deniedComparison = JSON.parse(denied.stdout) as BenchmarkComparison;
+    expect(deniedComparison).toMatchObject({
+      mode: "historical", comparable: false, complete: true,
+      crossRole: true,
+      compatibility: { status: "incompatible", reasons: ["Primary roles differ."] },
+      condition: {
+        samePrimaryRole: false, crossRole: true, allowCrossRole: false,
+        baselinePrimaryRoleId: "baseline-alpha", candidatePrimaryRoleId: "candidate-alpha",
+        baselineCandidateId: "alpha", candidateCandidateId: "alpha",
+        candidateAlignment: "same-candidate",
+      },
+      successRateDelta: null, judgeScoreDelta: null,
+    });
+    // Opt-in makes the same pair comparable and carries condition metadata in JSON and HTML.
+    const allowed = await cli("compare", candidate, "--against", baseline,
+      "--baseline-candidate", "alpha", "--candidate", "alpha", "--allow-cross-role");
+    expect(allowed.code, allowed.stderr).toBe(0);
+    const allowedComparison = JSON.parse(allowed.stdout) as BenchmarkComparison;
+    expect(allowedComparison).toMatchObject({
+      mode: "historical", comparable: true, complete: true, crossRole: true,
+      compatibility: { status: "comparable", reasons: [] },
+      condition: {
+        samePrimaryRole: false, crossRole: true, allowCrossRole: true,
+        baselineCandidateId: "alpha", candidateCandidateId: "alpha",
+        candidateAlignment: "same-candidate",
+      },
+      successRateDelta: 0,
+    });
+    expect(allowedComparison.cases[0]).toMatchObject({
+      caseId: "case", successRateDelta: 0, change: "unchanged",
+    });
+    expect(allowedComparison.warnings.join(" ")).toContain("Cross-role comparison: the baseline and candidate primary roles differ");
+    expect(allowedComparison.baseline.candidateId).toBe("alpha");
+    expect(allowedComparison.baseline.summary.plannedTrials).toBe(1);
+    const html = await cli("compare", candidate, "--against", baseline,
+      "--baseline-candidate", "alpha", "--candidate", "alpha", "--allow-cross-role", "--format", "html");
+    expect(html.code, html.stderr).toBe(0);
+    expect(html.stdout).toContain("Condition: cross-role;");
+    expect(html.stdout).toContain("cross-role allowed: yes.");
+    expect(html.stdout).toContain("Cross-role comparison: the baseline and candidate primary roles differ (baseline-alpha vs candidate-alpha).");
+    // Selecting different candidate ids is a labeled cross-candidate comparison.
+    const crossCandidate = await cli("compare", candidate, "--against", baseline,
+      "--baseline-candidate", "alpha", "--candidate", "beta");
+    expect(crossCandidate.code).toBe(2);
+    const crossCandidateJson = JSON.parse(crossCandidate.stdout) as BenchmarkComparison;
+    expect(crossCandidateJson.condition.candidateAlignment).toBe("cross-candidate");
+    expect(crossCandidateJson.compatibility.reasons).toContain("Primary roles differ.");
+    expect(crossCandidateJson.warnings.join(" ")).toContain("The selected candidates differ (baseline candidate alpha vs candidate beta)");
+    const crossCandidateAllowed = await cli("compare", candidate, "--against", baseline,
+      "--baseline-candidate", "alpha", "--candidate", "beta", "--allow-cross-role");
+    expect(crossCandidateAllowed.code, crossCandidateAllowed.stderr).toBe(0);
+    const crossAllowedJson = JSON.parse(crossCandidateAllowed.stdout) as BenchmarkComparison;
+    expect(crossAllowedJson).toMatchObject({
+      comparable: true, complete: true,
+      successRateDelta: -1,
+      condition: { candidateAlignment: "cross-candidate", baselineCandidateId: "alpha", candidateCandidateId: "beta" },
+    });
+    // A candidate flag on a single-target side is rejected.
+    const single = await savedRun("single");
+    const mixed = await cli("compare", single, "--against", candidate,
+      "--baseline-candidate", "alpha", "--candidate", "alpha");
+    expect(mixed.code).not.toBe(0);
+    expect(mixed.stderr).toContain("Candidate run has no candidates");
+    const baselineFlagSingle = await cli("compare", candidate, "--against", single, "--baseline-candidate", "alpha");
+    expect(baselineFlagSingle.code).not.toBe(0);
+    expect(baselineFlagSingle.stderr).toContain("Baseline run has no candidates");
+  });
+
+  it("auto-selects one-candidate matrices and stores matrix baselines with candidateIds", async () => {
+    const baseline = await savedMatrixRun("baseline", { candidates: [{ id: "only" }] });
+    const candidate = await savedMatrixRun("candidate", { candidates: [{ id: "only" }], failCandidates: ["only"] });
+    // Both sides auto-select the sole candidate without flags.
+    const compared = await cli("compare", candidate, "--against", baseline);
+    expect(compared.code, compared.stderr).toBe(0);
+    const comparison = JSON.parse(compared.stdout) as BenchmarkComparison;
+    expect(comparison).toMatchObject({
+      comparable: true, complete: true, successRateDelta: -1,
+      condition: { candidateAlignment: "same-candidate", baselineCandidateId: "only", candidateCandidateId: "only" },
+    });
+    // A different candidate id on one side becomes a cross-candidate comparison.
+    const other = await savedMatrixRun("other", { candidates: [{ id: "second", primaryRoleId: "role-second" }] });
+    const cross = await cli("compare", other, "--against", baseline, "--baseline-candidate", "only");
+    expect(cross.code).toBe(2);
+    const crossJson = JSON.parse(cross.stdout) as BenchmarkComparison;
+    expect(crossJson.condition.candidateAlignment).toBe("cross-candidate");
+    expect(crossJson.compatibility.reasons).toContain("Primary roles differ.");
+
+    // Saves, shows and lists matrix baselines with sorted candidate ids and summaries.
+    const set = await cli("baseline", "set", "matrix-main", candidate);
+    expect(set.code, set.stderr).toBe(0);
+    const info = JSON.parse(set.stdout) as BenchmarkBaselineInfo & { summary: { candidates?: Array<{ candidateId: string }> } };
+    expect(info.candidateIds).toEqual(["only"]);
+    expect(info.summary.candidates?.map((entry) => entry.candidateId)).toEqual(["only"]);
+    const show = await cli("baseline", "show", "matrix-main");
+    expect(show.code, show.stderr).toBe(0);
+    expect(JSON.parse(show.stdout)).toEqual(info);
+    const list = await cli("baseline", "list");
+    expect(list.code, list.stderr).toBe(0);
+    expect(JSON.parse(list.stdout)).toEqual([expect.objectContaining({ name: "matrix-main", candidateIds: ["only"] })]);
+    const againstName = await cli("compare", baseline, "--baseline", "matrix-main");
+    expect(againstName.code, againstName.stderr).toBe(0);
+    expect(JSON.parse(againstName.stdout)).toMatchObject({
+      comparable: true, condition: { candidateAlignment: "same-candidate" },
+    });
+  });
+
+  it("refuses incomplete matrix comparisons with exit 2 and keeps matrix fields out of single-target output", async () => {
+    const baseline = await savedMatrixRun("baseline", { candidates: [{ id: "only" }] });
+    const incomplete = await savedMatrixRun("incomplete", {
+      candidates: [{ id: "only" }], status: "incomplete", unscoredCandidates: ["only"],
+    });
+    const result = await cli("compare", incomplete, "--against", baseline);
+    expect(result.code).toBe(2);
+    const comparison = JSON.parse(result.stdout) as BenchmarkComparison;
+    expect(comparison).toMatchObject({ comparable: true, complete: false, successRateDelta: null, judgeScoreDelta: null });
+    expect(comparison.cases[0]).toMatchObject({
+      successRateDelta: null, change: "not_compared",
+      judgeScoreDelta: null, judgeScoreReason: "at least one side is incomplete",
+    });
+    // The single-target CLI output stays free of matrix condition keys.
+    const singleBaseline = await savedRun("single-baseline", { passes: [true, false] });
+    const singleCandidate = await savedRun("single-candidate");
+    const single = await cli("compare", singleCandidate, "--against", singleBaseline);
+    expect(single.code, single.stderr).toBe(0);
+    const singleJson = JSON.parse(single.stdout) as BenchmarkComparison;
+    expect(singleJson.condition.candidateAlignment).toBe("single-target");
+    expect(singleJson.baseline).not.toHaveProperty("candidateId");
+    expect(singleJson.baseline.summary).not.toHaveProperty("candidates");
   });
 });

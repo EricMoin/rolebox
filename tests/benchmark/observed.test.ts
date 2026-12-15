@@ -26,6 +26,34 @@ function populated() {
   });
 }
 
+function populatedV2() {
+  return {
+    ...populated(),
+    version: 2 as const,
+    graphs: [{
+      id: "a",
+      phase: "complete" as const,
+      attempts: 1,
+      loops: 1,
+      nodes: [
+        { id: "n1", agent: "worker-a", status: "settled" as const, outcome: "done" },
+        { id: "n2", agent: "reviewer", status: "settled" as const },
+      ],
+      edges: [{ from: "n1", to: "n2", outcome: "done" }],
+      loopGroups: [{
+        id: "loop-a",
+        nodes: ["n1", "n2"],
+        maxTraversals: 3,
+        continuationOutcome: "revise",
+        exitOutcome: "approve",
+        traversals: 2,
+      }],
+      terminalOutcomes: [{ node: "n2", outcome: "done" }],
+      stopReason: "loop-exhausted" as const,
+    }],
+  };
+}
+
 describe("observed selector grammar", () => {
   it("accepts every allowlisted root and nested path/index segment", () => {
     for (const root of OBSERVED_ROOTS) expect(parseObservedSelector(root)[0]).toBe(root);
@@ -61,6 +89,49 @@ describe("observed selector resolution", () => {
     expect(resolveObservedValue(value, "subagents.graphNodes")).toEqual({ found: true, value: 2 });
     expect(resolveObservedValue(value, "skills.loaded")).toEqual({ found: true, value: ["skill-a"] });
     expect(resolveObservedValue(value, "references.loaded")).toEqual({ found: true, value: ["guide"] });
+  });
+
+  it("resolves version 2 graph topology selectors", () => {
+    const value = populatedV2();
+    expect(resolveObservedValue(value, "graphs[0].nodes[0].agent")).toEqual({ found: true, value: "worker-a" });
+    expect(resolveObservedValue(value, "graphs[0].nodes[1].agent")).toEqual({ found: true, value: "reviewer" });
+    expect(resolveObservedValue(value, "graphs[0].edges[0].from")).toEqual({ found: true, value: "n1" });
+    expect(resolveObservedValue(value, "graphs[0].edges[0].to")).toEqual({ found: true, value: "n2" });
+    expect(resolveObservedValue(value, "graphs[0].edges[0].outcome")).toEqual({ found: true, value: "done" });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].id")).toEqual({ found: true, value: "loop-a" });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].nodes[1]")).toEqual({ found: true, value: "n2" });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].maxTraversals")).toEqual({ found: true, value: 3 });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].continuationOutcome")).toEqual({ found: true, value: "revise" });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].exitOutcome")).toEqual({ found: true, value: "approve" });
+    expect(resolveObservedValue(value, "graphs[0].loopGroups[0].traversals")).toEqual({ found: true, value: 2 });
+    expect(resolveObservedValue(value, "graphs[0].terminalOutcomes[0].node")).toEqual({ found: true, value: "n2" });
+    expect(resolveObservedValue(value, "graphs[0].terminalOutcomes[0].outcome")).toEqual({ found: true, value: "done" });
+    expect(resolveObservedValue(value, "graphs[0].stopReason")).toEqual({ found: true, value: "loop-exhausted" });
+    // Existing v1 selectors keep working on a v2 record.
+    expect(resolveObservedValue(value, "graphs[0].nodes[0].status")).toEqual({ found: true, value: "settled" });
+    expect(resolveObservedValue(value, "graphs[0].phase")).toEqual({ found: true, value: "complete" });
+
+    expect(evaluateObservedAssertion({ selector: "graphs[0].nodes[0].agent", equals: "worker-a" }, value).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "graphs[0].edges[0].to", equals: "n2" }, value).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "graphs[0].loopGroups[0].maxTraversals", gte: 3 }, value).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "graphs[0].terminalOutcomes[0].node", equals: "n2" }, value).passed).toBe(true);
+    expect(evaluateObservedAssertion({ selector: "graphs[0].stopReason", contains: "exhausted" }, value).passed).toBe(true);
+  });
+
+  it("returns found:false for version 2 topology selectors on a historical version 1 record", () => {
+    const legacy = populated();
+    for (const selector of [
+      "graphs[0].nodes[0].agent",
+      "graphs[0].edges[0].to",
+      "graphs[0].loopGroups[0].maxTraversals",
+      "graphs[0].terminalOutcomes[0].node",
+      "graphs[0].stopReason",
+    ]) {
+      expect(resolveObservedValue(legacy, selector), selector).toEqual({ found: false });
+      const evaluation = evaluateObservedAssertion({ selector, equals: "anything" }, legacy);
+      expect(evaluation.passed, selector).toBe(false);
+      expect(evaluation.detail, selector).toContain("did not resolve");
+    }
   });
 
   it("reports a missing path or out-of-range index without throwing", () => {

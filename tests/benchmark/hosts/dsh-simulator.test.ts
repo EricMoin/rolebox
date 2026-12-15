@@ -93,7 +93,7 @@ describe.skipIf(!available)("dsh simulator child host", () => {
     const response = await executeDshSimulator(await request());
     expect(response.status, response.diagnostic).toBe("completed");
     expect(response.answers).toEqual([{ id: "confirm", selected: ["yes"] }]);
-    expect(response.usage).toEqual({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" });
+    expect(response.usage).toEqual({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } });
     expect(response.outputDigest).toMatch(/^[a-f0-9]{64}$/);
     expect(response.terminationConfirmed).toBe(true);
     expect(response.activation).toBeUndefined();

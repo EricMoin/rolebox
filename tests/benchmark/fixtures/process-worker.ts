@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../../src/benchmark/types.ts";
 
-const [requestPath, resultPath] = process.argv.slice(2) as [string, string];
+const [requestPath, resultPath, progressPath] = process.argv.slice(2) as [string, string, string | undefined];
 const request = JSON.parse(await readFile(requestPath, "utf8")) as BenchmarkWorkerRequest;
 const mode = request.turns[0] ?? "";
 const turn = (index: number, output: string) => ({ index, output, chars: output.length, truncated: false });
@@ -21,6 +21,34 @@ async function writeEvidence(name: string, value: unknown): Promise<void> {
   const path = join(request.workspace, name);
   await writeFile(`${path}.tmp`, JSON.stringify(value));
   await rename(`${path}.tmp`, path);
+}
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+function progressSnapshot(sequence: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const now = Date.now();
+  return {
+    version: 1, sequence, phase: "drive", elapsedMs: 111, heartbeatAt: now, lastActivityAt: now,
+    turns: { started: 1, completed: 0, outputs: [], truncated: false },
+    currentTurn: { index: 0, output: "partial progress output", truncated: false },
+    usage: {
+      inputTokens: 10, outputTokens: 5, costUsd: null, source: "host",
+      coverage: { started: 2, accounted: 1, status: "partial" },
+    },
+    activity: {
+      graphs: { total: 2, active: 1 }, nodes: { total: 3, active: 2 }, loops: { total: 1, active: 0 },
+      teams: { total: 1, active: 1 }, agents: { total: 3, active: 2 },
+    },
+    ...overrides,
+  };
+}
+async function writeProgress(value: unknown): Promise<void> {
+  if (progressPath === undefined) return;
+  const temporary = `${progressPath}.${process.pid}.tmp`;
+  await writeFile(temporary, JSON.stringify(value));
+  await rename(temporary, progressPath);
+}
+function hang(): void {
+  process.on("SIGTERM", () => {});
+  setInterval(() => {}, 1_000);
 }
 
 switch (mode) {
@@ -170,6 +198,121 @@ switch (mode) {
   case "leak-turns": await write({ ...result, turns: [turn(0, `turn ${process.env.BENCHMARK_TEST_ALLOWED}`)], output: `turn ${process.env.BENCHMARK_TEST_ALLOWED}` }); break;
   case "leak-diagnostic": await write({ ...result, diagnostic: `provider rejected ${process.env.BENCHMARK_TEST_ALLOWED}` }); break;
   case "leak-runtime": await write({ ...result, runtime: { ...result.runtime, dshVersion: process.env.BENCHMARK_TEST_ALLOWED } }); break;
+  case "final-reply": {
+    const driven = turn(0, "driven waiting");
+    const reply = "wake final";
+    await write({
+      ...result,
+      output: driven.output,
+      turns: [driven],
+      finalReply: { output: reply, chars: reply.length, truncated: false, source: "rolebox", turn: 1 },
+    });
+    break;
+  }
+  case "leak-final-reply": {
+    const reply = `wake ${process.env.BENCHMARK_TEST_ALLOWED}`;
+    await write({
+      ...result,
+      finalReply: { output: reply, chars: reply.length, truncated: false, source: "subagent-settled", turn: 1 },
+    });
+    break;
+  }
+  case "readonly-cleanup": {
+    const controlRoot = dirname(requestPath);
+    await mkdir(join(controlRoot, "locked", "deep"), { recursive: true });
+    await writeFile(join(controlRoot, "locked", "deep", "note.txt"), "locked");
+    await chmod(join(controlRoot, "locked", "deep", "note.txt"), 0o400);
+    await chmod(join(controlRoot, "locked", "deep"), 0o500);
+    await chmod(join(controlRoot, "locked"), 0o500);
+    await writeFile(join(request.workspace, "cleanup-root.txt"), controlRoot);
+    await write(result);
+    break;
+  }
+  case "deep-cleanup": {
+    const controlRoot = dirname(requestPath);
+    let current = join(controlRoot, "deep");
+    await mkdir(current);
+    for (let index = 0; index < 70; index++) {
+      current = join(current, "d");
+      await mkdir(current);
+    }
+    await writeFile(join(request.workspace, "cleanup-root.txt"), controlRoot);
+    await write(result);
+    break;
+  }
+  case "progress-result":
+    await writeProgress(progressSnapshot(1));
+    await write(result);
+    break;
+  case "progress-ignore": {
+    // Valid seq 1, corrupt JSON, valid seq 2 (settle phase), stale seq 1, oversize garbage.
+    await writeProgress(progressSnapshot(1, { elapsedMs: 111, phase: "drive" }));
+    await sleep(300);
+    if (progressPath !== undefined) await writeFile(progressPath, "{not-json");
+    await sleep(300);
+    await writeProgress(progressSnapshot(2, { elapsedMs: 222, phase: "settle" }));
+    await sleep(300);
+    await writeProgress(progressSnapshot(1, { elapsedMs: 999, phase: "drive" }));
+    await sleep(300);
+    if (progressPath !== undefined) await writeFile(progressPath, " ".repeat(300_000));
+    await sleep(300);
+    await write(result);
+    break;
+  }
+  case "progress-timeout": {
+    await writeProgress(progressSnapshot(1, {
+      phase: "drive", elapsedMs: 50,
+      turns: {
+        started: 2, completed: 1,
+        outputs: [{ index: 0, output: "completed turn", truncated: false }], truncated: false,
+      },
+      currentTurn: { index: 1, output: "in-progress partial", truncated: false },
+    }));
+    await writeEvidence("progress-started.json", { pid: process.pid, root: dirname(requestPath), ok: true });
+    hang();
+    break;
+  }
+  case "progress-cancel": {
+    await writeProgress(progressSnapshot(1, {
+      phase: "drive", elapsedMs: 75,
+      turns: {
+        started: 2, completed: 1,
+        outputs: [{ index: 0, output: "completed turn", truncated: false }], truncated: false,
+      },
+      currentTurn: { index: 1, output: "in-progress partial", truncated: false },
+    }));
+    await writeEvidence("progress-started.json", { pid: process.pid, root: dirname(requestPath), ok: true });
+    hang();
+    break;
+  }
+  case "progress-nonzero":
+    await writeProgress(progressSnapshot(1));
+    await write(result);
+    process.exit(7);
+    break;
+  case "progress-unconfirmed-nonzero":
+    await writeProgress(progressSnapshot(1));
+    await write({ ...result, terminationConfirmed: false });
+    process.exit(7);
+    break;
+  case "progress-invalid":
+    await writeProgress(progressSnapshot(1));
+    await writeFile(resultPath, "{");
+    break;
+  case "progress-missing":
+    await writeProgress(progressSnapshot(1));
+    break;
+  case "progress-leak-exit":
+    await writeProgress(progressSnapshot(1, {
+      currentTurn: { index: 0, output: `leaked ${process.env.BENCHMARK_TEST_ALLOWED ?? "none"}`, truncated: false },
+      turns: { started: 1, completed: 0, outputs: [], truncated: false },
+    }));
+    break;
+  case "progress-stall":
+    await writeProgress(progressSnapshot(1, { lastActivityAt: Date.now() - 5_000 }));
+    await sleep(600);
+    await write(result);
+    break;
   case "hang":
   case "cancel": {
     process.on("SIGTERM", () => {});

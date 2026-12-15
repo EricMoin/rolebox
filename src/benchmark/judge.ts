@@ -6,7 +6,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import type {
   BenchmarkObservations,
   BenchmarkPresetActivation,
   BenchmarkPresetRef,
+  BenchmarkTargetIdentity,
   BenchmarkUsage,
   JsonValue,
 } from "./types.ts";
@@ -24,6 +25,8 @@ import { extractExclusiveJsonDocument, extractJsonDocument } from "./json-schema
 import { sha256Hex } from "./digest.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
+import { removeBenchmarkTree } from "./cleanup.ts";
+import { parseBenchmarkUsage } from "./usage.ts";
 import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
@@ -47,6 +50,8 @@ export interface BenchmarkJudgeRequest {
   output: string;
   workspaceSummary?: string;
   observations?: BenchmarkObservations;
+  /** Target role identity (no prompt text or paths); absent for offline callers. */
+  target?: BenchmarkTargetIdentity;
   inputTruncated: boolean;
   /** Selected judge role id. Requires `rolesDirectory`. */
   roleId?: string;
@@ -109,8 +114,9 @@ export function buildJudgeInstruction(request: BenchmarkJudgeRequest): string {
   const observations = request.observations === undefined
     ? "{}"
     : JSON.stringify(request.observations);
+  const target = request.target === undefined ? "" : `\nTarget: ${JSON.stringify(request.target)}`;
   return `${JUDGE_INSTRUCTION_HEAD}
-Rubric: ${request.rubric}
+Rubric: ${request.rubric}${target}
 Task: ${request.taskTurns.join("\n---\n")}
 Final response: ${request.output}
 Workspace changes: ${request.workspaceSummary ?? "not included"}
@@ -224,18 +230,8 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
   if (value.outputDigest !== undefined && (typeof value.outputDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.outputDigest))) return undefined;
   let usage: BenchmarkUsage | undefined;
   if (value.usage !== undefined) {
-    if (!isRecord(value.usage)) return undefined;
-    const source = value.usage.source;
-    if (source !== "host" && source !== "unavailable") return undefined;
-    const count = (input: unknown): boolean => input === null || (typeof input === "number" && Number.isSafeInteger(input) && input >= 0);
-    if (!count(value.usage.inputTokens) || !count(value.usage.outputTokens)) return undefined;
-    if (value.usage.costUsd !== null && (typeof value.usage.costUsd !== "number" || !Number.isFinite(value.usage.costUsd) || value.usage.costUsd < 0)) return undefined;
-    usage = {
-      inputTokens: value.usage.inputTokens as number | null,
-      outputTokens: value.usage.outputTokens as number | null,
-      costUsd: value.usage.costUsd as number | null,
-      source,
-    };
+    usage = parseBenchmarkUsage(value.usage);
+    if (!usage) return undefined;
   }
   let activation: BenchmarkJudgeHostActivation | undefined;
   if (value.activation !== undefined) {
@@ -265,6 +261,26 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
     ...(activation ? { activation } : {}),
     ...(presetActivation ? { presetActivation } : {}),
   };
+}
+
+/** Validate a parent-built target identity; strict keys, bounded fields, no paths. */
+function validJudgeTarget(value: unknown): value is BenchmarkTargetIdentity {
+  if (!isRecord(value)) return false;
+  if (Object.keys(value).some((key) => !["roleId", "displayName", "roleDigest", "preset"].includes(key))) return false;
+  if (typeof value.roleId !== "string" || !isBenchmarkRoleId(value.roleId)) return false;
+  if (typeof value.roleDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.roleDigest)) return false;
+  if (value.displayName !== undefined
+    && (typeof value.displayName !== "string" || value.displayName.length === 0 || value.displayName.length > 200
+      || /[\p{Cc}\p{Cf}]/u.test(value.displayName))) return false;
+  if (value.preset !== undefined) {
+    if (!isRecord(value.preset)) return false;
+    const preset = value.preset;
+    if (Object.keys(preset).length !== 3 || !["id", "source", "digest"].every((key) => Object.hasOwn(preset, key))) return false;
+    if (typeof preset.id !== "string" || !BENCHMARK_PRESET_ID_PATTERN.test(preset.id)) return false;
+    if (preset.source !== "suite" && preset.source !== "installed") return false;
+    if (typeof preset.digest !== "string" || !/^[a-f0-9]{64}$/.test(preset.digest)) return false;
+  }
+  return true;
 }
 
 function failure(status: BenchmarkJudgeResponse["status"], diagnostic: string, started: number,
@@ -324,6 +340,9 @@ export async function runBenchmarkJudge(
   }
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 - STARTUP_ALLOWANCE_MS) {
     return failure("invalid", "The judge timeout is invalid.", started);
+  }
+  if (request.target !== undefined && !validJudgeTarget(request.target)) {
+    return failure("invalid", "The judge target identity is invalid.", started);
   }
   if ((request.roleId === undefined) !== (request.rolesDirectory === undefined)) {
     return failure("invalid", "The judge role request must pair a role id with a roles directory.", started);
@@ -412,7 +431,7 @@ export async function runBenchmarkJudge(
     if (stopped) terminationConfirmed = await stopped;
     options.signal?.removeEventListener("abort", abort);
     if (root && terminationConfirmed) {
-      try { await rm(root, { recursive: true, force: true }); }
+      try { await removeBenchmarkTree(root); }
       catch { response = failure("infra_error", "The judge control directory could not be removed.", started, terminationConfirmed); }
     }
   }

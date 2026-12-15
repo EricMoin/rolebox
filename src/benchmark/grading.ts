@@ -8,8 +8,10 @@ import type {
   BenchmarkJudgeEvidence,
   BenchmarkJudgeHostActivation,
   BenchmarkJudgeRole,
+  BenchmarkJudgeWorkspaceSummary,
   BenchmarkPresetActivation,
   BenchmarkPresetRef,
+  BenchmarkTargetIdentity,
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { runBenchmarkCommand } from "./command-grader.ts";
@@ -31,6 +33,8 @@ export interface BenchmarkGradingOptions {
   judge?: BenchmarkJudgeConfig;
   judgeModuleRoot?: string;
   workspaceSummary?: string;
+  /** Metadata for the workspace summary actually built by the runner. */
+  workspaceSummaryEvidence?: BenchmarkJudgeWorkspaceSummary;
   /** Test seam: canned judge responses for offline grader self-tests. */
   judgeTransport?: BenchmarkJudgeTransport;
   /** Absolute materialized judge-role directory (runner-owned). */
@@ -39,6 +43,8 @@ export interface BenchmarkGradingOptions {
   judgePresetsDirectory?: string;
   /** Selected target preset expected in the worker result (runner-owned). */
   targetPreset?: BenchmarkPresetRef;
+  /** Target role identity supplied to the judge (runner-owned). */
+  targetRole?: { roleId: string; displayName?: string; roleDigest: string };
 }
 
 const MAX_JUDGE_OUTPUT = 32_768;
@@ -58,7 +64,11 @@ function turnOf(assertion: BenchmarkAssertion): number | undefined {
   return "turn" in assertion ? assertion.turn : undefined;
 }
 
-/** Select the driven turn output; a selector beyond the driven turns is a failure. */
+/**
+ * Select the graded output. An explicit `turn` (1-based) addresses driven
+ * turns only; without `turn` the post-episode async final reply wins when
+ * present, otherwise the last driven turn.
+ */
 export function selectDrivenOutput(
   assertion: { turn?: number },
   result: BenchmarkWorkerResult,
@@ -68,7 +78,14 @@ export function selectDrivenOutput(
     if (!turn) return { found: false, output: "" };
     return { found: true, output: turn.output };
   }
-  return { found: true, output: result.turns.at(-1)?.output ?? result.output };
+  return { found: true, output: result.finalReply?.output ?? result.turns.at(-1)?.output ?? result.output };
+}
+
+/** Whether the output selected for this assertion was already truncated by the worker. */
+function selectedOutputTruncated(assertion: { turn?: number }, result: BenchmarkWorkerResult): boolean {
+  if (assertion.turn !== undefined) return result.turns[assertion.turn - 1]?.truncated ?? false;
+  if (result.finalReply !== undefined) return result.finalReply.truncated;
+  return result.turns.at(-1)?.truncated ?? false;
 }
 
 type TextAssertion = Extract<BenchmarkAssertion, { kind: "equals" | "contains" | "regex" | "json_schema" }>;
@@ -119,7 +136,12 @@ function fileAssertion(
   return { kind: assertion.kind, path: assertion.path, passed, ...(passed ? {} : { detail: "The captured file did not satisfy the assertion." }) };
 }
 
-function judgeEvidence(response: BenchmarkJudgeResponse, roleDigest?: string): BenchmarkJudgeEvidence | undefined {
+function judgeEvidence(
+  response: BenchmarkJudgeResponse,
+  roleDigest?: string,
+  target?: BenchmarkTargetIdentity,
+  workspace?: BenchmarkJudgeWorkspaceSummary,
+): BenchmarkJudgeEvidence | undefined {
   const verdict = response.verdict;
   if (!verdict) return undefined;
   return {
@@ -134,6 +156,8 @@ function judgeEvidence(response: BenchmarkJudgeResponse, roleDigest?: string): B
       ? { activation: { ...response.activation, roleDigest } }
       : {}),
     ...(response.presetActivation ? { preset: response.presetActivation } : {}),
+    ...(target ? { target } : {}),
+    ...(workspace ? { workspace } : {}),
   };
 }
 
@@ -221,17 +245,20 @@ function judgeRequest(
     inputTruncated = true;
   }
   let output = selectDrivenOutput(assertion, result).output;
+  if (selectedOutputTruncated(assertion, result)) inputTruncated = true;
   if (output.length > MAX_JUDGE_OUTPUT) {
     output = output.slice(0, MAX_JUDGE_OUTPUT);
     inputTruncated = true;
   }
   let workspaceSummary: string | undefined;
   if (assertion.includeWorkspace && options.workspaceSummary !== undefined) {
+    const budget = item.judgeEvidence?.summaryMaxChars ?? MAX_JUDGE_WORKSPACE_SUMMARY;
     workspaceSummary = options.workspaceSummary;
-    if (workspaceSummary.length > MAX_JUDGE_WORKSPACE_SUMMARY) {
-      workspaceSummary = workspaceSummary.slice(0, MAX_JUDGE_WORKSPACE_SUMMARY);
+    if (workspaceSummary.length > budget) {
+      workspaceSummary = workspaceSummary.slice(0, budget);
       inputTruncated = true;
     }
+    if (options.workspaceSummaryEvidence?.truncated === true) inputTruncated = true;
   }
   let observations = result.observations;
   if (observations !== undefined && JSON.stringify(observations).length > MAX_JUDGE_OBSERVATIONS) {
@@ -241,6 +268,16 @@ function judgeRequest(
   const roleId = assertion.role ?? judge.role;
   const presetId = assertion.preset ?? judge.preset;
   const preset = presetId === undefined ? undefined : judge.presets?.find((candidate) => candidate.id === presetId);
+  const target: BenchmarkTargetIdentity | undefined = options.targetRole === undefined
+    ? undefined
+    : {
+      roleId: options.targetRole.roleId,
+      ...(options.targetRole.displayName ? { displayName: options.targetRole.displayName } : {}),
+      roleDigest: options.targetRole.roleDigest,
+      ...(options.targetPreset !== undefined
+        ? { preset: { id: options.targetPreset.id, source: options.targetPreset.source, digest: options.targetPreset.digest } }
+        : {}),
+    };
   return {
     protocolVersion: 1,
     workspace: "",
@@ -255,6 +292,7 @@ function judgeRequest(
     output,
     ...(workspaceSummary !== undefined ? { workspaceSummary } : {}),
     ...(observations !== undefined ? { observations } : {}),
+    ...(target !== undefined ? { target } : {}),
     inputTruncated,
     ...(roleId !== undefined ? { roleId } : {}),
     ...(roleId !== undefined && options.judgeRolesDirectory !== undefined ? { rolesDirectory: options.judgeRolesDirectory } : {}),
@@ -494,7 +532,14 @@ export async function gradeBenchmarkTrial(
       break;
     }
     const passed = verdict.verdict === "pass" && verdict.score >= assertion.minScore;
-    const evidence = judgeEvidence(response, role?.digest);
+    const evidence = judgeEvidence(
+      response,
+      role?.digest,
+      request.target,
+      assertion.includeWorkspace && request.workspaceSummary !== undefined
+        ? options.workspaceSummaryEvidence
+        : undefined,
+    );
     assertions.push({
       kind: "llm_judge",
       passed,

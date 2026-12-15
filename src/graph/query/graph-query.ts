@@ -43,6 +43,23 @@ export function compareAttemptIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * Prompt-free, read-only compiled topology of one graph. The benchmark
+ * observation collector projects graph shape from this instead of re-deriving
+ * node/edge/loop semantics from tool transcripts.
+ */
+export interface GraphTopologyView {
+  readonly edges: readonly { readonly from: string; readonly to: string; readonly outcome: string }[];
+  readonly loopGroups: readonly {
+    readonly id: string;
+    readonly nodes: readonly string[];
+    readonly maxTraversals: number;
+    readonly continuationOutcome: string;
+    readonly exitOutcome: string;
+  }[];
+  readonly terminalOutcomes: readonly { readonly nodeId: string; readonly outcome: string }[];
+}
+
 /** The read-only projection of one plan node (and its current run state when any). */
 export interface GraphNodeView {
   readonly nodeId: string;
@@ -177,11 +194,28 @@ export function readGraphView(store: GraphStore, graphId: string) {
   const runs = store.runsOf(graphId).map((run) => buildRunView(store, graphId, plan, events, run));
   const currentId = store.readRun(graphId)?.runId;
   const current = runs.find((run) => run.runId === currentId);
+  const topology: GraphTopologyView = {
+    edges: plan.edges.map((edge) => ({ from: edge.from, to: edge.to, outcome: edge.outcome })),
+    // Progress policy text stays out of the projection: only shape fields are
+    // exposed, so the benchmark collector never publishes loop policy words.
+    loopGroups: plan.loopGroups.map((loop) => ({
+      id: loop.id,
+      nodes: [...loop.nodes],
+      maxTraversals: loop.maxTraversals,
+      continuationOutcome: loop.continuationOutcome,
+      exitOutcome: loop.exitOutcome,
+    })),
+    terminalOutcomes: plan.terminalOutcomes.map((terminal) => ({
+      nodeId: terminal.nodeId,
+      outcome: terminal.outcome,
+    })),
+  };
   return {
     graphId,
     planRevision: plan.planRevision,
     declaration,
     recordedAt,
+    topology,
     phase: current?.phase ?? "ready",
     updatedAt: current?.updatedAt ?? recordedAt,
     nodes: current?.nodes ?? plan.nodes.map((node) => projectNode(node, undefined)),

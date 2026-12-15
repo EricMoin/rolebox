@@ -375,7 +375,7 @@ describe.skipIf(!available)("dsh trial host interaction responder", () => {
     // The simulator child ran its own role/session; its activation is not the
     // target activation and its usage never enters the target usage.
     expect(result.activation).toMatchObject({ roleId: "fixture" });
-    expect(result.usage).toEqual({ inputTokens: 20, outputTokens: 10, costUsd: null, source: "host" });
+    expect(result.usage).toEqual({ inputTokens: 20, outputTokens: 10, costUsd: null, source: "host", coverage: { started: 2, accounted: 2, status: "complete" } });
     expect(result.interactions?.asks[0]).toMatchObject({
       responder: "simulator",
       outcome: "answered",
@@ -386,7 +386,7 @@ describe.skipIf(!available)("dsh trial host interaction responder", () => {
         roleVerified: true,
         presetVerified: true,
         terminationConfirmed: true,
-        usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" },
+        usage: { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } },
         activation: { roleId: "sim-user", provider: "example-provider", model: "scripted", promptDigest: expect.stringMatching(/^[a-f0-9]{64}$/) },
         presetActivation: { id: definition.id, source: "suite", digest: presetRef.digest },
       },

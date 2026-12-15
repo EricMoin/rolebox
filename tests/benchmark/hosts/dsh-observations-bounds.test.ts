@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseBenchmarkObservations } from "../../../src/benchmark/observations.ts";
+import { parseBenchmarkObservations, type BenchmarkObservationsV2 } from "../../../src/benchmark/observations.ts";
 import type { DshHostContext } from "../../../src/benchmark/hosts/dsh-runtime.ts";
 import type { LoopState } from "../../../src/loop/types.ts";
 import type { TeamRuntimeObservation } from "../../../src/team/runtime-observe.ts";
@@ -77,8 +77,45 @@ function graph(index: number, nodeCount: number) {
     current: { attempts: [] as unknown[], loops: [] as unknown[] },
     nodes: Array.from({ length: nodeCount }, (_, node) => ({
       nodeId: `node-${String(node).padStart(2, "0")}`,
+      agent: "fixture-worker",
       status: "pending" as const,
     })),
+    topology: { edges: [] as unknown[], loopGroups: [] as unknown[], terminalOutcomes: [] as unknown[] },
+  };
+}
+
+function v2Graphs(observed: Parameters<typeof parseBenchmarkObservations>[0]): BenchmarkObservationsV2["graphs"] {
+  const parsed = observed as BenchmarkObservationsV2;
+  if (parsed.version !== 2) throw new Error("expected version 2 observations");
+  return parsed.graphs;
+}
+
+function topologyGraph(overrides: Record<string, unknown> = {}) {
+  return {
+    graphId: "graph-topology",
+    phase: "stopped" as const,
+    current: {
+      attempts: [{}, {}],
+      loops: [{ id: "loop-a", traversals: 2 }, { id: "loop-b", traversals: 7 }],
+      stop: { reason: "progress-stalled" },
+    },
+    nodes: [
+      { nodeId: "work", agent: "worker-role", status: "settled" as const, outcomeId: "done", prompt: "private node prompt" },
+      { nodeId: "review", agent: "reviewer-role", status: "pending" as const, prompt: "private review prompt" },
+    ],
+    topology: {
+      edges: [{ from: "work", to: "review", outcome: "done", prompt: "private edge text" }],
+      loopGroups: [{
+        id: "loop-a",
+        nodes: ["work", "review"],
+        maxTraversals: 3,
+        continuationOutcome: "revise",
+        exitOutcome: "approve",
+        progress: "private progress policy",
+      }],
+      terminalOutcomes: [{ nodeId: "review", outcome: "approve" }],
+    },
+    ...overrides,
   };
 }
 
@@ -190,6 +227,7 @@ describe("benchmark observation bounds", () => {
       },
     }));
     expect(logs.join(" ")).toContain("outside its schema bounds");
+    expect(observed.version).toBe(2);
     expect(parseBenchmarkObservations(observed)).toBeDefined();
     expect(observed.team).toEqual({
       reported: false, teams: 0, members: 0, peerSessions: 0, events: 0,
@@ -203,6 +241,166 @@ describe("benchmark observation bounds", () => {
     // The sections that were already valid survive the degradation.
     expect(observed.tools.total).toBe(3);
     expect(observed.turns).toEqual({ count: 2, completed: 2 });
+  });
+
+  it("maps version 2 graph topology with node agents, edges, loop groups, terminal outcomes and stop reason", async () => {
+    graphState.inventory = {
+      graphs: [topologyGraph()],
+      refused: [],
+      blocked: undefined,
+    };
+    const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
+    expect(observed.version).toBe(2);
+    const graphs = v2Graphs(observed);
+    expect(graphs).toEqual([{
+      id: "graph-topology",
+      phase: "stopped",
+      attempts: 2,
+      loops: 2,
+      nodes: [
+        { id: "work", agent: "worker-role", status: "settled", outcome: "done" },
+        { id: "review", agent: "reviewer-role", status: "pending" },
+      ],
+      edges: [{ from: "work", to: "review", outcome: "done" }],
+      loopGroups: [{
+        id: "loop-a",
+        nodes: ["work", "review"],
+        maxTraversals: 3,
+        continuationOutcome: "revise",
+        exitOutcome: "approve",
+        traversals: 2,
+      }],
+      terminalOutcomes: [{ node: "review", outcome: "approve" }],
+      stopReason: "progress-stalled",
+    }]);
+    const serialized = JSON.stringify(observed);
+    for (const secretText of ["private node prompt", "private review prompt", "private edge text", "private progress policy"]) {
+      expect(serialized).not.toContain(secretText);
+    }
+    expect(parseBenchmarkObservations(observed)).toBeDefined();
+  });
+
+  it("defaults loop traversals to zero and omits unknown stop reasons", async () => {
+    graphState.inventory = {
+      graphs: [
+        topologyGraph({
+          current: { attempts: [], loops: [{ id: "loop-a", traversals: -1 }], stop: { reason: "future-reason" } },
+          topology: {
+            edges: [],
+            loopGroups: [{
+              id: "loop-a", nodes: ["work"], maxTraversals: 2, continuationOutcome: "revise", exitOutcome: "approve",
+            }],
+            terminalOutcomes: [],
+          },
+        }),
+        topologyGraph({
+          graphId: "graph-no-loop-state",
+          current: { attempts: [], loops: [], stop: { reason: "unreachable-pending-node" } },
+          topology: {
+            edges: [],
+            loopGroups: [{
+              id: "missing-loop", nodes: ["work"], maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e",
+            }],
+            terminalOutcomes: [],
+          },
+        }),
+      ],
+      refused: [],
+      blocked: undefined,
+    };
+    const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
+    const graphs = v2Graphs(observed);
+    expect(graphs).toHaveLength(2);
+    const first = graphs.find(entry => entry.id === "graph-topology")!;
+    expect(first).not.toHaveProperty("stopReason");
+    expect(first.loopGroups[0]!.traversals).toBe(0);
+    const second = graphs.find(entry => entry.id === "graph-no-loop-state")!;
+    expect(second.loopGroups[0]!.traversals).toBe(0);
+    expect(second.stopReason).toBe("unreachable-pending-node");
+    expect(parseBenchmarkObservations(observed)).toBeDefined();
+  });
+
+  it("sanitizes control characters and bounds long topology labels", async () => {
+    const dirty = `\u0000bad\n${"x".repeat(260)}`;
+    graphState.inventory = {
+      graphs: [topologyGraph({
+        nodes: [{ nodeId: "work", agent: dirty, status: "settled" }],
+        topology: {
+          edges: [{ from: dirty, to: dirty, outcome: dirty }],
+          loopGroups: [{
+            id: dirty, nodes: [dirty], maxTraversals: 1, continuationOutcome: dirty, exitOutcome: dirty,
+          }],
+          terminalOutcomes: [{ nodeId: dirty, outcome: dirty }],
+        },
+      })],
+      refused: [],
+      blocked: undefined,
+    };
+    const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
+    const graph = v2Graphs(observed)[0]!;
+    expect(graph.nodes[0]!.agent.length).toBeLessThanOrEqual(200);
+    expect(graph.nodes[0]!.agent).not.toMatch(/[\u0000\n]/);
+    expect(graph.edges[0]!.from).toBe(graph.nodes[0]!.agent);
+    expect(graph.edges[0]!.to).not.toMatch(/[\u0000\n]/);
+    expect(graph.loopGroups[0]!.id.length).toBeLessThanOrEqual(200);
+    expect(graph.loopGroups[0]!.nodes[0]!.length).toBeLessThanOrEqual(200);
+    expect(graph.terminalOutcomes[0]!.outcome.length).toBeLessThanOrEqual(200);
+    expect(parseBenchmarkObservations(observed)).toBeDefined();
+  });
+
+  it("slices oversized topology arrays to the documented caps", async () => {
+    graphState.inventory = {
+      graphs: [topologyGraph({
+        nodes: Array.from({ length: 70 }, (_, index) => ({
+          nodeId: `n${index}`, agent: "worker", status: "pending",
+        })),
+        topology: {
+          edges: Array.from({ length: 140 }, (_, index) => ({ from: `n${index}`, to: "b", outcome: "done" })),
+          loopGroups: Array.from({ length: 20 }, (_, index) => ({
+            id: `l${index}`,
+            nodes: Array.from({ length: 70 }, (_, node) => `n${node}`),
+            maxTraversals: index,
+            continuationOutcome: "revise",
+            exitOutcome: "approve",
+          })),
+          terminalOutcomes: Array.from({ length: 70 }, (_, index) => ({ nodeId: `n${index}`, outcome: "done" })),
+        },
+      })],
+      refused: [],
+      blocked: undefined,
+    };
+    const observed = await collectBenchmarkObservations(input({ workspace: await workspace() }));
+    const graph = v2Graphs(observed)[0]!;
+    expect(graph.nodes).toHaveLength(64);
+    expect(graph.edges).toHaveLength(128);
+    expect(graph.loopGroups).toHaveLength(16);
+    expect(graph.loopGroups[0]!.nodes).toHaveLength(64);
+    expect(graph.terminalOutcomes).toHaveLength(64);
+    expect(parseBenchmarkObservations(observed)).toBeDefined();
+  });
+
+  it("degrades the graph section fail-soft when topology access fails", async () => {
+    const logs: string[] = [];
+    graphState.inventory = {
+      graphs: [{
+        graphId: "broken-topology",
+        phase: "complete",
+        current: { attempts: [], loops: [] },
+        nodes: [{ nodeId: "work", agent: "worker", status: "settled" }],
+      }],
+      refused: [],
+      blocked: undefined,
+    };
+    const observed = await collectBenchmarkObservations(input({
+      workspace: await workspace(),
+      log: message => logs.push(message),
+      accessors: { getLoopStates: () => [loop()] },
+    }));
+    expect(logs.join(" ")).toContain("graph observation failed");
+    expect(observed.graphs).toEqual([]);
+    expect(observed.loops).toHaveLength(1);
+    expect(observed.version).toBe(2);
+    expect(parseBenchmarkObservations(observed)).toBeDefined();
   });
 
   it("treats a blocked graph ledger as empty graph evidence rather than throwing", async () => {

@@ -1,12 +1,19 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, open, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
-import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "./types.ts";
+import type {
+  BenchmarkProgressSnapshot,
+  BenchmarkTurnOutput,
+  BenchmarkUsage,
+  BenchmarkWorkerRequest,
+  BenchmarkWorkerResult,
+} from "./types.ts";
 import { parseWorkerResult } from "./process-result.ts";
+import { removeBenchmarkTree } from "./cleanup.ts";
 import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
@@ -15,9 +22,18 @@ import {
   stopProcessGroup,
   waitForProcessGroupExit,
 } from "./process-control.ts";
+import {
+  isStalled,
+  observedProgressEvidence,
+  readProgressSnapshot,
+  redactProgressSnapshot,
+} from "./progress.ts";
+import { unknownUsage, zeroUsage } from "./usage.ts";
 
 const startupAllowanceMs = 10_000;
 const maximumResultBytes = 16 * 1024 * 1024;
+const defaultProgressPollMs = 250;
+const defaultStallTimeoutMs = 60_000;
 
 /**
  * Preflight the per-trial interaction request.
@@ -60,12 +76,25 @@ function interactionRequestProblem(request: BenchmarkWorkerRequest): string | un
 export interface BenchmarkWorkerOptions {
   signal?: AbortSignal;
   workerPath?: string;
+  /** Progress poll interval in ms (test seam; default 250, valid 1..5000). */
+  progressPollMs?: number;
+  /** Observational stall threshold in ms (default 60_000; runner passes the effective suite value). */
+  stallTimeoutMs?: number;
+  /** Clock seam for stall checks and progress elapsed time. */
+  now?: () => number;
+  /** Live progress callback; called for every accepted snapshot and once per stall transition. */
+  onProgress?: (update: { snapshot?: BenchmarkProgressSnapshot; stalled: boolean }) => void;
 }
 
-function failure(status: BenchmarkWorkerResult["status"], diagnostic: string, started: number,
-  terminationConfirmed = true): BenchmarkWorkerResult {
+function failure(
+  status: BenchmarkWorkerResult["status"],
+  diagnostic: string,
+  started: number,
+  terminationConfirmed = true,
+  usage: BenchmarkUsage = unknownUsage(),
+): BenchmarkWorkerResult {
   return { protocolVersion: 2, status, output: "", turns: [], stopReason: "not_started", diagnostic,
-    usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
+    usage,
     durationMs: Date.now() - started, terminationConfirmed };
 }
 
@@ -145,28 +174,30 @@ function workerPreflight(
   started: number,
 ): BenchmarkWorkerResult | undefined {
   if (options.signal?.aborted) {
-    return failure("cancelled", "The benchmark trial was cancelled before startup.", started);
+    return failure("cancelled", "The benchmark trial was cancelled before startup.", started, true, zeroUsage());
   }
   if (process.platform === "win32") {
-    return failure("invalid", "Benchmark process-tree termination is not supported on Windows.", started);
+    return failure("invalid", "Benchmark process-tree termination is not supported on Windows.", started, true, zeroUsage());
   }
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 - startupAllowanceMs) {
-    return failure("invalid", "The benchmark execution deadline is invalid.", started);
+    return failure("invalid", "The benchmark execution deadline is invalid.", started, true, zeroUsage());
   }
   if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
-    return failure("invalid", "The target preset request must pair a preset reference with a presets directory.", started);
+    return failure("invalid", "The target preset request must pair a preset reference with a presets directory.", started, true, zeroUsage());
   }
   if (request.preset !== undefined
     && (!BENCHMARK_PRESET_ID_PATTERN.test(request.preset.id)
       || !/^[a-f0-9]{64}$/.test(request.preset.digest)
       || (request.preset.source !== "suite" && request.preset.source !== "installed"))) {
-    return failure("invalid", "The target preset reference is invalid.", started);
+    return failure("invalid", "The target preset reference is invalid.", started, true, zeroUsage());
   }
   if (request.presetsDirectory !== undefined && !isAbsolute(request.presetsDirectory)) {
-    return failure("invalid", "The target presets directory must be an absolute path.", started);
+    return failure("invalid", "The target presets directory must be an absolute path.", started, true, zeroUsage());
   }
   const interactionProblem = interactionRequestProblem(request);
-  if (interactionProblem !== undefined) return failure("invalid", interactionProblem, started);
+  if (interactionProblem !== undefined) {
+    return failure("invalid", interactionProblem, started, true, zeroUsage());
+  }
   return undefined;
 }
 
@@ -195,12 +226,13 @@ function workerInvocationArgs(
   env: NodeJS.ProcessEnv,
   requestPath: string,
   resultPath: string,
+  progressPath: string,
 ): string[] {
   const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
   const workerPath = options.workerPath ?? fileURLToPath(new URL(`./hosts/dsh-worker.${extension}`, import.meta.url));
   const runtimeArgs = workerPath.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [];
   if (runtimeArgs.length) env.TSX_DISABLE_CACHE = "1";
-  return [...runtimeArgs, workerPath, requestPath, resultPath];
+  return [...runtimeArgs, workerPath, requestPath, resultPath, progressPath];
 }
 
 function observeWorkerProcess(child: ChildProcess): Promise<WorkerOutcome> {
@@ -208,6 +240,43 @@ function observeWorkerProcess(child: ChildProcess): Promise<WorkerOutcome> {
     child.once("error", () => resolve({ code: null, failed: true }));
     child.once("exit", (code) => resolve({ code, failed: false }));
   });
+}
+
+/**
+ * Synthesize the result of a worker that left no valid result.json, carrying
+ * the last accepted bounded progress snapshot (partial turns/output/usage)
+ * after confirmed termination.
+ */
+function synthesizeResult(
+  status: "cancelled" | "infra_error",
+  diagnostic: string,
+  started: number,
+  snapshot: BenchmarkProgressSnapshot | undefined,
+  terminationConfirmed = true,
+): BenchmarkWorkerResult {
+  const turns: BenchmarkTurnOutput[] = [];
+  let usage: BenchmarkUsage = unknownUsage();
+  if (snapshot !== undefined) {
+    for (const turn of snapshot.turns.outputs) {
+      turns.push({ index: turn.index, output: turn.output, chars: turn.output.length, truncated: turn.truncated });
+    }
+    if (!snapshot.turns.truncated && snapshot.currentTurn !== undefined && turns.length < 20) {
+      const turn = snapshot.currentTurn;
+      turns.push({ index: turn.index, output: turn.output, chars: turn.output.length, truncated: turn.truncated });
+    }
+    usage = snapshot.usage;
+  }
+  return {
+    protocolVersion: 2,
+    status,
+    output: turns.at(-1)?.output ?? "",
+    turns,
+    stopReason: turns.length > 0 ? "turn_failed" : "not_started",
+    usage,
+    durationMs: Date.now() - started,
+    terminationConfirmed,
+    diagnostic,
+  };
 }
 
 async function evaluateWorkerOutcome(input: {
@@ -218,28 +287,44 @@ async function evaluateWorkerOutcome(input: {
   expired: boolean;
   terminationConfirmed: boolean;
   lingering: boolean;
+  snapshot: BenchmarkProgressSnapshot | undefined;
 }): Promise<BenchmarkWorkerResult> {
   if (!input.terminationConfirmed) {
     return failure("infra_error", "The benchmark worker process group did not confirm termination.", input.started, false);
   }
   if (input.expired) {
-    return failure("infra_error", "The worker exceeded the outer deadline before completing initialization, execution and teardown.", input.started);
+    return synthesizeResult("infra_error",
+      "The worker exceeded the outer deadline before completing initialization, execution and teardown.",
+      input.started, input.snapshot);
   }
   if (input.outcome.failed || input.outcome.code !== 0) {
-    return failure("infra_error", "The benchmark worker exited unsuccessfully.", input.started);
+    // A worker that wrote an unconfirmed result before exiting non-zero must
+    // reach the runner's unconfirmed-termination abort path instead of being
+    // masked by a generic exit diagnostic.
+    try {
+      const parsed = await readResult(input.resultPath, input.request);
+      if (parsed !== undefined && !parsed.terminationConfirmed) {
+        return {
+          ...parsed,
+          status: "infra_error",
+          diagnostic: "The benchmark worker did not confirm host teardown.",
+        };
+      }
+    } catch { /* fall through to the exit diagnostic */ }
+    return synthesizeResult("infra_error", "The benchmark worker exited unsuccessfully.", input.started, input.snapshot);
   }
   if (input.lingering) {
-    return failure("infra_error", "The benchmark worker exited with descendant processes still running.", input.started);
+    return synthesizeResult("infra_error", "The benchmark worker exited with descendant processes still running.", input.started, input.snapshot);
   }
   try {
     let result = await readResult(input.resultPath, input.request) ??
-      failure("infra_error", "The benchmark worker result did not satisfy the protocol.", input.started);
+      synthesizeResult("infra_error", "The benchmark worker result did not satisfy the protocol.", input.started, input.snapshot);
     if (!result.terminationConfirmed) {
       result = { ...result, status: "infra_error", diagnostic: "The benchmark worker did not confirm host teardown." };
     }
     return result;
   } catch {
-    return failure("infra_error", "The benchmark worker result is missing or unreadable.", input.started);
+    return synthesizeResult("infra_error", "The benchmark worker result is missing or unreadable.", input.started, input.snapshot);
   }
 }
 
@@ -252,7 +337,8 @@ function cleanupControlDirectoryFailure(
 
 export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
   options: BenchmarkWorkerOptions = {}): Promise<BenchmarkWorkerResult> {
-  const started = Date.now();
+  const clock = options.now ?? (() => Date.now());
+  const started = clock();
   const preflight = workerPreflight(request, options, started);
   if (preflight) return preflight;
 
@@ -267,6 +353,53 @@ export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
   let forwardedValues: string[] = [];
   const unconfirmed = createUnconfirmedSignal();
   let result = failure("infra_error", "The benchmark worker could not be started.", started);
+  const progressPollMsRaw = options.progressPollMs ?? defaultProgressPollMs;
+  const progressPollMs = Number.isSafeInteger(progressPollMsRaw) && progressPollMsRaw >= 1 && progressPollMsRaw <= 5_000
+    ? progressPollMsRaw : defaultProgressPollMs;
+  const stallTimeoutMsRaw = options.stallTimeoutMs ?? defaultStallTimeoutMs;
+  const stallTimeoutMs = Number.isFinite(stallTimeoutMsRaw) && stallTimeoutMsRaw > 0 ? Math.trunc(stallTimeoutMsRaw) : defaultStallTimeoutMs;
+  let lastSnapshot: BenchmarkProgressSnapshot | undefined;
+  let lastAcceptedSequence = 0;
+  let lastAcceptedAt = started;
+  let snapshotCount = 0;
+  let stalled = false;
+  let polling = false;
+  let progressTimer: ReturnType<typeof setInterval> | undefined;
+  const emitProgress = (update: { snapshot?: BenchmarkProgressSnapshot; stalled: boolean }): void => {
+    try { options.onProgress?.(update); } catch { /* observer isolation */ }
+  };
+  const acceptLatestSnapshot = async (): Promise<void> => {
+    if (root === undefined) return;
+    const snapshot = await readProgressSnapshot(join(root, "progress.json"));
+    if (snapshot === undefined || snapshot.sequence <= lastAcceptedSequence) return;
+    lastAcceptedSequence = snapshot.sequence;
+    lastSnapshot = redactProgressSnapshot(snapshot, forwardedValues);
+    lastAcceptedAt = clock();
+    snapshotCount += 1;
+    emitProgress({ snapshot: lastSnapshot, stalled });
+  };
+  const poll = (): void => {
+    if (polling || root === undefined) return;
+    polling = true;
+    void (async () => {
+      try {
+        await acceptLatestSnapshot();
+        const stalledNow = isStalled({
+          now: clock(),
+          startedAt: started,
+          lastAcceptedAt,
+          ...(lastSnapshot !== undefined ? { lastSnapshot } : {}),
+          stallTimeoutMs,
+        });
+        if (stalledNow && !stalled) {
+          stalled = true;
+          emitProgress({ ...(lastSnapshot !== undefined ? { snapshot: lastSnapshot } : {}), stalled: true });
+        }
+      } finally {
+        polling = false;
+      }
+    })();
+  };
   const stop = (): Promise<boolean> => {
     if (child?.pid) stopped ??= stopProcessGroup(child.pid).then(confirmed => {
       if (!confirmed) unconfirmed.report();
@@ -282,25 +415,31 @@ export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
     await chmod(root, 0o700);
     const requestPath = join(root, "request.json");
     const resultPath = join(root, "result.json");
+    const progressPath = join(root, "progress.json");
     const env = await createIsolatedEnvironment(root, request.host.env);
     forwardedValues = collectForwardedEnvironmentValues(request, env);
     await writeFile(requestPath, JSON.stringify(request), { mode: 0o600 });
     if (!cancelled) {
-      const argv = workerInvocationArgs(options, env, requestPath, resultPath);
+      const argv = workerInvocationArgs(options, env, requestPath, resultPath, progressPath);
       child = spawn(process.execPath, argv, {
         cwd: request.workspace, env, detached: true, stdio: "ignore", shell: false,
       });
+      progressTimer = setInterval(poll, progressPollMs);
+      progressTimer.unref?.();
       exit = observeWorkerProcess(child);
       if (cancelled || options.signal?.aborted) abort();
       deadline = setTimeout(() => { expired = true; void stop(); }, request.timeoutMs + startupAllowanceMs);
       const outcome = await Promise.race([exit, unconfirmed.promise]);
       clearTimeout(deadline);
+      if (progressTimer !== undefined) { clearInterval(progressTimer); progressTimer = undefined; }
       // Loader helpers may need a scheduling turn to exit after their worker.
       const lingering = child.pid !== undefined && !await waitForProcessGroupExit(child.pid, TERMINATION_GRACE_MS);
       if (lingering) await stop();
       terminationConfirmed = stopped ? await stopped : true;
+      await acceptLatestSnapshot();
       result = await evaluateWorkerOutcome({
         request, resultPath, started, outcome, expired, terminationConfirmed, lingering,
+        snapshot: lastSnapshot,
       });
     }
   } catch {
@@ -309,14 +448,29 @@ export async function runBenchmarkWorker(request: BenchmarkWorkerRequest,
     result = failure("infra_error", "The benchmark worker could not complete its process lifecycle.", started, terminationConfirmed);
   } finally {
     clearTimeout(deadline);
+    if (progressTimer !== undefined) { clearInterval(progressTimer); progressTimer = undefined; }
     if (stopped) terminationConfirmed = await stopped;
     if (root && terminationConfirmed) {
-      try { await rm(root, { recursive: true, force: true }); }
+      try { await removeBenchmarkTree(root); }
       catch { result = cleanupControlDirectoryFailure(started, terminationConfirmed); }
     }
     options.signal?.removeEventListener("abort", abort);
   }
-  return cancelled
-    ? failure("cancelled", "The benchmark trial was cancelled.", started, terminationConfirmed)
-    : redactEnvironmentValues(result, forwardedValues);
+  if (cancelled) {
+    result = terminationConfirmed
+      ? synthesizeResult("cancelled", "The benchmark trial was cancelled.", started, lastSnapshot)
+      : failure("cancelled", "The benchmark trial was cancelled.", started, false);
+  }
+  // Only a confirmed worker outcome carries progress evidence; an unconfirmed
+  // process group is never trusted with a snapshot merge or progress summary.
+  if (result.terminationConfirmed) {
+    const evidence = observedProgressEvidence({
+      snapshots: snapshotCount,
+      ...(lastSnapshot !== undefined ? { lastSnapshot } : {}),
+      stalled,
+      stallTimeoutMs,
+    });
+    if (evidence !== undefined) result = { ...result, progress: evidence };
+  }
+  return redactEnvironmentValues(result, forwardedValues);
 }

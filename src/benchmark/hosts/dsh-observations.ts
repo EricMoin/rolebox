@@ -23,7 +23,7 @@ import type {
   BenchmarkInteractionRequest,
   BenchmarkObservations,
 } from "../types.ts";
-import { parseBenchmarkObservations } from "../observations.ts";
+import { parseBenchmarkObservations, type BenchmarkObservationsV2 } from "../observations.ts";
 
 export interface ObservationAccessors {
   getLoopStates?(): readonly LoopState[];
@@ -58,6 +58,11 @@ const MAX_LIST = 64;
 const MAX_GRAPHS = 32;
 const MAX_LOOPS = 32;
 const MAX_GRAPH_NODES = 64;
+const MAX_GRAPH_EDGES = 128;
+const MAX_GRAPH_LOOP_GROUPS = 16;
+const MAX_LOOP_MEMBERS = 64;
+const MAX_TERMINAL_OUTCOMES = 64;
+const GRAPH_STOP_REASONS = new Set(["loop-exhausted", "progress-stalled", "unreachable-pending-node"]);
 /** Bound the session-id working set; `subagents.sessions` still counts every unique id. */
 const MAX_SESSION_IDS = 512;
 /** Keys the observation schema refuses when used as record keys. */
@@ -149,12 +154,24 @@ function observeInteractions(
   const simulator = input.request.simulator;
   if (evidence.responder === "script" || simulator === undefined) return base;
   const asks = evidence.asks.map((ask) => ask.simulator);
-  const usage = asks.flatMap((ask) => (ask?.usage !== undefined
-    && ask.usage.source === "host"
-    && typeof ask.usage.inputTokens === "number"
-    && typeof ask.usage.outputTokens === "number" ? [ask.usage] : []));
   const totalAsks = evidence.asks.length + evidence.droppedAsks;
-  const complete = totalAsks > 0 && usage.length === totalAsks;
+  // Only complete (or legacy complete-host) observations contribute numbers; a
+  // partial, unknown or confirmed-zero ask is never presented as a complete sum.
+  const contributions = asks.map((ask) => {
+    const entry = ask?.usage;
+    if (entry === undefined) return undefined;
+    if (entry.coverage === undefined) {
+      if (entry.source !== "host") return undefined;
+      if (typeof entry.inputTokens !== "number" || typeof entry.outputTokens !== "number") return undefined;
+      return { inputTokens: entry.inputTokens, outputTokens: entry.outputTokens };
+    }
+    if (entry.coverage.status === "none") return { inputTokens: 0, outputTokens: 0 };
+    if (entry.coverage.status !== "complete" || entry.source !== "host") return undefined;
+    if (typeof entry.inputTokens !== "number" || typeof entry.outputTokens !== "number") return undefined;
+    return { inputTokens: entry.inputTokens, outputTokens: entry.outputTokens };
+  });
+  const usable = contributions.filter((entry): entry is { inputTokens: number; outputTokens: number } => entry !== undefined);
+  const complete = totalAsks > 0 && usable.length === totalAsks;
   return {
     ...base,
     simulator: {
@@ -162,8 +179,8 @@ function observeInteractions(
       preset: simulator.preset?.id ?? null,
       roleVerified: simulator.roleId !== undefined && asks.some((ask) => ask?.roleVerified === true),
       presetVerified: simulator.preset !== undefined && asks.some((ask) => ask?.presetVerified === true),
-      inputTokens: complete ? usage.reduce((total, entry) => total + (entry.inputTokens ?? 0), 0) : null,
-      outputTokens: complete ? usage.reduce((total, entry) => total + (entry.outputTokens ?? 0), 0) : null,
+      inputTokens: complete ? usable.reduce((total, entry) => total + entry.inputTokens, 0) : null,
+      outputTokens: complete ? usable.reduce((total, entry) => total + entry.outputTokens, 0) : null,
     },
   };
 }
@@ -198,24 +215,56 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
   }
 
   // Graph ledger.
-  let graphs: BenchmarkObservations["graphs"] = [];
+  let graphs: BenchmarkObservationsV2["graphs"] = [];
   try {
     const inventory = queryGraphs(graphStoreRoot(getDataDir(), input.workspace));
     if (!inventory.blocked && inventory.refused.length === 0) {
-      graphs = inventory.graphs.map((graph) => ({
-        id: clean(graph.graphId),
-        phase: (["ready", "executing", "complete", "stopped"].includes(graph.phase)
-          ? graph.phase : "ready") as "ready" | "executing" | "complete" | "stopped",
-        attempts: graph.current?.attempts.length ?? 0,
-        loops: graph.current?.loops.length ?? 0,
-        // Nodes keep declaration order so index selectors stay meaningful;
-        // only the documented 64-entry cap is applied.
-        nodes: graph.nodes.slice(0, MAX_GRAPH_NODES).map((node) => ({
-          id: clean(node.nodeId),
-          status: node.status,
-          ...(node.outcomeId ? { outcome: clean(node.outcomeId) } : {}),
-        })),
-      }))
+      graphs = inventory.graphs.map((graph) => {
+        const loopTraversals = graph.current?.loops ?? [];
+        const stopReason = graph.current?.stop?.reason;
+        return {
+          id: clean(graph.graphId),
+          phase: (["ready", "executing", "complete", "stopped"].includes(graph.phase)
+            ? graph.phase : "ready") as "ready" | "executing" | "complete" | "stopped",
+          attempts: graph.current?.attempts.length ?? 0,
+          loops: graph.current?.loops.length ?? 0,
+          // Nodes keep declaration order so index selectors stay meaningful;
+          // only the documented 64-entry cap is applied.
+          nodes: graph.nodes.slice(0, MAX_GRAPH_NODES).map((node) => ({
+            id: clean(node.nodeId),
+            agent: clean(node.agent),
+            status: node.status,
+            ...(node.outcomeId ? { outcome: clean(node.outcomeId) } : {}),
+          })),
+          // Topology keeps compiled declaration order (edges/loop groups) and
+          // the compiler's canonical terminal order; arrays stay bounded and
+          // labels sanitized like every other observation label.
+          edges: graph.topology.edges.slice(0, MAX_GRAPH_EDGES).map((edge) => ({
+            from: clean(edge.from),
+            to: clean(edge.to),
+            outcome: clean(edge.outcome),
+          })),
+          loopGroups: graph.topology.loopGroups.slice(0, MAX_GRAPH_LOOP_GROUPS).map((loop) => {
+            const traversals = loopTraversals.find((candidate) => candidate.id === loop.id)?.traversals;
+            return {
+              id: clean(loop.id),
+              nodes: loop.nodes.slice(0, MAX_LOOP_MEMBERS).map(clean),
+              maxTraversals: loop.maxTraversals,
+              continuationOutcome: clean(loop.continuationOutcome),
+              exitOutcome: clean(loop.exitOutcome),
+              traversals: typeof traversals === "number" && Number.isSafeInteger(traversals) && traversals >= 0
+                ? traversals : 0,
+            };
+          }),
+          terminalOutcomes: graph.topology.terminalOutcomes.slice(0, MAX_TERMINAL_OUTCOMES).map((terminal) => ({
+            node: clean(terminal.nodeId),
+            outcome: clean(terminal.outcome),
+          })),
+          ...(typeof stopReason === "string" && GRAPH_STOP_REASONS.has(stopReason)
+            ? { stopReason: stopReason as "loop-exhausted" | "progress-stalled" | "unreachable-pending-node" }
+            : {}),
+        };
+      })
         .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
         // Bounded evidence: a trial that declares more graphs keeps the first 32
         // id-sorted entries so the saved record always satisfies its schema.
@@ -309,8 +358,8 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
   const graphNodes = graphs.reduce((sum, graph) => sum + graph.nodes.length, 0);
   const teamMembers = team.members;
 
-  const candidate: BenchmarkObservations = {
-    version: 1,
+  const candidate: BenchmarkObservationsV2 = {
+    version: 2,
     turns: { count: input.turns.count, completed: input.turns.completed },
     tools: { total: input.tools.total, errors: input.tools.errors, byName: countNames(input.tools.byName) },
     team,
@@ -331,7 +380,7 @@ export async function collectBenchmarkObservations(input: ObservationInput): Pro
   if (validated) return validated;
   log("observation tree fell outside its schema bounds; variable sections were cleared");
   return {
-    version: 1,
+    version: 2,
     turns: candidate.turns,
     tools: candidate.tools,
     team: {

@@ -21,7 +21,9 @@ describe("bounded observation schema", () => {
   });
 
   it.each([
-    ["missing version", { ...observations(), version: 2 }],
+    ["missing version", { ...observations(), version: undefined }],
+    ["unknown version", { ...observations(), version: 3 }],
+    ["version 2 graph missing topology", { ...observations(), version: 2, graphs: [{ id: "g", phase: "ready", attempts: 0, loops: 0, nodes: [] }] }],
     ["unknown field", { ...observations(), extra: true }],
     ["negative counter", { ...observations(), turns: { count: -1, completed: 0 } }],
     ["fractional counter", { ...observations(), tools: { total: 1.5, errors: 0, byName: {} } }],
@@ -56,6 +58,127 @@ describe("bounded observation schema", () => {
     for (const value of [undefined, null, [], "x", 1, true]) {
       expect(parseBenchmarkObservations(value)).toBeUndefined();
     }
+  });
+});
+
+describe("version 2 graph topology schema", () => {
+  function v2Graph(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: "g",
+      phase: "complete",
+      attempts: 1,
+      loops: 1,
+      nodes: [{ id: "work", agent: "worker", status: "settled", outcome: "done" }],
+      edges: [{ from: "work", to: "review", outcome: "done" }],
+      loopGroups: [{
+        id: "loop-a",
+        nodes: ["work", "review"],
+        maxTraversals: 3,
+        continuationOutcome: "revise",
+        exitOutcome: "approve",
+        traversals: 1,
+      }],
+      terminalOutcomes: [{ node: "review", outcome: "approve" }],
+      stopReason: "loop-exhausted",
+      ...overrides,
+    };
+  }
+
+  function v2Observations(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return { ...observations(), version: 2, ...overrides };
+  }
+
+  it("accepts a complete version 2 tree with topology, stop reasons and optional empty graphs", () => {
+    for (const stopReason of ["loop-exhausted", "progress-stalled", "unreachable-pending-node", undefined]) {
+      const value = v2Observations({
+        graphs: [v2Graph(stopReason === undefined ? { stopReason: undefined } : { stopReason })],
+      });
+      expect(parseBenchmarkObservations(value)).toEqual(value);
+    }
+    const empty = v2Observations();
+    expect(parseBenchmarkObservations(empty)).toEqual(empty);
+    // Version 1 remains accepted byte-for-byte and is never silently upgraded.
+    expect(parseBenchmarkObservations(observations())).toEqual(observations());
+  });
+
+  it("rejects version 2 graphs missing agents or topology arrays", () => {
+    const mutations: Array<Record<string, unknown>> = [
+      v2Graph({ nodes: [{ id: "work", status: "settled" }] }),
+      v2Graph({ nodes: [{ id: "work", agent: "worker", status: "settled", extra: true }] }),
+      v2Graph({ edges: undefined }),
+      v2Graph({ edges: [{ from: "work", to: "review" }] }),
+      v2Graph({ loopGroups: undefined }),
+      v2Graph({ loopGroups: [{ id: "l", nodes: ["work"], maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e" }] }),
+      v2Graph({ terminalOutcomes: undefined }),
+      v2Graph({ terminalOutcomes: [{ node: "review" }] }),
+      v2Graph({ stopReason: "cancelled" }),
+      v2Graph({ extra: true }),
+    ];
+    for (const graph of mutations) {
+      expect(parseBenchmarkObservations(v2Observations({ graphs: [graph] })), JSON.stringify(graph)).toBeUndefined();
+    }
+  });
+
+  it("rejects version 1 graphs carrying version 2 topology fields", () => {
+    const legacy = observations();
+    const withAgent = {
+      ...legacy,
+      graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", agent: "worker", status: "settled" }] }],
+    };
+    expect(parseBenchmarkObservations(withAgent)).toBeUndefined();
+    const withEdges = {
+      ...legacy,
+      graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [], edges: [] }],
+    };
+    expect(parseBenchmarkObservations(withEdges)).toBeUndefined();
+  });
+
+  it("enforces every version 2 topology cap", () => {
+    const mutations: Array<Record<string, unknown>> = [
+      v2Graph({ edges: Array.from({ length: 129 }, (_, index) => ({ from: `a${index}`, to: "b", outcome: "done" })) }),
+      v2Graph({ loopGroups: Array.from({ length: 17 }, (_, index) => ({
+        id: `l${index}`, nodes: ["n"], maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e", traversals: 0,
+      })) }),
+      v2Graph({ loopGroups: [{
+        id: "l", nodes: Array.from({ length: 65 }, (_, index) => `n${index}`),
+        maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e", traversals: 0,
+      }] }),
+      v2Graph({ terminalOutcomes: Array.from({ length: 65 }, (_, index) => ({ node: `n${index}`, outcome: "done" })) }),
+      v2Graph({ nodes: Array.from({ length: 65 }, (_, index) => ({ id: `n${index}`, agent: "worker", status: "pending" })) }),
+      v2Graph({ loopGroups: [{
+        id: "l", nodes: ["n"], maxTraversals: -1, continuationOutcome: "c", exitOutcome: "e", traversals: 0,
+      }] }),
+      v2Graph({ loopGroups: [{
+        id: "l", nodes: ["n"], maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e", traversals: -1,
+      }] }),
+    ];
+    for (const graph of mutations) {
+      expect(parseBenchmarkObservations(v2Observations({ graphs: [graph] })), JSON.stringify(graph).slice(0, 80)).toBeUndefined();
+    }
+    const tooManyGraphs = {
+      ...v2Observations(),
+      graphs: Array.from({ length: 33 }, (_, index) => v2Graph({ id: `g${index}` })),
+    };
+    expect(parseBenchmarkObservations(tooManyGraphs)).toBeUndefined();
+    // Labels stay bounded in the new topology fields too.
+    for (const graph of [
+      v2Graph({ nodes: [{ id: "work", agent: "a".repeat(201), status: "settled" }] }),
+      v2Graph({ edges: [{ from: "a".repeat(201), to: "b", outcome: "done" }] }),
+      v2Graph({ loopGroups: [{
+        id: "l", nodes: ["a".repeat(201)], maxTraversals: 1, continuationOutcome: "c", exitOutcome: "e", traversals: 0,
+      }] }),
+      v2Graph({ terminalOutcomes: [{ node: "n", outcome: "o".repeat(201) }] }),
+    ]) {
+      expect(parseBenchmarkObservations(v2Observations({ graphs: [graph] }))).toBeUndefined();
+    }
+  });
+
+  it("rejects reserved record keys in version 2 records too", () => {
+    const value = JSON.parse(JSON.stringify(v2Observations({
+      graphs: [v2Graph()],
+      tools: { total: 1, errors: 0, byName: JSON.parse('{"__proto__":1}') },
+    }))) as Record<string, unknown>;
+    expect(parseBenchmarkObservations(value)).toBeUndefined();
   });
 });
 

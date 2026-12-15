@@ -50,6 +50,26 @@ function jsonOutput<T = Record<string, unknown>>(output: string): T {
   return JSON.parse(output.slice(output.indexOf("{")));
 }
 
+async function fullChainMatrix(): Promise<string> {
+  const suite = await fullChain();
+  const suitePath = join(suite, "suite.yaml");
+  const config = load(await readFile(suitePath, "utf8")) as { target: Record<string, unknown>; candidates?: unknown[]; schedule?: unknown };
+  const target = config.target as { role: string; teammates: string[]; provider: string; model: string; preset?: string };
+  const candidate = (id: string) => ({
+    id,
+    role: target.role,
+    teammates: target.teammates,
+    provider: target.provider,
+    model: target.model,
+    ...(target.preset !== undefined ? { preset: target.preset } : {}),
+  });
+  config.candidates = [candidate("second"), candidate("first")];
+  delete (config as { target?: unknown }).target;
+  config.schedule = { mode: "sequential" };
+  await writeFile(suitePath, dump(config));
+  return suite;
+}
+
 async function fullChain(): Promise<string> {
   const suite = join(root, "full-chain");
   const initialized = await cli("init", suite, "--template", "full-chain");
@@ -382,4 +402,53 @@ describe.skipIf(!presetCliAvailable)("bench test-graders with agent presets (off
       await writeFile(suitePath, original);
     }
   }, 90_000);
+});
+
+
+describe("bench test-graders CLI (matrix suites)", () => {
+  it("validates a matrix suite and runs the shared grader self-tests offline", async () => {
+    const suite = await fullChainMatrix();
+    const validation = await cli("validate", suite);
+    expect(validation.code, validation.stderr).toBe(0);
+    const validated = jsonOutput<{
+      valid: boolean; suite: string; cases: number; trials: number;
+      candidates?: Array<{ id: string; primaryRoleId: string; roles: Array<{ id: string; digest: string }>; roleDigest: string; provider: string; model: string }>;
+      schedule?: { mode: string };
+      primaryRoleId?: string; roles?: unknown; roleDigest?: string;
+      presets?: { target: string | null; candidates?: Record<string, string> };
+      judgeRole?: string;
+    }>(validation.stdout);
+    expect(validated).toMatchObject({
+      valid: true, suite: "full-chain", cases: 14, trials: 28,
+      schedule: { mode: "sequential" },
+      presets: { target: null },
+      judgeRole: "judge",
+    });
+    expect(validated.candidates?.map((entry) => entry.id)).toEqual(["first", "second"]);
+    for (const candidate of validated.candidates!) {
+      expect(candidate).toMatchObject({
+        primaryRoleId: "coordinator", provider: "example-provider", model: "model-name",
+      });
+      expect(candidate.roles.map((role) => role.id)).toContain("coordinator");
+      expect(candidate.roles.map((role) => role.id)).toContain("reviewer");
+      expect(candidate.roleDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(candidate).not.toHaveProperty("targetPreset");
+    }
+    // Matrix validate output replaces the single-primary view instead of reporting one misleading role.
+    expect(validated).not.toHaveProperty("primaryRoleId");
+    expect(validated).not.toHaveProperty("roles");
+    expect(validated).not.toHaveProperty("roleDigest");
+    expect(validated.presets?.candidates).toEqual({});
+
+    const json = await cli("test-graders", suite);
+    expect(json.code, json.stderr).toBe(0);
+    const report = jsonOutput<{ suite: string; tests: Array<{ id: string; matched: boolean }>; coverage: { complete: boolean } }>(json.stdout);
+    expect(report.suite).toBe("full-chain");
+    expect(report.tests).toHaveLength(21);
+    expect(report.tests.every((test) => test.matched)).toBe(true);
+    expect(report.coverage.complete).toBe(true);
+    const text = await cli("test-graders", suite, "--format", "text");
+    expect(text.code, text.stderr).toBe(0);
+    expect(text.stdout).toContain("Coverage: complete; 21/21 tests matched");
+  }, 60_000);
 });

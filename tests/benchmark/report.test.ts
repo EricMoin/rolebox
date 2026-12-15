@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 import { createBenchmarkInteractionResponder, foldInteractionScript } from "../../src/benchmark/interaction.ts";
-import { parseBenchmarkRunRecord, renderBenchmarkHtml, summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
-import type { BenchmarkInteractionAsk, BenchmarkRunRecord, BenchmarkTrial } from "../../src/benchmark/types.ts";
-import { completedResult, observations, role, runRecord, trial, withRoles } from "./fixtures/records.ts";
+import { describeBenchmarkJudgeTrials, parseBenchmarkRunRecord, renderBenchmarkHtml, summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
+import type { BenchmarkInteractionAsk, BenchmarkRunBudgetRecord, BenchmarkRunRecord, BenchmarkTrial, BenchmarkUsage } from "../../src/benchmark/types.ts";
+import { collectBudgetEntries, evaluateBenchmarkBudget, initialBudgetRecord } from "../../src/benchmark/budget.ts";
+import { buildProgressSnapshot, progressEvidence } from "../../src/benchmark/progress.ts";
+import { completedResult, judgeAssertion, matrixRunRecord, observations, role, ROLE_DIGEST, runRecord, trial, withRoles } from "./fixtures/records.ts";
 import { presetActivation } from "./fixtures/presets.ts";
 
 function record(trials: BenchmarkTrial[], overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord {
@@ -1171,5 +1173,1122 @@ describe("benchmark interaction reports", () => {
     expect(errorOf(record([inconsistent], {
       caseIds: ["one"], repetitions: 1, plannedTrials: 1, status: "incomplete", interaction: scriptCondition,
     }))).toContain("not internally consistent");
+  });
+});
+
+describe("benchmark final reply records", () => {
+  function finalReplyRecord(): BenchmarkRunRecord {
+    const value = trial("one", 0, true);
+    value.result = {
+      ...value.result,
+      output: "WAITING_DECLARED",
+      turns: [{ index: 0, output: "WAITING_DECLARED", chars: "WAITING_DECLARED".length, truncated: false }],
+      finalReply: { output: "FINAL_REPLY", chars: "FINAL_REPLY".length, truncated: false, source: "rolebox", turn: 2 },
+    };
+    return record([value], { caseIds: ["one"], repetitions: 1, plannedTrials: 1 });
+  }
+
+  it("validates and renders a final reply alongside the driven turns", () => {
+    const original = finalReplyRecord();
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(original)));
+    expect(parsed).toEqual(original);
+    expect(summarizeBenchmarkRun(parsed)).toMatchObject({ successRate: 1, passedTrials: 1 });
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("<h3>Final reply</h3>");
+    expect(html).toContain("Async wake source: rolebox; turn 3");
+    expect(html).toContain("<pre>FINAL_REPLY</pre>");
+    expect(html).toContain("<h3>Driven turns</h3>");
+    expect(html).toContain("<pre>WAITING_DECLARED</pre>");
+
+    // Old records without a final reply render the last driven output block.
+    const legacy = trial("one", 0, true);
+    legacy.result = { ...legacy.result, output: "WAITING_DECLARED", turns: [{ index: 0, output: "WAITING_DECLARED", chars: 16, truncated: false }] };
+    const legacyParsed = parseBenchmarkRunRecord(record([legacy], { caseIds: ["one"], repetitions: 1, plannedTrials: 1 }));
+    const legacyHtml = renderBenchmarkHtml(legacyParsed);
+    expect(legacyHtml).not.toContain("Final reply");
+    expect(legacyHtml).toContain("<pre>WAITING_DECLARED</pre>");
+  });
+
+  it("rejects contradictory final reply evidence", () => {
+    const mutations: Array<(value: BenchmarkTrial) => void> = [
+      value => { value.result.finalReply!.chars = 4; },
+      value => { value.result.finalReply!.output = ""; value.result.finalReply!.chars = 0; },
+      value => { value.result.finalReply!.source = "user" as never; },
+      value => { value.result.finalReply!.turn = -1; },
+      value => { value.result.finalReply!.truncated = "no" as never; },
+      value => { (value.result.finalReply as unknown as Record<string, unknown>).extra = true; },
+      value => { value.result.status = "task_failure"; value.result.stopReason = "turn_failed"; value.grade = { verdict: "fail", assertions: [] }; },
+      value => { value.result.turns = []; value.result.output = ""; },
+    ];
+    for (const mutate of mutations) {
+      const run = finalReplyRecord();
+      mutate(run.trials[0]!);
+      expect(() => parseBenchmarkRunRecord(run)).toThrow();
+    }
+  });
+});
+
+describe("benchmark judge target and workspace evidence", () => {
+  function evidenceRecord(judgeExtra: Record<string, unknown>, overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord {
+    const value = trial("one", 0, true);
+    value.grade = {
+      verdict: "pass",
+      assertions: [{
+        kind: "llm_judge", passed: true,
+        judge: {
+          verdict: "pass", score: 0.9, reason: "Good.", evidence: [],
+          outputDigest: "e".repeat(64), inputTruncated: false, ...judgeExtra,
+        },
+      }],
+    };
+    return record([value], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 },
+      ...overrides,
+    });
+  }
+  const target = { roleId: "example-role", displayName: "Example Reviewer", roleDigest: ROLE_DIGEST };
+  const workspace = {
+    budgetChars: 2048, includePaths: ["src/core.mjs"], includedPaths: ["src/core.mjs"],
+    missingPaths: [], includedCount: 1, omittedCount: 0, truncated: false, redacted: false,
+  };
+
+  it("validates target identity against the record and renders it", () => {
+    const original = evidenceRecord({ target });
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(original)));
+    expect(parsed.trials[0]!.grade.assertions[0]!.judge?.target).toEqual(target);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Judge target: role example-role (Example Reviewer); role digest " + ROLE_DIGEST);
+    // Old records with judge evidence but no target remain valid.
+    expect(parseBenchmarkRunRecord(evidenceRecord({})).trials[0]!.grade.assertions[0]!.judge?.target).toBeUndefined();
+  });
+
+  it("rejects target identity that contradicts the run record", () => {
+    const mutations: Array<Record<string, unknown>> = [
+      { ...target, roleId: "other-role" },
+      { ...target, roleDigest: "0".repeat(64) },
+      { ...target, displayName: "bad\u0000name" },
+      { ...target, extra: true },
+      { ...target, preset: { id: "focused", source: "suite", digest: "f".repeat(64) } },
+    ];
+    for (const invalid of mutations) {
+      expect(() => parseBenchmarkRunRecord(evidenceRecord({ target: invalid })), JSON.stringify(invalid)).toThrow();
+    }
+    expect(() => parseBenchmarkRunRecord(evidenceRecord({ target: { ...target, roleDigest: "0".repeat(64) } })))
+      .toThrow("does not match its role");
+    expect(() => parseBenchmarkRunRecord(evidenceRecord({ target: { ...target, roleId: "other-role" } })))
+      .toThrow("does not name the primary role");
+    // A preset identity must match the selected target preset.
+    const run = evidenceRecord({
+      target: { ...target, preset: { id: "focused", source: "suite", digest: "f".repeat(64) } },
+    }, { targetPreset: { id: "focused", source: "suite", digest: "f".repeat(64) } });
+    expect(parseBenchmarkRunRecord(run).trials[0]!.grade.assertions[0]!.judge?.target?.preset?.id).toBe("focused");
+    const wrongPreset = evidenceRecord({
+      target: { ...target, preset: { id: "strict", source: "suite", digest: "f".repeat(64) } },
+    }, { targetPreset: { id: "focused", source: "suite", digest: "f".repeat(64) } });
+    expect(() => parseBenchmarkRunRecord(wrongPreset)).toThrow("does not match the selected target preset");
+  });
+
+  it("validates workspace summary metadata and renders it", () => {
+    const original = evidenceRecord({ workspace });
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(original)));
+    expect(parsed.trials[0]!.grade.assertions[0]!.judge?.workspace).toEqual(workspace);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Judge workspace evidence: budget 2048; selected src/core.mjs; included 1; omitted 0; included paths src/core.mjs; missing paths none");
+    expect(html).not.toContain("redacted");
+    // missingPaths must be a subset of includePaths, so include the missing path explicitly.
+    const validMissing = evidenceRecord({ workspace: { ...workspace, includePaths: ["src/core.mjs", "gone.txt"], missingPaths: ["gone.txt"] } });
+    expect(parseBenchmarkRunRecord(validMissing).trials[0]!.grade.assertions[0]!.judge?.workspace?.missingPaths)
+      .toEqual(["gone.txt"]);
+    const htmlFlags = renderBenchmarkHtml(evidenceRecord({ workspace: { ...workspace, truncated: true, redacted: true } }));
+    expect(htmlFlags).toContain("truncated");
+    expect(htmlFlags).toContain("redacted");
+  });
+
+  it("rejects malformed workspace summary metadata", () => {
+    const mutations: Array<Record<string, unknown>> = [
+      { ...workspace, budgetChars: 1_023 },
+      { ...workspace, budgetChars: 65_537 },
+      { ...workspace, budgetChars: 2_048.5 },
+      { ...workspace, includePaths: ["src/core.mjs", "src/core.mjs"] },
+      { ...workspace, includePaths: ["src/core.mjs"], missingPaths: ["other.txt"] },
+      { ...workspace, includePaths: ["../escape"] },
+      { ...workspace, includedCount: -1 },
+      { ...workspace, omittedCount: 1.5 },
+      { ...workspace, truncated: "yes" },
+      { ...workspace, extra: true },
+    ];
+    for (const invalid of mutations) {
+      expect(() => parseBenchmarkRunRecord(evidenceRecord({ workspace: invalid })), JSON.stringify(invalid)).toThrow();
+    }
+    expect(() => parseBenchmarkRunRecord(evidenceRecord({
+      workspace: { ...workspace, includePaths: ["src/core.mjs", "src/core.mjs"] },
+    }))).toThrow("duplicate selected paths");
+    expect(() => parseBenchmarkRunRecord(evidenceRecord({
+      workspace: { ...workspace, missingPaths: ["other.txt"] },
+    }))).toThrow("must be selected paths");
+  });
+});
+
+describe("benchmark observation version records", () => {
+  function observationsRecord(value: unknown): BenchmarkRunRecord {
+    const item = trial("one", 0, true);
+    item.result = { ...item.result, observations: value as never };
+    return record([item], { caseIds: ["one"], repetitions: 1, plannedTrials: 1 });
+  }
+
+  it("accepts and renders version 1 observations unchanged", () => {
+    const legacy = observations({
+      graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", status: "settled", outcome: "done" }] }],
+    });
+    const parsed = parseBenchmarkRunRecord(observationsRecord(legacy));
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("n=settled(done)");
+    expect(html).not.toContain("node agents");
+  });
+
+  it("accepts and renders version 2 graph topology", () => {
+    const modern = {
+      ...observations(),
+      version: 2 as const,
+      graphs: [{
+        id: "g", phase: "complete" as const, attempts: 2, loops: 1,
+        nodes: [
+          { id: "work", agent: "worker-role", status: "settled" as const, outcome: "done" },
+          { id: "review", agent: "reviewer-role", status: "settled" as const, outcome: "approve" },
+        ],
+        edges: [{ from: "work", to: "review", outcome: "done" }],
+        loopGroups: [{
+          id: "loop-a", nodes: ["work", "review"], maxTraversals: 3,
+          continuationOutcome: "revise", exitOutcome: "approve", traversals: 2,
+        }],
+        terminalOutcomes: [{ node: "review", outcome: "approve" }],
+        stopReason: "progress-stalled" as const,
+      }],
+    };
+    const parsed = parseBenchmarkRunRecord(observationsRecord(modern));
+    expect(parsed.trials[0]!.result.observations?.version).toBe(2);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("work=settled(done)");
+    expect(html).toContain("node agents work=worker-role, review=reviewer-role");
+    expect(html).toContain("edges work→review(done)");
+    expect(html).toContain("loop groups loop-a[work, review; max 3; traversals 2; continue revise; exit approve]");
+    expect(html).toContain("terminal outcomes review(approve)");
+    expect(html).toContain("stop reason progress-stalled");
+  });
+
+  it("rejects malformed or unknown observation versions", () => {
+    expect(() => parseBenchmarkRunRecord(observationsRecord({ ...observations(), version: 3 }))).toThrow();
+    expect(() => parseBenchmarkRunRecord(observationsRecord({
+      ...observations(),
+      version: 2,
+      graphs: [{ id: "g", phase: "complete", attempts: 1, loops: 0, nodes: [{ id: "n", status: "settled" }] }],
+    }))).toThrow();
+  });
+});
+
+
+const judgeConfig = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+
+function judgedTrial(
+  caseId: string,
+  repetition: number,
+  assertions: BenchmarkTrial["grade"]["assertions"],
+  options: { verdict?: "pass" | "fail" | "unscored"; error?: string; result?: Partial<BenchmarkTrial["result"]>; presetActivation?: BenchmarkTrial["result"]["presetActivation"] } = {},
+): BenchmarkTrial {
+  const value = trial(caseId, repetition, true);
+  value.grade = {
+    verdict: options.verdict ?? (assertions.every((item) => item.passed && !item.skipped) ? "pass" : "fail"),
+    assertions,
+    ...(options.error !== undefined ? { error: options.error } : {}),
+  };
+  if (options.result) value.result = { ...value.result, ...options.result };
+  if (options.presetActivation) value.result = { ...value.result, presetActivation: options.presetActivation };
+  return value;
+}
+
+describe("benchmark continuous judge scores", () => {
+  it("aggregates multiple judge assertions per trial with equal-case weighting and exact denominators", () => {
+    const run = record([
+      judgedTrial("multi", 0, [judgeAssertion(0.8), judgeAssertion(0.6)]),
+      judgedTrial("multi", 1, [judgeAssertion(0.9), judgeAssertion(0.5)]),
+      judgedTrial("single", 0, [judgeAssertion(0.9)]),
+      judgedTrial("single", 1, [judgeAssertion(0.3, { verdict: "fail", passed: false })], { verdict: "fail" }),
+    ], {
+      caseIds: ["multi", "single"], repetitions: 2, plannedTrials: 4,
+      judge: judgeConfig, caseJudgeAssertions: { multi: 2, single: 1 },
+    });
+    const summary = summarizeBenchmarkRun(run);
+    expect(summary.successRate).toBe(0.75);
+    expect(summary.cases.map((item) => item.caseId)).toEqual(["multi", "single"]);
+    // Case "multi": per-trial mean (0.7, 0.7); case "single": mean (0.9, 0.3).
+    expect(summary.cases[0]!.judgeScore).toMatchObject({
+      weighting: "equal-per-case", provenance: "recorded", eligible: true,
+      trials: 2, recordedTrials: 2, scoredTrials: 2, completeTrials: 2,
+      unknownTrials: 0, missingTrials: 0, partialTrials: 0,
+      declaredAssertions: 4, scoredAssertions: 4, assertionCoverage: 1,
+      observedScore: 0.7, score: 0.7, complete: true, unknownReasons: {},
+    });
+    expect(summary.cases[1]!.judgeScore).toMatchObject({
+      declaredAssertions: 2, scoredAssertions: 2, assertionCoverage: 1,
+      observedScore: 0.6, score: 0.6, complete: true,
+    });
+    // Global complete score is the unweighted mean of case scores, not a pooled trial mean.
+    expect(summary.judgeScore).toMatchObject({
+      weighting: "equal-per-case", provenance: "recorded", eligible: true,
+      trials: 4, recordedTrials: 4, scoredTrials: 4, completeTrials: 4,
+      unknownTrials: 0, missingTrials: 0, partialTrials: 0,
+      declaredAssertions: 6, scoredAssertions: 6, assertionCoverage: 1,
+      observedScore: expect.closeTo(0.65, 10), score: expect.closeTo(0.65, 10), complete: true, unknownReasons: {},
+    });
+    // The pass/fail verdict threshold itself is untouched by the continuous score.
+    expect(summary.passedTrials).toBe(3);
+    expect(summary.failedTrials).toBe(1);
+  });
+
+  it("weights observed scores equally per case and leaks no skipped, task-failed, unscored or missing value as zero", () => {
+    const partial = judgedTrial("partial", 0, [
+      judgeAssertion(0.4, { verdict: "fail", passed: false, reason: "SECRET-JUDGE-REASON" }),
+      judgeAssertion(0, { skipped: true }),
+    ], { verdict: "fail" });
+    const deterministic = judgedTrial("deterministic", 0, [
+      { kind: "equals", passed: false },
+      judgeAssertion(0, { skipped: true }),
+    ], { verdict: "fail" });
+    const taskFailed = judgedTrial("task", 0, [], { verdict: "fail" });
+    taskFailed.result = { ...taskFailed.result, status: "task_failure", stopReason: "turn_failed" };
+    const infra = judgedTrial("infra", 0, [], { verdict: "unscored" });
+    infra.result = { ...infra.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
+    const unscoredPrior = judgedTrial("unscored-prior", 0, [
+      judgeAssertion(0.9, { reason: "SECRET-EVIDENCE-REASON", evidence: ["SECRET-EVIDENCE"] }),
+      judgeAssertion(0, { skipped: true }),
+    ], { verdict: "unscored", error: "The LLM judge timed out." });
+    const run = record([
+      judgedTrial("ok", 0, [judgeAssertion(0.8, { reason: "SECRET-JUDGE-REASON", evidence: ["SECRET-EVIDENCE"] })]),
+      partial, deterministic, taskFailed, infra, unscoredPrior,
+    ], {
+      caseIds: ["ok", "partial", "deterministic", "task", "infra", "unscored-prior", "missing"],
+      repetitions: 1, plannedTrials: 7, status: "incomplete",
+      judge: judgeConfig,
+      caseJudgeAssertions: {
+        ok: 1, partial: 2, deterministic: 1, task: 1, infra: 1, "unscored-prior": 2, missing: 1,
+      },
+    });
+    const summary = summarizeBenchmarkRun(run);
+    // Pass/fail summary is unchanged and independent of the judge scores.
+    expect(summary.successRate).toBeNull();
+    expect(summary.observedCaseSuccessRate).toBe(0.25);
+    expect(summary.passedTrials).toBe(1);
+    expect(summary.failedTrials).toBe(3);
+    expect(summary.unscoredTrials).toBe(2);
+    const byCase = new Map(summary.cases.map((item) => [item.caseId, item.judgeScore]));
+    expect(byCase.get("ok")).toMatchObject({
+      eligible: true, trials: 1, recordedTrials: 1, scoredTrials: 1, completeTrials: 1,
+      unknownTrials: 0, missingTrials: 0, partialTrials: 0,
+      declaredAssertions: 1, scoredAssertions: 1, assertionCoverage: 1,
+      observedScore: 0.8, score: 0.8, complete: true, unknownReasons: {},
+    });
+    expect(byCase.get("partial")).toMatchObject({
+      eligible: true, trials: 1, recordedTrials: 1, scoredTrials: 1, completeTrials: 0,
+      unknownTrials: 0, missingTrials: 0, partialTrials: 1,
+      declaredAssertions: 2, scoredAssertions: 1, assertionCoverage: 0.5,
+      observedScore: 0.4, score: null, complete: false,
+      unknownReasons: { partial_judge_evidence: 1 },
+    });
+    expect(byCase.get("deterministic")).toMatchObject({
+      scoredTrials: 0, completeTrials: 0, unknownTrials: 1, declaredAssertions: 1,
+      scoredAssertions: 0, assertionCoverage: 0, observedScore: null, score: null,
+      unknownReasons: { judge_not_run: 1 },
+    });
+    expect(byCase.get("task")).toMatchObject({
+      scoredTrials: 0, unknownTrials: 1, scoredAssertions: 0, observedScore: null,
+      unknownReasons: { task_failed: 1 },
+    });
+    expect(byCase.get("infra")).toMatchObject({
+      scoredTrials: 0, unknownTrials: 1, scoredAssertions: 0, observedScore: null,
+      unknownReasons: { trial_unscored: 1 },
+    });
+    // A prior valid judge score on an unscored trial is shown in detail but never counted.
+    expect(byCase.get("unscored-prior")).toMatchObject({
+      trials: 1, recordedTrials: 1, scoredTrials: 0, completeTrials: 0, unknownTrials: 1,
+      declaredAssertions: 2, scoredAssertions: 0, assertionCoverage: 0,
+      observedScore: null, score: null, unknownReasons: { trial_unscored: 1 },
+    });
+    expect(byCase.get("missing")).toMatchObject({
+      trials: 1, recordedTrials: 0, scoredTrials: 0, unknownTrials: 1, missingTrials: 1,
+      declaredAssertions: 1, scoredAssertions: 0, assertionCoverage: 0,
+      observedScore: null, score: null, unknownReasons: {},
+    });
+    expect(summary.judgeScore).toMatchObject({
+      weighting: "equal-per-case", provenance: "recorded", eligible: true,
+      trials: 7, recordedTrials: 6, scoredTrials: 2, completeTrials: 1,
+      unknownTrials: 5, missingTrials: 1, partialTrials: 1,
+      declaredAssertions: 9, scoredAssertions: 2, assertionCoverage: 2 / 9,
+      observedScore: expect.closeTo(0.6, 10), score: null, complete: false,
+      unknownReasons: {
+        partial_judge_evidence: 1, judge_not_run: 1, task_failed: 1, trial_unscored: 2,
+      },
+    });
+    // Per-trial / per-assertion detail carries fixed enums and numbers only, never judge text.
+    const details = describeBenchmarkJudgeTrials(run);
+    expect(details.map((item) => item.trialId)).toEqual(["ok-0", "partial-0", "deterministic-0", "task-0", "infra-0", "unscored-prior-0"]);
+    expect(JSON.stringify(details)).not.toContain("SECRET-");
+    const detail = new Map(details.map((item) => [item.caseId, item]));
+    expect(detail.get("ok")).toEqual({
+      trialId: "ok-0", caseId: "ok", declaredAssertions: 1, validAssertions: 1, coverage: 1,
+      score: 0.8, complete: true, counted: true,
+      assertions: [{ assertionIndex: 0, kind: "llm_judge", status: "scored", score: 0.8, passed: true, counted: true }],
+    });
+    expect(detail.get("partial")).toMatchObject({
+      declaredAssertions: 2, validAssertions: 1, coverage: 0.5, score: 0.4,
+      complete: false, counted: true, reason: "partial_judge_evidence",
+    });
+    expect(detail.get("partial")!.assertions).toEqual([
+      { assertionIndex: 0, kind: "llm_judge", status: "scored", score: 0.4, passed: false, counted: true },
+      { assertionIndex: 1, kind: "llm_judge", status: "skipped", score: null, passed: false, counted: false, reason: "skipped" },
+    ]);
+    expect(detail.get("deterministic")).toMatchObject({
+      declaredAssertions: 1, validAssertions: 0, coverage: 0, score: null,
+      complete: false, counted: true, reason: "judge_not_run",
+    });
+    expect(detail.get("deterministic")!.assertions[0]).toEqual({
+      assertionIndex: 0, kind: "llm_judge", status: "skipped", score: null, passed: false, counted: false, reason: "skipped",
+    });
+    // Task-failed trials have declared not_run assertions; their score stays unknown.
+    expect(detail.get("task")).toMatchObject({
+      declaredAssertions: 1, validAssertions: 0, coverage: 0, score: null,
+      complete: false, counted: true, reason: "task_failed",
+    });
+    expect(detail.get("task")!.assertions[0]).toEqual({
+      assertionIndex: 0, kind: "llm_judge", status: "not_run", score: null, passed: false, counted: false, reason: "not_run",
+    });
+    expect(detail.get("infra")).toMatchObject({
+      declaredAssertions: 1, validAssertions: 0, coverage: 0, score: null,
+      complete: false, counted: false, reason: "trial_unscored",
+    });
+    // Unscored prior judge evidence is reported but not counted.
+    expect(detail.get("unscored-prior")).toMatchObject({
+      declaredAssertions: 2, validAssertions: 0, coverage: 0, score: null,
+      complete: false, counted: false, reason: "trial_unscored",
+    });
+    expect(detail.get("unscored-prior")!.assertions).toEqual([
+      { assertionIndex: 0, kind: "llm_judge", status: "scored", score: 0.9, passed: true, counted: false, reason: "trial_unscored" },
+      { assertionIndex: 1, kind: "llm_judge", status: "skipped", score: null, passed: false, counted: false, reason: "skipped" },
+    ]);
+  });
+
+  it("keeps observed scores equal-per-case when recorded coverage differs between cases", () => {
+    const run = record([
+      judgedTrial("dense", 0, [judgeAssertion(0.9)]),
+      judgedTrial("dense", 1, [judgeAssertion(0.9)]),
+      judgedTrial("sparse", 0, [judgeAssertion(0.2, { verdict: "fail", passed: false })], { verdict: "fail" }),
+    ], {
+      caseIds: ["dense", "sparse"], repetitions: 2, plannedTrials: 4, status: "incomplete",
+      judge: judgeConfig, caseJudgeAssertions: { dense: 1, sparse: 1 },
+    });
+    const summary = summarizeBenchmarkRun(run);
+    expect(summary.cases[0]!.judgeScore).toMatchObject({ observedScore: 0.9, score: 0.9, complete: true });
+    expect(summary.cases[1]!.judgeScore).toMatchObject({
+      trials: 2, recordedTrials: 1, scoredTrials: 1, completeTrials: 1,
+      unknownTrials: 1, missingTrials: 1, observedScore: 0.2, score: null, complete: false,
+    });
+    // Equal weight per observed case: (0.9 + 0.2) / 2, not the trial mean 2.0 / 3.
+    expect(summary.judgeScore).toMatchObject({
+      trials: 4, recordedTrials: 3, scoredTrials: 3, completeTrials: 3,
+      unknownTrials: 1, missingTrials: 1, declaredAssertions: 4, scoredAssertions: 3,
+      assertionCoverage: 0.75, observedScore: 0.55, score: null, complete: false,
+    });
+  });
+
+  it("derives legacy v2 judge denominators with derived provenance and never invents zero", () => {
+    const legacyComplete = record([
+      judgedTrial("legacy", 0, [judgeAssertion(0.8), judgeAssertion(0.6)]),
+    ], { caseIds: ["legacy"], repetitions: 1, plannedTrials: 1, judge: judgeConfig });
+    expect(parseBenchmarkRunRecord(legacyComplete).caseJudgeAssertions).toBeUndefined();
+    const derivedSummary = summarizeBenchmarkRun(legacyComplete);
+    expect(derivedSummary.successRate).toBe(1);
+    expect(derivedSummary.cases[0]!.judgeScore).toMatchObject({
+      provenance: "derived", eligible: true, declaredAssertions: 2, scoredAssertions: 2,
+      assertionCoverage: 1, observedScore: 0.7, score: 0.7, complete: true,
+    });
+    expect(derivedSummary.judgeScore).toMatchObject({
+      provenance: "derived", eligible: true, declaredAssertions: 2, observedScore: 0.7,
+      score: 0.7, complete: true,
+    });
+    // A legacy case whose trials all failed before any judge call has an unknown
+    // denominator: never zero and never an authoritative score.
+    const failed = judgedTrial("failed", 0, [], { verdict: "fail" });
+    failed.result = { ...failed.result, status: "task_failure", stopReason: "turn_failed" };
+    const ambiguous = record([failed], {
+      caseIds: ["failed"], repetitions: 1, plannedTrials: 1, judge: judgeConfig,
+    });
+    expect(parseBenchmarkRunRecord(ambiguous).caseJudgeAssertions).toBeUndefined();
+    const ambiguousSummary = summarizeBenchmarkRun(ambiguous);
+    expect(ambiguousSummary.cases[0]!.judgeScore).toMatchObject({
+      provenance: "derived", eligible: false, declaredAssertions: null,
+      assertionCoverage: null, observedScore: null, score: null, complete: false,
+    });
+    expect(ambiguousSummary.judgeScore).toMatchObject({
+      provenance: "derived", eligible: false, declaredAssertions: null,
+      assertionCoverage: null, observedScore: null, score: null, complete: false,
+    });
+    // A legacy deterministic-only record cannot distinguish N=0 from N>0.
+    const plain = record([trial("plain", 0, true)], {
+      caseIds: ["plain"], repetitions: 1, plannedTrials: 1,
+    });
+    const plainSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(plain));
+    expect(plainSummary.judgeScore).toMatchObject({
+      provenance: "derived", eligible: false, declaredAssertions: null, assertionCoverage: null,
+      observedScore: null, score: null, complete: false,
+    });
+    // A new recorded record distinguishes a deterministic-only case as known N=0.
+    const recorded = record([
+      judgedTrial("judged", 0, [judgeAssertion(0.8)]),
+      trial("plain", 0, true),
+    ], {
+      caseIds: ["judged", "plain"], repetitions: 1, plannedTrials: 2,
+      judge: judgeConfig, caseJudgeAssertions: { judged: 1 },
+    });
+    const recordedSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(recorded));
+    expect(recordedSummary.judgeScore).toMatchObject({
+      provenance: "recorded", eligible: true, declaredAssertions: 1, scoredAssertions: 1,
+      assertionCoverage: 1, observedScore: 0.8, score: 0.8, complete: true,
+    });
+    const plainCase = recordedSummary.cases.find((item) => item.caseId === "plain")!.judgeScore;
+    expect(plainCase).toMatchObject({
+      provenance: "recorded", eligible: false, declaredAssertions: 0, assertionCoverage: 0,
+      observedScore: null, score: null, complete: false,
+    });
+  });
+
+  it("rejects inconsistent case judge declarations while accepting a task failure with no assertions", () => {
+    const valid = () => record([
+      judgedTrial("one", 0, [judgeAssertion(0.8)]),
+    ], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      judge: judgeConfig, caseJudgeAssertions: { one: 1 },
+    });
+    expect(parseBenchmarkRunRecord(valid()).caseJudgeAssertions).toEqual({ one: 1 });
+    const reject = (mutate: (value: BenchmarkRunRecord) => void, pattern?: string) => {
+      const value = valid();
+      mutate(value);
+      if (pattern) expect(() => parseBenchmarkRunRecord(value)).toThrow(pattern);
+      else expect(() => parseBenchmarkRunRecord(value)).toThrow();
+    };
+    reject((value) => { value.caseJudgeAssertions = {}; }, "must not be empty");
+    reject((value) => { value.caseJudgeAssertions = { other: 1 }; }, "unknown case");
+    reject((value) => { value.caseJudgeAssertions = { one: 0 }; });
+    reject((value) => { value.caseJudgeAssertions = { one: 5 }; });
+    reject((value) => { value.caseJudgeAssertions = { one: 1.5 }; });
+    // Fewer judge entries than declared while the trial has assertion evidence.
+    reject((value) => {
+      value.caseJudgeAssertions = { one: 2 };
+    }, "does not match its declared count");
+    // More judge entries than the case declares.
+    reject((value) => {
+      value.trials[0]!.grade = {
+        verdict: "fail",
+        assertions: [judgeAssertion(0.8), judgeAssertion(0.2, { verdict: "fail", passed: false })],
+      };
+    }, "more judge assertions than its case declares");
+    // A passing trial must have evidence for every declared judge assertion.
+    const noEvidence = valid();
+    noEvidence.trials[0]!.grade = {
+      verdict: "pass",
+      assertions: [judgeAssertion(0.8, { judge: false, passed: true, verdict: "pass" })],
+    };
+    expect(() => parseBenchmarkRunRecord(noEvidence)).toThrow("passing trial requires every declared judge assertion to pass");
+    // A counted trial with deterministic evidence but zero judge entries mismatches N(c)>0.
+    const skippedAll = valid();
+    skippedAll.trials[0]!.grade = {
+      verdict: "fail",
+      assertions: [{ kind: "equals", passed: false }],
+    };
+    skippedAll.caseJudgeAssertions = { one: 2 };
+    expect(() => parseBenchmarkRunRecord(skippedAll)).toThrow("does not match its declared count");
+    // A task failure carries no assertion evidence at all; declared denominators stay accepted.
+    const task = valid();
+    task.trials[0]!.result = { ...task.trials[0]!.result, status: "task_failure", stopReason: "turn_failed" };
+    task.trials[0]!.grade = { verdict: "fail", assertions: [] };
+    task.caseJudgeAssertions = { one: 2 };
+    expect(parseBenchmarkRunRecord(task).caseJudgeAssertions).toEqual({ one: 2 });
+    // Passing a record that still has a skipped judge entry is rejected too.
+    const skippedPass = valid();
+    skippedPass.trials[0]!.grade = {
+      verdict: "pass",
+      assertions: [judgeAssertion(0.8), judgeAssertion(0, { skipped: true })],
+    };
+    skippedPass.caseJudgeAssertions = { one: 2 };
+    expect(() => parseBenchmarkRunRecord(skippedPass)).toThrow();
+  });
+});
+
+describe("benchmark matrix records and reports", () => {
+  it("validates matrix record plans, candidate identities, schedule rules and trial scope", () => {
+    const fresh = () => matrixRunRecord({
+      caseIds: ["one"], repetitions: 1,
+      candidates: [{ id: "alpha", teammates: ["reviewer"] }, { id: "beta" }],
+    });
+    expect(parseBenchmarkRunRecord(fresh()).candidates!.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    const reject = (mutate: (value: BenchmarkRunRecord) => void, pattern?: string) => {
+      const value = fresh();
+      mutate(value);
+      if (pattern) expect(() => parseBenchmarkRunRecord(value), pattern).toThrow(pattern);
+      else expect(() => parseBenchmarkRunRecord(value)).toThrow();
+    };
+    reject((value) => { value.candidates!.reverse(); }, "candidates must be sorted by id");
+    reject((value) => { value.candidates![1]!.id = "alpha"; }, "candidate ids must be unique");
+    reject((value) => { value.candidates![0]!.roles.reverse(); }, "candidate roles must be sorted by id");
+    reject((value) => { value.candidates![0]!.primaryRoleId = "ghost"; }, "primary role is not part of its roles");
+    reject((value) => { value.candidates![0]!.roleDigest = "0".repeat(64); }, "candidate role digest does not match its roles");
+    reject((value) => { value.candidates![0]!.roles[0]!.digest = "0".repeat(64); }, "candidate role digest does not match its roles");
+    reject((value) => { value.roles.pop(); }, "roles do not match its candidates");
+    reject((value) => { value.candidates![0]!.roles[0]!.id = "x"; }, "candidate roles must be sorted by id");
+    reject((value) => { delete value.schedule; }, "candidates require a schedule");
+    reject((value) => { value.schedule!.trialCount += 1; }, "trial count does not match its plan");
+    reject((value) => { value.schedule = { mode: "random", trialCount: value.plannedTrials }; }, "random schedule requires a seed");
+    reject((value) => { value.schedule = { mode: "sequential", seed: 3, trialCount: value.plannedTrials }; }, "seed is only valid for random mode");
+    reject((value) => { value.plannedTrials += 1; }, "inconsistent trial plan");
+    reject((value) => { value.primaryRoleId = value.candidates![0]!.primaryRoleId; }, "must not combine candidates with a primary role");
+    reject((value) => { value.targetPreset = { id: "focused", source: "suite", digest: "f".repeat(64) }; }, "candidates must not declare a target preset");
+    reject((value) => { delete value.trials[0]!.candidateId; }, "matrix trials require a candidate id");
+    reject((value) => { value.trials[0]!.candidateId = "ghost"; }, "unknown candidate");
+    reject((value) => { value.trials[1]!.candidateId = "alpha"; }, "duplicate or unplanned trials");
+    reject((value) => { value.trials[1]!.id = value.trials[0]!.id; }, "duplicate or unplanned trials");
+    reject((value) => { value.trials[0]!.repetition = 1; }, "duplicate or unplanned trials");
+    reject((value) => { value.trials[0]!.caseId = "ghost"; }, "duplicate or unplanned trials");
+    // Trial-scoped activation evidence is validated against that trial's candidate.
+    reject((value) => {
+      value.trials[0]!.result.activation!.roleId = value.candidates![1]!.primaryRoleId;
+    }, "Benchmark activation does not name the primary role");
+    // Candidate schemas are non-empty and bounded.
+    reject((value) => { value.candidates = []; });
+    // Single-target records keep their old plan rules and reject matrix fields.
+    const single = record([trial("one", 0, true)], { caseIds: ["one"], repetitions: 1, plannedTrials: 1 });
+    expect(parseBenchmarkRunRecord(single).primaryRoleId).toBe("example-role");
+    expect(() => parseBenchmarkRunRecord({
+      ...single, schedule: { mode: "sequential", trialCount: 1 },
+    })).toThrow("schedule requires candidates");
+    const missingPrimary = { ...single };
+    delete missingPrimary.primaryRoleId;
+    expect(() => parseBenchmarkRunRecord(missingPrimary)).toThrow("requires a primary role");
+    expect(() => parseBenchmarkRunRecord({
+      ...single, trials: [{ ...single.trials[0]!, candidateId: "alpha" }],
+    })).toThrow("must not name a candidate without candidates");
+  });
+
+  it("scopes judge targets, presets and observation hooks to each trial's candidate", () => {
+    const candidates = [
+      { id: "alpha", targetPreset: { id: "focused", source: "suite" as const, digest: "f".repeat(64) } },
+      { id: "beta" },
+    ];
+    const build = (mutate?: (value: BenchmarkRunRecord) => void) => {
+      const value = matrixRunRecord({
+        candidates,
+        caseIds: ["one"], repetitions: 1, judge: judgeConfig, caseJudgeAssertions: { one: 1 },
+        trial: (trialValue, context) => {
+          const primary = context.candidate.roles.find((entry) => entry.id === context.candidate.primaryRoleId)!;
+          const isAlpha = context.candidate.id === "alpha";
+          trialValue.grade = {
+            verdict: "pass",
+            assertions: [judgeAssertion(0.8, {
+              target: {
+                roleId: primary.id,
+                roleDigest: primary.digest,
+                ...(isAlpha ? { preset: { id: "focused", source: "suite", digest: "f".repeat(64) } } : {}),
+              },
+            })],
+          };
+          if (isAlpha) {
+            trialValue.result = {
+              ...trialValue.result,
+              presetActivation: presetActivation("focused", { digest: "f".repeat(64) }),
+              observations: observations({
+                hooks: { "hook": { roleId: primary.id, events: ["tool.execute.after"], invocations: 1, failures: 0 } },
+              }),
+            };
+          }
+        },
+      });
+      mutate?.(value);
+      return value;
+    };
+    const valid = build();
+    expect(parseBenchmarkRunRecord(valid).trials[0]!.grade.assertions[0]!.judge?.target?.roleId).toBe("role-alpha");
+    expect(parseBenchmarkRunRecord(valid).trials[1]!.grade.assertions[0]!.judge?.target?.roleId).toBe("role-beta");
+    const reject = (mutate: (value: BenchmarkRunRecord) => void, pattern: string) => {
+      expect(() => parseBenchmarkRunRecord(build(mutate)), pattern).toThrow(pattern);
+    };
+    // The judge target must name that trial's candidate primary role and digest.
+    reject((value) => {
+      value.trials[0]!.grade.assertions[0]!.judge!.target!.roleId = "role-beta";
+    }, "judge target does not name the primary role");
+    reject((value) => {
+      value.trials[0]!.grade.assertions[0]!.judge!.target!.roleDigest = "0".repeat(64);
+    }, "judge target role digest does not match its role");
+    reject((value) => {
+      value.trials[0]!.grade.assertions[0]!.judge!.target!.preset = { id: "strict", source: "suite", digest: "f".repeat(64) };
+    }, "judge target preset does not match the selected target preset");
+    // Preset activation must match that candidate's targetPreset; beta has none.
+    reject((value) => {
+      value.trials[0]!.result.presetActivation = presetActivation("focused", { digest: "0".repeat(64) });
+    }, "preset activation does not match the selected target preset");
+    reject((value) => {
+      value.trials[1]!.result = { ...value.trials[1]!.result, presetActivation: presetActivation("focused") };
+    }, "preset activation requires a target preset configuration");
+    // Hook observations must name a role in that trial's candidate scope.
+    reject((value) => {
+      value.trials[1]!.result = {
+        ...value.trials[1]!.result,
+        observations: observations({
+          hooks: { "hook": { roleId: "role-alpha", events: ["tool.execute.after"], invocations: 1, failures: 0 } },
+        }),
+      };
+    }, "hook observations reference an unknown role");
+    // A target preset on the judge evidence without a declared preset also fails.
+    reject((value) => {
+      value.trials[1]!.grade.assertions[0]!.judge!.target!.preset = { id: "focused", source: "suite", digest: "f".repeat(64) };
+    }, "judge target preset requires a target preset configuration");
+  });
+
+  it("summarizes each candidate independently and treats candidates as complete apart from the run status", () => {
+    const run = matrixRunRecord({
+      candidates: [{ id: "alpha" }, { id: "beta" }],
+      caseIds: ["one"], repetitions: 1,
+      status: "incomplete",
+      trial: (value, context) => {
+        if (context.candidate.id === "beta") {
+          value.result = { ...value.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
+          value.grade = { verdict: "unscored", assertions: [] };
+        }
+      },
+    });
+    const summary = summarizeBenchmarkRun(run);
+    expect(summary.successRate).toBeNull();
+    expect(summary.candidates!.map((entry) => entry.candidateId)).toEqual(["alpha", "beta"]);
+    expect(summary.candidates![0]).toMatchObject({
+      candidateId: "alpha", primaryRoleId: "role-alpha", provider: "example-provider", model: "model-name",
+      plannedTrials: 1, recordedTrials: 1, passedTrials: 1, failedTrials: 0, unscoredTrials: 0,
+      successRate: 1, observedCaseSuccessRate: 1, complete: true,
+      cases: [expect.objectContaining({ caseId: "one", plannedTrials: 1, successRate: 1 })],
+    });
+    expect(summary.candidates![1]).toMatchObject({
+      candidateId: "beta", primaryRoleId: "role-beta",
+      plannedTrials: 1, recordedTrials: 1, passedTrials: 0, failedTrials: 0, unscoredTrials: 1,
+      successRate: null, observedCaseSuccessRate: null, complete: false,
+      statuses: expect.objectContaining({ infra_error: 1 }),
+    });
+    expect(summary.candidates![1]!.cases[0]).toMatchObject({
+      caseId: "one", plannedTrials: 1, trials: 1, unscored: 1, successRate: null,
+    });
+    // Whole-run cases pool every candidate trial; equal case weighting still applies.
+    expect(summary.cases[0]).toMatchObject({ caseId: "one", plannedTrials: 2, trials: 2 });
+    expect(summary.plannedTrials).toBe(2);
+    expect(summary.unscoredTrials).toBe(1);
+    expect(summary.missingTrials).toBe(0);
+  });
+
+  it("aggregates judge scores per candidate, reports candidate comparisons and renders both in HTML", () => {
+    const run = matrixRunRecord({
+      candidates: [{ id: "alpha" }, { id: "beta" }],
+      caseIds: ["one", "two"], repetitions: 1,
+      judge: judgeConfig, caseJudgeAssertions: { one: 1 },
+      trial: (value, context) => {
+        if (context.caseId === "one") {
+          const alpha = context.candidate.id === "alpha";
+          value.grade = {
+            verdict: alpha ? "pass" : "fail",
+            assertions: [judgeAssertion(alpha ? 0.9 : 0.4, alpha
+              ? { verdict: "pass", passed: true }
+              : { verdict: "fail", passed: false })],
+          };
+        }
+      },
+    });
+    const summary = summarizeBenchmarkRun(run);
+    expect(summary.successRate).toBe(0.75);
+    const alpha = summary.candidates!.find((entry) => entry.candidateId === "alpha")!;
+    const beta = summary.candidates!.find((entry) => entry.candidateId === "beta")!;
+    expect(alpha).toMatchObject({ successRate: 1, complete: true });
+    expect(beta).toMatchObject({ successRate: 0.5, complete: true });
+    expect(alpha.judgeScore).toMatchObject({
+      eligible: true, trials: 1, recordedTrials: 1, scoredTrials: 1, completeTrials: 1,
+      declaredAssertions: 1, scoredAssertions: 1, assertionCoverage: 1,
+      observedScore: 0.9, score: 0.9, complete: true,
+    });
+    expect(beta.judgeScore).toMatchObject({
+      eligible: true, declaredAssertions: 1, scoredAssertions: 1,
+      observedScore: 0.4, score: 0.4, complete: true,
+    });
+    // Whole-run judge score uses all eligible trials and remains complete here.
+    expect(summary.judgeScore).toMatchObject({
+      eligible: true, trials: 2, recordedTrials: 2, scoredTrials: 2, completeTrials: 2,
+      declaredAssertions: 2, scoredAssertions: 2, assertionCoverage: 1,
+      observedScore: 0.65, score: 0.65, complete: true,
+    });
+    const html = renderBenchmarkHtml(run);
+    expect(html).toContain("Candidate conditions");
+    expect(html).toContain("<h2>Candidates</h2>");
+    expect(html).toContain("Candidate summaries");
+    expect(html).toContain("Candidate-to-candidate comparisons");
+    expect(html).toContain("alpha");
+    expect(html).toContain("beta");
+    expect(html).toContain("role-alpha");
+    expect(html).toContain("role-beta");
+    expect(html).toContain("cross-role");
+    expect(html).toContain("Cross-role candidate comparison");
+    expect(html).toContain("no statistical significance tests or confidence intervals are computed");
+    expect(html).toContain("Observed judge score");
+    expect(html).toContain("Complete judge score");
+    expect(html).toContain("llm_judge #1: scored; score 0.900; passed: yes; counted: yes");
+    expect(html).toContain("alpha · one · repetition 1");
+    // Candidate-to-candidate comparison is descriptive and includes per-case and overall values.
+    const details = describeBenchmarkJudgeTrials(run);
+    expect(details.map((item) => [item.candidateId, item.caseId, item.score])).toEqual([
+      ["alpha", "one", 0.9], ["alpha", "two", null], ["beta", "one", 0.4], ["beta", "two", null],
+    ]);
+  });
+
+  it("renders judge scores, coverage, reasons and derived legacy provenance in HTML", () => {
+    const run = record([
+      judgedTrial("judged", 0, [judgeAssertion(0.8)]),
+      judgedTrial("partial", 0, [
+        judgeAssertion(0.4, { verdict: "fail", passed: false }),
+        judgeAssertion(0, { skipped: true }),
+      ], { verdict: "fail" }),
+    ], {
+      caseIds: ["judged", "partial"], repetitions: 1, plannedTrials: 2,
+      judge: judgeConfig, caseJudgeAssertions: { judged: 1, partial: 2 },
+    });
+    const html = renderBenchmarkHtml(run);
+    expect(html).toContain("Observed judge score: 0.600");
+    expect(html).toContain("<dt>Complete judge score</dt><dd>Unknown — incomplete or unavailable judge-score coverage; not an overall result");
+    expect(html).toContain("incomplete or unavailable judge-score coverage; not an overall result");
+    expect(html).toContain("judge assertions: 2/3 (66.7%)");
+    expect(html).toContain("partial_judge_evidence: 1");
+    expect(html).toContain("provenance: recorded");
+    expect(html).toContain("llm_judge #1: scored; score 0.400; passed: no; counted: yes");
+    expect(html).toContain("llm_judge #2: skipped; score unknown; passed: no; counted: no; reason: skipped");
+    // Legacy derived records are labelled and unknown counts are not fabricated as zero.
+    const legacy = record([judgedTrial("legacy", 0, [judgeAssertion(0.8)])], {
+      caseIds: ["legacy"], repetitions: 1, plannedTrials: 1, judge: judgeConfig,
+    });
+    const legacyHtml = renderBenchmarkHtml(legacy);
+    expect(legacyHtml).toContain("provenance: derived");
+    expect(legacyHtml).toContain("legacy record; counts derived from judge evidence");
+    const ambiguousTrial = judgedTrial("failed", 0, [], { verdict: "fail" });
+    ambiguousTrial.result = { ...ambiguousTrial.result, status: "task_failure", stopReason: "turn_failed" };
+    const ambiguous = record([ambiguousTrial], {
+      caseIds: ["failed"], repetitions: 1, plannedTrials: 1, judge: judgeConfig,
+    });
+    const ambiguousHtml = renderBenchmarkHtml(ambiguous);
+    expect(ambiguousHtml).toContain("<dt>Observed judge score</dt><dd>Unknown</dd>");
+    expect(ambiguousHtml).toContain("provenance: derived");
+    expect(ambiguousHtml).toContain("judge assertions: 0/unknown (Unknown)");
+    expect(ambiguousHtml).toContain("valid assertions: 0/unknown (unknown)");
+  });
+
+  it("escapes hostile candidate routes and preserves matrix condition labels in HTML", () => {
+    const hostileProvider = "<img src=x onerror=alert(1)>";
+    const hostileModel = "<b>model</b>";
+    const run = matrixRunRecord({
+      caseIds: ["one"], repetitions: 1,
+    });
+    const alpha = run.candidates!.find((item) => item.id === "alpha")!;
+    alpha.provider = hostileProvider;
+    alpha.model = hostileModel;
+    for (const item of run.trials) {
+      if (item.candidateId !== "alpha") continue;
+      item.result = {
+        ...item.result,
+        activation: { ...item.result.activation!, provider: hostileProvider, model: hostileModel },
+      };
+    }
+    const parsed = parseBenchmarkRunRecord(run);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<b>model</b>");
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("&lt;b&gt;model&lt;/b&gt;");
+  });
+});
+
+
+describe("benchmark report P1.6/P1.7 evidence fields", () => {
+  const p1Usage = (inputTokens: number, status: "complete" | "partial" | "unknown" | "none"): BenchmarkUsage => {
+    if (status === "none") return { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 0, accounted: 0, status } };
+    if (status === "unknown") return { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 2, accounted: 0, status } };
+    return {
+      inputTokens, outputTokens: 0, costUsd: null, source: "host",
+      coverage: { started: status === "partial" ? 2 : 1, accounted: 1, status },
+    };
+  };
+  const p1Trial = (overrides: Partial<BenchmarkTrial> = {}): BenchmarkTrial => ({
+    id: "000000", caseId: "one", repetition: 0,
+    result: completedResult({ output: "yes" }),
+    grade: { verdict: "pass", assertions: [{ kind: "equals", passed: true }] },
+    ...overrides,
+  });
+  const p1Record = (trials: BenchmarkTrial[], overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord =>
+    runRecord(trials, { caseIds: ["one"], repetitions: 1, plannedTrials: 1, ...overrides });
+  const partialCapture = {
+    completeness: "partial" as const, trialStatus: "task_timeout" as const,
+    files: 1, bytes: 4, omittedFiles: 0, omittedBytes: 0, reason: "trial_incomplete" as const,
+  };
+  const timeoutTrial = (workspace?: BenchmarkTrial["workspace"]): BenchmarkTrial => p1Trial({
+    result: completedResult({
+      status: "task_timeout", output: "", turns: [], stopReason: "not_started",
+    }),
+    grade: { verdict: "fail", assertions: [] },
+    ...(workspace !== undefined ? { workspace } : {}),
+  });
+
+  it("keeps legacy v2 records free of new optional fields and summary shapes", () => {
+    const legacy = p1Record([p1Trial()]);
+    const parsed = parseBenchmarkRunRecord(legacy);
+    expect(parsed.budget).toBeUndefined();
+    const summary = summarizeBenchmarkRun(parsed);
+    expect(summary).not.toHaveProperty("budget");
+    expect(summary.usage.inputTokens).toEqual({ observed: null, knownTrials: 0, unknownTrials: 1, complete: false });
+    expect(summary.usage.inputTokens).not.toHaveProperty("coverage");
+    expect(summary.judgeUsage.inputTokens).not.toHaveProperty("coverage");
+    expect(summary.interactionUsage.inputTokens).not.toHaveProperty("coverage");
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).not.toContain("<dt>Budget</dt>");
+    expect(html).not.toContain("Partial workspace capture");
+    expect(html).not.toContain("<p>Progress:");
+    expect(html).not.toContain("Interruption reason:");
+  });
+
+  it("adds the usage coverage summary only when at least one entry carries coverage", () => {
+    const complete = p1Record([p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(10, "complete") }) })]);
+    const completeSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(complete));
+    expect(completeSummary.usage.inputTokens).toEqual({
+      observed: 10, knownTrials: 1, unknownTrials: 0, complete: true,
+      coverage: { completeEntries: 1, partialEntries: 0, unknownEntries: 0, missingEntries: 0, startedCalls: 1, accountedCalls: 1 },
+    });
+    expect(completeSummary.usage.costUsd).toEqual({
+      observed: null, knownTrials: 0, unknownTrials: 1, complete: false,
+      coverage: { completeEntries: 0, partialEntries: 0, unknownEntries: 1, missingEntries: 0, startedCalls: 1, accountedCalls: 1 },
+    });
+    const html = renderBenchmarkHtml(parseBenchmarkRunRecord(complete));
+    expect(html).toContain("coverage complete 1 / partial 0 / unknown 0 / missing 0 (calls accounted/started 1/1)");
+
+    const partial = p1Record([p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(10, "partial") }) })]);
+    const partialSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(partial));
+    expect(partialSummary.usage.inputTokens).toEqual({
+      observed: 10, knownTrials: 1, unknownTrials: 0, complete: false,
+      coverage: { completeEntries: 0, partialEntries: 1, unknownEntries: 0, missingEntries: 0, startedCalls: 2, accountedCalls: 1 },
+    });
+    expect(renderBenchmarkHtml(parseBenchmarkRunRecord(partial))).toContain("10 observed (partial)");
+
+    const unknown = p1Record([p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(0, "unknown") }) })]);
+    const unknownSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(unknown));
+    expect(unknownSummary.usage.inputTokens).toEqual({
+      observed: null, knownTrials: 0, unknownTrials: 1, complete: false,
+      coverage: { completeEntries: 0, partialEntries: 0, unknownEntries: 1, missingEntries: 0, startedCalls: 2, accountedCalls: 0 },
+    });
+
+    const none = p1Record([p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(0, "none") }) })]);
+    const noneSummary = summarizeBenchmarkRun(parseBenchmarkRunRecord(none));
+    expect(noneSummary.usage.inputTokens).toEqual({
+      observed: 0, knownTrials: 1, unknownTrials: 0, complete: true,
+      coverage: { completeEntries: 1, partialEntries: 0, unknownEntries: 0, missingEntries: 0, startedCalls: 0, accountedCalls: 0 },
+    });
+    expect(noneSummary.usage.costUsd).toMatchObject({ observed: 0, complete: true });
+
+    // Missing planned trials are reported as missing entries in the coverage block.
+    const missing = p1Record([p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(10, "complete") }) })], {
+      caseIds: ["one", "two"], repetitions: 1, plannedTrials: 2, status: "incomplete",
+    });
+    expect(summarizeBenchmarkRun(parseBenchmarkRunRecord(missing)).usage.inputTokens.coverage).toMatchObject({
+      completeEntries: 1, unknownEntries: 0, missingEntries: 1, startedCalls: 1, accountedCalls: 1,
+    });
+  });
+
+  it("validates progress evidence and interruption reasons", () => {
+    const snapshot = buildProgressSnapshot({
+      sequence: 1, phase: "drive", elapsedMs: 100, heartbeatAt: 1_700_000_000_000, lastActivityAt: 1_700_000_000_000,
+      turnStarted: 1, turnCompleted: 0, turnOutputs: [], usage: { inputTokens: 10, outputTokens: 0, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } },
+      activity: { graphs: { total: 2, active: 1 }, nodes: { total: 2, active: 1 }, loops: { total: 0, active: 0 }, teams: { total: 0, active: 0 }, agents: { total: 3, active: 2 } },
+    });
+    const progress = progressEvidence({ snapshots: 1, lastSnapshot: snapshot, stalled: false, stallTimeoutMs: 1_000 });
+    const withProgress = p1Record([p1Trial({ result: completedResult({ output: "yes", progress }) })]);
+    const parsed = parseBenchmarkRunRecord(withProgress);
+    expect(parsed.trials[0]!.result.progress).toEqual(progress);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Progress: last phase drive; elapsed 100 ms; snapshots 1; stalled: no (threshold 1000 ms); turns 1/0; graphs 1/2; loops 0/0; teams 0/0; agents 2/3.");
+
+    const timedOut = timeoutTrial();
+    timedOut.result = { ...timedOut.result, progress };
+    expect(parseBenchmarkRunRecord(p1Record([timedOut])).trials[0]!.result.progress).toEqual(progress);
+
+    // Invalid progress evidence: unconfirmed result, malformed bounds, missing last.
+    const unconfirmed = p1Trial({ result: completedResult({ output: "yes", terminationConfirmed: false, progress }) });
+    unconfirmed.grade = { verdict: "unscored", assertions: [], error: "Termination could not be confirmed." };
+    expect(() => parseBenchmarkRunRecord(p1Record([unconfirmed], { status: "incomplete" })))
+      .toThrow("Benchmark progress evidence requires confirmed termination");
+    const badProgress = p1Record([p1Trial({ result: completedResult({ output: "yes", progress: { snapshots: 1, stalled: false, stallTimeoutMs: 1_000 } }) })]);
+    expect(() => parseBenchmarkRunRecord(badProgress)).toThrow();
+    const badThreshold = p1Record([p1Trial({ result: completedResult({ output: "yes", progress: { ...progress!, stallTimeoutMs: 999 } }) })]);
+    expect(() => parseBenchmarkRunRecord(badThreshold)).toThrow();
+    const badTurns = p1Record([p1Trial({ result: completedResult({ output: "yes", progress: { ...progress!, last: { ...progress!.last!, turns: { started: 0, completed: 1 } } } }) })]);
+    expect(() => parseBenchmarkRunRecord(badTurns)).toThrow();
+
+    const cancelledResult = completedResult({
+      status: "cancelled", output: "", turns: [], stopReason: "not_started",
+      usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 0, accounted: 0, status: "none" } },
+      interruptionReason: "budget_exceeded",
+    });
+    const cancelledTrial = p1Trial({ result: cancelledResult, grade: { verdict: "unscored", assertions: [] } });
+    const cancelled = parseBenchmarkRunRecord(p1Record([cancelledTrial], { status: "incomplete" }));
+    expect(cancelled.trials[0]!.result.interruptionReason).toBe("budget_exceeded");
+    expect(renderBenchmarkHtml(cancelled)).toContain("Interruption reason: budget_exceeded");
+    const wrongStatus = p1Record([p1Trial({ result: completedResult({ output: "yes", interruptionReason: "budget_exceeded" }) })]);
+    expect(() => parseBenchmarkRunRecord(wrongStatus)).toThrow("Benchmark interruption reason is only valid for cancelled results");
+    const unknownReason = p1Record([p1Trial({ result: { ...cancelledResult, interruptionReason: "budget_unknown" as const }, grade: { verdict: "unscored", assertions: [] } })], { status: "incomplete" });
+    expect(parseBenchmarkRunRecord(unknownReason).trials[0]!.result.interruptionReason).toBe("budget_unknown");
+  });
+
+  it("accepts partial workspace captures on incomplete trials and completed unscored trials", () => {
+    const evidence = {
+      fixtureDigest: "b".repeat(64), resultDigest: "c".repeat(64),
+      artifactDirectory: "artifacts/000000/workspace", changes: [], capture: partialCapture,
+    };
+    const timedOut = timeoutTrial(evidence);
+    const parsed = parseBenchmarkRunRecord(p1Record([timedOut]));
+    expect(parsed.trials[0]!.workspace?.capture).toEqual(partialCapture);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Partial workspace capture (trial status: task_timeout; reason: trial_incomplete)");
+    expect(html).toContain("artifacts: <code>artifacts/000000/workspace</code>");
+
+    const completedPartial = p1Trial({
+      workspace: {
+        ...evidence,
+        capture: { ...partialCapture, trialStatus: "completed", reason: "bounds", omittedFiles: 1, omittedBytes: 5, omittedPaths: ["huge.bin"] },
+      },
+      grade: { verdict: "unscored", assertions: [], error: "Workspace evidence could not be captured within supported file limits." },
+    });
+    const completedParsed = parseBenchmarkRunRecord(p1Record([completedPartial], { status: "incomplete" }));
+    expect(completedParsed.trials[0]!.workspace?.capture?.reason).toBe("bounds");
+    expect(renderBenchmarkHtml(completedParsed)).toContain("1 omitted");
+  });
+
+  it("rejects partial evidence that claims completeness, supports assertions or mismatch status", () => {
+    const base = {
+      fixtureDigest: "b".repeat(64), resultDigest: "c".repeat(64),
+      artifactDirectory: "artifacts/000000/workspace", changes: [],
+    };
+    const expectInvalid = (trialValue: BenchmarkTrial, pattern: string | RegExp, recordOverrides: Partial<BenchmarkRunRecord> = {}) => {
+      expect(() => parseBenchmarkRunRecord(p1Record([trialValue], recordOverrides))).toThrow(pattern);
+    };
+    // Partial capture on a scored completed trial is forbidden.
+    expectInvalid(p1Trial({ workspace: { ...base, capture: { ...partialCapture, trialStatus: "completed" } } }),
+      "Benchmark partial workspace capture cannot support a scored completed trial", { status: "incomplete" });
+    // Partial capture on completed unscored needs a grade error and zero assertions.
+    expectInvalid(p1Trial({
+      workspace: { ...base, capture: { ...partialCapture, trialStatus: "completed" } },
+      grade: { verdict: "unscored", assertions: [] },
+    }), "Benchmark partial workspace capture cannot support a scored completed trial", { status: "incomplete" });
+    // Partial capture on completed with assertions is also rejected.
+    expectInvalid(p1Trial({
+      workspace: { ...base, capture: { ...partialCapture, trialStatus: "completed" } },
+      grade: { verdict: "unscored", assertions: [{ kind: "equals", passed: true }], error: "x" },
+    }), "Benchmark partial workspace capture cannot support a scored completed trial", { status: "incomplete" });
+    // Partial capture needs a reason.
+    const noReason = timeoutTrial({
+      ...base,
+      capture: { completeness: "partial", trialStatus: "task_timeout", files: 1, bytes: 4, omittedFiles: 0, omittedBytes: 0 },
+    });
+    expectInvalid(noReason, "Benchmark partial workspace capture requires a reason");
+    // Complete capture cannot describe an incomplete or partially omitted workspace.
+    const completeOnTimeout = timeoutTrial({
+      ...base,
+      capture: { completeness: "complete", trialStatus: "task_timeout", files: 1, bytes: 4, omittedFiles: 0, omittedBytes: 0 },
+    });
+    expectInvalid(completeOnTimeout, "Benchmark complete workspace capture must describe a complete trial workspace");
+    const completeWithOmissions = p1Trial({
+      workspace: { ...base, capture: { completeness: "complete", trialStatus: "completed", files: 1, bytes: 4, omittedFiles: 1, omittedBytes: 4 } },
+    });
+    expectInvalid(completeWithOmissions, "Benchmark complete workspace capture must describe a complete trial workspace");
+    // Capture status must match result status.
+    const mismatch = timeoutTrial({
+      ...base,
+      capture: { ...partialCapture, trialStatus: "completed" },
+    });
+    expectInvalid(mismatch, "Benchmark workspace capture status does not match the trial result");
+    // Capture requires confirmed termination.
+    const unconfirmed = timeoutTrial({
+      ...base,
+      capture: partialCapture,
+    });
+    unconfirmed.result = { ...unconfirmed.result, terminationConfirmed: false };
+    expectInvalid(unconfirmed, "Benchmark workspace capture requires confirmed termination", { status: "incomplete" });
+    // A legacy workspace record without capture is still only valid for completed confirmation.
+    const legacyOnTimeout = timeoutTrial({ ...base });
+    expectInvalid(legacyOnTimeout, "Benchmark workspace evidence requires confirmed task completion");
+    // Partial evidence may not support file/command assertion evidence (belt and braces).
+    const assertionTrial = timeoutTrial({ ...base, capture: partialCapture });
+    assertionTrial.grade = {
+      verdict: "unscored", assertions: [{ kind: "file_contains", path: "src/sum.mjs", passed: true }], error: "x",
+    };
+    expectInvalid(assertionTrial, "Benchmark partial workspace capture cannot support file or command assertions");
+  });
+
+  it("validates budget blocks, summarizes them and renders HTML details", () => {
+    const trialValue = p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(10, "complete") }) });
+    const entries = collectBudgetEntries([trialValue]);
+    const makeBudget = (limits: BenchmarkRunBudgetRecord["limits"], elapsedMs = 10) => evaluateBenchmarkBudget({
+      limits, entries, elapsedMs,
+      trials: { planned: 1, recorded: 1, started: 1, unstarted: 0, cancelled: 0 },
+    });
+    const within = { ...p1Record([trialValue]), budget: makeBudget({ inputTokens: 100 }) };
+    const parsedWithin = parseBenchmarkRunRecord(within);
+    expect(parsedWithin.budget?.status).toBe("within");
+    const summary = summarizeBenchmarkRun(parsedWithin);
+    expect(summary.budget).toEqual(parsedWithin.budget);
+    const html = renderBenchmarkHtml(parsedWithin);
+    expect(html).toContain("<dt>Budget</dt><dd>Status: within; limits: inputTokens 100; trigger: none; elapsed 10 ms;");
+    expect(html).toContain("trials started 1, unstarted 0, cancelled 0, recorded 1, planned 1.");
+
+    // A budget that is exceeded or unknown may never certify a completed run.
+    const exceeded = { ...p1Record([trialValue], { status: "incomplete" }), budget: makeBudget({ inputTokens: 5 }) };
+    expect(parseBenchmarkRunRecord(exceeded).budget?.trigger).toEqual({ dimension: "inputTokens", reason: "limit_reached" });
+    expect(renderBenchmarkHtml(parseBenchmarkRunRecord(exceeded))).toContain("Status: exceeded");
+    expect(() => parseBenchmarkRunRecord({ ...p1Record([trialValue]), budget: makeBudget({ inputTokens: 5 }) }))
+      .toThrow("Benchmark completed result requires a within run budget");
+
+    const unknownUsage = p1Trial({ result: completedResult({ output: "yes", usage: p1Usage(10, "complete") }) });
+    const unknownBudget = evaluateBenchmarkBudget({
+      limits: { costUsd: 5 }, entries: collectBudgetEntries([unknownUsage]), elapsedMs: 10,
+      trials: { planned: 1, recorded: 1, started: 1, unstarted: 0, cancelled: 0 },
+    });
+    expect(parseBenchmarkRunRecord({ ...p1Record([unknownUsage], { status: "incomplete" }), budget: unknownBudget }).budget?.status).toBe("unknown");
+    expect(() => parseBenchmarkRunRecord({ ...p1Record([unknownUsage]), budget: unknownBudget }))
+      .toThrow("Benchmark completed result requires a within run budget");
+
+    const invalidBudgets: Array<[BenchmarkRunBudgetRecord, string | RegExp]> = [
+      [{ ...makeBudget({ inputTokens: 100 }), trigger: { dimension: "inputTokens", reason: "usage_unknown" } }, "within status must not carry a trigger"],
+      [{ ...makeBudget({ inputTokens: 5 }), trigger: undefined } as unknown as BenchmarkRunBudgetRecord, "stop status requires a trigger"],
+      [{ ...makeBudget({ inputTokens: 100 }), status: "exceeded", trigger: { dimension: "wallMs", reason: "limit_reached" } }, "trigger dimension is not limited"],
+      [{ ...makeBudget({ inputTokens: 100 }), status: "exceeded", trigger: { dimension: "inputTokens", reason: "usage_unknown" } }, "exceeded status requires a limit trigger"],
+      [{ ...makeBudget({ inputTokens: 100 }), status: "unknown", trigger: { dimension: "inputTokens", reason: "limit_reached" } }, "unknown status requires an unknown-usage trigger"],
+      [{ ...makeBudget({ wallMs: 100 }, 10), status: "exceeded", trigger: { dimension: "wallMs", reason: "limit_reached" } }, "exceeded status conflicts with its wall limit"],
+      [{ ...makeBudget({ inputTokens: 100 }), observed: { ...makeBudget({ inputTokens: 100 }).observed, total: { inputTokens: 99, outputTokens: null, costUsd: null } } }, "observed totals are inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), coverage: { ...makeBudget({ inputTokens: 100 }).coverage, inputTokens: { status: "complete", knownEntries: 5, completeEntries: 1, partialEntries: 1, unknownEntries: 2 } } }, "coverage counts are inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), coverage: { ...makeBudget({ inputTokens: 100 }).coverage, inputTokens: { status: "partial", knownEntries: 1, completeEntries: 1, partialEntries: 0, unknownEntries: 0 } } }, "coverage status is inconsistent with its counts"],
+      [{ ...makeBudget({ inputTokens: 100 }), trials: { planned: 1, recorded: 2, started: 1, unstarted: 0, cancelled: 0 } }, "trial accounting is inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), trials: { planned: 1, recorded: 1, started: 2, unstarted: 0, cancelled: 0 } }, "trial accounting is inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), trials: { planned: 1, recorded: 1, started: 1, unstarted: 2, cancelled: 0 } }, "trial accounting is inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), trials: { planned: 1, recorded: 1, started: 1, unstarted: 0, cancelled: 2, reused: 2 } }, "trial accounting is inconsistent"],
+      [{ ...makeBudget({ inputTokens: 100 }), status: "unknown", trigger: { dimension: "inputTokens", reason: "usage_unknown" }, coverage: { ...makeBudget({ inputTokens: 100 }).coverage, inputTokens: { status: "complete", knownEntries: 0, completeEntries: 0, partialEntries: 0, unknownEntries: 0 } } }, "unknown status requires incomplete coverage"],
+    ];
+    for (const [budget, pattern] of invalidBudgets) {
+      const broken = { ...p1Record([trialValue], { status: "incomplete" }), budget };
+      expect(() => parseBenchmarkRunRecord(broken), JSON.stringify(budget)).toThrow(pattern);
+    }
+    // An initial (empty) budget block must be report-valid.
+    const initial = { ...p1Record([], { caseIds: ["one"], repetitions: 1, plannedTrials: 1, status: "incomplete", completedAt: undefined }), budget: initialBudgetRecord({ inputTokens: 100 }, 1) };
+    expect(parseBenchmarkRunRecord(initial).budget?.status).toBe("within");
   });
 });

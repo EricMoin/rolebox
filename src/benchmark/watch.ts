@@ -1,22 +1,24 @@
 import { assertBenchmarkInputsOutputDirectory, runBenchmark } from "./runner.ts";
 import { selectedBenchmarkPresets } from "./preset.ts";
-import { snapshotBenchmarkRoles } from "./snapshot.ts";
-import { BenchmarkSpecError, loadBenchmarkSuite } from "./spec.ts";
-import { compareBenchmarkRuns, type BenchmarkComparison } from "./compare.ts";
+import { snapshotBenchmarkTargetRoles } from "./snapshot.ts";
+import { BenchmarkSpecError, benchmarkSuiteTargets, loadBenchmarkSuite } from "./spec.ts";
+import { compareBenchmarkMatrixRuns, compareBenchmarkRuns, type BenchmarkComparison, type BenchmarkMatrixComparison } from "./compare.ts";
 import { parseBenchmarkRunRecord } from "./report.ts";
-import type { BenchmarkRunRecord, BenchmarkTrial, LoadedBenchmarkSuite } from "./types.ts";
+import type { BenchmarkRunRecord, BenchmarkScheduleMode, BenchmarkTrial, LoadedBenchmarkSuite } from "./types.ts";
 
 export interface BenchmarkWatchResult {
   record: BenchmarkRunRecord;
   directory: string;
   current: boolean;
-  comparison?: BenchmarkComparison;
+  comparison?: BenchmarkComparison | BenchmarkMatrixComparison;
 }
 
 export interface BenchmarkWatchOptions {
   outputDirectory: string;
   signal?: AbortSignal;
   baseline?: BenchmarkRunRecord;
+  /** Explicit cross-role comparison opt-in; default false everywhere. */
+  allowCrossRole?: boolean;
   onTrial?: (trial: BenchmarkTrial) => void;
   onRun?: (result: BenchmarkWatchResult) => void;
   onDiagnostic?: (message: string) => void;
@@ -29,6 +31,9 @@ interface Revision {
   loaded: LoadedBenchmarkSuite;
   roleDigest: string;
   fingerprint: string;
+  matrix: boolean;
+  candidates?: Array<{ id: string; primaryRoleId: string; roleDigest: string }>;
+  schedule?: { mode: BenchmarkScheduleMode; seed?: number };
 }
 
 interface ActiveRun {
@@ -56,7 +61,12 @@ async function pause(milliseconds: number, signal?: AbortSignal): Promise<void> 
 async function probe(path: string, outputDirectory: string): Promise<Revision> {
   const loaded = await loadBenchmarkSuite(path);
   await assertBenchmarkInputsOutputDirectory(loaded, outputDirectory);
-  const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+  const targets = benchmarkSuiteTargets(loaded);
+  const snapshotResult = await snapshotBenchmarkTargetRoles(targets.map((target) => ({
+    primaryDirectory: target.roleDirectory,
+    teammateDirectories: target.roleDirectories.slice(1),
+  })));
+  const snapshot = snapshotResult.union;
   // Judge role contents are not part of the suite digest (role content is
   // identified by per-role digests), so include them explicitly: editing a
   // judge role must trigger a re-run.
@@ -70,11 +80,53 @@ async function probe(path: string, outputDirectory: string): Promise<Revision> {
   // suite digest), so editing it must trigger a re-run.
   const simulatorRole = loaded.interaction?.simulator?.role;
   const simulator = simulatorRole === undefined ? "" : `:simulator=${simulatorRole.id}=${simulatorRole.digest}`;
+  if (loaded.candidates === undefined) {
+    return {
+      loaded,
+      roleDigest: snapshot.digest,
+      fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}:${presets}${simulator}`,
+      matrix: false,
+    };
+  }
+  const candidates = loaded.candidates
+    .map((candidate, index) => ({
+      id: candidate.id,
+      primaryRoleId: candidate.primaryRoleId,
+      roleDigest: snapshotResult.targets[index]!.digest,
+    }))
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const schedule = loaded.schedule ?? { mode: "interleaved" as const };
   return {
     loaded,
     roleDigest: snapshot.digest,
-    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}:${presets}${simulator}`,
+    matrix: true,
+    candidates,
+    schedule: {
+      mode: schedule.mode,
+      ...(schedule.seed !== undefined ? { seed: schedule.seed } : {}),
+    },
+    fingerprint: `${loaded.digest}:${snapshot.digest}:${candidates.map((candidate) => `${candidate.id}=${candidate.primaryRoleId}=${candidate.roleDigest}`).join(";")}:${judgeRoles}:${presets}${simulator}`,
   };
+}
+
+function recordMatchesRevision(record: BenchmarkRunRecord, revision: Revision): boolean {
+  if (record.suiteDigest !== revision.loaded.digest || record.roleDigest !== revision.roleDigest) return false;
+  if (!revision.matrix) {
+    return record.primaryRoleId === revision.loaded.primaryRoleId && record.candidates === undefined;
+  }
+  if (record.primaryRoleId !== undefined || record.targetPreset !== undefined) return false;
+  if (record.candidates === undefined || record.schedule === undefined) return false;
+  if (record.candidates.length !== revision.candidates!.length) return false;
+  if (!record.candidates.every((candidate, index) => {
+    const expected = revision.candidates![index]!;
+    return candidate.id === expected.id
+      && candidate.primaryRoleId === expected.primaryRoleId
+      && candidate.roleDigest === expected.roleDigest;
+  })) return false;
+  const schedule = revision.schedule!;
+  if (record.schedule.mode !== schedule.mode) return false;
+  if ((record.schedule.seed ?? undefined) !== (schedule.seed ?? undefined)) return false;
+  return true;
 }
 
 function invalidDiagnostic(error: unknown): string {
@@ -110,12 +162,17 @@ export async function watchBenchmark(path: string, options: BenchmarkWatchOption
     }
     const value = attempt.outcome.value;
     const unconfirmed = value.record.trials.some((trial) => !trial.result.terminationConfirmed || trial.grade.terminationConfirmed === false);
-    const matches = value.record.suiteDigest === attempt.revision.loaded.digest
-      && value.record.roleDigest === attempt.revision.roleDigest
-      && value.record.primaryRoleId === attempt.revision.loaded.primaryRoleId;
+    const matches = recordMatchesRevision(value.record, attempt.revision);
     const current = !stopping && !unconfirmed && !attempt.stale && !attempt.controller.signal.aborted
       && desired?.fingerprint === attempt.revision.fingerprint && matches;
-    options.onRun?.({ ...value, current, ...(baseline && current ? { comparison: compareBenchmarkRuns(baseline, value.record) } : {}) });
+    let comparison: BenchmarkComparison | BenchmarkMatrixComparison | undefined;
+    if (baseline && current) {
+      const allowCrossRole = options.allowCrossRole === true;
+      comparison = baseline.candidates === undefined && value.record.candidates === undefined
+        ? compareBenchmarkRuns(baseline, value.record, { allowCrossRole })
+        : compareBenchmarkMatrixRuns(baseline, value.record, { allowCrossRole });
+    }
+    options.onRun?.({ ...value, current, ...(comparison !== undefined ? { comparison } : {}) });
     if (unconfirmed) {
       throw new Error("Benchmark watch stopped because worker termination could not be confirmed");
     }

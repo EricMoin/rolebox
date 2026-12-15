@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,6 +26,7 @@ import {
   type BenchmarkSimulatorTransport,
   type CompiledInteractionScript,
 } from "../../src/benchmark/interaction.ts";
+import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import type {
   BenchmarkInteractionConfig,
   BenchmarkInteractionQuestion,
@@ -1045,6 +1046,34 @@ describe("simulator child transport", () => {
     const linked = await runBenchmarkSimulator(transportRequest(), { workerPath: worker("simulator-worker-symlink.ts") });
     expect(linked.status).toBe("infra_error");
     expect(linked.diagnostic).toContain("missing or unreadable");
+  });
+
+  it("removes a simulator control directory containing read-only leftovers", async () => {
+    const response = await runBenchmarkSimulator(transportRequest(), {
+      workerPath: worker("simulator-worker-readonly.ts"),
+    });
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.answers).toEqual([{ id: "confirm", selected: [], custom: "case-1:yes" }]);
+    expect(response.terminationConfirmed).toBe(true);
+  });
+
+  it("keeps the existing infra_error classification when simulator cleanup cannot complete", async () => {
+    const markerRoot = await mkdtemp(join(tmpdir(), "bench-simulator-cleanup-marker-"));
+    const marker = join(markerRoot, "root.txt");
+    try {
+      const response = await runBenchmarkSimulator(transportRequest({
+        context: { caseId: "case-1", turns: [marker], prior: [] },
+      }), { workerPath: worker("simulator-worker-deep.ts") });
+      expect(response.status).toBe("infra_error");
+      expect(response.diagnostic).toBe("The simulator control directory could not be removed.");
+      expect(response.terminationConfirmed).toBe(true);
+      const root = await readFile(marker, "utf8");
+      expect(existsSync(root)).toBe(true);
+      await removeBenchmarkTree(root, { maxDepth: 256 });
+      expect(existsSync(root)).toBe(false);
+    } finally {
+      await rm(markerRoot, { recursive: true, force: true });
+    }
   });
 
   it("kills a hanging child at its deadline and confirms the direct-child termination", async () => {

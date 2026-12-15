@@ -86,7 +86,7 @@ describe.skipIf(!available)("dsh judge host with a scripted provider", () => {
     expect(response.verdict).toEqual({
       verdict: "pass", score: 0.8, reason: "Fixture judge reason.", evidence: ["fixture evidence"],
     });
-    expect(response.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host" });
+    expect(response.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } });
     expect(response.outputDigest).toMatch(/^[a-f0-9]{64}$/);
     expect(response.terminationConfirmed).toBe(true);
     expect(response.activation).toBeUndefined();
@@ -142,7 +142,7 @@ describe.skipIf(!available)("dsh judge real role activation", () => {
       roleId: "judge", provider: "example-provider", model: "scripted",
       promptDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
-    expect(response.usage).toEqual({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host" });
+    expect(response.usage).toEqual({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } });
     expect(response.terminationConfirmed).toBe(true);
   }, 45_000);
 

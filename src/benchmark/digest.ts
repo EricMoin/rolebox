@@ -32,6 +32,12 @@ export function sha256Hex(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+/**
+ * Output/judge/evidence semantics version included in the suite digest.
+ * Bumping it intentionally makes earlier baselines incompatible.
+ */
+export const BENCHMARK_SEMANTICS_VERSION = 2;
+
 export interface BenchmarkRoleDigest {
   id: string;
   digest: string;

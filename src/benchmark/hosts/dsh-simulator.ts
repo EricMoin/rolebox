@@ -28,6 +28,7 @@ import type {
   BenchmarkRoleActivation,
 } from "../types.ts";
 import { requiredPresetModuleNames } from "../preset.ts";
+import { usageFromCounters } from "../usage.ts";
 import {
   BenchmarkHostError,
   bounded,
@@ -302,9 +303,13 @@ export async function executeDshSimulator(request: BenchmarkSimulatorRequest): P
       if (!parsed.ok) {
         outcome = requestFailure("invalid", parsed.diagnostic, started);
       } else {
-        const usage = state.calls > 0 && state.calls === state.accounted
-          ? { inputTokens: state.inputTokens, outputTokens: state.outputTokens, costUsd: null, source: "host" as const }
-          : undefined;
+        const usage = usageFromCounters({
+          calls: state.calls,
+          accountedCalls: state.accounted,
+          inputTokens: state.inputTokens,
+          outputTokens: state.outputTokens,
+          costUsd: null,
+        });
         const answers: BenchmarkInteractionAnswer[] = parsed.answers;
         outcome = {
           protocolVersion: 1,
@@ -314,7 +319,7 @@ export async function executeDshSimulator(request: BenchmarkSimulatorRequest): P
           terminationConfirmed: true,
           outputDigest: parsed.outputDigest,
           inputTruncated: state.inputTruncated,
-          ...(usage ? { usage } : {}),
+          usage,
           ...(request.roleId !== undefined && state.activation ? { activation: state.activation } : {}),
           ...(request.preset !== undefined && state.presetActivation ? { presetActivation: state.presetActivation } : {}),
         };

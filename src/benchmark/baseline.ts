@@ -12,6 +12,8 @@ export interface BenchmarkBaselineInfo {
   suiteId: string;
   suiteDigest: string;
   roleDigest: string;
+  /** Sorted candidate ids for a matrix baseline record; absent for single-target. */
+  candidateIds?: string[];
   setAt: string;
   revision: number;
 }
@@ -48,7 +50,11 @@ function readBaseline(value: unknown): BenchmarkBaseline {
     if (benchmarkRecordDigest(record) !== row.record_digest) throw new Error();
     return {
       name: row.name, recordDigest: row.record_digest, runId: record.id, suiteId: record.suiteId,
-      suiteDigest: record.suiteDigest, roleDigest: record.roleDigest, setAt: row.set_at, revision: row.revision, record,
+      suiteDigest: record.suiteDigest, roleDigest: record.roleDigest,
+      ...(record.candidates !== undefined
+        ? { candidateIds: record.candidates.map((candidate) => candidate.id).sort() }
+        : {}),
+      setAt: row.set_at, revision: row.revision, record,
     };
   } catch {
     throw new Error("Benchmark baseline storage is corrupt or unsupported");

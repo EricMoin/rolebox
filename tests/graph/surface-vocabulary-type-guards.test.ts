@@ -253,6 +253,7 @@ function graphView(spec: {
     planRevision,
     declaration,
     recordedAt: run.startedAt,
+    topology: { edges: [], loopGroups: [], terminalOutcomes: [] },
     phase: run.phase,
     updatedAt: run.updatedAt,
     nodes: spec.nodes,

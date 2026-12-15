@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dump, load } from "js-yaml";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
-import { snapshotBenchmarkRoles } from "../../src/benchmark/snapshot.ts";
-import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
+import { snapshotBenchmarkRoles, snapshotBenchmarkTargetRoles } from "../../src/benchmark/snapshot.ts";
+import { benchmarkSuiteTargets, loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { BenchmarkBaselineStore } from "../../src/benchmark/baseline.ts";
 import { watchBenchmark, type BenchmarkWatchOptions, type BenchmarkWatchResult } from "../../src/benchmark/watch.ts";
+import type { BenchmarkComparison, BenchmarkMatrixComparison } from "../../src/benchmark/compare.ts";
 import type { BenchmarkRunRecord, BenchmarkSuite, LoadedBenchmarkSuite } from "../../src/benchmark/types.ts";
 import { presetDeclaration } from "./fixtures/presets.ts";
 
@@ -81,7 +82,7 @@ async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{
           terminationConfirmed: true, durationMs: 1,
           runtime: { dshVersion: "1.0.0", roleboxVersion: "1.0.0" },
           usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
-          activation: { roleId: snapshot.primary, provider: loaded.suite.target.provider, model: loaded.suite.target.model, promptDigest: "a".repeat(64) } },
+          activation: { roleId: snapshot.primary, provider: loaded.suite.target!.provider, model: loaded.suite.target!.model, promptDigest: "a".repeat(64) } },
       })),
     },
   };
@@ -103,7 +104,7 @@ describe("benchmark watch", () => {
     start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
       baseline, run: async loaded => resultFor(loaded, ++calls), onRun: result => completed.push(result) });
     await until(() => completed.length === 1);
-    expect(completed[0]!.comparison?.successRateDelta).toBe(0);
+    expect((completed[0]!.comparison as BenchmarkComparison | undefined)?.successRateDelta).toBe(0);
     await appendFile(join(target.directory, "fixtures", "sum", "src", "sum.mjs"), "\n// Revised fixture\n");
     await until(() => completed.length === 2);
     await appendFile(join(target.directory, "checks", "sum", "check.mjs"), "\n// Revised checks\n");
@@ -112,7 +113,7 @@ describe("benchmark watch", () => {
     for (const result of completed.slice(1)) {
       expect(result.current).toBe(true);
       expect(result.comparison?.compatibility.status).toBe("incompatible");
-      expect(result.comparison?.successRateDelta).toBeNull();
+      expect((result.comparison as BenchmarkComparison | undefined)?.successRateDelta).toBeNull();
     }
   });
   it("runs initially and does not rerun unchanged content or formatting-only suite saves", async () => {
@@ -173,7 +174,7 @@ describe("benchmark watch", () => {
     expect(maximumActive).toBe(1);
     expect(completed.map(value => value.current)).toEqual([false, true]);
     expect(completed[0]!.comparison).toBeUndefined();
-    expect(completed[1]!.comparison?.successRateDelta).toBe(0);
+    expect((completed[1]!.comparison as BenchmarkComparison | undefined)?.successRateDelta).toBe(0);
     expect(completed[0]!.record.roleDigest).not.toBe(completed[1]!.record.roleDigest);
   });
 
@@ -198,7 +199,7 @@ describe("benchmark watch", () => {
       expect(catalog.get("main").record.id).toBe("new-baseline");
       expect(completed.map(result => result.comparison?.baseline.runId)).toEqual(["run-0", "run-0"]);
       expect(completed.map(result => result.comparison?.baseline.recordDigest)).toEqual([pinned.recordDigest, pinned.recordDigest]);
-      expect(completed[1]!.comparison?.successRateDelta).toBe(0);
+      expect((completed[1]!.comparison as BenchmarkComparison | undefined)?.successRateDelta).toBe(0);
     } finally { catalog.close(); }
   });
 
@@ -416,7 +417,7 @@ describe("benchmark watch agent presets", () => {
     const declaration = join(directory, "presets", "focused.patch.yml");
     await writeFile(declaration, presetDeclaration());
     suite.presets = { local: [{ file: "./presets/focused.patch.yml" }] };
-    suite.target = { ...suite.target, preset: "focused" };
+    suite.target = { ...suite.target!, preset: "focused" };
     await writeFile(suitePath, dump(suite));
     return declaration;
   }
@@ -451,7 +452,7 @@ describe("benchmark watch agent presets", () => {
     const declaration = join(target.directory, "install", "standard.patch.yml");
     await writeFile(declaration, presetDeclaration({ rowId: "preset-standard" }));
     suite.presets = { installed: [{ declaration: "./install/standard.patch.yml" }] };
-    suite.target = { ...suite.target, preset: "focused" };
+    suite.target = { ...suite.target!, preset: "focused" };
     await writeFile(suitePath, dump(suite));
     const completed: BenchmarkWatchResult[] = [];
     let calls = 0;
@@ -584,5 +585,263 @@ describe("benchmark watch interaction responder", () => {
     expect(completed[1]!.record.interaction?.simulator?.role?.digest)
       .not.toBe(before.interaction?.simulator?.role?.digest);
     expect(calls).toBe(2);
+  });
+});
+
+
+describe("benchmark watch matrix runs", () => {
+  async function matrixSuite(options: {
+    candidates?: Array<{ id: string; role: string; teammates?: string[] }>;
+    schedule?: { mode: "interleaved" | "sequential" | "random"; seed?: number };
+    preset?: boolean;
+  } = {}) {
+    const root = await mkdtemp(join(tmpdir(), "rolebox-benchmark-watch-matrix-"));
+    roots.push(root);
+    const directory = join(root, "suite");
+    const controller = new AbortController();
+    controllers.push(controller);
+    await mkdir(join(directory, "roles"), { recursive: true });
+    for (const name of ["alpha", "beta", "old-alpha", "old-beta"]) {
+      const role = join(directory, "roles", name);
+      await mkdir(role, { recursive: true });
+      await writeFile(join(role, "role.yaml"), `name: ${name}\ndescription: Fixture ${name}.\nprompt: You are the ${name} role.\n`);
+    }
+    const candidates = options.candidates ?? [
+      { id: "alpha", role: "./roles/alpha" },
+      { id: "beta", role: "./roles/beta" },
+    ];
+    const suite: Record<string, unknown> = {
+      schemaVersion: 2,
+      id: "matrix-watch",
+      candidates: candidates.map((candidate) => ({
+        id: candidate.id,
+        role: candidate.role,
+        teammates: candidate.teammates ?? [],
+        provider: "example-provider",
+        model: "model-name",
+        ...(options.preset ? { preset: "focused" } : {}),
+      })),
+      ...(options.preset ? {
+        presets: { local: [{ file: "./presets/focused.patch.yml" }] },
+      } : {}),
+      ...(options.schedule !== undefined ? { schedule: options.schedule } : {}),
+      host: { plugins: [], env: [] },
+      dataset: "cases.jsonl",
+      run: { repetitions: 1, concurrency: 1, timeoutMs: 120_000 },
+    };
+    if (options.preset) {
+      await mkdir(join(directory, "presets"), { recursive: true });
+      await writeFile(join(directory, "presets", "focused.patch.yml"), presetDeclaration());
+    }
+    await writeFile(join(directory, "suite.yaml"), dump(suite));
+    await writeFile(join(directory, "cases.jsonl"), `${JSON.stringify({
+      id: "case", prompt: "Say hello", assertions: [{ kind: "equals", value: "READY" }],
+    })}\n`);
+    return { root, directory, controller, outputDirectory: join(root, "results") };
+  }
+
+  async function matrixResultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{ record: BenchmarkRunRecord; directory: string }> {
+    const targets = benchmarkSuiteTargets(loaded);
+    const snapshot = await snapshotBenchmarkTargetRoles(targets.map((target) => ({
+      primaryDirectory: target.roleDirectory,
+      teammateDirectories: target.roleDirectories.slice(1),
+    })));
+    const candidates = loaded.candidates!.map((candidate, candidateIndex) => ({
+      id: candidate.id,
+      primaryRoleId: candidate.primaryRoleId,
+      provider: candidate.provider,
+      model: candidate.model,
+      roles: snapshot.targets[candidateIndex]!.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+      roleDigest: snapshot.targets[candidateIndex]!.digest,
+    }));
+    const effectiveSchedule = loaded.schedule ?? { mode: "interleaved" as const };
+    const trials = candidates.flatMap((candidate, candidateIndex) => loaded.cases.map((item, caseIndex) => ({
+      id: String(index * 1000 + candidateIndex * 10 + caseIndex).padStart(6, "0"),
+      candidateId: candidate.id,
+      caseId: item.id,
+      repetition: 0,
+      grade: { verdict: "pass" as const, assertions: [{ kind: "equals" as const, passed: true }] },
+      result: {
+        protocolVersion: 2 as const, status: "completed" as const, output: "READY",
+        turns: [{ index: 0, output: "READY", chars: 5, truncated: false }],
+        stopReason: "turns_complete" as const, terminationConfirmed: true, durationMs: 1,
+        runtime: { dshVersion: "1.0.0", roleboxVersion: "1.0.0" },
+        usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" as const },
+        activation: { roleId: candidate.primaryRoleId, provider: candidate.provider, model: candidate.model, promptDigest: "a".repeat(64) },
+      },
+    })));
+    return {
+      directory: `run-${index}`,
+      record: {
+        schemaVersion: 2,
+        id: `run-${index}`,
+        suiteId: loaded.suite.id,
+        suiteDigest: loaded.digest,
+        roles: snapshot.union.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+        roleDigest: snapshot.union.digest,
+        startedAt: "2026-10-22T00:00:00.000Z",
+        completedAt: "2026-10-22T00:00:01.000Z",
+        status: "completed",
+        isolation: "trusted-process",
+        plannedTrials: trials.length,
+        caseIds: loaded.cases.map((item) => item.id),
+        repetitions: 1,
+        candidates,
+        schedule: {
+          mode: effectiveSchedule.mode,
+          ...(effectiveSchedule.seed !== undefined ? { seed: effectiveSchedule.seed } : {}),
+          trialCount: trials.length,
+        },
+        trials,
+      },
+    };
+  }
+
+  it("reruns on candidate role, schedule and candidate preset changes and rejects mismatched current records", async () => {
+    const target = await matrixSuite();
+    const completed: BenchmarkWatchResult[] = [];
+    let calls = 0;
+    start(target.directory, {
+      outputDirectory: target.outputDirectory,
+      signal: target.controller.signal,
+      run: async (loaded) => matrixResultFor(loaded, ++calls),
+      onRun: (value) => completed.push(value),
+    });
+    await until(() => completed.length === 1);
+    expect(completed[0]!.current).toBe(true);
+    const first = completed[0]!.record;
+    expect(first.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    expect(first.schedule).toEqual({ mode: "interleaved", trialCount: 2 });
+    expect(calls).toBe(1);
+
+    // Editing one candidate's role changes the union and per-candidate role digests.
+    await appendFile(join(target.directory, "roles", "alpha", "role.yaml"), "\n# Revised candidate role\n");
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    expect(completed[1]!.record.suiteDigest).toBe(first.suiteDigest);
+    expect(completed[1]!.record.roleDigest).not.toBe(first.roleDigest);
+    expect(completed[1]!.record.candidates![0]!.roleDigest).not.toBe(first.candidates![0]!.roleDigest);
+    expect(completed[1]!.record.candidates![1]!.roleDigest).toBe(first.candidates![1]!.roleDigest);
+    expect(calls).toBe(2);
+
+    // Editing only the schedule changes the suite digest and forces a rerun.
+    const suitePath = join(target.directory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    suite.schedule = { mode: "sequential" };
+    await writeFile(suitePath, dump(suite));
+    await until(() => completed.length === 3);
+    expect(completed[2]!.current).toBe(true);
+    expect(completed[2]!.record.suiteDigest).not.toBe(completed[1]!.record.suiteDigest);
+    expect(completed[2]!.record.schedule).toEqual({ mode: "sequential", trialCount: 2 });
+    expect(calls).toBe(3);
+
+    // A record whose candidate identities or schedule do not match the loaded suite is not current.
+    const mismatched = await matrixSuite();
+    const results: BenchmarkWatchResult[] = [];
+    let callsForMismatch = 0;
+    start(mismatched.directory, {
+      outputDirectory: mismatched.outputDirectory,
+      signal: mismatched.controller.signal,
+      run: async (loaded) => {
+        const value = await matrixResultFor(loaded, ++callsForMismatch);
+        value.record.candidates = [...value.record.candidates!].reverse();
+        return value;
+      },
+      onRun: (value) => results.push(value),
+    });
+    await until(() => results.length === 1);
+    expect(results[0]!.current).toBe(false);
+    expect(results[0]!.comparison).toBeUndefined();
+  });
+
+  it("compares a matrix baseline only by exact candidate id and requires explicit cross-role opt-in", async () => {
+    const current = await matrixSuite();
+    const baselineFixture = await matrixSuite({
+      candidates: [
+        { id: "alpha", role: "./roles/old-alpha" },
+        { id: "beta", role: "./roles/old-beta" },
+      ],
+    });
+    // Same candidate definition IDs/routes mean the same suite digest, even
+    // though the role directories (and primary role ids) differ.
+    const baselineLoaded = await loadBenchmarkSuite(baselineFixture.directory);
+    const loadedCurrent = await loadBenchmarkSuite(current.directory);
+    expect(baselineLoaded.digest).toBe(loadedCurrent.digest);
+    const baseline = (await matrixResultFor(baselineLoaded, 0)).record;
+
+    const denied: BenchmarkWatchResult[] = [];
+    start(current.directory, {
+      outputDirectory: current.outputDirectory,
+      signal: current.controller.signal,
+      baseline,
+      run: async (loaded) => matrixResultFor(loaded, 1),
+      onRun: (value) => denied.push(value),
+    });
+    await until(() => denied.length === 1);
+    expect(denied[0]!.current).toBe(true);
+    const deniedComparison = denied[0]!.comparison as BenchmarkMatrixComparison;
+    expect(deniedComparison.mode).toBe("historical-matrix");
+    expect(deniedComparison.comparable).toBe(false);
+    expect(deniedComparison.compatibility.reasons).toContain("Primary roles differ.");
+    expect(deniedComparison.comparisons.every((item) =>
+      !item.comparable && item.crossRole && !item.condition.allowCrossRole
+      && item.compatibility.reasons.includes("Primary roles differ."))).toBe(true);
+
+    const allowedFixture = await matrixSuite();
+    const allowed: BenchmarkWatchResult[] = [];
+    start(allowedFixture.directory, {
+      outputDirectory: allowedFixture.outputDirectory,
+      signal: allowedFixture.controller.signal,
+      baseline,
+      allowCrossRole: true,
+      run: async (loaded) => matrixResultFor(loaded, 1),
+      onRun: (value) => allowed.push(value),
+    });
+    await until(() => allowed.length === 1);
+    const allowedComparison = allowed[0]!.comparison as BenchmarkMatrixComparison;
+    expect(allowedComparison.comparable).toBe(true);
+    expect(allowedComparison.complete).toBe(true);
+    expect(allowedComparison.comparisons).toHaveLength(2);
+    expect(allowedComparison.comparisons.every((item) => item.crossRole && item.condition.allowCrossRole)).toBe(true);
+    // Without the flag the comparison of the same records remained incompatible.
+    expect(deniedComparison.comparisons).toHaveLength(2);
+
+    // A baseline with a different candidate set is never paired by position or role.
+    const mismatchedFixture = await matrixSuite({
+      candidates: [
+        { id: "alpha", role: "./roles/alpha" },
+        { id: "gamma", role: "./roles/beta" },
+      ],
+    });
+    const mismatchedLoaded = await loadBenchmarkSuite(mismatchedFixture.directory);
+    const mismatchedBaseline = (await matrixResultFor(mismatchedLoaded, 0)).record;
+    const unalignedFixture = await matrixSuite();
+    const unaligned: BenchmarkWatchResult[] = [];
+    start(unalignedFixture.directory, {
+      outputDirectory: unalignedFixture.outputDirectory,
+      signal: unalignedFixture.controller.signal,
+      baseline: mismatchedBaseline,
+      allowCrossRole: true,
+      run: async (loaded) => matrixResultFor(loaded, 1),
+      onRun: (value) => unaligned.push(value),
+    });
+    await until(() => unaligned.length === 1);
+    const unalignedComparison = unaligned[0]!.comparison as BenchmarkMatrixComparison;
+    expect(unalignedComparison.comparable).toBe(false);
+    expect(unalignedComparison.unaligned).toEqual({ baselineOnly: ["gamma"], candidateOnly: ["beta"] });
+    expect(unalignedComparison.compatibility.reasons).toContain("Candidate sets differ.");
+  });
+
+  it("rejects an output directory inside any candidate role directory", async () => {
+    const target = await matrixSuite();
+    const diagnostics: string[] = [];
+    start(target.directory, {
+      outputDirectory: join(target.directory, "roles", "beta", "results"),
+      signal: target.controller.signal,
+      run: async (loaded) => matrixResultFor(loaded, 1),
+      onDiagnostic: (message) => diagnostics.push(message),
+    });
+    await until(() => diagnostics.length > 0);
+    expect(diagnostics[0]).toContain("outside role directories");
   });
 });

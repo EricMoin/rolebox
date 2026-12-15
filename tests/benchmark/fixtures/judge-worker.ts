@@ -1,4 +1,5 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { BenchmarkJudgeRequest } from "../../../src/benchmark/judge.ts";
 
 const [requestPath, resultPath] = process.argv.slice(2) as [string, string];
@@ -52,5 +53,26 @@ switch (mode) {
     process.on("SIGTERM", () => {});
     setInterval(() => {}, 1_000);
     break;
-  default: await write(base);
+  case "readonly-cleanup": {
+    await mkdir(join(process.cwd(), "locked", "deep"), { recursive: true });
+    await writeFile(join(process.cwd(), "locked", "deep", "note.txt"), "locked");
+    await chmod(join(process.cwd(), "locked", "deep", "note.txt"), 0o400);
+    await chmod(join(process.cwd(), "locked", "deep"), 0o500);
+    await chmod(join(process.cwd(), "locked"), 0o500);
+    await write(base);
+    break;
+  }
+  default:
+    if (typeof mode === "string" && mode.startsWith("deep-cleanup:")) {
+      await writeFile(mode.slice("deep-cleanup:".length), dirname(process.cwd()));
+      let current = join(process.cwd(), "deep");
+      await mkdir(current);
+      for (let index = 0; index < 70; index++) {
+        current = join(current, "d");
+        await mkdir(current);
+      }
+      await write(base);
+      break;
+    }
+    await write(base);
 }

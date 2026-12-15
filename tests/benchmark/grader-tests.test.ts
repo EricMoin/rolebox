@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { dump, load } from "js-yaml";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { coverageFor, testBenchmarkGraders } from "../../src/benchmark/grader-tests.ts";
-import type { BenchmarkAssertionKind, LoadedBenchmarkSuite } from "../../src/benchmark/types.ts";
+import type { BenchmarkAssertionKind, BenchmarkSuite, LoadedBenchmarkSuite } from "../../src/benchmark/types.ts";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -64,6 +65,47 @@ describe("offline grader self-tests", () => {
     expect(byId.get("judge-infra")!.observed.error).toContain("Canned judge infrastructure failure");
     expect(byId.get("judge-timeout")!.observed.error).toContain("timed out");
   }, 60_000);
+
+  it("selects a synthetic final reply by default and still addresses explicit driven turns", async () => {
+    const loaded = await fullChain();
+    const finalReply = { output: "FINAL", source: "rolebox" as const, turn: 1 };
+    const input = { turns: [{ index: 0, output: "WAITING" }], finalReply };
+    loaded.graders = {
+      ...loaded.graders!,
+      tests: [
+        ...loaded.graders!.tests,
+        {
+          id: "final-reply-default",
+          assertion: { kind: "equals", value: "FINAL" },
+          input,
+          expect: { passed: true, verdict: "pass" },
+        },
+        {
+          id: "final-reply-explicit-turn",
+          assertion: { kind: "equals", value: "WAITING", turn: 1 },
+          input,
+          expect: { passed: true, verdict: "pass" },
+        },
+        {
+          id: "final-reply-default-not-waiting",
+          assertion: { kind: "equals", value: "WAITING" },
+          input,
+          expect: { passed: false, verdict: "fail" },
+        },
+        {
+          id: "final-reply-truncated",
+          assertion: { kind: "contains", value: "FINAL" },
+          input: { ...input, finalReply: { ...finalReply, truncated: true } },
+          expect: { passed: true, verdict: "pass" },
+        },
+      ],
+    };
+    const report = await testBenchmarkGraders(loaded);
+    expect(report.matched, JSON.stringify(report.tests.filter(test => !test.matched))).toBe(true);
+    for (const id of ["final-reply-default", "final-reply-explicit-turn", "final-reply-default-not-waiting", "final-reply-truncated"]) {
+      expect(report.tests.find(test => test.id === id)?.matched, id).toBe(true);
+    }
+  });
 
   it("reports missing positive, negative and judge-infra coverage", async () => {
     const loaded = await fullChain();
@@ -252,4 +294,40 @@ describe("offline judge preset samples", () => {
     const report = await testBenchmarkGraders(loaded);
     expect(report.coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
   });
+});
+
+
+describe("offline grader self-tests for matrix suites", () => {
+  it("runs the shared grader tests once for a matrix suite without executing candidates", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bench-grader-tests-matrix-"));
+    roots.push(root);
+    const directory = await scaffoldBenchmark(join(root, "full-chain"), "full-chain");
+    const suitePath = join(directory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    const target = suite.target!;
+    const candidate = (id: string) => ({
+      id,
+      role: target.role,
+      teammates: target.teammates,
+      provider: target.provider,
+      model: target.model,
+      ...(target.preset !== undefined ? { preset: target.preset } : {}),
+    });
+    suite.candidates = [candidate("second"), candidate("first")];
+    delete suite.target;
+    suite.schedule = { mode: "sequential" };
+    await writeFile(suitePath, dump(suite));
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.candidates?.map((entry) => entry.id)).toEqual(["first", "second"]);
+    expect(loaded.schedule).toEqual({ mode: "sequential" });
+    // Cases, fixtures, judge configuration and grader file stay shared and unchanged.
+    expect(loaded.cases).toHaveLength(14);
+    expect(loaded.graders?.tests).toHaveLength(21);
+    const report = await testBenchmarkGraders(loaded);
+    expect(report.suite).toBe("full-chain");
+    expect(report.matched, JSON.stringify(report.tests.filter((test) => !test.matched))).toBe(true);
+    expect(report.coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
+    expect(report.tests).toHaveLength(21);
+    expect(report.tests.every((test) => test.matched)).toBe(true);
+  }, 60_000);
 });

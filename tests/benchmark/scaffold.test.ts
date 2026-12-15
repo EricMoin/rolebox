@@ -19,7 +19,7 @@ describe("benchmark scaffolding", () => {
     const loaded = await loadBenchmarkSuite(suite);
     expect(loaded.cases.map(value => value.id)).toEqual(["literal", "arithmetic", "format"]);
     expect(loaded.cases.every(value => value.workspace === undefined)).toBe(true);
-    expect(loaded.suite.target.provider).toBe("example-provider");
+    expect(loaded.suite.target!.provider).toBe("example-provider");
     const original = await readFile(join(suite, "cases.jsonl"), "utf8");
     await expect(scaffoldBenchmark(suite, "code-fix")).rejects.toThrow();
     expect(await readFile(join(suite, "cases.jsonl"), "utf8")).toBe(original);
@@ -30,7 +30,7 @@ describe("benchmark scaffolding", () => {
     const suite = await scaffoldBenchmark(join(directory, "full-chain"), "full-chain");
     const loaded = await loadBenchmarkSuite(suite);
     expect(loaded.cases).toHaveLength(14);
-    expect(loaded.suite.target.teammates).toEqual(["./roles/reviewer"]);
+    expect(loaded.suite.target!.teammates).toEqual(["./roles/reviewer"]);
     expect(loaded.roleDirectories).toHaveLength(2);
     expect(loaded.primaryRoleId).toBe("coordinator");
     expect(loaded.judge).toMatchObject({ provider: "example-provider", model: "model-name", env: ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"], role: "judge" });

@@ -6,6 +6,11 @@
  * enums, counts and booleans are stored: no model text, prompts, team goals,
  * graph node prompts, memory contents, loop summaries, function artifacts or
  * tool argument values.
+ *
+ * Version 1 records the minimal graph state (node id/status/outcome). Version 2
+ * adds the compiled graph topology (node agent, edges, loop groups, terminal
+ * outcomes, stop reason). Both versions stay readable; the collector always
+ * emits version 2.
  */
 
 import { z } from "zod";
@@ -44,9 +49,9 @@ const loopPhase = z.enum([
 const graphPhase = z.enum(["ready", "executing", "complete", "stopped"]);
 const nodeStatus = z.enum(["pending", "dispatched", "settled"]);
 const functionPhase = z.enum(["active", "gated", "complete"]);
+const graphStopReason = z.enum(["loop-exhausted", "progress-stalled", "unreachable-pending-node"]);
 
-const observationSchema = z.object({
-  version: z.literal(1),
+const commonSections = {
   turns: z.object({ count: counter, completed: counter }).strict(),
   tools: z.object({
     total: counter,
@@ -64,17 +69,6 @@ const observationSchema = z.object({
     deliveries: counter,
     errors: counter,
   }).strict(),
-  graphs: z.array(z.object({
-    id: label,
-    phase: graphPhase,
-    attempts: counter,
-    loops: counter,
-    nodes: z.array(z.object({
-      id: label,
-      status: nodeStatus,
-      outcome: label.optional(),
-    }).strict()).max(64),
-  }).strict()).max(32),
   loops: z.array(z.object({
     phase: loopPhase,
     agent: label,
@@ -134,9 +128,68 @@ const observationSchema = z.object({
       outputTokens: counter.nullable(),
     }).strict().optional(),
   }).strict().optional(),
+};
+
+const observationV1Schema = z.object({
+  version: z.literal(1),
+  ...commonSections,
+  graphs: z.array(z.object({
+    id: label,
+    phase: graphPhase,
+    attempts: counter,
+    loops: counter,
+    nodes: z.array(z.object({
+      id: label,
+      status: nodeStatus,
+      outcome: label.optional(),
+    }).strict()).max(64),
+  }).strict()).max(32),
 }).strict();
 
-export type BenchmarkObservations = z.infer<typeof observationSchema>;
+const observationV2Schema = z.object({
+  version: z.literal(2),
+  ...commonSections,
+  graphs: z.array(z.object({
+    id: label,
+    phase: graphPhase,
+    attempts: counter,
+    loops: counter,
+    nodes: z.array(z.object({
+      id: label,
+      agent: label,
+      status: nodeStatus,
+      outcome: label.optional(),
+    }).strict()).max(64),
+    edges: z.array(z.object({
+      from: label,
+      to: label,
+      outcome: label,
+    }).strict()).max(128),
+    loopGroups: z.array(z.object({
+      id: label,
+      nodes: z.array(label).max(64),
+      maxTraversals: counter,
+      continuationOutcome: label,
+      exitOutcome: label,
+      traversals: counter,
+    }).strict()).max(16),
+    terminalOutcomes: z.array(z.object({
+      node: label,
+      outcome: label,
+    }).strict()).max(64),
+    stopReason: graphStopReason.optional(),
+  }).strict()).max(32),
+}).strict();
+
+/**
+ * Shared observation schema: exact v1 or v2 shape. A historical v1 record stays
+ * readable; anything else (unknown version, extra/missing fields) is rejected.
+ */
+export const observationSchema = z.discriminatedUnion("version", [observationV1Schema, observationV2Schema]);
+
+export type BenchmarkObservationsV1 = z.infer<typeof observationV1Schema>;
+export type BenchmarkObservationsV2 = z.infer<typeof observationV2Schema>;
+export type BenchmarkObservations = BenchmarkObservationsV1 | BenchmarkObservationsV2;
 
 /**
  * Record-level schema. Reserved keys are rejected on the raw input before zod

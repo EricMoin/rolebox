@@ -723,3 +723,179 @@ describe("benchmark agent preset grading", () => {
     expect(grade.error).toBe("The trial reported inconsistent preset prompt evidence.");
   });
 });
+
+describe("benchmark final reply and target evidence grading", () => {
+  const finalReply: NonNullable<BenchmarkWorkerResult["finalReply"]> = {
+    output: "FINAL_REPLY", chars: "FINAL_REPLY".length, truncated: false, source: "rolebox", turn: 3,
+  };
+
+  function withFinalReply(overrides: Partial<BenchmarkWorkerResult> = {}): BenchmarkWorkerResult {
+    return {
+      ...result,
+      turns: turns("first", "waiting for graph"),
+      output: "waiting for graph",
+      finalReply,
+      ...overrides,
+    };
+  }
+
+  it("selects the final reply by default and keeps explicit turns on driven turns", () => {
+    const multi = withFinalReply();
+    expect(selectDrivenOutput({}, multi)).toEqual({ found: true, output: "FINAL_REPLY" });
+    expect(selectDrivenOutput({ turn: 1 }, multi)).toEqual({ found: true, output: "first" });
+    expect(selectDrivenOutput({ turn: 2 }, multi)).toEqual({ found: true, output: "waiting for graph" });
+    expect(selectDrivenOutput({ turn: 3 }, multi)).toEqual({ found: false, output: "" });
+    // Without a final reply the last driven turn remains the fallback.
+    const legacy = withFinalReply({ finalReply: undefined });
+    expect(selectDrivenOutput({}, legacy)).toEqual({ found: true, output: "waiting for graph" });
+  });
+
+  it("grades default text assertions with the final reply and explicit turns with driven text", async () => {
+    const multi = withFinalReply();
+    const pass = await gradeBenchmarkTrial(caseWith(
+      { kind: "equals", value: "FINAL_REPLY" },
+      { kind: "equals", value: "waiting for graph", turn: 2 },
+      { kind: "contains", value: "first", turn: 1 },
+    ), multi);
+    expect(pass.verdict).toBe("pass");
+    expect((await gradeBenchmarkTrial(caseWith({ kind: "equals", value: "waiting for graph" }), multi)).verdict).toBe("fail");
+    const missing = await gradeBenchmarkTrial(caseWith({ kind: "equals", value: "x", turn: 3 }), multi);
+    expect(missing.verdict).toBe("fail");
+    expect(missing.assertions[0]!.detail).toContain("selected turn");
+  });
+
+  it("fails an explicit turn that only the final reply would cover before calling the judge", async () => {
+    let calls = 0;
+    const grade = await gradeBenchmarkTrial(
+      caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false, turn: 3 }),
+      withFinalReply(),
+      { judge: judgeConfig, judgeTransport: async () => { calls += 1; return judgeResponse(); } },
+    );
+    expect(calls).toBe(0);
+    expect(grade.verdict).toBe("fail");
+    expect(grade.assertions[0]!.detail).toContain("did not produce the selected turn");
+  });
+
+  it("sends the selected final reply to the judge and marks its truncation", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const transport: BenchmarkJudgeTransport = async (request) => { requests.push(request); return judgeResponse(); };
+    const multi = withFinalReply({ finalReply: { ...finalReply, truncated: true } });
+    await gradeBenchmarkTrial(caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }), multi, {
+      judge: judgeConfig, judgeTransport: transport,
+    });
+    await gradeBenchmarkTrial(caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false, turn: 2 }), multi, {
+      judge: judgeConfig, judgeTransport: transport,
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.output).toBe("FINAL_REPLY");
+    expect(requests[0]!.inputTruncated).toBe(true);
+    expect(requests[1]!.output).toBe("waiting for graph");
+    expect(requests[1]!.inputTruncated).toBe(false);
+  });
+
+  it("builds the target identity without prompt text and records it in judge evidence", async () => {
+    let captured: BenchmarkJudgeRequest | undefined;
+    const targetPreset = { id: "focused", source: "suite" as const, digest: "c".repeat(64), promptContains: "PRESET_PROMPT_SECRET" };
+    const presetResult: BenchmarkWorkerResult = {
+      ...result,
+      presetActivation: {
+        id: "focused", source: "suite", digest: "c".repeat(64),
+        modulesDigest: "d".repeat(64), moduleCount: 1, promptVerified: true,
+      },
+    };
+    const grade = await gradeBenchmarkTrial(
+      caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }),
+      presetResult,
+      {
+        judge: judgeConfig,
+        targetRole: { roleId: "example-role", displayName: "Example Reviewer", roleDigest: "b".repeat(64) },
+        targetPreset,
+        judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+      },
+    );
+    expect(captured?.target).toEqual({
+      roleId: "example-role",
+      displayName: "Example Reviewer",
+      roleDigest: "b".repeat(64),
+      preset: { id: "focused", source: "suite", digest: "c".repeat(64) },
+    });
+    expect(JSON.stringify(captured?.target)).not.toContain("PRESET_PROMPT_SECRET");
+    expect(JSON.stringify(captured?.target)).not.toContain("promptContains");
+    expect(grade.assertions[0]!.judge?.target).toEqual(captured?.target);
+    expect(grade.assertions[0]!.judge?.workspace).toBeUndefined();
+
+    let withoutDisplay: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }), result, {
+      judge: judgeConfig,
+      targetRole: { roleId: "example-role", roleDigest: "b".repeat(64) },
+      judgeTransport: async (request) => { withoutDisplay = request; return judgeResponse(); },
+    });
+    expect(withoutDisplay?.target).toEqual({ roleId: "example-role", roleDigest: "b".repeat(64) });
+    expect("displayName" in withoutDisplay!.target!).toBe(false);
+
+    let noTarget: BenchmarkJudgeRequest | undefined;
+    await gradeBenchmarkTrial(caseWith({ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }), result, {
+      judge: judgeConfig,
+      judgeTransport: async (request) => { noTarget = request; return judgeResponse(); },
+    });
+    expect(noTarget?.target).toBeUndefined();
+    expect("target" in noTarget!).toBe(false);
+  });
+
+  it("applies the per-case workspace budget and records workspace metadata only when a summary was included", async () => {
+    const summaryEvidence = {
+      budgetChars: 1024,
+      includePaths: ["src/z/core.mjs"],
+      includedPaths: ["src/z/core.mjs"],
+      missingPaths: [],
+      includedCount: 1,
+      omittedCount: 0,
+      truncated: false,
+      redacted: false,
+    };
+    const item: BenchmarkCase = {
+      id: "one", prompt: "Reply hello",
+      assertions: [{ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: true }],
+      judgeEvidence: { includePaths: ["src/z/core.mjs"], summaryMaxChars: 1024 },
+    };
+    let captured: BenchmarkJudgeRequest | undefined;
+    const grade = await gradeBenchmarkTrial(item, result, {
+      judge: judgeConfig,
+      workspaceSummary: "y".repeat(3_000),
+      workspaceSummaryEvidence: summaryEvidence,
+      judgeTransport: async (request) => { captured = request; return judgeResponse(); },
+    });
+    expect(captured!.workspaceSummary).toHaveLength(1024);
+    expect(captured!.inputTruncated).toBe(true);
+    expect(grade.assertions[0]!.judge?.workspace).toEqual(summaryEvidence);
+
+    // Metadata truncation alone marks the judge input truncated even when the
+    // supplied string is already inside the budget.
+    let metadataCaptured: BenchmarkJudgeRequest | undefined;
+    const metadataGrade = await gradeBenchmarkTrial(item, result, {
+      judge: judgeConfig,
+      workspaceSummary: "short summary",
+      workspaceSummaryEvidence: { ...summaryEvidence, truncated: true },
+      judgeTransport: async (request) => { metadataCaptured = request; return judgeResponse(); },
+    });
+    expect(metadataCaptured!.workspaceSummary).toBe("short summary");
+    expect(metadataCaptured!.inputTruncated).toBe(true);
+    expect(metadataGrade.assertions[0]!.judge?.workspace).toMatchObject({ truncated: true });
+
+    // includeWorkspace:false never sends or records workspace evidence.
+    let omitted: BenchmarkJudgeRequest | undefined;
+    const omittedItem: BenchmarkCase = {
+      id: "one", prompt: "Reply hello",
+      assertions: [{ kind: "llm_judge", rubric: "R", minScore: 0.5, includeWorkspace: false }],
+      judgeEvidence: { summaryMaxChars: 1024 },
+    };
+    const omittedGrade = await gradeBenchmarkTrial(omittedItem, result, {
+      judge: judgeConfig,
+      workspaceSummary: "short summary",
+      workspaceSummaryEvidence: summaryEvidence,
+      judgeTransport: async (request) => { omitted = request; return judgeResponse(); },
+    });
+    expect(omitted!.workspaceSummary).toBeUndefined();
+    expect(omittedGrade.assertions[0]!.judge?.workspace).toBeUndefined();
+  });
+});

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
+import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import type { BenchmarkTrial, BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
 
 // Trial-scoped role materialization lives under a `rolebox-bench-trial-`
@@ -207,6 +208,85 @@ describe("benchmark run trial-local infrastructure failures", () => {
     expect(JSON.stringify(result.record)).not.toContain("private cleanup diagnostic");
     expect(await readFile(join(result.directory, "run.json"), "utf8"))
       .not.toContain("private cleanup diagnostic");
+  });
+
+  it("cleans a completed trial whose workspace contains read-only directories and files", async () => {
+    const { loaded, output } = await fixture();
+    const workspaces: string[] = [];
+    try {
+      const result = await runBenchmark(loaded, {
+        outputDirectory: output,
+        execute: async (request) => {
+          workspaces.push(request.workspace);
+          await mkdir(join(request.workspace, "locked", "deep"), { recursive: true });
+          await writeFile(join(request.workspace, "locked", "deep", "note.txt"), "locked");
+          if (process.platform !== "win32") {
+            await chmod(join(request.workspace, "locked", "deep", "note.txt"), 0o400);
+            await chmod(join(request.workspace, "locked", "deep"), 0o500);
+            await chmod(join(request.workspace, "locked"), 0o500);
+          }
+          return completed(request);
+        },
+      });
+      expect(result.record.status).toBe("completed");
+      expect(result.record.trials).toHaveLength(2);
+      expect(result.record.trials.every(trial =>
+        trial.result.status === "completed"
+        && trial.result.terminationConfirmed === true
+        && trial.grade.verdict === "pass")).toBe(true);
+      expect(JSON.stringify(result.record)).not.toContain("Trial workspace cleanup failed.");
+      for (const workspace of workspaces) await expect(access(workspace)).rejects.toThrow();
+    } finally {
+      for (const workspace of workspaces) {
+        await removeBenchmarkTree(dirname(workspace), { maxDepth: 256 }).catch(() => {});
+      }
+    }
+  });
+
+  it("keeps a final reply on a completed trial when only trial cleanup fails", async () => {
+    const { loaded, output } = await fixture();
+    let removals = 0;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => ({
+        ...completed(request),
+        finalReply: { output: "yes", chars: 3, truncated: false, source: "rolebox", turn: 2 },
+      }),
+      removeTrialRoot: async (root) => {
+        removals += 1;
+        if (removals === 1) {
+          roots.push(root);
+          throw new Error("private cleanup diagnostic");
+        }
+        await rm(root, { recursive: true, force: true });
+      },
+    });
+    const leaked = result.record.trials.find(trial => trial.grade.verdict === "unscored")!;
+    expect(leaked.result.status).toBe("completed");
+    expect(leaked.result.finalReply).toEqual({ output: "yes", chars: 3, truncated: false, source: "rolebox", turn: 2 });
+    expect(leaked.result.diagnostic).toContain("Trial workspace cleanup failed.");
+    expect(leaked.grade).toMatchObject({ verdict: "unscored", error: "Trial workspace cleanup failed." });
+    const sibling = result.record.trials.find(trial => trial !== leaked)!;
+    expect(sibling.grade.verdict).toBe("pass");
+  });
+
+  it("strips a final reply from a non-completed result before recording", async () => {
+    const { loaded, output } = await fixture();
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => ({
+        ...taskOutcome(request, "task_failure"),
+        finalReply: { output: "partial", chars: 7, truncated: false, source: "rolebox", turn: 2 },
+      }),
+    });
+    expect(result.record.status).toBe("completed");
+    for (const trial of result.record.trials) {
+      expect(trial.result.status).toBe("task_failure");
+      expect(trial.result.stopReason).toBe("turn_failed");
+      expect(trial.result.finalReply).toBeUndefined();
+      expect("finalReply" in trial.result).toBe(false);
+      expect(trial.grade.verdict).toBe("fail");
+    }
   });
 
   it("records a trial materialization failure while the shared run snapshot stays writable", async () => {

@@ -4,16 +4,40 @@ import { benchmarkObservationsSchema } from "./observations.ts";
 import type { JsonValue } from "./json-schema.ts";
 import type {
   BenchmarkAssertionEvidence,
+  BenchmarkBudgetDimension,
+  BenchmarkCandidateSummary,
+  BenchmarkCaseSummary,
   BenchmarkGrade,
+  BenchmarkRunBudgetRecord,
+  BenchmarkJudgeAssertionScore,
+  BenchmarkJudgeScoreReason,
+  BenchmarkJudgeScoreSummary,
+  BenchmarkJudgeTrialScore,
   BenchmarkObservations,
   BenchmarkRunRecord,
+  BenchmarkRunSummary,
   BenchmarkTrial,
   BenchmarkUsage,
+  BenchmarkUsageSummary,
   BenchmarkWorkerResult,
+} from "./types.ts";
+import { compareBenchmarkCandidates } from "./compare.ts";
+
+export type {
+  BenchmarkCandidateSummary,
+  BenchmarkCaseSummary,
+  BenchmarkJudgeAssertionScore,
+  BenchmarkJudgeScoreReason,
+  BenchmarkJudgeScoreSummary,
+  BenchmarkJudgeTrialScore,
+  BenchmarkRunSummary,
+  BenchmarkUsageSummary,
 } from "./types.ts";
 import { safeBenchmarkRelativePath } from "./workspace.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import { BENCHMARK_ROLE_ID_PATTERN, isBenchmarkRoleId } from "./role-id.ts";
+import { classifyUsageEntry, usageCoverageStatus, type UsageKey } from "./usage.ts";
+import { benchmarkProgressEvidenceSchema } from "./progress.ts";
 
 const recordName = z.string().min(1).max(128);
 const quantity = z.number().finite().nonnegative();
@@ -34,11 +58,55 @@ const presetActivationSchema = z.object({
   moduleCount: z.number().int().nonnegative(),
   promptVerified: z.boolean(),
 }).strict();
-const usageSchema = z.object({
-  inputTokens: quantity.int().nullable(), outputTokens: quantity.int().nullable(), costUsd: quantity.nullable(),
-  source: z.enum(["host", "unavailable"]),
+const usageCoverageSchema = z.object({
+  started: z.number().int().nonnegative(),
+  accounted: z.number().int().nonnegative(),
+  status: z.enum(["complete", "partial", "unknown", "none"]),
 }).strict();
+
+const usageSchema = z.object({
+  inputTokens: quantity.int().nullable(),
+  outputTokens: quantity.int().nullable(),
+  costUsd: quantity.nullable(),
+  source: z.enum(["host", "unavailable"]),
+  coverage: usageCoverageSchema.optional(),
+}).strict().superRefine((usage, context) => {
+  if (usage.coverage === undefined) return;
+  const { started, accounted, status } = usage.coverage;
+  if (!Number.isSafeInteger(started) || !Number.isSafeInteger(accounted) || accounted > started) {
+    context.addIssue({ code: "custom", message: "Usage coverage counts are inconsistent" });
+    return;
+  }
+  if (status !== usageCoverageStatus(started, accounted)) {
+    context.addIssue({ code: "custom", message: "Usage coverage status does not match its call counts" });
+    return;
+  }
+  if (usage.source === "unavailable" && (accounted !== 0 || (status !== "unknown" && status !== "none"))) {
+    context.addIssue({ code: "custom", message: "Unavailable usage coverage is inconsistent" });
+  }
+  if (usage.source === "host" && (accounted < 1 || (status !== "complete" && status !== "partial"))) {
+    context.addIssue({ code: "custom", message: "Host usage coverage is inconsistent" });
+  }
+});
 const safePath = z.string().max(4096).refine(safeBenchmarkRelativePath);
+
+const targetIdentitySchema = z.object({
+  roleId: roleIdSchema,
+  displayName: z.string().min(1).max(200).refine((value) => !/[\p{Cc}\p{Cf}]/u.test(value)).optional(),
+  roleDigest: digest,
+  preset: presetRefSchema.optional(),
+}).strict();
+
+const judgeWorkspaceSchema = z.object({
+  budgetChars: z.number().int().min(1_024).max(65_536),
+  includePaths: z.array(safePath).max(64),
+  includedPaths: z.array(safePath).max(64),
+  missingPaths: z.array(safePath).max(64),
+  includedCount: z.number().int().nonnegative(),
+  omittedCount: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  redacted: z.boolean(),
+}).strict();
 
 const interactionResponderSchema = z.enum(["script", "simulator"]);
 const interactionAskSchema = z.object({
@@ -135,6 +203,8 @@ const judgeEvidenceSchema = z.object({
     promptDigest: digest,
   }).strict().optional(),
   preset: presetActivationSchema.optional(),
+  target: targetIdentitySchema.optional(),
+  workspace: judgeWorkspaceSchema.optional(),
 }).strict();
 
 const assertionResultSchema = z.object({
@@ -163,6 +233,18 @@ const assertionResultSchema = z.object({
   judge: judgeEvidenceSchema.optional(),
 }).strict();
 
+const workspaceCaptureSchema = z.object({
+  completeness: z.enum(["complete", "partial"]),
+  trialStatus: z.enum(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]),
+  files: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+  omittedFiles: z.number().int().nonnegative().nullable(),
+  omittedBytes: z.number().int().nonnegative().nullable(),
+  reason: z.enum(["bounds", "unreadable", "unsafe_entry", "symlink", "secret_redacted", "trial_incomplete"]).optional(),
+  omittedPaths: z.array(safePath).max(64)
+    .refine((paths) => new Set(paths).size === paths.length, "omittedPaths must be unique").optional(),
+}).strict();
+
 const workspaceSchema = z.object({
   fixtureDigest: digest, resultDigest: digest, artifactDirectory: safePath,
   changes: z.array(z.object({
@@ -171,6 +253,7 @@ const workspaceSchema = z.object({
     beforeText: z.string().max(16_384).nullable(), afterText: z.string().max(16_384).nullable(),
     beforeExecutable: z.boolean().nullable(), afterExecutable: z.boolean().nullable(), contentOmitted: z.boolean(),
   }).strict()).max(2_000),
+  capture: workspaceCaptureSchema.optional(),
 }).strict();
 
 const turnSchema = z.object({
@@ -180,11 +263,20 @@ const turnSchema = z.object({
   truncated: z.boolean(),
 }).strict();
 
+const finalReplySchema = z.object({
+  output: z.string().min(1).max(1_048_576),
+  chars: z.number().int().nonnegative(),
+  truncated: z.boolean(),
+  source: z.enum(["rolebox", "subagent-settled", "agent-message", "team-message"]),
+  turn: z.number().int().min(0),
+}).strict();
+
 const resultSchema = z.object({
   protocolVersion: z.literal(2),
   status: z.enum(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]),
   output: z.string().max(4_194_304),
   turns: z.array(turnSchema).max(20),
+  finalReply: finalReplySchema.optional(),
   stopReason: z.enum(["turns_complete", "stop_when", "turn_failed", "not_started"]),
   activation: z.object({
     roleId: recordName,
@@ -197,6 +289,8 @@ const resultSchema = z.object({
   usage: usageSchema,
   observations: benchmarkObservationsSchema.optional(),
   interactions: interactionEvidenceSchema.optional(),
+  interruptionReason: z.enum(["user_cancelled", "budget_exceeded", "budget_unknown", "run_aborted"]).optional(),
+  progress: benchmarkProgressEvidenceSchema.optional(),
   durationMs: quantity,
   terminationConfirmed: z.boolean(),
   diagnostic: z.string().max(65_536).optional(),
@@ -209,13 +303,80 @@ const gradeSchema = z.object({
   terminationConfirmed: z.boolean().optional(),
 }).strict();
 
+const candidateIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/);
+const scheduleRecordSchema = z.object({
+  mode: z.enum(["interleaved", "sequential", "random"]),
+  seed: z.number().int().min(0).max(4_294_967_295).optional(),
+  trialCount: z.number().int().min(1).max(20_000),
+}).strict();
+const candidateRecordSchema = z.object({
+  id: candidateIdSchema,
+  primaryRoleId: recordName,
+  provider: z.string().min(1).max(4_096),
+  model: z.string().min(1).max(4_096),
+  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(17),
+  roleDigest: digest,
+  targetPreset: presetRefSchema.optional(),
+}).strict();
+
+const budgetLimitsSchema = z.object({
+  wallMs: z.number().int().min(100).max(2_147_483_647).optional(),
+  inputTokens: z.number().int().min(1).max(1_000_000_000_000).optional(),
+  outputTokens: z.number().int().min(1).max(1_000_000_000_000).optional(),
+  costUsd: z.number().finite().positive().max(1_000_000_000).optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, "run.budget requires at least one limit");
+
+const usageTotalsSchema = z.object({
+  inputTokens: z.number().int().nonnegative().nullable(),
+  outputTokens: z.number().int().nonnegative().nullable(),
+  costUsd: z.number().finite().nonnegative().nullable(),
+}).strict();
+
+const dimensionCoverageSchema = z.object({
+  status: z.enum(["complete", "partial", "unknown"]),
+  knownEntries: z.number().int().nonnegative(),
+  completeEntries: z.number().int().nonnegative(),
+  partialEntries: z.number().int().nonnegative(),
+  unknownEntries: z.number().int().nonnegative(),
+}).strict();
+
+const budgetRecordSchema = z.object({
+  limits: budgetLimitsSchema,
+  status: z.enum(["within", "exceeded", "unknown"]),
+  trigger: z.object({
+    dimension: z.enum(["wallMs", "inputTokens", "outputTokens", "costUsd"]),
+    reason: z.enum(["limit_reached", "usage_unknown"]),
+    trialId: recordName.optional(),
+  }).strict().optional(),
+  elapsedMs: z.number().int().nonnegative(),
+  observed: z.object({
+    target: usageTotalsSchema,
+    judge: usageTotalsSchema,
+    simulator: usageTotalsSchema,
+    total: usageTotalsSchema,
+  }).strict(),
+  coverage: z.object({
+    inputTokens: dimensionCoverageSchema,
+    outputTokens: dimensionCoverageSchema,
+    costUsd: dimensionCoverageSchema,
+  }).strict(),
+  trials: z.object({
+    planned: z.number().int().min(1).max(20_000),
+    recorded: z.number().int().min(0).max(20_000),
+    started: z.number().int().min(0).max(20_000),
+    unstarted: z.number().int().min(0).max(20_000),
+    cancelled: z.number().int().min(0).max(20_000),
+    reused: z.number().int().min(0).max(20_000).optional(),
+  }).strict(),
+}).strict();
+
 const runSchema = z.object({
   schemaVersion: z.literal(2),
   id: recordName,
   suiteId: recordName,
   suiteDigest: digest,
-  primaryRoleId: recordName,
-  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(17),
+  primaryRoleId: recordName.optional(),
+  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(136),
   roleDigest: digest,
   startedAt: z.string().datetime(),
   completedAt: z.string().datetime().optional(),
@@ -225,6 +386,9 @@ const runSchema = z.object({
   caseIds: z.array(recordName).min(1).max(1_000),
   repetitions: z.number().int().min(1).max(20),
   targetPreset: presetRefSchema.optional(),
+  candidates: z.array(candidateRecordSchema).min(1).max(8).optional(),
+  schedule: scheduleRecordSchema.optional(),
+  caseJudgeAssertions: z.record(recordName, z.number().int().min(1).max(4)).optional(),
   judge: z.object({
     provider: z.string().min(1).max(4_096),
     model: z.string().min(1).max(4_096),
@@ -236,8 +400,10 @@ const runSchema = z.object({
   }).strict().optional(),
   gradersDigest: digest.optional(),
   interaction: interactionRecordSchema.optional(),
+  budget: budgetRecordSchema.optional(),
   trials: z.array(z.object({
     id: recordName,
+    candidateId: candidateIdSchema.optional(),
     caseId: recordName,
     repetition: z.number().int().nonnegative(),
     result: resultSchema,
@@ -249,10 +415,106 @@ const runSchema = z.object({
 type ParsedBenchmarkRun = z.infer<typeof runSchema>;
 type ParsedBenchmarkTrial = ParsedBenchmarkRun["trials"][number];
 
+interface TrialScope {
+  primaryRoleId: string;
+  roles: Array<{ id: string; digest: string }>;
+  targetPreset?: { id: string; source: "suite" | "installed"; digest: string };
+}
+
+function trialScope(run: ParsedBenchmarkRun, trial: ParsedBenchmarkTrial): TrialScope {
+  if (run.candidates !== undefined) {
+    if (trial.candidateId === undefined) throw new Error("Benchmark matrix trials require a candidate id");
+    const candidate = run.candidates.find((item) => item.id === trial.candidateId);
+    if (!candidate) throw new Error("Benchmark trial names an unknown candidate");
+    return {
+      primaryRoleId: candidate.primaryRoleId,
+      roles: candidate.roles,
+      ...(candidate.targetPreset ? { targetPreset: candidate.targetPreset } : {}),
+    };
+  }
+  if (trial.candidateId !== undefined) throw new Error("Benchmark trial must not name a candidate without candidates");
+  if (run.primaryRoleId === undefined) throw new Error("Benchmark result requires a primary role");
+  return {
+    primaryRoleId: run.primaryRoleId,
+    roles: run.roles,
+    ...(run.targetPreset ? { targetPreset: run.targetPreset } : {}),
+  };
+}
+
 function validateRunPlan(run: ParsedBenchmarkRun): void {
   const caseIds = new Set(run.caseIds);
-  if (caseIds.size !== run.caseIds.length || run.plannedTrials !== run.caseIds.length * run.repetitions) {
+  const matrix = run.candidates !== undefined;
+  if (matrix) {
+    if (run.primaryRoleId !== undefined) {
+      throw new Error("Benchmark result must not combine candidates with a primary role");
+    }
+    if (run.targetPreset !== undefined) {
+      throw new Error("Benchmark result candidates must not declare a target preset");
+    }
+  } else {
+    if (run.primaryRoleId === undefined) throw new Error("Benchmark result requires a primary role");
+    if (run.schedule !== undefined) throw new Error("Benchmark result schedule requires candidates");
+  }
+  if (caseIds.size !== run.caseIds.length
+    || run.plannedTrials !== run.caseIds.length * run.repetitions * (run.candidates?.length ?? 1)) {
     throw new Error("Benchmark result has an inconsistent trial plan");
+  }
+  if (run.candidates !== undefined) {
+    const candidateIds = run.candidates.map((candidate) => candidate.id);
+    if (new Set(candidateIds).size !== candidateIds.length) {
+      throw new Error("Benchmark result candidate ids must be unique");
+    }
+    if (candidateIds.some((id, index) => index > 0 && candidateIds[index - 1]! > id)) {
+      throw new Error("Benchmark result candidates must be sorted by id");
+    }
+    const union = new Map<string, string>();
+    for (const candidate of run.candidates) {
+      const candidateRoleIds = candidate.roles.map((role) => role.id);
+      if (new Set(candidateRoleIds).size !== candidateRoleIds.length) {
+        throw new Error("Benchmark result candidate roles must be unique");
+      }
+      if (candidateRoleIds.some((id, index) => index > 0 && candidateRoleIds[index - 1]! > id)) {
+        throw new Error("Benchmark result candidate roles must be sorted by id");
+      }
+      if (compositeRoleDigest(candidate.roles) !== candidate.roleDigest) {
+        throw new Error("Benchmark result candidate role digest does not match its roles");
+      }
+      if (!candidateRoleIds.includes(candidate.primaryRoleId)) {
+        throw new Error("Benchmark result candidate primary role is not part of its roles");
+      }
+      for (const role of candidate.roles) {
+        const existing = union.get(role.id);
+        if (existing !== undefined && existing !== role.digest) {
+          throw new Error("Benchmark result candidate role digests disagree");
+        }
+        union.set(role.id, role.digest);
+      }
+    }
+    const unionRoles = [...union.entries()]
+      .map(([id, roleDigest]) => ({ id, digest: roleDigest }))
+      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    if (unionRoles.length !== run.roles.length
+      || unionRoles.some((role, index) => role.id !== run.roles[index]!.id || role.digest !== run.roles[index]!.digest)) {
+      throw new Error("Benchmark result roles do not match its candidates");
+    }
+    if (run.schedule === undefined) throw new Error("Benchmark result candidates require a schedule");
+    if (run.schedule.mode === "random" && run.schedule.seed === undefined) {
+      throw new Error("Benchmark result random schedule requires a seed");
+    }
+    if (run.schedule.mode !== "random" && run.schedule.seed !== undefined) {
+      throw new Error("Benchmark result schedule seed is only valid for random mode");
+    }
+    if (run.schedule.trialCount !== run.plannedTrials) {
+      throw new Error("Benchmark result schedule trial count does not match its plan");
+    }
+  }
+  if (run.caseJudgeAssertions !== undefined) {
+    if (Object.keys(run.caseJudgeAssertions).length === 0) {
+      throw new Error("Benchmark case judge assertion counts must not be empty");
+    }
+    for (const [caseId] of Object.entries(run.caseJudgeAssertions)) {
+      if (!caseIds.has(caseId)) throw new Error("Benchmark case judge assertion counts reference an unknown case");
+    }
   }
   const roleIds = run.roles.map((role) => role.id);
   if (new Set(roleIds).size !== roleIds.length) throw new Error("Benchmark result has duplicate role ids");
@@ -262,7 +524,7 @@ function validateRunPlan(run: ParsedBenchmarkRun): void {
   if (compositeRoleDigest(run.roles) !== run.roleDigest) {
     throw new Error("Benchmark result role digest does not match its roles");
   }
-  if (!roleIds.includes(run.primaryRoleId)) {
+  if (run.primaryRoleId !== undefined && !roleIds.includes(run.primaryRoleId)) {
     throw new Error("Benchmark result primary role is not part of its roles");
   }
   if (run.judge) {
@@ -432,7 +694,7 @@ function validateInteractionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBen
   }
 }
 
-function validateObservationCrossChecks(observations: BenchmarkObservations, run: ParsedBenchmarkRun): void {
+function validateObservationCrossChecks(observations: BenchmarkObservations, run: ParsedBenchmarkRun, scope: TrialScope): void {
   if (!observations.team.reported
     && [observations.team.teams, observations.team.members, observations.team.peerSessions,
       observations.team.events, observations.team.peerMessages, observations.team.turns,
@@ -444,7 +706,7 @@ function validateObservationCrossChecks(observations: BenchmarkObservations, run
       throw new Error("Benchmark function observations list an active function without state");
     }
   }
-  const roleIds = new Set(run.roles.map((role) => role.id));
+  const roleIds = new Set(scope.roles.map((role) => role.id));
   for (const hook of Object.values(observations.hooks)) {
     if (!roleIds.has(hook.roleId)) throw new Error("Benchmark hook observations reference an unknown role");
   }
@@ -469,7 +731,7 @@ function validateObservationCrossChecks(observations: BenchmarkObservations, run
   }
 }
 
-function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun, scope: TrialScope): void {
   const { grade } = trial;
   const kindOf = (assertion: ParsedBenchmarkTrial["grade"]["assertions"][number]) => assertion.kind;
   const fileKinds = new Set(["file_exists", "file_equals", "file_contains"]);
@@ -513,6 +775,36 @@ function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBench
         throw new Error("Benchmark judge preset evidence does not match its judge preset");
       }
     }
+    const target = assertion.judge?.target;
+    if (target !== undefined) {
+      if (target.roleId !== scope.primaryRoleId) {
+        throw new Error("Benchmark judge target does not name the primary role");
+      }
+      const role = scope.roles.find((candidate) => candidate.id === target.roleId);
+      if (!role || role.digest !== target.roleDigest) {
+        throw new Error("Benchmark judge target role digest does not match its role");
+      }
+      if (target.preset !== undefined) {
+        if (scope.targetPreset === undefined) {
+          throw new Error("Benchmark judge target preset requires a target preset configuration");
+        }
+        if (target.preset.id !== scope.targetPreset.id
+          || target.preset.source !== scope.targetPreset.source
+          || target.preset.digest !== scope.targetPreset.digest) {
+          throw new Error("Benchmark judge target preset does not match the selected target preset");
+        }
+      }
+    }
+    const judgeWorkspace = assertion.judge?.workspace;
+    if (judgeWorkspace !== undefined) {
+      const selected = new Set(judgeWorkspace.includePaths);
+      if (selected.size !== judgeWorkspace.includePaths.length) {
+        throw new Error("Benchmark judge workspace evidence has duplicate selected paths");
+      }
+      if (judgeWorkspace.missingPaths.some((path) => !selected.has(path))) {
+        throw new Error("Benchmark judge workspace missing paths must be selected paths");
+      }
+    }
     if (assertion.observed !== undefined && !trial.result.observations) {
       throw new Error("Benchmark observed evidence requires observations");
     }
@@ -532,8 +824,34 @@ function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBench
 function validateWorkspaceEvidence(trial: ParsedBenchmarkTrial): void {
   const workspace = trial.workspace;
   if (!workspace) return;
-  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) {
-    throw new Error("Benchmark workspace evidence requires confirmed task completion");
+  const capture = workspace.capture;
+  if (capture === undefined) {
+    if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) {
+      throw new Error("Benchmark workspace evidence requires confirmed task completion");
+    }
+  } else {
+    if (!trial.result.terminationConfirmed) {
+      throw new Error("Benchmark workspace capture requires confirmed termination");
+    }
+    if (capture.trialStatus !== trial.result.status) {
+      throw new Error("Benchmark workspace capture status does not match the trial result");
+    }
+    if (capture.completeness === "complete") {
+      if (trial.result.status !== "completed" || capture.reason !== undefined
+        || capture.omittedFiles !== 0 || capture.omittedBytes !== 0) {
+        throw new Error("Benchmark complete workspace capture must describe a complete trial workspace");
+      }
+    } else {
+      if (capture.reason === undefined) throw new Error("Benchmark partial workspace capture requires a reason");
+      if (trial.result.status === "completed"
+        && (trial.grade.verdict !== "unscored" || trial.grade.error === undefined || trial.grade.assertions.length > 0)) {
+        throw new Error("Benchmark partial workspace capture cannot support a scored completed trial");
+      }
+    }
+  }
+  if (capture?.completeness === "partial"
+    && trial.grade.assertions.some((assertion) => assertion.kind.startsWith("file_") || assertion.kind === "command")) {
+    throw new Error("Benchmark partial workspace capture cannot support file or command assertions");
   }
   if (workspace.artifactDirectory !== `artifacts/${trial.id}/workspace`
     || new Set(workspace.changes.map(change => change.path)).size !== workspace.changes.length) {
@@ -551,16 +869,16 @@ function validateWorkspaceEvidence(trial: ParsedBenchmarkTrial): void {
   }
 }
 
-function validateTrialPresetEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+function validateTrialPresetEvidence(trial: ParsedBenchmarkTrial, scope: TrialScope): void {
   const activation = trial.result.presetActivation;
   if (activation === undefined) return;
-  if (run.targetPreset === undefined) {
+  if (scope.targetPreset === undefined) {
     throw new Error("Benchmark preset activation requires a target preset configuration");
   }
-  if (activation.id !== run.targetPreset.id) {
+  if (activation.id !== scope.targetPreset.id) {
     throw new Error("Benchmark preset activation does not name the selected target preset");
   }
-  if (activation.digest !== run.targetPreset.digest || activation.source !== run.targetPreset.source) {
+  if (activation.digest !== scope.targetPreset.digest || activation.source !== scope.targetPreset.source) {
     throw new Error("Benchmark preset activation does not match the selected target preset");
   }
 }
@@ -576,13 +894,22 @@ function validateTurns(trial: ParsedBenchmarkTrial): void {
   }
   const last = trial.result.turns.at(-1);
   if ((last?.output ?? "") !== trial.result.output) throw new Error("Benchmark output does not match the final driven turn");
+  const finalReply = trial.result.finalReply;
+  if (finalReply !== undefined) {
+    if (trial.result.status !== "completed" || trial.result.turns.length === 0) {
+      throw new Error("Benchmark final reply requires a completed driven episode");
+    }
+    if (finalReply.chars !== finalReply.output.length || finalReply.output.length === 0) {
+      throw new Error("Benchmark final reply evidence is inconsistent");
+    }
+  }
 }
 
-function validateResultClaims(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+function validateResultClaims(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun, scope: TrialScope): void {
   const result = trial.result;
   if (result.status === "completed") {
     if (!result.activation) throw new Error("Benchmark result claims completion without activation evidence");
-    if (result.activation.roleId !== run.primaryRoleId) throw new Error("Benchmark activation does not name the primary role");
+    if (result.activation.roleId !== scope.primaryRoleId) throw new Error("Benchmark activation does not name the primary role");
     if (result.turns.length === 0) throw new Error("Benchmark completion requires at least one driven turn");
     if (!["turns_complete", "stop_when"].includes(result.stopReason)) {
       throw new Error("Benchmark completion has an inconsistent stop reason");
@@ -596,7 +923,13 @@ function validateResultClaims(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkR
   if (usage.source === "unavailable" && [usage.inputTokens, usage.outputTokens, usage.costUsd].some((value) => value !== null)) {
     throw new Error("Benchmark result has inconsistent usage provenance");
   }
-  if (result.observations) validateObservationCrossChecks(result.observations, run);
+  if (result.interruptionReason !== undefined && result.status !== "cancelled") {
+    throw new Error("Benchmark interruption reason is only valid for cancelled results");
+  }
+  if (result.progress !== undefined && !result.terminationConfirmed) {
+    throw new Error("Benchmark progress evidence requires confirmed termination");
+  }
+  if (result.observations) validateObservationCrossChecks(result.observations, run, scope);
 }
 
 function validateGradeConsistency(trial: ParsedBenchmarkTrial): void {
@@ -612,24 +945,44 @@ function validateGradeConsistency(trial: ParsedBenchmarkTrial): void {
   }
 }
 
+function validateCaseJudgeAssertions(run: ParsedBenchmarkRun, trial: ParsedBenchmarkTrial): void {
+  if (run.caseJudgeAssertions === undefined) return;
+  const declared = run.caseJudgeAssertions[trial.caseId] ?? 0;
+  const judgeEntries = trial.grade.assertions.filter((assertion) => assertion.kind === "llm_judge");
+  if (judgeEntries.length > declared) {
+    throw new Error("Benchmark trial contains more judge assertions than its case declares");
+  }
+  if (judgeEntries.length < declared && trial.grade.assertions.length > 0) {
+    throw new Error("Benchmark trial judge assertion evidence does not match its declared count");
+  }
+  if (trial.grade.verdict === "pass" && declared > 0) {
+    if (judgeEntries.length !== declared
+      || judgeEntries.some((entry) => !entry.judge || entry.skipped || !entry.passed)) {
+      throw new Error("Benchmark passing trial requires every declared judge assertion to pass");
+    }
+  }
+}
+
 function validateTrials(run: ParsedBenchmarkRun): void {
   const caseIds = new Set(run.caseIds);
   const trialIds = new Set<string>();
   const trialKeys = new Set<string>();
   for (const trial of run.trials) {
-    const key = JSON.stringify([trial.caseId, trial.repetition]);
+    const key = JSON.stringify([trial.candidateId ?? "", trial.caseId, trial.repetition]);
     if (!caseIds.has(trial.caseId) || trial.repetition >= run.repetitions || trialIds.has(trial.id) || trialKeys.has(key)) {
       throw new Error("Benchmark result has duplicate or unplanned trials");
     }
+    const scope = trialScope(run, trial);
     trialIds.add(trial.id);
     trialKeys.add(key);
-    validateAssertionEvidence(trial, run);
+    validateAssertionEvidence(trial, run, scope);
     validateWorkspaceEvidence(trial);
-    validateTrialPresetEvidence(trial, run);
+    validateTrialPresetEvidence(trial, scope);
     validateInteractionEvidence(trial, run);
     validateTurns(trial);
-    validateResultClaims(trial, run);
+    validateResultClaims(trial, run, scope);
     validateGradeConsistency(trial);
+    validateCaseJudgeAssertions(run, trial);
   }
 }
 
@@ -638,6 +991,99 @@ function validateRunCompletion(run: ParsedBenchmarkRun): void {
     || run.trials.some((trial) => trial.grade.verdict === "unscored" || trial.grade.terminationConfirmed === false || !trial.result.terminationConfirmed)
     || !run.completedAt)) {
     throw new Error("Benchmark result claims completion without complete scored observations");
+  }
+  if (run.status === "completed" && run.budget !== undefined && run.budget.status !== "within") {
+    throw new Error("Benchmark completed result requires a within run budget");
+  }
+}
+
+const budgetUsageDimensions: readonly UsageKey[] = ["inputTokens", "outputTokens", "costUsd"];
+const budgetSources = ["target", "judge", "simulator"] as const;
+
+function validateBudgetRecord(run: ParsedBenchmarkRun): void {
+  const budget = run.budget;
+  if (budget === undefined) return;
+  const limits = budget.limits;
+  const authored = (dimension: BenchmarkBudgetDimension): boolean => limits[dimension] !== undefined;
+  if (budget.status === "within" && budget.trigger !== undefined) {
+    throw new Error("Benchmark budget within status must not carry a trigger");
+  }
+  if (budget.status !== "within" && budget.trigger === undefined) {
+    throw new Error("Benchmark budget stop status requires a trigger");
+  }
+  if (budget.trigger !== undefined) {
+    if (!authored(budget.trigger.dimension)) {
+      throw new Error("Benchmark budget trigger dimension is not limited");
+    }
+    if (budget.status === "exceeded" && budget.trigger.reason !== "limit_reached") {
+      throw new Error("Benchmark budget exceeded status requires a limit trigger");
+    }
+    if (budget.status === "unknown" && budget.trigger.reason !== "usage_unknown") {
+      throw new Error("Benchmark budget unknown status requires an unknown-usage trigger");
+    }
+  }
+  for (const dimension of budgetUsageDimensions) {
+    let total: number | null = null;
+    for (const source of budgetSources) {
+      const value = budget.observed[source][dimension];
+      if (value !== null) total = (total ?? 0) + value;
+    }
+    if (budget.observed.total[dimension] !== total) {
+      throw new Error("Benchmark budget observed totals are inconsistent");
+    }
+    const coverage = budget.coverage[dimension];
+    if (coverage.knownEntries !== coverage.completeEntries + coverage.partialEntries) {
+      throw new Error("Benchmark budget coverage counts are inconsistent");
+    }
+    const expectedStatus = coverage.unknownEntries > 0 ? "unknown" : coverage.partialEntries > 0 ? "partial" : "complete";
+    if (coverage.status !== expectedStatus) {
+      throw new Error("Benchmark budget coverage status is inconsistent with its counts");
+    }
+  }
+  if (budget.status === "within") {
+    if (limits.wallMs !== undefined && budget.elapsedMs >= limits.wallMs) {
+      throw new Error("Benchmark budget within status conflicts with its wall limit");
+    }
+    for (const dimension of budgetUsageDimensions) {
+      const limit = limits[dimension];
+      if (limit === undefined) continue;
+      const coverage = budget.coverage[dimension];
+      const entries = coverage.knownEntries + coverage.unknownEntries;
+      if (entries === 0) continue;
+      const total = budget.observed.total[dimension];
+      if (total === null || total >= limit || coverage.status !== "complete") {
+        throw new Error("Benchmark budget within status conflicts with its usage limits");
+      }
+    }
+  }
+  if (budget.status === "exceeded" && budget.trigger !== undefined) {
+    if (budget.trigger.dimension === "wallMs") {
+      const limit = limits.wallMs;
+      if (limit === undefined || budget.elapsedMs < limit) {
+        throw new Error("Benchmark budget exceeded status conflicts with its wall limit");
+      }
+    } else {
+      const dimension = budget.trigger.dimension as UsageKey;
+      const limit = limits[dimension];
+      const total = budget.observed.total[dimension];
+      if (limit === undefined || total === null || total < limit) {
+        throw new Error("Benchmark budget exceeded status conflicts with its usage limits");
+      }
+    }
+  }
+  if (budget.status === "unknown" && budget.trigger !== undefined) {
+    if (budget.trigger.dimension === "wallMs") {
+      throw new Error("Benchmark budget unknown status requires a usage dimension");
+    }
+    if (budget.coverage[budget.trigger.dimension as UsageKey].status === "complete") {
+      throw new Error("Benchmark budget unknown status requires incomplete coverage");
+    }
+  }
+  const trials = budget.trials;
+  if (trials.recorded > trials.planned || trials.unstarted > trials.recorded
+    || trials.cancelled > trials.recorded || trials.started > trials.recorded
+    || (trials.reused ?? 0) > trials.recorded) {
+    throw new Error("Benchmark budget trial accounting is inconsistent");
   }
 }
 
@@ -650,28 +1096,360 @@ export function parseBenchmarkRunRecord(value: unknown): BenchmarkRunRecord {
   const run = parsed.data;
   validateRunPlan(run);
   validateTrials(run);
+  validateBudgetRecord(run);
   validateRunCompletion(run);
   return run as BenchmarkRunRecord;
 }
 
-export interface BenchmarkCaseSummary {
-  caseId: string;
-  plannedTrials: number;
-  trials: number;
-  passed: number;
-  failed: number;
-  unscored: number;
-  successRate: number | null;
+function summarizeUsageEntries(
+  entries: readonly (BenchmarkUsage | undefined)[],
+  expected: number,
+  usageComplete: boolean,
+  key: UsageKey,
+  options: { requireEntries: boolean },
+): BenchmarkUsageSummary {
+  let known = 0;
+  let observed: number | null = null;
+  let completeEntries = 0;
+  let partialEntries = 0;
+  let unknownEntries = 0;
+  let anyCoverage = false;
+  let startedCalls: number | null = null;
+  let accountedCalls: number | null = null;
+  for (const entry of entries) {
+    if (entry?.coverage !== undefined) {
+      anyCoverage = true;
+      startedCalls = (startedCalls ?? 0) + entry.coverage.started;
+      accountedCalls = (accountedCalls ?? 0) + entry.coverage.accounted;
+    }
+    const classified = classifyUsageEntry(entry, key);
+    if (classified.kind === "known") {
+      known += 1;
+      observed = (observed ?? 0) + classified.value;
+      if (classified.covered) completeEntries += 1;
+      else partialEntries += 1;
+    } else {
+      unknownEntries += 1;
+    }
+  }
+  const unknownTrials = Math.max(expected, entries.length) - known;
+  return {
+    observed,
+    knownTrials: known,
+    unknownTrials,
+    complete: usageComplete && unknownTrials === 0 && partialEntries === 0
+      && (!options.requireEntries || entries.length > 0),
+    ...(anyCoverage
+      ? {
+        coverage: {
+          completeEntries,
+          partialEntries,
+          unknownEntries,
+          missingEntries: Math.max(0, expected - entries.length),
+          startedCalls,
+          accountedCalls,
+        },
+      }
+      : {}),
+  };
 }
 
-export interface BenchmarkUsageSummary {
-  observed: number | null;
-  knownTrials: number;
-  unknownTrials: number;
+function usageSummary(
+  trials: readonly BenchmarkTrial[],
+  plannedTrials: number,
+  usageComplete: boolean,
+  key: UsageKey,
+): BenchmarkUsageSummary {
+  return summarizeUsageEntries(trials.map((trial) => trial.result.usage), plannedTrials, usageComplete, key, { requireEntries: false });
+}
+
+function judgeUsageSummary(
+  trials: readonly BenchmarkTrial[],
+  usageComplete: boolean,
+  key: UsageKey,
+): BenchmarkUsageSummary {
+  const entries = trials.flatMap((trial) => trial.grade.assertions.flatMap((assertion) => assertion.judge ? [assertion.judge.usage] : []));
+  return summarizeUsageEntries(entries, entries.length, usageComplete, key, { requireEntries: true });
+}
+
+/**
+ * Simulator usage is reported separately from the target and the judge: an
+ * independent answer channel must never change the target's score or deltas.
+ * Every simulator ask is one entry; an ask without usable host usage stays in
+ * the denominator as unknown so a partial total is never marked complete.
+ */
+function interactionUsageSummary(
+  trials: readonly BenchmarkTrial[],
+  usageComplete: boolean,
+  key: UsageKey,
+): BenchmarkUsageSummary {
+  const entries = trials.flatMap((trial) => {
+    const evidence = trial.result.interactions;
+    if (evidence?.responder !== "simulator") return [];
+    const detailed = evidence.asks.map((ask) => ask.simulator?.usage as BenchmarkUsage | undefined);
+    // Asks omitted by the evidence cap have no simulator detail, so their
+    // usage is unknown but they still count as entries in the denominator.
+    const dropped = Array.from(
+      { length: evidence.droppedAsks },
+      () => undefined as BenchmarkUsage | undefined,
+    );
+    return [...detailed, ...dropped];
+  });
+  return summarizeUsageEntries(entries, entries.length, usageComplete, key, { requireEntries: true });
+}
+
+function verdict(trial: BenchmarkTrial): "pass" | "fail" | "unscored" {
+  if (trial.grade.error || trial.grade.terminationConfirmed === false) return "unscored";
+  if (trial.result.status === "task_timeout" || trial.result.status === "task_failure") return "fail";
+  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) return "unscored";
+  return trial.grade.verdict;
+}
+
+function judgeAssertionEntries(trial: BenchmarkTrial): BenchmarkAssertionEvidence[] {
+  return trial.grade.assertions.filter((assertion) => assertion.kind === "llm_judge");
+}
+
+function declaredJudgeCounts(
+  run: BenchmarkRunRecord,
+  trials: readonly BenchmarkTrial[],
+): { counts: Map<string, number | null>; provenance: "recorded" | "derived" } {
+  const provenance = run.caseJudgeAssertions === undefined ? "derived" : "recorded";
+  const counts = new Map<string, number | null>();
+  if (run.caseJudgeAssertions !== undefined) {
+    for (const caseId of run.caseIds) {
+      counts.set(caseId, run.caseJudgeAssertions[caseId] ?? 0);
+    }
+    return { counts, provenance };
+  }
+  // Old v2 records lack declared judge counts: derive N(c) from the maximum
+  // number of llm_judge evidence entries in the case's recorded trials. No
+  // positive evidence means unknown (null), never zero.
+  const maxByCase = new Map<string, number>();
+  for (const trial of trials) {
+    const count = judgeAssertionEntries(trial).length;
+    if (count > (maxByCase.get(trial.caseId) ?? 0)) maxByCase.set(trial.caseId, count);
+  }
+  for (const caseId of run.caseIds) {
+    const max = maxByCase.get(caseId) ?? 0;
+    counts.set(caseId, max > 0 ? max : null);
+  }
+  for (const [caseId, max] of maxByCase) {
+    if (!counts.has(caseId)) counts.set(caseId, max > 0 ? max : null);
+  }
+  return { counts, provenance };
+}
+
+interface TrialJudgeState {
+  verdict: "pass" | "fail" | "unscored";
+  validAssertions: number;
+  observedScore: number | null;
   complete: boolean;
+  counted: boolean;
+  reason?: BenchmarkJudgeScoreReason;
 }
 
-export interface BenchmarkRunSummary {
+function judgeTrialState(trial: BenchmarkTrial, declared: number | null): TrialJudgeState {
+  const entries = judgeAssertionEntries(trial);
+  const scores = entries.flatMap((entry) => entry.judge ? [entry.judge.score] : []);
+  const validAssertions = scores.length;
+  const trialVerdict = verdict(trial);
+  const counted = trialVerdict === "pass" || trialVerdict === "fail";
+  const meanScore = validAssertions > 0
+    ? scores.reduce((sum, score) => sum + score, 0) / validAssertions
+    : null;
+  const observedScore = counted && meanScore !== null ? meanScore : null;
+  const complete = counted && declared !== null && declared > 0 && validAssertions === declared;
+  let reason: BenchmarkJudgeScoreReason | undefined;
+  if (observedScore === null || !complete) {
+    if (trialVerdict === "unscored") reason = "trial_unscored";
+    else if (trial.result.status === "task_failure" || trial.result.status === "task_timeout") reason = "task_failed";
+    else if (counted && validAssertions === 0 && declared !== null && declared > 0) reason = "judge_not_run";
+    else if (counted && validAssertions > 0 && declared !== null && validAssertions < declared) reason = "partial_judge_evidence";
+  }
+  return {
+    verdict: trialVerdict,
+    validAssertions,
+    observedScore,
+    complete,
+    counted,
+    ...(reason !== undefined ? { reason } : {}),
+  };
+}
+
+function summarizeCaseJudgeScore(
+  caseId: string,
+  plannedTrials: number,
+  trials: readonly BenchmarkTrial[],
+  declared: number | null,
+  provenance: "recorded" | "derived",
+): BenchmarkJudgeScoreSummary {
+  if (declared === null || declared === 0) {
+    return {
+      weighting: "equal-per-case",
+      provenance,
+      eligible: false,
+      trials: 0,
+      recordedTrials: 0,
+      scoredTrials: 0,
+      completeTrials: 0,
+      unknownTrials: 0,
+      missingTrials: 0,
+      partialTrials: 0,
+      declaredAssertions: declared === 0 ? 0 : null,
+      scoredAssertions: 0,
+      assertionCoverage: declared === 0 ? 0 : null,
+      observedScore: null,
+      score: null,
+      complete: false,
+      unknownReasons: {},
+    };
+  }
+  const states = trials.map((trial) => ({ trial, state: judgeTrialState(trial, declared) }));
+  const scoredStates = states.filter((item) => item.state.observedScore !== null);
+  const completeStates = states.filter((item) => item.state.complete);
+  const declaredAssertions = declared * plannedTrials;
+  const scoredAssertions = states.reduce(
+    (sum, item) => sum + (item.state.counted ? item.state.validAssertions : 0),
+    0,
+  );
+  const assertionCoverage = declaredAssertions > 0 ? scoredAssertions / declaredAssertions : 0;
+  const observedScore = scoredStates.length > 0
+    ? scoredStates.reduce((sum, item) => sum + item.state.observedScore!, 0) / scoredStates.length
+    : null;
+  const completeCase = plannedTrials > 0
+    && states.length === plannedTrials
+    && completeStates.length === plannedTrials;
+  const score = completeCase
+    ? states.reduce((sum, item) => sum + item.state.observedScore!, 0) / states.length
+    : null;
+  const unknownReasons: Partial<Record<BenchmarkJudgeScoreReason, number>> = {};
+  for (const { state } of states) {
+    if (state.complete || state.reason === undefined) continue;
+    unknownReasons[state.reason] = (unknownReasons[state.reason] ?? 0) + 1;
+  }
+  return {
+    weighting: "equal-per-case",
+    provenance,
+    eligible: true,
+    trials: plannedTrials,
+    recordedTrials: states.length,
+    scoredTrials: scoredStates.length,
+    completeTrials: completeStates.length,
+    unknownTrials: Math.max(0, plannedTrials - scoredStates.length),
+    missingTrials: Math.max(0, plannedTrials - states.length),
+    partialTrials: Math.max(0, scoredStates.length - completeStates.length),
+    declaredAssertions,
+    scoredAssertions,
+    assertionCoverage,
+    observedScore,
+    score,
+    complete: score !== null,
+    unknownReasons,
+  };
+}
+
+function summarizeJudgeScope(
+  run: BenchmarkRunRecord,
+  trials: readonly BenchmarkTrial[],
+  plannedPerCase: number,
+  scopeComplete: boolean,
+): BenchmarkJudgeScoreSummary {
+  const { counts, provenance } = declaredJudgeCounts(run, trials);
+  const byCase = new Map<string, BenchmarkTrial[]>();
+  for (const trial of trials) {
+    const list = byCase.get(trial.caseId);
+    if (list) list.push(trial);
+    else byCase.set(trial.caseId, [trial]);
+  }
+  const caseScores = run.caseIds.map((caseId) => summarizeCaseJudgeScore(
+    caseId,
+    plannedPerCase,
+    byCase.get(caseId) ?? [],
+    counts.get(caseId) ?? null,
+    provenance,
+  ));
+  const eligibleCases = caseScores.filter((item) => item.eligible);
+  if (eligibleCases.length === 0) {
+    return {
+      weighting: "equal-per-case",
+      provenance,
+      eligible: false,
+      trials: 0,
+      recordedTrials: 0,
+      scoredTrials: 0,
+      completeTrials: 0,
+      unknownTrials: 0,
+      missingTrials: 0,
+      partialTrials: 0,
+      declaredAssertions: provenance === "recorded" ? 0 : null,
+      scoredAssertions: 0,
+      assertionCoverage: provenance === "recorded" ? 0 : null,
+      observedScore: null,
+      score: null,
+      complete: false,
+      unknownReasons: {},
+    };
+  }
+  let trialsTotal = 0;
+  let recordedTotal = 0;
+  let scoredTotal = 0;
+  let completeTotal = 0;
+  let missingTotal = 0;
+  let partialTotal = 0;
+  let declaredTotal = 0;
+  let declaredNull = false;
+  let scoredAssertions = 0;
+  const unknownReasons: Partial<Record<BenchmarkJudgeScoreReason, number>> = {};
+  for (const item of eligibleCases) {
+    trialsTotal += item.trials;
+    recordedTotal += item.recordedTrials;
+    scoredTotal += item.scoredTrials;
+    completeTotal += item.completeTrials;
+    missingTotal += item.missingTrials;
+    partialTotal += item.partialTrials;
+    if (item.declaredAssertions === null) declaredNull = true;
+    else declaredTotal += item.declaredAssertions;
+    scoredAssertions += item.scoredAssertions;
+    for (const [reason, count] of Object.entries(item.unknownReasons) as Array<[BenchmarkJudgeScoreReason, number]>) {
+      unknownReasons[reason] = (unknownReasons[reason] ?? 0) + count;
+    }
+  }
+  const declaredAssertions = declaredNull ? null : declaredTotal;
+  const assertionCoverage = declaredAssertions === null
+    ? null
+    : declaredAssertions > 0 ? scoredAssertions / declaredAssertions : 0;
+  const observedValues = eligibleCases
+    .map((item) => item.observedScore)
+    .filter((value): value is number => value !== null);
+  const observedScore = observedValues.length > 0
+    ? observedValues.reduce((sum, value) => sum + value, 0) / observedValues.length
+    : null;
+  const allCaseScoresComplete = eligibleCases.every((item) => item.score !== null);
+  const score = scopeComplete && allCaseScoresComplete
+    ? eligibleCases.reduce((sum, item) => sum + item.score!, 0) / eligibleCases.length
+    : null;
+  return {
+    weighting: "equal-per-case",
+    provenance,
+    eligible: true,
+    trials: trialsTotal,
+    recordedTrials: recordedTotal,
+    scoredTrials: scoredTotal,
+    completeTrials: completeTotal,
+    unknownTrials: Math.max(0, trialsTotal - scoredTotal),
+    missingTrials: missingTotal,
+    partialTrials: partialTotal,
+    declaredAssertions,
+    scoredAssertions,
+    assertionCoverage,
+    observedScore,
+    score,
+    complete: score !== null,
+    unknownReasons,
+  };
+}
+
+interface TrialScopeSummary {
   plannedTrials: number;
   recordedTrials: number;
   validTrials: number;
@@ -682,86 +1460,34 @@ export interface BenchmarkRunSummary {
   coverage: number;
   successRate: number | null;
   observedCaseSuccessRate: number | null;
+  complete: boolean;
   statuses: Record<BenchmarkWorkerResult["status"], number>;
   cases: BenchmarkCaseSummary[];
+  judgeScore: BenchmarkJudgeScoreSummary;
   usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
   judgeUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
   interactionUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
 }
 
-type UsageKey = "inputTokens" | "outputTokens" | "costUsd";
-
-function usableUsage(usage: BenchmarkUsage | undefined, key: UsageKey): usage is BenchmarkUsage & Record<UsageKey, number> {
-  return !!usage && usage.source === "host" && typeof usage[key] === "number" && Number.isFinite(usage[key]) && usage[key]! >= 0;
-}
-
-function usageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
-  const known = run.trials.map((trial) => trial.result.usage).filter((usage) => usableUsage(usage, key));
-  const unknownTrials = Math.max(run.plannedTrials, run.trials.length) - known.length;
-  return {
-    observed: known.length ? known.reduce((sum, usage) => sum + usage[key], 0) : null,
-    knownTrials: known.length,
-    unknownTrials,
-    complete: run.status === "completed" && unknownTrials === 0,
-  };
-}
-
-function judgeUsageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
-  const evidence = run.trials.flatMap((trial) => trial.grade.assertions.flatMap((assertion) => assertion.judge ? [assertion.judge] : []));
-  const known = evidence.map((entry) => entry.usage).filter((usage) => usableUsage(usage, key));
-  const unknownTrials = evidence.length - known.length;
-  return {
-    observed: known.length ? known.reduce((sum, usage) => sum + usage[key], 0) : null,
-    knownTrials: known.length,
-    unknownTrials,
-    complete: run.status === "completed" && evidence.length > 0 && unknownTrials === 0,
-  };
-}
-
-/**
- * Simulator usage is reported separately from the target and the judge: an
- * independent answer channel must never change the target's score or deltas.
- * Every simulator ask is one entry; an ask without usable host usage stays in
- * the denominator as unknown so a partial total is never marked complete.
- */
-function interactionUsageSummary(run: BenchmarkRunRecord, key: UsageKey): BenchmarkUsageSummary {
-  const usage = run.trials.flatMap((trial) => {
-    const evidence = trial.result.interactions;
-    if (evidence?.responder !== "simulator") return [];
-    const detailed = evidence.asks.map((ask) => ask.simulator?.usage);
-    // Asks omitted by the evidence cap have no simulator detail, so their
-    // usage is unknown but they still count as entries in the denominator.
-    const dropped = Array.from(
-      { length: evidence.droppedAsks },
-      () => undefined as BenchmarkUsage | undefined,
-    );
-    return [...detailed, ...dropped];
-  });
-  const known = usage.filter((entry) => usableUsage(entry, key));
-  const unknownTrials = usage.length - known.length;
-  return {
-    observed: known.length ? known.reduce((sum, entry) => sum + entry[key], 0) : null,
-    knownTrials: known.length,
-    unknownTrials,
-    complete: run.status === "completed" && usage.length > 0 && unknownTrials === 0,
-  };
-}
-
-function verdict(trial: BenchmarkTrial): "pass" | "fail" | "unscored" {
-  if (trial.grade.error || trial.grade.terminationConfirmed === false) return "unscored";
-  if (trial.result.status === "task_timeout" || trial.result.status === "task_failure") return "fail";
-  if (trial.result.status !== "completed" || !trial.result.terminationConfirmed) return "unscored";
-  return trial.grade.verdict;
-}
-
-export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSummary {
-  const statuses: BenchmarkRunSummary["statuses"] = {
+function summarizeTrialScope(
+  run: BenchmarkRunRecord,
+  trials: readonly BenchmarkTrial[],
+  options: {
+    plannedPerCase: number;
+    plannedTrials: number;
+    requireCompletedStatus: boolean;
+    usageCompleteGate: "status" | "scope";
+  },
+): TrialScopeSummary {
+  const statuses: TrialScopeSummary["statuses"] = {
     completed: 0, task_failure: 0, task_timeout: 0, infra_error: 0, invalid: 0, cancelled: 0,
   };
-  const byCase = new Map<string, BenchmarkCaseSummary>(run.caseIds.map((caseId) => [caseId, {
-    caseId, plannedTrials: run.repetitions, trials: 0, passed: 0, failed: 0, unscored: 0, successRate: null,
-  }]));
-  for (const trial of run.trials) {
+  const baseCases = run.caseIds.map((caseId) => ({
+    caseId, plannedTrials: options.plannedPerCase, trials: 0, passed: 0, failed: 0, unscored: 0,
+    successRate: null as number | null,
+  }));
+  const byCase = new Map(baseCases.map((item) => [item.caseId, item]));
+  for (const trial of trials) {
     statuses[trial.result.status] += 1;
     const item = byCase.get(trial.caseId);
     if (!item) throw new Error("Benchmark run contains a trial outside its case plan");
@@ -770,49 +1496,204 @@ export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSumm
     if (grade === "pass") item.passed += 1;
     else if (grade === "fail") item.failed += 1;
     else item.unscored += 1;
-    byCase.set(trial.caseId, item);
   }
-  const cases = [...byCase.values()];
-  for (const item of cases) item.successRate = item.passed + item.failed ? item.passed / (item.passed + item.failed) : null;
-  const scoredCases = cases.filter((item) => item.successRate !== null);
+  for (const item of baseCases) {
+    item.successRate = item.passed + item.failed ? item.passed / (item.passed + item.failed) : null;
+  }
+  const scoredCases = baseCases.filter((item) => item.successRate !== null);
   const observedCaseSuccessRate = scoredCases.length
     ? scoredCases.reduce((sum, item) => sum + item.successRate!, 0) / scoredCases.length : null;
-  const passedTrials = cases.reduce((sum, item) => sum + item.passed, 0);
-  const failedTrials = cases.reduce((sum, item) => sum + item.failed, 0);
+  const passedTrials = baseCases.reduce((sum, item) => sum + item.passed, 0);
+  const failedTrials = baseCases.reduce((sum, item) => sum + item.failed, 0);
   const validTrials = passedTrials + failedTrials;
-  const missingTrials = Math.max(0, run.plannedTrials - run.trials.length);
-  const complete = run.status === "completed" && run.plannedTrials > 0 && validTrials === run.plannedTrials
-    && run.trials.length === run.plannedTrials && cases.every((item) => item.trials === item.plannedTrials)
-    && run.trials.every((trial) => trial.result.terminationConfirmed && trial.grade.terminationConfirmed !== false);
+  const missingTrials = Math.max(0, options.plannedTrials - trials.length);
+  const completeScope = options.plannedTrials > 0 && validTrials === options.plannedTrials
+    && trials.length === options.plannedTrials
+    && baseCases.every((item) => item.trials === item.plannedTrials)
+    && trials.every((trial) => trial.result.terminationConfirmed && trial.grade.terminationConfirmed !== false);
+  const complete = (!options.requireCompletedStatus || run.status === "completed") && completeScope;
+  const { counts, provenance } = declaredJudgeCounts(run, trials);
+  const trialsByCase = new Map<string, BenchmarkTrial[]>();
+  for (const trial of trials) {
+    const list = trialsByCase.get(trial.caseId);
+    if (list) list.push(trial);
+    else trialsByCase.set(trial.caseId, [trial]);
+  }
+  const cases: BenchmarkCaseSummary[] = baseCases.map((item) => ({
+    ...item,
+    judgeScore: summarizeCaseJudgeScore(
+      item.caseId,
+      options.plannedPerCase,
+      trialsByCase.get(item.caseId) ?? [],
+      counts.get(item.caseId) ?? null,
+      provenance,
+    ),
+  }));
+  const judgeScore = summarizeJudgeScope(run, trials, options.plannedPerCase, complete);
+  const usageComplete = options.usageCompleteGate === "status" ? run.status === "completed" : complete;
   return {
-    plannedTrials: run.plannedTrials,
-    recordedTrials: run.trials.length,
+    plannedTrials: options.plannedTrials,
+    recordedTrials: trials.length,
     validTrials,
     passedTrials,
     failedTrials,
-    unscoredTrials: run.trials.length - validTrials,
+    unscoredTrials: trials.length - validTrials,
     missingTrials,
-    coverage: run.plannedTrials > 0 ? Math.min(1, validTrials / run.plannedTrials) : 0,
+    coverage: options.plannedTrials > 0 ? Math.min(1, validTrials / options.plannedTrials) : 0,
     successRate: complete ? observedCaseSuccessRate : null,
     observedCaseSuccessRate,
+    complete,
     statuses,
     cases,
+    judgeScore,
     usage: {
-      inputTokens: usageSummary(run, "inputTokens"),
-      outputTokens: usageSummary(run, "outputTokens"),
-      costUsd: usageSummary(run, "costUsd"),
+      inputTokens: usageSummary(trials, options.plannedTrials, usageComplete, "inputTokens"),
+      outputTokens: usageSummary(trials, options.plannedTrials, usageComplete, "outputTokens"),
+      costUsd: usageSummary(trials, options.plannedTrials, usageComplete, "costUsd"),
     },
     judgeUsage: {
-      inputTokens: judgeUsageSummary(run, "inputTokens"),
-      outputTokens: judgeUsageSummary(run, "outputTokens"),
-      costUsd: judgeUsageSummary(run, "costUsd"),
+      inputTokens: judgeUsageSummary(trials, usageComplete, "inputTokens"),
+      outputTokens: judgeUsageSummary(trials, usageComplete, "outputTokens"),
+      costUsd: judgeUsageSummary(trials, usageComplete, "costUsd"),
     },
     interactionUsage: {
-      inputTokens: interactionUsageSummary(run, "inputTokens"),
-      outputTokens: interactionUsageSummary(run, "outputTokens"),
-      costUsd: interactionUsageSummary(run, "costUsd"),
+      inputTokens: interactionUsageSummary(trials, usageComplete, "inputTokens"),
+      outputTokens: interactionUsageSummary(trials, usageComplete, "outputTokens"),
+      costUsd: interactionUsageSummary(trials, usageComplete, "costUsd"),
     },
   };
+}
+
+export function summarizeBenchmarkRun(run: BenchmarkRunRecord): BenchmarkRunSummary {
+  const candidateCount = run.candidates?.length ?? 1;
+  const whole = summarizeTrialScope(run, run.trials, {
+    plannedPerCase: run.repetitions * candidateCount,
+    plannedTrials: run.plannedTrials,
+    requireCompletedStatus: true,
+    usageCompleteGate: "status",
+  });
+  const candidates: BenchmarkCandidateSummary[] | undefined = run.candidates
+    ?.slice()
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+    .map((candidate) => {
+      const trials = run.trials.filter((trial) => trial.candidateId === candidate.id);
+      const plannedTrials = run.caseIds.length * run.repetitions;
+      const summary = summarizeTrialScope(run, trials, {
+        plannedPerCase: run.repetitions,
+        plannedTrials,
+        requireCompletedStatus: false,
+        usageCompleteGate: "scope",
+      });
+      return {
+        candidateId: candidate.id,
+        primaryRoleId: candidate.primaryRoleId,
+        provider: candidate.provider,
+        model: candidate.model,
+        roleDigest: candidate.roleDigest,
+        ...(candidate.targetPreset ? { targetPreset: candidate.targetPreset } : {}),
+        plannedTrials: summary.plannedTrials,
+        recordedTrials: summary.recordedTrials,
+        validTrials: summary.validTrials,
+        passedTrials: summary.passedTrials,
+        failedTrials: summary.failedTrials,
+        unscoredTrials: summary.unscoredTrials,
+        missingTrials: summary.missingTrials,
+        coverage: summary.coverage,
+        successRate: summary.successRate,
+        observedCaseSuccessRate: summary.observedCaseSuccessRate,
+        complete: summary.complete,
+        statuses: summary.statuses,
+        cases: summary.cases,
+        judgeScore: summary.judgeScore,
+        usage: summary.usage,
+        judgeUsage: summary.judgeUsage,
+        interactionUsage: summary.interactionUsage,
+      };
+  });
+  return {
+    plannedTrials: whole.plannedTrials,
+    recordedTrials: whole.recordedTrials,
+    validTrials: whole.validTrials,
+    passedTrials: whole.passedTrials,
+    failedTrials: whole.failedTrials,
+    unscoredTrials: whole.unscoredTrials,
+    missingTrials: whole.missingTrials,
+    coverage: whole.coverage,
+    successRate: whole.successRate,
+    observedCaseSuccessRate: whole.observedCaseSuccessRate,
+    statuses: whole.statuses,
+    cases: whole.cases,
+    judgeScore: whole.judgeScore,
+    ...(candidates !== undefined ? { candidates } : {}),
+    usage: whole.usage,
+    judgeUsage: whole.judgeUsage,
+    interactionUsage: whole.interactionUsage,
+    ...(run.budget !== undefined ? { budget: run.budget } : {}),
+  };
+}
+
+/**
+ * Per-trial and per-assertion continuous judge-score detail. Contains only
+ * indices, fixed enums, numbers and booleans; never prompt/rubric/output text.
+ */
+export function describeBenchmarkJudgeTrials(run: BenchmarkRunRecord): BenchmarkJudgeTrialScore[] {
+  const { counts } = declaredJudgeCounts(run, run.trials);
+  return run.trials.map((trial) => {
+    const declared = counts.get(trial.caseId) ?? null;
+    const state = judgeTrialState(trial, declared);
+    const entries = judgeAssertionEntries(trial);
+    const assertionCount = Math.max(declared ?? 0, entries.length);
+    const assertions: BenchmarkJudgeAssertionScore[] = [];
+    for (let index = 0; index < assertionCount; index++) {
+      const entry = entries[index];
+      if (entry === undefined) {
+        assertions.push({
+          assertionIndex: index,
+          kind: "llm_judge",
+          status: "not_run",
+          score: null,
+          passed: false,
+          counted: false,
+          reason: "not_run",
+        });
+        continue;
+      }
+      const valid = entry.judge !== undefined
+        && typeof entry.judge.score === "number"
+        && Number.isFinite(entry.judge.score);
+      const score = valid ? entry.judge!.score : null;
+      const status = entry.skipped ? "skipped" : valid ? "scored" : "unavailable";
+      const counted = state.counted && valid && score !== null;
+      let reason: BenchmarkJudgeAssertionScore["reason"];
+      if (status === "skipped") reason = "skipped";
+      else if (status === "unavailable") reason = "judge_unavailable";
+      if (state.verdict === "unscored" && status === "scored") reason = "trial_unscored";
+      assertions.push({
+        assertionIndex: index,
+        kind: "llm_judge",
+        status,
+        score,
+        passed: entry.passed,
+        counted,
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    }
+    const validAssertions = state.counted ? state.validAssertions : 0;
+    const coverage = declared !== null && declared > 0 ? validAssertions / declared : null;
+    return {
+      trialId: trial.id,
+      ...(trial.candidateId !== undefined ? { candidateId: trial.candidateId } : {}),
+      caseId: trial.caseId,
+      declaredAssertions: declared,
+      validAssertions,
+      coverage,
+      score: state.observedScore,
+      complete: state.complete,
+      counted: state.counted,
+      ...(state.reason !== undefined ? { reason: state.reason } : {}),
+      assertions,
+    };
+  });
 }
 
 function escapeHtml(value: string): string {
@@ -824,16 +1705,48 @@ function percent(value: number | null): string {
 }
 
 function renderUsage(summary: BenchmarkUsageSummary): string {
-  if (summary.observed === null) return `Unknown (${summary.unknownTrials} entries without observations)`;
-  return `${summary.observed.toLocaleString("en-US", { maximumFractionDigits: 6 })}${summary.complete ? "" : " observed (partial)"}; ${summary.knownTrials} known, ${summary.unknownTrials} unknown`;
+  const base = summary.observed === null
+    ? `Unknown (${summary.unknownTrials} entries without observations)`
+    : `${summary.observed.toLocaleString("en-US", { maximumFractionDigits: 6 })}${summary.complete ? "" : " observed (partial)"}; ${summary.knownTrials} known, ${summary.unknownTrials} unknown`;
+  if (summary.coverage === undefined) return base;
+  const coverage = summary.coverage;
+  return `${base}; coverage complete ${coverage.completeEntries} / partial ${coverage.partialEntries} / unknown ${coverage.unknownEntries} / missing ${coverage.missingEntries} (calls accounted/started ${coverage.accountedCalls ?? 0}/${coverage.startedCalls ?? 0})`;
+}
+
+function renderBudget(budget: BenchmarkRunBudgetRecord): string {
+  const dimensions: BenchmarkBudgetDimension[] = ["wallMs", "inputTokens", "outputTokens", "costUsd"];
+  const limits = dimensions
+    .filter((dimension) => budget.limits[dimension] !== undefined)
+    .map((dimension) => `${dimension} ${budget.limits[dimension]}`)
+    .join(", ") || "none";
+  const trigger = budget.trigger === undefined
+    ? "none"
+    : `${budget.trigger.dimension} (${budget.trigger.reason}${budget.trigger.trialId !== undefined ? `, trial ${budget.trigger.trialId}` : ""})`;
+  const totals = (value: BenchmarkRunBudgetRecord["observed"]["total"]): string =>
+    `in ${value.inputTokens ?? "unknown"}, out ${value.outputTokens ?? "unknown"}, cost ${value.costUsd ?? "unknown"}`;
+  const coverage = (value: BenchmarkRunBudgetRecord["coverage"]["inputTokens"]): string =>
+    `${value.status} (known ${value.knownEntries}, complete ${value.completeEntries}, partial ${value.partialEntries}, unknown ${value.unknownEntries})`;
+  return `<dt>Budget</dt><dd>Status: ${escapeHtml(budget.status)}; limits: ${escapeHtml(limits)}; trigger: ${escapeHtml(trigger)}; elapsed ${budget.elapsedMs} ms; observed target ${escapeHtml(totals(budget.observed.target))}; judge ${escapeHtml(totals(budget.observed.judge))}; simulator ${escapeHtml(totals(budget.observed.simulator))}; total ${escapeHtml(totals(budget.observed.total))}; coverage input ${escapeHtml(coverage(budget.coverage.inputTokens))}, output ${escapeHtml(coverage(budget.coverage.outputTokens))}, cost ${escapeHtml(coverage(budget.coverage.costUsd))}; trials started ${budget.trials.started}, unstarted ${budget.trials.unstarted}, cancelled ${budget.trials.cancelled}, recorded ${budget.trials.recorded}, planned ${budget.trials.planned}${budget.trials.reused !== undefined ? `, reused ${budget.trials.reused}` : ""}.</dd>`;
+}
+
+function renderProgress(trial: BenchmarkTrial): string {
+  const progress = trial.result.progress;
+  if (progress === undefined) return "";
+  const last = progress.last;
+  const activity = last?.activity;
+  return `<p>Progress: last phase ${escapeHtml(last?.phase ?? "none")}; elapsed ${last?.elapsedMs ?? 0} ms; snapshots ${progress.snapshots}; stalled: ${progress.stalled ? "yes" : "no"} (threshold ${progress.stallTimeoutMs} ms); turns ${last?.turns.started ?? 0}/${last?.turns.completed ?? 0}; graphs ${activity?.graphs.active ?? 0}/${activity?.graphs.total ?? 0}; loops ${activity?.loops.active ?? 0}/${activity?.loops.total ?? 0}; teams ${activity?.teams.active ?? 0}/${activity?.teams.total ?? 0}; agents ${activity?.agents.active ?? 0}/${activity?.agents.total ?? 0}.</p>`;
 }
 
 function renderJudge(evidence: NonNullable<BenchmarkAssertionEvidence["judge"]>): string {
   const activation = evidence.activation;
   const preset = evidence.preset;
+  const target = evidence.target;
+  const workspace = evidence.workspace;
   return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}${activation ? `; role ${escapeHtml(activation.roleId)}` : ""}${preset ? `; preset ${escapeHtml(preset.id)}` : ""}</p>
 ${activation ? `<p>Judge activation: role ${escapeHtml(activation.roleId)}; route ${escapeHtml(activation.provider)}/${escapeHtml(activation.model)}; prompt ${escapeHtml(activation.promptDigest)}; role digest ${escapeHtml(activation.roleDigest)}</p>` : ""}
 ${preset ? `<p>Judge preset: ${escapeHtml(preset.id)} (${escapeHtml(preset.source)}); digest ${escapeHtml(preset.digest)}; ${preset.moduleCount} active modules (${escapeHtml(preset.modulesDigest)}); prompt verified: ${preset.promptVerified ? "yes" : "no"}</p>` : ""}
+${target ? `<p>Judge target: role ${escapeHtml(target.roleId)}${target.displayName ? ` (${escapeHtml(target.displayName)})` : ""}; role digest ${escapeHtml(target.roleDigest)}${target.preset ? `; preset ${escapeHtml(target.preset.id)} (${escapeHtml(target.preset.source)}, ${escapeHtml(target.preset.digest)})` : ""}</p>` : ""}
+${workspace ? `<p>Judge workspace evidence: budget ${workspace.budgetChars}; selected ${workspace.includePaths.map(escapeHtml).join(", ") || "none"}; included ${workspace.includedCount}; omitted ${workspace.omittedCount}${workspace.truncated ? "; truncated" : ""}${workspace.redacted ? "; redacted" : ""}; included paths ${workspace.includedPaths.map(escapeHtml).join(", ") || "none"}; missing paths ${workspace.missingPaths.map(escapeHtml).join(", ") || "none"}</p>` : ""}
 <p>${escapeHtml(evidence.reason)}</p>
 <ul>${evidence.evidence.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
 ${evidence.usage ? `<p>Judge usage: ${evidence.usage.source === "host" ? `${evidence.usage.inputTokens ?? "?"} input / ${evidence.usage.outputTokens ?? "?"} output tokens` : "unavailable"}</p>` : ""}`;
@@ -855,7 +1768,11 @@ function renderGrade(grade: BenchmarkGrade): string {
 function renderWorkspace(trial: BenchmarkTrial): string {
   const workspace = trial.workspace;
   if (!workspace) return "";
-  return `<h3>Workspace changes</h3><p>Artifacts: <code>${escapeHtml(workspace.artifactDirectory)}</code></p><p>Fixture ${escapeHtml(workspace.fixtureDigest)}; result ${escapeHtml(workspace.resultDigest)}</p>${workspace.changes.length
+  const capture = workspace.capture;
+  const marker = capture?.completeness === "partial"
+    ? `<p>Partial workspace capture (trial status: ${escapeHtml(capture.trialStatus)}; reason: ${escapeHtml(capture.reason ?? "unknown")}): ${capture.files} files, ${capture.bytes} bytes saved, ${capture.omittedFiles === null ? "unknown" : capture.omittedFiles} omitted; artifacts: <code>${escapeHtml(workspace.artifactDirectory)}</code></p>`
+    : "";
+  return `<h3>Workspace changes</h3>${marker}<p>Artifacts: <code>${escapeHtml(workspace.artifactDirectory)}</code></p><p>Fixture ${escapeHtml(workspace.fixtureDigest)}; result ${escapeHtml(workspace.resultDigest)}</p>${workspace.changes.length
     ? workspace.changes.map(change => `<details><summary>${escapeHtml(change.path)} · ${escapeHtml(change.kind)}</summary><p>Executable: ${change.beforeExecutable ?? "absent"} → ${change.afterExecutable ?? "absent"}</p>${change.contentOmitted ? "<p>Binary or oversized content omitted from this preview; inspect the saved files.</p>" : ""}<h4>Before</h4><pre>${escapeHtml(change.beforeText ?? "(no text preview)")}</pre><h4>After</h4><pre>${escapeHtml(change.afterText ?? "(no text preview)")}</pre></details>`).join("")
     : "<p>No file changes.</p>"}`;
 }
@@ -866,9 +1783,22 @@ function renderToolNames(byName: Record<string, number>): string {
   return top.length ? top.map(([name, count]) => `${escapeHtml(name)} (${count})`).join(", ") + (entries.length > top.length ? `, +${entries.length - top.length} more` : "") : "none";
 }
 
+function renderGraphRow(graph: BenchmarkObservations["graphs"][number]): string {
+  const nodes = graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.status)}${node.outcome ? `(${escapeHtml(node.outcome)})` : ""}`).join(", ") || "none";
+  let topology = "";
+  if ("edges" in graph) {
+    const agents = graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.agent)}`).join(", ") || "none";
+    const edges = graph.edges.map(edge => `${escapeHtml(edge.from)}→${escapeHtml(edge.to)}(${escapeHtml(edge.outcome)})`).join(", ") || "none";
+    const loops = graph.loopGroups.map(loop => `${escapeHtml(loop.id)}[${loop.nodes.map(escapeHtml).join(", ") || "none"}; max ${loop.maxTraversals}; traversals ${loop.traversals}; continue ${escapeHtml(loop.continuationOutcome)}; exit ${escapeHtml(loop.exitOutcome)}]`).join(", ") || "none";
+    const terminals = graph.terminalOutcomes.map(terminal => `${escapeHtml(terminal.node)}(${escapeHtml(terminal.outcome)})`).join(", ") || "none";
+    topology = `; node agents ${agents}; edges ${edges}; loop groups ${loops}; terminal outcomes ${terminals}${graph.stopReason ? `; stop reason ${escapeHtml(graph.stopReason)}` : ""}`;
+  }
+  return `<li><code>${escapeHtml(graph.id)}</code>: ${escapeHtml(graph.phase)}; attempts ${graph.attempts}; loops ${graph.loops}; nodes ${nodes}${topology}</li>`;
+}
+
 function renderObservations(observations: BenchmarkObservations | undefined): string {
   if (!observations) return "";
-  const graphRows = observations.graphs.map((graph) => `<li><code>${escapeHtml(graph.id)}</code>: ${escapeHtml(graph.phase)}; attempts ${graph.attempts}; loops ${graph.loops}; nodes ${graph.nodes.map(node => `${escapeHtml(node.id)}=${escapeHtml(node.status)}${node.outcome ? `(${escapeHtml(node.outcome)})` : ""}`).join(", ") || "none"}</li>`).join("");
+  const graphRows = observations.graphs.map(renderGraphRow).join("");
   const loopRows = observations.loops.map((loop) => `<li><code>${escapeHtml(loop.agent)}</code>: ${escapeHtml(loop.phase)}; rounds ${loop.rounds}/${loop.total}; failed ${loop.failed ? "yes" : "no"}</li>`).join("");
   const functionRows = Object.entries(observations.functions.states).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
     .map(([name, state]) => `<li><code>${escapeHtml(name)}</code>: ${escapeHtml(state.phase)}; turn ${state.turn}; evidence ${state.evidence.map(escapeHtml).join(", ") || "none"}; tools ${state.tools.map(escapeHtml).join(", ") || "none"}</li>`).join("");
@@ -920,26 +1850,102 @@ function renderTurns(trial: BenchmarkTrial): string {
   return `<h3>Driven turns</h3>${trial.result.turns.map((turn) => `<details><summary>Turn ${turn.index + 1}${turn.truncated ? " (truncated)" : ""}</summary><pre>${escapeHtml(turn.output)}</pre></details>`).join("")}`;
 }
 
+function renderJudgeScoreValue(value: number | null): string {
+  return value === null ? "Unknown" : value.toFixed(3);
+}
+
+function renderJudgeScoreSummary(score: BenchmarkJudgeScoreSummary): string {
+  const declared = score.declaredAssertions === null ? "unknown" : String(score.declaredAssertions);
+  const coverage = score.assertionCoverage === null
+    ? "Unknown"
+    : `${(score.assertionCoverage * 100).toFixed(1)}%`;
+  const reasons = Object.entries(score.unknownReasons)
+    .map(([reason, count]) => `${escapeHtml(reason)}: ${count}`)
+    .join(", ") || "none";
+  return `Observed judge score: ${renderJudgeScoreValue(score.observedScore)}; complete judge score: ${renderJudgeScoreValue(score.score)}; judge-eligible: ${score.eligible ? "yes" : "no"}; weighting: equal weight per case; per-trial mean over valid llm_judge assertions; unknown is never 0; provenance: ${escapeHtml(score.provenance)}${score.provenance === "derived" ? " (legacy record; counts derived from judge evidence)" : ""}; judge assertions: ${score.scoredAssertions}/${declared} (${coverage}); trials: ${score.scoredTrials} scored / ${score.completeTrials} complete / ${score.unknownTrials} unknown / ${score.missingTrials} missing (${score.trials} planned); unknown reasons: ${reasons}`;
+}
+
+function percentagePoints(value: number | null): string {
+  return value === null ? "Unavailable" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(1)} pp`;
+}
+
+function renderCandidateSection(run: BenchmarkRunRecord, summary: BenchmarkRunSummary): string {
+  if (!run.candidates || !summary.candidates) return "";
+  const list = run.candidates.map((candidate) => {
+    const preset = candidate.targetPreset
+      ? `${escapeHtml(candidate.targetPreset.id)} (${escapeHtml(candidate.targetPreset.source)}); digest <code>${escapeHtml(candidate.targetPreset.digest)}</code>`
+      : "none";
+    const roles = candidate.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ");
+    return `<li><code>${escapeHtml(candidate.id)}</code>: primary role ${escapeHtml(candidate.primaryRoleId)}; route ${escapeHtml(candidate.provider)}/${escapeHtml(candidate.model)}; preset ${preset}; role digest <code>${escapeHtml(candidate.roleDigest)}</code>; roles ${roles}</li>`;
+  }).join("");
+  const summaryRows = summary.candidates.map((candidate) => `<tr><td>${escapeHtml(candidate.candidateId)}</td><td>${escapeHtml(candidate.primaryRoleId)}</td><td>${candidate.recordedTrials}/${candidate.plannedTrials}</td><td>${candidate.passedTrials}</td><td>${candidate.failedTrials}</td><td>${candidate.unscoredTrials}</td><td>${percent(candidate.successRate)}</td><td>${renderJudgeScoreValue(candidate.judgeScore.observedScore)}</td><td>${renderJudgeScoreValue(candidate.judgeScore.score)}</td><td>${candidate.judgeScore.assertionCoverage === null ? "Unknown" : percent(candidate.judgeScore.assertionCoverage)}</td></tr>`).join("");
+  const candidateIds = summary.candidates.map((candidate) => candidate.candidateId).sort();
+  const pairs = [];
+  for (let left = 0; left < candidateIds.length; left++) {
+    for (let right = left + 1; right < candidateIds.length; right++) {
+      pairs.push(compareBenchmarkCandidates(run, candidateIds[left]!, candidateIds[right]!));
+    }
+  }
+  const pairRows = pairs.map((comparison) => {
+    const judgeDelta = comparison.judgeScoreDelta === null
+      ? `Unavailable${comparison.judgeScoreReason ? ` (${escapeHtml(comparison.judgeScoreReason)})` : ""}`
+      : comparison.judgeScoreDelta.toFixed(3);
+    return `<tr><td>${escapeHtml(comparison.baselineCandidateId)}</td><td>${escapeHtml(comparison.candidateCandidateId)}</td><td>${escapeHtml(comparison.baseline.primaryRoleId)}</td><td>${escapeHtml(comparison.candidate.primaryRoleId)}</td><td>${comparison.crossRole ? "cross-role" : "same-role"}</td><td>${percent(comparison.baseline.successRate)}</td><td>${percent(comparison.candidate.successRate)}</td><td>${percentagePoints(comparison.successRateDelta)}</td><td>${judgeDelta}</td></tr>`;
+  }).join("");
+  const pairDetails = pairs.map((comparison) => {
+    const caseRows = comparison.cases.map((item) => {
+      const judgeDelta = item.judgeScoreDelta === null
+        ? `Unavailable${item.judgeScoreReason ? ` (${escapeHtml(item.judgeScoreReason)})` : ""}`
+        : item.judgeScoreDelta.toFixed(3);
+      return `<tr><td>${escapeHtml(item.caseId)}</td><td>${percent(item.baseline?.successRate ?? null)}</td><td>${percent(item.candidate?.successRate ?? null)}</td><td>${percentagePoints(item.successRateDelta)}</td><td>${renderJudgeScoreValue(item.baseline?.judgeScore.observedScore ?? null)}</td><td>${renderJudgeScoreValue(item.candidate?.judgeScore.observedScore ?? null)}</td><td>${judgeDelta}</td></tr>`;
+    }).join("");
+    const warnings = comparison.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("");
+    return `<details><summary>${escapeHtml(comparison.baselineCandidateId)} vs ${escapeHtml(comparison.candidateCandidateId)} case details</summary>${warnings ? `<ul>${warnings}</ul>` : ""}<table><thead><tr><th>Case</th><th>Baseline success</th><th>Candidate success</th><th>Success change</th><th>Baseline judge</th><th>Candidate judge</th><th>Judge change</th></tr></thead><tbody>${caseRows}</tbody></table></details>`;
+  }).join("");
+  return `<h2>Candidates</h2><p>Descriptive candidate comparisons across declared candidate conditions; no statistical significance tests or confidence intervals are computed.</p><ul>${list}</ul>
+<h3>Candidate summaries</h3><table><thead><tr><th>Candidate</th><th>Primary role</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Success rate</th><th>Judge observed</th><th>Judge complete</th><th>Judge coverage</th></tr></thead><tbody>${summaryRows}</tbody></table>
+<h3>Candidate-to-candidate comparisons</h3><table><thead><tr><th>Baseline</th><th>Candidate</th><th>Baseline primary</th><th>Candidate primary</th><th>Condition</th><th>Baseline success</th><th>Candidate success</th><th>Success change</th><th>Judge change</th></tr></thead><tbody>${pairRows}</tbody></table>
+${pairDetails}`;
+}
+
+function renderTrialJudgeDetail(trial: BenchmarkTrial, detail: BenchmarkJudgeTrialScore | undefined): string {
+  if (!detail) return "";
+  const coverage = detail.coverage === null ? "unknown" : `${(detail.coverage * 100).toFixed(1)}%`;
+  const rows = detail.assertions.map((assertion) => `<li>llm_judge #${assertion.assertionIndex + 1}: ${escapeHtml(assertion.status)}; score ${assertion.score === null ? "unknown" : assertion.score.toFixed(3)}; passed: ${assertion.passed ? "yes" : "no"}; counted: ${assertion.counted ? "yes" : "no"}${assertion.reason ? `; reason: ${escapeHtml(assertion.reason)}` : ""}</li>`).join("");
+  return `<h3>Judge score</h3><p>Observed judge score: ${renderJudgeScoreValue(detail.score)}; complete: ${detail.complete ? "yes" : "no"}; counted: ${detail.counted ? "yes" : "no"}${detail.reason ? `; reason: ${escapeHtml(detail.reason)}` : ""}; valid assertions: ${detail.validAssertions}/${detail.declaredAssertions ?? "unknown"} (${coverage})</p>${rows ? `<ul>${rows}</ul>` : ""}`;
+}
+
 export function renderBenchmarkHtml(run: BenchmarkRunRecord): string {
   const summary = summarizeBenchmarkRun(run);
-  const caseRows = summary.cases.map((item) => `<tr><td>${escapeHtml(item.caseId)}</td><td>${item.trials}</td><td>${item.passed}</td><td>${item.failed}</td><td>${item.unscored}</td><td>${percent(item.successRate)}</td></tr>`).join("\n");
+  const judgeTrials = new Map(describeBenchmarkJudgeTrials(run).map((item) => [item.trialId, item]));
+  const caseRows = summary.cases.map((item) => `<tr><td>${escapeHtml(item.caseId)}</td><td>${item.trials}</td><td>${item.passed}</td><td>${item.failed}</td><td>${item.unscored}</td><td>${percent(item.successRate)}</td><td>${renderJudgeScoreValue(item.judgeScore.observedScore)}</td><td>${renderJudgeScoreValue(item.judgeScore.score)}</td><td>${item.judgeScore.assertionCoverage === null ? "Unknown" : percent(item.judgeScore.assertionCoverage)}</td></tr>`).join("\n");
   const roleList = run.roles.map((role) => `<li><code>${escapeHtml(role.id)}</code>${role.id === run.primaryRoleId ? " (primary)" : ""}: ${escapeHtml(role.digest)}</li>`).join("");
-  const trials = run.trials.map((trial) => `<details><summary>${escapeHtml(trial.caseId)} · repetition ${trial.repetition + 1} · ${escapeHtml(trial.result.status)} · ${verdict(trial)}</summary>
+  const primaryRow = run.candidates === undefined
+    ? `<dt>Primary role</dt><dd>${escapeHtml(run.primaryRoleId ?? "")}</dd>`
+    : `<dt>Candidate conditions</dt><dd>${run.candidates.map((candidate) => `<code>${escapeHtml(candidate.id)}</code> (primary role ${escapeHtml(candidate.primaryRoleId)}; route ${escapeHtml(candidate.provider)}/${escapeHtml(candidate.model)})`).join("; ")}</dd>`;
+  const trials = run.trials.map((trial) => `<details><summary>${trial.candidateId ? `${escapeHtml(trial.candidateId)} · ` : ""}${escapeHtml(trial.caseId)} · repetition ${trial.repetition + 1} · ${escapeHtml(trial.result.status)} · ${verdict(trial)}</summary>
 <p>Termination confirmed: ${trial.result.terminationConfirmed ? "yes" : "no"}; duration: ${trial.result.durationMs} ms; stop reason: ${escapeHtml(trial.result.stopReason)}</p>
 ${trial.result.runtime ? `<p>Runtime: dsh ${escapeHtml(trial.result.runtime.dshVersion)}; rolebox ${escapeHtml(trial.result.runtime.roleboxVersion)}</p>` : "<p>Runtime versions: unknown</p>"}
 ${trial.result.presetActivation ? `<p>Preset: ${escapeHtml(trial.result.presetActivation.id)} (${escapeHtml(trial.result.presetActivation.source)}); digest ${escapeHtml(trial.result.presetActivation.digest)}; ${trial.result.presetActivation.moduleCount} active modules (${escapeHtml(trial.result.presetActivation.modulesDigest)}); prompt verified: ${trial.result.presetActivation.promptVerified ? "yes" : "no"}</p>` : ""}
+${trial.result.interruptionReason ? `<p>Interruption reason: ${escapeHtml(trial.result.interruptionReason)}</p>` : ""}
 ${trial.result.diagnostic ? `<p>${escapeHtml(trial.result.diagnostic)}</p>` : ""}
-${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderInteractions(trial)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
+${renderProgress(trial)}
+${renderTurns(trial)}${trial.result.finalReply
+    ? `<h3>Final reply</h3><p>Async wake source: ${escapeHtml(trial.result.finalReply.source)}; turn ${trial.result.finalReply.turn + 1}${trial.result.finalReply.truncated ? " (truncated)" : ""}</p><pre>${escapeHtml(trial.result.finalReply.output)}</pre>`
+    : `<pre>${escapeHtml(trial.result.output)}</pre>`}${renderTrialJudgeDetail(trial, judgeTrials.get(trial.id))}${renderGrade(trial.grade)}${renderInteractions(trial)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(run.suiteId)} benchmark</title>
 <style>body{font:16px/1.6 system-ui,sans-serif;max-width:1100px;margin:3rem auto;padding:0 1.5rem;color:#182030;background:#fafbfc}h1,h2{line-height:1.2}h3,h4{margin:.5rem 0}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{text-align:left;padding:.5rem;border-bottom:1px solid #ccd2dc}dt{font-weight:600}dd{margin:0 0 .75rem}details{border:1px solid #ccd2dc;border-radius:6px;padding:.75rem;margin:.75rem 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f2f5;padding:1rem}code{overflow-wrap:anywhere}</style></head><body>
 <h1>${escapeHtml(run.suiteId)}</h1><p>Run <code>${escapeHtml(run.id)}</code> · ${escapeHtml(run.status)} · trusted process isolation</p>
 <p>Started ${escapeHtml(run.startedAt)}${run.completedAt ? `; completed ${escapeHtml(run.completedAt)}` : ""}. Local plugins and tools execute with the current user's operating-system permissions.</p>
-<dl><dt>Primary role</dt><dd>${escapeHtml(run.primaryRoleId)}</dd><dt>Roles</dt><dd><ul>${roleList}</ul></dd>
+<dl>${primaryRow}<dt>Roles</dt><dd><ul>${roleList}</ul></dd>
 <dt>Task success (equal weight per case)</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " — incomplete observations; not an overall result" : ""}</dd>
+<dt>Observed judge score</dt><dd>${renderJudgeScoreValue(summary.judgeScore.observedScore)}</dd><dt>Complete judge score</dt><dd>${renderJudgeScoreValue(summary.judgeScore.score)}${summary.judgeScore.score === null ? " — incomplete or unavailable judge-score coverage; not an overall result" : ""}</dd>
+<dt>Judge score coverage</dt><dd>${renderJudgeScoreSummary(summary.judgeScore)}</dd>
 <dt>Coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials} scored (${percent(summary.coverage)}); ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${status}: ${count}`).join("; ")}</dd>
 <dt>Input tokens</dt><dd>${renderUsage(summary.usage.inputTokens)}</dd><dt>Output tokens</dt><dd>${renderUsage(summary.usage.outputTokens)}</dd><dt>Cost (USD)</dt><dd>${renderUsage(summary.usage.costUsd)}</dd>
+${summary.budget !== undefined ? renderBudget(summary.budget) : ""}
 <dt>Judge input tokens</dt><dd>${renderUsage(summary.judgeUsage.inputTokens)}</dd><dt>Judge output tokens</dt><dd>${renderUsage(summary.judgeUsage.outputTokens)}</dd><dt>Judge cost (USD)</dt><dd>${renderUsage(summary.judgeUsage.costUsd)}</dd>
 ${run.interaction ? `<dt>Interaction</dt><dd>${escapeHtml(run.interaction.responder)}${run.interaction.scriptDigest ? `; script digest <code>${escapeHtml(run.interaction.scriptDigest)}</code>` : ""}${run.interaction.simulator ? `; simulator ${escapeHtml(run.interaction.simulator.provider)}/${escapeHtml(run.interaction.simulator.model)}; timeout ${run.interaction.simulator.timeoutMs} ms${run.interaction.simulator.role ? `; role ${escapeHtml(run.interaction.simulator.role.id)} (${escapeHtml(run.interaction.simulator.role.digest)})` : ""}${run.interaction.simulator.preset ? `; preset ${escapeHtml(run.interaction.simulator.preset.id)} (${escapeHtml(run.interaction.simulator.preset.source)}, ${escapeHtml(run.interaction.simulator.preset.digest)})` : ""}` : ""}</dd>
 <dt>Simulator input tokens</dt><dd>${renderUsage(summary.interactionUsage.inputTokens)}</dd><dt>Simulator output tokens</dt><dd>${renderUsage(summary.interactionUsage.outputTokens)}</dd><dt>Simulator cost (USD)</dt><dd>${renderUsage(summary.interactionUsage.costUsd)}</dd>` : ""}
@@ -947,6 +1953,7 @@ ${run.interaction ? `<dt>Interaction</dt><dd>${escapeHtml(run.interaction.respon
 ${run.targetPreset ? `<dt>Target preset</dt><dd>${escapeHtml(run.targetPreset.id)} (${escapeHtml(run.targetPreset.source)}); <code>${escapeHtml(run.targetPreset.digest)}</code></dd>` : ""}
 ${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms${run.judge.roles ? `; default role ${escapeHtml(run.judge.role ?? "none")}; roles ${run.judge.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ")}` : ""}${run.judge.presets ? `; default preset ${escapeHtml(run.judge.preset ?? "none")}; presets ${run.judge.presets.map((preset) => `${escapeHtml(preset.id)} (${escapeHtml(preset.source)}, ${escapeHtml(preset.digest)})`).join(", ")}` : ""}</dd>` : ""}
 ${run.gradersDigest ? `<dt>Graders digest</dt><dd><code>${escapeHtml(run.gradersDigest)}</code></dd>` : ""}</dl>
-<h2>Cases</h2><table><thead><tr><th>Case</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Observed success</th></tr></thead><tbody>${caseRows}</tbody></table>
+${renderCandidateSection(run, summary)}
+<h2>Cases</h2><table><thead><tr><th>Case</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Observed success</th><th>Observed judge score</th><th>Complete judge score</th><th>Judge assertion coverage</th></tr></thead><tbody>${caseRows}</tbody></table>
 <h2>Trial evidence</h2>${trials}</body></html>`;
 }

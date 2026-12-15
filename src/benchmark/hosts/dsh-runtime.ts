@@ -299,7 +299,7 @@ export interface DshHostContext {
   on(event: "tools/pre-execute", listener: (exec: DshToolExecutionLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "tools/post-execute", listener: (exec: DshToolExecutionLike, result: DshToolResultLike, next: () => Promise<unknown>) => Promise<unknown>): () => void;
   on(event: "agent/pre-step", listener: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>): () => void;
-  on(event: "agent/inbox/claimed", listener: (payload: { agent: { id: string }; message: { id: string }; turn: number }) => void): () => void;
+  on(event: "agent/inbox/claimed", listener: (payload: { agent: { id: string }; message: { id: string; source?: unknown }; turn: number }) => void): () => void;
   on(
     event: "user-questions/request",
     listener: (request: DshUserQuestionsRequest, next: () => Promise<unknown>) => Promise<unknown>,

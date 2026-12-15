@@ -614,6 +614,8 @@ export async function loadBenchmarkPresets(
 
 export interface BenchmarkPresetSelectionInput {
   target?: string;
+  /** Matrix candidates in canonical order; each may select its own preset. */
+  candidates?: ReadonlyArray<{ id: string; preset?: string }>;
   judge?: { preset?: string; presets?: readonly string[] };
   /** Preset the interaction simulator composes. */
   simulator?: string;
@@ -644,7 +646,10 @@ export function resolveBenchmarkPresetSelection(
   presets: readonly BenchmarkPreset[],
   input: BenchmarkPresetSelectionInput,
 ): BenchmarkPresetSelection {
+  const candidatePresets = (input.candidates ?? [])
+    .filter((candidate): candidate is { id: string; preset: string } => candidate.preset !== undefined);
   const explicitlySelected = input.target !== undefined
+    || candidatePresets.length > 0
     || input.judge?.preset !== undefined
     || (input.judge?.presets?.length ?? 0) > 0
     || input.simulator !== undefined
@@ -653,6 +658,9 @@ export function resolveBenchmarkPresetSelection(
     fail("Suite configuration selects an agent preset but declares no presets block");
   }
   if (input.target !== undefined) requireDeclared(presets, input.target, "target.preset");
+  for (const candidate of candidatePresets) {
+    requireDeclared(presets, candidate.preset, `candidate "${boundedLabel(candidate.id)}" preset`);
+  }
   if (input.simulator !== undefined) requireDeclared(presets, input.simulator, "interaction.simulator.preset");
   if (input.judge?.preset !== undefined) requireDeclared(presets, input.judge.preset, "judge.preset");
   for (const [index, id] of (input.judge?.presets ?? []).entries()) {
@@ -666,10 +674,16 @@ export function resolveBenchmarkPresetSelection(
   for (const id of input.assertionPresets) selected.add(id);
   const all = new Set<string>(selected);
   if (input.target !== undefined) all.add(input.target);
+  for (const candidate of candidatePresets) all.add(candidate.preset);
   if (input.simulator !== undefined) all.add(input.simulator);
   if (all.size > 16) fail("The suite selects more than 16 agent presets");
+  const candidateSelection: Record<string, string> = {};
+  for (const candidate of [...candidatePresets].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))) {
+    candidateSelection[candidate.id] = candidate.preset;
+  }
   return {
     ...(input.target !== undefined ? { target: input.target } : {}),
+    ...(input.candidates !== undefined ? { candidates: candidateSelection } : {}),
     judge: {
       ...(input.judge?.preset !== undefined ? { default: input.judge.preset } : {}),
       selected: [...selected].sort(),
@@ -690,6 +704,7 @@ export function selectedBenchmarkPresets(
 ): BenchmarkPreset[] {
   const ids = new Set<string>();
   if (loaded.presetSelection?.target !== undefined) ids.add(loaded.presetSelection.target);
+  for (const id of Object.values(loaded.presetSelection?.candidates ?? {})) ids.add(id);
   if (loaded.presetSelection?.simulator !== undefined) ids.add(loaded.presetSelection.simulator);
   for (const id of loaded.presetSelection?.judge.selected ?? []) ids.add(id);
   const presets = loaded.presets ?? [];
@@ -749,6 +764,8 @@ export async function materializeBenchmarkPresets(
 
 export interface BenchmarkPresetSelectionSummary {
   target: string | null;
+  /** Candidate id -> selected preset id; matrix suites only. */
+  candidates?: Record<string, string>;
   judgeDefault: string | null;
   judgeSelected: string[];
   declared: Array<{ id: string; source: BenchmarkPresetSource }>;
@@ -767,11 +784,16 @@ export interface BenchmarkPresetSelectionSummary {
  * digests and the expected row modules.
  */
 export function describeBenchmarkPresetSelection(
-  loaded: Pick<LoadedBenchmarkSuite, "presets" | "presetSelection">,
+  loaded: Pick<LoadedBenchmarkSuite, "presets" | "presetSelection"> & { candidates?: LoadedBenchmarkSuite["candidates"] },
 ): BenchmarkPresetSelectionSummary {
   const selection = loaded.presetSelection;
+  const candidateSelection = [...Object.entries(selection?.candidates ?? {})]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   return {
     target: selection?.target ?? null,
+    ...(loaded.candidates !== undefined
+      ? { candidates: Object.fromEntries(candidateSelection) }
+      : {}),
     judgeDefault: selection?.judge.default ?? null,
     judgeSelected: [...(selection?.judge.selected ?? [])],
     declared: (loaded.presets ?? [])

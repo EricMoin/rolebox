@@ -5,6 +5,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBenchmarkWorker } from "../../src/benchmark/process.ts";
 import { parseWorkerResult } from "../../src/benchmark/process-result.ts";
+import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import type { BenchmarkWorkerRequest } from "../../src/benchmark/types.ts";
 
 const workerPath = fileURLToPath(new URL("./fixtures/process-worker.ts", import.meta.url));
@@ -138,7 +139,7 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(result.terminationConfirmed).toBe(true);
   });
 
-  it.each(["leak-output", "leak-turns", "leak-diagnostic", "leak-runtime"])("redacts explicitly forwarded values from %s and invalidates scoring", async mode => {
+  it.each(["leak-output", "leak-turns", "leak-diagnostic", "leak-runtime", "leak-final-reply"])("redacts explicitly forwarded values from %s and invalidates scoring", async mode => {
     const secret = "synthetic-test-value";
     process.env.BENCHMARK_TEST_ALLOWED = secret;
     const input = request(mode);
@@ -158,7 +159,48 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(result.stopReason).toBe("turn_failed");
     expect(result.observations).toBeUndefined();
     expect(result.activation).toBeUndefined();
+    expect(result.finalReply).toBeUndefined();
     expect(parseWorkerResult(result, input)).toBeDefined();
+  });
+
+  it("keeps a valid post-episode final reply through the worker result protocol", async () => {
+    const result = await runBenchmarkWorker(request("final-reply"), { workerPath });
+    expect(result.status, result.diagnostic).toBe("completed");
+    expect(result.output).toBe("driven waiting");
+    expect(result.turns).toEqual([{ index: 0, output: "driven waiting", chars: 14, truncated: false }]);
+    expect(result.finalReply).toEqual({ output: "wake final", chars: 10, truncated: false, source: "rolebox", turn: 1 });
+  });
+
+  it("omits a final reply that carries an allowed value and invalidates the result", async () => {
+    const secret = "synthetic-test-value";
+    process.env.BENCHMARK_TEST_ALLOWED = secret;
+    const input = request("leak-final-reply");
+    input.host.env = ["BENCHMARK_TEST_ALLOWED"];
+    const result = await runBenchmarkWorker(input, { workerPath });
+    expect(result.status, result.diagnostic).toBe("invalid");
+    expect(result.finalReply).toBeUndefined();
+    expect(result.turns[0]!.output).toBe("fixture output");
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(result.diagnostic).toContain("redacted");
+    expect(parseWorkerResult(result, input)).toBeDefined();
+  });
+
+  it("removes a control directory containing read-only directories and files", async () => {
+    const result = await runBenchmarkWorker(request("readonly-cleanup"), { workerPath });
+    expect(result.status, result.diagnostic).toBe("completed");
+    const controlRoot = readFileSync(join(workspace, "cleanup-root.txt"), "utf8");
+    expect(existsSync(controlRoot)).toBe(false);
+  });
+
+  it("keeps the existing classification for an unrecoverable control-directory cleanup", async () => {
+    const result = await runBenchmarkWorker(request("deep-cleanup"), { workerPath });
+    expect(result.status).toBe("infra_error");
+    expect(result.diagnostic).toBe("The benchmark control directory could not be removed.");
+    expect(result.terminationConfirmed).toBe(true);
+    const controlRoot = readFileSync(join(workspace, "cleanup-root.txt"), "utf8");
+    expect(existsSync(controlRoot)).toBe(true);
+    await removeBenchmarkTree(controlRoot, { maxDepth: 256 });
+    expect(existsSync(controlRoot)).toBe(false);
   });
 
   it("redacts an allowed value whose escaped form is what the JSON result carries", async () => {

@@ -1,4 +1,5 @@
 import type {
+  BenchmarkFinalReply,
   BenchmarkInteractionAnswer,
   BenchmarkInteractionAsk,
   BenchmarkInteractionEvidence,
@@ -10,6 +11,7 @@ import type {
 import { parseBenchmarkObservations } from "./observations.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import { parseJudgePresetActivation, parseRoleActivation } from "./judge.ts";
+import { parseBenchmarkUsage } from "./usage.ts";
 
 const workerStatuses = new Set(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]);
 const stopReasons = new Set(["turns_complete", "stop_when", "turn_failed", "not_started"]);
@@ -33,6 +35,7 @@ export interface ParsedWorkerUsage {
   readonly outputTokens: number | null;
   readonly costUsd: number | null;
   readonly source: "host" | "unavailable";
+  readonly coverage?: import("./types.ts").BenchmarkUsageCoverage;
 }
 
 export type ActivationReading =
@@ -55,12 +58,44 @@ export type InteractionReading =
   | { readonly kind: "present"; readonly evidence: BenchmarkInteractionEvidence }
   | undefined;
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+const asyncWakeSources = new Set(["rolebox", "subagent-settled", "agent-message", "team-message"]);
+
+/**
+ * Validate the optional post-episode final reply. `undefined` is a protocol
+ * failure (the whole worker result is rejected); `absent` means the worker
+ * reported none. Only a completed episode with driven turns may carry one.
+ */
+export function parseWorkerFinalReply(
+  value: unknown,
+  status: BenchmarkWorkerResult["status"],
+  turns: readonly BenchmarkTurnOutput[],
+): { readonly kind: "absent" } | { readonly kind: "present"; readonly reply: BenchmarkFinalReply } | undefined {
+  if (value === undefined) return { kind: "absent" };
+  if (!isObject(value)) return undefined;
+  if (status !== "completed" || turns.length === 0) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 5 || !["output", "chars", "truncated", "source", "turn"].every((key) => Object.hasOwn(value, key))) {
+    return undefined;
+  }
+  if (typeof value.output !== "string" || value.output.length === 0 || value.output.length > MAX_TURN_OUTPUT) return undefined;
+  if (typeof value.chars !== "number" || !Number.isSafeInteger(value.chars) || value.chars !== value.output.length) return undefined;
+  if (typeof value.truncated !== "boolean") return undefined;
+  if (typeof value.source !== "string" || !asyncWakeSources.has(value.source)) return undefined;
+  if (typeof value.turn !== "number" || !Number.isSafeInteger(value.turn) || value.turn < 0) return undefined;
+  return {
+    kind: "present",
+    reply: {
+      output: value.output,
+      chars: value.chars,
+      truncated: value.truncated,
+      source: value.source as BenchmarkFinalReply["source"],
+      turn: value.turn,
+    },
+  };
 }
 
-function validCount(value: unknown): boolean {
-  return value === null || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseTurns(value: unknown, status: BenchmarkWorkerResult["status"]): BenchmarkTurnOutput[] | undefined {
@@ -106,18 +141,7 @@ export function parseWorkerEnvelope(value: unknown): ParsedWorkerEnvelope | unde
 }
 
 export function parseWorkerUsage(value: unknown): ParsedWorkerUsage | undefined {
-  if (!isObject(value) || !validCount(value.inputTokens) || !validCount(value.outputTokens) ||
-    (value.costUsd !== null && (typeof value.costUsd !== "number" || !Number.isFinite(value.costUsd) || value.costUsd < 0)) ||
-    (value.source !== "host" && value.source !== "unavailable")) return;
-  const usage = value;
-  if (usage.source === "unavailable" &&
-    (usage.inputTokens !== null || usage.outputTokens !== null || usage.costUsd !== null)) return;
-  return {
-    inputTokens: usage.inputTokens as number | null,
-    outputTokens: usage.outputTokens as number | null,
-    costUsd: usage.costUsd as number | null,
-    source: usage.source as "host" | "unavailable",
-  };
+  return parseBenchmarkUsage(value);
 }
 
 export function parseWorkerActivation(
@@ -428,6 +452,15 @@ export function parseWorkerResult(
   if (runtime === undefined) return undefined;
   const interactions = parseWorkerInteractions(record.interactions, request, envelope.status);
   if (interactions === undefined) return undefined;
+  const finalReply = parseWorkerFinalReply(record.finalReply, envelope.status, envelope.turns);
+  if (finalReply === undefined) return undefined;
+  // A worker-written interruption reason is only meaningful on a cancelled
+  // result; the runner sets the authoritative value after parsing.
+  let interruptionReason: BenchmarkWorkerResult["interruptionReason"];
+  if (envelope.status === "cancelled" && typeof record.interruptionReason === "string"
+    && ["user_cancelled", "budget_exceeded", "budget_unknown", "run_aborted"].includes(record.interruptionReason)) {
+    interruptionReason = record.interruptionReason as BenchmarkWorkerResult["interruptionReason"];
+  }
   // A trial that ran a responder but serialized no evidence cannot be trusted
   // once it claims completion (the record cross-check requires it).
   if (envelope.status === "completed" && request.interaction !== undefined && interactions.kind === "absent") {
@@ -450,16 +483,19 @@ export function parseWorkerResult(
     stopReason: envelope.stopReason,
     durationMs: envelope.durationMs,
     terminationConfirmed: envelope.terminationConfirmed,
+    ...(interruptionReason !== undefined ? { interruptionReason } : {}),
     usage: {
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
       costUsd: usage.costUsd,
       source: usage.source as "host" | "unavailable",
+      ...(usage.coverage !== undefined ? { coverage: usage.coverage } : {}),
     },
     ...(activation.kind === "present" ? { activation: activation.activation } : {}),
     ...(presetActivation.kind === "present" ? { presetActivation: presetActivation.activation } : {}),
     ...(runtime.kind === "present" ? { runtime: runtime.runtime } : {}),
     ...(interactions.kind === "present" ? { interactions: interactions.evidence } : {}),
+    ...(finalReply.kind === "present" ? { finalReply: finalReply.reply } : {}),
     ...(observations ? { observations } : {}),
     ...(envelope.diagnostic === undefined ? {} : { diagnostic: envelope.diagnostic }),
   };

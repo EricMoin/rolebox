@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,7 @@ import {
   runBenchmarkJudge,
   type BenchmarkJudgeRequest,
 } from "../../src/benchmark/judge.ts";
+import { removeBenchmarkTree } from "../../src/benchmark/cleanup.ts";
 import { observations } from "./fixtures/records.ts";
 
 const workerPath = fileURLToPath(new URL("./fixtures/judge-worker.ts", import.meta.url));
@@ -56,6 +59,20 @@ describe("judge prompt and payload", () => {
     expect(instruction).toContain("Workspace changes: MODIFIED src/a.ts");
     expect(instruction).toContain('"count":2');
     expect(buildJudgeInstruction(request())).toContain("Workspace changes: not included");
+  });
+
+  it("adds a bounded target identity line and omits it when absent", () => {
+    const target = {
+      roleId: "example-role",
+      displayName: "Example Reviewer",
+      roleDigest: "b".repeat(64),
+      preset: { id: "focused", source: "suite" as const, digest: "c".repeat(64) },
+    };
+    const instruction = buildJudgeInstruction(request({ rubric: "Must be right.", target }));
+    expect(instruction).toContain(`\nTarget: ${JSON.stringify(target)}`);
+    expect(instruction).toContain("Rubric: Must be right.\nTarget:");
+    expect(instruction).not.toContain("PRESET_PROMPT_TEXT");
+    expect(buildJudgeInstruction(request())).not.toContain("Target:");
   });
 
   it("extracts raw and single-fenced JSON but rejects prose or multiple blocks", () => {
@@ -226,6 +243,30 @@ describe("judge child transport", () => {
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 
+  it("removes a judge control directory containing read-only leftovers", async () => {
+    const response = await runBenchmarkJudge(request({ rubric: "readonly-cleanup" }), { workerPath });
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.verdict).toEqual({ verdict: "pass", score: 0.9, reason: "Fixture verdict.", evidence: ["fixture"] });
+    expect(response.terminationConfirmed).toBe(true);
+  }, 20_000);
+
+  it("keeps the existing classification for an unrecoverable judge control-directory cleanup", async () => {
+    const markerRoot = await mkdtemp(join(tmpdir(), "bench-judge-cleanup-marker-"));
+    const marker = join(markerRoot, "root.txt");
+    try {
+      const response = await runBenchmarkJudge(request({ rubric: `deep-cleanup:${marker}` }), { workerPath });
+      expect(response.status).toBe("infra_error");
+      expect(response.diagnostic).toBe("The judge control directory could not be removed.");
+      expect(response.terminationConfirmed).toBe(true);
+      const root = await readFile(marker, "utf8");
+      expect(existsSync(root)).toBe(true);
+      await removeBenchmarkTree(root, { maxDepth: 256 });
+      expect(existsSync(root)).toBe(false);
+    } finally {
+      await rm(markerRoot, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("stops a hanging child on cancellation and confirms cleanup", async () => {
     const controller = new AbortController();
     const grading = runBenchmarkJudge(request({ rubric: "hang", timeoutMs: 30_000 }), { workerPath, signal: controller.signal });
@@ -234,6 +275,61 @@ describe("judge child transport", () => {
     expect(response.status).toBe("timeout");
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
+});
+
+describe("judge target identity validation", () => {
+  const validTarget = {
+    roleId: "example-role",
+    displayName: "Example Reviewer",
+    roleDigest: "b".repeat(64),
+    preset: { id: "focused", source: "suite" as const, digest: "c".repeat(64) },
+  };
+
+  it("accepts a valid target through the child transport", async () => {
+    const response = await runBenchmarkJudge(request({ rubric: "success", target: validTarget }), { workerPath });
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.verdict?.verdict).toBe("pass");
+  }, 20_000);
+
+  it("rejects malformed targets before spawning any judge", async () => {
+    const missingWorker = join(tmpdir(), "rolebox-no-such-target-judge.ts");
+    const invalid: unknown[] = [
+      null,
+      [],
+      "target",
+      { ...validTarget, roleId: "bad--id" },
+      { ...validTarget, roleId: "" },
+      { ...validTarget, roleDigest: "b".repeat(63) },
+      { ...validTarget, roleDigest: "B".repeat(64) },
+      { ...validTarget, displayName: "" },
+      { ...validTarget, displayName: "x".repeat(201) },
+      { ...validTarget, displayName: "bad\u0000name" },
+      { ...validTarget, preset: { id: "-focused", source: "suite", digest: "c".repeat(64) } },
+      { ...validTarget, preset: { id: "focused", source: "profile", digest: "c".repeat(64) } },
+      { ...validTarget, preset: { id: "focused", source: "suite", digest: "bad" } },
+      { ...validTarget, preset: { id: "focused", source: "suite" } },
+      { ...validTarget, preset: { id: "focused", source: "suite", digest: "c".repeat(64), extra: 1 } },
+      { ...validTarget, extra: true },
+    ];
+    for (const target of invalid) {
+      const response = await runBenchmarkJudge(request({ target: target as never }), { workerPath: missingWorker });
+      expect(response.status, JSON.stringify(target)).toBe("invalid");
+      expect(response.diagnostic, JSON.stringify(target)).toBe("The judge target identity is invalid.");
+      expect(response.terminationConfirmed).toBe(true);
+    }
+  });
+
+  it("scans the serialized target identity for allowed environment values", async () => {
+    saved.JUDGE_TEST_SECRET = process.env.JUDGE_TEST_SECRET;
+    process.env.JUDGE_TEST_SECRET = "judge-target-secret";
+    const response = await runBenchmarkJudge(request({
+      env: ["JUDGE_TEST_SECRET"],
+      target: { ...validTarget, displayName: "value judge-target-secret" },
+    }), { workerPath: join(tmpdir(), "rolebox-no-such-target-judge.ts") });
+    expect(response.status).toBe("invalid");
+    expect(response.diagnostic).toContain("no judge request was made");
+    expect(JSON.stringify(response)).not.toContain("judge-target-secret");
+  });
 });
 
 describe("judge role request validation", () => {

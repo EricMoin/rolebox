@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { lstat, open, realpath, rename, rm } from "node:fs/promises";
+import { lstat, open, realpath, rename } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { removeBenchmarkTree } from "./cleanup.ts";
 
 const evidenceFiles = new Set(["benchmark.sqlite", "benchmark.sqlite-wal", "benchmark.sqlite-shm", "run.json", "plan.json"]);
 
@@ -42,7 +43,7 @@ export async function writeBenchmarkReport(runDirectories: string | readonly str
     }
     await rename(temporary, output);
   } finally {
-    await rm(temporary, { force: true });
+    await removeBenchmarkTree(temporary);
   }
   return output;
 }

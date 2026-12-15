@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dump } from "js-yaml";
 import { compareBenchmarkRuns } from "../../src/benchmark/compare.ts";
-import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
+import { benchmarkSuiteTargets, loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { effectiveInteractionScript, foldInteractionScript } from "../../src/benchmark/interaction.ts";
 import { describeBenchmarkPresetSelection, loadPresetDialect, selectedBenchmarkPresets } from "../../src/benchmark/preset.ts";
 import type {
@@ -43,7 +43,7 @@ describe("benchmark suite validation", () => {
     expect(loaded.cases).toEqual([exampleCase]);
     expect(loaded.suite.run).toEqual({ repetitions: 1, concurrency: 1, timeoutMs: 120_000 });
     expect(loaded.suite.host).toEqual({ plugins: [], env: [] });
-    expect(loaded.suite.target.teammates).toEqual([]);
+    expect(loaded.suite.target!.teammates).toEqual([]);
     expect(loaded.primaryRoleId).toBe("role");
     expect(loaded.roleDirectories).toEqual([join(directory, "role")]);
     expect(loaded.upgradedFromV1).toBe(false);
@@ -56,7 +56,7 @@ describe("benchmark suite validation", () => {
     const loaded = await loadBenchmarkSuite(directory);
     expect(loaded.upgradedFromV1).toBe(true);
     expect(loaded.suite.schemaVersion).toBe(2);
-    expect(loaded.suite.target.teammates).toEqual([]);
+    expect(loaded.suite.target!.teammates).toEqual([]);
     expect(loaded.suite.judge).toBeUndefined();
     expect(loaded.suite.graders).toBeUndefined();
     expect(loaded.cases).toEqual([exampleCase]);
@@ -511,7 +511,7 @@ describe("benchmark suite v2 extensions", () => {
     await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review.\nmodel: other-provider/other-model\n");
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("must declare model");
     await writeFile(join(directory, "reviewer", "role.yaml"), "name: Reviewer\nprompt: Review.\nmodel: model-name\n");
-    expect((await loadBenchmarkSuite(directory)).suite.target.model).toBe("model-name");
+    expect((await loadBenchmarkSuite(directory)).suite.target!.model).toBe("model-name");
 
     // A teammate with the primary's basename is a duplicate role id.
     await mkdir(join(directory, "nested", "role"), { recursive: true });
@@ -530,6 +530,63 @@ describe("benchmark suite v2 extensions", () => {
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("symlink");
     await saveSuite({ target: { ...source.target, teammates: Array.from({ length: 17 }, () => "./reviewer") } });
     await expect(loadBenchmarkSuite(directory)).rejects.toThrow("invalid or unsupported fields");
+  });
+
+  it("validates case-level judgeEvidence selection and summary budgets", async () => {
+    await save();
+    await mkdir(join(directory, "fixture"));
+    await writeFile(join(directory, "fixture", "core.mjs"), "export const core = () => 1;\n");
+    const loadCase = async (judgeEvidence?: unknown) => {
+      const value = {
+        ...exampleCase,
+        workspace: { fixture: "fixture" },
+        ...(judgeEvidence === undefined ? {} : { judgeEvidence }),
+      };
+      await writeFile(join(directory, "cases.jsonl"), `${JSON.stringify(value)}\n`);
+      await save();
+      return loadBenchmarkSuite(directory);
+    };
+    const loaded = await loadCase({ includePaths: ["src/core.mjs"], summaryMaxChars: 2048 });
+    expect(loaded.cases[0]!.judgeEvidence).toEqual({ includePaths: ["src/core.mjs"], summaryMaxChars: 2048 });
+    const defaulted = await loadCase({ includePaths: ["src/core.mjs"] });
+    expect(defaulted.cases[0]!.judgeEvidence).toEqual({ includePaths: ["src/core.mjs"], summaryMaxChars: 16_384 });
+    expect((await loadCase({})).cases[0]!.judgeEvidence).toEqual({ summaryMaxChars: 16_384 });
+
+    const withEvidence = await loadCase({ includePaths: ["src/core.mjs"] });
+    const withoutEvidence = await loadCase();
+    expect(withEvidence.digest).not.toBe(withoutEvidence.digest);
+    // An explicit default budget is normalized to the same digest as omitted.
+    expect((await loadCase({ includePaths: ["src/core.mjs"], summaryMaxChars: 16_384 })).digest).toBe(withEvidence.digest);
+    expect((await loadCase({ includePaths: ["src/core.mjs"], summaryMaxChars: 2048 })).digest).not.toBe(withEvidence.digest);
+    expect((await loadCase({ includePaths: ["src/other.mjs", "src/core.mjs"] })).digest).not.toBe(withEvidence.digest);
+    expect((await loadCase({ includePaths: [] })).digest).not.toBe(withoutEvidence.digest);
+    expect((await loadCase({ includePaths: [], summaryMaxChars: 16_384 })).digest).toBe((await loadCase({})).digest);
+
+    const invalid: unknown[] = [
+      { includePaths: ["src/core.mjs", "src/core.mjs"] },
+      { includePaths: ["/absolute/core.mjs"] },
+      { includePaths: ["../outside.mjs"] },
+      { includePaths: [".rolebox/state.json"] },
+      { includePaths: ["src\\core.mjs"] },
+      { includePaths: ["src:core.mjs"] },
+      { includePaths: ["src/\u0000core.mjs"] },
+      { includePaths: Array.from({ length: 65 }, (_, index) => `f${index}.txt`) },
+      { summaryMaxChars: 1_023 },
+      { summaryMaxChars: 65_537 },
+      { summaryMaxChars: 2_048.5 },
+      { summaryMaxChars: "2048" },
+      { includePaths: "src/core.mjs" },
+      { unexpected: true },
+    ];
+    for (const judgeEvidence of invalid) {
+      await expect(loadCase(judgeEvidence), JSON.stringify(judgeEvidence)).rejects.toThrow("Case line 1");
+    }
+    // judgeEvidence requires a workspace fixture.
+    await writeFile(join(directory, "cases.jsonl"), `${JSON.stringify({
+      ...exampleCase, judgeEvidence: { includePaths: ["src/core.mjs"] },
+    })}\n`);
+    await save();
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Case line 1");
   });
 
   it("loads and strictly validates the offline grader self-test file", async () => {
@@ -553,6 +610,33 @@ describe("benchmark suite v2 extensions", () => {
     const edited = await loadBenchmarkSuite(directory);
     expect(edited.digest).toBe(loaded.digest);
     expect(edited.graders?.digest).not.toBe(loaded.graders?.digest);
+
+    // A legal final reply sample is accepted; malformed samples reject the file.
+    await writeFile(join(directory, "graders.jsonl"), `${grader({
+      input: {
+        turns: [{ index: 0, output: "WAITING" }],
+        finalReply: { output: "FINAL", source: "rolebox", turn: 1 },
+      },
+      assertion: { kind: "equals", value: "FINAL" },
+    })}\n`);
+    const withFinalReply = await loadBenchmarkSuite(directory);
+    expect(withFinalReply.graders?.tests[0]!.input.finalReply).toEqual({
+      output: "FINAL", source: "rolebox", turn: 1,
+    });
+    for (const finalReply of [
+      { output: "", source: "rolebox", turn: 1 },
+      { output: "FINAL", source: "other", turn: 1 },
+      { output: "FINAL", source: "rolebox", turn: -1 },
+      { output: "FINAL", source: "rolebox", turn: 1.5 },
+      { output: "FINAL", source: "rolebox", turn: 1, truncated: "yes" },
+      { output: "FINAL", source: "rolebox", turn: 1, extra: true },
+    ]) {
+      await writeFile(join(directory, "graders.jsonl"), `${grader({
+        input: { turns: [{ index: 0, output: "WAITING" }], finalReply },
+        assertion: { kind: "equals", value: "FINAL" },
+      })}\n`);
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(finalReply)).rejects.toThrow("Grader line 1");
+    }
 
     for (const overrides of [
       { expect: { passed: false, verdict: "pass" } },
@@ -675,9 +759,11 @@ describe("benchmark judge roles", () => {
     const loaded = await load({ judge: { provider: "judge-provider", model: "judge-model" } });
     expect(loaded.judge?.roles).toEqual([]);
     expect(loaded.judge?.role).toBeUndefined();
-    // Golden digest computed from the pre-change loader (HEAD): adding judge
-    // roles must not perturb suites that configure none.
-    expect(loaded.digest).toBe("04290d56e107885d252edca252e387b0d65eaa2529cf3ecd9e0b41e2a31e1d76");
+    // Golden digest under BENCHMARK_SEMANTICS_VERSION = 2: the semantics
+    // version intentionally changes every suite digest, while adding judge
+    // roles to an unconfigured suite still must not perturb the digest beyond
+    // that version bump.
+    expect(loaded.digest).toBe("51428ec1c43e026e415170d15f956df3dc0411893b1bb1ce4127d4166cef96b2");
   });
 
   it("resolves a default judge role directory and records its reference, source and digest", async () => {
@@ -1252,7 +1338,7 @@ describe("benchmark suite interaction validation", () => {
     const base = script([rule("any", { any: true })]);
     const plain = await load({ judge: { provider: "judge-provider", model: "judge-model" } });
     expect(plain.interaction).toBeUndefined();
-    expect(plain.digest).toBe("04290d56e107885d252edca252e387b0d65eaa2529cf3ecd9e0b41e2a31e1d76");
+    expect(plain.digest).toBe("51428ec1c43e026e415170d15f956df3dc0411893b1bb1ce4127d4166cef96b2");
     await writeFile(join(directory, "role", "role.yaml"), "name: Example\ndescription: Example role\n");
     const scripted = await load({ interaction: { responder: "script", script: base } });
     expect(scripted.digest).not.toBe(plain.digest);
@@ -1447,5 +1533,402 @@ describe("benchmark suite interaction validation", () => {
     });
     expect(answered.interaction?.responder).toBe("script");
     expect(answered.presetsMountingAskToolWithoutResponder).toBeUndefined();
+  });
+});
+
+
+describe("benchmark candidate matrices", () => {
+  async function roleDir(name: string, options: { model?: string; prompt?: string } = {}): Promise<string> {
+    const target = join(directory, name);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "role.yaml"), [
+      `name: ${name.replace(/[^a-zA-Z0-9_-]/g, "-")}`,
+      "description: Fixture matrix role.",
+      `prompt: ${JSON.stringify(options.prompt ?? `You are the ${name} role.`)}`,
+      ...(options.model === undefined ? [] : [`model: ${options.model}`]),
+      "",
+    ].join("\n"));
+    return `./${name}`;
+  }
+
+  const candidate = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    id: "concise",
+    role: "role",
+    teammates: [],
+    provider: "example-provider",
+    model: "model-name",
+    ...overrides,
+  });
+
+  async function loadMatrix(options: {
+    candidates?: Record<string, unknown>[] | undefined;
+    withTarget?: boolean;
+    schedule?: unknown;
+    judge?: unknown;
+    interaction?: unknown;
+    presets?: unknown;
+    host?: unknown;
+    run?: unknown;
+    cases?: unknown[];
+    schemaVersion?: number;
+  } = {}): Promise<Awaited<ReturnType<typeof loadBenchmarkSuite>>> {
+    const next: Record<string, unknown> = {
+      schemaVersion: options.schemaVersion ?? 2,
+      id: "matrix-fixture",
+      host: options.host ?? { plugins: [], env: [] },
+      dataset: "cases.jsonl",
+      run: options.run ?? { repetitions: 1, concurrency: 1, timeoutMs: 120_000 },
+    };
+    if (options.withTarget) next.target = source.target;
+    if (options.candidates !== undefined) next.candidates = options.candidates;
+    else if (!options.withTarget) next.candidates = [candidate()];
+    if (options.schedule !== undefined) next.schedule = options.schedule;
+    if (options.judge !== undefined) next.judge = options.judge;
+    if (options.interaction !== undefined) next.interaction = options.interaction;
+    if (options.presets !== undefined) next.presets = options.presets;
+    const stored = next;
+    await writeFile(join(directory, "suite.yaml"), dump(stored));
+    const cases = options.cases ?? [exampleCase];
+    await writeFile(join(directory, "cases.jsonl"), `${cases.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    return loadBenchmarkSuite(directory);
+  }
+
+  async function loadMatrixError(options: Parameters<typeof loadMatrix>[0] = {}): Promise<string> {
+    try { await loadMatrix(options); return "the suite was accepted"; }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  it("loads sorted candidates, shared conditions, the legacy view and matrix-aware targets", async () => {
+    const concise = await roleDir("roles/concise");
+    const thorough = await roleDir("roles/thorough");
+    const reviewer = await roleDir("roles/reviewer", { model: "example-provider/model-name" });
+    const loaded = await loadMatrix({
+      candidates: [
+        candidate({ id: "thorough", role: thorough, teammates: [reviewer] }),
+        candidate({ id: "concise", role: concise }),
+      ],
+      host: { plugins: [{ module: "example-plugin", config: {} }], env: [] },
+      judge: { provider: "example-provider", model: "model-name", role: "reviewer" },
+      run: { repetitions: 2, concurrency: 2, timeoutMs: 60_000 },
+    });
+    expect(loaded.suite.target).toBeUndefined();
+    // The authored suite keeps its order; only canonical loaded/output views sort candidates.
+    expect(loaded.suite.candidates?.map((entry) => entry.id)).toEqual(["thorough", "concise"]);
+    expect(loaded.candidates?.map((entry) => entry.id)).toEqual(["concise", "thorough"]);
+    expect(loaded.schedule).toEqual({ mode: "interleaved" });
+    // The legacy fields are only a compatibility view over the lexicographically first candidate.
+    expect(loaded.primaryRoleId).toBe("concise");
+    expect(loaded.roleDirectory).toBe(join(directory, "roles", "concise"));
+    expect(loaded.roleDirectories).toEqual([join(directory, "roles", "concise")]);
+    expect(loaded.candidates![1]).toMatchObject({
+      id: "thorough",
+      primaryRoleId: "thorough",
+      provider: "example-provider",
+      model: "model-name",
+    });
+    expect(loaded.candidates![1]!.roleDirectories).toEqual([
+      join(directory, "roles", "thorough"), join(directory, "roles", "reviewer"),
+    ]);
+    // Judge role reuse resolves across every candidate's declared roles.
+    expect(loaded.judge?.role).toBe("reviewer");
+    expect(loaded.judge?.roles).toEqual([expect.objectContaining({ id: "reviewer", source: "declared" })]);
+    expect(benchmarkSuiteTargets(loaded)).toEqual([
+      {
+        candidateId: "concise",
+        primaryRoleId: "concise",
+        roleDirectory: join(directory, "roles", "concise"),
+        roleDirectories: [join(directory, "roles", "concise")],
+        provider: "example-provider",
+        model: "model-name",
+      },
+      {
+        candidateId: "thorough",
+        primaryRoleId: "thorough",
+        roleDirectory: join(directory, "roles", "thorough"),
+        roleDirectories: [join(directory, "roles", "thorough"), join(directory, "roles", "reviewer")],
+        provider: "example-provider",
+        model: "model-name",
+      },
+    ]);
+    // The single-target view keeps its legacy shape and no candidate id.
+    source = {
+      schemaVersion: 2, id: "single-fixture", target: { ...source.target },
+      host: { plugins: [], env: [] }, dataset: "cases.jsonl", run: { repetitions: 1, concurrency: 1, timeoutMs: 120_000 },
+    };
+    await writeFile(join(directory, "suite.yaml"), dump(source));
+    const single = await loadBenchmarkSuite(directory);
+    expect(single.candidates).toBeUndefined();
+    expect(single.schedule).toBeUndefined();
+    expect(benchmarkSuiteTargets(single)).toEqual([{
+      primaryRoleId: "role",
+      roleDirectory: join(directory, "role"),
+      roleDirectories: [join(directory, "role")],
+      provider: "example-provider",
+      model: "model-name",
+    }]);
+  });
+
+  it("rejects target/candidates exclusivity, candidate schema limits and schedule rules", async () => {
+    await writeFile(join(directory, "suite.yaml"), dump(source));
+    const base = { schemaVersion: 2, id: "example", host: { plugins: [], env: [] }, dataset: "cases.jsonl", run: { repetitions: 1, concurrency: 1, timeoutMs: 120_000 } };
+    expect(await loadMatrixError({ candidates: undefined, withTarget: true })).toBe("the suite was accepted");
+    // Neither target nor candidates.
+    await writeFile(join(directory, "suite.yaml"), dump(base));
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("exactly one of target or candidates");
+    // Both target and candidates.
+    await expect(loadMatrix({ withTarget: true, candidates: [candidate()] })).rejects.toThrow("exactly one of target or candidates");
+    // Candidate schema: empty list, too many candidates, bad id, unknown field, missing route.
+    expect(await loadMatrixError({ candidates: [] })).toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: Array.from({ length: 9 }, (_, index) => candidate({ id: `c${index}` })) }))
+      .toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: [candidate({ id: "-bad" })] })).toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: [candidate({ extra: true })] })).toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: [candidate({ provider: "" })] })).toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: [candidate({ id: "a" }), candidate({ id: "a", role: "role" })] }))
+      .toBe("Candidate ids must be unique");
+    // Schedule requires candidates and only with a matrix; seeds belong to random only.
+    source = { ...base, target: { ...source.target }, schedule: { mode: "sequential" } };
+    await writeFile(join(directory, "suite.yaml"), dump(source));
+    await expect(loadBenchmarkSuite(directory)).rejects.toThrow("Suite configuration schedule requires candidates");
+    expect(await loadMatrixError({ schedule: { mode: "random" } })).toBe("Suite configuration random schedule requires a seed");
+    for (const mode of ["interleaved", "sequential"]) {
+      expect(await loadMatrixError({ schedule: { mode, seed: 7 } })).toBe("Suite configuration schedule seed is only valid for random mode");
+    }
+    for (const schedule of [
+      { mode: "random", seed: -1 }, { mode: "random", seed: 4_294_967_296 }, { mode: "random", seed: 1.5 },
+      { mode: "random", seed: "7" }, { mode: "shuffled" }, { mode: "interleaved", extra: true },
+    ]) {
+      expect(await loadMatrixError({ schedule }), JSON.stringify(schedule)).toContain("invalid or unsupported fields");
+    }
+    const random = await loadMatrix({ schedule: { mode: "random", seed: 4_294_967_295 } });
+    expect(random.schedule).toEqual({ mode: "random", seed: 4_294_967_295 });
+    // v1 suites cannot declare candidates.
+    expect(await loadMatrixError({ schemaVersion: 1, candidates: [candidate()] })).toBe("Suite configuration candidates require schemaVersion 2");
+  });
+
+  it("validates each candidate's role directories, teammate models and role-id reuse", async () => {
+    const teammate = await roleDir("roles/reviewer-mismatch", { model: "other-provider/other-model" });
+    const candidateRole = await roleDir("roles/concise");
+    // A teammate must match its own candidate's route/model.
+    expect(await loadMatrixError({
+      candidates: [candidate({ role: candidateRole, teammates: [teammate] })],
+    })).toContain("must declare model");
+    // A candidate with a different model can declare that teammate model.
+    const otherRole = await roleDir("roles/other", { model: "other-model" });
+    const otherTeammate = await roleDir("roles/other-reviewer", { model: "other-model" });
+    const other = await loadMatrix({
+      candidates: [candidate({ id: "other", role: otherRole, model: "other-model", teammates: [otherTeammate] })],
+    });
+    expect(other.candidates![0]!.model).toBe("other-model");
+    // Two directories with the same basename inside one candidate are duplicate ids.
+    const sharedA = await roleDir("one/shared");
+    await roleDir("two/shared");
+    expect(await loadMatrixError({
+      candidates: [candidate({ role: sharedA, teammates: ["./two/shared"] })],
+    })).toBe("Role ids must be unique across the primary and teammates");
+    // Two candidates claiming one role id from different directories conflict.
+    const x1 = await roleDir("roles/x");
+    const x2 = await roleDir("other/x");
+    expect(await loadMatrixError({
+      candidates: [candidate({ id: "one", role: x1 }), candidate({ id: "two", role: x2 })],
+    })).toBe('Role id "x" is declared by two candidates with different directories');
+    // The same directory shared by several candidates (primary or teammate) is allowed.
+    const sharedReviewer = await roleDir("roles/shared-reviewer", { model: "example-provider/model-name" });
+    const shared = await loadMatrix({
+      candidates: [
+        candidate({ id: "one", role: candidateRole, teammates: [sharedReviewer] }),
+        candidate({ id: "two", role: candidateRole, teammates: [sharedReviewer] }),
+      ],
+    });
+    expect(shared.candidates!.map((entry) => entry.primaryRoleId)).toEqual(["concise", "concise"]);
+    expect(shared.candidates!.map((entry) => entry.roleDirectories)).toEqual([
+      [join(directory, "roles", "concise"), join(directory, "roles", "shared-reviewer")],
+      [join(directory, "roles", "concise"), join(directory, "roles", "shared-reviewer")],
+    ]);
+    // Candidate paths follow the same safety rules as target paths.
+    expect(await loadMatrixError({ candidates: [candidate({ role: "../outside" })] }))
+      .toContain("candidates[0].role must stay inside the suite directory");
+    expect(await loadMatrixError({ candidates: [candidate({ teammates: ["../outside"] })] }))
+      .toContain("invalid or unsupported fields");
+    expect(await loadMatrixError({ candidates: [candidate({ role: "./.rolebox/role" })] }))
+      .toContain("candidates[0].role must not use the reserved .rolebox namespace");
+    expect(await loadMatrixError({ candidates: [candidate({ teammates: ["./.rolebox/reviewer"] })] }))
+      .toContain("candidates[0].teammates[0] must not use the reserved .rolebox namespace");
+    expect(await loadMatrixError({ candidates: [candidate({ role: "./roles/missing" })] }))
+      .toContain("candidates[0].role must be an existing directory inside the suite");
+    const outside = await mkdtemp(join(tmpdir(), "rolebox-bench-matrix-outside-"));
+    try {
+      await writeFile(join(outside, "role.yaml"), "name: Outside\ndescription: Outside role\n");
+      await symlink(outside, join(directory, "linked-role"));
+      expect(await loadMatrixError({ candidates: [candidate({ role: "./linked-role" })] }))
+        .toContain("candidates[0].role must be a directory inside the suite without symlinks");
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("unions candidate roles for judge references and keeps the simulator independent of every candidate", async () => {
+    const roleA = await roleDir("roles/alpha-role");
+    const roleB = await roleDir("roles/beta-role");
+    const reviewer = await roleDir("roles/reviewer", { model: "example-provider/model-name" });
+    const host = { plugins: [{ module: "example-plugin", config: {} }], env: [] };
+    const candidates = [
+      candidate({ id: "a", role: roleA, teammates: [reviewer] }),
+      candidate({ id: "b", role: roleB }),
+    ];
+    const judgeCase = {
+      id: "judged", prompt: "Explain.", assertions: [{
+        kind: "llm_judge", rubric: "Clear.", minScore: 0.5, includeWorkspace: false, role: "reviewer",
+      }],
+    };
+    const loaded = await loadMatrix({
+      candidates, host, judge: { provider: "example-provider", model: "model-name" },
+      cases: [judgeCase],
+    });
+    expect(loaded.judge?.roles).toEqual([expect.objectContaining({ id: "reviewer", source: "declared" })]);
+    // Unknown judge role diagnostics list roles declared by every candidate.
+    expect(await loadMatrixError({
+      candidates, host, judge: { provider: "example-provider", model: "model-name" },
+      cases: [{ ...judgeCase, assertions: [{ ...judgeCase.assertions[0], role: "ghost" }] }],
+    })).toContain("valid judge roles: alpha-role, beta-role, reviewer");
+    // The simulator may not resolve to any candidate primary role or teammate.
+    const simulator = (role: string) => ({
+      responder: "simulator",
+      simulator: {
+        provider: "example-provider", model: "model-name", plugins: [], env: [], timeoutMs: 60_000, role,
+      },
+    });
+    for (const role of ["alpha-role", "beta-role", "reviewer", "./roles/alpha-role", "./roles/reviewer"]) {
+      expect(await loadMatrixError({
+        candidates, host, judge: { provider: "example-provider", model: "model-name", role: "reviewer" },
+        interaction: simulator(role),
+      }), role).toContain("must be independent");
+    }
+    // A distinct declared judge role remains a valid simulator role.
+    const independent = await roleDir("roles/simulator", { model: "example-provider/model-name" });
+    const accepted = await loadMatrix({
+      candidates, host,
+      judge: { provider: "example-provider", model: "model-name", roles: [independent] },
+      interaction: simulator("./roles/simulator"),
+    });
+    expect(accepted.interaction?.simulator?.role?.id).toBe("simulator");
+  });
+
+  it.skipIf(!presetDialect)("resolves candidate presets and reports them separately from the target selection", async () => {
+    await mkdir(join(directory, "presets"), { recursive: true });
+    const focusedFile = join(directory, "presets", "focused.patch.yml");
+    const strictFile = join(directory, "presets", "strict.patch.yml");
+    await writeFile(focusedFile, presetDeclaration({ id: "focused" }));
+    await writeFile(strictFile, presetDeclaration({ id: "strict", rowId: "preset-strict" }));
+    const presets = { local: [{ file: "./presets/focused.patch.yml" }, { file: "./presets/strict.patch.yml" }] };
+    // Selecting a candidate preset requires a presets block and a declared id.
+    expect(await loadMatrixError({
+      candidates: [candidate({ preset: "focused" })],
+    })).toBe("Suite configuration selects an agent preset but declares no presets block");
+    expect(await loadMatrixError({
+      candidates: [candidate({ preset: "ghost" })], presets,
+    })).toBe('candidate "concise" preset references unknown agent preset "ghost"; available agent presets: focused, strict');
+    const loaded = await loadMatrix({
+      candidates: [
+        candidate({ id: "two", preset: "strict" }),
+        candidate({ id: "one", preset: "focused" }),
+        candidate({ id: "three" }),
+      ],
+      presets,
+    });
+    // Candidate selection is keyed by sorted candidate id and only includes selecting candidates.
+    expect(loaded.presetSelection).toMatchObject({
+      candidates: { one: "focused", two: "strict" },
+    });
+    expect(loaded.presetSelection?.target).toBeUndefined();
+    expect(selectedBenchmarkPresets(loaded).map((entry) => entry.id)).toEqual(["focused", "strict"]);
+    const described = describeBenchmarkPresetSelection(loaded);
+    expect(described.target).toBeNull();
+    expect(described.candidates).toEqual({ one: "focused", two: "strict" });
+    expect(described.selected.map((entry) => entry.id)).toEqual(["focused", "strict"]);
+    expect(Object.keys(described)).toContain("candidates");
+    // A single-target suite never gains the candidates key.
+    const single = describeBenchmarkPresetSelection({ presets: [], presetSelection: { judge: { selected: [] } } });
+    expect(single).not.toHaveProperty("candidates");
+  });
+
+  it("caps the matrix plan at cases × repetitions × candidates ≤ 20,000", async () => {
+    const cases = (count: number) => Array.from({ length: count }, (_, index) => ({
+      id: `case-${index}`, prompt: "Say hello", assertions: [{ kind: "equals", value: "hello" }],
+    }));
+    const candidates = Array.from({ length: 8 }, (_, index) => candidate({ id: `c${index}` }));
+    const loaded = await loadMatrix({
+      candidates, run: { repetitions: 20, concurrency: 1, timeoutMs: 120_000 }, cases: cases(125),
+    });
+    expect(loaded.cases).toHaveLength(125);
+    expect(loaded.candidates).toHaveLength(8);
+    expect(await loadMatrixError({
+      candidates, run: { repetitions: 20, concurrency: 1, timeoutMs: 120_000 }, cases: cases(126),
+    })).toBe("Benchmark plan exceeds the 20000-trial limit");
+  });
+});
+
+describe("benchmark suite run budget and stall schema", () => {
+  it("accepts optional budget and stallTimeoutMs ranges and keeps them absent when not authored", async () => {
+    await save();
+    const plain = await loadBenchmarkSuite(directory);
+    expect(plain.suite.run).toEqual({ repetitions: 1, concurrency: 1, timeoutMs: 120_000 });
+    expect(plain.suite.run).not.toHaveProperty("budget");
+    expect(plain.suite.run).not.toHaveProperty("stallTimeoutMs");
+
+    source = {
+      ...source,
+      run: {
+        repetitions: 2, concurrency: 2, timeoutMs: 60_000, stallTimeoutMs: 1_000,
+        budget: { wallMs: 100, inputTokens: 1, outputTokens: 1_000_000_000_000, costUsd: 1_000_000_000 },
+      },
+    };
+    await save();
+    const loaded = await loadBenchmarkSuite(directory);
+    expect(loaded.suite.run).toEqual({
+      repetitions: 2, concurrency: 2, timeoutMs: 60_000, stallTimeoutMs: 1_000,
+      budget: { wallMs: 100, inputTokens: 1, outputTokens: 1_000_000_000_000, costUsd: 1_000_000_000 },
+    });
+    expect(loaded.digest).not.toBe(plain.digest);
+
+    source = {
+      ...source,
+      run: {
+        repetitions: 1, concurrency: 1, timeoutMs: 120_000, stallTimeoutMs: 3_600_000,
+        budget: { wallMs: 2_147_483_647, costUsd: 0.000001 },
+      },
+    };
+    await save();
+    expect((await loadBenchmarkSuite(directory)).suite.run.budget).toEqual({ wallMs: 2_147_483_647, costUsd: 0.000001 });
+  });
+
+  it("rejects empty, out-of-range, malformed or unknown budget and stall fields", async () => {
+    const invalidRuns: unknown[] = [
+      { budget: {} },
+      { budget: { unknown: 1 } },
+      { budget: null },
+      { budget: { wallMs: 99 } },
+      { budget: { wallMs: 2_147_483_648 } },
+      { budget: { wallMs: 100.5 } },
+      { budget: { inputTokens: 0 } },
+      { budget: { inputTokens: -1 } },
+      { budget: { inputTokens: 1.5 } },
+      { budget: { inputTokens: 1_000_000_000_001 } },
+      { budget: { outputTokens: 0 } },
+      { budget: { costUsd: 0 } },
+      { budget: { costUsd: -1 } },
+      { budget: { costUsd: 1_000_000_001 } },
+      { budget: { costUsd: Number.POSITIVE_INFINITY } },
+      { stallTimeoutMs: 999 },
+      { stallTimeoutMs: 3_600_001 },
+      { stallTimeoutMs: 1_000.5 },
+      { stallTimeoutMs: null },
+      { budget: { inputTokens: 1 }, stallTimeoutMs: "1000" },
+    ];
+    for (const run of invalidRuns) {
+      source = { ...source, run: { repetitions: 1, concurrency: 1, timeoutMs: 120_000, ...(run as object) } };
+      await save();
+      await expect(loadBenchmarkSuite(directory), JSON.stringify(run)).rejects.toThrow("invalid or unsupported fields");
+    }
   });
 });

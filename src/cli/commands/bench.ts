@@ -1,9 +1,9 @@
 import { defineCommand } from "citty";
 import { basename, join, resolve } from "node:path";
 import { getDataDir } from "../paths.ts";
-import { loadBenchmarkSuite } from "../../benchmark/spec.ts";
+import { benchmarkSuiteTargets, loadBenchmarkSuite } from "../../benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../benchmark/scaffold.ts";
-import { readBenchmarkRoleConfig, snapshotBenchmarkRoles } from "../../benchmark/snapshot.ts";
+import { readBenchmarkRoleConfig, snapshotBenchmarkTargetRoles } from "../../benchmark/snapshot.ts";
 import { doctorDshRuntime, resolveDshRuntime } from "../../benchmark/hosts/dsh.ts";
 import { doctorInteractionRuntime, doctorPresetRuntime } from "../../benchmark/hosts/dsh-runtime.ts";
 import { describeBenchmarkInteraction } from "../../benchmark/interaction.ts";
@@ -13,16 +13,71 @@ import {
   selectedBenchmarkPresets,
 } from "../../benchmark/preset.ts";
 import { runBenchmark } from "../../benchmark/runner.ts";
+import { effectiveStallTimeoutMs, formatProgressLine } from "../../benchmark/progress.ts";
+import type { BenchmarkProgressEvent } from "../../benchmark/types.ts";
 import { coverageFor, testBenchmarkGraders } from "../../benchmark/grader-tests.ts";
 import { watchBenchmark } from "../../benchmark/watch.ts";
 import { readBenchmarkRun } from "../../benchmark/store.ts";
-import { renderBenchmarkHtml, summarizeBenchmarkRun } from "../../benchmark/report.ts";
+import { describeBenchmarkJudgeTrials, renderBenchmarkHtml, summarizeBenchmarkRun } from "../../benchmark/report.ts";
 import { writeBenchmarkReport } from "../../benchmark/report-output.ts";
-import { compareBenchmarkRuns, renderBenchmarkComparisonHtml } from "../../benchmark/compare.ts";
+import {
+  compareBenchmarkCandidates,
+  compareBenchmarkMatrixRuns,
+  compareBenchmarkRuns,
+  renderBenchmarkComparisonHtml,
+} from "../../benchmark/compare.ts";
 import baselineCommand, { benchmarkBaselineDirectory, readNamedBenchmarkBaseline } from "./bench-baseline.ts";
 
 const suiteArg = { type: "positional" as const, required: true, description: "Suite directory or suite.yaml" };
 const baselineArg = { type: "string" as const, description: "Named baseline to pin for historical comparison" };
+const allowCrossRoleArg = {
+  type: "boolean" as const,
+  default: false,
+  description: "Explicitly allow historical comparison across different primary roles",
+};
+const progressLine = (trial: { candidateId?: string; caseId: string; repetition: number; result: { status: string }; grade: { verdict: string } }): string =>
+  `${trial.candidateId !== undefined ? `${trial.candidateId} ` : ""}${trial.caseId} #${trial.repetition + 1}: ${trial.result.status} / ${trial.grade.verdict}`;
+
+/**
+ * Per-trial live progress throttling: print the first snapshot, every phase
+ * change, every stall transition, and at most once every 5 seconds otherwise.
+ */
+function progressPrinter(stallTimeoutMs: number): (event: BenchmarkProgressEvent) => void {
+  const states = new Map<string, { lastAt: number; phase?: string; stalled: boolean }>();
+  return (event) => {
+    const now = Date.now();
+    const previous = states.get(event.trialId);
+    const phase = event.snapshot?.phase;
+    const stalled = event.stalled || (previous?.stalled ?? false);
+    const first = previous === undefined;
+    const phaseChange = phase !== undefined && phase !== previous?.phase;
+    const stalledTransition = event.stalled && !(previous?.stalled ?? false);
+    const due = previous === undefined || now - previous.lastAt >= 5_000;
+    states.set(event.trialId, { lastAt: previous?.lastAt ?? now, ...(phase !== undefined ? { phase } : previous?.phase !== undefined ? { phase: previous.phase } : {}), stalled });
+    if (first || phaseChange || stalledTransition || due) {
+      console.log(formatProgressLine(event, stallTimeoutMs));
+      states.set(event.trialId, { lastAt: now, ...(phase !== undefined ? { phase } : {}), stalled });
+    }
+  };
+}
+
+async function snapshotSuiteRoles(loaded: Awaited<ReturnType<typeof loadBenchmarkSuite>>) {
+  const targets = benchmarkSuiteTargets(loaded);
+  return snapshotBenchmarkTargetRoles(targets.map((target) => ({
+    primaryDirectory: target.roleDirectory,
+    teammateDirectories: target.roleDirectories.slice(1),
+  })));
+}
+
+function candidatePresetInfo(
+  loaded: Awaited<ReturnType<typeof loadBenchmarkSuite>>,
+  candidateId: string,
+): { id: string; source: "suite" | "installed"; digest: string } | undefined {
+  const presetId = loaded.presetSelection?.candidates?.[candidateId];
+  if (presetId === undefined) return undefined;
+  const preset = selectedBenchmarkPresets(loaded).find((item) => item.id === presetId);
+  return preset === undefined ? undefined : { id: preset.id, source: preset.source, digest: preset.digest };
+}
 
 export default defineCommand({
   meta: { name: "bench", description: "Run trusted local role benchmarks on dsh" },
@@ -38,7 +93,8 @@ export default defineCommand({
       args: { suite: suiteArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
-        const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+        const snapshot = await snapshotSuiteRoles(loaded);
+        const matrix = loaded.candidates !== undefined;
         let graders: { tests: number; digest: string; coverage: { complete: boolean } } | null = null;
         if (loaded.graders) {
           const coverage = coverageFor(loaded);
@@ -52,15 +108,35 @@ export default defineCommand({
           }
           graders = { tests: loaded.graders.tests.length, digest: loaded.graders.digest, coverage: { complete: coverage.complete } };
         }
+        const candidates = loaded.candidates?.map((candidate, index) => {
+          const set = snapshot.targets[index]!;
+          const targetPreset = candidatePresetInfo(loaded, candidate.id);
+          return {
+            id: candidate.id,
+            primaryRoleId: candidate.primaryRoleId,
+            roles: set.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+            roleDigest: set.digest,
+            provider: candidate.provider,
+            model: candidate.model,
+            ...(targetPreset !== undefined ? { targetPreset } : {}),
+          };
+        });
+        const single = snapshot.targets[0]!;
         console.log(JSON.stringify({
           valid: true,
           suite: loaded.suite.id,
           cases: loaded.cases.length,
-          trials: loaded.cases.length * loaded.suite.run.repetitions,
-          primaryRoleId: loaded.primaryRoleId,
-          roles: snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
-          roleDigest: snapshot.digest,
+          trials: loaded.cases.length * loaded.suite.run.repetitions * (loaded.candidates?.length ?? 1),
+          ...(matrix
+            ? { candidates, schedule: loaded.schedule }
+            : {
+              primaryRoleId: loaded.primaryRoleId,
+              roles: single.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+              roleDigest: single.digest,
+            }),
           upgradedFromV1: loaded.upgradedFromV1,
+          ...(loaded.suite.run.budget !== undefined ? { budget: loaded.suite.run.budget } : {}),
+          ...(loaded.suite.run.stallTimeoutMs !== undefined ? { stallTimeoutMs: loaded.suite.run.stallTimeoutMs } : {}),
           judgeConfigured: loaded.judge !== undefined,
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
           judgeRole: loaded.judge?.role ?? null,
@@ -82,17 +158,31 @@ export default defineCommand({
       args: { suite: suiteArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
-        await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
+        await snapshotSuiteRoles(loaded);
         const result = doctorDshRuntime(loaded.suite.host.moduleRoot, loaded.cases.some(item => !!item.workspace));
-        const teammates: Array<{ id: string; model: string | null }> = [];
-        for (const [index, roleDirectory] of loaded.roleDirectories.slice(1).entries()) {
-          let model: string | null = null;
-          try {
-            const config = await readBenchmarkRoleConfig(roleDirectory);
-            model = typeof config.model === "string" ? config.model : null;
-          } catch { model = null; }
-          teammates.push({ id: basename(roleDirectory) || `teammate-${index + 1}`, model });
-        }
+        const teammateModels = async (directories: string[]): Promise<Array<{ id: string; model: string | null }>> => {
+          const entries: Array<{ id: string; model: string | null }> = [];
+          for (const [index, roleDirectory] of directories.entries()) {
+            let model: string | null = null;
+            try {
+              const config = await readBenchmarkRoleConfig(roleDirectory);
+              model = typeof config.model === "string" ? config.model : null;
+            } catch { model = null; }
+            entries.push({ id: basename(roleDirectory) || `teammate-${index + 1}`, model });
+          }
+          return entries;
+        };
+        const teammates = await teammateModels(loaded.roleDirectories.slice(1));
+        const candidateEntries = loaded.candidates === undefined
+          ? undefined
+          : await Promise.all(loaded.candidates.map(async (candidate) => ({
+            id: candidate.id,
+            primaryRoleId: candidate.primaryRoleId,
+            provider: candidate.provider,
+            model: candidate.model,
+            ...(candidate.preset !== undefined ? { preset: candidate.preset } : {}),
+            teammates: await teammateModels(candidate.roleDirectories.slice(1)),
+          })));
         const selectedPresets = selectedBenchmarkPresets(loaded);
         let presetRuntimeAnchor: { anchor: string } | undefined;
         if (selectedPresets.length > 0) {
@@ -133,8 +223,9 @@ export default defineCommand({
               presetsMountingAskToolWithoutResponder: loaded.presetsMountingAskToolWithoutResponder,
             }
             : {}),
-          primaryRoleId: loaded.primaryRoleId,
-          teammates,
+          ...(candidateEntries !== undefined
+            ? { candidates: candidateEntries, schedule: loaded.schedule }
+            : { primaryRoleId: loaded.primaryRoleId, teammates }),
           gradersTests: loaded.graders?.tests.length ?? 0,
           ...(interactionRuntime !== undefined ? { interactionConfigured: true, interactionRuntime } : {}),
           liveExecutionVerified: false,
@@ -148,9 +239,16 @@ export default defineCommand({
     }),
     run: defineCommand({
       meta: { name: "run", description: "Execute the suite in fresh dsh worker processes" },
-      args: { suite: suiteArg, output: { type: "string", description: "Parent directory for results" }, baseline: baselineArg },
+      args: {
+        suite: suiteArg,
+        output: { type: "string", description: "Parent directory for results" },
+        resume: { type: "string", description: "Resume an existing saved run directory or run id" },
+        baseline: baselineArg,
+        "allow-cross-role": allowCrossRoleArg,
+      },
       async run({ args }) {
         const baseline = args.baseline !== undefined ? readNamedBenchmarkBaseline(args.baseline) : undefined;
+        const allowCrossRole = args["allow-cross-role"] === true;
         const loaded = await loadBenchmarkSuite(args.suite!);
         const host = doctorDshRuntime(loaded.suite.host.moduleRoot, loaded.cases.some(item => !!item.workspace));
         if (!host.available) throw new Error(host.diagnostic ?? "dsh runtime is unavailable");
@@ -162,10 +260,18 @@ export default defineCommand({
         try {
           const result = await runBenchmark(loaded, {
             outputDirectory: args.output ?? join(getDataDir(), "benchmarks"), signal: controller.signal,
-            onTrial: trial => console.log(`${trial.caseId} #${trial.repetition + 1}: ${trial.result.status} / ${trial.grade.verdict}`),
+            onTrial: trial => console.log(progressLine(trial)),
+            onProgress: progressPrinter(effectiveStallTimeoutMs(loaded.suite.run)),
+            ...(args.resume !== undefined ? { resumeDirectory: args.resume } : {}),
           });
+          const comparison = baseline === undefined
+            ? undefined
+            : baseline.record.candidates === undefined && result.record.candidates === undefined
+              ? compareBenchmarkRuns(baseline.record, result.record, { allowCrossRole })
+              : compareBenchmarkMatrixRuns(baseline.record, result.record, { allowCrossRole });
           console.log(JSON.stringify({ directory: result.directory, ...summarizeBenchmarkRun(result.record),
-            ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision }, comparison: compareBenchmarkRuns(baseline.record, result.record) } : {}) }, null, 2));
+            ...(result.resume !== undefined ? { resume: result.resume } : {}),
+            ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision }, ...(comparison !== undefined ? { comparison } : {}) } : {}) }, null, 2));
           process.exitCode = controller.signal.aborted ? 130 : result.record.status !== "completed" ? 2 : result.record.trials.some(trial => trial.grade.verdict === "fail") ? 1 : 0;
         } finally {
           process.off("SIGINT", cancel);
@@ -175,7 +281,12 @@ export default defineCommand({
     }),
     watch: defineCommand({
       meta: { name: "watch", description: "Re-run the benchmark when role assets or suite inputs change" },
-      args: { suite: suiteArg, output: { type: "string", description: "Parent directory for results" }, baseline: baselineArg },
+      args: {
+        suite: suiteArg,
+        output: { type: "string", description: "Parent directory for results" },
+        baseline: baselineArg,
+        "allow-cross-role": allowCrossRoleArg,
+      },
       async run({ args }) {
         const baseline = args.baseline !== undefined ? readNamedBenchmarkBaseline(args.baseline) : undefined;
         const controller = new AbortController();
@@ -187,7 +298,8 @@ export default defineCommand({
           await watchBenchmark(args.suite!, {
             outputDirectory: args.output ?? join(getDataDir(), "benchmarks"), signal: controller.signal,
             baseline: baseline?.record,
-            onTrial: trial => console.log(`${trial.caseId} #${trial.repetition + 1}: ${trial.result.status} / ${trial.grade.verdict}`),
+            allowCrossRole: args["allow-cross-role"] === true,
+            onTrial: trial => console.log(progressLine(trial)),
             onRun: result => console.log(JSON.stringify({ directory: result.directory, current: result.current, ...summarizeBenchmarkRun(result.record),
               ...(baseline ? { baseline: { name: baseline.name, revision: baseline.revision } } : {}),
               ...(result.comparison ? { comparison: result.comparison } : {}) }, null, 2)),
@@ -248,6 +360,9 @@ export default defineCommand({
         against: { type: "string", description: "Saved baseline run directory (instead of --baseline)" },
         format: { type: "enum", options: ["html", "json"], default: "json" },
         output: { type: "string", description: "Report destination; omit to print the comparison" },
+        "allow-cross-role": allowCrossRoleArg,
+        "baseline-candidate": { type: "string", description: "Candidate id for a matrix baseline run" },
+        candidate: { type: "string", description: "Candidate id for a matrix candidate run" },
       },
       async run({ args }) {
         if (Boolean(args.baseline) === Boolean(args.against)) throw new Error("Specify exactly one of --baseline or --against");
@@ -255,7 +370,11 @@ export default defineCommand({
         const candidate = readBenchmarkRun(directory);
         const baselineDirectory = args.against ? resolve(args.against) : undefined;
         const baseline = baselineDirectory ? readBenchmarkRun(baselineDirectory) : readNamedBenchmarkBaseline(args.baseline!).record;
-        const comparison = compareBenchmarkRuns(baseline, candidate);
+        const comparison = compareBenchmarkRuns(baseline, candidate, {
+          allowCrossRole: args["allow-cross-role"] === true,
+          ...(args["baseline-candidate"] !== undefined ? { baselineCandidate: args["baseline-candidate"] } : {}),
+          ...(args.candidate !== undefined ? { candidateCandidate: args.candidate } : {}),
+        });
         const body = args.format === "html" ? renderBenchmarkComparisonHtml(comparison) : JSON.stringify(comparison, null, 2);
         if (args.output) {
           const directories = baselineDirectory ? [directory, baselineDirectory] : [directory];
@@ -270,7 +389,26 @@ export default defineCommand({
       async run({ args }) {
         const directory = resolve(args.directory!);
         const record = readBenchmarkRun(directory);
-        const body = args.format === "json" ? JSON.stringify({ run: record, summary: summarizeBenchmarkRun(record) }, null, 2) : renderBenchmarkHtml(record);
+        const summary = summarizeBenchmarkRun(record);
+        const judgeScores = { trials: describeBenchmarkJudgeTrials(record) };
+        let candidateComparisons: ReturnType<typeof compareBenchmarkCandidates>[] | undefined;
+        if (record.candidates !== undefined) {
+          const candidateIds = record.candidates.map((candidate) => candidate.id).sort();
+          candidateComparisons = [];
+          for (let left = 0; left < candidateIds.length; left++) {
+            for (let right = left + 1; right < candidateIds.length; right++) {
+              candidateComparisons.push(compareBenchmarkCandidates(record, candidateIds[left]!, candidateIds[right]!));
+            }
+          }
+        }
+        const body = args.format === "json"
+          ? JSON.stringify({
+            run: record,
+            summary,
+            judgeScores,
+            ...(candidateComparisons !== undefined ? { candidateComparisons } : {}),
+          }, null, 2)
+          : renderBenchmarkHtml(record);
         const output = args.output ? resolve(args.output) : join(directory, args.format === "json" ? "report.json" : "report.html");
         console.log(`Report: ${await writeBenchmarkReport(directory, output, body, [benchmarkBaselineDirectory()])}`);
       },

@@ -10,6 +10,8 @@ import { isBenchmarkRoleId } from "./role-id.ts";
 export interface BenchmarkRoleSnapshot {
   roleId: string;
   digest: string;
+  /** Sanitized root `role.yaml` `name`; role metadata, never prompt text. */
+  displayName?: string;
   files: ReadonlyMap<string, Buffer>;
   executableFiles: ReadonlySet<string>;
 }
@@ -307,7 +309,26 @@ export async function snapshotBenchmarkRole(directory: string): Promise<Benchmar
   }
   const hash = createHash("sha256");
   for (const [name, content] of [...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) hash.update(JSON.stringify([name, content.length, executableFiles.has(name)])).update(content);
-  return { roleId, digest: hash.digest("hex"), files, executableFiles };
+  const displayName = roleDisplayName(files.get("role.yaml"));
+  return {
+    roleId, digest: hash.digest("hex"),
+    ...(displayName !== undefined ? { displayName } : {}),
+    files, executableFiles,
+  };
+}
+
+/** Sanitized authored role name from root role.yaml; never prompt or path text. */
+function roleDisplayName(roleYaml: Buffer | undefined): string | undefined {
+  if (roleYaml === undefined) return undefined;
+  let parsed: unknown;
+  try { parsed = parseSnapshotYaml(roleYaml.toString("utf8")); }
+  catch { return undefined; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const name = (parsed as Record<string, unknown>).name;
+  if (typeof name !== "string") return undefined;
+  const cleaned = name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 200 ? cleaned.slice(0, 200) : cleaned;
 }
 
 /** Snapshot the primary and every teammate into one frozen set. */
@@ -330,6 +351,65 @@ export async function snapshotBenchmarkRoles(
     primary,
     roles,
     digest: compositeRoleDigest(roles.map((role) => ({ id: role.roleId, digest: role.digest }))),
+  };
+}
+
+/** Role directories of one target/candidate for `snapshotBenchmarkTargetRoles`. */
+export interface BenchmarkTargetRoleDirectories {
+  primaryDirectory: string;
+  teammateDirectories: readonly string[];
+}
+
+/**
+ * Snapshot every candidate/target role set, deduplicated by real directory.
+ *
+ * A role directory shared by several candidates is snapshotted once and reused;
+ * two different directories claiming one role id fail instead of silently
+ * choosing one. The union covers every distinct role for run snapshots, record
+ * `roles` and the union role digest.
+ */
+export async function snapshotBenchmarkTargetRoles(
+  targets: ReadonlyArray<BenchmarkTargetRoleDirectories>,
+): Promise<{ targets: BenchmarkRoleSnapshotSet[]; union: BenchmarkRoleSnapshotSet }> {
+  const byDirectory = new Map<string, BenchmarkRoleSnapshot>();
+  const directoryById = new Map<string, string>();
+  const sets: BenchmarkRoleSnapshotSet[] = [];
+  for (const target of targets) {
+    const roleSnapshots: BenchmarkRoleSnapshot[] = [];
+    const ids = new Set<string>();
+    for (const directory of [target.primaryDirectory, ...target.teammateDirectories]) {
+      const key = resolve(directory);
+      let snapshot = byDirectory.get(key);
+      if (snapshot === undefined) {
+        snapshot = await snapshotBenchmarkRole(directory);
+        const existingDirectory = directoryById.get(snapshot.roleId);
+        if (existingDirectory !== undefined && existingDirectory !== key) {
+          throw new Error(`Benchmark role id "${snapshot.roleId}" maps to two different directories`);
+        }
+        directoryById.set(snapshot.roleId, key);
+        byDirectory.set(key, snapshot);
+      }
+      if (ids.has(snapshot.roleId)) throw new Error("Benchmark role ids must be unique across the primary and teammates");
+      ids.add(snapshot.roleId);
+      roleSnapshots.push(snapshot);
+    }
+    const primary = roleSnapshots[0]!.roleId;
+    const roles = [...roleSnapshots].sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0));
+    sets.push({
+      primary,
+      roles,
+      digest: compositeRoleDigest(roles.map((role) => ({ id: role.roleId, digest: role.digest }))),
+    });
+  }
+  const unionRoles = [...byDirectory.values()]
+    .sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0));
+  return {
+    targets: sets,
+    union: {
+      primary: sets[0]?.primary ?? "",
+      roles: unionRoles,
+      digest: compositeRoleDigest(unionRoles.map((role) => ({ id: role.roleId, digest: role.digest }))),
+    },
   };
 }
 

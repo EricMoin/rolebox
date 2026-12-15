@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
-import { canonicalJson, sha256Hex } from "./digest.ts";
+import { BENCHMARK_SEMANTICS_VERSION, canonicalJson, sha256Hex } from "./digest.ts";
 import { BenchmarkSpecError } from "./errors.ts";
 import {
   BENCHMARK_ASK_USER_MODULE,
@@ -33,13 +33,17 @@ import type {
   BenchmarkJudgeRole,
   BenchmarkPreset,
   BenchmarkPresetSelection,
+  BenchmarkScheduleConfig,
   BenchmarkSimulatorRole,
   BenchmarkSuite,
+  BenchmarkSuiteTarget,
   BenchmarkWorkspaceInput,
+  LoadedBenchmarkCandidate,
   LoadedBenchmarkGraders,
   LoadedBenchmarkSuite,
 } from "./types.ts";
 import { safeBenchmarkRelativePath, snapshotBenchmarkFiles } from "./workspace.ts";
+import { benchmarkUsageSchema } from "./usage.ts";
 
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/);
 const nonempty = z.string().trim().min(1).max(4_096);
@@ -109,18 +113,44 @@ const interactionSchema = z.object({
   }).strict().optional(),
 }).strict();
 
+const targetSchema = z.object({
+  host: z.literal("dsh"),
+  role: nonempty,
+  teammates: z.array(workspacePath).max(16).default([]),
+  provider: nonempty,
+  model: nonempty,
+  /** Selected DSH agent preset id. */
+  preset: identifier.optional(),
+}).strict();
+
+const candidateSchema = z.object({
+  id: identifier,
+  role: nonempty,
+  teammates: z.array(workspacePath).max(16).default([]),
+  provider: nonempty,
+  model: nonempty,
+  preset: identifier.optional(),
+}).strict();
+
+const scheduleSchema = z.object({
+  mode: z.enum(["interleaved", "sequential", "random"]).default("interleaved"),
+  seed: z.number().int().min(0).max(4_294_967_295).optional(),
+}).strict();
+
+const budgetSchema = z.object({
+  /** Active run wall time across attempts, ms. */
+  wallMs: z.number().int().min(100).max(2_147_483_647).optional(),
+  inputTokens: z.number().int().min(1).max(1_000_000_000_000).optional(),
+  outputTokens: z.number().int().min(1).max(1_000_000_000_000).optional(),
+  costUsd: z.number().finite().positive().max(1_000_000_000).optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, "run.budget requires at least one limit");
+
 const suiteSchema = z.object({
   schemaVersion: z.literal(2),
   id: identifier,
-  target: z.object({
-    host: z.literal("dsh"),
-    role: nonempty,
-    teammates: z.array(workspacePath).max(16).default([]),
-    provider: nonempty,
-    model: nonempty,
-    /** Selected DSH agent preset id. */
-    preset: identifier.optional(),
-  }).strict(),
+  target: targetSchema.optional(),
+  candidates: z.array(candidateSchema).min(1).max(8).optional(),
+  schedule: scheduleSchema.optional(),
   presets: presetsSchema.optional(),
   host: z.object({
     moduleRoot: nonempty.optional(),
@@ -149,6 +179,8 @@ const suiteSchema = z.object({
     repetitions: z.number().int().min(1).max(20).default(1),
     concurrency: z.number().int().min(1).max(8).default(1),
     timeoutMs: z.number().int().min(100).max(3_600_000).default(120_000),
+    budget: budgetSchema.optional(),
+    stallTimeoutMs: z.number().int().min(1_000).max(3_600_000).optional(),
   }).strict().default({ repetitions: 1, concurrency: 1, timeoutMs: 120_000 }),
 }).strict();
 
@@ -214,10 +246,18 @@ const caseSchema = z.object({
     regex: z.string().min(1).max(4_096).refine(validUnicode).optional(),
   }).strict().refine((value) => value.contains !== undefined || value.regex !== undefined, "stopWhen requires contains or regex").optional(),
   assertions: z.array(assertionSchema).min(1).max(64),
+  judgeEvidence: z.object({
+    includePaths: z.array(relativePath).max(64)
+      .refine((values) => new Set(values).size === values.length, "judgeEvidence.includePaths must be unique")
+      .optional(),
+    summaryMaxChars: z.number().int().min(1_024).max(65_536).default(16_384),
+  }).strict().optional(),
   workspace: z.object({ fixture: workspacePath, checks: workspacePath.optional() }).strict().optional(),
   interaction: z.object({ script: interactionScriptSchema }).strict().optional(),
 }).strict().refine((value) => (value.prompt + (value.turns ?? []).join("")).length <= 262_144,
-  "case prompts exceed the 256 KiB prompt budget");
+  "case prompts exceed the 256 KiB prompt budget")
+  .refine((value) => value.judgeEvidence === undefined || value.workspace !== undefined,
+    "judgeEvidence requires a workspace fixture");
 
 const graderExpectSchema = z.object({
   passed: z.boolean(),
@@ -229,12 +269,7 @@ const graderExpectSchema = z.object({
       score: z.number().min(0).max(1),
       reason: z.string().min(1).max(4_000).refine(validUnicode),
       evidence: z.array(z.string().max(500).refine(validUnicode)).max(8),
-      usage: z.object({
-        inputTokens: z.number().int().nonnegative().nullable(),
-        outputTokens: z.number().int().nonnegative().nullable(),
-        costUsd: z.number().nonnegative().nullable(),
-        source: z.enum(["host", "unavailable"]),
-      }).strict().optional(),
+      usage: benchmarkUsageSchema.optional(),
       role: z.string().refine(isBenchmarkRoleId).optional(),
       activatedRole: z.string().refine(isBenchmarkRoleId).nullable().optional(),
       preset: identifier.optional(),
@@ -258,6 +293,12 @@ const graderTestSchema = z.object({
     stopReason: z.enum(["turns_complete", "stop_when", "turn_failed", "not_started"]).optional(),
     workspace: z.object({ fixture: workspacePath, checks: workspacePath.optional() }).strict().optional(),
     observations: benchmarkObservationsSchema.optional(),
+    finalReply: z.object({
+      output: z.string().min(1).max(1_048_576).refine(validUnicode),
+      source: z.enum(["rolebox", "subagent-settled", "agent-message", "team-message"]),
+      turn: z.number().int().min(0),
+      truncated: z.boolean().optional(),
+    }).strict().optional(),
   }).strict(),
   expect: graderExpectSchema,
 }).strict();
@@ -560,6 +601,12 @@ function caseDigestPart(item: BenchmarkCase, workspaces: Record<string, Benchmar
     assertions: item.assertions.map((assertion) => assertion.kind === "regex"
       ? { ...assertion, flags: assertion.flags ?? "" }
       : assertion),
+    judgeEvidence: item.judgeEvidence === undefined
+      ? null
+      : {
+        includePaths: item.judgeEvidence.includePaths ?? [],
+        summaryMaxChars: item.judgeEvidence.summaryMaxChars ?? 16_384,
+      },
     workspace: workspace
       ? { fixture: workspace.fixture.digest, ...(workspace.checks ? { checks: workspace.checks.digest } : {}) }
       : null,
@@ -650,6 +697,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   if (!isPlainObject(raw)) fail("Suite configuration must be a mapping");
   let upgradedFromV1 = false;
   if (raw.schemaVersion === 1) {
+    if (raw.candidates !== undefined) fail("Suite configuration candidates require schemaVersion 2");
     upgradedFromV1 = true;
     const target = isPlainObject(raw.target) ? { ...raw.target, teammates: [] } : raw.target;
     raw = { ...raw, schemaVersion: 2, target };
@@ -693,52 +741,175 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     if (presetIds.has(id)) return;
     fail(`${label} references unknown agent preset "${id}"; available agent presets: ${[...presetIds].sort().join(", ") || "none"}`);
   };
-  if (suite.target.preset !== undefined && suite.presets === undefined) {
+  const targetConfig = suite.target;
+  const candidateConfigs = suite.candidates;
+  if (targetConfig === undefined && candidateConfigs === undefined) {
+    fail("Suite configuration must declare exactly one of target or candidates");
+  }
+  if (targetConfig !== undefined && candidateConfigs !== undefined) {
+    fail("Suite configuration must declare exactly one of target or candidates");
+  }
+  if (suite.schedule !== undefined && candidateConfigs === undefined) {
+    fail("Suite configuration schedule requires candidates");
+  }
+  if (candidateConfigs !== undefined) {
+    const candidateIds = candidateConfigs.map((candidate) => candidate.id);
+    if (new Set(candidateIds).size !== candidateIds.length) fail("Candidate ids must be unique");
+    if (suite.schedule?.mode === "random" && suite.schedule.seed === undefined) {
+      fail("Suite configuration random schedule requires a seed");
+    }
+    if (suite.schedule !== undefined && suite.schedule.mode !== "random" && suite.schedule.seed !== undefined) {
+      fail("Suite configuration schedule seed is only valid for random mode");
+    }
+  }
+  const sortedCandidates = candidateConfigs === undefined
+    ? undefined
+    : [...candidateConfigs].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  const candidatePresetIds = sortedCandidates?.filter((candidate) => candidate.preset !== undefined) ?? [];
+  if ((targetConfig?.preset !== undefined || candidatePresetIds.length > 0) && suite.presets === undefined) {
     fail("Suite configuration selects an agent preset but declares no presets block");
   }
-  if (suite.target.preset !== undefined) requirePreset(suite.target.preset, "target.preset");
+  if (targetConfig?.preset !== undefined) requirePreset(targetConfig.preset, "target.preset");
+  for (const candidate of candidatePresetIds) requirePreset(candidate.preset!, `candidate "${candidate.id}" preset`);
   if ((suite.judge?.preset !== undefined || (suite.judge?.presets?.length ?? 0) > 0) && suite.presets === undefined) {
     fail("Suite configuration selects an agent preset but declares no presets block");
   }
   if (suite.judge?.preset !== undefined) requirePreset(suite.judge.preset, "judge.preset");
   for (const [index, id] of (suite.judge?.presets ?? []).entries()) requirePreset(id, `judge.presets[${index}]`);
 
+  interface ResolvedTargetRoles {
+    candidateId?: string;
+    role: string;
+    roleDirectory: string;
+    roleDirectories: string[];
+    roleIds: string[];
+    declaredRoles: Array<{ id: string; directory: string; reference: string }>;
+    provider: string;
+    model: string;
+    preset?: string;
+  }
   // Resolve the primary and teammate roles: existing directories inside the
   // suite tree, no symlink escapes, unique ids, matching teammate models.
-  const primaryDirectory = await resolveSuiteDirectory(directory, suite.target.role, "target.role");
-  const teammateDirectories: string[] = [];
-  for (const [index, teammate] of suite.target.teammates.entries()) {
-    teammateDirectories.push(await resolveSuiteDirectory(directory, teammate, `target.teammates[${index}]`));
-  }
-  const roleDirectories = [primaryDirectory, ...teammateDirectories];
-  const roleIds = roleDirectories.map((roleDirectory) => roleDirectory.split(sep).pop()!);
-  const primaryRoleId = roleIds[0]!;
-  const declaredRoles = roleDirectories.map((roleDirectory, index) => ({
-    id: roleIds[index]!,
-    directory: roleDirectory,
-    reference: index === 0 ? suite.target.role : suite.target.teammates[index - 1]!,
-  }));
-  for (const [index, roleId] of roleIds.entries()) {
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
-      fail(`Role directory ${index === 0 ? "target.role" : `target.teammates[${index - 1}]`} must have a valid role identifier`);
+  const resolveTarget = async (input: {
+    candidateId?: string;
+    role: string;
+    teammates: string[];
+    provider: string;
+    model: string;
+    preset?: string;
+    prefix: string;
+    primaryYamlLabel: string;
+  }): Promise<ResolvedTargetRoles> => {
+    const primaryDirectory = await resolveSuiteDirectory(directory, input.role, `${input.prefix}.role`);
+    const teammateDirectories: string[] = [];
+    for (const [index, teammate] of input.teammates.entries()) {
+      teammateDirectories.push(await resolveSuiteDirectory(directory, teammate, `${input.prefix}.teammates[${index}]`));
+    }
+    const roleDirectories = [primaryDirectory, ...teammateDirectories];
+    const roleIds = roleDirectories.map((roleDirectory) => roleDirectory.split(sep).pop()!);
+    const roleReferences = [input.role, ...input.teammates];
+    const declaredRoles = roleDirectories.map((roleDirectory, index) => ({
+      id: roleIds[index]!,
+      directory: roleDirectory,
+      reference: roleReferences[index]!,
+    }));
+    for (const [index, roleId] of roleIds.entries()) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
+        fail(`Role directory ${index === 0 ? `${input.prefix}.role` : `${input.prefix}.teammates[${index - 1}]`} must have a valid role identifier`);
+      }
+    }
+    if (new Set(roleIds).size !== roleIds.length) fail("Role ids must be unique across the primary and teammates");
+    const expectedRoute = `${input.provider}/${input.model}`;
+    for (const [index, roleDirectory] of roleDirectories.entries()) {
+      await readBounded(join(roleDirectory, "role.yaml"), 1_048_576, index === 0 ? input.primaryYamlLabel : `Teammate role.yaml (${roleIds[index]})`);
+      if (index === 0) continue;
+      let config: Record<string, unknown>;
+      try { config = await readBenchmarkRoleConfig(roleDirectory); }
+      catch (error) {
+        if (error instanceof BenchmarkSpecError) throw error;
+        fail(`Teammate role (${roleIds[index]}) role.yaml could not be read`);
+      }
+      const model = config.model;
+      if (typeof model !== "string" || (model !== expectedRoute && model !== input.model)) {
+        fail(`Teammate role ${roleIds[index]} must declare model "${expectedRoute}" or "${input.model}"`);
+      }
+    }
+    return {
+      ...(input.candidateId !== undefined ? { candidateId: input.candidateId } : {}),
+      role: input.role,
+      roleDirectory: primaryDirectory,
+      roleDirectories,
+      roleIds,
+      declaredRoles,
+      provider: input.provider,
+      model: input.model,
+      ...(input.preset !== undefined ? { preset: input.preset } : {}),
+    };
+  };
+  const resolvedTargets: ResolvedTargetRoles[] = [];
+  if (targetConfig !== undefined) {
+    resolvedTargets.push(await resolveTarget({
+      role: targetConfig.role,
+      teammates: targetConfig.teammates,
+      provider: targetConfig.provider,
+      model: targetConfig.model,
+      ...(targetConfig.preset !== undefined ? { preset: targetConfig.preset } : {}),
+      prefix: "target",
+      primaryYamlLabel: "Target role.yaml",
+    }));
+  } else {
+    const authoredIndexes = new Map(candidateConfigs!.map((config, index) => [config, index]));
+    for (const config of sortedCandidates!) {
+      const authoredIndex = authoredIndexes.get(config)!;
+      resolvedTargets.push(await resolveTarget({
+        candidateId: config.id,
+        role: config.role,
+        teammates: config.teammates,
+        provider: config.provider,
+        model: config.model,
+        ...(config.preset !== undefined ? { preset: config.preset } : {}),
+        prefix: `candidates[${authoredIndex}]`,
+        primaryYamlLabel: `Candidate ${config.id} role.yaml`,
+      }));
     }
   }
-  if (new Set(roleIds).size !== roleIds.length) fail("Role ids must be unique across the primary and teammates");
-  const expectedRoute = `${suite.target.provider}/${suite.target.model}`;
-  for (const [index, roleDirectory] of roleDirectories.entries()) {
-    await readBounded(join(roleDirectory, "role.yaml"), 1_048_576, index === 0 ? "Target role.yaml" : `Teammate role.yaml (${roleIds[index]})`);
-    if (index === 0) continue;
-    let config: Record<string, unknown>;
-    try { config = await readBenchmarkRoleConfig(roleDirectory); }
-    catch (error) {
-      if (error instanceof BenchmarkSpecError) throw error;
-      fail(`Teammate role (${roleIds[index]}) role.yaml could not be read`);
-    }
-    const model = config.model;
-    if (typeof model !== "string" || (model !== expectedRoute && model !== suite.target.model)) {
-      fail(`Teammate role ${roleIds[index]} must declare model "${expectedRoute}" or "${suite.target.model}"`);
+  // A role id may be shared by several candidates only when every reference
+  // resolves to the same directory; judge roles and simulator independence use
+  // the deduplicated union.
+  const roleDirectoryById = new Map<string, string>();
+  const declaredRoles: Array<{ id: string; directory: string; reference: string }> = [];
+  for (const target of resolvedTargets) {
+    for (const role of target.declaredRoles) {
+      const existing = roleDirectoryById.get(role.id);
+      if (existing !== undefined && resolve(existing) !== resolve(role.directory)) {
+        fail(`Role id "${role.id}" is declared by two candidates with different directories`);
+      }
+      if (existing === undefined) {
+        roleDirectoryById.set(role.id, role.directory);
+        declaredRoles.push(role);
+      }
     }
   }
+  const primaryTarget = resolvedTargets[0]!;
+  const primaryDirectory = primaryTarget.roleDirectory;
+  const roleDirectories = primaryTarget.roleDirectories;
+  const primaryRoleId = primaryTarget.roleIds[0]!;
+  const loadedCandidates: LoadedBenchmarkCandidate[] | undefined = sortedCandidates?.map((config) => {
+    const resolved = resolvedTargets.find((target) => target.candidateId === config.id)!;
+    return {
+      id: config.id,
+      role: resolved.role,
+      roleDirectory: resolved.roleDirectory,
+      roleDirectories: resolved.roleDirectories,
+      primaryRoleId: resolved.roleIds[0]!,
+      provider: resolved.provider,
+      model: resolved.model,
+      ...(resolved.preset !== undefined ? { preset: resolved.preset } : {}),
+    };
+  });
+  const effectiveSchedule: BenchmarkScheduleConfig | undefined = sortedCandidates === undefined
+    ? undefined
+    : { mode: suite.schedule?.mode ?? "interleaved", ...(suite.schedule?.seed !== undefined ? { seed: suite.schedule.seed } : {}) };
 
   // Resolve the host plugins and the effective judge configuration before the
   // dataset so `llm_judge` assertions can require a real judge.
@@ -900,6 +1071,8 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     if (cases.length > 1_000) fail("Case dataset exceeds the 1000-case limit");
   }
   if (!cases.length) fail("Case dataset must contain at least one case");
+  const plannedTrials = cases.length * suite.run.repetitions * (sortedCandidates?.length ?? 1);
+  if (plannedTrials > 20_000) fail("Benchmark plan exceeds the 20000-trial limit");
 
   // Freeze the interaction condition. The default script and every case override
   // were validated above; the simulator route, role and preset are resolved and
@@ -1086,7 +1259,15 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   // every judge preset named by an assertion or a grader sample. Only selected
   // presets enter the suite digest, get materialized and are re-verified.
   const presetSelection: BenchmarkPresetSelection = resolveBenchmarkPresetSelection(presets, {
-    ...(suite.target.preset !== undefined ? { target: suite.target.preset } : {}),
+    ...(targetConfig?.preset !== undefined ? { target: targetConfig.preset } : {}),
+    ...(sortedCandidates !== undefined
+      ? {
+        candidates: sortedCandidates.map((candidate) => ({
+          id: candidate.id,
+          ...(candidate.preset !== undefined ? { preset: candidate.preset } : {}),
+        })),
+      }
+      : {}),
     ...(suite.judge
       ? {
         judge: {
@@ -1110,8 +1291,8 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       presets: judgePresets.map(presetRef),
     };
   }
-  const targetPreset = suite.target.preset !== undefined
-    ? presets.find((preset) => preset.id === suite.target.preset)
+  const targetPreset = targetConfig?.preset !== undefined
+    ? presets.find((preset) => preset.id === targetConfig.preset)
     : undefined;
   // A selected preset that mounts the ask tool without an interaction condition
   // keeps loading: the tool row never activates because its `userQuestions`
@@ -1120,6 +1301,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   // simulator preset cannot exist without interaction, so it is not consulted.
   const selectedPresetIds = new Set<string>([
     ...(presetSelection.target !== undefined ? [presetSelection.target] : []),
+    ...Object.values(presetSelection.candidates ?? {}),
     ...presetSelection.judge.selected,
   ]);
   const presetsMountingAskToolWithoutResponder = interaction !== undefined
@@ -1129,16 +1311,10 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       .map((preset) => preset.id)
       .sort();
 
-  const suiteDigest = sha256Hex(canonicalJson({
+  const sharedDigestParts = {
     schemaVersion: suite.schemaVersion,
+    semanticsVersion: BENCHMARK_SEMANTICS_VERSION,
     id: suite.id,
-    target: {
-      host: suite.target.host,
-      provider: suite.target.provider,
-      model: suite.target.model,
-      teammateIds: roleIds.slice(1).sort(),
-      ...(targetPreset ? { preset: presetDigestRef(targetPreset) } : {}),
-    },
     host: { moduleRootDigest, plugins: hostPlugins.descriptor, env: [...suite.host.env].sort() },
     judge: judge
       ? {
@@ -1189,10 +1365,38 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     } : {}),
     cases: cases.map((item) => caseDigestPart(item, workspaces)),
     run: suite.run,
-  }));
+  };
+  const suiteDigest = sha256Hex(canonicalJson(sortedCandidates === undefined
+    ? {
+      ...sharedDigestParts,
+      target: {
+        host: targetConfig!.host,
+        provider: targetConfig!.provider,
+        model: targetConfig!.model,
+        teammateIds: primaryTarget.roleIds.slice(1).sort(),
+        ...(targetPreset ? { preset: presetDigestRef(targetPreset) } : {}),
+      },
+    }
+    : {
+      ...sharedDigestParts,
+      candidates: sortedCandidates.map((config) => {
+        const resolved = resolvedTargets.find((target) => target.candidateId === config.id)!;
+        const preset = resolved.preset !== undefined ? presets.find((item) => item.id === resolved.preset) : undefined;
+        return {
+          id: config.id,
+          provider: resolved.provider,
+          model: resolved.model,
+          teammateIds: resolved.roleIds.slice(1).sort(),
+          ...(preset !== undefined ? { preset: presetDigestRef(preset) } : {}),
+        };
+      }),
+      schedule: effectiveSchedule,
+    }));
   return {
     suite,
     directory,
+    ...(loadedCandidates !== undefined ? { candidates: loadedCandidates } : {}),
+    ...(effectiveSchedule !== undefined ? { schedule: effectiveSchedule } : {}),
     roleDirectory: primaryDirectory,
     roleDirectories,
     primaryRoleId,
@@ -1207,4 +1411,30 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     ...(presetsMountingAskToolWithoutResponder.length > 0 ? { presetsMountingAskToolWithoutResponder } : {}),
     ...(interaction !== undefined ? { interaction } : {}),
   };
+}
+
+/** The only supported matrix-aware view of a loaded suite's target(s). */
+export function benchmarkSuiteTargets(loaded: LoadedBenchmarkSuite): BenchmarkSuiteTarget[] {
+  if (loaded.candidates !== undefined) {
+    return loaded.candidates.map((candidate) => ({
+      candidateId: candidate.id,
+      primaryRoleId: candidate.primaryRoleId,
+      roleDirectory: candidate.roleDirectory,
+      roleDirectories: candidate.roleDirectories,
+      provider: candidate.provider,
+      model: candidate.model,
+      ...(candidate.preset !== undefined ? { preset: candidate.preset } : {}),
+    }));
+  }
+  const target = loaded.suite.target;
+  if (target === undefined) throw new Error("Benchmark suite has no target condition");
+  const preset = target.preset ?? loaded.presetSelection?.target;
+  return [{
+    primaryRoleId: loaded.primaryRoleId,
+    roleDirectory: loaded.roleDirectory,
+    roleDirectories: loaded.roleDirectories,
+    provider: target.provider,
+    model: target.model,
+    ...(preset !== undefined ? { preset } : {}),
+  }];
 }

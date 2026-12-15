@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { dump, load } from "js-yaml";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
+import { compositeRoleDigest } from "../../src/benchmark/digest.ts";
 import { foldInteractionScript } from "../../src/benchmark/interaction.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import { createDatabaseSync } from "../../src/memory/db-driver.ts";
@@ -79,8 +80,9 @@ describe("benchmark run lifecycle", () => {
     const summary = summarizeBenchmarkRun(result.record);
     expect(summary.successRate).toBe(1);
     const plan = JSON.parse(await readFile(join(result.directory, "plan.json"), "utf8"));
+    expect(plan.semanticsVersion).toBe(2);
     expect(plan.cases).toEqual(loaded.cases);
-    expect(plan.target.provider).toBe(loaded.suite.target.provider);
+    expect(plan.target.provider).toBe(loaded.suite.target!.provider);
     for (const workspace of workspaces) await expect(access(workspace)).rejects.toThrow();
   });
   it("persists cancellation for the entire planned denominator without starting workers", async () => {
@@ -123,6 +125,30 @@ describe("benchmark run lifecycle", () => {
     expect(result.record.trials[1].result.status).toBe("cancelled");
     expect(result.record.status).toBe("incomplete");
   });
+  it("grades completed trials with the post-episode final reply by default", async () => {
+    const { loaded, output } = await fixture();
+    loaded.cases = loaded.cases.map((item) => ({ ...item, assertions: [{ kind: "equals" as const, value: "FINAL_MARKER" }] }));
+    loaded.suite.run.repetitions = 1;
+    loaded.suite.run.concurrency = 1;
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => ({
+        ...completed(request),
+        output: "WAITING_DECLARED",
+        turns: [{ index: 0, output: "WAITING_DECLARED", chars: "WAITING_DECLARED".length, truncated: false }],
+        finalReply: { output: "FINAL_MARKER", chars: 12, truncated: false, source: "rolebox", turn: 2 },
+      }),
+    });
+    expect(result.record.status).toBe("completed");
+    expect(result.record.trials).toHaveLength(2);
+    for (const trial of result.record.trials) {
+      expect(trial.result.output).toBe("WAITING_DECLARED");
+      expect(trial.result.finalReply).toMatchObject({ output: "FINAL_MARKER", source: "rolebox", turn: 2 });
+      expect(trial.grade.verdict).toBe("pass");
+    }
+    expect(summarizeBenchmarkRun(result.record).successRate).toBe(1);
+  });
+
   it("runs a judge assertion through the injected transport and stores judge evidence", async () => {
     const root = await mkdtemp(join(tmpdir(), "bench-run-judge-"));
     roots.push(root);
@@ -163,6 +189,16 @@ describe("benchmark run lifecycle", () => {
     // The judge role directory is materialized before grading and the request
     // carries the selected role plus that absolute directory.
     expect(captured).toMatchObject({ roleId: "judge", rolesDirectory: join(result.directory, "snapshot", "judge-roles") });
+    // The judge receives the frozen primary role identity without prompt text
+    // or paths, and the same identity is persisted in the judge evidence.
+    const primaryDigest = result.record.roles.find((entry) => entry.id === "coordinator")!.digest;
+    expect(captured!.target).toEqual({
+      roleId: "coordinator", displayName: "Coordinator", roleDigest: primaryDigest,
+    });
+    expect(JSON.stringify(captured!.target)).not.toContain("You are the benchmark coordinator");
+    expect(JSON.stringify(captured!.target)).not.toContain(directory);
+    expect(captured!.target).not.toHaveProperty("preset");
+    expect(result.record.trials[0]!.grade.assertions[0]!.judge?.target).toEqual(captured!.target);
     await access(join(captured!.rolesDirectory!, "judge", "role.yaml"));
     expect(result.record.judge).toMatchObject({
       provider: "example-provider", model: "model-name", timeoutMs: 120_000, role: "judge",
@@ -840,7 +876,7 @@ describe.skipIf(!presetRuntimeAvailable)("benchmark run agent presets", () => {
       local: [{ file: "./presets/focused.patch.yml" }, { file: "./presets/strict.patch.yml" }],
       ...(options.marker !== undefined ? { expectPromptContains: { focused: options.marker } } : {}),
     };
-    if (options.targetPreset !== undefined) suite.target.preset = options.targetPreset;
+    if (options.targetPreset !== undefined) suite.target!.preset = options.targetPreset;
     if (options.judge) {
       suite.host = { plugins: [{ module: "example-plugin", config: {} }], env: [] };
       suite.judge = {
@@ -947,6 +983,8 @@ describe.skipIf(!presetRuntimeAvailable)("benchmark run agent presets", () => {
     expect(judgeRequests).toHaveLength(2);
     expect(new Set(judgeRequests.map((request) => request.presetsDirectory)).size).toBe(1);
     expect(judgeRequests[0]!.presetsDirectory).toBe(join(result.directory, "snapshot", "presets"));
+    expect(judgeRequests[0]!.target?.preset).toEqual(result.record.targetPreset);
+    expect(JSON.stringify(judgeRequests[0]!.target)).not.toContain("Use the read tool");
     expect(result.record.status, JSON.stringify(result.record.trials.map((trial) => [trial.grade.verdict, trial.grade.error]))).toBe("completed");
     expect(result.record.judge).toMatchObject({
       preset: "focused",
@@ -1251,5 +1289,419 @@ describe("benchmark run interaction plumbing", () => {
   const foldedOverride = foldInteractionScript({
     onUnmatched: "timeout",
     rules: [{ id: "confirm", match: { questionId: "confirm" }, answer: { selected: ["yes"] } }],
+  });
+});
+
+
+describe("benchmark matrix runs", () => {
+  async function roleFile(directory: string, relative: string, name: string, extra: string[] = []): Promise<void> {
+    const target = join(directory, relative);
+    await mkdir(target, { recursive: true });
+    await writeFile(join(target, "role.yaml"), [
+      `name: ${name}`,
+      `description: Fixture ${name} role.`,
+      `prompt: You are the ${name} role.`,
+      ...extra,
+      "",
+    ].join("\n"));
+  }
+
+  async function matrixFixture(options: {
+    cases?: BenchmarkCase[];
+    repetitions?: number;
+    concurrency?: number;
+    schedule?: { mode: "interleaved" | "sequential" | "random"; seed?: number };
+    judge?: boolean;
+    workspace?: boolean;
+  } = {}) {
+    const root = await mkdtemp(join(tmpdir(), "bench-matrix-run-"));
+    roots.push(root);
+    const directory = join(root, "suite");
+    await mkdir(directory, { recursive: true });
+    await roleFile(directory, "roles/alpha-role", "Alpha Role");
+    await roleFile(directory, "roles/beta-role", "Beta Role");
+    await roleFile(directory, "roles/reviewer", "Reviewer", ["model: example-provider/model-name"]);
+    if (options.workspace) {
+      await mkdir(join(directory, "fixtures", "sample", "src"), { recursive: true });
+      await writeFile(join(directory, "fixtures", "sample", "src", "answer.txt"), "initial\n");
+    }
+    const cases = options.cases ?? [
+      { id: "one", prompt: "Answer yes", assertions: [{ kind: "equals" as const, value: "yes" }] },
+      { id: "two", prompt: "Answer yes again", assertions: [{ kind: "equals" as const, value: "yes" }] },
+    ];
+    await writeFile(join(directory, "cases.jsonl"), `${cases.map((item) => JSON.stringify(item)).join("\n")}\n`);
+    const suite = {
+      schemaVersion: 2,
+      id: "matrix-fixture",
+      candidates: [
+        { id: "beta", role: "./roles/beta-role", teammates: [], provider: "example-provider", model: "model-name" },
+        { id: "alpha", role: "./roles/alpha-role", teammates: ["./roles/reviewer"], provider: "example-provider", model: "model-name" },
+      ],
+      ...(options.schedule !== undefined ? { schedule: options.schedule } : {}),
+      host: {
+        plugins: options.judge ? [{ module: "example-plugin", config: {} }] : [],
+        env: [],
+      },
+      ...(options.judge ? { judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 } } : {}),
+      dataset: "cases.jsonl",
+      run: { repetitions: options.repetitions ?? 1, concurrency: options.concurrency ?? 1, timeoutMs: 120_000 },
+    };
+    await writeFile(join(directory, "suite.yaml"), dump(suite));
+    return {
+      root, directory, output: join(root, "runs"),
+      loaded: await loadBenchmarkSuite(directory),
+    };
+  }
+
+  it("runs the interleaved matrix plan with per-candidate roles, plan/record identity and privacy", async () => {
+    const { loaded, output, directory } = await matrixFixture({ repetitions: 2 });
+    const requests: Array<{ roleId: string; provider: string; model: string; roles: string[] }> = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        requests.push({
+          roleId: request.roleId, provider: request.provider, model: request.model,
+          roles: (await readdir(request.rolesDirectory)).sort(),
+        });
+        return completed(request);
+      },
+    });
+    // Loaded candidates are sorted by id even though the suite authored beta first.
+    expect(loaded.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    // Interleaved job order: every slot covers both candidates with rotating first position.
+    expect(requests.map((request) => request.roleId)).toEqual([
+      "alpha-role", "beta-role", "beta-role", "alpha-role",
+      "alpha-role", "beta-role", "beta-role", "alpha-role",
+    ]);
+    for (const request of requests) {
+      expect(request.provider).toBe("example-provider");
+      expect(request.model).toBe("model-name");
+      // Each trial materializes only its candidate's own role snapshot.
+      expect(request.roles).toEqual(request.roleId === "alpha-role" ? ["alpha-role", "reviewer"] : ["beta-role"]);
+    }
+    const { record } = result;
+    expect(record.status).toBe("completed");
+    expect(record.plannedTrials).toBe(8);
+    expect(record.caseIds).toEqual(["one", "two"]);
+    expect(record.repetitions).toBe(2);
+    expect(record).not.toHaveProperty("primaryRoleId");
+    expect(record).not.toHaveProperty("targetPreset");
+    expect(record).not.toHaveProperty("caseJudgeAssertions");
+    expect(record.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    const alpha = record.candidates![0]!;
+    const beta = record.candidates![1]!;
+    expect(alpha).toMatchObject({
+      id: "alpha", primaryRoleId: "alpha-role", provider: "example-provider", model: "model-name",
+      roles: [
+        { id: "alpha-role", digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        { id: "reviewer", digest: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      ],
+    });
+    expect(alpha.roleDigest).toBe(compositeRoleDigest(alpha.roles));
+    expect(beta).toMatchObject({
+      id: "beta", primaryRoleId: "beta-role",
+      roles: [{ id: "beta-role", digest: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+    });
+    expect(beta.roleDigest).toBe(compositeRoleDigest(beta.roles));
+    expect(record.roles.map((entry) => entry.id)).toEqual(["alpha-role", "beta-role", "reviewer"]);
+    expect(record.roleDigest).toBe(compositeRoleDigest(record.roles));
+    expect(record.schedule).toEqual({ mode: "interleaved", trialCount: 8 });
+    expect(record.trials.map((item) => item.id)).toEqual(Array.from({ length: 8 }, (_, index) => String(index).padStart(6, "0")));
+    expect(record.trials.map((item) => [item.candidateId, item.caseId, item.repetition])).toEqual([
+      ["alpha", "one", 0], ["beta", "one", 0], ["beta", "one", 1], ["alpha", "one", 1],
+      ["alpha", "two", 0], ["beta", "two", 0], ["beta", "two", 1], ["alpha", "two", 1],
+    ]);
+    const plan = JSON.parse(await readFile(join(result.directory, "plan.json"), "utf8")) as Record<string, any>;
+    expect(plan.schemaVersion).toBe(2);
+    expect(plan.semanticsVersion).toBe(2);
+    expect(plan).not.toHaveProperty("primaryRoleId");
+    expect(plan).not.toHaveProperty("target");
+    expect(plan.candidates.map((entry: any) => [entry.id, entry.primaryRoleId, entry.target.provider, entry.target.model])).toEqual([
+      ["alpha", "alpha-role", "example-provider", "model-name"],
+      ["beta", "beta-role", "example-provider", "model-name"],
+    ]);
+    expect(plan.candidates[0].roles).toEqual(alpha.roles);
+    expect(plan.candidates[0].roleDigest).toBe(alpha.roleDigest);
+    expect(plan.roles).toEqual(record.roles);
+    expect(plan.schedule.mode).toBe("interleaved");
+    expect(plan.schedule.trialCount).toBe(8);
+    expect(plan.schedule.order).toEqual(record.trials.map((item) => ({
+      trialId: item.id, candidateId: item.candidateId, caseId: item.caseId, repetition: item.repetition,
+    })));
+    expect(readBenchmarkRun(result.directory)).toEqual(record);
+    const summary = summarizeBenchmarkRun(record);
+    expect(summary).toMatchObject({ plannedTrials: 8, recordedTrials: 8, passedTrials: 8, successRate: 1 });
+    expect(summary.cases.map((item) => [item.caseId, item.plannedTrials, item.trials])).toEqual([
+      ["one", 4, 4], ["two", 4, 4],
+    ]);
+    expect(summary.candidates?.map((item) => item.candidateId)).toEqual(["alpha", "beta"]);
+    for (const candidate of summary.candidates!) {
+      expect(candidate).toMatchObject({
+        plannedTrials: 4, recordedTrials: 4, passedTrials: 4, successRate: 1, complete: true,
+      });
+      expect(candidate.cases.map((item) => [item.caseId, item.plannedTrials, item.trials])).toEqual([
+        ["one", 2, 2], ["two", 2, 2],
+      ]);
+    }
+    // Plan and record carry only ids/digests/routes; never suite paths, role references or prompts.
+    for (const value of [JSON.stringify(plan), JSON.stringify(record)]) {
+      expect(value).not.toContain(directory);
+      expect(value).not.toContain("You are the Alpha Role role.");
+      expect(value).not.toContain("You are the Beta Role role.");
+      expect(value).not.toContain("./roles/alpha-role");
+      expect(value).not.toContain("roleDirectory");
+    }
+  });
+
+  it("keeps the single-target plan and record shape without candidate fields", async () => {
+    const { loaded, output } = await fixture();
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => completed(request),
+    });
+    const { record } = result;
+    expect(record.primaryRoleId).toBe(loaded.primaryRoleId);
+    expect(record).not.toHaveProperty("candidates");
+    expect(record).not.toHaveProperty("schedule");
+    expect(record).not.toHaveProperty("caseJudgeAssertions");
+    expect(record.trials.map((item) => [item.id, item.caseId, item.repetition])).toEqual([
+      ["000000", "one", 0], ["000001", "two", 0],
+    ]);
+    expect(record.trials.every((item) => !Object.hasOwn(item, "candidateId"))).toBe(true);
+    const plan = JSON.parse(await readFile(join(result.directory, "plan.json"), "utf8")) as Record<string, any>;
+    expect(plan).not.toHaveProperty("candidates");
+    expect(plan).not.toHaveProperty("schedule");
+    expect(plan.primaryRoleId).toBe(loaded.primaryRoleId);
+    expect(plan.target).toMatchObject({
+      provider: loaded.suite.target!.provider, model: loaded.suite.target!.model,
+    });
+  });
+
+  it("grades matrix judge assertions against each candidate's target identity and stores complete scores", async () => {
+    const { loaded, output, directory } = await matrixFixture({
+      judge: true,
+      cases: [{
+        id: "judge-case",
+        prompt: "Explain the change.",
+        assertions: [{ kind: "llm_judge", rubric: "A clear explanation.", minScore: 0.5, includeWorkspace: false }],
+      }],
+    });
+    const seen: Array<{ roleId?: string; provider: string; model: string; target: unknown }> = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        const response: BenchmarkWorkerResult = {
+          ...completed(request),
+          output: "The answer is clear.",
+          turns: [{ index: 0, output: "The answer is clear.", chars: "The answer is clear.".length, truncated: false }],
+        };
+        return response;
+      },
+      judgeTransport: async (request) => {
+        seen.push({ roleId: request.roleId, provider: request.provider, model: request.model, target: request.target });
+        const alpha = request.target?.roleId === "alpha-role";
+        return {
+          protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+          verdict: {
+            verdict: alpha ? "pass" : "fail",
+            score: alpha ? 0.9 : 0.4,
+            reason: "Fixture judge.",
+            evidence: ["The answer is clear."],
+          },
+          usage: { inputTokens: 5, outputTokens: 2, costUsd: null, source: "host" },
+          outputDigest: "f".repeat(64),
+        } satisfies BenchmarkJudgeResponse;
+      },
+    });
+    expect(seen).toHaveLength(2);
+    // The judge request target identity follows the trial's candidate and never carries prompts or paths.
+    expect(seen.map((item) => (item.target as { roleId?: string }).roleId)).toEqual(["alpha-role", "beta-role"]);
+    expect(seen.map((item) => (item.target as { displayName?: string }).displayName)).toEqual(["Alpha Role", "Beta Role"]);
+    for (const request of seen) {
+      const candidate = result.record.candidates!.find((entry) => entry.primaryRoleId === (request.target as { roleId: string }).roleId)!;
+      expect(request.target).toMatchObject({
+        roleId: candidate.primaryRoleId,
+        roleDigest: candidate.roles.find((entry) => entry.id === candidate.primaryRoleId)!.digest,
+      });
+      expect(JSON.stringify(request.target)).not.toContain(directory);
+      expect(JSON.stringify(request.target)).not.toContain("You are the");
+      expect(request.target).not.toHaveProperty("preset");
+      expect(request.roleId).toBeUndefined();
+    }
+    const { record } = result;
+    expect(record.status).toBe("completed");
+    expect(record.caseJudgeAssertions).toEqual({ "judge-case": 1 });
+    expect(record.judge).toEqual({ provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 });
+    expect(record.trials.map((item) => [item.candidateId, item.grade.verdict])).toEqual([
+      ["alpha", "pass"], ["beta", "fail"],
+    ]);
+    for (const trial of record.trials) {
+      const candidate = record.candidates!.find((entry) => entry.id === trial.candidateId)!;
+      const assertion = trial.grade.assertions[0]!;
+      expect(assertion.judge?.score).toBe(trial.candidateId === "alpha" ? 0.9 : 0.4);
+      expect(assertion.judge?.target).toMatchObject({
+        roleId: candidate.primaryRoleId,
+        roleDigest: candidate.roles.find((entry) => entry.id === candidate.primaryRoleId)!.digest,
+      });
+    }
+    expect(readBenchmarkRun(result.directory)).toEqual(record);
+    const summary = summarizeBenchmarkRun(record);
+    expect(summary.successRate).toBe(0.5);
+    expect(summary.judgeScore).toMatchObject({
+      eligible: true, trials: 2, recordedTrials: 2, scoredTrials: 2, completeTrials: 2,
+      declaredAssertions: 2, scoredAssertions: 2, assertionCoverage: 1,
+      observedScore: expect.closeTo(0.65, 10), score: expect.closeTo(0.65, 10), complete: true,
+    });
+    const alpha = summary.candidates!.find((item) => item.candidateId === "alpha")!;
+    const beta = summary.candidates!.find((item) => item.candidateId === "beta")!;
+    expect(alpha).toMatchObject({ successRate: 1, complete: true });
+    expect(alpha.judgeScore).toMatchObject({
+      eligible: true, declaredAssertions: 1, scoredAssertions: 1, assertionCoverage: 1,
+      observedScore: 0.9, score: 0.9, complete: true,
+    });
+    expect(beta).toMatchObject({ successRate: 0, complete: true });
+    expect(beta.judgeScore).toMatchObject({
+      eligible: true, declaredAssertions: 1, scoredAssertions: 1, assertionCoverage: 1,
+      observedScore: 0.4, score: 0.4, complete: true,
+    });
+  });
+
+  it("isolates matrix task failures and keeps candidate identity on abort and cancellation", async () => {
+    const { loaded, output } = await matrixFixture({ repetitions: 1 });
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => request.roleId === "beta-role"
+        ? { ...completed(request), status: "task_failure", output: "", turns: [] }
+        : completed(request),
+    });
+    expect(result.record.status).toBe("completed");
+    expect(result.record.trials.map((item) => [item.candidateId, item.result.status, item.grade.verdict])).toEqual([
+      ["alpha", "completed", "pass"], ["beta", "task_failure", "fail"],
+      ["beta", "task_failure", "fail"], ["alpha", "completed", "pass"],
+    ]);
+    const summary = summarizeBenchmarkRun(result.record);
+    expect(summary.successRate).toBe(0.5);
+    expect(summary.candidates!.find((item) => item.candidateId === "alpha")).toMatchObject({
+      successRate: 1, failedTrials: 0, complete: true,
+    });
+    expect(summary.candidates!.find((item) => item.candidateId === "beta")).toMatchObject({
+      successRate: 0, failedTrials: 2, complete: true,
+      statuses: expect.objectContaining({ task_failure: 2 }),
+    });
+
+    // Unconfirmed termination aborts the whole matrix, cancels unstarted jobs and keeps each candidate id.
+    const abortFixture = await matrixFixture({
+      repetitions: 1,
+      schedule: { mode: "sequential" },
+      cases: [{ id: "one", prompt: "Answer yes", assertions: [{ kind: "equals", value: "yes" }] }],
+    });
+    let calls = 0;
+    const aborted = await runBenchmark(abortFixture.loaded, {
+      outputDirectory: abortFixture.output,
+      execute: async (request) => {
+        calls++;
+        return { ...completed(request), terminationConfirmed: false };
+      },
+    });
+    expect(calls).toBe(1);
+    expect(aborted.record.status).toBe("incomplete");
+    expect(aborted.record.trials.map((item) => [item.id, item.candidateId, item.result.status])).toEqual([
+      ["000000", "alpha", "infra_error"], ["000001", "beta", "cancelled"],
+    ]);
+    expect(aborted.record.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    expect(aborted.record.schedule).toEqual({ mode: "sequential", trialCount: 2 });
+
+    // Pre-cancelled matrix runs persist every planned candidate job as cancelled.
+    const cancelledFixture = await matrixFixture({
+      cases: [{ id: "one", prompt: "Answer yes", assertions: [{ kind: "equals", value: "yes" }] }],
+    });
+    const controller = new AbortController();
+    controller.abort();
+    let invoked = false;
+    const cancelled = await runBenchmark(cancelledFixture.loaded, {
+      outputDirectory: cancelledFixture.output,
+      signal: controller.signal,
+      execute: async (request) => { invoked = true; return completed(request); },
+    });
+    expect(invoked).toBe(false);
+    expect(cancelled.record.status).toBe("incomplete");
+    expect(cancelled.record.trials.map((item) => [item.id, item.candidateId, item.result.status])).toEqual([
+      ["000000", "alpha", "cancelled"], ["000001", "beta", "cancelled"],
+    ]);
+  });
+
+  it("keeps run.concurrency as the single trial scheduler across candidates", async () => {
+    const { loaded, output } = await matrixFixture({
+      schedule: { mode: "sequential" },
+      concurrency: 2,
+    });
+    // Candidate-major sequential jobs put both of alpha's trials first; a
+    // per-candidate serialization would deadlock this two-way barrier.
+    let active = 0;
+    let maximum = 0;
+    let arrived = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      const timer = setTimeout(() => reject(new Error("matrix trials did not run concurrently")), 2_000);
+      timer.unref?.();
+    });
+    const requests: string[] = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        requests.push(`${request.roleId}`);
+        active++;
+        maximum = Math.max(maximum, active);
+        arrived++;
+        if (arrived >= 2) release();
+        await gate;
+        active--;
+        return completed(request);
+      },
+    });
+    expect(maximum).toBe(2);
+    expect(requests).toHaveLength(4);
+    expect(result.record.status).toBe("completed");
+    expect(result.record.trials).toHaveLength(4);
+  });
+
+  it("shares fixtures across candidates, uses global trial artifact paths and rejects candidate output directories", async () => {
+    const { loaded, output, directory } = await matrixFixture({
+      schedule: { mode: "sequential" },
+      workspace: true,
+      cases: [{
+        id: "ws-case",
+        prompt: "Fix the file.",
+        workspace: { fixture: "./fixtures/sample" },
+        assertions: [{ kind: "file_contains", path: "src/answer.txt", value: "changed" }],
+      }],
+    });
+    const initialContents: string[] = [];
+    const result = await runBenchmark(loaded, {
+      outputDirectory: output,
+      execute: async (request) => {
+        initialContents.push(await readFile(join(request.workspace, "src", "answer.txt"), "utf8"));
+        await writeFile(join(request.workspace, "src", "answer.txt"), "changed\n");
+        return completed(request);
+      },
+    });
+    expect(initialContents).toEqual(["initial\n", "initial\n"]);
+    expect(result.record.status).toBe("completed");
+    expect(result.record.trials.every((trial) => trial.grade.verdict === "pass")).toBe(true);
+    // The shared fixture is materialized once per case, not once per candidate.
+    expect(await readdir(join(result.directory, "fixtures"))).toEqual(["000000"]);
+    expect(await readdir(join(result.directory, "artifacts"))).toEqual(["000000", "000001"]);
+    expect(result.record.trials.map((trial) => trial.workspace?.artifactDirectory)).toEqual([
+      "artifacts/000000/workspace", "artifacts/000001/workspace",
+    ]);
+    expect(await readFile(join(result.directory, "artifacts", "000001", "workspace", "src", "answer.txt"), "utf8"))
+      .toBe("changed\n");
+    // Output containment covers every candidate role directory, not only the first.
+    await expect(runBenchmark(loaded, {
+      outputDirectory: join(loaded.candidates![1]!.roleDirectory, "results"),
+      execute: async (request) => completed(request),
+    })).rejects.toThrow("outside role directories");
+    expect(directory).toContain("suite");
   });
 });

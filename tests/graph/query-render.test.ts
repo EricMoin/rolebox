@@ -137,6 +137,7 @@ function graphView(spec: {
   };
   return {
     graphId: GRAPH_ID, planRevision: PLAN_REVISION, declaration, recordedAt: run.startedAt,
+    topology: { edges: [], loopGroups: [], terminalOutcomes: [] },
     phase: run.phase, updatedAt: run.updatedAt, nodes: spec.nodes, current: run, runs: [run],
   };
 }

@@ -886,3 +886,80 @@ whenDialect("simulator preset selection", () => {
     expect((await stat(join(root, "snapshot", "focused.json"))).mode & 0o777).toBe(0o400);
   });
 });
+
+
+whenDialect("candidate preset selection", () => {
+  async function loadedPresets(): Promise<BenchmarkPreset[]> {
+    const root = await suiteRoot();
+    await declarationFile(root, "focused.patch.yml", presetDeclaration({ id: "focused" }));
+    await declarationFile(root, "strict.patch.yml", presetDeclaration({ id: "strict", rowId: "preset-strict" }));
+    await declarationFile(root, "reviewer.patch.yml", presetDeclaration({ id: "reviewer", rowId: "preset-reviewer" }));
+    return loadBenchmarkPresets({ local: [
+      { file: "./presets/focused.patch.yml" },
+      { file: "./presets/strict.patch.yml" },
+      { file: "./presets/reviewer.patch.yml" },
+    ] }, { suiteDirectory: root, dialect: dialect! });
+  }
+
+  it("selects candidate presets in sorted candidate order and unions the shared set", async () => {
+    const presets = await loadedPresets();
+    const selection = resolveBenchmarkPresetSelection(presets, {
+      candidates: [
+        { id: "two", preset: "strict" },
+        { id: "one", preset: "focused" },
+        { id: "three" },
+        { id: "four", preset: "focused" },
+      ],
+      assertionPresets: [],
+      configured: true,
+    });
+    expect(selection).toEqual({
+      candidates: { four: "focused", one: "focused", two: "strict" },
+      judge: { selected: [] },
+    });
+    expect(selection.target).toBeUndefined();
+    expect(selectedBenchmarkPresets({ presets, presetSelection: selection }).map((preset) => preset.id))
+      .toEqual(["focused", "strict"]);
+    const described = describeBenchmarkPresetSelection({
+      presets, presetSelection: selection, candidates: [],
+    });
+    expect(described).toMatchObject({
+      target: null,
+      candidates: { four: "focused", one: "focused", two: "strict" },
+      judgeDefault: null,
+      judgeSelected: [],
+    });
+    expect(described.selected.map((preset) => preset.id)).toEqual(["focused", "strict"]);
+    expect(Object.keys(described)).toContain("candidates");
+    // The mapping key is present only for matrix-aware callers.
+    expect(describeBenchmarkPresetSelection({ presets, presetSelection: selection })).not.toHaveProperty("candidates");
+  });
+
+  it("rejects unknown, unconfigured and undeclared candidate presets", async () => {
+    const presets = await loadedPresets();
+    expect(() => resolveBenchmarkPresetSelection(presets, {
+      candidates: [{ id: "concise", preset: "ghost" }], assertionPresets: [], configured: true,
+    })).toThrow('candidate "concise" preset references unknown agent preset "ghost"');
+    expect(() => resolveBenchmarkPresetSelection(presets, {
+      candidates: [{ id: "concise", preset: "focused" }], assertionPresets: [], configured: false,
+    })).toThrow("selects an agent preset but declares no presets block");
+    expect(() => selectedBenchmarkPresets({
+      presets,
+      presetSelection: { candidates: { concise: "ghost" }, judge: { selected: [] } },
+    })).toThrow("selects undeclared agent preset(s): ghost");
+    // Candidate presets share the 16-preset selected-set cap with every other dimension.
+    const fake = Array.from({ length: 17 }, (_, index) => ({ id: `id-${index}` })) as unknown as BenchmarkPreset[];
+    expect(() => resolveBenchmarkPresetSelection(fake, {
+      target: "id-0",
+      candidates: fake.slice(1).map((preset, index) => ({ id: `c-${index}`, preset: preset.id })),
+      assertionPresets: [],
+      configured: true,
+    })).toThrow("more than 16 agent presets");
+    expect(() => resolveBenchmarkPresetSelection(fake, {
+      candidates: fake.slice(1, 16).map((preset, index) => ({ id: `c-${index}`, preset: preset.id })),
+      target: "id-0",
+      assertionPresets: [],
+      configured: true,
+    })).not.toThrow();
+  });
+});

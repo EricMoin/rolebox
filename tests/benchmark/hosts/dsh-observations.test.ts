@@ -84,7 +84,7 @@ describe("benchmark observation mapping", () => {
       workspace: await workspace(),
       accessors,
     }));
-    expect(observed.version).toBe(1);
+    expect(observed.version).toBe(2);
     expect(observed.turns).toEqual({ count: 2, completed: 2 });
     expect(observed.tools).toEqual({ total: 3, errors: 1, byName: { edit: 1, read: 2 } });
     expect(observed.team).toEqual({
@@ -347,4 +347,41 @@ describe("benchmark observation interaction projection", () => {
     expect(scriptDropped.interactions).toMatchObject({ responder: "script", asks: 3 });
     expect(scriptDropped.interactions).not.toHaveProperty("simulator");
   });
+
+  it("never reports partial, unknown or zero-call simulator coverage as a complete total", async () => {
+    const observe = async (usage: Record<string, unknown>) => {
+      const observed = await collectBenchmarkObservations(input({
+        interaction: { request: simulatorRequest, evidence: simulatorEvidence(usage) },
+      }));
+      return observed.interactions?.simulator;
+    };
+    const complete = { inputTokens: 9, outputTokens: 4, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } };
+    expect(await observe(complete)).toMatchObject({ inputTokens: 9, outputTokens: 4 });
+    // Partial lower bounds, unknown coverage and numeric-looking unavailable usage never sum to a total.
+    expect(await observe({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "host", coverage: { started: 2, accounted: 1, status: "partial" } }))
+      .toMatchObject({ inputTokens: null, outputTokens: null });
+    expect(await observe({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 2, accounted: 0, status: "unknown" } }))
+      .toMatchObject({ inputTokens: null, outputTokens: null });
+    expect(await observe({ inputTokens: 9, outputTokens: 4, costUsd: null, source: "unavailable" }))
+      .toMatchObject({ inputTokens: null, outputTokens: null });
+    // Confirmed zero calls is a known zero, and mixes with complete host usage.
+    expect(await observe({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 0, accounted: 0, status: "none" } }))
+      .toMatchObject({ inputTokens: 0, outputTokens: 0 });
+    const mixed = await collectBenchmarkObservations(input({
+      interaction: {
+        request: simulatorRequest,
+        evidence: {
+          responder: "simulator",
+          asks: [
+            simulatorAsk(complete) as never,
+            simulatorAsk({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 0, accounted: 0, status: "none" } }) as never,
+          ],
+          droppedAsks: 0,
+          counts: { ...counts, answered: 2 },
+        },
+      },
+    }));
+    expect(mixed.interactions?.simulator).toMatchObject({ inputTokens: 9, outputTokens: 4 });
+  });
+
 });

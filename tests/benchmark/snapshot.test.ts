@@ -8,6 +8,7 @@ import {
   readBenchmarkRoleConfig,
   snapshotBenchmarkRole,
   snapshotBenchmarkRoles,
+  snapshotBenchmarkTargetRoles,
   snapshotBenchmarkJudgeRoles,
   materializeBenchmarkRoleSnapshots,
 } from "../../src/benchmark/snapshot.ts";
@@ -21,6 +22,33 @@ async function fixture(yaml = "name: Reviewer\nprompt: Review carefully.\n"): Pr
 }
 
 describe("benchmark role snapshot", () => {
+  it("derives a sanitized bounded display name from role.yaml metadata", async () => {
+    const plain = await snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review your prompt text.\n"));
+    expect(plain.displayName).toBe("Reviewer");
+    expect(JSON.stringify(plain.displayName)).not.toContain("Review your prompt text");
+
+    const formatted = await snapshotBenchmarkRole(await fixture("name: \"  Review\u200ber\t Name  \"\nprompt: Review.\n"));
+    expect(formatted.displayName).toBe("Reviewer Name");
+
+    const long = await snapshotBenchmarkRole(await fixture(`name: "${"N".repeat(260)}"\nprompt: Review.\n`));
+    expect(long.displayName).toBe("N".repeat(200));
+
+    // A name that sanitizes to nothing is omitted instead of persisting a
+    // control-only label.
+    const invisible = await snapshotBenchmarkRole(await fixture("name: \"\u200b\"\nprompt: Review.\n"));
+    expect(invisible.displayName).toBeUndefined();
+    expect("displayName" in invisible).toBe(false);
+  });
+
+  it("keeps the display name deterministic and tied to the role.yaml digest", async () => {
+    const first = await snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\n"));
+    const second = await snapshotBenchmarkRole(await fixture("name: Reviewer\nprompt: Review.\n"));
+    expect(second.displayName).toBe(first.displayName);
+    expect(second.digest).toBe(first.digest);
+    const renamed = await snapshotBenchmarkRole(await fixture("name: Senior Reviewer\nprompt: Review.\n"));
+    expect(renamed.displayName).toBe("Senior Reviewer");
+    expect(renamed.digest).not.toBe(first.digest);
+  });
   it("freezes file contents and hashes assets as well as role.yaml", async () => {
     const role = await fixture();
     await writeFile(join(role, "guide.md"), "first");
@@ -234,5 +262,70 @@ describe("benchmark judge role snapshots", () => {
     }
     // `wx` keeps a second materialization from silently replacing evidence.
     await expect(materializeBenchmarkRoleSnapshots(snapshots, destination)).rejects.toThrow();
+  });
+});
+
+
+describe("benchmark matrix role snapshots", () => {
+  async function roleDirectory(name: string, prompt: string): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), `bench-snapshot-${name}-`));
+    roots.push(root);
+    const directory = join(root, name);
+    await mkdir(directory);
+    await writeFile(join(directory, "role.yaml"), `name: ${name}\nprompt: ${prompt}\n`);
+    return directory;
+  }
+
+  it("snapshots a single target identically to snapshotBenchmarkRoles", async () => {
+    const role = await fixture();
+    const direct = await snapshotBenchmarkRoles(role, []);
+    const matrix = await snapshotBenchmarkTargetRoles([{ primaryDirectory: role, teammateDirectories: [] }]);
+    expect(matrix.targets).toEqual([direct]);
+    expect(matrix.union).toEqual(direct);
+    expect(matrix.targets[0]!.digest).toBe(compositeRoleDigest(matrix.targets[0]!.roles.map((entry) => ({ id: entry.roleId, digest: entry.digest }))));
+  });
+
+  it("deduplicates shared roles across candidates and builds a sorted union set", async () => {
+    const alpha = await roleDirectory("alpha", "Alpha prompt.");
+    const beta = await roleDirectory("beta", "Beta prompt.");
+    const reviewer = await roleDirectory("reviewer", "Review prompt.");
+    const result = await snapshotBenchmarkTargetRoles([
+      { primaryDirectory: alpha, teammateDirectories: [reviewer] },
+      { primaryDirectory: beta, teammateDirectories: [reviewer] },
+    ]);
+    expect(result.targets).toHaveLength(2);
+    expect(result.targets[0]!.primary).toBe("alpha");
+    // Temp role directory basenames are the role ids for this fixture.
+    expect(result.targets[0]!.roles.map((entry) => entry.roleId).sort()).toEqual(["alpha", "reviewer"]);
+    expect(result.targets[1]!.roles.map((entry) => entry.roleId).sort()).toEqual(["beta", "reviewer"]);
+    expect(result.targets[0]!.digest).toBe(compositeRoleDigest(result.targets[0]!.roles.map((entry) => ({ id: entry.roleId, digest: entry.digest }))));
+    expect(result.targets[1]!.digest).toBe(compositeRoleDigest(result.targets[1]!.roles.map((entry) => ({ id: entry.roleId, digest: entry.digest }))));
+    // The union contains each distinct role once, sorted by id, with the shared directory snapshotted once.
+    expect(result.union.roles.map((entry) => entry.roleId)).toEqual(["alpha", "beta", "reviewer"]);
+    expect(result.union.primary).toBe("alpha");
+    expect(result.union.digest).toBe(compositeRoleDigest(result.union.roles.map((entry) => ({ id: entry.roleId, digest: entry.digest }))));
+    const reviewerSnapshots = [result.targets[0]!.roles, result.targets[1]!.roles, result.union.roles]
+      .flatMap((roles) => roles.filter((entry) => entry.roleId === "reviewer"));
+    expect(reviewerSnapshots.every((entry) => entry.digest === reviewerSnapshots[0]!.digest)).toBe(true);
+  });
+
+  it("rejects one role id mapped to two different directories and duplicate ids within a target", async () => {
+    const first = await mkdtemp(join(tmpdir(), "bench-snapshot-first-"));
+    const second = await mkdtemp(join(tmpdir(), "bench-snapshot-second-"));
+    roots.push(first, second);
+    // Both directories share the basename "shared" so they claim the same role id.
+    const sharedA = join(first, "shared");
+    const sharedB = join(second, "shared");
+    await mkdir(sharedA);
+    await mkdir(sharedB);
+    await writeFile(join(sharedA, "role.yaml"), "name: A\nprompt: A.\n");
+    await writeFile(join(sharedB, "role.yaml"), "name: B\nprompt: B.\n");
+    await expect(snapshotBenchmarkTargetRoles([
+      { primaryDirectory: sharedA, teammateDirectories: [] },
+      { primaryDirectory: sharedB, teammateDirectories: [] },
+    ])).rejects.toThrow('Benchmark role id "shared" maps to two different directories');
+    await expect(snapshotBenchmarkTargetRoles([
+      { primaryDirectory: sharedA, teammateDirectories: [sharedA] },
+    ])).rejects.toThrow("Benchmark role ids must be unique across the primary and teammates");
   });
 });

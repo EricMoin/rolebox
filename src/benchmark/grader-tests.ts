@@ -56,6 +56,7 @@ function syntheticResult(test: BenchmarkGraderTest): BenchmarkWorkerResult {
   }
   const output = test.input.output ?? turns.at(-1)?.output ?? "";
   const completed = status === "completed";
+  const finalReplyInput = test.input.finalReply;
   return {
     protocolVersion: 2,
     status,
@@ -65,6 +66,17 @@ function syntheticResult(test: BenchmarkGraderTest): BenchmarkWorkerResult {
     usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
     durationMs: 1,
     terminationConfirmed: true,
+    ...(completed && turns.length > 0 && finalReplyInput !== undefined
+      ? {
+        finalReply: {
+          output: finalReplyInput.output,
+          chars: finalReplyInput.output.length,
+          truncated: finalReplyInput.truncated ?? false,
+          source: finalReplyInput.source,
+          turn: finalReplyInput.turn,
+        },
+      }
+      : {}),
     ...(completed ? {
       activation: { roleId: "primary", provider: "grader", model: "self-test", promptDigest: sha256Hex("grader-self-test") },
       runtime: { dshVersion: "offline", roleboxVersion: "offline" },

@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BenchmarkAssertion, BenchmarkFileSnapshot, BenchmarkGrade } from "./types.ts";
 import { materializeBenchmarkFiles } from "./workspace.ts";
+import { removeBenchmarkTree } from "./cleanup.ts";
 import { TERMINATION_CONFIRMATION_MS, createIsolatedEnvironment, processGroupExists, stopProcessGroup } from "./process-control.ts";
 
 type CommandAssertion = Extract<BenchmarkAssertion, { kind: "command" }>;
@@ -150,7 +151,7 @@ async function cleanupCommandDirectory(
 ): Promise<string | undefined> {
   if (!root || !evidence.terminationConfirmed) return undefined;
   try {
-    await rm(root, { recursive: true, force: true });
+    await removeBenchmarkTree(root);
     return undefined;
   } catch {
     return "The benchmark grader directory could not be removed.";

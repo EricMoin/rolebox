@@ -18,6 +18,7 @@ import type {
 import type { BenchmarkJudgeHostActivation, BenchmarkPresetActivation, BenchmarkPresetRef } from "../types.ts";
 import { requiredPresetModuleNames } from "../preset.ts";
 import { buildJudgeInstruction, parseJudgeText } from "../judge.ts";
+import { usageFromCounters } from "../usage.ts";
 import {
   BenchmarkHostError,
   bounded,
@@ -279,9 +280,13 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
       if (!parsed.ok) {
         outcome = requestFailure("invalid", parsed.diagnostic, started);
       } else {
-        const usage = state.calls > 0 && state.calls === state.accounted
-          ? { inputTokens: state.inputTokens, outputTokens: state.outputTokens, costUsd: null, source: "host" as const }
-          : undefined;
+        const usage = usageFromCounters({
+          calls: state.calls,
+          accountedCalls: state.accounted,
+          inputTokens: state.inputTokens,
+          outputTokens: state.outputTokens,
+          costUsd: null,
+        });
         outcome = {
           protocolVersion: 1,
           status: "completed",
@@ -289,7 +294,7 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
           durationMs: Date.now() - started,
           terminationConfirmed: true,
           outputDigest: parsed.outputDigest,
-          ...(usage ? { usage } : {}),
+          usage,
           ...(request.roleId !== undefined && state.activation ? { activation: state.activation } : {}),
           ...(request.preset !== undefined && state.presetActivation ? { presetActivation: state.presetActivation } : {}),
         };

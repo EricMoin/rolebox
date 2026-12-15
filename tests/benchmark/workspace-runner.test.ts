@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { access, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { runBenchmark } from "../../src/benchmark/runner.ts";
 import { readBenchmarkRun } from "../../src/benchmark/store.ts";
-import { summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
+import { parseBenchmarkRunRecord, renderBenchmarkHtml, summarizeBenchmarkRun } from "../../src/benchmark/report.ts";
+import type { BenchmarkJudgeRequest } from "../../src/benchmark/judge.ts";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
 
 const roots: string[] = [];
@@ -85,6 +86,117 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
     }
     for (const workspace of workspaces) await expect(access(workspace)).rejects.toThrow();
     expect(await readFile(source, "utf8")).toBe("edited after load");
+  });
+
+  it("sends selected late workspace evidence to the judge with bounded metadata", async () => {
+    const target = await fixture();
+    const source = join(target.directory, "fixtures", "sum", "src", "sum.mjs");
+    const before = await readFile(source, "utf8");
+    const fixed = before.replace("total + value);", "total + value, 0);");
+    target.loaded.judge = {
+      provider: "judge-provider", model: "judge-model",
+      plugins: [], env: [], timeoutMs: 5_000, roles: [],
+    };
+    const item = target.loaded.cases[0]!;
+    item.judgeEvidence = { includePaths: ["src/sum.mjs"], summaryMaxChars: 2048 };
+    item.assertions = [
+      { kind: "file_contains", path: "src/sum.mjs", value: "function sum" },
+      { kind: "llm_judge", rubric: "Does the summary show the final core implementation?", minScore: 0.5, includeWorkspace: true },
+    ];
+    let captured: BenchmarkJudgeRequest | undefined;
+    const result = await runBenchmark(target.loaded, {
+      outputDirectory: target.outputDirectory,
+      execute: async (request) => {
+        await writeFile(join(request.workspace, "src", "sum.mjs"), fixed);
+        await mkdir(join(request.workspace, "a"), { recursive: true });
+        await writeFile(join(request.workspace, "a", "notes.txt"), "n".repeat(6_000));
+        await writeFile(join(request.workspace, "z.txt"), "zzz");
+        return completed(request);
+      },
+      judgeTransport: async (request) => {
+        captured = request;
+        return {
+          protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+          verdict: { verdict: "pass", score: 0.9, reason: "Selected core file shown.", evidence: ["SUM"] },
+          outputDigest: "e".repeat(64),
+        };
+      },
+    });
+    expect(result.record.status).toBe("completed");
+    expect(captured).toBeDefined();
+    expect(captured!.workspaceSummary!.startsWith("SELECTED src/sum.mjs\n")).toBe(true);
+    expect(captured!.workspaceSummary!).toContain("total + value, 0");
+    expect(captured!.workspaceSummary!.length).toBeLessThanOrEqual(2048);
+    expect(captured!.workspaceSummary!).toContain("\n[truncated]");
+    expect(captured!.inputTruncated).toBe(true);
+    expect(captured!.target).toMatchObject({ roleId: "role", displayName: "Code fix benchmark" });
+    expect(JSON.stringify(captured!.target)).not.toContain("Inspect the task and workspace files");
+    const assertion = result.record.trials[0]!.grade.assertions.find(entry => entry.kind === "llm_judge")!;
+    expect(assertion.judge?.workspace).toMatchObject({
+      budgetChars: 2048,
+      includePaths: ["src/sum.mjs"],
+      includedPaths: ["src/sum.mjs", "a/notes.txt"],
+      missingPaths: [],
+      truncated: true,
+      redacted: false,
+    });
+    expect(assertion.judge?.workspace?.omittedCount).toBeGreaterThanOrEqual(1);
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(result.record)));
+    expect(parsed).toEqual(result.record);
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Judge workspace evidence: budget 2048");
+    expect(html).toContain("src/sum.mjs");
+    expect(html).toContain("truncated");
+  });
+
+  it("rejects workspace evidence with allowed values before any judge with judgeEvidence", async () => {
+    const target = await fixture();
+    const key = "BENCHMARK_TEST_SECRET";
+    const previous = process.env[key];
+    const secret = "fixture-credential-not-a-real-secret";
+    process.env[key] = secret;
+    target.loaded.suite.host.env = [key];
+    target.loaded.judge = {
+      provider: "judge-provider", model: "judge-model",
+      plugins: [], env: [], timeoutMs: 5_000, roles: [],
+    };
+    const item = target.loaded.cases[0]!;
+    item.judgeEvidence = { includePaths: ["credential.txt"], summaryMaxChars: 2048 };
+    item.assertions = [{
+      kind: "llm_judge", rubric: "Does the credential leak?", minScore: 0.5, includeWorkspace: true,
+    }];
+    let judgeCalls = 0;
+    try {
+      const result = await runBenchmark(target.loaded, {
+        outputDirectory: target.outputDirectory,
+        execute: async (request) => {
+          await writeFile(join(request.workspace, "credential.txt"), secret);
+          return completed(request);
+        },
+        judgeTransport: async () => { judgeCalls += 1; throw new Error("must not run"); },
+      });
+      expect(judgeCalls).toBe(0);
+      expect(result.record.status).toBe("incomplete");
+      const trial = result.record.trials[0]!;
+      // P1.6: the secret file is dropped and the rest of the workspace is kept
+      // as visibly partial evidence; the completed trial stays unscored and no
+      // judge ever sees secret material.
+      expect(trial.workspace).toMatchObject({
+        artifactDirectory: `artifacts/${trial.id}/workspace`,
+        capture: { completeness: "partial", trialStatus: "completed", reason: "secret_redacted" },
+      });
+      expect(trial.workspace!.capture!.omittedFiles).toBeGreaterThanOrEqual(1);
+      expect(trial.workspace!.capture!.omittedPaths ?? []).not.toContain("credential.txt");
+      expect(trial.workspace!.changes.map((change) => change.path)).not.toContain("credential.txt");
+      expect(trial.grade.verdict).toBe("unscored");
+      expect(trial.grade.assertions).toEqual([]);
+      expect(trial.grade.error).toContain("explicitly allowed environment value");
+      expect(JSON.stringify(readBenchmarkRun(result.directory))).not.toContain(secret);
+      expect(await readFile(join(result.directory, trial.workspace!.artifactDirectory, "src", "sum.mjs"), "utf8")).toContain("function sum");
+      await expect(access(join(result.directory, trial.workspace!.artifactDirectory, "credential.txt"))).rejects.toThrow();
+    } finally {
+      if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
+    }
   });
 
   it("counts failed checks as a scored failure and a missing grader executable as unscored", async () => {
@@ -296,8 +408,19 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
     } });
     expect(result.record.status).toBe("incomplete");
     expect(result.record.trials[0]!.grade).toMatchObject({ verdict: "unscored", terminationConfirmed: true });
-    expect(result.record.trials[0]!.workspace).toBeUndefined();
+    // P1.6: the unsafe link is never followed, is counted as omitted, and the
+    // rest of the bounded workspace is preserved as partial evidence.
+    const trial = result.record.trials[0]!;
+    expect(trial.workspace).toMatchObject({
+      artifactDirectory: `artifacts/${trial.id}/workspace`,
+      capture: { completeness: "partial", trialStatus: "completed", reason: "symlink" },
+    });
+    expect(trial.workspace!.capture!.omittedFiles).toBeGreaterThanOrEqual(1);
+    expect(trial.workspace!.capture!.omittedPaths).toContain("escape");
+    expect(trial.workspace!.changes.map((change) => change.path)).not.toContain("escape");
+    expect(trial.grade.assertions).toEqual([]);
     await expect(access(workspace)).rejects.toThrow();
+    await expect(access(join(result.directory, trial.workspace!.artifactDirectory, "escape"))).rejects.toThrow();
     expect(readBenchmarkRun(result.directory).trials[0]!.grade.error).toContain("captured");
   });
 
@@ -314,10 +437,17 @@ describe.skipIf(process.platform === "win32")("workspace benchmark lifecycle", (
         return completed(request);
       } });
       expect(result.record.status).toBe("incomplete");
-      expect(result.record.trials[0]!.workspace).toBeUndefined();
-      expect(result.record.trials[0]!.grade.verdict).toBe("unscored");
+      const trial = result.record.trials[0]!;
+      expect(trial.grade.verdict).toBe("unscored");
       expect(JSON.stringify(readBenchmarkRun(result.directory))).not.toContain(secret);
-      await expect(access(join(result.directory, "artifacts"))).rejects.toThrow();
+      // P1.6: sanitized partial evidence exists, but the secret file is absent
+      // from the saved artifacts entirely.
+      expect(trial.workspace).toMatchObject({
+        artifactDirectory: `artifacts/${trial.id}/workspace`,
+        capture: { completeness: "partial", trialStatus: "completed", reason: "secret_redacted" },
+      });
+      await expect(access(join(result.directory, trial.workspace!.artifactDirectory, "credential.txt"))).rejects.toThrow();
+      expect(await readFile(join(result.directory, trial.workspace!.artifactDirectory, "src", "sum.mjs"), "utf8")).toContain("function sum");
     } finally {
       if (previous === undefined) delete process.env[key]; else process.env[key] = previous;
     }

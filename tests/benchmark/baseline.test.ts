@@ -7,7 +7,7 @@ import { benchmarkRecordDigest } from "../../src/benchmark/compare.ts";
 import { BenchmarkStore, readBenchmarkRun } from "../../src/benchmark/store.ts";
 import type { BenchmarkRunRecord } from "../../src/benchmark/types.ts";
 import { createDatabaseSync } from "../../src/memory/db-driver.ts";
-import { completedResult, observations, runRecord, trial } from "./fixtures/records.ts";
+import { completedResult, matrixRunRecord, observations, runRecord, trial } from "./fixtures/records.ts";
 
 const roots: string[] = [];
 const stores: BenchmarkBaselineStore[] = [];
@@ -154,5 +154,63 @@ describe("benchmark baseline snapshots", () => {
       expect(() => store.list()).toThrow("corrupt");
       expect(() => store.history("quality")).toThrow("corrupt");
     } finally { db.close(); }
+  });
+});
+
+
+describe("benchmark matrix baselines", () => {
+  it("stores matrix records with sorted candidateIds and keeps single-target baselines unchanged", async () => {
+    const { store } = await fixture();
+    const matrix = matrixRunRecord({
+      id: "matrix",
+      candidates: [{ id: "beta" }, { id: "alpha" }],
+      caseIds: ["case"], repetitions: 1,
+    });
+    const saved = store.set("matrix", matrix);
+    expect(saved.record).toEqual(matrix);
+    expect(saved.candidateIds).toEqual(["alpha", "beta"]);
+    expect(saved.record.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    expect(store.list()).toContainEqual(expect.objectContaining({
+      name: "matrix", revision: 1, runId: "matrix", candidateIds: ["alpha", "beta"],
+    }));
+    expect(store.history("matrix")[0]!.candidateIds).toEqual(["alpha", "beta"]);
+    const reopened = new BenchmarkBaselineStore((await fixture()).directory);
+    stores.push(reopened);
+    expect(reopened.list()).toEqual([]);
+    // Old single-target baselines keep their exact info shape without candidateIds.
+    const single = store.set("single", run("single"));
+    expect(single).not.toHaveProperty("candidateIds");
+    expect(store.get("single").record.candidates).toBeUndefined();
+    expect(store.get("matrix").record.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+  });
+
+  it("refuses incomplete matrix baselines and keeps old v2 records readable", async () => {
+    const { store } = await fixture();
+    const incomplete = matrixRunRecord({
+      id: "partial", status: "incomplete",
+      caseIds: ["case"], repetitions: 1,
+      trial: (value, context) => {
+        if (context.candidate.id === "beta") {
+          value.result = { ...value.result, status: "infra_error", turns: [], output: "", stopReason: "not_started" };
+          value.grade = { verdict: "unscored", assertions: [] };
+        }
+      },
+    });
+    expect(() => store.set("partial", incomplete)).toThrow("complete scored run");
+    // A matrix with one failed trial and one passed trial is still complete and storable.
+    const failed = matrixRunRecord({
+      id: "failed", caseIds: ["case"], repetitions: 1,
+      trial: (value, context) => {
+        if (context.candidate.id === "beta") {
+          value.grade = { verdict: "fail", assertions: [{ kind: "equals", passed: false }] };
+        }
+      },
+    });
+    expect(store.set("failed", failed).candidateIds).toEqual(["alpha", "beta"]);
+    // Pre-P1 v2 records without matrix or judge declarations stay readable and verifiable.
+    const legacy = run("legacy");
+    delete legacy.caseJudgeAssertions;
+    expect(store.set("legacy", legacy).record).toEqual(legacy);
+    expect(store.history("legacy").map((entry) => entry.runId)).toEqual(["legacy"]);
   });
 });

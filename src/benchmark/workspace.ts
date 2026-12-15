@@ -1,8 +1,14 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, opendir, readdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import type { BenchmarkFileSnapshot, BenchmarkWorkspaceEvidence } from "./types.ts";
+import { environmentValueForms } from "./process-control.ts";
+import { removeBenchmarkTree } from "./cleanup.ts";
+import type {
+  BenchmarkFileSnapshot,
+  BenchmarkWorkspaceCapture,
+  BenchmarkWorkspaceEvidence,
+} from "./types.ts";
 
 const MAX_FILES = 1_000;
 const MAX_FILE_BYTES = 1_048_576;
@@ -150,7 +156,11 @@ export async function materializeBenchmarkFiles(snapshot: BenchmarkFileSnapshot,
   }
 }
 
-export function describeBenchmarkWorkspace(before: BenchmarkFileSnapshot, after: BenchmarkFileSnapshot, artifactDirectory: string): BenchmarkWorkspaceEvidence {
+function describeChanges(
+  before: BenchmarkFileSnapshot,
+  after: BenchmarkFileSnapshot,
+  options: { allowDeleted: boolean },
+): BenchmarkWorkspaceEvidence["changes"] {
   const initial = new Map(validateSnapshot(before).map(file => [file.path, file]));
   const result = new Map(validateSnapshot(after).map(file => [file.path, file]));
   let previewBytes = 0;
@@ -159,6 +169,7 @@ export function describeBenchmarkWorkspace(before: BenchmarkFileSnapshot, after:
     const previous = initial.get(path);
     const current = result.get(path);
     if (previous && current && previous.content === current.content && previous.executable === current.executable) continue;
+    if (!current && previous && !options.allowDeleted) continue;
     let omitted = false;
     function describe(file: typeof previous): { digest: string | null; text: string | null } {
       if (!file) return { digest: null, text: null };
@@ -184,5 +195,295 @@ export function describeBenchmarkWorkspace(before: BenchmarkFileSnapshot, after:
       contentOmitted: omitted,
     });
   }
-  return { fixtureDigest: before.digest, resultDigest: after.digest, artifactDirectory, changes };
+  return changes;
+}
+
+export function describeBenchmarkWorkspace(before: BenchmarkFileSnapshot, after: BenchmarkFileSnapshot, artifactDirectory: string): BenchmarkWorkspaceEvidence {
+  return {
+    fixtureDigest: before.digest,
+    resultDigest: after.digest,
+    artifactDirectory,
+    changes: describeChanges(before, after, { allowDeleted: true }),
+  };
+}
+
+/**
+ * Describe a bounded partial capture. Deletions are only reported when the
+ * scan saw every workspace entry (`completeness === "complete"` or
+ * `omittedFiles === 0`); otherwise absence from the subset is indistinguishable
+ * from an omitted entry and the evidence never claims a deletion it could not
+ * observe.
+ */
+export function describePartialBenchmarkWorkspace(
+  before: BenchmarkFileSnapshot,
+  capturedSubset: BenchmarkFileSnapshot,
+  artifactDirectory: string,
+  capture: BenchmarkWorkspaceCapture,
+): BenchmarkWorkspaceEvidence {
+  const allowDeleted = capture.completeness === "complete" || capture.omittedFiles === 0;
+  return {
+    fixtureDigest: before.digest,
+    resultDigest: capturedSubset.digest,
+    artifactDirectory,
+    changes: describeChanges(before, capturedSubset, { allowDeleted }),
+    capture,
+  };
+}
+
+export type PartialCaptureReason = NonNullable<BenchmarkWorkspaceCapture["reason"]>;
+
+/** Reason precedence: secret_redacted > trial_incomplete > unsafe_entry > symlink > unreadable > bounds. */
+const REASON_PRECEDENCE: readonly PartialCaptureReason[] = [
+  "secret_redacted", "trial_incomplete", "unsafe_entry", "symlink", "unreadable", "bounds",
+];
+
+export function strongerPartialReason(
+  left: PartialCaptureReason | undefined,
+  right: PartialCaptureReason | undefined,
+): PartialCaptureReason | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return REASON_PRECEDENCE.indexOf(left) <= REASON_PRECEDENCE.indexOf(right) ? left : right;
+}
+
+function matchesSecretValue(text: string, secretValues: readonly string[] | undefined): boolean {
+  if (!secretValues?.length) return false;
+  return secretValues.some((value) => environmentValueForms(value).some((form) => text.includes(form)));
+}
+
+function bytesMatchSecretValue(content: Uint8Array, secretValues: readonly string[] | undefined): boolean {
+  if (!secretValues?.length) return false;
+  const buffer = Buffer.from(content);
+  return secretValues.some((value) => environmentValueForms(value)
+    .some((form) => buffer.includes(Buffer.from(form, "utf8"))));
+}
+
+/**
+ * Shared secret check for full snapshots (saved fixture inputs and completed
+ * trial captures): any raw or JSON-escaped allowed environment value form in a
+ * workspace path or file content marks the snapshot as leaking. The partial
+ * scanner below applies the exact same forms.
+ */
+export function snapshotContainsSecretValue(
+  snapshot: BenchmarkFileSnapshot,
+  secretValues: readonly string[],
+): boolean {
+  if (!secretValues.length) return false;
+  return snapshot.files.some((file) =>
+    matchesSecretValue(file.path, secretValues)
+    || bytesMatchSecretValue(Buffer.from(file.content, "base64"), secretValues));
+}
+
+export interface PartialWorkspaceCapture {
+  completeness: "complete" | "partial";
+  files: number;
+  bytes: number;
+  omittedFiles: number | null;
+  omittedBytes: number | null;
+  reason?: PartialCaptureReason;
+  omittedPaths?: string[];
+}
+
+/**
+ * Bounded single-pass partial snapshot.
+ *
+ * Never follows symbolic links, never throws on an unreadable/unsafe/oversized
+ * entry, drops files whose path or content matches an allowed environment
+ * value (before anything is written to staging), and stops enumeration instead
+ * of fabricating counts when a traversal limit is hit.
+ */
+export async function snapshotBenchmarkFilesPartial(
+  directory: string,
+  options: { omitRoleboxState?: boolean; secretValues?: readonly string[] } = {},
+): Promise<{ snapshot: BenchmarkFileSnapshot; capture: PartialWorkspaceCapture }> {
+  const root = resolve(directory);
+  const files: BenchmarkFileSnapshot["files"] = [];
+  let entries = 0;
+  let bytes = 0;
+  let omittedFiles: number | null = 0;
+  let omittedBytes: number | null = 0;
+  let stopped = false;
+  const reasons = new Set<PartialCaptureReason>();
+  const skippedPaths = new Set<string>();
+  const secretValues = options.secretValues;
+
+  const stopEnumeration = (reason: PartialCaptureReason): void => {
+    stopped = true;
+    omittedFiles = null;
+    omittedBytes = null;
+    reasons.add(reason);
+  };
+  const recordSkip = (path: string, reason: PartialCaptureReason, size?: number, includePath = true): void => {
+    reasons.add(reason);
+    if (omittedFiles !== null) omittedFiles += 1;
+    if (omittedBytes !== null && size !== undefined) omittedBytes += size;
+    if (includePath && path && safeBenchmarkRelativePath(path) && !matchesSecretValue(path, secretValues)) {
+      skippedPaths.add(path);
+    }
+  };
+
+  async function collect(path: string, name: string, depth: number): Promise<void> {
+    if (stopped) return;
+    if (depth > MAX_DEPTH) {
+      stopEnumeration("bounds");
+      return;
+    }
+    if (++entries > MAX_ENTRIES) {
+      stopEnumeration("bounds");
+      return;
+    }
+    let info;
+    try {
+      info = await lstat(path);
+    } catch {
+      if (name) recordSkip(name, "unreadable");
+      else stopEnumeration("bounds");
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      if (name) recordSkip(name, "symlink");
+      else stopEnumeration("unsafe_entry");
+      return;
+    }
+    if (info.isDirectory()) {
+      let children: string[];
+      try {
+        children = await readdir(path);
+      } catch {
+        if (name) recordSkip(name, "unreadable");
+        else stopEnumeration("bounds");
+        return;
+      }
+      children.sort();
+      for (const child of children) {
+        if (stopped) return;
+        if (!name && options.omitRoleboxState && child.toLowerCase() === ".rolebox") continue;
+        const childName = name ? `${name}/${child}` : child;
+        if (!safeBenchmarkRelativePath(childName)) {
+          recordSkip(childName, "unsafe_entry", undefined, false);
+          continue;
+        }
+        await collect(join(path, child), childName, depth + 1);
+      }
+      return;
+    }
+    if (!name || !info.isFile()) {
+      if (name) recordSkip(name, "unsafe_entry");
+      else stopEnumeration("unsafe_entry");
+      return;
+    }
+    if (!safeBenchmarkRelativePath(name)) {
+      recordSkip(name, "unsafe_entry", undefined, false);
+      return;
+    }
+    if (matchesSecretValue(name, secretValues)) {
+      recordSkip(name, "secret_redacted", info.size, false);
+      return;
+    }
+    if (info.size > MAX_FILE_BYTES) {
+      recordSkip(name, "bounds", info.size);
+      return;
+    }
+    if (files.length >= MAX_FILES || bytes + info.size > MAX_TOTAL_BYTES) {
+      stopEnumeration("bounds");
+      return;
+    }
+    let handle;
+    try {
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    } catch {
+      recordSkip(name, "unreadable", info.size);
+      return;
+    }
+    try {
+      const current = await handle.stat();
+      if (!current.isFile()) {
+        recordSkip(name, "unsafe_entry");
+        return;
+      }
+      if (current.size > MAX_FILE_BYTES) {
+        recordSkip(name, "bounds", current.size);
+        return;
+      }
+      if (files.length >= MAX_FILES || bytes + current.size > MAX_TOTAL_BYTES) {
+        stopEnumeration("bounds");
+        return;
+      }
+      const content = Buffer.alloc(current.size + 1);
+      let offset = 0;
+      while (offset < content.length) {
+        const read = await handle.read(content, offset, content.length - offset, offset);
+        if (read.bytesRead === 0) break;
+        offset += read.bytesRead;
+      }
+      if (offset !== current.size || (await handle.stat()).size !== current.size) {
+        recordSkip(name, "unreadable", current.size);
+        return;
+      }
+      const payload = content.subarray(0, offset);
+      if (bytesMatchSecretValue(payload, secretValues)) {
+        recordSkip(name, "secret_redacted", offset, false);
+        return;
+      }
+      bytes += offset;
+      files.push({ path: name, content: payload.toString("base64"), executable: Boolean(current.mode & 0o111) });
+    } catch {
+      recordSkip(name, "unreadable", info.size);
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  }
+
+  await collect(root, "", 0);
+  const ordered = sorted(files);
+  const snapshot: BenchmarkFileSnapshot = { digest: snapshotDigest(ordered), files: ordered };
+  let reason: PartialCaptureReason | undefined;
+  for (const candidate of REASON_PRECEDENCE) {
+    if (reasons.has(candidate)) { reason = candidate; break; }
+  }
+  const completeness: "complete" | "partial" = stopped || omittedFiles === null || omittedFiles > 0
+    || omittedBytes === null || omittedBytes > 0 || reason !== undefined
+    ? "partial"
+    : "complete";
+  const boundedPaths = [...skippedPaths].sort().slice(0, 64);
+  return {
+    snapshot,
+    capture: {
+      completeness,
+      files: ordered.length,
+      bytes,
+      omittedFiles: stopped ? null : omittedFiles,
+      omittedBytes: stopped ? null : omittedBytes,
+      ...(completeness === "partial" && reason !== undefined ? { reason } : {}),
+      ...(completeness === "partial" && boundedPaths.length > 0 ? { omittedPaths: boundedPaths } : {}),
+    },
+  };
+}
+
+/**
+ * Write one workspace snapshot atomically under `artifacts/<trialId>/workspace`
+ * through a staging directory in the run directory. Any existing trial
+ * artifact directory is replaced; failed materialization leaves no staging or
+ * old evidence behind.
+ */
+export async function writeBenchmarkWorkspaceArtifacts(
+  runDirectory: string,
+  trialId: string,
+  snapshot: BenchmarkFileSnapshot,
+): Promise<void> {
+  const artifactsRoot = join(runDirectory, "artifacts");
+  await mkdir(artifactsRoot, { recursive: true, mode: 0o700 });
+  const staging = join(artifactsRoot, `.staging-${trialId}-${randomUUID()}`);
+  const finalParent = join(artifactsRoot, trialId);
+  try {
+    await materializeBenchmarkFiles(snapshot, staging);
+    await removeBenchmarkTree(finalParent);
+    await mkdir(finalParent, { recursive: true, mode: 0o700 });
+    await rename(staging, join(finalParent, "workspace"));
+  } catch (error) {
+    try { await removeBenchmarkTree(staging); } catch { /* best effort */ }
+    try { await removeBenchmarkTree(finalParent); } catch { /* best effort */ }
+    if (error instanceof Error && error.message.startsWith("Benchmark workspace")) throw error;
+    throw new Error("Benchmark workspace artifacts could not be saved");
+  }
 }

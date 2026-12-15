@@ -1,8 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describeBenchmarkWorkspace, materializeBenchmarkFiles, safeBenchmarkRelativePath, snapshotBenchmarkFiles } from "../../src/benchmark/workspace.ts";
+import {
+  describeBenchmarkWorkspace,
+  describePartialBenchmarkWorkspace,
+  materializeBenchmarkFiles,
+  safeBenchmarkRelativePath,
+  snapshotBenchmarkFiles,
+  snapshotBenchmarkFilesPartial,
+  snapshotContainsSecretValue,
+  strongerPartialReason,
+  writeBenchmarkWorkspaceArtifacts,
+} from "../../src/benchmark/workspace.ts";
 import type { BenchmarkFileSnapshot } from "../../src/benchmark/types.ts";
 
 let directory: string;
@@ -176,5 +186,208 @@ describe("benchmark workspace evidence", () => {
     const bytes = evidence.changes.reduce((total, change) => total + Buffer.byteLength(change.beforeText ?? "") + Buffer.byteLength(change.afterText ?? ""), 0);
     expect(bytes).toBe(60_000);
     expect(evidence.changes[2]).toMatchObject({ beforeText: null, afterText: null, contentOmitted: true });
+  });
+});
+
+
+describe("benchmark partial workspace snapshots", () => {
+  it("returns a complete capture for a clean workspace and matches the full snapshot digest", async () => {
+    await write("src/main.ts", "export const value = 1;\n");
+    await write("README.md", "example");
+    const full = await snapshotBenchmarkFiles(source);
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot).toEqual(full);
+    expect(partial.capture).toEqual({
+      completeness: "complete", files: 2, bytes: full.files.reduce((total, file) => total + Buffer.from(file.content, "base64").length, 0),
+      omittedFiles: 0, omittedBytes: 0,
+    });
+  });
+
+  it("skips symlinks and unsafe entries with exact omission counts and never follows links", async () => {
+    await write("safe.txt", "kept");
+    const outside = join(directory, "outside.txt");
+    await writeFile(outside, "external secret content");
+    await symlink(outside, join(source, "link.txt"));
+    if (process.platform !== "win32") await writeFile(join(source, "private\u200bname"), "unsafe name");
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(["safe.txt"]);
+    expect(partial.capture).toMatchObject({
+      completeness: "partial",
+      files: 1, bytes: 4,
+      omittedFiles: process.platform === "win32" ? 1 : 2,
+      reason: process.platform === "win32" ? "symlink" : "unsafe_entry",
+    });
+    expect(partial.capture.omittedPaths).toContain("link.txt");
+    expect(partial.capture.omittedPaths?.some((path) => path.includes("private"))).toBe(false);
+    expect(JSON.stringify(partial.snapshot)).not.toContain("external secret content");
+    expect(JSON.stringify(partial)).not.toContain("private");
+  });
+
+  it("skips an oversized file with known omitted bytes and keeps the remaining bounded subset", async () => {
+    await write("small.txt", "ok");
+    await write("large.bin", Buffer.alloc(1_048_577, 1));
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(["small.txt"]);
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", files: 1, bytes: 2, omittedFiles: 1, omittedBytes: 1_048_577, reason: "bounds",
+    });
+    expect(partial.capture.omittedPaths).toEqual(["large.bin"]);
+    await materializeBenchmarkFiles(partial.snapshot, join(directory, "materialized"));
+    expect(await readFile(join(directory, "materialized", "small.txt"), "utf8")).toBe("ok");
+  });
+
+  it("stops enumeration at the file-count limit with null omitted counts instead of fabricating them", async () => {
+    for (let index = 0; index < 1_001; index++) await write(`file-${String(index).padStart(4, "0")}`, "");
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot.files).toHaveLength(1_000);
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(
+      Array.from({ length: 1_000 }, (_, index) => `file-${String(index).padStart(4, "0")}`),
+    );
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", files: 1_000, bytes: 0, omittedFiles: null, omittedBytes: null, reason: "bounds",
+    });
+    expect(partial.capture.omittedPaths).toBeUndefined();
+    // The bounded subset is always materializable.
+    expect(partial.snapshot.digest).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("stops enumeration when the total byte budget would be exceeded", async () => {
+    for (let index = 0; index < 17; index++) await write(`big-${index}`, Buffer.alloc(1_048_576, 2));
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot.files).toHaveLength(16);
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", files: 16, bytes: 16_777_216, omittedFiles: null, omittedBytes: null, reason: "bounds",
+    });
+  });
+
+  it("stops at the traversal depth limit and keeps files captured before it", async () => {
+    await write("a.txt", "early");
+    await mkdir(join(source, ...Array.from({ length: 65 }, () => "nested")), { recursive: true });
+    await writeFile(join(source, ...Array.from({ length: 65 }, () => "nested"), "deep.txt"), "deep");
+    const partial = await snapshotBenchmarkFilesPartial(source);
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(["a.txt"]);
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", files: 1, bytes: 5, omittedFiles: null, omittedBytes: null, reason: "bounds",
+    });
+  });
+
+  it("drops secret-named and secret-content files (including JSON-escaped forms) before saving anything", async () => {
+    const secret = 'fixture-"quoted"\\secret';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    await write("safe.txt", "public");
+    await write("credential.txt", `token=${secret}`);
+    await write("json-escaped.json", `{"token":"${escaped}"}`);
+    await write(`name-${secret}.txt`, "path leak");
+    const partial = await snapshotBenchmarkFilesPartial(source, { secretValues: [secret] });
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(["safe.txt"]);
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", files: 1, bytes: 6, omittedFiles: 3, reason: "secret_redacted",
+    });
+    expect(partial.capture.omittedBytes).toBeGreaterThan(0);
+    expect(partial.capture.omittedPaths ?? []).not.toContain("credential.txt");
+    expect(partial.capture.omittedPaths ?? []).not.toContain("json-escaped.json");
+    expect(JSON.stringify(partial)).not.toContain(secret);
+    expect(JSON.stringify(partial)).not.toContain(escaped);
+    const materialized = join(directory, "clean");
+    await materializeBenchmarkFiles(partial.snapshot, materialized);
+    expect((await snapshotBenchmarkFiles(materialized)).files.map((file) => file.path)).toEqual(["safe.txt"]);
+  });
+
+  it("detects raw and JSON-escaped allowed environment values in full snapshots", () => {
+    const secret = 'fixture-"quoted"\\secret';
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    expect(escaped).not.toBe(secret);
+    const snapshotOf = (path: string, content: string): BenchmarkFileSnapshot => ({
+      digest: "a".repeat(64),
+      files: [{ path, content: Buffer.from(content).toString("base64"), executable: false }],
+    });
+    expect(snapshotContainsSecretValue(snapshotOf("clean.txt", "public"), [secret])).toBe(false);
+    expect(snapshotContainsSecretValue(snapshotOf("clean.txt", "public"), [])).toBe(false);
+    // Content matches raw and JSON-escaped forms identically on completion and partial paths.
+    expect(snapshotContainsSecretValue(snapshotOf("content.txt", `token=${secret}`), [secret])).toBe(true);
+    expect(snapshotContainsSecretValue(snapshotOf("content.json", `{"token":"${escaped}"}`), [secret])).toBe(true);
+    // Path matches the raw form (an escaped form with backslashes is rejected as an unsafe path earlier).
+    expect(snapshotContainsSecretValue(snapshotOf(`name-${secret}.txt`, "clean"), [secret])).toBe(true);
+    // An unrelated allowed value in the same snapshot cannot mask a leaking file.
+    expect(snapshotContainsSecretValue(snapshotOf("content.json", `{"token":"${escaped}"}`), ["unrelated-value", secret])).toBe(true);
+  });
+
+  it("omits the top-level runtime state namespace when asked without touching it", async () => {
+    await write("src/main.ts", "example");
+    await write(".rolebox/state.json", "{}");
+    const partial = await snapshotBenchmarkFilesPartial(source, { omitRoleboxState: true });
+    expect(partial.snapshot.files.map((file) => file.path)).toEqual(["src/main.ts"]);
+    expect(partial.capture.completeness).toBe("complete");
+  });
+
+  it("uses deterministic reason precedence", () => {
+    expect(strongerPartialReason("bounds", "secret_redacted")).toBe("secret_redacted");
+    expect(strongerPartialReason("symlink", "unreadable")).toBe("symlink");
+    expect(strongerPartialReason("trial_incomplete", "bounds")).toBe("trial_incomplete");
+    expect(strongerPartialReason(undefined, "bounds")).toBe("bounds");
+    expect(strongerPartialReason("bounds", undefined)).toBe("bounds");
+    expect(strongerPartialReason(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe("benchmark partial workspace evidence", () => {
+  it("never claims deletions it could not observe when entries were omitted", async () => {
+    await write("kept.txt", "old");
+    await write("modified.txt", "before");
+    await write("deleted.txt", "old");
+    const before = await snapshotBenchmarkFiles(source);
+    const subsetDir = join(directory, "subset");
+    await mkdir(subsetDir);
+    await writeFile(join(subsetDir, "kept.txt"), "old");
+    await writeFile(join(subsetDir, "modified.txt"), "after");
+    const captured = await snapshotBenchmarkFiles(subsetDir);
+    const partial = describePartialBenchmarkWorkspace(before, captured, "artifacts/000000/workspace", {
+      completeness: "partial", trialStatus: "completed", files: 2, bytes: 7,
+      omittedFiles: 1, omittedBytes: 3, reason: "bounds", omittedPaths: ["deleted.txt"],
+    });
+    expect(partial.capture).toMatchObject({
+      completeness: "partial", trialStatus: "completed", files: 2, bytes: 7,
+      omittedFiles: 1, omittedBytes: 3, reason: "bounds", omittedPaths: ["deleted.txt"],
+    });
+    expect(partial.fixtureDigest).toBe(before.digest);
+    expect(partial.resultDigest).toBe(captured.digest);
+    expect(partial.changes.map((change) => [change.path, change.kind])).toEqual([["modified.txt", "modified"]]);
+    // When every entry was scanned (no omissions) deletions remain observable.
+    const scanned = describePartialBenchmarkWorkspace(before, captured, "artifacts/000000/workspace", {
+      completeness: "partial", trialStatus: "task_timeout", files: 2, bytes: 7,
+      omittedFiles: 0, omittedBytes: 0, reason: "trial_incomplete",
+    });
+    expect(scanned.changes.map((change) => [change.path, change.kind])).toEqual([
+      ["deleted.txt", "deleted"], ["modified.txt", "modified"],
+    ]);
+    // A complete capture always observes deletions too.
+    const complete = describePartialBenchmarkWorkspace(before, captured, "artifacts/000000/workspace", {
+      completeness: "complete", trialStatus: "completed", files: 2, bytes: 7, omittedFiles: 0, omittedBytes: 0,
+    });
+    expect(complete.changes.map((change) => change.kind)).toContain("deleted");
+  });
+
+  it("writes artifacts atomically under artifacts/<trialId>/workspace and replaces old evidence without mixing", async () => {
+    await write("src/main.ts", "new content");
+    const snapshot = await snapshotBenchmarkFiles(source);
+    const runDirectory = join(directory, "run");
+    await mkdir(runDirectory);
+    await writeBenchmarkWorkspaceArtifacts(runDirectory, "000001", snapshot);
+    const artifactRoot = join(runDirectory, "artifacts", "000001", "workspace");
+    expect(await readFile(join(artifactRoot, "src", "main.ts"), "utf8")).toBe("new content");
+    expect((await readdir(join(runDirectory, "artifacts"))).filter((name) => name.startsWith(".staging-"))).toEqual([]);
+    // Replace with a snapshot that no longer has the old file.
+    await rm(join(source, "src", "main.ts"));
+    await write("fresh.txt", "fresh");
+    const replacement = await snapshotBenchmarkFiles(source);
+    await writeBenchmarkWorkspaceArtifacts(runDirectory, "000001", replacement);
+    const entries = await readdir(join(runDirectory, "artifacts"));
+    expect(entries).toEqual(["000001"]);
+    expect(await readFile(join(artifactRoot, "fresh.txt"), "utf8")).toBe("fresh");
+    await expect(readFile(join(artifactRoot, "src", "main.ts"))).rejects.toThrow();
+    // Malformed snapshots leave no staging directory and no partial destination.
+    await expect(writeBenchmarkWorkspaceArtifacts(runDirectory, "000002", { digest: "bad", files: [] }))
+      .rejects.toThrow("Benchmark workspace");
+    expect(await readdir(join(runDirectory, "artifacts"))).toEqual(["000001"]);
   });
 });

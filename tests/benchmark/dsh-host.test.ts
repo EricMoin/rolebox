@@ -190,21 +190,23 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.output).toBe("fixture complete");
     expect(result.activation).toMatchObject({ roleId: "fixture", provider: "example-provider", model: "scripted" });
     expect(result.activation?.promptDigest).toMatch(/^[a-f0-9]{64}$/);
-    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host" });
+    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } });
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
   it("keeps absent token accounting unknown", async () => {
     const result = await execute("missing-usage");
     expect(result.status, result.diagnostic).toBe("completed");
-    expect(result.usage).toEqual({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" });
+    expect(result.usage).toEqual({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable", coverage: { started: 1, accounted: 0, status: "unknown" } });
   }, 45_000);
 
   it("includes descendant requests in usage and disposes their handles", async () => {
     const result = await execute("child-success");
     expect(result.status, result.diagnostic).toBe("completed");
-    expect(result.usage).toEqual({ inputTokens: 20, outputTokens: 10, costUsd: null, source: "host" });
+    expect(result.usage).toEqual({ inputTokens: 20, outputTokens: 10, costUsd: null, source: "host", coverage: { started: 2, accounted: 2, status: "complete" } });
     expect(result.terminationConfirmed).toBe(true);
+    // A descendant session's reply is not the primary session's final reply.
+    expect(result.finalReply).toBeUndefined();
   }, 45_000);
 
   it("waits for a real two-node graph and keeps the driven-episode output frozen", async () => {
@@ -219,9 +221,14 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.observations?.graphs).toHaveLength(1);
     expect(result.observations?.graphs[0]).toMatchObject({ phase: "complete", attempts: 2 });
     expect([...result.observations!.graphs[0]!.nodes].sort((left, right) => left.id.localeCompare(right.id))).toEqual([
-      { id: "consume", status: "settled", outcome: "done" },
-      { id: "produce", status: "settled", outcome: "done" },
+      { id: "consume", agent: "fixture--worker", status: "settled", outcome: "done" },
+      { id: "produce", agent: "fixture--worker", status: "settled", outcome: "done" },
     ]);
+    // The post-episode graph-completion wake produced the default final reply
+    // without replacing the driven turn or the last driven output.
+    expect(result.finalReply).toEqual({
+      output: "fixture complete", chars: "fixture complete".length, truncated: false, source: "rolebox", turn: 2,
+    });
   }, 45_000);
 
   it("loads a role's named skill through the real native skill tool", async () => {
@@ -289,11 +296,12 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
   it("records the model's output limit as a task failure without scoring partial text", async () => {
     const result = await execute("max-tokens");
     expect(result.status, result.diagnostic).toBe("task_failure");
-    expect(result.output).toBe("");
-    expect(result.turns).toEqual([]);
-    // No completed driven turn exists, so the episode is not_started rather
-    // than turn_failed.
-    expect(result.stopReason).toBe("not_started");
+    // The in-progress driven turn is preserved as bounded partial evidence on
+    // a failed episode (P1.6); it is never scored by assertions.
+    expect(result.output).toBe("fixture complete");
+    expect(result.turns).toEqual([{ index: 0, output: "fixture complete", chars: 16, truncated: false }]);
+    expect(result.stopReason).toBe("turn_failed");
+    expect(result.usage.coverage).toEqual({ started: 1, accounted: 1, status: "complete" });
     expect(result.terminationConfirmed).toBe(true);
   }, 45_000);
 
@@ -380,6 +388,8 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     // The final text is only produced when the hook correction reached a later
     // prompt AND the read tool result reached the function kernel.
     expect(result.output).toBe("HOOK_DONE");
+    // A non-waking hook injection is never a final reply.
+    expect(result.finalReply).toBeUndefined();
     expect(result.observations?.hooks["record-tool"]).toMatchObject({ roleId: "fixture", invocations: 1, failures: 0 });
     expect(result.observations?.functions.active).toEqual(["checkpoint", "finish"]);
     expect(result.observations?.functions.states.checkpoint).toMatchObject({

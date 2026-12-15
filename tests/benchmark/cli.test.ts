@@ -11,6 +11,8 @@ import { loadPresetDialect } from "../../src/benchmark/preset.ts";
 import type { BenchmarkComparison } from "../../src/benchmark/compare.ts";
 import type { BenchmarkRunSummary } from "../../src/benchmark/report.ts";
 import type { BenchmarkRunRecord, BenchmarkSuite } from "../../src/benchmark/types.ts";
+import { BenchmarkStore } from "../../src/benchmark/store.ts";
+import { matrixRunRecord, judgeAssertion } from "./fixtures/records.ts";
 import { presetDeclaration } from "./fixtures/presets.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
@@ -76,8 +78,8 @@ async function initialize(): Promise<void> {
 
 async function configure(options: { expected?: string; repetitions?: number; missingPlugin?: boolean } = {}): Promise<void> {
   const suite = load(await readFile(join(suiteDirectory, "suite.yaml"), "utf8")) as BenchmarkSuite;
-  suite.target.provider = "example-provider";
-  suite.target.model = "scripted";
+  suite.target!.provider = "example-provider";
+  suite.target!.model = "scripted";
   suite.host.plugins = options.missingPlugin ? [{ module: "benchmark-fixture-missing-plugin", config: {} }] : [{
     module: provider, config: { runtimeAnchor: resolveDshRuntime().anchor, mode: "success" },
   }];
@@ -127,8 +129,8 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     expect(initialized.code, initialized.stderr).toBe(0);
     const suitePath = join(suiteDirectory, "suite.yaml");
     const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
-    suite.target.provider = "example-provider";
-    suite.target.model = "scripted";
+    suite.target!.provider = "example-provider";
+    suite.target!.model = "scripted";
     suite.host.plugins = [{ module: provider, config: { runtimeAnchor: resolveDshRuntime().anchor, mode: "workspace" } }];
     suite.run.timeoutMs = 5_000;
     await writeFile(suitePath, dump(suite));
@@ -192,7 +194,7 @@ describe.skipIf(!available || process.platform === "win32")("benchmark CLI with 
     for (const trial of run.trials) {
       expect(trial.result.output).toBe("fixture complete");
       expect(trial.result.activation).toMatchObject({ roleId: "role", provider: "example-provider", model: "scripted" });
-      expect(trial.result.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host" });
+      expect(trial.result.usage).toEqual({ inputTokens: 10, outputTokens: 5, costUsd: null, source: "host", coverage: { started: 1, accounted: 1, status: "complete" } });
       expect(trial.result.terminationConfirmed).toBe(true);
     }
     expect(await readFile(join(directory, "snapshot", "roles", "role", "role.yaml"), "utf8"))
@@ -405,7 +407,7 @@ describe.skipIf(!available || !presetCliAvailable)("benchmark CLI preset ask-too
       plugins: [{ name: "@deepseek-ai/dsh-tool-ask-user", config: {} }],
     }));
     suite.presets = { local: [{ file: "./presets/ask.patch.yml" }] };
-    suite.target.preset = "ask-preset";
+    suite.target!.preset = "ask-preset";
     await writeFile(suitePath, dump(suite));
 
     const validation = await cli("validate", suiteDirectory);
@@ -448,4 +450,160 @@ describe.skipIf(!available || !presetCliAvailable)("benchmark CLI preset ask-too
       presets: { target: "ask-preset" },
     });
   }, 60_000);
+});
+
+
+describe("benchmark CLI matrix output (offline)", () => {
+  async function configureMatrixSuite(): Promise<string> {
+    await initialize();
+    const suitePath = join(suiteDirectory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    await mkdir(join(suiteDirectory, "roles", "second"), { recursive: true });
+    await writeFile(join(suiteDirectory, "roles", "second", "role.yaml"),
+      "name: Second\ndescription: Second role.\nprompt: You are the second role.\n");
+    const target = suite.target!;
+    delete suite.target;
+    suite.host.plugins = [{ module: "example-plugin", config: {} }];
+    suite.candidates = [
+      { id: "zulu", role: "./role", teammates: [], provider: target.provider, model: target.model },
+      { id: "alpha", role: "./roles/second", teammates: [], provider: target.provider, model: target.model },
+    ];
+    suite.schedule = { mode: "random", seed: 4242 };
+    await writeFile(suitePath, dump(suite));
+    return suitePath;
+  }
+
+  it("validates a matrix suite, including candidate presets, and keeps single-target keys out", async () => {
+    await configureMatrixSuite();
+    const validation = await cli("validate", suiteDirectory);
+    expect(validation.code, validation.stderr).toBe(0);
+    const output = jsonOutput<{
+      valid: boolean; suite: string; cases: number; trials: number;
+      candidates?: Array<{ id: string; primaryRoleId: string; roles: Array<{ id: string; digest: string }>; roleDigest: string; provider: string; model: string }>;
+      schedule?: { mode: string; seed?: number };
+      primaryRoleId?: string; roles?: unknown; roleDigest?: string;
+      presets?: { target: string | null; candidates?: Record<string, string> };
+    }>(validation.stdout);
+    expect(output).toMatchObject({
+      valid: true, cases: 3, trials: 6,
+      schedule: { mode: "random", seed: 4242 },
+      presets: { target: null, candidates: {} },
+    });
+    expect(output.candidates?.map((entry) => entry.id)).toEqual(["alpha", "zulu"]);
+    expect(output.candidates?.map((entry) => entry.primaryRoleId)).toEqual(["second", "role"]);
+    for (const candidate of output.candidates!) {
+      expect(candidate.roles.map((role) => role.id)).toEqual([candidate.primaryRoleId]);
+      expect(candidate.roleDigest).toMatch(/^[a-f0-9]{64}$/);
+    }
+    expect(output).not.toHaveProperty("primaryRoleId");
+    expect(output).not.toHaveProperty("roles");
+    expect(output).not.toHaveProperty("roleDigest");
+  });
+
+  it("validates candidate preset mapping in validate output", async () => {
+    const suitePath = await configureMatrixSuite();
+    if (!presetCliAvailable) return;
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    await mkdir(join(suiteDirectory, "presets"), { recursive: true });
+    await writeFile(join(suiteDirectory, "presets", "focused.patch.yml"), presetDeclaration());
+    suite.presets = { local: [{ file: "./presets/focused.patch.yml" }] };
+    suite.candidates = suite.candidates!.map((candidate) => candidate.id === "alpha"
+      ? { ...candidate, preset: "focused" }
+      : candidate);
+    await writeFile(suitePath, dump(suite));
+    const validation = await cli("validate", suiteDirectory);
+    expect(validation.code, validation.stderr).toBe(0);
+    const output = jsonOutput<{
+      candidates: Array<{ id: string; targetPreset?: { id: string; source: string; digest: string } }>;
+      presets: { target: string | null; candidates: Record<string, string> };
+    }>(validation.stdout);
+    expect(output.presets.candidates).toEqual({ alpha: "focused" });
+    expect(output.candidates.find((candidate) => candidate.id === "alpha")?.targetPreset)
+      .toMatchObject({ id: "focused", source: "suite" });
+    expect(output.candidates.find((candidate) => candidate.id === "zulu")?.targetPreset).toBeUndefined();
+  });
+
+  it.skipIf(!available)("reports matrix doctor output without a single primary/teammate view", async () => {
+    await configureMatrixSuite();
+    const result = await cli("doctor", suiteDirectory);
+    expect(result.code, result.stderr).toBe(0);
+    const output = jsonOutput<{
+      candidates?: Array<{ id: string; primaryRoleId: string; provider: string; model: string; teammates: Array<{ id: string; model: string | null }> }>;
+      schedule?: { mode: string; seed?: number };
+      primaryRoleId?: string; teammates?: unknown; liveExecutionVerified?: boolean;
+    }>(result.stdout);
+    expect(output.candidates?.map((entry) => entry.id)).toEqual(["alpha", "zulu"]);
+    expect(output.candidates?.map((entry) => entry.primaryRoleId)).toEqual(["second", "role"]);
+    expect(output.candidates?.[0]).toMatchObject({
+      id: "alpha", primaryRoleId: "second", provider: "example-provider", model: "model-name", teammates: [],
+    });
+    expect(output.schedule).toEqual({ mode: "random", seed: 4242 });
+    expect(output).not.toHaveProperty("primaryRoleId");
+    expect(output).not.toHaveProperty("teammates");
+    expect(output.liveExecutionVerified).toBe(false);
+  }, 30_000);
+
+  it("writes matrix report JSON with judge detail and candidate comparisons plus matrix HTML", async () => {
+    const record = matrixRunRecord({
+      id: "saved-matrix", caseIds: ["one"], repetitions: 1,
+      candidates: [{ id: "alpha" }, { id: "beta" }],
+      judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 },
+      caseJudgeAssertions: { one: 1 },
+      trial: (value, context) => {
+        const alpha = context.candidate.id === "alpha";
+        value.grade = {
+          verdict: alpha ? "pass" : "fail",
+          assertions: [judgeAssertion(alpha ? 0.9 : 0.4, alpha
+            ? { verdict: "pass", passed: true }
+            : { verdict: "fail", passed: false })],
+        };
+      },
+    });
+    const directory = join(root, "saved-matrix");
+    const store = new BenchmarkStore(directory);
+    try {
+      store.create({ ...record, status: "running", trials: [] });
+      for (const trial of record.trials) store.recordTrial(record.id, trial);
+      store.finish(record);
+    } finally { store.close(); }
+    const jsonResult = await cli("report", directory, "--format", "json");
+    expect(jsonResult.code, jsonResult.stderr).toBe(0);
+    const report = JSON.parse(await readFile(join(directory, "report.json"), "utf8")) as {
+      run: BenchmarkRunRecord;
+      summary: { candidates?: Array<{ candidateId: string; successRate: number | null; judgeScore: { score: number | null } }>; judgeScore: { score: number | null } };
+      judgeScores: { trials: Array<{ candidateId?: string; caseId: string; score: number | null; assertions: Array<{ status: string; score: number | null }> }> };
+      candidateComparisons?: Array<{
+        baselineCandidateId: string; candidateCandidateId: string; crossRole: boolean;
+        successRateDelta: number | null; judgeScoreDelta: number | null;
+      }>;
+    };
+    expect(report.run.id).toBe("saved-matrix");
+    expect(report.run.candidates?.map((entry) => entry.id)).toEqual(["alpha", "beta"]);
+    expect(report.summary.candidates?.map((entry) => [entry.candidateId, entry.successRate, entry.judgeScore.score])).toEqual([
+      ["alpha", 1, 0.9], ["beta", 0, 0.4],
+    ]);
+    expect(report.summary.judgeScore.score).toBeCloseTo(0.65, 10);
+    expect(report.judgeScores.trials.map((item) => [item.candidateId, item.caseId, item.score, item.assertions[0]!.status])).toEqual([
+      ["alpha", "one", 0.9, "scored"], ["beta", "one", 0.4, "scored"],
+    ]);
+    expect(report.candidateComparisons).toHaveLength(1);
+    expect(report.candidateComparisons![0]).toMatchObject({
+      baselineCandidateId: "alpha", candidateCandidateId: "beta", crossRole: true,
+      successRateDelta: -1, judgeScoreDelta: -0.5,
+    });
+    expect(JSON.stringify(report)).not.toContain(root);
+    expect(JSON.stringify(report)).not.toContain("You are the");
+    const htmlResult = await cli("report", directory, "--format", "html");
+    expect(htmlResult.code, htmlResult.stderr).toBe(0);
+    const html = await readFile(join(directory, "report.html"), "utf8");
+    expect(html).toContain("Candidate conditions");
+    expect(html).toContain("<h2>Candidates</h2>");
+    expect(html).toContain("Candidate summaries");
+    expect(html).toContain("Candidate-to-candidate comparisons");
+    expect(html).toContain("no statistical significance tests or confidence intervals are computed");
+    expect(html).toContain("llm_judge #1: scored; score 0.900; passed: yes; counted: yes");
+    expect(html).toContain("role-alpha");
+    expect(html).toContain("role-beta");
+    expect(html).not.toContain(root);
+  });
 });

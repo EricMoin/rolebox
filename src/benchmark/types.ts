@@ -44,6 +44,42 @@ export interface BenchmarkWorkspaceEvidence {
     afterExecutable: boolean | null;
     contentOmitted: boolean;
   }>;
+  /**
+   * Additive capture metadata; absent in legacy v2 records (treated as the
+   * complete completed-trial contract). New runners emit it on every capture.
+   */
+  capture?: BenchmarkWorkspaceCapture;
+}
+
+/** Additive bounded workspace capture metadata. */
+export interface BenchmarkWorkspaceCapture {
+  /** complete = every workspace entry was read and saved; partial = bounded subset or the trial did not complete. */
+  completeness: "complete" | "partial";
+  /** Result status at capture time. */
+  trialStatus: BenchmarkWorkerResult["status"];
+  /** Captured regular files written under artifactDirectory. */
+  files: number;
+  /** Captured bytes. */
+  bytes: number;
+  /** Skipped entries; null when a traversal limit stopped enumeration before the count was known. */
+  omittedFiles: number | null;
+  /** Known bytes of skipped regular files; null when unknown. */
+  omittedBytes: number | null;
+  /** Present iff completeness === "partial"; primary cause in fixed priority order. */
+  reason?: "bounds" | "unreadable" | "unsafe_entry" | "symlink" | "secret_redacted" | "trial_incomplete";
+  /** Bounded sample (<= 64) of skipped workspace-relative paths. */
+  omittedPaths?: string[];
+}
+
+/**
+ * Case-level judge workspace evidence selection and summary budget. Absent
+ * keeps the legacy path-sorted changed-file summary at 16,384 characters.
+ */
+export interface BenchmarkJudgeEvidenceConfig {
+  /** Workspace-relative files placed first in the judge workspace summary, in declared order. */
+  includePaths?: string[];
+  /** Total character budget for the judge workspace summary (1024..65536; default 16384). */
+  summaryMaxChars?: number;
 }
 
 export interface BenchmarkCase {
@@ -53,6 +89,8 @@ export interface BenchmarkCase {
   turns?: string[];
   stopWhen?: { contains?: string; regex?: string };
   assertions: BenchmarkAssertion[];
+  /** Case-level workspace/judge evidence selection; requires a workspace fixture. */
+  judgeEvidence?: BenchmarkJudgeEvidenceConfig;
   workspace?: { fixture: string; checks?: string };
   /**
    * Case-level interaction script; a full replacement of the suite default,
@@ -105,9 +143,11 @@ export interface BenchmarkPresetRef {
   promptContains?: string;
 }
 
-/** Suite-level preset selection: target preset, judge preset set, simulator. */
+/** Suite-level preset selection: target candidate presets, judge preset set, simulator. */
 export interface BenchmarkPresetSelection {
   target?: string;
+  /** Candidate id -> selected preset id; matrix suites only, sorted keys. */
+  candidates?: Record<string, string>;
   judge: { default?: string; selected: string[] };
   /** Preset the interaction simulator composes; absent when unconfigured. */
   simulator?: string;
@@ -366,18 +406,44 @@ export interface BenchmarkInteractionRecord {
   } | null;
 }
 
+/** Single-target role condition in a suite. */
+export interface BenchmarkSuiteTargetConfig {
+  host: "dsh";
+  role: string;
+  teammates: string[];
+  provider: string;
+  model: string;
+  /** Selected DSH agent preset id. */
+  preset?: string;
+}
+
+/** One candidate in a multi-candidate matrix suite. */
+export interface BenchmarkCandidateConfig {
+  id: string;
+  role: string;
+  teammates: string[];
+  provider: string;
+  model: string;
+  preset?: string;
+}
+
+export type BenchmarkScheduleMode = "interleaved" | "sequential" | "random";
+
+/** Deterministic trial ordering rule for a matrix suite. */
+export interface BenchmarkScheduleConfig {
+  mode: BenchmarkScheduleMode;
+  seed?: number;
+}
+
 export interface BenchmarkSuite {
   schemaVersion: 2;
   id: string;
-  target: {
-    host: "dsh";
-    role: string;
-    teammates: string[];
-    provider: string;
-    model: string;
-    /** Selected DSH agent preset id. */
-    preset?: string;
-  };
+  /** Single-target condition; mutually exclusive with `candidates`. */
+  target?: BenchmarkSuiteTargetConfig;
+  /** Matrix candidates; mutually exclusive with `target`. */
+  candidates?: BenchmarkCandidateConfig[];
+  /** Matrix scheduling rule; only valid with `candidates`. */
+  schedule?: BenchmarkScheduleConfig;
   host: {
     moduleRoot?: string;
     plugins: BenchmarkHostPlugin[];
@@ -425,6 +491,10 @@ export interface BenchmarkSuite {
     repetitions: number;
     concurrency: number;
     timeoutMs: number;
+    /** Optional explicit run-level resource ceiling; absent keeps the suite unchanged. */
+    budget?: BenchmarkBudgetLimits;
+    /** Optional stall observation threshold; absent keeps the suite unchanged. */
+    stallTimeoutMs?: number;
   };
 }
 
@@ -438,6 +508,7 @@ export interface BenchmarkGraderTest {
     stopReason?: BenchmarkWorkerResult["stopReason"];
     workspace?: { fixture: string; checks?: string };
     observations?: BenchmarkObservations;
+    finalReply?: { output: string; source: BenchmarkAsyncWakeSource; turn: number; truncated?: boolean };
   };
   expect: {
     passed: boolean;
@@ -468,12 +539,44 @@ export interface LoadedBenchmarkGraders {
   digest: string;
 }
 
+/** One resolved candidate of a matrix suite. */
+export interface LoadedBenchmarkCandidate {
+  id: string;
+  /** Authored role reference; never serialized. */
+  role: string;
+  /** Primary role directory. Never serialized. */
+  roleDirectory: string;
+  /** Primary first, then teammates. */
+  roleDirectories: string[];
+  primaryRoleId: string;
+  provider: string;
+  model: string;
+  /** Selected candidate preset id, when configured. */
+  preset?: string;
+}
+
+/** Matrix-aware view of the target(s) of a loaded suite. */
+export interface BenchmarkSuiteTarget {
+  /** Undefined for a single-target suite. */
+  candidateId?: string;
+  primaryRoleId: string;
+  roleDirectory: string;
+  roleDirectories: string[];
+  provider: string;
+  model: string;
+  preset?: string;
+}
+
 export interface LoadedBenchmarkSuite {
   suite: BenchmarkSuite;
   directory: string;
-  /** Primary role directory (kept for call sites that only need the primary). */
+  /** Matrix candidates sorted by id; absent for a single-target suite. */
+  candidates?: LoadedBenchmarkCandidate[];
+  /** Effective matrix schedule; only present when `candidates` is present. */
+  schedule?: BenchmarkScheduleConfig;
+  /** Primary role directory (single-target compatibility view for matrix suites). */
   roleDirectory: string;
-  /** Primary first, then teammates. */
+  /** Primary first, then teammates (single-target compatibility view for matrix suites). */
   roleDirectories: string[];
   primaryRoleId: string;
   cases: BenchmarkCase[];
@@ -500,6 +603,79 @@ export interface BenchmarkUsage {
   outputTokens: number | null;
   costUsd: number | null;
   source: "host" | "unavailable";
+  /** Additive call coverage; emitted by new workers/judges/simulators, absent in legacy v2 records. */
+  coverage?: BenchmarkUsageCoverage;
+}
+
+export type BenchmarkUsageCoverageStatus = "complete" | "partial" | "unknown" | "none";
+
+export interface BenchmarkUsageCoverage {
+  /** Model calls started as observed by this source. */
+  started: number;
+  /** Calls whose usage arrived with valid complete counts. */
+  accounted: number;
+  /** Derived status; parser rejects a mismatch with started/accounted. */
+  status: BenchmarkUsageCoverageStatus;
+}
+
+export type BenchmarkInterruptionReason =
+  | "user_cancelled"
+  | "budget_exceeded"
+  | "budget_unknown"
+  | "run_aborted";
+
+export type BenchmarkProgressPhase = "boot" | "activate" | "drive" | "settle" | "teardown";
+
+/** One bounded atomic worker progress snapshot (never includes prompts/tool args/paths). */
+export interface BenchmarkProgressSnapshot {
+  version: 1;
+  sequence: number;
+  phase: BenchmarkProgressPhase;
+  elapsedMs: number;
+  heartbeatAt: number;
+  lastActivityAt: number;
+  turns: {
+    started: number;
+    completed: number;
+    outputs: Array<{ index: number; output: string; truncated: boolean }>;
+    truncated: boolean;
+  };
+  currentTurn?: { index: number; output: string; truncated: boolean };
+  usage: BenchmarkUsage;
+  activity?: {
+    graphs: { total: number; active: number };
+    nodes: { total: number; active: number };
+    loops: { total: number; active: number };
+    teams: { total: number; active: number };
+    agents: { total: number; active: number };
+  };
+}
+
+/** Parent-observed progress summary stored on the trial result; never carries output text. */
+export interface BenchmarkProgressEvidence {
+  snapshots: number;
+  last?: {
+    phase: BenchmarkProgressPhase;
+    elapsedMs: number;
+    heartbeatAt: string;
+    lastActivityAt: string;
+    turns: { started: number; completed: number };
+    activity?: BenchmarkProgressSnapshot["activity"];
+    usage: BenchmarkUsage;
+  };
+  stalled: boolean;
+  stallTimeoutMs: number;
+}
+
+/** Runner-level live progress event (fed to the CLI progress line). */
+export interface BenchmarkProgressEvent {
+  trialId: string;
+  candidateId?: string;
+  caseId: string;
+  repetition: number;
+  elapsedMs: number;
+  stalled: boolean;
+  snapshot?: BenchmarkProgressSnapshot;
 }
 
 /**
@@ -546,14 +722,36 @@ export interface BenchmarkTurnOutput {
 
 export type BenchmarkStopReason = "turns_complete" | "stop_when" | "turn_failed" | "not_started";
 
+/** Host inbox source kinds that denote asynchronous orchestration work waking the primary session. */
+export type BenchmarkAsyncWakeSource = "rolebox" | "subagent-settled" | "agent-message" | "team-message";
+
+export interface BenchmarkFinalReply {
+  /** Final assistant text of the last completed async wake turn after the driven episode. */
+  output: string;
+  chars: number;
+  truncated: boolean;
+  /** Host inbox source kind that started the wake turn (bounded enum; never message text). */
+  source: BenchmarkAsyncWakeSource;
+  /** Host turn number that produced the reply. */
+  turn: number;
+}
+
 export interface BenchmarkWorkerResult {
   protocolVersion: 2;
   status: "completed" | "task_failure" | "task_timeout" | "infra_error" | "invalid" | "cancelled";
+  /** Parent-owned reason a synthetic cancelled result was produced; worker-written values are ignored. */
+  interruptionReason?: BenchmarkInterruptionReason;
   /** Final driven turn output; empty when no turn completed. */
   output: string;
   /** Driven turns that completed, in order. */
   turns: BenchmarkTurnOutput[];
   stopReason: BenchmarkStopReason;
+  /**
+   * Post-episode async wake final assistant reply; present only when a completed
+   * trial with driven turns produced a usable wake reply. Grading selects it by
+   * default when no explicit `turn` is requested.
+   */
+  finalReply?: BenchmarkFinalReply;
   activation?: BenchmarkActivation;
   /** Present only when a target agent preset was requested and composed. */
   presetActivation?: BenchmarkPresetActivation;
@@ -562,9 +760,31 @@ export interface BenchmarkWorkerResult {
   observations?: BenchmarkObservations;
   /** Ask evidence; present only when the trial had an interaction responder. */
   interactions?: BenchmarkInteractionEvidence;
+  /** Parent-observed progress summary; attached after the worker outcome, never by the worker. */
+  progress?: BenchmarkProgressEvidence;
   durationMs: number;
   terminationConfirmed: boolean;
   diagnostic?: string;
+}
+
+/** Target role identity supplied to the LLM judge; no prompt text or paths. */
+export interface BenchmarkTargetIdentity {
+  roleId: string;
+  displayName?: string;
+  roleDigest: string;
+  preset?: { id: string; source: BenchmarkPresetSource; digest: string };
+}
+
+/** Bounded metadata describing the workspace summary sent to the judge. */
+export interface BenchmarkJudgeWorkspaceSummary {
+  budgetChars: number;
+  includePaths: string[];
+  includedPaths: string[];
+  missingPaths: string[];
+  includedCount: number;
+  omittedCount: number;
+  truncated: boolean;
+  redacted: boolean;
 }
 
 export interface BenchmarkCommandEvidence {
@@ -604,6 +824,10 @@ export interface BenchmarkJudgeEvidence {
   activation?: BenchmarkJudgeActivation;
   /** Present only when the judge composed a requested agent preset. */
   preset?: BenchmarkPresetActivation;
+  /** Target role identity the judge graded against; absent for offline callers. */
+  target?: BenchmarkTargetIdentity;
+  /** Metadata for the workspace summary included in the judge request. */
+  workspace?: BenchmarkJudgeWorkspaceSummary;
 }
 
 export interface BenchmarkAssertionEvidence {
@@ -626,6 +850,8 @@ export interface BenchmarkGrade {
 
 export interface BenchmarkTrial {
   id: string;
+  /** Present iff the run record is a matrix record. */
+  candidateId?: string;
   caseId: string;
   repetition: number;
   result: BenchmarkWorkerResult;
@@ -633,12 +859,31 @@ export interface BenchmarkTrial {
   workspace?: BenchmarkWorkspaceEvidence;
 }
 
+/** Frozen candidate condition stored in a matrix run record. */
+export interface BenchmarkCandidateRecord {
+  id: string;
+  primaryRoleId: string;
+  provider: string;
+  model: string;
+  roles: Array<{ id: string; digest: string }>;
+  roleDigest: string;
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
+}
+
+/** Effective matrix schedule stored in a matrix run record. */
+export interface BenchmarkRunScheduleRecord {
+  mode: BenchmarkScheduleMode;
+  seed?: number;
+  trialCount: number;
+}
+
 export interface BenchmarkRunRecord {
   schemaVersion: 2;
   id: string;
   suiteId: string;
   suiteDigest: string;
-  primaryRoleId: string;
+  /** Single-target only; required iff `candidates` is absent. */
+  primaryRoleId?: string;
   roles: Array<{ id: string; digest: string }>;
   roleDigest: string;
   startedAt: string;
@@ -648,8 +893,17 @@ export interface BenchmarkRunRecord {
   plannedTrials: number;
   caseIds: string[];
   repetitions: number;
-  /** Present only when the suite selected a target agent preset. */
+  /** Present only for a single-target suite that selected a target agent preset. */
   targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
+  /** Matrix candidates sorted by id; absent for single-target records. */
+  candidates?: BenchmarkCandidateRecord[];
+  /** Matrix schedule; present iff `candidates` is present. */
+  schedule?: BenchmarkRunScheduleRecord;
+  /**
+   * Declared `llm_judge` assertion count per case (1..4); present iff at least
+   * one case declares judge assertions. Old records omit the field.
+   */
+  caseJudgeAssertions?: Record<string, number>;
   judge?: {
     provider: string;
     model: string;
@@ -666,5 +920,366 @@ export interface BenchmarkRunRecord {
   gradersDigest?: string;
   /** Interaction condition; present only when the suite configures one. */
   interaction?: BenchmarkInteractionRecord;
+  /** Run-level budget state; present only when the suite authors `run.budget`. */
+  budget?: BenchmarkRunBudgetRecord;
   trials: BenchmarkTrial[];
+}
+
+export type BenchmarkBudgetDimension = "wallMs" | "inputTokens" | "outputTokens" | "costUsd";
+export type BenchmarkBudgetStatus = "within" | "exceeded" | "unknown";
+
+export interface BenchmarkBudgetLimits {
+  wallMs?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+}
+
+export interface BenchmarkUsageTotals {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  costUsd: number | null;
+}
+
+export interface BenchmarkBudgetDimensionCoverage {
+  /** complete = every counted entry is complete/known for the dimension; partial = some lower bounds; unknown = at least one entry lacks a usable value/coverage. */
+  status: "complete" | "partial" | "unknown";
+  knownEntries: number;
+  completeEntries: number;
+  partialEntries: number;
+  unknownEntries: number;
+}
+
+export interface BenchmarkRunBudgetRecord {
+  limits: BenchmarkBudgetLimits;
+  status: BenchmarkBudgetStatus;
+  /** Present iff status !== "within"; sticky for the run once triggered. */
+  trigger?: {
+    dimension: BenchmarkBudgetDimension;
+    reason: "limit_reached" | "usage_unknown";
+    trialId?: string;
+  };
+  /** Active run wall time counted across attempts, ms. */
+  elapsedMs: number;
+  /** Known observed totals from recorded trials only (in-flight not included). */
+  observed: {
+    target: BenchmarkUsageTotals;
+    judge: BenchmarkUsageTotals;
+    simulator: BenchmarkUsageTotals;
+    total: BenchmarkUsageTotals;
+  };
+  /** Per usage dimension (wall time is measured directly, no coverage entry). */
+  coverage: {
+    inputTokens: BenchmarkBudgetDimensionCoverage;
+    outputTokens: BenchmarkBudgetDimensionCoverage;
+    costUsd: BenchmarkBudgetDimensionCoverage;
+  };
+  trials: {
+    planned: number;
+    recorded: number;
+    started: number;
+    unstarted: number;
+    cancelled: number;
+    reused?: number;
+  };
+}
+
+/** Fixed reasons a judge-score observation is unknown or incomplete. */
+export type BenchmarkJudgeScoreReason =
+  | "task_failed"
+  | "trial_unscored"
+  | "judge_not_run"
+  | "partial_judge_evidence";
+
+/** Continuous judge-score aggregation for a run, candidate or case scope. */
+export interface BenchmarkJudgeScoreSummary {
+  weighting: "equal-per-case";
+  provenance: "recorded" | "derived";
+  eligible: boolean;
+  /** Planned judge-eligible trials in scope. */
+  trials: number;
+  recordedTrials: number;
+  scoredTrials: number;
+  completeTrials: number;
+  /** Planned trials without a scored judge observation (planned - scored). */
+  unknownTrials: number;
+  /** Planned judge-eligible trials without a record (planned - recorded). */
+  missingTrials: number;
+  /** Scored trials that are not complete (scored - complete). */
+  partialTrials: number;
+  declaredAssertions: number | null;
+  scoredAssertions: number;
+  assertionCoverage: number | null;
+  observedScore: number | null;
+  score: number | null;
+  complete: boolean;
+  unknownReasons: Partial<Record<BenchmarkJudgeScoreReason, number>>;
+}
+
+export interface BenchmarkCaseSummary {
+  caseId: string;
+  plannedTrials: number;
+  trials: number;
+  passed: number;
+  failed: number;
+  unscored: number;
+  successRate: number | null;
+  judgeScore: BenchmarkJudgeScoreSummary;
+}
+
+export interface BenchmarkUsageCoverageSummary {
+  /** Entries whose call coverage is complete or confirmed zero-call. */
+  completeEntries: number;
+  /** Entries whose observed totals are lower bounds (coverage partial). */
+  partialEntries: number;
+  /** Entries started/unavailable with no usable observation (including dropped simulator asks). */
+  unknownEntries: number;
+  /** Expected entries with no usage record at all (planned target trials without a row). */
+  missingEntries: number;
+  /** Sum of started calls across entries that report coverage; null when none report it. */
+  startedCalls: number | null;
+  /** Sum of accounted calls across entries that report coverage; null when none report it. */
+  accountedCalls: number | null;
+}
+
+export interface BenchmarkUsageSummary {
+  observed: number | null;
+  knownTrials: number;
+  unknownTrials: number;
+  complete: boolean;
+  /** Present only when at least one entry in scope carries usage coverage. */
+  coverage?: BenchmarkUsageCoverageSummary;
+}
+
+/** One judge assertion's bounded score detail; never carries prompt/rubric text. */
+export interface BenchmarkJudgeAssertionScore {
+  /** 0-based index among the case's declared llm_judge assertions. */
+  assertionIndex: number;
+  kind: "llm_judge";
+  status: "scored" | "skipped" | "unavailable" | "not_run";
+  score: number | null;
+  passed: boolean;
+  counted: boolean;
+  reason?: BenchmarkJudgeScoreReason | "skipped" | "judge_unavailable" | "not_run" | "trial_unscored";
+}
+
+/** One trial's derived continuous judge-score detail. */
+export interface BenchmarkJudgeTrialScore {
+  trialId: string;
+  candidateId?: string;
+  caseId: string;
+  declaredAssertions: number | null;
+  validAssertions: number;
+  coverage: number | null;
+  score: number | null;
+  complete: boolean;
+  counted: boolean;
+  reason?: BenchmarkJudgeScoreReason;
+  assertions: BenchmarkJudgeAssertionScore[];
+}
+
+/** Per-candidate summary of a matrix run. */
+export interface BenchmarkCandidateSummary {
+  candidateId: string;
+  primaryRoleId: string;
+  provider: string;
+  model: string;
+  roleDigest: string;
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
+  plannedTrials: number;
+  recordedTrials: number;
+  validTrials: number;
+  passedTrials: number;
+  failedTrials: number;
+  unscoredTrials: number;
+  missingTrials: number;
+  coverage: number;
+  successRate: number | null;
+  observedCaseSuccessRate: number | null;
+  complete: boolean;
+  statuses: Record<BenchmarkWorkerResult["status"], number>;
+  cases: BenchmarkCaseSummary[];
+  judgeScore: BenchmarkJudgeScoreSummary;
+  usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  judgeUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  interactionUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+}
+
+export interface BenchmarkRunSummary {
+  plannedTrials: number;
+  recordedTrials: number;
+  validTrials: number;
+  passedTrials: number;
+  failedTrials: number;
+  unscoredTrials: number;
+  missingTrials: number;
+  coverage: number;
+  successRate: number | null;
+  observedCaseSuccessRate: number | null;
+  statuses: Record<BenchmarkWorkerResult["status"], number>;
+  cases: BenchmarkCaseSummary[];
+  judgeScore: BenchmarkJudgeScoreSummary;
+  candidates?: BenchmarkCandidateSummary[];
+  usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  judgeUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  interactionUsage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageSummary>;
+  /** Present iff the run record carries a budget block. */
+  budget?: BenchmarkRunBudgetRecord;
+}
+
+export interface BenchmarkResumeStats {
+  directory: string;
+  reusedTrials: number;
+  rerunTrials: number;
+  unstartedTrials: number;
+  budgetBlocked?: { dimension: BenchmarkBudgetDimension; reason: "limit_reached" | "usage_unknown" };
+}
+
+/** Explicit historical comparison options; every flag defaults off. */
+export interface BenchmarkCompareOptions {
+  allowCrossRole?: boolean;
+  baselineCandidate?: string;
+  candidateCandidate?: string;
+}
+
+/** Condition metadata carried by every historical comparison. */
+export interface BenchmarkConditionMetadata {
+  samePrimaryRole: boolean;
+  crossRole: boolean;
+  allowCrossRole: boolean;
+  baselinePrimaryRoleId: string;
+  candidatePrimaryRoleId: string;
+  baselineCandidateId?: string;
+  candidateCandidateId?: string;
+  candidateAlignment: "single-target" | "same-candidate" | "cross-candidate" | "mixed";
+}
+
+export type BenchmarkComparisonChange = "improved" | "regressed" | "unchanged" | "not_compared";
+
+export interface BenchmarkCaseComparison {
+  caseId: string;
+  baseline: BenchmarkCaseSummary | null;
+  candidate: BenchmarkCaseSummary | null;
+  successRateDelta: number | null;
+  change: BenchmarkComparisonChange;
+  judgeScoreDelta: number | null;
+  judgeScoreChange: BenchmarkComparisonChange;
+  judgeScoreReason?: string;
+}
+
+export interface BenchmarkComparisonSide {
+  runId: string;
+  recordDigest: string;
+  suiteId: string;
+  suiteDigest: string;
+  candidateId?: string;
+  primaryRoleId: string;
+  roles: Array<{ id: string; digest: string }>;
+  roleDigest: string;
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
+  judge?: {
+    provider: string;
+    model: string;
+    timeoutMs: number;
+    role?: string | null;
+    roles?: Array<{ id: string; digest: string }>;
+    preset?: string | null;
+    presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
+  };
+  interaction?: BenchmarkInteractionRecord;
+  startedAt: string;
+  status: BenchmarkRunRecord["status"];
+  summary: BenchmarkRunSummary;
+}
+
+export interface BenchmarkUsageComparison {
+  baseline: BenchmarkUsageSummary;
+  candidate: BenchmarkUsageSummary;
+  delta: number | null;
+}
+
+export interface BenchmarkDurationSummary {
+  observedTrials: number;
+  complete: boolean;
+  meanMs: number | null;
+  medianMs: number | null;
+  minMs: number | null;
+  maxMs: number | null;
+}
+
+export interface BenchmarkComparison {
+  schemaVersion: 2;
+  mode: "historical";
+  comparable: boolean;
+  compatibility: { status: "comparable" | "incompatible" | "unverified"; reasons: string[] };
+  complete: boolean;
+  crossRole: boolean;
+  condition: BenchmarkConditionMetadata;
+  baseline: BenchmarkComparisonSide;
+  candidate: BenchmarkComparisonSide;
+  successRateDelta: number | null;
+  judgeScoreDelta: number | null;
+  judgeScoreReason?: string;
+  cases: BenchmarkCaseComparison[];
+  usage: Record<"inputTokens" | "outputTokens" | "costUsd", BenchmarkUsageComparison>;
+  duration: {
+    baseline: BenchmarkDurationSummary;
+    candidate: BenchmarkDurationSummary;
+    meanMsDelta: number | null;
+    medianMsDelta: number | null;
+  };
+  warnings: string[];
+}
+
+/** Descriptive candidate-to-candidate comparison inside one matrix run. */
+export interface BenchmarkCandidateComparison {
+  schemaVersion: 2;
+  mode: "candidate";
+  runId: string;
+  baselineCandidateId: string;
+  candidateCandidateId: string;
+  crossRole: boolean;
+  baselinePrimaryRoleId: string;
+  candidatePrimaryRoleId: string;
+  baseline: BenchmarkCandidateSummary;
+  candidate: BenchmarkCandidateSummary;
+  successRateDelta: number | null;
+  judgeScoreDelta: number | null;
+  judgeScoreReason?: string;
+  cases: BenchmarkCaseComparison[];
+  warnings: string[];
+}
+
+export interface BenchmarkMatrixComparisonCandidate {
+  candidateId?: string;
+  primaryRoleId: string;
+  roles: Array<{ id: string; digest: string }>;
+  roleDigest: string;
+  provider?: string;
+  model?: string;
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
+  summary: BenchmarkRunSummary;
+}
+
+export interface BenchmarkMatrixComparisonSide {
+  runId: string;
+  recordDigest: string;
+  suiteId: string;
+  suiteDigest: string;
+  singleTarget: boolean;
+  candidates: BenchmarkMatrixComparisonCandidate[];
+}
+
+/** Historical comparison aligned candidate-by-candidate across two matrix runs. */
+export interface BenchmarkMatrixComparison {
+  schemaVersion: 2;
+  mode: "historical-matrix";
+  comparable: boolean;
+  complete: boolean;
+  compatibility: { status: "comparable" | "incompatible" | "unverified"; reasons: string[] };
+  baseline: BenchmarkMatrixComparisonSide;
+  candidate: BenchmarkMatrixComparisonSide;
+  comparisons: BenchmarkComparison[];
+  unaligned: { baselineOnly: string[]; candidateOnly: string[] };
+  warnings: string[];
 }

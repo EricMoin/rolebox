@@ -20,13 +20,14 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, sha256Hex } from "./digest.ts";
 import { extractExclusiveJsonDocument } from "./json-schema.ts";
 import { parseJudgePresetActivation, parseRoleActivation } from "./judge.ts";
+import { removeBenchmarkTree } from "./cleanup.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import {
   TERMINATION_CONFIRMATION_MS,
@@ -37,6 +38,7 @@ import {
   waitForProcessExit,
 } from "./process-control.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
+import { parseBenchmarkUsage } from "./usage.ts";
 import type {
   BenchmarkInteractionAction,
   BenchmarkInteractionAnswer,
@@ -1005,17 +1007,7 @@ export function parseSimulatorAnswers(
 }
 
 function parseUsage(value: unknown): BenchmarkUsage | undefined {
-  if (!isRecord(value)) return undefined;
-  if (value.source !== "host" && value.source !== "unavailable") return undefined;
-  const count = (input: unknown): boolean => input === null || (typeof input === "number" && Number.isSafeInteger(input) && input >= 0);
-  if (!count(value.inputTokens) || !count(value.outputTokens)) return undefined;
-  if (value.costUsd !== null && (!isFiniteNumber(value.costUsd) || value.costUsd < 0)) return undefined;
-  return {
-    inputTokens: value.inputTokens as number | null,
-    outputTokens: value.outputTokens as number | null,
-    costUsd: value.costUsd as number | null,
-    source: value.source,
-  };
+  return parseBenchmarkUsage(value);
 }
 
 /** Re-validate a simulator child envelope; `undefined` means a protocol failure. */
@@ -1256,7 +1248,7 @@ export async function runBenchmarkSimulator(
     clearTimeout(deadline);
     options.signal?.removeEventListener("abort", abort);
     if (root && terminationConfirmed) {
-      try { await rm(root, { recursive: true, force: true }); }
+      try { await removeBenchmarkTree(root); }
       catch { response = simulatorFailure("infra_error", "The simulator control directory could not be removed.", started, terminationConfirmed); }
     }
   }
