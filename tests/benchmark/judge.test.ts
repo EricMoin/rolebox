@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildJudgeInstruction,
   extractJudgeJson,
+  parseJudgePresetActivation,
   parseJudgeResponse,
   parseJudgeText,
   parseJudgeVerdict,
@@ -291,6 +292,81 @@ describe("judge role request validation", () => {
     expect(response.activation).toEqual({
       roleId: "judge", provider: "judge-provider", model: "judge-model", promptDigest: "a".repeat(64),
     });
+    expect(response.terminationConfirmed).toBe(true);
+  }, 20_000);
+});
+
+describe("judge preset request validation", () => {
+  const preset = {
+    id: "focused", source: "suite" as const, digest: "a".repeat(64),
+  };
+  const activation = {
+    id: "focused", source: "suite" as const, digest: "a".repeat(64),
+    modulesDigest: "b".repeat(64), moduleCount: 2, promptVerified: true,
+  };
+
+  it("accepts only the exact six-key preset activation envelope", () => {
+    expect(parseJudgePresetActivation(activation)).toEqual(activation);
+    for (const value of [
+      { ...activation, extra: 1 },
+      { id: activation.id, source: activation.source, digest: activation.digest, modulesDigest: activation.modulesDigest, moduleCount: activation.moduleCount },
+      { ...activation, id: "-bad" },
+      { ...activation, id: "" },
+      { ...activation, source: "profile" },
+      { ...activation, digest: "A".repeat(64) },
+      { ...activation, digest: "a".repeat(63) },
+      { ...activation, modulesDigest: "x".repeat(64) },
+      { ...activation, moduleCount: -1 },
+      { ...activation, moduleCount: 1.5 },
+      { ...activation, promptVerified: "yes" },
+      "activation",
+      null,
+      [activation],
+    ]) {
+      expect(parseJudgePresetActivation(value), JSON.stringify(value)).toBeUndefined();
+    }
+    expect(parseJudgeResponse({
+      protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+      verdict: { verdict: "pass", score: 0.5, reason: "R", evidence: [] }, presetActivation: { ...activation, extra: 1 },
+    })).toBeUndefined();
+  });
+
+  it("keeps role and preset evidence independent in one judge envelope", () => {
+    const roleActivation = { roleId: "judge", provider: "judge-provider", model: "judge-model", promptDigest: "c".repeat(64) };
+    const parsed = parseJudgeResponse({
+      protocolVersion: 1, status: "completed", durationMs: 1, terminationConfirmed: true,
+      verdict: { verdict: "pass", score: 0.5, reason: "R", evidence: [] },
+      activation: roleActivation, presetActivation: activation,
+    });
+    expect(parsed?.activation).toEqual(roleActivation);
+    expect(parsed?.presetActivation).toEqual(activation);
+  });
+
+  it("refuses an incomplete or malformed preset request before spawning a child", async () => {
+    const workerPath = join(tmpdir(), "rolebox-no-such-preset-judge-worker.ts");
+    for (const [overrides, diagnostic] of [
+      [{ preset }, "must pair a preset reference with a presets directory"],
+      [{ presetsDirectory: join(tmpdir(), "judge-presets") }, "must pair a preset reference with a presets directory"],
+      [{ preset: { ...preset, id: "-focused" }, presetsDirectory: join(tmpdir(), "judge-presets") }, "judge preset reference is invalid"],
+      [{ preset: { ...preset, digest: "A".repeat(64) }, presetsDirectory: join(tmpdir(), "judge-presets") }, "judge preset reference is invalid"],
+      [{ preset: { ...preset, source: "profile" as never }, presetsDirectory: join(tmpdir(), "judge-presets") }, "judge preset reference is invalid"],
+      [{ preset, presetsDirectory: "relative/judge-presets" }, "judge presets directory must be an absolute path"],
+    ] as const) {
+      const response = await runBenchmarkJudge(request(overrides), { workerPath });
+      expect(response.status, JSON.stringify(overrides)).toBe("invalid");
+      expect(response.diagnostic, JSON.stringify(overrides)).toContain(diagnostic);
+      expect(response.terminationConfirmed).toBe(true);
+    }
+  });
+
+  it("carries a paired preset request through the child and parses its composition evidence", async () => {
+    const response = await runBenchmarkJudge(request({
+      rubric: "preset-activation",
+      preset: { ...preset, promptContains: "MARK" },
+      presetsDirectory: join(tmpdir(), "judge-presets"),
+    }), { workerPath });
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.presetActivation).toEqual({ ...activation, promptVerified: true });
     expect(response.terminationConfirmed).toBe(true);
   }, 20_000);
 });

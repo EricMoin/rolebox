@@ -11,7 +11,7 @@ export type BenchmarkAssertion =
   | { kind: "regex"; pattern: string; flags?: string; turn?: number }
   | { kind: "json_schema"; schema: JsonSchemaDocument; turn?: number }
   | { kind: "observed"; selector: string; equals?: JsonScalar; gte?: number; lte?: number; contains?: string }
-  | { kind: "llm_judge"; rubric: string; minScore: number; includeWorkspace: boolean; turn?: number; role?: string }
+  | { kind: "llm_judge"; rubric: string; minScore: number; includeWorkspace: boolean; turn?: number; role?: string; preset?: string }
   | { kind: "file_exists"; path: string }
   | { kind: "file_equals"; path: string; value: string }
   | { kind: "file_contains"; path: string; value: string }
@@ -64,6 +64,69 @@ export interface BenchmarkHostPlugin {
 
 export type BenchmarkJudgeRoleSource = "declared" | "directory";
 
+/** Where a frozen agent preset definition came from. */
+export type BenchmarkPresetSource = "suite" | "installed";
+
+/** A self-contained DSH agent preset definition, frozen at suite load. */
+export interface BenchmarkPresetDefinition {
+  id: string;
+  name?: string;
+  description?: string;
+  order?: number;
+  /** Loader entry rows; JSON-compatible, evaluated by the child at mount. */
+  plugins: unknown[];
+}
+
+/** A frozen preset declaration plus its provenance and verification inputs. */
+export interface BenchmarkPreset {
+  id: string;
+  source: BenchmarkPresetSource;
+  definition: BenchmarkPresetDefinition;
+  /** `sha256(canonicalJson(definition))`. */
+  digest: string;
+  /** Sorted unique plugin modules the definition requires to be active. */
+  requiredModules: string[];
+  /** Optional literal the preset must add to the real system prompt. */
+  promptContains?: string;
+  /** Absolute declaration/patch files for run-start re-verification. Never serialized. */
+  files: Array<{ path: string; role: "declaration" | "patch" }>;
+}
+
+/** Serializable preset reference used in requests, plan and records. */
+export interface BenchmarkPresetRef {
+  id: string;
+  source: BenchmarkPresetSource;
+  digest: string;
+  promptContains?: string;
+}
+
+/** Suite-level preset selection: target preset plus the judge preset set. */
+export interface BenchmarkPresetSelection {
+  target?: string;
+  judge: { default?: string; selected: string[] };
+}
+
+/** Child evidence that the selected preset really composed the agent. */
+export interface BenchmarkPresetActivation {
+  id: string;
+  source: BenchmarkPresetSource;
+  digest: string;
+  /** `sha256(canonicalJson(sorted active module names))`. */
+  modulesDigest: string;
+  moduleCount: number;
+  promptVerified: boolean;
+}
+
+/** Suite-level agent preset declaration sources. */
+export interface BenchmarkPresetSuiteConfig {
+  /** Suite-local declaration files, relative to the suite directory. */
+  local?: Array<{ file: string }>;
+  /** Explicit installed declaration files plus optional override patches. */
+  installed?: Array<{ declaration: string; patches?: string[] }>;
+  /** Preset id -> literal that must appear in the real system prompt. */
+  expectPromptContains?: Record<string, string>;
+}
+
 export interface BenchmarkJudgeRole {
   /** Role id (directory basename). */
   id: string;
@@ -90,6 +153,14 @@ export interface BenchmarkJudgeConfig {
    * id; includes the default. The loader always sets it (possibly empty).
    */
   roles: BenchmarkJudgeRole[];
+  /** Default judge agent preset id, when configured. */
+  preset?: string;
+  /**
+   * The judge preset set selected by this suite: the default, every explicit
+   * `judge.presets` entry, and every preset named by a case assertion or
+   * grader sample. Sorted by id. Absent when the suite selects none.
+   */
+  presets?: BenchmarkPresetRef[];
 }
 
 export interface BenchmarkSuite {
@@ -101,12 +172,16 @@ export interface BenchmarkSuite {
     teammates: string[];
     provider: string;
     model: string;
+    /** Selected DSH agent preset id. */
+    preset?: string;
   };
   host: {
     moduleRoot?: string;
     plugins: BenchmarkHostPlugin[];
     env: string[];
   };
+  /** Explicit agent preset declaration sources; absent means none. */
+  presets?: BenchmarkPresetSuiteConfig;
   judge?: {
     provider: string;
     model: string;
@@ -117,6 +192,10 @@ export interface BenchmarkSuite {
     role?: string;
     /** Optional additional selectable judge roles (paths or declared ids). */
     roles?: string[];
+    /** Optional default judge agent preset id. */
+    preset?: string;
+    /** Optional additional selectable judge agent preset ids. */
+    presets?: string[];
   };
   graders?: string;
   dataset: string;
@@ -150,6 +229,10 @@ export interface BenchmarkGraderTest {
         role?: string;
         /** Role id the canned transport claims; defaults to the requested id. */
         activatedRole?: string | null;
+        /** Expected observed activation preset id. */
+        preset?: string;
+        /** Preset id the canned transport claims; defaults to the requested id. */
+        activatedPreset?: string | null;
       }
       | { kind: "infra"; diagnostic?: string }
       | { kind: "timeout" };
@@ -175,6 +258,10 @@ export interface LoadedBenchmarkSuite {
   workspaces?: Record<string, BenchmarkWorkspaceInput>;
   graders?: LoadedBenchmarkGraders;
   judge?: BenchmarkJudgeConfig;
+  /** Every declared preset, frozen and validated, sorted by id. */
+  presets?: BenchmarkPreset[];
+  /** Target/judge preset selection resolved at load time. */
+  presetSelection?: BenchmarkPresetSelection;
   digest: string;
   upgradedFromV1: boolean;
 }
@@ -206,6 +293,10 @@ export interface BenchmarkWorkerRequest {
   stopWhen?: { contains?: string; regex?: string };
   timeoutMs: number;
   workspaceTask?: boolean;
+  /** Selected target preset. Requires `presetsDirectory`. */
+  preset?: BenchmarkPresetRef;
+  /** Absolute directory holding the materialized preset definition. */
+  presetsDirectory?: string;
 }
 
 export interface BenchmarkTurnOutput {
@@ -226,6 +317,8 @@ export interface BenchmarkWorkerResult {
   turns: BenchmarkTurnOutput[];
   stopReason: BenchmarkStopReason;
   activation?: BenchmarkActivation;
+  /** Present only when a target agent preset was requested and composed. */
+  presetActivation?: BenchmarkPresetActivation;
   runtime?: { dshVersion: string; roleboxVersion: string };
   usage: BenchmarkUsage;
   observations?: BenchmarkObservations;
@@ -275,6 +368,8 @@ export interface BenchmarkJudgeEvidence {
   inputTruncated: boolean;
   /** Present only when the judge ran an activated role. */
   activation?: BenchmarkJudgeActivation;
+  /** Present only when the judge composed a requested agent preset. */
+  preset?: BenchmarkPresetActivation;
 }
 
 export interface BenchmarkAssertionEvidence {
@@ -319,6 +414,8 @@ export interface BenchmarkRunRecord {
   plannedTrials: number;
   caseIds: string[];
   repetitions: number;
+  /** Present only when the suite selected a target agent preset. */
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
   judge?: {
     provider: string;
     model: string;
@@ -327,6 +424,10 @@ export interface BenchmarkRunRecord {
     role?: string | null;
     /** Sorted by id; present only when the suite configures judge roles. */
     roles?: Array<{ id: string; digest: string }>;
+    /** Default judge preset id; present only when judge presets are selected. */
+    preset?: string | null;
+    /** Sorted by id; present only when judge presets are selected. */
+    presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
   };
   gradersDigest?: string;
   trials: BenchmarkTrial[];

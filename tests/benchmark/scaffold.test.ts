@@ -42,7 +42,7 @@ describe("benchmark scaffolding", () => {
     expect(loaded.graders?.tests).toHaveLength(21);
     expect(loaded.graders?.digest).toMatch(/^[a-f0-9]{64}$/);
     const coverage = coverageFor(loaded);
-    expect(coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false });
+    expect(coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
     const report = await testBenchmarkGraders(loaded);
     expect(report.matched, JSON.stringify(report.tests.filter(test => !test.matched))).toBe(true);
     expect(report.tests.map(test => [test.id, test.kind, test.observed.verdict])).toEqual([

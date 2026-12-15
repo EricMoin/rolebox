@@ -20,8 +20,8 @@ import type {
 export interface BenchmarkGraderTestResult {
   id: string;
   kind: BenchmarkAssertionKind;
-  expected: { passed: boolean; verdict: "pass" | "fail" | "unscored"; role?: string };
-  observed: { passed: boolean; verdict: "pass" | "fail" | "unscored"; error?: string; role?: string };
+  expected: { passed: boolean; verdict: "pass" | "fail" | "unscored"; role?: string; preset?: string };
+  observed: { passed: boolean; verdict: "pass" | "fail" | "unscored"; error?: string; role?: string; preset?: string };
   matched: boolean;
   error?: string;
 }
@@ -30,6 +30,8 @@ export interface BenchmarkGraderCoverage {
   complete: boolean;
   missing: Array<{ kind: BenchmarkAssertionKind; polarity: "positive" | "negative" }>;
   missingJudgeInfra: boolean;
+  /** The suite selects judge presets but no sample asserts preset activation. */
+  missingJudgePreset: boolean;
 }
 
 export interface BenchmarkGraderTestReport {
@@ -95,6 +97,17 @@ function cannedJudgeTransport(test: BenchmarkGraderTest): BenchmarkJudgeTranspor
         model: request.model,
         promptDigest: sha256Hex(`grader:${activatedRole}`),
       };
+    const activatedPreset = sample.activatedPreset === null ? undefined : sample.activatedPreset ?? request.preset?.id;
+    const presetActivation = request.preset === undefined || activatedPreset === undefined
+      ? undefined
+      : {
+        id: activatedPreset,
+        source: request.preset.source,
+        digest: request.preset.digest,
+        modulesDigest: sha256Hex(`grader-preset:${activatedPreset}`),
+        moduleCount: 1,
+        promptVerified: request.preset.promptContains !== undefined,
+      };
     return {
       protocolVersion: 1,
       status: "completed",
@@ -104,6 +117,7 @@ function cannedJudgeTransport(test: BenchmarkGraderTest): BenchmarkJudgeTranspor
       ...(sample.usage ? { usage: sample.usage } : {}),
       outputDigest: sha256Hex(JSON.stringify(sample)),
       ...(activation ? { activation } : {}),
+      ...(presetActivation ? { presetActivation } : {}),
     };
   };
 }
@@ -117,7 +131,7 @@ function selfTestJudge(loaded: LoadedBenchmarkSuite): BenchmarkJudgeConfig {
 
 export function coverageFor(loaded: LoadedBenchmarkSuite): BenchmarkGraderCoverage {
   const missing: BenchmarkGraderCoverage["missing"] = [];
-  if (!loaded.graders) return { complete: false, missing, missingJudgeInfra: false };
+  if (!loaded.graders) return { complete: false, missing, missingJudgeInfra: false, missingJudgePreset: false };
   const kinds = new Set<BenchmarkAssertionKind>();
   for (const item of loaded.cases) for (const assertion of item.assertions) kinds.add(assertion.kind);
   const tests = loaded.graders.tests;
@@ -130,7 +144,17 @@ export function coverageFor(loaded: LoadedBenchmarkSuite): BenchmarkGraderCovera
   const missingJudgeInfra = kinds.has("llm_judge") && !tests.some((test) =>
     test.assertion.kind === "llm_judge" && test.expect.judge !== undefined
     && "kind" in test.expect.judge && (test.expect.judge.kind === "infra" || test.expect.judge.kind === "timeout"));
-  return { complete: missing.length === 0 && !missingJudgeInfra, missing, missingJudgeInfra };
+  // Selecting judge presets is a condition; at least one sample must prove the
+  // pipeline carries and verifies the preset activation.
+  const missingJudgePreset = (loaded.judge?.presets?.length ?? 0) > 0 && !tests.some((test) =>
+    test.assertion.kind === "llm_judge" && test.expect.judge !== undefined
+    && !("kind" in test.expect.judge) && test.expect.judge.preset !== undefined);
+  return {
+    complete: missing.length === 0 && !missingJudgeInfra && !missingJudgePreset,
+    missing,
+    missingJudgeInfra,
+    missingJudgePreset,
+  };
 }
 
 /** Run every grader self-test in file order against the real grading pipeline. */
@@ -152,22 +176,32 @@ export async function testBenchmarkGraders(loaded: LoadedBenchmarkSuite): Promis
     );
     const observedRole = grade.assertions
       .flatMap((assertion) => assertion.judge?.activation ? [assertion.judge.activation.roleId] : [])[0];
+    const observedPreset = grade.assertions
+      .flatMap((assertion) => assertion.judge?.preset ? [assertion.judge.preset.id] : [])[0];
     const observed = {
       passed: grade.verdict === "pass",
       verdict: grade.verdict,
       ...(grade.error ? { error: grade.error } : {}),
       ...(observedRole !== undefined ? { role: observedRole } : {}),
+      ...(observedPreset !== undefined ? { preset: observedPreset } : {}),
     };
     const sample = test.expect.judge;
     const expectedRole = sample !== undefined && !("kind" in sample) ? sample.role : undefined;
+    const expectedPreset = sample !== undefined && !("kind" in sample) ? sample.preset : undefined;
     const matched = observed.passed === test.expect.passed
       && observed.verdict === test.expect.verdict
       && (test.expect.errorContains === undefined || (grade.error ?? "").includes(test.expect.errorContains))
-      && (expectedRole === undefined || observed.verdict === "unscored" || observed.role === expectedRole);
+      && (expectedRole === undefined || observed.verdict === "unscored" || observed.role === expectedRole)
+      && (expectedPreset === undefined || observed.verdict === "unscored" || observed.preset === expectedPreset);
     tests.push({
       id: test.id,
       kind: test.assertion.kind,
-      expected: { passed: test.expect.passed, verdict: test.expect.verdict, ...(expectedRole !== undefined ? { role: expectedRole } : {}) },
+      expected: {
+        passed: test.expect.passed,
+        verdict: test.expect.verdict,
+        ...(expectedRole !== undefined ? { role: expectedRole } : {}),
+        ...(expectedPreset !== undefined ? { preset: expectedPreset } : {}),
+      },
       observed,
       matched,
       ...(matched ? {} : { error: "The observed grading outcome did not match the expectation." }),

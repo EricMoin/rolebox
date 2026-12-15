@@ -1,4 +1,5 @@
 import { assertBenchmarkInputsOutputDirectory, runBenchmark } from "./runner.ts";
+import { selectedBenchmarkPresets } from "./preset.ts";
 import { snapshotBenchmarkRoles } from "./snapshot.ts";
 import { BenchmarkSpecError, loadBenchmarkSuite } from "./spec.ts";
 import { compareBenchmarkRuns, type BenchmarkComparison } from "./compare.ts";
@@ -60,10 +61,15 @@ async function probe(path: string, outputDirectory: string): Promise<Revision> {
   // identified by per-role digests), so include them explicitly: editing a
   // judge role must trigger a re-run.
   const judgeRoles = loaded.judge?.roles.map((role) => `${role.id}=${role.digest}`).join(",") ?? "";
+  // Selected preset content is already part of the suite digest; the explicit
+  // suffix documents the coverage and guards it with a regression test.
+  const presets = selectedBenchmarkPresets(loaded)
+    .map((preset) => `${preset.id}=${preset.digest}@${preset.source}`)
+    .join(",");
   return {
     loaded,
     roleDigest: snapshot.digest,
-    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}`,
+    fingerprint: `${loaded.digest}:${snapshot.digest}:${snapshot.primary}:${judgeRoles}:${presets}`,
   };
 }
 

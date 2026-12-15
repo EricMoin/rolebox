@@ -14,6 +14,8 @@ import type {
   BenchmarkHostPlugin,
   BenchmarkJudgeHostActivation,
   BenchmarkObservations,
+  BenchmarkPresetActivation,
+  BenchmarkPresetRef,
   BenchmarkUsage,
   JsonValue,
 } from "./types.ts";
@@ -21,6 +23,7 @@ import { parseBenchmarkObservations } from "./observations.ts";
 import { extractJsonDocument } from "./json-schema.ts";
 import { sha256Hex } from "./digest.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
+import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import {
   TERMINATION_GRACE_MS,
   createIsolatedEnvironment,
@@ -49,6 +52,10 @@ export interface BenchmarkJudgeRequest {
   roleId?: string;
   /** Absolute directory holding the materialized judge roles. */
   rolesDirectory?: string;
+  /** Selected judge agent preset. Requires `presetsDirectory`. */
+  preset?: BenchmarkPresetRef;
+  /** Absolute directory holding the materialized preset definition. */
+  presetsDirectory?: string;
 }
 
 export interface BenchmarkJudgeVerdict {
@@ -70,6 +77,8 @@ export interface BenchmarkJudgeResponse {
   outputDigest?: string;
   /** Verified host activation; present only when a judge role was requested. */
   activation?: BenchmarkJudgeHostActivation;
+  /** Verified preset composition; present only when a judge preset was requested. */
+  presetActivation?: BenchmarkPresetActivation;
 }
 
 /** A structured judge transport failure (used by offline canned samples). */
@@ -183,6 +192,29 @@ function parseJudgeActivation(value: unknown): BenchmarkJudgeHostActivation | un
   return { roleId: value.roleId, provider: value.provider, model: value.model, promptDigest: value.promptDigest };
 }
 
+/** Strict preset activation envelope: the verified composition of the judge. */
+export function parseJudgePresetActivation(value: unknown): BenchmarkPresetActivation | undefined {
+  if (!isRecord(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 6 || !["id", "source", "digest", "modulesDigest", "moduleCount", "promptVerified"].every(key => Object.hasOwn(value, key))) {
+    return undefined;
+  }
+  if (typeof value.id !== "string" || !BENCHMARK_PRESET_ID_PATTERN.test(value.id)) return undefined;
+  if (value.source !== "suite" && value.source !== "installed") return undefined;
+  if (typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest)) return undefined;
+  if (typeof value.modulesDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.modulesDigest)) return undefined;
+  if (typeof value.moduleCount !== "number" || !Number.isSafeInteger(value.moduleCount) || value.moduleCount < 0) return undefined;
+  if (typeof value.promptVerified !== "boolean") return undefined;
+  return {
+    id: value.id,
+    source: value.source,
+    digest: value.digest,
+    modulesDigest: value.modulesDigest,
+    moduleCount: value.moduleCount,
+    promptVerified: value.promptVerified,
+  };
+}
+
 export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | undefined {
   if (!isRecord(value) || value.protocolVersion !== 1) return undefined;
   if (!["completed", "invalid", "infra_error", "timeout"].includes(value.status as string)) return undefined;
@@ -210,6 +242,11 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
     activation = parseJudgeActivation(value.activation);
     if (!activation) return undefined;
   }
+  let presetActivation: BenchmarkPresetActivation | undefined;
+  if (value.presetActivation !== undefined) {
+    presetActivation = parseJudgePresetActivation(value.presetActivation);
+    if (!presetActivation) return undefined;
+  }
   let verdict: BenchmarkJudgeVerdict | undefined;
   if (value.verdict !== undefined) {
     verdict = parseJudgeVerdict(value.verdict);
@@ -226,6 +263,7 @@ export function parseJudgeResponse(value: unknown): BenchmarkJudgeResponse | und
     ...(typeof value.diagnostic === "string" ? { diagnostic: value.diagnostic } : {}),
     ...(typeof value.outputDigest === "string" ? { outputDigest: value.outputDigest } : {}),
     ...(activation ? { activation } : {}),
+    ...(presetActivation ? { presetActivation } : {}),
   };
 }
 
@@ -302,6 +340,18 @@ export async function runBenchmarkJudge(
   }
   if (request.rolesDirectory !== undefined && !isAbsolute(request.rolesDirectory)) {
     return failure("invalid", "The judge roles directory must be an absolute path.", started);
+  }
+  if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
+    return failure("invalid", "The judge preset request must pair a preset reference with a presets directory.", started);
+  }
+  if (request.preset !== undefined
+    && (!BENCHMARK_PRESET_ID_PATTERN.test(request.preset.id)
+      || !/^[a-f0-9]{64}$/.test(request.preset.digest)
+      || (request.preset.source !== "suite" && request.preset.source !== "installed"))) {
+    return failure("invalid", "The judge preset reference is invalid.", started);
+  }
+  if (request.presetsDirectory !== undefined && !isAbsolute(request.presetsDirectory)) {
+    return failure("invalid", "The judge presets directory must be an absolute path.", started);
   }
 
   let root: string | undefined;

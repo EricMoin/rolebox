@@ -10,11 +10,13 @@ import { describe, expect, it } from "vitest";
 import {
   parseWorkerActivation,
   parseWorkerEnvelope,
+  parseWorkerPresetActivation,
   parseWorkerResult,
   parseWorkerRuntime,
   parseWorkerUsage,
 } from "../../src/benchmark/process-result.ts";
 import type {
+  BenchmarkPresetActivation,
   BenchmarkWorkerRequest,
   BenchmarkWorkerResult,
 } from "../../src/benchmark/types.ts";
@@ -685,5 +687,70 @@ describe("parseWorkerResult assembly", () => {
     const withoutActivation = parsed(validResult({ status: "invalid", stopReason: "not_started", turns: [], output: "", activation: undefined }));
     expect(withoutActivation.activation).toBeUndefined();
     expect(withoutActivation.runtime).toEqual({ dshVersion: "0.2.1", roleboxVersion: "2.6.0" });
+  });
+});
+
+describe("parseWorkerPresetActivation", () => {
+  const PRESET = {
+    id: "focused",
+    source: "suite",
+    digest: "a".repeat(64),
+    modulesDigest: "b".repeat(64),
+    moduleCount: 2,
+    promptVerified: true,
+  };
+
+  it("returns an absent reading only for undefined and preserves the exact six keys", () => {
+    expect(parseWorkerPresetActivation(undefined)).toEqual({ kind: "absent" });
+    const reading = parseWorkerPresetActivation({ ...PRESET, extra: "ignored" });
+    expect(reading).toEqual({ kind: "present", activation: PRESET });
+    expect(Object.keys((reading as { activation: BenchmarkPresetActivation }).activation))
+      .toEqual(["id", "source", "digest", "modulesDigest", "moduleCount", "promptVerified"]);
+  });
+
+  it("rejects every malformed envelope instead of downgrading it to absent", () => {
+    for (const value of [
+      "preset",
+      null,
+      [],
+      { ...PRESET, id: "" },
+      { ...PRESET, id: "-focused" },
+      { ...PRESET, source: "profile" },
+      { ...PRESET, digest: "A".repeat(64) },
+      { ...PRESET, digest: "a".repeat(63) },
+      { ...PRESET, modulesDigest: "not-a-digest" },
+      { ...PRESET, moduleCount: -1 },
+      { ...PRESET, moduleCount: 1.5 },
+      { ...PRESET, moduleCount: Number.MAX_SAFE_INTEGER + 1 },
+      { ...PRESET, promptVerified: "yes" },
+      { id: PRESET.id },
+    ]) {
+      expect(parseWorkerPresetActivation(value), JSON.stringify(value)).toBeUndefined();
+    }
+  });
+
+  it("keeps a completed result without the evidence for grading, but rejects a malformed envelope", () => {
+    const withPreset = { ...REQUEST, preset: { id: "focused", source: "suite" as const, digest: "a".repeat(64) }, presetsDirectory: "/presets" };
+    const retained = parseWorkerResult(validResult({ presetActivation: undefined }), withPreset);
+    expect(retained).toBeDefined();
+    expect(retained!.presetActivation).toBeUndefined();
+    expect(parseWorkerResult(validResult({ presetActivation: { ...PRESET, id: "-bad" } }), withPreset)).toBeUndefined();
+  });
+
+  it("assembles preset evidence after activation and before runtime and omits it when absent", () => {
+    const result = parsed(validResult({ presetActivation: PRESET }));
+    expect(Object.keys(result)).toEqual([
+      "protocolVersion", "status", "output", "turns", "stopReason", "durationMs",
+      "terminationConfirmed", "usage", "activation", "presetActivation", "runtime",
+    ]);
+    expect(result.presetActivation).toEqual(PRESET);
+    const absent = parsed(validResult({ presetActivation: undefined }));
+    expect("presetActivation" in absent).toBe(false);
+  });
+
+  it("short-circuits before runtime evidence when preset evidence is malformed", () => {
+    const input = validResult({ presetActivation: { ...PRESET, moduleCount: -2 } });
+    Object.defineProperty(input, "runtime", { enumerable: true, get: throwingGetter("runtime") });
+    expect(parseWorkerResult(input, REQUEST)).toBeUndefined();
   });
 });

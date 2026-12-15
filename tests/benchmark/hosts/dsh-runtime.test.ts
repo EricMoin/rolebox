@@ -8,6 +8,8 @@ import {
   BenchmarkHostError,
   bounded,
   corePackages,
+  doctorDshRuntime,
+  doctorPresetRuntime,
   loadConfiguredPlugins,
   resolveDshRuntime,
   resolvePluginConfig,
@@ -162,5 +164,29 @@ describe("dsh runtime capability detection", () => {
   it("keeps the weaker fallback when the runtime ships no event declaration", async () => {
     const incomplete = await fakeRuntimeTree();
     expect(resolveDshRuntime(incomplete).capabilities).toEqual({ inboxClaimed: false });
+  });
+});
+
+describe("preset runtime capability reporting", () => {
+  it("reports every preset package as unavailable for an empty installation root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "rolebox-preset-runtime-empty-"));
+    roots.push(root);
+    expect(doctorPresetRuntime(root)).toEqual({
+      loaderResolvable: false,
+      registryResolvable: false,
+      declarationResolvable: false,
+      groupResolvable: false,
+      includeResolvable: false,
+    });
+  });
+
+  it.skipIf(!doctorDshRuntime().available)("resolves the preset packages from the installed dsh runtime", () => {
+    expect(doctorPresetRuntime()).toEqual({
+      loaderResolvable: true,
+      registryResolvable: true,
+      declarationResolvable: true,
+      groupResolvable: true,
+      includeResolvable: true,
+    });
   });
 });

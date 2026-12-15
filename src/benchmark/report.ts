@@ -12,12 +12,28 @@ import type {
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { safeBenchmarkRelativePath } from "./workspace.ts";
+import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import { BENCHMARK_ROLE_ID_PATTERN, isBenchmarkRoleId } from "./role-id.ts";
 
 const recordName = z.string().min(1).max(128);
 const quantity = z.number().finite().nonnegative();
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const roleIdSchema = z.string().regex(BENCHMARK_ROLE_ID_PATTERN).refine(isBenchmarkRoleId);
+const presetIdSchema = z.string().regex(BENCHMARK_PRESET_ID_PATTERN);
+const presetSourceSchema = z.enum(["suite", "installed"]);
+const presetRefSchema = z.object({
+  id: presetIdSchema,
+  source: presetSourceSchema,
+  digest,
+}).strict();
+const presetActivationSchema = z.object({
+  id: presetIdSchema,
+  source: presetSourceSchema,
+  digest,
+  modulesDigest: digest,
+  moduleCount: z.number().int().nonnegative(),
+  promptVerified: z.boolean(),
+}).strict();
 const usageSchema = z.object({
   inputTokens: quantity.int().nullable(), outputTokens: quantity.int().nullable(), costUsd: quantity.nullable(),
   source: z.enum(["host", "unavailable"]),
@@ -52,6 +68,7 @@ const judgeEvidenceSchema = z.object({
     model: z.string().min(1).max(4_096),
     promptDigest: digest,
   }).strict().optional(),
+  preset: presetActivationSchema.optional(),
 }).strict();
 
 const assertionResultSchema = z.object({
@@ -109,6 +126,7 @@ const resultSchema = z.object({
     model: z.string().min(1).max(4_096),
     promptDigest: digest,
   }).strict().optional(),
+  presetActivation: presetActivationSchema.optional(),
   runtime: z.object({ dshVersion: recordName, roleboxVersion: recordName }).strict().optional(),
   usage: usageSchema,
   observations: benchmarkObservationsSchema.optional(),
@@ -139,12 +157,15 @@ const runSchema = z.object({
   plannedTrials: z.number().int().min(1).max(20_000),
   caseIds: z.array(recordName).min(1).max(1_000),
   repetitions: z.number().int().min(1).max(20),
+  targetPreset: presetRefSchema.optional(),
   judge: z.object({
     provider: z.string().min(1).max(4_096),
     model: z.string().min(1).max(4_096),
     timeoutMs: z.number().int().min(1_000).max(600_000),
     role: roleIdSchema.nullable().optional(),
     roles: z.array(z.object({ id: roleIdSchema, digest }).strict()).min(1).max(16).optional(),
+    preset: presetIdSchema.nullable().optional(),
+    presets: z.array(presetRefSchema).min(1).max(16).optional(),
   }).strict().optional(),
   gradersDigest: digest.optional(),
   trials: z.array(z.object({
@@ -195,6 +216,26 @@ function validateRunPlan(run: ParsedBenchmarkRun): void {
       }
       if (run.judge.role !== null && !judgeRoleIds.includes(run.judge.role)) {
         throw new Error("Benchmark judge default role is not part of its judge roles");
+      }
+    }
+    const judgePresets = run.judge.presets;
+    if (judgePresets === undefined) {
+      if (run.judge.preset !== undefined) {
+        throw new Error("Benchmark judge default preset requires its judge presets");
+      }
+    } else {
+      if (run.judge.preset === undefined) {
+        throw new Error("Benchmark judge presets require a default preset or an explicit null");
+      }
+      const judgePresetIds = judgePresets.map((preset) => preset.id);
+      if (new Set(judgePresetIds).size !== judgePresetIds.length) {
+        throw new Error("Benchmark judge preset ids must be unique");
+      }
+      if (judgePresetIds.some((id, index) => index > 0 && judgePresetIds[index - 1]! > id)) {
+        throw new Error("Benchmark judge presets must be sorted by id");
+      }
+      if (run.judge.preset !== null && !judgePresetIds.includes(run.judge.preset)) {
+        throw new Error("Benchmark judge default preset is not part of its judge presets");
       }
     }
   }
@@ -253,6 +294,15 @@ function validateAssertionEvidence(trial: ParsedBenchmarkTrial, run: ParsedBench
         throw new Error("Benchmark judge activation digest does not match its judge role");
       }
     }
+    const judgePreset = assertion.judge?.preset;
+    if (judgePreset !== undefined) {
+      const judgePresets = run.judge?.presets;
+      if (!judgePresets) throw new Error("Benchmark judge preset evidence requires a judge preset configuration");
+      const declared = judgePresets.find((candidate) => candidate.id === judgePreset.id);
+      if (!declared || declared.digest !== judgePreset.digest || declared.source !== judgePreset.source) {
+        throw new Error("Benchmark judge preset evidence does not match its judge preset");
+      }
+    }
     if (assertion.observed !== undefined && !trial.result.observations) {
       throw new Error("Benchmark observed evidence requires observations");
     }
@@ -288,6 +338,20 @@ function validateWorkspaceEvidence(trial: ParsedBenchmarkTrial): void {
       || (change.afterDigest === null && (change.afterText !== null || change.afterExecutable !== null))) {
       throw new Error("Benchmark workspace change evidence is inconsistent");
     }
+  }
+}
+
+function validateTrialPresetEvidence(trial: ParsedBenchmarkTrial, run: ParsedBenchmarkRun): void {
+  const activation = trial.result.presetActivation;
+  if (activation === undefined) return;
+  if (run.targetPreset === undefined) {
+    throw new Error("Benchmark preset activation requires a target preset configuration");
+  }
+  if (activation.id !== run.targetPreset.id) {
+    throw new Error("Benchmark preset activation does not name the selected target preset");
+  }
+  if (activation.digest !== run.targetPreset.digest || activation.source !== run.targetPreset.source) {
+    throw new Error("Benchmark preset activation does not match the selected target preset");
   }
 }
 
@@ -351,6 +415,7 @@ function validateTrials(run: ParsedBenchmarkRun): void {
     trialKeys.add(key);
     validateAssertionEvidence(trial, run);
     validateWorkspaceEvidence(trial);
+    validateTrialPresetEvidence(trial, run);
     validateTurns(trial);
     validateResultClaims(trial, run);
     validateGradeConsistency(trial);
@@ -519,8 +584,10 @@ function renderUsage(summary: BenchmarkUsageSummary): string {
 
 function renderJudge(evidence: NonNullable<BenchmarkAssertionEvidence["judge"]>): string {
   const activation = evidence.activation;
-  return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}${activation ? `; role ${escapeHtml(activation.roleId)}` : ""}</p>
+  const preset = evidence.preset;
+  return `<p>Judge: ${escapeHtml(evidence.verdict)}; score ${evidence.score.toFixed(3)}${evidence.inputTruncated ? "; input truncated" : ""}${activation ? `; role ${escapeHtml(activation.roleId)}` : ""}${preset ? `; preset ${escapeHtml(preset.id)}` : ""}</p>
 ${activation ? `<p>Judge activation: role ${escapeHtml(activation.roleId)}; route ${escapeHtml(activation.provider)}/${escapeHtml(activation.model)}; prompt ${escapeHtml(activation.promptDigest)}; role digest ${escapeHtml(activation.roleDigest)}</p>` : ""}
+${preset ? `<p>Judge preset: ${escapeHtml(preset.id)} (${escapeHtml(preset.source)}); digest ${escapeHtml(preset.digest)}; ${preset.moduleCount} active modules (${escapeHtml(preset.modulesDigest)}); prompt verified: ${preset.promptVerified ? "yes" : "no"}</p>` : ""}
 <p>${escapeHtml(evidence.reason)}</p>
 <ul>${evidence.evidence.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
 ${evidence.usage ? `<p>Judge usage: ${evidence.usage.source === "host" ? `${evidence.usage.inputTokens ?? "?"} input / ${evidence.usage.outputTokens ?? "?"} output tokens` : "unavailable"}</p>` : ""}`;
@@ -587,6 +654,7 @@ export function renderBenchmarkHtml(run: BenchmarkRunRecord): string {
   const trials = run.trials.map((trial) => `<details><summary>${escapeHtml(trial.caseId)} · repetition ${trial.repetition + 1} · ${escapeHtml(trial.result.status)} · ${verdict(trial)}</summary>
 <p>Termination confirmed: ${trial.result.terminationConfirmed ? "yes" : "no"}; duration: ${trial.result.durationMs} ms; stop reason: ${escapeHtml(trial.result.stopReason)}</p>
 ${trial.result.runtime ? `<p>Runtime: dsh ${escapeHtml(trial.result.runtime.dshVersion)}; rolebox ${escapeHtml(trial.result.runtime.roleboxVersion)}</p>` : "<p>Runtime versions: unknown</p>"}
+${trial.result.presetActivation ? `<p>Preset: ${escapeHtml(trial.result.presetActivation.id)} (${escapeHtml(trial.result.presetActivation.source)}); digest ${escapeHtml(trial.result.presetActivation.digest)}; ${trial.result.presetActivation.moduleCount} active modules (${escapeHtml(trial.result.presetActivation.modulesDigest)}); prompt verified: ${trial.result.presetActivation.promptVerified ? "yes" : "no"}</p>` : ""}
 ${trial.result.diagnostic ? `<p>${escapeHtml(trial.result.diagnostic)}</p>` : ""}
 ${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(trial.grade)}${renderObservations(trial.result.observations)}${renderWorkspace(trial)}</details>`).join("\n");
   return `<!doctype html>
@@ -601,7 +669,8 @@ ${renderTurns(trial)}<pre>${escapeHtml(trial.result.output)}</pre>${renderGrade(
 <dt>Input tokens</dt><dd>${renderUsage(summary.usage.inputTokens)}</dd><dt>Output tokens</dt><dd>${renderUsage(summary.usage.outputTokens)}</dd><dt>Cost (USD)</dt><dd>${renderUsage(summary.usage.costUsd)}</dd>
 <dt>Judge input tokens</dt><dd>${renderUsage(summary.judgeUsage.inputTokens)}</dd><dt>Judge output tokens</dt><dd>${renderUsage(summary.judgeUsage.outputTokens)}</dd><dt>Judge cost (USD)</dt><dd>${renderUsage(summary.judgeUsage.costUsd)}</dd>
 <dt>Suite digest</dt><dd><code>${escapeHtml(run.suiteDigest)}</code></dd><dt>Role digest</dt><dd><code>${escapeHtml(run.roleDigest)}</code></dd>
-${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms${run.judge.roles ? `; default role ${escapeHtml(run.judge.role ?? "none")}; roles ${run.judge.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ")}` : ""}</dd>` : ""}
+${run.targetPreset ? `<dt>Target preset</dt><dd>${escapeHtml(run.targetPreset.id)} (${escapeHtml(run.targetPreset.source)}); <code>${escapeHtml(run.targetPreset.digest)}</code></dd>` : ""}
+${run.judge ? `<dt>Judge</dt><dd>${escapeHtml(run.judge.provider)}/${escapeHtml(run.judge.model)}; timeout ${run.judge.timeoutMs} ms${run.judge.roles ? `; default role ${escapeHtml(run.judge.role ?? "none")}; roles ${run.judge.roles.map((role) => `${escapeHtml(role.id)} (${escapeHtml(role.digest)})`).join(", ")}` : ""}${run.judge.presets ? `; default preset ${escapeHtml(run.judge.preset ?? "none")}; presets ${run.judge.presets.map((preset) => `${escapeHtml(preset.id)} (${escapeHtml(preset.source)}, ${escapeHtml(preset.digest)})`).join(", ")}` : ""}</dd>` : ""}
 ${run.gradersDigest ? `<dt>Graders digest</dt><dd><code>${escapeHtml(run.gradersDigest)}</code></dd>` : ""}</dl>
 <h2>Cases</h2><table><thead><tr><th>Case</th><th>Trials</th><th>Passed</th><th>Failed</th><th>Unscored</th><th>Observed success</th></tr></thead><tbody>${caseRows}</tbody></table>
 <h2>Trial evidence</h2>${trials}</body></html>`;

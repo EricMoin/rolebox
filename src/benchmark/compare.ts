@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseBenchmarkRunRecord, summarizeBenchmarkRun, type BenchmarkCaseSummary, type BenchmarkRunSummary, type BenchmarkUsageSummary } from "./report.ts";
-import type { BenchmarkRunRecord } from "./types.ts";
+import type { BenchmarkPresetSource, BenchmarkRunRecord } from "./types.ts";
 
 export interface BenchmarkComparisonSide {
   runId: string;
@@ -10,12 +10,15 @@ export interface BenchmarkComparisonSide {
   primaryRoleId: string;
   roles: Array<{ id: string; digest: string }>;
   roleDigest: string;
+  targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
   judge?: {
     provider: string;
     model: string;
     timeoutMs: number;
     role?: string | null;
     roles?: Array<{ id: string; digest: string }>;
+    preset?: string | null;
+    presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
   };
   startedAt: string;
   status: BenchmarkRunRecord["status"];
@@ -97,7 +100,9 @@ function side(record: BenchmarkRunRecord): BenchmarkComparisonSide {
   return {
     runId: record.id, recordDigest: benchmarkRecordDigest(record), suiteId: record.suiteId,
     suiteDigest: record.suiteDigest, primaryRoleId: record.primaryRoleId, roles: record.roles,
-    roleDigest: record.roleDigest, ...(record.judge ? { judge: record.judge } : {}),
+    roleDigest: record.roleDigest,
+    ...(record.targetPreset ? { targetPreset: record.targetPreset } : {}),
+    ...(record.judge ? { judge: record.judge } : {}),
     startedAt: record.startedAt, status: record.status, summary,
   };
 }
@@ -246,7 +251,8 @@ function renderSide(side: BenchmarkComparisonSide, title: string): string {
 <dt>Suite digest</dt><dd><code>${escapeHtml(side.suiteDigest)}</code></dd><dt>Primary role</dt><dd>${escapeHtml(side.primaryRoleId)}</dd>
 <dt>Roles</dt><dd>${side.roles.map((role) => `${escapeHtml(role.id)}${role.id === side.primaryRoleId ? " (primary)" : ""}`).join(", ")}</dd>
 <dt>Role digest</dt><dd><code>${escapeHtml(side.roleDigest)}</code></dd>
-<dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}${side.judge.role !== undefined && side.judge.role !== null ? ` (role: ${escapeHtml(side.judge.role)})` : ""}` : "none"}</dd>
+<dt>Target preset</dt><dd>${side.targetPreset ? `${escapeHtml(side.targetPreset.id)} (${escapeHtml(side.targetPreset.source)}); <code>${escapeHtml(side.targetPreset.digest)}</code>` : "none"}</dd>
+<dt>Judge</dt><dd>${side.judge ? `${escapeHtml(side.judge.provider)}/${escapeHtml(side.judge.model)}${side.judge.role !== undefined && side.judge.role !== null ? ` (role: ${escapeHtml(side.judge.role)})` : ""}${side.judge.presets ? ` (presets: ${side.judge.presets.map((preset) => `${escapeHtml(preset.id)}/${escapeHtml(preset.digest)}`).join(", ")}; default ${escapeHtml(side.judge.preset ?? "none")})` : ""}` : "none"}</dd>
 <dt>Overall success</dt><dd>${percent(summary.successRate)}</dd><dt>Observed case success</dt><dd>${percent(summary.observedCaseSuccessRate)}${summary.successRate === null ? " (partial observations)" : ""}</dd>
 <dt>Scored coverage</dt><dd>${summary.validTrials}/${summary.plannedTrials}; ${summary.unscoredTrials} unscored; ${summary.missingTrials} missing</dd>
 <dt>Execution states</dt><dd>${Object.entries(summary.statuses).map(([status, count]) => `${escapeHtml(status)}: ${count}`).join("; ")}</dd></dl></section>`;

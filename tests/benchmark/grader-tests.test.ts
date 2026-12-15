@@ -30,7 +30,7 @@ describe("offline grader self-tests", () => {
     const report = await testBenchmarkGraders(loaded);
     expect(report.suite).toBe("full-chain");
     expect(report.matched, JSON.stringify(report.tests.filter(test => !test.matched))).toBe(true);
-    expect(report.coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false });
+    expect(report.coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
     expect(report.tests.every(test => test.matched)).toBe(true);
     // Command samples really execute: both polarities are present and scored.
     const commands = report.tests.filter(test => test.kind === "command");
@@ -146,9 +146,110 @@ describe("offline grader self-tests", () => {
     roots.push(root);
     const directory = await scaffoldBenchmark(join(root, "response"), "response");
     const loaded = await loadBenchmarkSuite(directory);
-    expect(coverageFor(loaded)).toEqual({ complete: false, missing: [], missingJudgeInfra: false });
+    expect(coverageFor(loaded)).toEqual({ complete: false, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
     const report = await testBenchmarkGraders(loaded);
     expect(report.tests).toEqual([]);
     expect(report.matched).toBe(false);
+  });
+});
+
+describe("offline judge preset samples", () => {
+  const FOCUSED = { id: "focused", source: "suite" as const, digest: "f".repeat(64) };
+  const STRICT = { id: "strict", source: "installed" as const, digest: "c".repeat(64) };
+
+  async function presetGraders(): Promise<LoadedBenchmarkSuite> {
+    const loaded = await fullChain();
+    loaded.judge = {
+      ...loaded.judge!,
+      preset: "focused",
+      presets: [FOCUSED, STRICT],
+    };
+    return loaded;
+  }
+
+  function sample(options: {
+    id: string;
+    assertionPreset?: string;
+    expected?: Record<string, unknown>;
+  }) {
+    return {
+      id: options.id,
+      assertion: {
+        kind: "llm_judge" as const, rubric: "The answer is a clear explanation.",
+        minScore: 0.5, includeWorkspace: false,
+        ...(options.assertionPreset !== undefined ? { preset: options.assertionPreset } : {}),
+      },
+      input: { output: "Focused changes are easier to review." },
+      expect: {
+        passed: true, verdict: "pass" as const,
+        judge: {
+          verdict: "pass" as const, score: 0.9, reason: "Clear.", evidence: [],
+          ...options.expected,
+        },
+      },
+    };
+  }
+
+  it("runs default and overridden judge preset samples through the real grading pipeline", async () => {
+    const loaded = await presetGraders();
+    loaded.graders!.tests.push(
+      sample({ id: "judge-preset-default", expected: { preset: "focused", activatedPreset: "focused" } }),
+      sample({ id: "judge-preset-override", assertionPreset: "strict", expected: { preset: "strict", activatedPreset: "strict" } }),
+    );
+    const report = await testBenchmarkGraders(loaded);
+    const byId = new Map(report.tests.map(test => [test.id, test]));
+    expect(byId.get("judge-preset-default")).toMatchObject({
+      expected: { preset: "focused" }, observed: { preset: "focused", verdict: "pass" }, matched: true,
+    });
+    expect(byId.get("judge-preset-override")).toMatchObject({
+      expected: { preset: "strict" }, observed: { preset: "strict", verdict: "pass" }, matched: true,
+    });
+    expect(report.coverage).toMatchObject({ complete: true, missingJudgePreset: false });
+  });
+
+  it("flags a canned preset activation that does not match the requested revision", async () => {
+    const loaded = await presetGraders();
+    loaded.graders!.tests.push(
+      sample({ id: "judge-preset-wrong", expected: { preset: "focused", activatedPreset: "strict" } }),
+    );
+    const report = await testBenchmarkGraders(loaded);
+    const result = report.tests.find(test => test.id === "judge-preset-wrong")!;
+    expect(result.matched).toBe(false);
+    expect(result.observed.verdict).toBe("unscored");
+    expect(result.observed.preset).toBeUndefined();
+    expect(result.observed.error).toContain("did not mount the requested judge preset");
+    expect(report.coverage.missingJudgePreset).toBe(false);
+  });
+
+  it("flags a canned missing activation and reports no observed preset", async () => {
+    const loaded = await presetGraders();
+    loaded.graders!.tests.push(
+      sample({ id: "judge-preset-missing", expected: { preset: "focused", activatedPreset: null } }),
+    );
+    const report = await testBenchmarkGraders(loaded);
+    const result = report.tests.find(test => test.id === "judge-preset-missing")!;
+    expect(result.matched).toBe(false);
+    expect(result.observed).toMatchObject({ verdict: "unscored" });
+    expect(result.observed.preset).toBeUndefined();
+    expect(result.observed.error).toContain("did not mount the requested judge preset");
+  });
+
+  it("requires at least one preset activation sample when judge presets are selected", async () => {
+    const loaded = await presetGraders();
+    loaded.graders!.tests.push(sample({ id: "judge-preset-missing", expected: { preset: "focused" } }));
+    const missing = { ...loaded.graders!, tests: loaded.graders!.tests.filter(test => test.id !== "judge-preset-missing") };
+    loaded.graders = missing;
+    expect(coverageFor(loaded)).toMatchObject({ complete: false, missingJudgePreset: true });
+    expect((await testBenchmarkGraders(loaded)).matched).toBe(false);
+
+    loaded.graders = { ...missing, tests: [...missing.tests, sample({ id: "judge-preset-missing", expected: { preset: "focused", activatedPreset: "focused" } })] };
+    expect(coverageFor(loaded)).toMatchObject({ missingJudgePreset: false });
+  });
+
+  it("keeps preset-less suites free of judge preset coverage requirements", async () => {
+    const loaded = await fullChain();
+    expect(coverageFor(loaded).missingJudgePreset).toBe(false);
+    const report = await testBenchmarkGraders(loaded);
+    expect(report.coverage).toEqual({ complete: true, missing: [], missingJudgeInfra: false, missingJudgePreset: false });
   });
 });

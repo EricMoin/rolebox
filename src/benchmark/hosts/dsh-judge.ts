@@ -15,7 +15,8 @@ import type {
   BenchmarkJudgeRequest,
   BenchmarkJudgeResponse,
 } from "../judge.ts";
-import type { BenchmarkJudgeHostActivation } from "../types.ts";
+import type { BenchmarkJudgeHostActivation, BenchmarkPresetActivation, BenchmarkPresetRef } from "../types.ts";
+import { requiredPresetModuleNames } from "../preset.ts";
 import { buildJudgeInstruction, parseJudgeText } from "../judge.ts";
 import {
   BenchmarkHostError,
@@ -27,6 +28,16 @@ import {
   type DshStreamChunk,
   type DshStreamOptions,
 } from "./dsh-runtime.ts";
+import {
+  mountBenchmarkPreset,
+  mountBenchmarkPresets,
+  presetActivationEvidence,
+  presetPromptProblem,
+  readMaterializedPreset,
+  resolveBenchmarkPreset,
+  verifyBenchmarkPresetComposition,
+  type AgentPresetRegistryLike,
+} from "./dsh-presets.ts";
 
 interface JudgeState {
   text: string;
@@ -40,6 +51,10 @@ interface JudgeState {
   listeners: Array<() => void>;
   deadline?: ReturnType<typeof setTimeout>;
   rolebox?: DshPluginDisposer;
+  preset?: BenchmarkPresetRef;
+  presetRegistry?: AgentPresetRegistryLike;
+  /** What the child proved about its own preset composition. */
+  presetActivation?: BenchmarkPresetActivation;
   /** Resolved judge role prompt, verified against the actual system prompt. */
   rolePrompt: string;
   /** What the child proved about its own activation; parent verifies it too. */
@@ -104,9 +119,16 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
   let fibers: Awaited<ReturnType<typeof bootstrapDshHost>>["fibers"] = [];
   let outcome: BenchmarkJudgeResponse;
   try {
+    if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
+      throw new BenchmarkHostError("invalid", "The judge agent preset request is incomplete.");
+    }
+    const presetDefinition = request.preset !== undefined && request.presetsDirectory !== undefined
+      ? await readMaterializedPreset(request.presetsDirectory, request.preset)
+      : undefined;
     const host = await bootstrapDshHost({
       workspace: request.workspace,
       ...(request.moduleRoot ? { moduleRoot: request.moduleRoot } : {}),
+      ...(request.preset !== undefined ? { presetRuntime: true } : {}),
       timeoutMs: request.timeoutMs,
     });
     context = host.context;
@@ -129,17 +151,39 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
     if ((request.roleId === undefined) !== (request.rolesDirectory === undefined)) {
       throw new BenchmarkHostError("invalid", "The judge role request is incomplete.");
     }
+    if (request.preset !== undefined && presetDefinition !== undefined) {
+      state.preset = request.preset;
+      const registry = await mountBenchmarkPresets(host, {
+        default: request.preset.id,
+        declarations: [presetDefinition],
+      });
+      state.presetRegistry = registry;
+      await resolveBenchmarkPreset(registry, request.preset.id);
+    }
     if (request.roleId !== undefined) {
       await activateJudgeRolebox(request, context, state);
     }
+    const preset = state.preset;
     const sessionId = `benchmark-judge-${randomUUID()}`;
     const handle = await context.agents.create({
       sessionId,
-      meta: { cwd: request.workspace },
+      meta: { cwd: request.workspace, ...(preset !== undefined ? { agentPreset: preset.id } : {}) },
       agentOptions: { provider: request.provider, model: request.model },
-      setup: (scope: { tools: { presentAs?(mode: string): void } }) => { scope.tools.presentAs?.("native"); },
+      setup: async (scope: { tools: { presentAs?(mode: string): void } }) => {
+        if (preset !== undefined) await mountBenchmarkPreset(state.presetRegistry!, scope, preset.id);
+        scope.tools.presentAs?.("native");
+      },
     });
     state.handle = handle;
+    if (preset !== undefined && presetDefinition !== undefined) {
+      const composition = verifyBenchmarkPresetComposition({
+        registry: state.presetRegistry!,
+        agent: handle.agent.ctx,
+        session: handle.agent.session,
+        preset: { id: preset.id, requiredModules: requiredPresetModuleNames(presetDefinition) },
+      });
+      state.presetActivation = presetActivationEvidence(preset, composition);
+    }
     if (request.roleId !== undefined) {
       const rolebox = state.rolebox!;
       const activated = await rolebox.activateRole(request.roleId, sessionId);
@@ -161,17 +205,21 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
     if (session) state.listeners.push(session);
     const stream = context.on("llm/stream", (options, next) => {
       state.calls += 1;
-      if (request.roleId !== undefined && options.sessionId === sessionId && options.purpose === undefined) {
+      if ((request.roleId !== undefined || request.preset !== undefined)
+        && options.sessionId === sessionId && options.purpose === undefined) {
         // The resolved role prompt can arrive as `options.system` or as a
         // system-role message; verify the combined prompt like the trial worker.
         const prompt = [options.system ?? "", ...(options.messages ?? [])
           .filter(message => message.role === "system")
           .map(message => textContent(message.content))].filter(Boolean).join("\n");
+        const presetProblem = request.preset === undefined ? undefined : presetPromptProblem(request.preset, prompt);
         if (options.provider !== request.provider || options.model !== request.model) {
           state.activationProblem = "The actual judge request route differs from the fixed judge provider/model.";
-        } else if (!prompt.includes(state.rolePrompt)) {
+        } else if (request.roleId !== undefined && !prompt.includes(state.rolePrompt)) {
           state.activationProblem = "The actual judge system prompt does not contain the resolved judge role prompt.";
-        } else if (!state.activation) {
+        } else if (presetProblem !== undefined) {
+          state.activationProblem = presetProblem;
+        } else if (request.roleId !== undefined && !state.activation) {
           state.activation = {
             roleId: request.roleId,
             provider: options.provider,
@@ -222,6 +270,8 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
       outcome = requestFailure("invalid", state.activationProblem, started);
     } else if (request.roleId !== undefined && !state.activation) {
       outcome = requestFailure("invalid", "No verified judge role request was observed.", started);
+    } else if (request.preset !== undefined && !state.presetActivation) {
+      outcome = requestFailure("invalid", "No verified judge preset composition was observed.", started);
     } else if (state.terminal !== "completed") {
       outcome = requestFailure("infra_error", `The judge turn did not complete successfully (${state.terminal ?? "missing terminal event"}).`, started);
     } else {
@@ -241,6 +291,7 @@ export async function executeDshJudge(request: BenchmarkJudgeRequest): Promise<B
           outputDigest: parsed.outputDigest,
           ...(usage ? { usage } : {}),
           ...(request.roleId !== undefined && state.activation ? { activation: state.activation } : {}),
+          ...(request.preset !== undefined && state.presetActivation ? { presetActivation: state.presetActivation } : {}),
         };
       }
     }

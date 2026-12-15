@@ -4,10 +4,14 @@ import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dump, load } from "js-yaml";
+import { loadPresetDialect } from "../../src/benchmark/preset.ts";
+import { presetDeclaration, PRESET_TOOL_MODULE } from "./fixtures/presets.ts";
 
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const entry = process.env.ROLEBOX_BENCH_TEST_ENTRY ? resolve(process.env.ROLEBOX_BENCH_TEST_ENTRY) : join(repository, "src", "cli", "main.ts");
 const packageVersion = (JSON.parse(await readFile(join(repository, "package.json"), "utf8")) as { version: string }).version;
+const presetCliAvailable = await loadPresetDialect().then(() => true, () => false);
 let root: string;
 let env: Record<string, string>;
 let cacheContents: string;
@@ -247,4 +251,135 @@ describe("bench test-graders CLI (offline)", () => {
       await restore();
     }
   }, 120_000);
+});
+
+describe.skipIf(!presetCliAvailable)("bench test-graders with agent presets (offline)", () => {
+  const presetSample = {
+    id: "judge-preset-default",
+    assertion: {
+      kind: "llm_judge", rubric: "The answer is a clear two-sentence explanation.",
+      minScore: 0.5, includeWorkspace: false, preset: "focused",
+    },
+    input: { output: "Focused changes are easier to review." },
+    expect: {
+      passed: true, verdict: "pass",
+      judge: {
+        verdict: "pass", score: 0.9, reason: "The answer explains the point clearly.",
+        evidence: ["focused changes"], preset: "focused", activatedPreset: "focused",
+      },
+    },
+  };
+
+  async function presetSuite(): Promise<{ suite: string; declaration: string }> {
+    const suite = await fullChain();
+    await mkdir(join(suite, "presets"), { recursive: true });
+    const declaration = join(suite, "presets", "focused.patch.yml");
+    await writeFile(declaration, presetDeclaration());
+    const suitePath = join(suite, "suite.yaml");
+    const source = load(await readFile(suitePath, "utf8")) as Record<string, unknown>;
+    source.presets = { local: [{ file: "./presets/focused.patch.yml" }] };
+    source.target = { ...(source.target as Record<string, unknown>), preset: "focused" };
+    source.judge = { ...(source.judge as Record<string, unknown>), preset: "focused" };
+    await writeFile(suitePath, dump(source));
+    const gradersPath = join(suite, "graders.jsonl");
+    const lines = (await readFile(gradersPath, "utf8")).trim().split("\n");
+    await writeFile(gradersPath, `${[...lines, JSON.stringify(presetSample)].join("\n")}\n`);
+    return { suite, declaration };
+  }
+
+  it("reports preset information in validate and doctor without leaking declaration paths", async () => {
+    const { suite, declaration } = await presetSuite();
+    const validation = await cli("validate", suite);
+    expect(validation.code, validation.stderr).toBe(0);
+    expect(validation.stdout).not.toContain(declaration);
+    expect(validation.stdout).not.toContain("focused.patch.yml");
+    expect(jsonOutput(validation.stdout)).toMatchObject({
+      valid: true,
+      judgeRole: "judge",
+      presets: {
+        target: "focused",
+        judgeDefault: "focused",
+        judgeSelected: ["focused"],
+        declared: [{ id: "focused", source: "suite" }],
+        selected: [{
+          id: "focused", source: "suite", digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+          modules: [PRESET_TOOL_MODULE], promptVerified: false,
+        }],
+      },
+    });
+
+    const doctor = await cli("doctor", suite);
+    expect(doctor.code, doctor.stderr).toBe(0);
+    expect(doctor.stdout).not.toContain(declaration);
+    const report = jsonOutput(doctor.stdout) as {
+      presetRuntime: Record<string, boolean>;
+      presets: Array<{ id: string; modules: Array<{ module: string; resolved: boolean; installation: string }> }>;
+    };
+    expect(report.presetRuntime).toMatchObject({
+      loaderResolvable: true, registryResolvable: true, declarationResolvable: true,
+    });
+    expect(report.presets).toEqual([{
+      id: "focused", source: "suite", digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      promptVerified: false,
+      modules: [{ module: PRESET_TOOL_MODULE, resolved: true, installation: "runtime" }],
+    }]);
+  }, 60_000);
+
+  it("runs a judge preset sample through test-graders and reports its activation", async () => {
+    const { suite } = await presetSuite();
+    const json = await cli("test-graders", suite);
+    expect(json.code, json.stderr).toBe(0);
+    const report = jsonOutput<{
+      tests: Array<{ id: string; matched: boolean; expected: { preset?: string }; observed: { preset?: string; verdict: string } }>;
+      coverage: { complete: boolean; missingJudgePreset: boolean };
+    }>(json.stdout);
+    const presetTest = report.tests.find(test => test.id === "judge-preset-default")!;
+    expect(presetTest).toMatchObject({
+      matched: true,
+      expected: { preset: "focused" },
+      observed: { preset: "focused", verdict: "pass" },
+    });
+    expect(report.coverage).toMatchObject({ complete: true, missingJudgePreset: false });
+
+    const text = await cli("test-graders", suite, "--format", "text");
+    expect(text.code, text.stderr).toBe(0);
+    expect(text.stdout).toContain("judge-preset-default [llm_judge] expected pass (preset focused), observed pass");
+    expect(text.stdout).toContain("(preset focused): match");
+    expect(text.stdout).toContain("Coverage: complete; 22/22 tests matched");
+  }, 60_000);
+
+  it("exits 2 for an unknown, duplicate or undeclared preset configuration", async () => {
+    const { suite } = await presetSuite();
+    const suitePath = join(suite, "suite.yaml");
+    const original = await readFile(suitePath, "utf8");
+    const gradersPath = join(suite, "graders.jsonl");
+    const graders = await readFile(gradersPath, "utf8");
+    const mutated = (change: (value: Record<string, any>) => void): string => {
+      const value = load(original) as Record<string, any>;
+      change(value);
+      return dump(value);
+    };
+    try {
+      await writeFile(suitePath, mutated((value) => { value.judge.preset = "ghost"; }));
+      const unknown = await cli("test-graders", suite);
+      expect(unknown.code).toBe(2);
+      expect(unknown.stderr).toContain('judge.preset references unknown agent preset "ghost"');
+
+      await writeFile(suitePath, original);
+      await writeFile(gradersPath, graders.replace('"preset":"focused","activatedPreset":"focused"', '"preset":"ghost"'));
+      const missing = await cli("test-graders", suite);
+      expect(missing.code).toBe(2);
+      expect(missing.stderr).toContain('Grader line 22 references unknown agent preset "ghost"');
+
+      await writeFile(gradersPath, graders);
+      await writeFile(suitePath, mutated((value) => {
+        value.presets.local.push({ file: "./presets/focused.patch.yml" });
+      }));
+      const duplicate = await cli("test-graders", suite);
+      expect(duplicate.code).toBe(2);
+      expect(duplicate.stderr).toContain('Agent preset "focused" is declared more than once');
+    } finally {
+      await writeFile(suitePath, original);
+    }
+  }, 90_000);
 });

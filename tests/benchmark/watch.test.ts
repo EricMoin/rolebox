@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { appendFile, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dump, load } from "js-yaml";
 import { scaffoldBenchmark } from "../../src/benchmark/scaffold.ts";
 import { snapshotBenchmarkRoles } from "../../src/benchmark/snapshot.ts";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
 import { BenchmarkBaselineStore } from "../../src/benchmark/baseline.ts";
 import { watchBenchmark, type BenchmarkWatchOptions, type BenchmarkWatchResult } from "../../src/benchmark/watch.ts";
-import type { BenchmarkRunRecord, LoadedBenchmarkSuite } from "../../src/benchmark/types.ts";
+import type { BenchmarkRunRecord, BenchmarkSuite, LoadedBenchmarkSuite } from "../../src/benchmark/types.ts";
+import { presetDeclaration } from "./fixtures/presets.ts";
 
 const roots: string[] = [];
 const controllers: AbortController[] = [];
@@ -45,6 +47,10 @@ async function fixture(template: "response" | "code-fix" | "full-chain" = "respo
 async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{ record: BenchmarkRunRecord; directory: string }> {
   const snapshot = await snapshotBenchmarkRoles(loaded.roleDirectory, loaded.roleDirectories.slice(1));
   const roles = snapshot.roles.map(role => ({ id: role.roleId, digest: role.digest }));
+  const targetPreset = loaded.presetSelection?.target === undefined
+    ? undefined
+    : loaded.presets?.find(preset => preset.id === loaded.presetSelection!.target);
+  const judgePresets = loaded.judge?.presets ?? [];
   return {
     directory: `run-${index}`,
     record: {
@@ -52,11 +58,18 @@ async function resultFor(loaded: LoadedBenchmarkSuite, index: number): Promise<{
       primaryRoleId: snapshot.primary, roles, roleDigest: snapshot.digest,
       startedAt: "2026-10-22T00:00:00.000Z", completedAt: "2026-10-22T00:00:01.000Z", status: "completed", isolation: "trusted-process",
       plannedTrials: loaded.cases.length, caseIds: loaded.cases.map(item => item.id), repetitions: 1,
+      ...(targetPreset ? { targetPreset: { id: targetPreset.id, source: targetPreset.source, digest: targetPreset.digest } } : {}),
       ...(loaded.judge ? {
         judge: {
           provider: loaded.judge.provider, model: loaded.judge.model, timeoutMs: loaded.judge.timeoutMs,
           ...(loaded.judge.roles.length > 0
             ? { role: loaded.judge.role ?? null, roles: loaded.judge.roles.map(role => ({ id: role.id, digest: role.digest })) }
+            : {}),
+          ...(judgePresets.length > 0
+            ? {
+              preset: loaded.judge.preset ?? null,
+              presets: judgePresets.map(preset => ({ id: preset.id, source: preset.source, digest: preset.digest })),
+            }
             : {}),
         },
       } : {}),
@@ -393,4 +406,102 @@ describe("benchmark watch", () => {
     await until(() => diagnostics.length > 0);
     expect(diagnostics[0]).toContain("outside role directories");
   });
+});
+
+describe("benchmark watch agent presets", () => {
+  async function withPreset(directory: string): Promise<string> {
+    const suitePath = join(directory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    await mkdir(join(directory, "presets"), { recursive: true });
+    const declaration = join(directory, "presets", "focused.patch.yml");
+    await writeFile(declaration, presetDeclaration());
+    suite.presets = { local: [{ file: "./presets/focused.patch.yml" }] };
+    suite.target = { ...suite.target, preset: "focused" };
+    await writeFile(suitePath, dump(suite));
+    return declaration;
+  }
+
+  it("reruns when only a selected suite-local preset revision changes", async () => {
+    const target = await fixture();
+    const declaration = await withPreset(target.directory);
+    const completed: BenchmarkWatchResult[] = [];
+    let calls = 0;
+    start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
+      run: async loaded => resultFor(loaded, ++calls), onRun: value => completed.push(value) });
+    await until(() => completed.length === 1);
+    expect(completed[0]!.current).toBe(true);
+    const before = completed[0]!.record;
+    expect(before.targetPreset).toMatchObject({ id: "focused", source: "suite" });
+
+    await writeFile(declaration, presetDeclaration({ plugins: [{ name: "@deepseek-ai/dsh-tool-fs", config: { changed: true } }] }));
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    // Preset content is part of the suite digest, so a revision is a new
+    // condition rather than a comparable rerun.
+    expect(completed[1]!.record.suiteDigest).not.toBe(before.suiteDigest);
+    expect(completed[1]!.record.targetPreset!.digest).not.toBe(before.targetPreset!.digest);
+    expect(calls).toBe(2);
+  });
+
+  it("reruns when only an explicitly configured installed preset declaration changes", async () => {
+    const target = await fixture();
+    const suitePath = join(target.directory, "suite.yaml");
+    const suite = load(await readFile(suitePath, "utf8")) as BenchmarkSuite;
+    await mkdir(join(target.directory, "install"), { recursive: true });
+    const declaration = join(target.directory, "install", "standard.patch.yml");
+    await writeFile(declaration, presetDeclaration({ rowId: "preset-standard" }));
+    suite.presets = { installed: [{ declaration: "./install/standard.patch.yml" }] };
+    suite.target = { ...suite.target, preset: "focused" };
+    await writeFile(suitePath, dump(suite));
+    const completed: BenchmarkWatchResult[] = [];
+    let calls = 0;
+    start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
+      run: async loaded => resultFor(loaded, ++calls), onRun: value => completed.push(value) });
+    await until(() => completed.length === 1);
+    const before = completed[0]!.record;
+    expect(before.targetPreset).toMatchObject({ id: "focused", source: "installed" });
+
+    await writeFile(declaration, presetDeclaration({
+      rowId: "preset-standard", plugins: [{ name: "@deepseek-ai/dsh-tool-fs", config: { changed: true } }],
+    }));
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    expect(completed[1]!.record.suiteDigest).not.toBe(before.suiteDigest);
+    expect(calls).toBe(2);
+  });
+
+  it("pauses on an invalid or missing preset declaration and resumes after repair", async () => {
+    const target = await fixture();
+    const declaration = await withPreset(target.directory);
+    const valid = await readFile(declaration, "utf8");
+    await writeFile(declaration, "schema: [\n");
+    const diagnostics: string[] = [];
+    let calls = 0;
+    const completed: BenchmarkWatchResult[] = [];
+    start(target.directory, { outputDirectory: target.outputDirectory, signal: target.controller.signal,
+      onDiagnostic: message => diagnostics.push(message),
+      run: async loaded => resultFor(loaded, ++calls), onRun: value => completed.push(value) });
+    await until(() => diagnostics.length === 1);
+    await sleep(50);
+    expect(calls).toBe(0);
+    expect(diagnostics[0]).toContain("not a valid dsh loader declaration");
+
+    await writeFile(declaration, valid);
+    await until(() => completed.length === 1);
+    expect(calls).toBe(1);
+
+    await rm(declaration);
+    await until(() => diagnostics.length === 2);
+    expect(diagnostics[1]).toContain("must be an existing file inside the suite directory");
+    // Restoring the *same* content is the already-attempted revision; a
+    // repaired revision with new content must run again.
+    await writeFile(declaration, valid);
+    await sleep(100);
+    expect(calls).toBe(1);
+    await writeFile(declaration, presetDeclaration({ plugins: [{ name: "@deepseek-ai/dsh-tool-fs", config: { repaired: true } }] }));
+    await until(() => completed.length === 2);
+    expect(completed[1]!.current).toBe(true);
+    expect(completed[1]!.record.suiteDigest).not.toBe(completed[0]!.record.suiteDigest);
+    expect(calls).toBe(2);
+  }, 20_000);
 });

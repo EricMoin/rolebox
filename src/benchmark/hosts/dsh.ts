@@ -7,6 +7,7 @@ import { queryGraphs } from "../../graph/query/graph-query.ts";
 import { graphStoreRoot } from "../../graph/store/schema.ts";
 import { isTerminalPhase } from "../../loop/loop-store.ts";
 import type {
+  BenchmarkPresetRef,
   BenchmarkStopReason,
   BenchmarkTurnOutput,
   BenchmarkWorkerRequest,
@@ -28,7 +29,18 @@ import {
   type DshToolResultLike,
   type Fiber,
 } from "./dsh-runtime.ts";
+import { requiredPresetModuleNames } from "../preset.ts";
 import { collectBenchmarkObservations, type ObservationAccessors } from "./dsh-observations.ts";
+import {
+  mountBenchmarkPreset,
+  mountBenchmarkPresets,
+  presetActivationEvidence,
+  presetPromptProblem,
+  readMaterializedPreset,
+  resolveBenchmarkPreset,
+  verifyBenchmarkPresetComposition,
+  type AgentPresetRegistryLike,
+} from "./dsh-presets.ts";
 
 export { doctorDshRuntime, resolveDshRuntime, type DshRuntime } from "./dsh-runtime.ts";
 
@@ -53,6 +65,8 @@ function count(value: unknown): number | undefined {
 
 interface DshRunState {
   result: BenchmarkWorkerResult;
+  preset?: BenchmarkPresetRef;
+  presetRegistry?: AgentPresetRegistryLike;
   fibers: Fiber[];
   listeners: Array<() => void>;
   context?: DshHostContext;
@@ -89,6 +103,7 @@ interface DshRunState {
 
 function createDshRunState(request: BenchmarkWorkerRequest): DshRunState {
   return {
+    ...(request.preset !== undefined ? { preset: request.preset } : {}),
     result: {
       protocolVersion: 2, status: "infra_error", output: "", turns: [], stopReason: "not_started",
       usage: { inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" },
@@ -211,10 +226,13 @@ async function* interceptStream(
     const prompt = [options.system ?? "", ...(options.messages ?? [])
       .filter(message => message.role === "system")
       .map(message => textContent(message.content))].filter(Boolean).join("\n");
+    const presetProblem = run.preset === undefined ? undefined : presetPromptProblem(run.preset, prompt);
     if (options.provider !== request.provider || options.model !== request.model) {
       run.activationProblem = "The actual dsh request route differs from the fixed benchmark condition.";
     } else if (!prompt.includes(run.rolePrompt)) {
       run.activationProblem = "The actual dsh system prompt does not contain the resolved active role prompt.";
+    } else if (presetProblem !== undefined) {
+      run.activationProblem = presetProblem;
     } else if (!run.result.activation) {
       run.result.activation = {
         roleId: request.roleId,
@@ -276,11 +294,17 @@ async function createActivatedAgent(
   request: BenchmarkWorkerRequest,
   run: DshRunState,
 ): Promise<DshAgentHandle> {
+  const preset = run.preset;
   const handle = await ctx.agents.create({
     sessionId: run.sessionId,
-    meta: { cwd: request.workspace },
+    // The gateway resolves `meta.agentPreset`; setup must still mount it
+    // explicitly so a host without that inheritance cannot claim the preset.
+    meta: { cwd: request.workspace, ...(preset !== undefined ? { agentPreset: preset.id } : {}) },
     agentOptions: { provider: request.provider, model: request.model },
-    setup: (scope: { tools: { presentAs?(mode: string): void } }) => { scope.tools.presentAs?.("native"); },
+    setup: async (scope: { tools: { presentAs?(mode: string): void } }) => {
+      if (preset !== undefined) await mountBenchmarkPreset(run.presetRegistry!, scope, preset.id);
+      scope.tools.presentAs?.("native");
+    },
   });
   run.handle = handle;
   const rolebox = run.rolebox!;
@@ -530,10 +554,17 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
   const run = createDshRunState(request);
   let booted = false;
   try {
+    if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
+      throw new BenchmarkHostError("invalid", "The agent preset request is incomplete.");
+    }
+    const presetDefinition = request.preset !== undefined && request.presetsDirectory !== undefined
+      ? await readMaterializedPreset(request.presetsDirectory, request.preset)
+      : undefined;
     const host = await bootstrapDshHost({
       workspace: request.workspace,
       ...(request.host.moduleRoot ? { moduleRoot: request.host.moduleRoot } : {}),
       ...(request.workspaceTask ? { workspaceTools: true } : {}),
+      ...(request.preset !== undefined ? { presetRuntime: true } : {}),
       timeoutMs: request.timeoutMs,
     });
     run.fibers = host.fibers;
@@ -548,9 +579,26 @@ export async function executeDshBenchmark(request: BenchmarkWorkerRequest): Prom
     if (!ctx.llm.listProviders().some(provider => provider.id === request.provider)) {
       throw new BenchmarkHostError("invalid", "The configured provider route has no registered dsh adapter.");
     }
+    if (request.preset !== undefined && presetDefinition !== undefined) {
+      const registry = await mountBenchmarkPresets(host, {
+        default: request.preset.id,
+        declarations: [presetDefinition],
+      });
+      run.presetRegistry = registry;
+      await resolveBenchmarkPreset(registry, request.preset.id);
+    }
     await activateRoleboxHost(request, ctx, run);
     attachObservers(ctx, request, run);
     const handle = await createActivatedAgent(ctx, request, run);
+    if (request.preset !== undefined) {
+      const composition = verifyBenchmarkPresetComposition({
+        registry: run.presetRegistry!,
+        agent: handle.agent.ctx,
+        session: handle.agent.session,
+        preset: { id: request.preset.id, requiredModules: requiredPresetModuleNames(presetDefinition!) },
+      });
+      run.result.presetActivation = presetActivationEvidence(request.preset, composition);
+    }
     armDeadline(ctx, request, run, started);
     await driveEpisode(handle.agent, request, run, started);
     const remaining = Math.max(1, request.timeoutMs - (Date.now() - started));

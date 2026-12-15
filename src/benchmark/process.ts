@@ -2,8 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { chmod, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "./types.ts";
 import { parseWorkerResult } from "./process-result.ts";
 import {
@@ -113,6 +114,18 @@ function workerPreflight(
   }
   if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs <= 0 || request.timeoutMs > 2_147_483_647 - startupAllowanceMs) {
     return failure("invalid", "The benchmark execution deadline is invalid.", started);
+  }
+  if ((request.preset === undefined) !== (request.presetsDirectory === undefined)) {
+    return failure("invalid", "The target preset request must pair a preset reference with a presets directory.", started);
+  }
+  if (request.preset !== undefined
+    && (!BENCHMARK_PRESET_ID_PATTERN.test(request.preset.id)
+      || !/^[a-f0-9]{64}$/.test(request.preset.digest)
+      || (request.preset.source !== "suite" && request.preset.source !== "installed"))) {
+    return failure("invalid", "The target preset reference is invalid.", started);
+  }
+  if (request.presetsDirectory !== undefined && !isAbsolute(request.presetsDirectory)) {
+    return failure("invalid", "The target presets directory must be an absolute path.", started);
   }
   return undefined;
 }

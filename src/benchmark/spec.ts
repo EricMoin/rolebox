@@ -5,9 +5,16 @@ import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
 import { canonicalJson, sha256Hex } from "./digest.ts";
+import { BenchmarkSpecError } from "./errors.ts";
 import { assertJsonSchemaDocument } from "./json-schema.ts";
 import { parseObservedSelector } from "./observed.ts";
 import { benchmarkObservationsSchema } from "./observations.ts";
+import {
+  loadBenchmarkPresets,
+  presetDigestRef,
+  presetRef,
+  resolveBenchmarkPresetSelection,
+} from "./preset.ts";
 import { readBenchmarkRoleConfig, snapshotBenchmarkRole } from "./snapshot.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
 import type {
@@ -18,6 +25,8 @@ import type {
   BenchmarkHostPlugin,
   BenchmarkJudgeConfig,
   BenchmarkJudgeRole,
+  BenchmarkPreset,
+  BenchmarkPresetSelection,
   BenchmarkSuite,
   BenchmarkWorkspaceInput,
   LoadedBenchmarkGraders,
@@ -38,6 +47,19 @@ const pluginSchema = z.object({
   config: z.record(z.string(), z.unknown()).default({}),
 }).strict();
 
+/** A literal the preset must contribute to the real system prompt. */
+const presetMarker = z.string().min(1).max(200).refine(
+  (value) => validUnicode(value) && !/[\u0000-\u001f\u007f]/u.test(value),
+);
+const presetsSchema = z.object({
+  local: z.array(z.object({ file: nonempty }).strict()).max(16).optional(),
+  installed: z.array(z.object({
+    declaration: nonempty,
+    patches: z.array(nonempty).max(8).optional(),
+  }).strict()).max(16).optional(),
+  expectPromptContains: z.record(identifier, presetMarker).optional(),
+}).strict();
+
 const suiteSchema = z.object({
   schemaVersion: z.literal(2),
   id: identifier,
@@ -47,7 +69,10 @@ const suiteSchema = z.object({
     teammates: z.array(workspacePath).max(16).default([]),
     provider: nonempty,
     model: nonempty,
+    /** Selected DSH agent preset id. */
+    preset: identifier.optional(),
   }).strict(),
+  presets: presetsSchema.optional(),
   host: z.object({
     moduleRoot: nonempty.optional(),
     plugins: z.array(pluginSchema).max(64).default([]),
@@ -63,6 +88,10 @@ const suiteSchema = z.object({
     role: z.string().trim().min(1).max(1_024).optional(),
     /** Additional selectable judge roles (paths or declared ids). */
     roles: z.array(z.string().trim().min(1).max(1_024)).max(8).optional(),
+    /** Default judge agent preset id. */
+    preset: identifier.optional(),
+    /** Additional selectable judge agent preset ids. */
+    presets: z.array(identifier).max(8).optional(),
   }).strict().optional(),
   graders: workspacePath.optional(),
   dataset: nonempty.default("cases.jsonl"),
@@ -110,6 +139,7 @@ const assertionSchema: z.ZodType<BenchmarkAssertion> = z.discriminatedUnion("kin
     includeWorkspace: z.boolean().default(false),
     turn: turnNumber,
     role: z.string().refine(isBenchmarkRoleId).optional(),
+    preset: identifier.optional(),
   }).strict(),
   z.object({ kind: z.literal("file_exists"), path: relativePath }).strict(),
   z.object({ kind: z.literal("file_equals"), path: relativePath, value: z.string().max(16_384).refine(validUnicode) }).strict(),
@@ -156,6 +186,8 @@ const graderExpectSchema = z.object({
       }).strict().optional(),
       role: z.string().refine(isBenchmarkRoleId).optional(),
       activatedRole: z.string().refine(isBenchmarkRoleId).nullable().optional(),
+      preset: identifier.optional(),
+      activatedPreset: identifier.nullable().optional(),
     }).strict(),
     z.object({ kind: z.literal("infra"), diagnostic: z.string().max(1_024).refine(validUnicode).optional() }).strict(),
     z.object({ kind: z.literal("timeout") }).strict(),
@@ -182,12 +214,7 @@ const graderTestSchema = z.object({
 const reservedEnvironment = /^(?:HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|PATH|PWD|OLDPWD|TMPDIR|TMP|TEMP|NODE_.*|BUN_.*|XDG_.*|DSH_.*|ROLEBOX_.*|LD_.*|DYLD_.*)$/i;
 const secretField = /(?:apikey|token$|password|passwd|secret|privatekey|authorization|credential|accesskey|cookie$|^key$)/i;
 
-export class BenchmarkSpecError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "BenchmarkSpecError";
-  }
-}
+export { BenchmarkSpecError } from "./errors.ts";
 
 function fail(message: string): never {
   throw new BenchmarkSpecError(message);
@@ -504,6 +531,38 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   const suite: BenchmarkSuite = parse(suiteSchema, raw, "Suite configuration");
   validateEnvironmentNames(suite.host.env, "host.env");
 
+  // The module root is resolved before preset declarations: the declaration
+  // YAML dialect and the runtime module check both anchor to it.
+  let moduleRootDigest: string | null = null;
+  if (suite.host.moduleRoot) {
+    suite.host.moduleRoot = resolve(directory, suite.host.moduleRoot);
+    try { if (!(await stat(suite.host.moduleRoot)).isDirectory()) fail("host.moduleRoot must be a directory"); }
+    catch { fail("host.moduleRoot must be an existing directory"); }
+    try { moduleRootDigest = sha256Hex(await readBounded(join(suite.host.moduleRoot, "package.json"), 1_048_576, "Host package manifest")); }
+    catch { moduleRootDigest = "explicit-module-root"; }
+  }
+
+  // Preset declarations are frozen before the dataset so an assertion may
+  // reference any declared id. A suite without presets loads no dsh package.
+  const presets = await loadBenchmarkPresets(suite.presets, {
+    suiteDirectory: directory,
+    ...(suite.host.moduleRoot !== undefined ? { moduleRoot: suite.host.moduleRoot } : {}),
+  });
+  const presetIds = new Set(presets.map((preset) => preset.id));
+  const requirePreset = (id: string, label: string): void => {
+    if (presetIds.has(id)) return;
+    fail(`${label} references unknown agent preset "${id}"; available agent presets: ${[...presetIds].sort().join(", ") || "none"}`);
+  };
+  if (suite.target.preset !== undefined && suite.presets === undefined) {
+    fail("Suite configuration selects an agent preset but declares no presets block");
+  }
+  if (suite.target.preset !== undefined) requirePreset(suite.target.preset, "target.preset");
+  if ((suite.judge?.preset !== undefined || (suite.judge?.presets?.length ?? 0) > 0) && suite.presets === undefined) {
+    fail("Suite configuration selects an agent preset but declares no presets block");
+  }
+  if (suite.judge?.preset !== undefined) requirePreset(suite.judge.preset, "judge.preset");
+  for (const [index, id] of (suite.judge?.presets ?? []).entries()) requirePreset(id, `judge.presets[${index}]`);
+
   // Resolve the primary and teammate roles: existing directories inside the
   // suite tree, no symlink escapes, unique ids, matching teammate models.
   const primaryDirectory = await resolveSuiteDirectory(directory, suite.target.role, "target.role");
@@ -582,6 +641,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   );
 
   const assertionJudgeRoles = new Set<string>();
+  const assertionJudgePresets = new Set<string>();
   const dataset = await readBounded(await resolveSuiteFile(directory, suite.dataset, "dataset"), 16_777_216, "Case dataset");
   const cases: BenchmarkCase[] = [];
   const workspaces: Record<string, BenchmarkWorkspaceInput> = Object.create(null);
@@ -673,6 +733,11 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
           }
           assertionJudgeRoles.add(assertion.role);
         }
+        if (assertion.preset !== undefined) {
+          if (suite.presets === undefined) fail("Suite configuration selects an agent preset but declares no presets block");
+          requirePreset(assertion.preset, `Case line ${index + 1}`);
+          assertionJudgePresets.add(assertion.preset);
+        }
       }
     }
     if (item.workspace) {
@@ -706,6 +771,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   }
 
   let graders: LoadedBenchmarkGraders | undefined;
+  const graderAssertionPresets = new Set<string>();
   if (suite.graders !== undefined) {
     const gradersPath = await resolveSuiteFile(directory, suite.graders, "graders");
     const gradersSource = await readBounded(gradersPath, 8_388_608, "Grader self-tests");
@@ -775,6 +841,31 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
           }
         }
       }
+      if (test.assertion.kind === "llm_judge" && test.assertion.preset !== undefined) {
+        if (suite.presets === undefined) fail("Suite configuration selects an agent preset but declares no presets block");
+        requirePreset(test.assertion.preset, `Grader line ${index + 1}`);
+        graderAssertionPresets.add(test.assertion.preset);
+      }
+      if (judgeSample !== undefined && !("kind" in judgeSample)) {
+        const expectedPreset = judgeSample.preset;
+        const resolvedPreset = test.assertion.kind === "llm_judge" ? test.assertion.preset ?? suite.judge?.preset : undefined;
+        if (expectedPreset !== undefined) {
+          requirePreset(expectedPreset, `Grader line ${index + 1}`);
+          if (resolvedPreset === undefined) {
+            fail(`Grader line ${index + 1} expects a judge preset but the suite configures none`);
+          }
+          if (resolvedPreset !== expectedPreset) {
+            fail(`Grader line ${index + 1} expects judge preset "${expectedPreset}" but the suite resolves "${resolvedPreset}"`);
+          }
+          graderAssertionPresets.add(expectedPreset);
+        }
+        if (judgeSample.activatedPreset !== undefined) {
+          if (expectedPreset === undefined) {
+            fail(`Grader line ${index + 1} requires expect.judge.preset when it declares activatedPreset`);
+          }
+          if (judgeSample.activatedPreset !== null) requirePreset(judgeSample.activatedPreset, `Grader line ${index + 1}`);
+        }
+      }
       if (test.input.workspace) {
         const workspace: BenchmarkWorkspaceInput = {
           fixture: await workspaceSnapshot(test.input.workspace.fixture),
@@ -789,14 +880,36 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     graders = { tests, workspaces: graderWorkspaces, digest: sha256Hex(gradersSource) };
   }
 
-  let moduleRootDigest: string | null = null;
-  if (suite.host.moduleRoot) {
-    suite.host.moduleRoot = resolve(directory, suite.host.moduleRoot);
-    try { if (!(await stat(suite.host.moduleRoot)).isDirectory()) fail("host.moduleRoot must be a directory"); }
-    catch { fail("host.moduleRoot must be an existing directory"); }
-    try { moduleRootDigest = sha256Hex(await readBounded(join(suite.host.moduleRoot, "package.json"), 1_048_576, "Host package manifest")); }
-    catch { moduleRootDigest = "explicit-module-root"; }
+  // Resolve the preset selection once: the target preset, the judge default and
+  // every judge preset named by an assertion or a grader sample. Only selected
+  // presets enter the suite digest, get materialized and are re-verified.
+  const presetSelection: BenchmarkPresetSelection = resolveBenchmarkPresetSelection(presets, {
+    ...(suite.target.preset !== undefined ? { target: suite.target.preset } : {}),
+    ...(suite.judge
+      ? {
+        judge: {
+          ...(suite.judge.preset !== undefined ? { preset: suite.judge.preset } : {}),
+          ...(suite.judge.presets !== undefined ? { presets: suite.judge.presets } : {}),
+        },
+      }
+      : {}),
+    assertionPresets: [...assertionJudgePresets, ...graderAssertionPresets].sort(),
+    configured: suite.presets !== undefined,
+  });
+  const judgePresets = presetSelection.judge.selected.flatMap((id) => {
+    const preset = presets.find((candidate) => candidate.id === id);
+    return preset ? [preset] : [];
+  });
+  if (judge && judgePresets.length > 0) {
+    judge = {
+      ...judge,
+      ...(presetSelection.judge.default !== undefined ? { preset: presetSelection.judge.default } : {}),
+      presets: judgePresets.map(presetRef),
+    };
   }
+  const targetPreset = suite.target.preset !== undefined
+    ? presets.find((preset) => preset.id === suite.target.preset)
+    : undefined;
 
   const suiteDigest = sha256Hex(canonicalJson({
     schemaVersion: suite.schemaVersion,
@@ -806,6 +919,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       provider: suite.target.provider,
       model: suite.target.model,
       teammateIds: roleIds.slice(1).sort(),
+      ...(targetPreset ? { preset: presetDigestRef(targetPreset) } : {}),
     },
     host: { moduleRootDigest, plugins: hostPlugins.descriptor, env: [...suite.host.env].sort() },
     judge: judge
@@ -824,6 +938,12 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
         ...(judge.roles.length > 0
           ? { role: judge.role ?? null, roleIds: judge.roles.map((role) => role.id) }
           : {}),
+        ...(judgePresets.length > 0
+          ? {
+            preset: presetSelection.judge.default ?? null,
+            presets: judgePresets.map(presetDigestRef),
+          }
+          : {}),
       }
       : null,
     cases: cases.map((item) => caseDigestPart(item, workspaces)),
@@ -841,5 +961,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     ...(Object.keys(workspaces).length ? { workspaces } : {}),
     ...(graders ? { graders } : {}),
     ...(judge ? { judge } : {}),
+    presets,
+    presetSelection,
   };
 }

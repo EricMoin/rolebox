@@ -8,6 +8,8 @@ import type {
   BenchmarkJudgeEvidence,
   BenchmarkJudgeHostActivation,
   BenchmarkJudgeRole,
+  BenchmarkPresetActivation,
+  BenchmarkPresetRef,
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { runBenchmarkCommand } from "./command-grader.ts";
@@ -33,6 +35,10 @@ export interface BenchmarkGradingOptions {
   judgeTransport?: BenchmarkJudgeTransport;
   /** Absolute materialized judge-role directory (runner-owned). */
   judgeRolesDirectory?: string;
+  /** Absolute materialized preset directory (runner-owned). */
+  judgePresetsDirectory?: string;
+  /** Selected target preset expected in the worker result (runner-owned). */
+  targetPreset?: BenchmarkPresetRef;
 }
 
 const MAX_JUDGE_OUTPUT = 32_768;
@@ -127,7 +133,54 @@ function judgeEvidence(response: BenchmarkJudgeResponse, roleDigest?: string): B
     ...(response.activation && roleDigest !== undefined
       ? { activation: { ...response.activation, roleDigest } }
       : {}),
+    ...(response.presetActivation ? { preset: response.presetActivation } : {}),
   };
+}
+
+/**
+ * Verify the worker's preset evidence against the frozen selection. A missing,
+ * mismatched or unrequested preset means the observed verdict cannot be
+ * attributed to the benchmark condition, so the trial is unscored.
+ */
+function verifyWorkerPreset(
+  activation: BenchmarkPresetActivation | undefined,
+  expected: BenchmarkPresetRef | undefined,
+): string | undefined {
+  if (expected === undefined) {
+    return activation === undefined ? undefined : "The trial reported a preset activation that was not requested.";
+  }
+  if (activation === undefined) return "The trial did not report the selected agent preset.";
+  if (activation.id !== expected.id) return "The recorded target preset does not match the suite selection.";
+  if (activation.digest !== expected.digest || activation.source !== expected.source) {
+    return "The recorded target preset revision does not match the suite selection.";
+  }
+  if (activation.promptVerified !== (expected.promptContains !== undefined)) {
+    return "The trial reported inconsistent preset prompt evidence.";
+  }
+  return undefined;
+}
+
+/**
+ * Verify the judge child's preset evidence. A judge that did not mount the
+ * requested preset produced an untrustworthy verdict, never a `fail`.
+ */
+function verifyJudgePreset(
+  activation: BenchmarkPresetActivation | undefined,
+  expected: BenchmarkPresetRef | undefined,
+): string | undefined {
+  if (expected === undefined) {
+    return activation === undefined ? undefined : "The LLM judge reported a preset activation that was not requested.";
+  }
+  if (activation === undefined || activation.id !== expected.id) {
+    return "The LLM judge did not mount the requested judge preset.";
+  }
+  if (activation.digest !== expected.digest || activation.source !== expected.source) {
+    return "The LLM judge reported an unexpected preset revision.";
+  }
+  if (activation.promptVerified !== (expected.promptContains !== undefined)) {
+    return "The LLM judge reported inconsistent preset prompt evidence.";
+  }
+  return undefined;
 }
 
 /**
@@ -186,6 +239,8 @@ function judgeRequest(
     inputTruncated = true;
   }
   const roleId = assertion.role ?? judge.role;
+  const presetId = assertion.preset ?? judge.preset;
+  const preset = presetId === undefined ? undefined : judge.presets?.find((candidate) => candidate.id === presetId);
   return {
     protocolVersion: 1,
     workspace: "",
@@ -203,6 +258,10 @@ function judgeRequest(
     inputTruncated,
     ...(roleId !== undefined ? { roleId } : {}),
     ...(roleId !== undefined && options.judgeRolesDirectory !== undefined ? { rolesDirectory: options.judgeRolesDirectory } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    ...(preset !== undefined && options.judgePresetsDirectory !== undefined
+      ? { presetsDirectory: options.judgePresetsDirectory }
+      : {}),
   };
 }
 
@@ -224,6 +283,10 @@ export async function gradeBenchmarkTrial(
   }
   if (result.status !== "completed" || !result.terminationConfirmed) {
     return { verdict: "unscored", assertions: [] };
+  }
+  const targetPresetProblem = verifyWorkerPreset(result.presetActivation, options.targetPreset);
+  if (targetPresetProblem !== undefined) {
+    return { verdict: "unscored", assertions: [], error: targetPresetProblem };
   }
   const assertions: BenchmarkAssertionEvidence[] = [];
   const judgeAssertions = item.assertions.filter(
@@ -343,6 +406,23 @@ export async function gradeBenchmarkTrial(
       markRemainingJudgeSkipped(index, "Skipped because the benchmark grader was cancelled.");
       break;
     }
+    const presetId = assertion.preset ?? judge.preset;
+    let judgePreset: BenchmarkPresetRef | undefined;
+    if (presetId !== undefined) {
+      judgePreset = judge.presets?.find((candidate) => candidate.id === presetId);
+      if (!judgePreset) {
+        error = `The judge preset "${presetId}" is not configured for this suite.`;
+        markRemainingJudgeSkipped(index, "Skipped because the judge preset is not configured.");
+        break;
+      }
+      // A canned transport stays hermetic; only the default transport needs a
+      // materialized directory.
+      if (options.judgePresetsDirectory === undefined && options.judgeTransport === undefined) {
+        error = "Judge presets are not materialized for this trial.";
+        markRemainingJudgeSkipped(index, "Skipped because judge presets are not materialized.");
+        break;
+      }
+    }
     const roleId = assertion.role ?? judge.role;
     let role: BenchmarkJudgeRole | undefined;
     if (roleId !== undefined) {
@@ -405,6 +485,12 @@ export async function gradeBenchmarkTrial(
     if (activationProblem) {
       error = activationProblem;
       markRemainingJudgeSkipped(index, "Skipped because the LLM judge activation could not be verified.");
+      break;
+    }
+    const presetProblem = verifyJudgePreset(response.presetActivation, judgePreset);
+    if (presetProblem) {
+      error = presetProblem;
+      markRemainingJudgeSkipped(index, "Skipped because the LLM judge preset could not be verified.");
       break;
     }
     const passed = verdict.verdict === "pass" && verdict.score >= assertion.minScore;

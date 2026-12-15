@@ -495,3 +495,203 @@ describe("benchmark judge role grading", () => {
     expect(result.usage).toEqual({ inputTokens: null, outputTokens: null, costUsd: null, source: "unavailable" });
   });
 });
+
+describe("benchmark agent preset grading", () => {
+  const FOCUSED_DIGEST = "f".repeat(64);
+  const STRICT_DIGEST = "c".repeat(64);
+
+  function presetJudge(overrides: Partial<BenchmarkJudgeConfig> = {}): BenchmarkJudgeConfig {
+    return {
+      provider: "judge-provider", model: "judge-model", plugins: [], env: [], timeoutMs: 5_000, roles: [],
+      preset: "focused",
+      presets: [
+        { id: "focused", source: "suite", digest: FOCUSED_DIGEST },
+        { id: "strict", source: "installed", digest: STRICT_DIGEST, promptContains: "STRICT_MARKER" },
+      ],
+      ...overrides,
+    };
+  }
+
+  function presetWorker(overrides: Partial<BenchmarkWorkerResult> = {}): BenchmarkWorkerResult {
+    return {
+      ...completedResult(),
+      presetActivation: {
+        id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+        modulesDigest: "a".repeat(64), moduleCount: 1, promptVerified: false,
+      },
+      ...overrides,
+    };
+  }
+
+  const targetPreset = { id: "focused", source: "suite" as const, digest: FOCUSED_DIGEST };
+  const judged = (overrides: Record<string, unknown> = {}): BenchmarkCase =>
+    caseWith({ kind: "llm_judge", rubric: "Rubric", minScore: 0.5, includeWorkspace: false, ...overrides });
+
+  it("sends the default judge preset, keeps the requested directory and records the verified preset", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const grade = await gradeBenchmarkTrial(judged(), presetWorker(), {
+      judge: presetJudge(), judgePresetsDirectory: "/fixture/judge-presets", targetPreset,
+      judgeTransport: async (request) => {
+        requests.push(request);
+        return judgeResponse({ presetActivation: {
+          id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+          modulesDigest: "b".repeat(64), moduleCount: 2, promptVerified: false,
+        } });
+      },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(requests[0]).toMatchObject({
+      preset: { id: "focused", source: "suite", digest: FOCUSED_DIGEST },
+      presetsDirectory: "/fixture/judge-presets",
+    });
+    expect(grade.assertions[0]!.judge!.preset).toEqual({
+      id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+      modulesDigest: "b".repeat(64), moduleCount: 2, promptVerified: false,
+    });
+  });
+
+  it("lets an assertion override the default judge preset and verifies that revision", async () => {
+    const requests: BenchmarkJudgeRequest[] = [];
+    const grade = await gradeBenchmarkTrial(judged({ preset: "strict" }), presetWorker(), {
+      judge: presetJudge(), judgePresetsDirectory: "/fixture/judge-presets", targetPreset,
+      judgeTransport: async (request) => {
+        requests.push(request);
+        return judgeResponse({ presetActivation: {
+          id: "strict", source: "installed", digest: STRICT_DIGEST,
+          modulesDigest: "c".repeat(64), moduleCount: 1, promptVerified: true,
+        } });
+      },
+    });
+    expect(grade.verdict).toBe("pass");
+    expect(requests[0]!.preset).toEqual({
+      id: "strict", source: "installed", digest: STRICT_DIGEST, promptContains: "STRICT_MARKER",
+    });
+    expect(grade.assertions[0]!.judge!.preset).toMatchObject({ id: "strict", promptVerified: true });
+  });
+
+  it("treats a missing, wrong-id or inconsistent judge preset revision as unscored", async () => {
+    const variants: Array<[string, Partial<BenchmarkJudgeResponse>, string]> = [
+      ["missing", {}, "did not mount the requested judge preset"],
+      ["wrong id", { presetActivation: {
+        id: "strict", source: "suite", digest: FOCUSED_DIGEST,
+        modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: false,
+      } }, "did not mount the requested judge preset"],
+      ["wrong digest", { presetActivation: {
+        id: "focused", source: "suite", digest: STRICT_DIGEST,
+        modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: false,
+      } }, "unexpected preset revision"],
+      ["wrong source", { presetActivation: {
+        id: "focused", source: "installed", digest: FOCUSED_DIGEST,
+        modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: false,
+      } }, "unexpected preset revision"],
+      ["prompt evidence", { presetActivation: {
+        id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+        modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: true,
+      } }, "inconsistent preset prompt evidence"],
+    ];
+    for (const [label, response, diagnostic] of variants) {
+      const grade = await gradeBenchmarkTrial(caseWith(
+        { kind: "llm_judge", rubric: "First", minScore: 0.5, includeWorkspace: false },
+        { kind: "llm_judge", rubric: "Second", minScore: 0.5, includeWorkspace: false },
+      ), presetWorker(), {
+        judge: presetJudge(), judgePresetsDirectory: "/fixture/judge-presets", targetPreset,
+        judgeTransport: async () => judgeResponse(response),
+      });
+      expect(grade.verdict, label).toBe("unscored");
+      expect(grade.error, label).toContain(diagnostic);
+      expect(grade.assertions.some((entry) => entry.judge !== undefined), label).toBe(false);
+      expect(grade.assertions.every((entry) => entry.skipped === true), label).toBe(true);
+    }
+  });
+
+  it("rejects a preset activation that a preset-less judge reports", async () => {
+    const grade = await gradeBenchmarkTrial(judged(), presetWorker(), {
+      judge: presetJudge({ preset: undefined, presets: undefined }),
+      targetPreset,
+      judgeTransport: async () => judgeResponse({ presetActivation: {
+        id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+        modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: false,
+      } }),
+    });
+    expect(grade.verdict).toBe("unscored");
+    expect(grade.error).toContain("preset activation that was not requested");
+    expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+  });
+
+  it("refuses an unconfigured or unmaterialized judge preset before spawning a judge", async () => {
+    let calls = 0;
+    const unknown = await gradeBenchmarkTrial(judged({ preset: "ghost" }), presetWorker(), {
+      judge: presetJudge(), judgePresetsDirectory: "/fixture/judge-presets", targetPreset,
+      judgeTransport: async () => { calls++; return judgeResponse(); },
+    });
+    expect(unknown.verdict).toBe("unscored");
+    expect(unknown.error).toBe('The judge preset "ghost" is not configured for this suite.');
+    expect(calls).toBe(0);
+
+    const unmaterialized = await gradeBenchmarkTrial(judged(), presetWorker(), {
+      judge: presetJudge(), targetPreset,
+    });
+    expect(unmaterialized.verdict).toBe("unscored");
+    expect(unmaterialized.error).toBe("Judge presets are not materialized for this trial.");
+    expect(unmaterialized.assertions.every((entry) => entry.skipped === true)).toBe(true);
+  });
+
+  it("keeps timeout, infrastructure and contract failures unscored even with valid preset evidence", async () => {
+    const valid = {
+      id: "focused", source: "suite" as const, digest: FOCUSED_DIGEST,
+      modulesDigest: "b".repeat(64), moduleCount: 1, promptVerified: false,
+    };
+    const options = { judge: presetJudge(), judgePresetsDirectory: "/fixture/judge-presets", targetPreset };
+    for (const [factory, diagnostic] of [
+      [async () => { throw new BenchmarkJudgeTransportError("Judge provider route is missing."); }, "route is missing"],
+      [async () => judgeResponse({ status: "timeout", verdict: undefined, presetActivation: valid, diagnostic: "judge timed out" }), "timed out"],
+      [async () => judgeResponse({ status: "infra_error", verdict: undefined, presetActivation: valid, diagnostic: "judge host failed" }), "judge host failed"],
+      [async () => judgeResponse({ verdict: undefined, presetActivation: valid }), "did not contain a verdict"],
+    ] as const) {
+      const grade = await gradeBenchmarkTrial(judged(), presetWorker(), { ...options, judgeTransport: factory });
+      expect(grade.verdict).toBe("unscored");
+      expect(grade.error).toContain(diagnostic);
+      expect(grade.assertions.some((entry) => entry.judge !== undefined)).toBe(false);
+    }
+  });
+
+  it("verifies the target preset evidence before any assertion and never silently scores it", async () => {
+    const cases = caseWith({ kind: "equals", value: "expected" });
+    const matching = await gradeBenchmarkTrial(cases, presetWorker(), { targetPreset });
+    expect(matching.verdict).toBe("pass");
+
+    const expectedActivation = {
+      id: "focused", source: "suite" as const, digest: FOCUSED_DIGEST,
+      modulesDigest: "a".repeat(64), moduleCount: 1, promptVerified: false,
+    };
+    const variants: Array<[string, Partial<BenchmarkWorkerResult> | undefined, string | undefined]> = [
+      ["missing", { presetActivation: undefined }, "did not report the selected agent preset"],
+      ["wrong id", { presetActivation: { ...expectedActivation, id: "strict" } }, "does not match the suite selection"],
+      ["wrong digest", { presetActivation: { ...expectedActivation, digest: STRICT_DIGEST } }, "revision does not match the suite selection"],
+      ["wrong source", { presetActivation: { ...expectedActivation, source: "installed" } }, "revision does not match the suite selection"],
+      ["prompt evidence", { presetActivation: { ...expectedActivation, promptVerified: true } }, "inconsistent preset prompt evidence"],
+    ];
+    for (const [label, overrides, diagnostic] of variants) {
+      const grade = await gradeBenchmarkTrial(cases, presetWorker(overrides), { targetPreset });
+      expect(grade.verdict, label).toBe("unscored");
+      expect(grade.error, label).toContain(diagnostic!);
+      expect(grade.assertions, label).toEqual([]);
+    }
+
+    const unrequested = await gradeBenchmarkTrial(cases, presetWorker());
+    expect(unrequested.verdict).toBe("unscored");
+    expect(unrequested.error).toContain("preset activation that was not requested");
+  });
+
+  it("keeps a prompt-marker mismatch diagnostic on the target preset path", async () => {
+    const marked = { id: "focused", source: "suite" as const, digest: FOCUSED_DIGEST, promptContains: "MARK" };
+    const grade = await gradeBenchmarkTrial(caseWith({ kind: "equals", value: "expected" }), presetWorker({
+      presetActivation: {
+        id: "focused", source: "suite", digest: FOCUSED_DIGEST,
+        modulesDigest: "a".repeat(64), moduleCount: 1, promptVerified: false,
+      },
+    }), { targetPreset: marked });
+    expect(grade.verdict).toBe("unscored");
+    expect(grade.error).toBe("The trial reported inconsistent preset prompt evidence.");
+  });
+});

@@ -6,7 +6,14 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { doctorDshRuntime, resolveDshRuntime } from "../../src/benchmark/hosts/dsh.ts";
-import type { BenchmarkWorkerRequest, BenchmarkWorkerResult } from "../../src/benchmark/types.ts";
+import { canonicalJson, sha256Hex } from "../../src/benchmark/digest.ts";
+import type {
+  BenchmarkPresetDefinition,
+  BenchmarkPresetRef,
+  BenchmarkWorkerRequest,
+  BenchmarkWorkerResult,
+} from "../../src/benchmark/types.ts";
+import { PRESET_TOOL_MARKER, PRESET_TOOL_MODULE, presetDefinition } from "./fixtures/presets.ts";
 import { queryGraphs } from "../../src/graph/query/graph-query.ts";
 import { graphStoreRoot } from "../../src/graph/store/schema.ts";
 
@@ -29,6 +36,14 @@ async function execute(mode: string, options: {
   stopWhen?: { contains?: string; regex?: string };
   roleLines?: string[];
   assets?: Record<string, string>;
+  preset?: {
+    definition?: BenchmarkPresetDefinition;
+    marker?: string;
+    source?: "suite" | "installed";
+    materialize?: "valid" | "missing";
+  };
+  /** Send the preset reference without its directory to exercise the pre-run guard. */
+  incompletePreset?: boolean;
 } = {}): Promise<BenchmarkWorkerResult> {
   const root = await mkdtemp(join(tmpdir(), "rolebox-benchmark-dsh-"));
   temporaryRoots.push(root);
@@ -62,6 +77,22 @@ async function execute(mode: string, options: {
       "model: example-provider/scripted", "",
     ].join("\n"));
   }
+  let preset: BenchmarkPresetRef | undefined;
+  let presetsDirectory: string | undefined;
+  if (options.preset) {
+    const definition = options.preset.definition ?? presetDefinition();
+    presetsDirectory = join(root, "presets");
+    await mkdir(presetsDirectory, { recursive: true });
+    if ((options.preset.materialize ?? "valid") === "valid") {
+      await writeFile(join(presetsDirectory, `${definition.id}.json`), `${canonicalJson(definition)}\n`);
+    }
+    preset = {
+      id: definition.id,
+      source: options.preset.source ?? "suite",
+      digest: sha256Hex(canonicalJson(definition)),
+      ...(options.preset.marker !== undefined ? { promptContains: options.preset.marker } : {}),
+    };
+  }
   const workerTimeoutMs = options.timeoutMs ?? (mode.includes("timeout") ? 100 : 15_000);
   const request: BenchmarkWorkerRequest = {
     protocolVersion: 2, workspace, rolesDirectory, roleId: "fixture", provider: "example-provider", model: "scripted",
@@ -71,6 +102,8 @@ async function execute(mode: string, options: {
     turns: options.turns ?? ["Complete the task."],
     ...(options.stopWhen ? { stopWhen: options.stopWhen } : {}),
     timeoutMs: workerTimeoutMs,
+    ...(preset !== undefined && !options.incompletePreset ? { preset, presetsDirectory } : {}),
+    ...(preset !== undefined && options.incompletePreset ? { preset } : {}),
   };
   const requestPath = join(root, "request.json");
   const resultPath = join(root, "result.json");
@@ -419,4 +452,97 @@ describe.skipIf(!available)("dsh benchmark with a real host and scripted provide
     expect(result.status, result.diagnostic).toBe("completed");
     expect(result.output).toBe("fixture complete");
   }, 45_000);
+});
+
+describe.skipIf(!available)("dsh benchmark real target agent preset", () => {
+  const roleMarker = "Follow the isolated benchmark role.";
+
+  it("mounts the selected preset and keeps the role prompt stacked on top of it", async () => {
+    const result = await execute("preset", {
+      config: { roleMarker, presetTools: ["read", "write", "edit"] },
+      preset: { definition: presetDefinition(), marker: PRESET_TOOL_MARKER },
+      timeoutMs: 30_000,
+    });
+    expect(result.status, result.diagnostic).toBe("completed");
+    // The scripted provider only emits this when the role prompt and the
+    // preset's own tool rows both reached the real request.
+    expect(result.output).toBe("PRESET_AND_ROLE_EFFECTIVE");
+    expect(result.activation).toMatchObject({ roleId: "fixture", provider: "example-provider", model: "scripted" });
+    expect(result.presetActivation).toMatchObject({
+      id: "focused", source: "suite", promptVerified: true,
+    });
+    expect(result.presetActivation!.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.presetActivation!.modulesDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(result.presetActivation!.moduleCount).toBeGreaterThanOrEqual(1);
+    expect(result.terminationConfirmed).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("focused.json");
+  }, 60_000);
+
+  it("rejects a declared marker that never reaches the real system prompt", async () => {
+    const result = await execute("preset", {
+      config: { roleMarker, presetTools: ["read"] },
+      preset: { definition: presetDefinition(), marker: "PRESET_MARKER_NOT_IN_PROMPT" },
+      timeoutMs: 30_000,
+    });
+    expect(result.status).toBe("invalid");
+    expect(result.output).toBe("");
+    expect(result.activation).toBeUndefined();
+    expect(result.turns).toEqual([]);
+    expect(result.diagnostic).toContain("does not contain the preset's declared prompt marker");
+    // Composition itself was verified; only the prompt proof failed.
+    expect(result.presetActivation).toMatchObject({ id: "focused", promptVerified: true });
+    expect(result.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies an unusable preset row as invalid instead of silently running without the preset", async () => {
+    const result = await execute("preset", {
+      config: { roleMarker, presetTools: [] },
+      preset: {
+        definition: { id: "focused", plugins: [{ name: "preset-module-not-installed", config: {} }] },
+        marker: PRESET_TOOL_MARKER,
+      },
+      timeoutMs: 30_000,
+    });
+    expect(result.status).toBe("invalid");
+    expect(result.output).toBe("");
+    expect(result.activation).toBeUndefined();
+    expect(result.presetActivation).toBeUndefined();
+    expect(result.diagnostic).toContain("not usable");
+    expect(result.diagnostic).not.toContain(process.cwd());
+    expect(result.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies a missing materialized definition as an infrastructure fault", async () => {
+    const result = await execute("preset", {
+      config: { roleMarker, presetTools: [] },
+      preset: { definition: presetDefinition(), materialize: "missing" },
+      timeoutMs: 30_000,
+    });
+    expect(result.status).toBe("infra_error");
+    expect(result.output).toBe("");
+    expect(result.presetActivation).toBeUndefined();
+    expect(result.diagnostic).toContain("could not be read");
+    expect(result.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("rejects an incomplete preset request and a conflicting role model before a model request", async () => {
+    const incomplete = await execute("preset", {
+      config: { roleMarker, presetTools: [] },
+      preset: { definition: presetDefinition() },
+      incompletePreset: true,
+    });
+    expect(incomplete.status).toBe("invalid");
+    expect(incomplete.diagnostic).toBe("The agent preset request is incomplete.");
+
+    const conflict = await execute("preset", {
+      model: "different-model",
+      config: { roleMarker, presetTools: [] },
+      preset: { definition: presetDefinition() },
+      timeoutMs: 30_000,
+    });
+    expect(conflict.status).toBe("invalid");
+    expect(conflict.diagnostic).toContain("conflicts");
+    expect(conflict.presetActivation).toBeUndefined();
+    expect(conflict.activation).toBeUndefined();
+  }, 60_000);
 });

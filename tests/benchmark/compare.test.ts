@@ -356,3 +356,57 @@ describe("benchmark judge role compatibility", () => {
     expect(html).toContain("judge-provider/judge-model (role: judge)");
   });
 });
+
+describe("benchmark agent preset compatibility", () => {
+  const FOCUSED = { id: "focused", source: "suite" as const, digest: "f".repeat(64) };
+  const STRICT = { id: "strict", source: "installed" as const, digest: "c".repeat(64) };
+  const judgeRoute = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+
+  function presetRun(id: string, outcomes = [true, false, false, false], overrides: Partial<BenchmarkRunRecord> = {}) {
+    const value = run(id, outcomes);
+    return {
+      ...value,
+      targetPreset: FOCUSED,
+      judge: { ...judgeRoute, preset: "focused", presets: [FOCUSED, STRICT] },
+      ...overrides,
+      id,
+    };
+  }
+
+  it("renders target and judge preset identity in the offline comparison HTML", () => {
+    const comparison = compareBenchmarkRuns(presetRun("baseline"), presetRun("candidate", [true, true, true, false]));
+    expect(comparison.compatibility).toEqual({ status: "comparable", reasons: [] });
+    expect(comparison.baseline.targetPreset).toEqual(FOCUSED);
+    expect(comparison.candidate.judge).toMatchObject({ preset: "focused", presets: [FOCUSED, STRICT] });
+    const html = renderBenchmarkComparisonHtml(comparison);
+    expect(html).toContain("Target preset");
+    expect(html).toContain(`focused (suite); <code>${FOCUSED.digest}</code>`);
+    expect(html).toContain(`presets: focused/${FOCUSED.digest}, strict/${STRICT.digest}; default focused`);
+    expect(html).toContain("+50.0 pp");
+  });
+
+  it("treats a changed preset condition as incompatible through the suite digest", () => {
+    const baseline = presetRun("baseline");
+    const candidate = presetRun("candidate", [true, true, true, false], {
+      suiteDigest: "b".repeat(64),
+      targetPreset: { ...FOCUSED, digest: "a".repeat(64) },
+      judge: { ...judgeRoute, preset: "focused", presets: [{ ...FOCUSED, digest: "a".repeat(64) }, STRICT] },
+    });
+    const result = compareBenchmarkRuns(baseline, candidate);
+    expect(result.compatibility.status).toBe("incompatible");
+    expect(result.compatibility.reasons.join(" ")).toContain("Suite identity or frozen non-role conditions differ");
+    expect(result.successRateDelta).toBeNull();
+    expect(result.warnings.join(" ")).not.toContain("preset");
+  });
+
+  it("keeps a preset-less comparison free of preset conditions and warnings", () => {
+    const result = compareBenchmarkRuns(run("baseline"), run("candidate", [true, true, true, false]));
+    expect(result.baseline.targetPreset).toBeUndefined();
+    expect(result.baseline.judge).toBeUndefined();
+    const html = renderBenchmarkComparisonHtml(result);
+    expect(html).toContain("<dt>Target preset</dt><dd>none</dd>");
+    expect(html).not.toContain("default preset");
+    expect(html).not.toContain("presets:");
+    expect(result.warnings.join(" ")).not.toContain("preset");
+  });
+});

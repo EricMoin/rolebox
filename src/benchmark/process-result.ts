@@ -1,9 +1,11 @@
 import type {
+  BenchmarkPresetActivation,
   BenchmarkTurnOutput,
   BenchmarkWorkerRequest,
   BenchmarkWorkerResult,
 } from "./types.ts";
 import { parseBenchmarkObservations } from "./observations.ts";
+import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 
 const workerStatuses = new Set(["completed", "task_failure", "task_timeout", "infra_error", "invalid", "cancelled"]);
 const stopReasons = new Set(["turns_complete", "stop_when", "turn_failed", "not_started"]);
@@ -32,6 +34,11 @@ export interface ParsedWorkerUsage {
 export type ActivationReading =
   | { readonly kind: "absent" }
   | { readonly kind: "present"; readonly activation: NonNullable<BenchmarkWorkerResult["activation"]> }
+  | undefined;
+
+export type PresetActivationReading =
+  | { readonly kind: "absent" }
+  | { readonly kind: "present"; readonly activation: BenchmarkPresetActivation }
   | undefined;
 
 export type RuntimeReading =
@@ -127,6 +134,34 @@ export function parseWorkerActivation(
   };
 }
 
+/**
+ * Validate preset composition evidence. A result that omits it although a
+ * preset was requested is retained and left to grading, which reports an
+ * unscored trial with a precise error; a malformed envelope is a protocol
+ * failure.
+ */
+export function parseWorkerPresetActivation(value: unknown): PresetActivationReading {
+  if (value === undefined) return { kind: "absent" };
+  if (!isObject(value)) return;
+  if (typeof value.id !== "string" || !BENCHMARK_PRESET_ID_PATTERN.test(value.id)) return;
+  if (value.source !== "suite" && value.source !== "installed") return;
+  if (typeof value.digest !== "string" || !/^[a-f0-9]{64}$/.test(value.digest)) return;
+  if (typeof value.modulesDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.modulesDigest)) return;
+  if (typeof value.moduleCount !== "number" || !Number.isSafeInteger(value.moduleCount) || value.moduleCount < 0) return;
+  if (typeof value.promptVerified !== "boolean") return;
+  return {
+    kind: "present",
+    activation: {
+      id: value.id,
+      source: value.source,
+      digest: value.digest,
+      modulesDigest: value.modulesDigest,
+      moduleCount: value.moduleCount,
+      promptVerified: value.promptVerified,
+    },
+  };
+}
+
 export function parseWorkerRuntime(value: unknown): RuntimeReading {
   if (value === undefined) return { kind: "absent" };
   if (!isObject(value) || typeof value.dshVersion !== "string" ||
@@ -154,6 +189,8 @@ export function parseWorkerResult(
   const activation = parseWorkerActivation(record.activation, request);
   if (activation === undefined) return undefined;
   if (envelope.status === "completed" && activation.kind === "absent") return undefined;
+  const presetActivation = parseWorkerPresetActivation(record.presetActivation);
+  if (presetActivation === undefined) return undefined;
   const runtime = parseWorkerRuntime(record.runtime);
   if (runtime === undefined) return undefined;
   let observations: BenchmarkWorkerResult["observations"];
@@ -176,6 +213,7 @@ export function parseWorkerResult(
       source: usage.source as "host" | "unavailable",
     },
     ...(activation.kind === "present" ? { activation: activation.activation } : {}),
+    ...(presetActivation.kind === "present" ? { presetActivation: presetActivation.activation } : {}),
     ...(runtime.kind === "present" ? { runtime: runtime.runtime } : {}),
     ...(observations ? { observations } : {}),
     ...(envelope.diagnostic === undefined ? {} : { diagnostic: envelope.diagnostic }),

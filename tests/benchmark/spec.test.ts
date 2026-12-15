@@ -4,8 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dump } from "js-yaml";
 import { loadBenchmarkSuite } from "../../src/benchmark/spec.ts";
+import { describeBenchmarkPresetSelection, loadPresetDialect, selectedBenchmarkPresets } from "../../src/benchmark/preset.ts";
 import type { BenchmarkCase } from "../../src/benchmark/types.ts";
+import { presetDeclaration, PRESET_TOOL_MODULE } from "./fixtures/presets.ts";
 
+const presetDialect = await loadPresetDialect().then(() => true, () => false);
 let directory: string;
 let source: Record<string, any>;
 const exampleCase: BenchmarkCase = { id: "one", prompt: "Say hello", assertions: [{ kind: "equals", value: "hello" }] };
@@ -842,5 +845,279 @@ describe("benchmark judge roles", () => {
       judge: { provider: "example-provider", model: "model-name", role: "./roles/judge" },
       graders: [sample({ verdict: "pass", score: 0.9, reason: "ok", evidence: [] }, llm({ role: "ghost" }))],
     })).toBe('Grader line 1 references unknown judge role "ghost"; valid judge roles: judge, reviewer, role');
+  });
+});
+
+describe.skipIf(!presetDialect)("benchmark agent presets", () => {
+  const llm = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    kind: "llm_judge", rubric: "The answer is correct.", minScore: 0.5, includeWorkspace: false, ...extra,
+  });
+  const judgePlugin = { module: "example-plugin", config: {} };
+
+  async function localPreset(name: string, id: string, options: { rowId?: string; plugins?: unknown[]; marker?: string } = {}): Promise<string> {
+    await mkdir(join(directory, "presets"), { recursive: true });
+    const file = join(directory, "presets", `${name}.patch.yml`);
+    await writeFile(file, presetDeclaration({ id, rowId: options.rowId, plugins: options.plugins }));
+    return `./presets/${name}.patch.yml`;
+  }
+
+  async function loadPresetSuite(options: {
+    presets?: Record<string, unknown>;
+    targetPreset?: string;
+    judge?: Record<string, unknown>;
+    cases?: unknown[];
+    graders?: unknown[];
+  } = {}): Promise<Awaited<ReturnType<typeof loadBenchmarkSuite>>> {
+    source = {
+      ...source,
+      target: { ...source.target, ...(options.targetPreset !== undefined ? { preset: options.targetPreset } : {}) },
+    };
+    if (options.presets === undefined) delete source.presets;
+    else source.presets = options.presets;
+    if (options.judge === undefined) {
+      delete source.judge;
+      source.host = { plugins: [], env: [] };
+    } else {
+      source.judge = options.judge;
+      // A judge requires effective provider plugins; the host group supplies
+      // them unless the judge declares its own.
+      source.host = { plugins: [judgePlugin], env: [] };
+    }
+    if (options.graders === undefined) delete source.graders;
+    else source.graders = "graders.jsonl";
+    await save();
+    await writeFile(join(directory, "cases.jsonl"), `${(options.cases ?? [exampleCase]).map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    if (options.graders !== undefined) {
+      await writeFile(join(directory, "graders.jsonl"), `${options.graders.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+    }
+    return loadBenchmarkSuite(directory);
+  }
+
+  async function loadPresetError(options: Parameters<typeof loadPresetSuite>[0]): Promise<string> {
+    try { await loadPresetSuite(options); return "the suite was accepted"; }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  it("freezes suite-local declarations and resolves the target and judge selections", async () => {
+    const focused = await localPreset("focused", "focused");
+    const strict = await localPreset("strict", "strict", { rowId: "preset-strict" });
+    const loaded = await loadPresetSuite({
+      presets: { local: [{ file: focused }, { file: strict }], expectPromptContains: { focused: "Use the read tool" } },
+      targetPreset: "focused",
+      judge: {
+        provider: "example-provider", model: "model-name",
+        preset: "strict", presets: ["focused"],
+      },
+      cases: [exampleCase, { id: "judged", prompt: "Explain.", assertions: [llm({ preset: "focused" })] }],
+    });
+    expect(loaded.presets?.map((preset) => [preset.id, preset.source, preset.requiredModules]))
+      .toEqual([["focused", "suite", [PRESET_TOOL_MODULE]], ["strict", "suite", [PRESET_TOOL_MODULE]]]);
+    expect(loaded.presetSelection).toEqual({
+      target: "focused",
+      judge: { default: "strict", selected: ["focused", "strict"] },
+    });
+    expect(loaded.judge?.presets?.map((preset) => preset.id)).toEqual(["focused", "strict"]);
+    expect(loaded.judge?.presets?.every((preset) => preset.source === "suite" && /^[a-f0-9]{64}$/.test(preset.digest))).toBe(true);
+    expect(selectedBenchmarkPresets(loaded).map((preset) => preset.id)).toEqual(["focused", "strict"]);
+    expect(describeBenchmarkPresetSelection(loaded).selected.map((preset) => [preset.id, preset.promptVerified]))
+      .toEqual([["focused", true], ["strict", false]]);
+    expect(JSON.stringify(loaded.judge)).not.toContain(".patch.yml");
+  });
+
+  it("rejects unknown, duplicate and unconfigured preset selections at load", async () => {
+    const focused = await localPreset("focused", "focused");
+    const presets = { local: [{ file: focused }] };
+    expect(await loadPresetError({ presets, targetPreset: "ghost" }))
+      .toBe('target.preset references unknown agent preset "ghost"; available agent presets: focused');
+    expect(await loadPresetError({ targetPreset: "focused" }))
+      .toBe("Suite configuration selects an agent preset but declares no presets block");
+    expect(await loadPresetError({
+      presets, judge: { provider: "example-provider", model: "model-name", preset: "ghost" },
+    })).toBe('judge.preset references unknown agent preset "ghost"; available agent presets: focused');
+    expect(await loadPresetError({
+      presets,
+      judge: { provider: "example-provider", model: "model-name" },
+      cases: [{ id: "judged", prompt: "Explain.", assertions: [llm({ preset: "ghost" })] }],
+    })).toBe('Case line 1 references unknown agent preset "ghost"; available agent presets: focused');
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }, { file: focused }] },
+    })).toBe('Agent preset "focused" is declared more than once; preset ids must be unique across all sources');
+    expect(await loadPresetError({
+      presets, judge: { provider: "example-provider", model: "model-name", presets: ["focused", "focused"] },
+    })).toBe("judge.presets must not contain duplicate agent preset ids");
+    expect(await loadPresetError({ presets: { expectPromptContains: { focused: "MARK" } } }))
+      .toContain('presets.expectPromptContains references unknown agent preset "focused"; available agent presets: none');
+  });
+
+  it("applies the suite path policy to every local declaration file", async () => {
+    await mkdir(join(directory, "presets"), { recursive: true });
+    const target = await localPreset("target", "focused");
+    await symlink(join(directory, "presets", "target.patch.yml"), join(directory, "linked.patch.yml"));
+    const presets = (file: string) => ({ local: [{ file }] });
+    expect(await loadPresetError({ presets: presets("./linked.patch.yml") })).toBe("presets.local[0] must not use symlinks");
+    expect(await loadPresetError({ presets: presets("../outside.patch.yml") })).toBe("presets.local[0] must stay inside the suite directory");
+    expect(await loadPresetError({ presets: presets("./.rolebox/focused.patch.yml") })).toBe("presets.local[0] must not use the reserved .rolebox namespace");
+    expect(await loadPresetError({ presets: presets("./presets/missing.patch.yml") })).toBe("presets.local[0] must be an existing file inside the suite directory");
+    expect(target).toBe("./presets/target.patch.yml");
+
+    await writeFile(join(directory, "presets", "big.patch.yml"), `# ${"x".repeat(262_144)}\n`);
+    expect(await loadPresetError({ presets: presets("./presets/big.patch.yml") })).toBe("presets.local[0] must be a file no larger than 262144 bytes");
+  });
+
+  it("loads explicit installed declarations and applies override patches in order", async () => {
+    await mkdir(join(directory, "install"), { recursive: true });
+    await writeFile(join(directory, "install", "standard.patch.yml"),
+      presetDeclaration({ id: "focused", rowId: "preset-standard" }));
+    await writeFile(join(directory, "install", "override.patch.yml"), [
+      "- id: preset-standard",
+      "  config:",
+      "    id: focused",
+      "    name: Overridden",
+      "    plugins:",
+      "      - name: \"@deepseek-ai/dsh-tool-todo\"",
+      "        config: { allowParallelInProgress: false }",
+      "",
+    ].join("\n"));
+    const loaded = await loadPresetSuite({
+      presets: { installed: [{ declaration: "./install/standard.patch.yml", patches: ["./install/override.patch.yml"] }] },
+      targetPreset: "focused",
+    });
+    expect(loaded.presets?.[0]).toMatchObject({
+      id: "focused", source: "installed", requiredModules: ["@deepseek-ai/dsh-tool-todo"],
+    });
+    expect(loaded.presets?.[0]?.definition.name).toBe("Overridden");
+    expect(loaded.presets?.[0]?.files.map((file) => file.role)).toEqual(["declaration", "patch"]);
+    expect(loaded.digest).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("rejects literal credentials and non-reproducible row modules at load", async () => {
+    const focused = await localPreset("focused", "focused");
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }] },
+      targetPreset: "focused",
+    })).toBe("the suite was accepted");
+    const credential = await localPreset("credential", "credential", {
+      plugins: [{ name: PRESET_TOOL_MODULE, config: { apiKey: "literal-secret" } }],
+    });
+    const credentialError = await loadPresetError({ presets: { local: [{ file: credential }] } });
+    expect(credentialError).toContain("credential fields must use environment or loader expression references");
+    expect(credentialError).not.toContain("literal-secret");
+    const relative = await localPreset("relative", "relative", { plugins: [{ name: "./plugin.ts", config: {} }] });
+    expect(await loadPresetError({ presets: { local: [{ file: relative }] } }))
+      .toContain("preset plugin rows must name packages resolvable from the configured dsh runtime");
+  });
+
+  it("keys selected preset content, selection and markers into the suite digest only when selected", async () => {
+    const focused = await localPreset("focused", "focused");
+    const strict = await localPreset("strict", "strict", { rowId: "preset-strict" });
+    const declarations = { local: [{ file: focused }, { file: strict }] };
+
+    const unselected = await loadPresetSuite({ presets: declarations });
+    const plain = await loadPresetSuite({});
+    // Declared but unselected presets are syntax-checked yet inert.
+    expect(unselected.digest).toBe(plain.digest);
+    expect(selectedBenchmarkPresets(unselected)).toEqual([]);
+
+    const target = await loadPresetSuite({ presets: declarations, targetPreset: "focused" });
+    expect(target.digest).not.toBe(plain.digest);
+
+    // Editing an unselected declaration keeps the digest; editing the selected
+    // one changes it.
+    await writeFile(join(directory, "presets", "strict.patch.yml"),
+      presetDeclaration({ id: "strict", rowId: "preset-strict", plugins: [{ name: PRESET_TOOL_MODULE, config: { changed: true } }] }));
+    expect((await loadPresetSuite({ presets: declarations, targetPreset: "focused" })).digest).toBe(target.digest);
+    await writeFile(join(directory, "presets", "focused.patch.yml"),
+      presetDeclaration({ id: "focused", plugins: [{ name: PRESET_TOOL_MODULE, config: { changed: true } }] }));
+    const changed = await loadPresetSuite({ presets: declarations, targetPreset: "focused" });
+    expect(changed.digest).not.toBe(target.digest);
+
+    const marked = await loadPresetSuite({
+      presets: { ...declarations, expectPromptContains: { focused: "Use the read tool" } }, targetPreset: "focused",
+    });
+    expect(marked.digest).not.toBe(changed.digest);
+    const remarked = await loadPresetSuite({
+      presets: { ...declarations, expectPromptContains: { focused: "Use the read tool." } }, targetPreset: "focused",
+    });
+    expect(remarked.digest).not.toBe(marked.digest);
+
+    // Judge selection is a condition even when the target is unchanged.
+    const judgeBase = await loadPresetSuite({
+      presets: declarations, targetPreset: "focused",
+      judge: { provider: "example-provider", model: "model-name" },
+    });
+    const judgeSelected = await loadPresetSuite({
+      presets: declarations, targetPreset: "focused",
+      judge: { provider: "example-provider", model: "model-name", preset: "focused" },
+    });
+    expect(judgeSelected.digest).not.toBe(judgeBase.digest);
+  });
+
+  it("bounds the marker count, the marker length and the preset id grammar", async () => {
+    const focused = await localPreset("focused", "focused");
+    const markers = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`preset-${index}`, "MARK"]));
+    expect(await loadPresetError({ presets: { local: [{ file: focused }], expectPromptContains: markers } }))
+      .toBe("presets.expectPromptContains exceeds the 16-marker limit");
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }], expectPromptContains: { focused: "M".repeat(201) } },
+    })).toContain("invalid or unsupported fields");
+    const badId = await localPreset("bad", "bad id");
+    expect(await loadPresetError({ presets: { local: [{ file: badId }] } }))
+      .toContain("declares an invalid agent preset id");
+    expect(await loadPresetError({ presets: { local: Array.from({ length: 17 }, () => ({ file: focused })) } }))
+      .toContain("invalid or unsupported fields");
+    expect(await loadPresetError({
+      presets: { installed: [{ declaration: "./install/a.patch.yml", patches: Array.from({ length: 9 }, () => "./install/p.patch.yml") }] },
+    })).toContain("invalid or unsupported fields");
+  });
+
+  it("rejects a selected assertion or grader preset without a presets block", async () => {
+    expect(await loadPresetError({
+      judge: { provider: "example-provider", model: "model-name" },
+      cases: [{ id: "judged", prompt: "Explain.", assertions: [llm({ preset: "focused" })] }],
+    })).toBe("Suite configuration selects an agent preset but declares no presets block");
+    expect(await loadPresetError({
+      graders: [{
+        id: "judge-preset", assertion: llm(), input: { output: "answer" },
+        expect: { passed: true, verdict: "pass", judge: { verdict: "pass", score: 0.9, reason: "ok", evidence: [], preset: "focused" } },
+      }],
+      judge: { provider: "example-provider", model: "model-name" },
+    })).toBe('Grader line 1 references unknown agent preset "focused"; available agent presets: none');
+  });
+
+  it("lets a grader sample add a judge preset and rejects inconsistent preset expectations", async () => {
+    const focused = await localPreset("focused", "focused");
+    const strict = await localPreset("strict", "strict", { rowId: "preset-strict" });
+    const sample = (expected: Record<string, unknown>, assertion: Record<string, unknown> = llm()): Record<string, unknown> => ({
+      id: "judge-preset", assertion, input: { output: "answer" },
+      expect: { passed: true, verdict: "pass", judge: { verdict: "pass", score: 0.9, reason: "ok", evidence: [], ...expected } },
+    });
+    const loaded = await loadPresetSuite({
+      presets: { local: [{ file: focused }, { file: strict }] },
+      judge: { provider: "example-provider", model: "model-name" },
+      graders: [sample({ preset: "focused", activatedPreset: "focused" }, llm({ preset: "focused" }))],
+    });
+    expect(loaded.presetSelection?.judge).toEqual({ selected: ["focused"] });
+    expect(loaded.judge?.presets?.map((preset) => preset.id)).toEqual(["focused"]);
+
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }, { file: strict }] },
+      judge: { provider: "example-provider", model: "model-name", preset: "focused" },
+      graders: [sample({ preset: "strict" })],
+    })).toBe('Grader line 1 expects judge preset "strict" but the suite resolves "focused"');
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }] },
+      judge: { provider: "example-provider", model: "model-name", preset: "focused" },
+      graders: [sample({ activatedPreset: "focused" })],
+    })).toBe("Grader line 1 requires expect.judge.preset when it declares activatedPreset");
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }] },
+      judge: { provider: "example-provider", model: "model-name", preset: "focused" },
+      graders: [sample({ preset: "ghost" })],
+    })).toBe('Grader line 1 references unknown agent preset "ghost"; available agent presets: focused');
+    expect(await loadPresetError({
+      presets: { local: [{ file: focused }] },
+      judge: { provider: "example-provider", model: "model-name", preset: "focused" },
+      graders: [sample({ preset: "focused", activatedPreset: "ghost" })],
+    })).toBe('Grader line 1 references unknown agent preset "ghost"; available agent presets: focused');
   });
 });

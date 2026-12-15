@@ -310,3 +310,27 @@ describe.skipIf(process.platform === "win32")("benchmark process worker", () => 
     expect(result.terminationConfirmed).toBe(true);
   });
 });
+
+describe.skipIf(process.platform === "win32")("benchmark process preset preflight", () => {
+  const preset = { id: "focused", source: "suite" as const, digest: "a".repeat(64) };
+
+  it("rejects an incomplete or malformed preset request before spawning a worker", async () => {
+    // A missing worker proves the transport never reached the spawn path: a
+    // spawn would produce an infrastructure error instead of this diagnostic.
+    const workerPath = join(tmpdir(), "rolebox-no-such-preset-worker.ts");
+    for (const [overrides, diagnostic] of [
+      [{ preset }, "must pair a preset reference with a presets directory"],
+      [{ presetsDirectory: "/presets" }, "must pair a preset reference with a presets directory"],
+      [{ preset: { ...preset, id: "-focused" }, presetsDirectory: "/presets" }, "target preset reference is invalid"],
+      [{ preset: { ...preset, digest: "A".repeat(64) }, presetsDirectory: "/presets" }, "target preset reference is invalid"],
+      [{ preset: { ...preset, source: "profile" as never }, presetsDirectory: "/presets" }, "target preset reference is invalid"],
+      [{ preset, presetsDirectory: "relative/presets" }, "target presets directory must be an absolute path"],
+    ] as const) {
+      const result = await runBenchmarkWorker({ ...request(), ...overrides }, { workerPath });
+      expect(result.status, JSON.stringify(overrides)).toBe("invalid");
+      expect(result.diagnostic, JSON.stringify(overrides)).toContain(diagnostic);
+      expect(result.terminationConfirmed).toBe(true);
+      expect(result.turns).toEqual([]);
+    }
+  });
+});

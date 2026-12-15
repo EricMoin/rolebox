@@ -31,6 +31,23 @@ switch (mode) {
       promptDigest: "a".repeat(64),
     },
   }); break;
+  case "preset-activation": {
+    // Echo the requested preset revision so the parent can verify a real child
+    // transport keeps the composition evidence end to end.
+    const preset = request.preset!;
+    await write({
+      ...base,
+      presetActivation: {
+        id: preset.id,
+        source: preset.source,
+        digest: preset.digest,
+        modulesDigest: "b".repeat(64),
+        moduleCount: 2,
+        promptVerified: preset.promptContains !== undefined,
+      },
+    });
+    break;
+  }
   case "hang":
     process.on("SIGTERM", () => {});
     setInterval(() => {}, 1_000);

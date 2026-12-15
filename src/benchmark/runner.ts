@@ -3,6 +3,12 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { gradeBenchmarkResult, gradeBenchmarkTrial } from "./grading.ts";
+import {
+  assertBenchmarkPresets,
+  materializeBenchmarkPresets,
+  presetRef,
+  selectedBenchmarkPresets,
+} from "./preset.ts";
 import type { BenchmarkJudgeTransport } from "./judge.ts";
 import { runBenchmarkWorker } from "./process.ts";
 import {
@@ -113,6 +119,19 @@ export async function runBenchmark(
   options: BenchmarkRunOptions,
 ): Promise<{ record: BenchmarkRunRecord; directory: string }> {
   const outputDirectory = await assertBenchmarkInputsOutputDirectory(loaded, options.outputDirectory);
+  // Re-verify every selected preset (declaration digest, runtime module
+  // resolution) before the run record exists, so a changed or unresolvable
+  // preset aborts instead of leaving a half-described run behind.
+  await assertBenchmarkPresets(loaded);
+  const selectedPresets = selectedBenchmarkPresets(loaded);
+  const targetPreset = loaded.presetSelection?.target === undefined
+    ? undefined
+    : selectedPresets.find((candidate) => candidate.id === loaded.presetSelection!.target);
+  const targetPresetRef = targetPreset === undefined ? undefined : presetRef(targetPreset);
+  const judgePresetRefs = loaded.judge?.presets ?? [];
+  const presetMarkers = Object.fromEntries(selectedPresets
+    .filter((preset) => preset.promptContains !== undefined)
+    .map((preset) => [preset.id, preset.promptContains!]));
   const snapshot = await snapshotBenchmarkRoles(
     loaded.roleDirectory,
     loaded.roleDirectories.slice(1),
@@ -147,6 +166,9 @@ export async function runBenchmark(
     startedAt: new Date().toISOString(), status: "running", isolation: "trusted-process",
     plannedTrials: cases.length * suite.run.repetitions,
     caseIds: cases.map(item => item.id), repetitions: suite.run.repetitions,
+    ...(targetPresetRef !== undefined
+      ? { targetPreset: { id: targetPresetRef.id, source: targetPresetRef.source, digest: targetPresetRef.digest } }
+      : {}),
     ...(loaded.judge ? {
       judge: {
         provider: loaded.judge.provider,
@@ -154,6 +176,12 @@ export async function runBenchmark(
         timeoutMs: loaded.judge.timeoutMs,
         ...(judgeRoleSnapshots
           ? { role: loaded.judge.role ?? null, roles: judgeRoleSnapshots.map((role) => ({ id: role.roleId, digest: role.digest })) }
+          : {}),
+        ...(judgePresetRefs.length > 0
+          ? {
+            preset: loaded.judge.preset ?? null,
+            presets: judgePresetRefs.map(({ id, source, digest }) => ({ id, source, digest })),
+          }
           : {}),
       },
     } : {}),
@@ -172,6 +200,9 @@ export async function runBenchmark(
   try {
     store.create(record);
     await materializeBenchmarkRoles(snapshot, join(directory, "snapshot", "roles"));
+    if (selectedPresets.length > 0) {
+      await materializeBenchmarkPresets(selectedPresets, join(directory, "snapshot", "presets"));
+    }
     if (judgeRoleSnapshots) {
       await materializeBenchmarkRoleSnapshots(judgeRoleSnapshots, join(directory, "snapshot", "judge-roles"));
     }
@@ -197,7 +228,27 @@ export async function runBenchmark(
       primaryRoleId: loaded.primaryRoleId,
       roles: record.roles,
       roleDigest: snapshot.digest,
-      target: { host: suite.target.host, provider: suite.target.provider, model: suite.target.model },
+      target: {
+        host: suite.target.host,
+        provider: suite.target.provider,
+        model: suite.target.model,
+        ...(targetPresetRef !== undefined
+          ? { preset: { id: targetPresetRef.id, source: targetPresetRef.source, digest: targetPresetRef.digest } }
+          : {}),
+      },
+      ...(selectedPresets.length > 0
+        ? {
+          presets: {
+            selected: selectedPresets.map((preset) => ({
+              id: preset.id,
+              source: preset.source,
+              digest: preset.digest,
+              modules: preset.requiredModules,
+            })),
+            ...(Object.keys(presetMarkers).length > 0 ? { expectPromptContains: presetMarkers } : {}),
+          },
+        }
+        : {}),
       host: {
         moduleRootConfigured: !!suite.host.moduleRoot,
         env: suite.host.env,
@@ -214,6 +265,12 @@ export async function runBenchmark(
             ? {
               role: loaded.judge.role ?? null,
               roles: loaded.judge.roles.map(({ id, reference, source, digest }) => ({ id, reference, source, digest })),
+            }
+            : {}),
+          ...(judgePresetRefs.length > 0
+            ? {
+              preset: loaded.judge.preset ?? null,
+              presets: judgePresetRefs.map(({ id, source, digest }) => ({ id, source, digest })),
             }
             : {}),
         }
@@ -248,10 +305,12 @@ export async function runBenchmark(
           try {
             const workspace = join(root, "workspace");
             const rolesDirectory = join(root, "roles");
+            const presetsDirectory = join(root, "presets");
             const input = job.item.workspace ? workspaces?.[job.item.id] : undefined;
             if (input) await materializeBenchmarkFiles(input.fixture, workspace);
             else await mkdir(workspace, { mode: 0o700 });
             await materializeBenchmarkRoles(snapshot, rolesDirectory);
+            if (selectedPresets.length > 0) await materializeBenchmarkPresets(selectedPresets, presetsDirectory);
             terminationConfirmed = false;
             result = await execute({
               protocolVersion: 2,
@@ -265,6 +324,9 @@ export async function runBenchmark(
               ...(job.item.stopWhen ? { stopWhen: job.item.stopWhen } : {}),
               timeoutMs: suite.run.timeoutMs,
               ...(input ? { workspaceTask: true } : {}),
+              ...(targetPresetRef !== undefined
+                ? { preset: targetPresetRef, presetsDirectory }
+                : {}),
             }, { signal: controller.signal });
             terminationConfirmed = result.terminationConfirmed;
             if (!result.terminationConfirmed) {
@@ -296,6 +358,10 @@ export async function runBenchmark(
                     ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
                     ...(evidence ? { workspaceSummary: workspaceSummary(evidence) } : {}),
                     ...(judgeRoleSnapshots ? { judgeRolesDirectory: join(directory, "snapshot", "judge-roles") } : {}),
+                    ...(judgePresetRefs.length > 0
+                      ? { judgePresetsDirectory: join(directory, "snapshot", "presets") }
+                      : {}),
+                    ...(targetPresetRef !== undefined ? { targetPreset: targetPresetRef } : {}),
                     ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
                   }), secretValues);
                   if (grade.terminationConfirmed === false) { terminationConfirmed = false; controller.abort(); }
@@ -312,6 +378,10 @@ export async function runBenchmark(
                   ...(loaded.judge ? { judge: loaded.judge } : {}),
                   ...(suite.host.moduleRoot ? { judgeModuleRoot: suite.host.moduleRoot } : {}),
                   ...(judgeRoleSnapshots ? { judgeRolesDirectory: join(directory, "snapshot", "judge-roles") } : {}),
+                  ...(judgePresetRefs.length > 0
+                    ? { judgePresetsDirectory: join(directory, "snapshot", "presets") }
+                    : {}),
+                  ...(targetPresetRef !== undefined ? { targetPreset: targetPresetRef } : {}),
                   ...(options.judgeTransport ? { judgeTransport: options.judgeTransport } : {}),
                 }), secretValues);
               } catch {

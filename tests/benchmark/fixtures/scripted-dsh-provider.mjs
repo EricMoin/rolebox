@@ -303,6 +303,50 @@ export async function apply(ctx, config) {
         yield { type: "finish", reason: { kind: "stop" } };
         return;
       }
+      if (config.mode === "preset") {
+        // Target-preset seam: a preset is effective only when its own rows
+        // reached the real model request (tool evidence) and the rolebox role
+        // prompt is still present (stacking evidence).
+        const systemParts = [options.system ?? ""];
+        for (const message of options.messages ?? []) {
+          if (message.role === "system") systemParts.push(messageText([message]));
+        }
+        const prompt = systemParts.filter(Boolean).join("\n");
+        const tools = Array.isArray(options.tools)
+          ? options.tools.map(tool => tool?.name ?? tool?.function?.name).filter(Boolean)
+          : [];
+        const roleOk = !config.roleMarker || prompt.includes(config.roleMarker);
+        const presetTools = config.presetTools ?? [];
+        const toolsOk = presetTools.every(name => tools.includes(name));
+        const text = roleOk && toolsOk
+          ? (config.response ?? "PRESET_AND_ROLE_EFFECTIVE")
+          : "PRESET_NOT_EFFECTIVE";
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text } };
+        yield { type: "usage", usage: { inputTokens: 7, cacheReadTokens: 3, outputTokens: 5 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      if (config.mode === "judge-preset") {
+        // Judge-preset seam: the verdict is emitted only when the preset's
+        // prompt contribution (and, when configured, the role prompt) is in the
+        // real judge system context.
+        const systemParts = [options.system ?? ""];
+        for (const message of options.messages ?? []) {
+          if (message.role === "system") systemParts.push(messageText([message]));
+        }
+        const prompt = systemParts.filter(Boolean).join("\n");
+        const prompted = prompt.includes(config.presetMarker ?? "")
+          && (!config.roleMarker || prompt.includes(config.roleMarker));
+        const text = prompted
+          ? "```json\n" + JSON.stringify({ verdict: "pass", score: 0.9, reason: "Fixture preset judge reason.", evidence: ["preset marker"] }) + "\n```"
+          : "PRESET_MARKER_MISSING";
+        yield { type: "block-start", index: 0, blockType: "text" };
+        yield { type: "block-end", index: 0, block: { type: "text", text } };
+        yield { type: "usage", usage: { inputTokens: 9, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 4 } };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
       if (config.mode === "judge-role" || config.mode === "judge-role-timeout") {
         // Only a real role activation puts the resolved role prompt into the
         // system context; the judge instruction is a user message. The verdict

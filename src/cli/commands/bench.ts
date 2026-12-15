@@ -4,7 +4,13 @@ import { getDataDir } from "../paths.ts";
 import { loadBenchmarkSuite } from "../../benchmark/spec.ts";
 import { scaffoldBenchmark } from "../../benchmark/scaffold.ts";
 import { readBenchmarkRoleConfig, snapshotBenchmarkRoles } from "../../benchmark/snapshot.ts";
-import { doctorDshRuntime } from "../../benchmark/hosts/dsh.ts";
+import { doctorDshRuntime, resolveDshRuntime } from "../../benchmark/hosts/dsh.ts";
+import { doctorPresetRuntime } from "../../benchmark/hosts/dsh-runtime.ts";
+import {
+  describeBenchmarkPresetModules,
+  describeBenchmarkPresetSelection,
+  selectedBenchmarkPresets,
+} from "../../benchmark/preset.ts";
 import { runBenchmark } from "../../benchmark/runner.ts";
 import { coverageFor, testBenchmarkGraders } from "../../benchmark/grader-tests.ts";
 import { watchBenchmark } from "../../benchmark/watch.ts";
@@ -39,6 +45,7 @@ export default defineCommand({
             const missing = [
               ...coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`),
               ...(coverage.missingJudgeInfra ? ["llm_judge infra or timeout sample"] : []),
+              ...(coverage.missingJudgePreset ? ["judge preset activation sample"] : []),
             ];
             throw new Error(`Grader self-tests are incomplete: ${missing.join(", ")}`);
           }
@@ -57,6 +64,7 @@ export default defineCommand({
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
+          presets: describeBenchmarkPresetSelection(loaded),
           graders,
         }, null, 2));
       },
@@ -77,19 +85,45 @@ export default defineCommand({
           } catch { model = null; }
           teammates.push({ id: basename(roleDirectory) || `teammate-${index + 1}`, model });
         }
+        const selectedPresets = selectedBenchmarkPresets(loaded);
+        let presetRuntimeAnchor: { anchor: string } | undefined;
+        if (selectedPresets.length > 0) {
+          try {
+            presetRuntimeAnchor = resolveDshRuntime(loaded.suite.host.moduleRoot);
+          } catch { presetRuntimeAnchor = undefined; }
+        }
+        const presets = selectedPresets.map((preset) => {
+          const modules = presetRuntimeAnchor
+            ? describeBenchmarkPresetModules(preset, presetRuntimeAnchor)
+            : preset.requiredModules.map((module) => ({ module, resolved: false, installation: "other" as const }));
+          return {
+            id: preset.id,
+            source: preset.source,
+            digest: preset.digest,
+            promptVerified: preset.promptContains !== undefined,
+            modules,
+          };
+        });
+        const unresolvedPresetModule = presets.some((preset) => preset.modules.some((module) => !module.resolved));
+        const presetRuntime = doctorPresetRuntime(loaded.suite.host.moduleRoot);
         console.log(JSON.stringify({
           ...result,
+          presetRuntime,
           pluginsConfigured: loaded.suite.host.plugins.length > 0,
           judgeConfigured: loaded.judge !== undefined,
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
+          presets,
           primaryRoleId: loaded.primaryRoleId,
           teammates,
           gradersTests: loaded.graders?.tests.length ?? 0,
           liveExecutionVerified: false,
         }, null, 2));
-        if (!result.available || loaded.suite.host.plugins.length === 0) process.exitCode = 2;
+        const presetRuntimeUnusable = selectedPresets.length > 0
+          && (!presetRuntime.loaderResolvable || !presetRuntime.registryResolvable || !presetRuntime.declarationResolvable);
+        if (!result.available || loaded.suite.host.plugins.length === 0
+          || presetRuntimeUnusable || unresolvedPresetModule) process.exitCode = 2;
       },
     }),
     run: defineCommand({
@@ -171,12 +205,15 @@ export default defineCommand({
           for (const test of report.tests) {
             const expectedRole = test.expected.role ? ` (role ${test.expected.role})` : "";
             const observedRole = test.observed.role ? ` (role ${test.observed.role})` : "";
-            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}${expectedRole}, observed ${test.observed.verdict}${observedRole}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
+            const expectedPreset = test.expected.preset ? ` (preset ${test.expected.preset})` : "";
+            const observedPreset = test.observed.preset ? ` (preset ${test.observed.preset})` : "";
+            console.log(`${test.id} [${test.kind}] expected ${test.expected.verdict}${expectedRole}${expectedPreset}, observed ${test.observed.verdict}${observedRole}${observedPreset}: ${test.matched ? "match" : "MISMATCH"}${test.error ? ` — ${test.error}` : ""}`);
           }
           if (report.coverage.missing.length) {
             console.log(`Missing coverage: ${report.coverage.missing.map((entry) => `${entry.kind} ${entry.polarity}`).join(", ")}`);
           }
           if (report.coverage.missingJudgeInfra) console.log("Missing coverage: llm_judge infra or timeout sample");
+          if (report.coverage.missingJudgePreset) console.log("Missing coverage: judge preset activation sample");
           console.log(`Coverage: ${report.coverage.complete ? "complete" : "incomplete"}; ${report.tests.filter((test) => test.matched).length}/${report.tests.length} tests matched`);
         } else {
           console.log(JSON.stringify({ suite: report.suite, tests: report.tests, coverage: report.coverage }, null, 2));

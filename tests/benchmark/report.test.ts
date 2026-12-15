@@ -608,3 +608,114 @@ describe("benchmark judge role records", () => {
     expect(parseBenchmarkRunRecord(value).judge).toEqual(value.judge);
   });
 });
+
+describe("benchmark agent preset records", () => {
+  const FOCUSED = { id: "focused", source: "suite" as const, digest: "f".repeat(64) };
+  const STRICT = { id: "strict", source: "installed" as const, digest: "c".repeat(64) };
+  const activation = (preset: typeof FOCUSED | typeof STRICT, overrides: Record<string, unknown> = {}) => ({
+    ...preset, modulesDigest: "a".repeat(64), moduleCount: 1, promptVerified: false, ...overrides,
+  });
+
+  function presetRecord(overrides: Partial<BenchmarkRunRecord> = {}): BenchmarkRunRecord {
+    const value = trial("one", 0, true);
+    value.result = { ...value.result, presetActivation: activation(FOCUSED) };
+    value.grade = {
+      verdict: "pass",
+      assertions: [{
+        kind: "llm_judge", passed: true,
+        judge: {
+          verdict: "pass", score: 0.9, reason: "Good.", evidence: [],
+          outputDigest: "e".repeat(64), inputTruncated: false,
+          preset: activation(STRICT, { modulesDigest: "b".repeat(64), moduleCount: 2, promptVerified: true }),
+        },
+      }],
+    };
+    return record([value], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      targetPreset: FOCUSED,
+      judge: {
+        provider: "judge-provider", model: "judge-model", timeoutMs: 120_000,
+        preset: "focused", presets: [FOCUSED, STRICT],
+      },
+      ...overrides,
+    });
+  }
+
+  it("accepts a preset record and renders the target and judge preset evidence", () => {
+    const original = presetRecord();
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(original)));
+    expect(parsed.targetPreset).toEqual(FOCUSED);
+    expect(parsed.judge?.preset).toBe("focused");
+    expect(parsed.judge?.presets).toEqual([FOCUSED, STRICT]);
+    expect(parsed.trials[0]!.result.presetActivation).toEqual(activation(FOCUSED));
+    expect(parsed.trials[0]!.grade.assertions[0]!.judge!.preset).toEqual(
+      activation(STRICT, { modulesDigest: "b".repeat(64), moduleCount: 2, promptVerified: true }),
+    );
+    const html = renderBenchmarkHtml(parsed);
+    expect(html).toContain("Target preset");
+    expect(html).toContain(`focused (suite)`);
+    expect(html).toContain(FOCUSED.digest);
+    expect(html).toContain("Preset: focused (suite)");
+    expect(html).toContain("Judge preset: strict (installed)");
+    expect(html).toContain("2 active modules");
+    expect(html).toContain(`default preset focused; presets focused (suite, ${FOCUSED.digest}), strict (installed, ${STRICT.digest})`);
+  });
+
+  it("rejects trial preset evidence without a configured target preset", () => {
+    const value = presetRecord();
+    delete value.targetPreset;
+    expect(() => parseBenchmarkRunRecord(value)).toThrow("preset activation requires a target preset configuration");
+  });
+
+  it("cross-checks target activation identity and revision against the record", () => {
+    for (const [overrides, message] of [
+      [{ id: "strict" }, "does not name the selected target preset"],
+      [{ digest: "0".repeat(64) }, "does not match the selected target preset"],
+      [{ source: "installed" }, "does not match the selected target preset"],
+    ] as const) {
+      const value = presetRecord();
+      value.trials[0]!.result.presetActivation = activation(FOCUSED, overrides);
+      expect(() => parseBenchmarkRunRecord(value), JSON.stringify(overrides)).toThrow(message);
+    }
+  });
+
+  it("validates the judge preset set shape and default membership", () => {
+    const expectError = (mutate: (value: BenchmarkRunRecord) => void, message: string | RegExp): void => {
+      const value = presetRecord();
+      mutate(value);
+      expect(() => parseBenchmarkRunRecord(value)).toThrow(message);
+    };
+    expectError((value) => { delete value.judge!.preset; }, "require a default preset");
+    expectError((value) => { delete value.judge!.presets; }, "requires its judge presets");
+    expectError((value) => { value.judge!.preset = "ghost"; }, "not part of its judge presets");
+    expectError((value) => { value.judge!.presets = [STRICT, FOCUSED]; }, "sorted by id");
+    expectError((value) => { value.judge!.presets = [FOCUSED, FOCUSED]; }, "must be unique");
+    expectError((value) => { value.judge!.presets = []; }, "Invalid or unsupported benchmark result schema");
+  });
+
+  it("rejects judge preset evidence that does not belong to the configured judge presets", () => {
+    const unknown = presetRecord();
+    unknown.trials[0]!.grade.assertions[0]!.judge!.preset = activation({ id: "ghost", source: "suite", digest: "0".repeat(64) });
+    expect(() => parseBenchmarkRunRecord(unknown)).toThrow("does not match its judge preset");
+
+    const mismatch = presetRecord();
+    mismatch.trials[0]!.grade.assertions[0]!.judge!.preset = activation(STRICT, { digest: "0".repeat(64) });
+    expect(() => parseBenchmarkRunRecord(mismatch)).toThrow("does not match its judge preset");
+
+    const roleless = presetRecord();
+    roleless.judge = { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 };
+    expect(() => parseBenchmarkRunRecord(roleless)).toThrow("requires a judge preset configuration");
+  });
+
+  it("keeps a preset-less record parsing with no preset fields in JSON", () => {
+    const value = record([trial("one", 0, true)], {
+      caseIds: ["one"], repetitions: 1, plannedTrials: 1,
+      judge: { provider: "judge-provider", model: "judge-model", timeoutMs: 120_000 },
+    });
+    const parsed = parseBenchmarkRunRecord(JSON.parse(JSON.stringify(value)));
+    expect(parsed.targetPreset).toBeUndefined();
+    expect(parsed.judge?.preset).toBeUndefined();
+    expect(parsed.judge?.presets).toBeUndefined();
+    expect(JSON.stringify(parsed)).not.toContain("preset");
+  });
+});

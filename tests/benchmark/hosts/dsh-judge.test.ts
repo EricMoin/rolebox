@@ -6,7 +6,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { executeDshJudge } from "../../../src/benchmark/hosts/dsh-judge.ts";
 import { doctorDshRuntime, resolveDshRuntime } from "../../../src/benchmark/hosts/dsh.ts";
+import { canonicalJson, sha256Hex } from "../../../src/benchmark/digest.ts";
 import type { BenchmarkJudgeRequest } from "../../../src/benchmark/judge.ts";
+import type { BenchmarkPresetDefinition } from "../../../src/benchmark/types.ts";
+import { PRESET_TOOL_MARKER, presetDefinition } from "../fixtures/presets.ts";
 
 const provider = fileURLToPath(new URL("../fixtures/scripted-dsh-provider.mjs", import.meta.url));
 const available = doctorDshRuntime().available;
@@ -207,4 +210,146 @@ describe.skipIf(!available)("dsh judge real role activation", () => {
     expect(response.diagnostic).toBe("The judge role request is incomplete.");
     expect(response.terminationConfirmed).toBe(true);
   }, 45_000);
+});
+
+describe.skipIf(!available)("dsh judge real agent preset", () => {
+  interface PresetRequestOptions {
+    id?: string;
+    presetMarker?: string;
+    marker?: string;
+    roleMarker?: string;
+    roleId?: string;
+    rolesDirectory?: string;
+    definition?: BenchmarkPresetDefinition;
+    materialize?: boolean;
+    presetWithoutDirectory?: boolean;
+    definitionFiles?: BenchmarkPresetDefinition[];
+  }
+
+  async function presetRequest(mode: string, options: PresetRequestOptions = {}): Promise<BenchmarkJudgeRequest> {
+    const definition = options.definition ?? presetDefinition(options.id ?? "focused");
+    const root = await mkdtemp(join(tmpdir(), "bench-judge-preset-"));
+    roots.push(root);
+    const presetsDirectory = join(root, "presets");
+    await mkdir(presetsDirectory, { recursive: true });
+    if (options.materialize !== false) {
+      for (const file of options.definitionFiles ?? [definition]) {
+        await writeFile(join(presetsDirectory, `${file.id}.json`), `${canonicalJson(file)}\n`);
+      }
+    }
+    const preset = {
+      id: definition.id,
+      source: "suite" as const,
+      digest: sha256Hex(canonicalJson(definition)),
+      ...(options.marker !== undefined ? { promptContains: options.marker } : {}),
+    };
+    return request(mode, {
+      ...(options.roleId !== undefined ? { roleId: options.roleId } : {}),
+      ...(options.rolesDirectory !== undefined ? { rolesDirectory: options.rolesDirectory } : {}),
+      ...(options.presetWithoutDirectory ? { preset } : { preset, presetsDirectory }),
+    }, {
+      ...(options.presetMarker !== undefined ? { presetMarker: options.presetMarker } : {}),
+      ...(options.roleMarker !== undefined ? { roleMarker: options.roleMarker } : {}),
+    });
+  }
+
+  it("mounts the default judge preset from its materialized revision and proves the prompt contribution", async () => {
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      marker: PRESET_TOOL_MARKER, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.verdict).toEqual({
+      verdict: "pass", score: 0.9, reason: "Fixture preset judge reason.", evidence: ["preset marker"],
+    });
+    expect(response.presetActivation).toMatchObject({
+      id: "focused", source: "suite", promptVerified: true,
+    });
+    expect(response.presetActivation!.moduleCount).toBeGreaterThanOrEqual(1);
+    expect(response.presetActivation!.digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(response.presetActivation!.modulesDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(response.activation).toBeUndefined();
+    expect(response.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("verifies a per-assertion preset override as a distinct revision", async () => {
+    const strict: BenchmarkPresetDefinition = { ...presetDefinition("strict"), description: "Strict judge preset." };
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      definition: strict,
+      definitionFiles: [presetDefinition("focused"), strict],
+      marker: PRESET_TOOL_MARKER, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.presetActivation).toMatchObject({ id: "strict", source: "suite", promptVerified: true });
+    expect(response.presetActivation!.digest).toBe(sha256Hex(canonicalJson(strict)));
+  }, 60_000);
+
+  it("stacks a judge role and a judge preset: both prompts and the composition are verified", async () => {
+    const rolesDirectory = await judgeRoleDirectory("judge", DEFAULT_MARKER);
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      roleId: "judge", rolesDirectory, roleMarker: DEFAULT_MARKER,
+      marker: PRESET_TOOL_MARKER, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status, response.diagnostic).toBe("completed");
+    expect(response.activation).toMatchObject({ roleId: "judge", provider: "example-provider", model: "scripted" });
+    expect(response.activation!.promptDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(response.presetActivation).toMatchObject({ id: "focused", promptVerified: true });
+    expect(response.verdict).toEqual({
+      verdict: "pass", score: 0.9, reason: "Fixture preset judge reason.", evidence: ["preset marker"],
+    });
+  }, 60_000);
+
+  it("rejects a preset prompt marker that never reaches the judge context", async () => {
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      // The canned judge emits a structurally valid verdict when its own marker
+      // is present, but the declared marker can never be in the real prompt.
+      marker: "PRESET_MARKER_NOT_IN_JUDGE_PROMPT", presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status).toBe("invalid");
+    expect(response.verdict).toBeUndefined();
+    expect(response.activation).toBeUndefined();
+    expect(response.presetActivation).toBeUndefined();
+    expect(response.diagnostic).toContain("does not contain the preset's declared prompt marker");
+    expect(response.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies an unusable preset row as invalid, never as a roleless judge", async () => {
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      definition: { id: "focused", plugins: [{ name: "preset-module-not-installed", config: {} }] },
+      presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status).toBe("invalid");
+    expect(response.verdict).toBeUndefined();
+    expect(response.presetActivation).toBeUndefined();
+    expect(response.diagnostic).toContain("not usable");
+    expect(response.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("classifies a missing materialized judge preset as an infrastructure fault", async () => {
+    const response = await executeDshJudge(await presetRequest("judge-preset", {
+      materialize: false, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(response.status).toBe("infra_error");
+    expect(response.verdict).toBeUndefined();
+    expect(response.presetActivation).toBeUndefined();
+    expect(response.diagnostic).toContain("could not be read");
+    expect(response.terminationConfirmed).toBe(true);
+  }, 60_000);
+
+  it("rejects an incomplete preset request and a preset+role model conflict before a judge turn", async () => {
+    const incomplete = await executeDshJudge(await presetRequest("judge-preset", {
+      presetWithoutDirectory: true, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(incomplete.status).toBe("invalid");
+    expect(incomplete.diagnostic).toBe("The judge agent preset request is incomplete.");
+
+    const rolesDirectory = await judgeRoleDirectory("conflict-judge", DEFAULT_MARKER, "other-provider/other-model");
+    const conflict = await executeDshJudge(await presetRequest("judge-preset", {
+      roleId: "conflict-judge", rolesDirectory, roleMarker: DEFAULT_MARKER,
+      marker: PRESET_TOOL_MARKER, presetMarker: PRESET_TOOL_MARKER,
+    }));
+    expect(conflict.status).toBe("invalid");
+    expect(conflict.diagnostic).toContain("conflicts");
+    expect(conflict.verdict).toBeUndefined();
+    expect(conflict.terminationConfirmed).toBe(true);
+  }, 60_000);
 });

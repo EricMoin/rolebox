@@ -90,11 +90,69 @@ export function doctorDshRuntime(moduleRoot?: string, workspaceTools = false): {
   }
 }
 
+/** Packages the minimal host needs to mount a real agent-preset composition. */
+export const presetRuntimePackages = [
+  "@deepseek-ai/cordis-plugin-loader",
+  "@deepseek-ai/dsh-agent-preset-registry",
+  "@deepseek-ai/dsh-agent-preset",
+  "@deepseek-ai/cordis-plugin-group",
+  "@deepseek-ai/cordis-plugin-include",
+] as const;
+
+export interface PresetRuntimeCapabilities {
+  loaderResolvable: boolean;
+  registryResolvable: boolean;
+  declarationResolvable: boolean;
+  groupResolvable: boolean;
+  includeResolvable: boolean;
+}
+
+/**
+ * Report whether the configured runtime can mount agent presets at all.
+ *
+ * `loader`, `registry` and `declaration` are required; `group`/`include` are
+ * builtins that a declaration may use. A missing optional package only makes
+ * rows that name it unusable.
+ */
+export function doctorPresetRuntime(moduleRoot?: string): PresetRuntimeCapabilities {
+  let hostRequire: ReturnType<typeof createRequire>;
+  try {
+    hostRequire = createRequire(resolveDshRuntime(moduleRoot).anchor);
+  } catch {
+    return {
+      loaderResolvable: false,
+      registryResolvable: false,
+      declarationResolvable: false,
+      groupResolvable: false,
+      includeResolvable: false,
+    };
+  }
+  const resolvable = (name: string): boolean => {
+    try {
+      hostRequire.resolve(name);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  return {
+    loaderResolvable: resolvable("@deepseek-ai/cordis-plugin-loader"),
+    registryResolvable: resolvable("@deepseek-ai/dsh-agent-preset-registry"),
+    declarationResolvable: resolvable("@deepseek-ai/dsh-agent-preset"),
+    groupResolvable: resolvable("@deepseek-ai/cordis-plugin-group"),
+    includeResolvable: resolvable("@deepseek-ai/cordis-plugin-include"),
+  };
+}
+
 export interface Fiber { await(): Promise<unknown>; dispose(): void | Promise<void> }
 
 export interface DshAgentLike {
   id: string;
   status: string;
+  /** Agent scope context (used to verify a composed agent preset). */
+  ctx?: unknown;
+  /** Session carrying the recorded preset selection. */
+  session?: unknown;
   followup(message: unknown): void;
   whenIdle(): Promise<void>;
   cancel(cause: { kind: "user" | "disposed" }): void;
@@ -122,6 +180,12 @@ export interface DshToolExecutionLike {
 export interface DshToolResultLike {
   isError: boolean;
   content?: readonly unknown[];
+}
+
+export interface DshLoaderLike {
+  builtins: Record<string, unknown>;
+  internal?: unknown;
+  entries?(): Iterable<unknown>;
 }
 
 export interface DshSessionLike { id: string }
@@ -225,6 +289,14 @@ export interface DshHostBootstrapOptions {
   workspaceTools?: boolean;
   timeoutMs: number;
   sessionRoot?: string;
+  /**
+   * Mount the real Loader service instead of the declaration stub so selected
+   * agent presets can compose child plugins. The registry and the preset
+   * declaration rows are mounted by `mountBenchmarkPresets` after every host
+   * plugin has loaded; mounting them earlier would misreport a row that waits
+   * for a host service as permanently broken.
+   */
+  presetRuntime?: boolean;
 }
 
 export interface DshHostBootstrap {
@@ -247,9 +319,11 @@ export async function bootstrapDshHost(options: DshHostBootstrapOptions): Promis
   const Context = modules.cordis!.Context as new () => DshHostContext;
   const context = new Context();
   const ctx = context;
-  ctx.provide("loader", {
-    import: (name: string) => import(pathToFileURL(hostRequire.resolve(name)).href),
-  });
+  if (options.presetRuntime !== true) {
+    ctx.provide("loader", {
+      import: (name: string) => import(pathToFileURL(hostRequire.resolve(name)).href),
+    });
+  }
   const fibers: Fiber[] = [];
   const mount = (plugin: unknown, config?: unknown): void => { fibers.push(ctx.plugin(plugin, config)); };
   const awaitFibers = async (milliseconds = Math.min(10_000, options.timeoutMs)): Promise<void> => {
@@ -277,5 +351,55 @@ export async function bootstrapDshHost(options: DshHostBootstrapOptions): Promis
   mount(modules["dsh-subagent-spawn"]!.default ?? modules["dsh-subagent-spawn"], { providerName: "spawn" });
   mount(modules["dsh-tool-skill"]!.default ?? modules["dsh-tool-skill"], {});
   await awaitFibers();
+  if (options.presetRuntime === true) {
+    // A real Loader owns entry semantics (groups, includes, `!!js`); the stub
+    // cannot compose preset rows and a facade would fork the Loader's rules.
+    const loaderModule = await importRuntimePackage(hostRequire, "@deepseek-ai/cordis-plugin-loader");
+    const groupModule = await importRuntimePackage(hostRequire, "@deepseek-ai/cordis-plugin-group");
+    mount(loaderModule.Loader, {});
+    await awaitFibers();
+    const loader = ctx.get?.("loader") as DshLoaderLike | undefined;
+    if (!loader || !loader.builtins) {
+      throw new BenchmarkHostError("infra_error", "The configured dsh runtime cannot mount agent presets.");
+    }
+    const group = loaderModule.Group ?? groupModule.default ?? groupModule.Group;
+    if (!group) throw new BenchmarkHostError("infra_error", "The configured dsh runtime cannot mount agent presets.");
+    loader.builtins.group = group;
+    try {
+      const includeModule = await importRuntimePackage(hostRequire, "@deepseek-ai/cordis-plugin-include");
+      loader.builtins.include = includeModule.Include ?? includeModule.default ?? includeModule;
+    } catch {
+      // A declaration that names `cordis:include` then fails as invalid, which
+      // is the correct classification: the row is unusable, not the runtime.
+    }
+    // Resolve preset rows from the configured runtime, never from the process
+    // cwd (which is the model's workspace during a trial).
+    loader.internal = {
+      version: "v1",
+      import: async (specifier: string) => {
+        if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("file:")) {
+          throw new Error("benchmark preset rows must name packages resolvable from the configured dsh runtime");
+        }
+        return import(pathToFileURL(hostRequire.resolve(specifier)).href);
+      },
+    };
+  }
   return { runtime, context: ctx, hostRequire, fibers, mount, awaitFibers };
+}
+
+async function importRuntimePackage(
+  hostRequire: ReturnType<typeof createRequire>,
+  name: string,
+): Promise<Record<string, unknown>> {
+  let resolved: string;
+  try {
+    resolved = hostRequire.resolve(name);
+  } catch {
+    throw new BenchmarkHostError("infra_error", "The configured dsh runtime cannot mount agent presets.");
+  }
+  try {
+    return await import(pathToFileURL(resolved).href) as Record<string, unknown>;
+  } catch {
+    throw new BenchmarkHostError("infra_error", "The configured dsh runtime cannot mount agent presets.");
+  }
 }
