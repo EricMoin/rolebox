@@ -2,7 +2,7 @@
 
 状态：长期设计提案；dsh **v2** 的执行、多角色快照、多轮 episode、observations、新断言、LLM judge、grader 自测、报告/存储/比较 v2 与全链模板已实现，完整路线中的统计/CI/容器部分尚未落地。日期：2026-12-14（初稿 2026-10-22）。设计起点仓库依据：`f6799da`。首发宿主：dsh。
 
-当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
+当前实现包含 `rolebox bench init/validate/doctor/run/watch/report/baseline/compare` 和新增的 `bench test-graders`、可信本地进程隔离、独立 trial、primary + 最多 16 个 teammate 的冻结快照与组合 role digest、`suite.yaml`/case schema v2（v1 suite 自动升级，v1 run record 拒绝读取）、有序多轮 episode 与确定性 `stopWhen`、`regex`/`json_schema`/`observed`/`llm_judge` 断言、allowlist observation selector、独立子进程 LLM judge（infra 失败 unscored；已支持 suite 默认 judge role 与逐断言 override，经真实 rolebox role 激活并校验激活 role/路由/提示；也已支持 target/judge 选择 DSH agent preset，子进程真实挂载 registry 并校验组合、必需模块与可选 prompt marker）、离线 grader 自测与覆盖率检查、SQLite/`run.json` v2 记录、包含 turns/observations/judge 证据的 JSON/HTML 报告、历史基线比较 v2，以及 `init --template full-chain` 全链模板（嵌入字符串、无新增打包资源）。fixture/checks 冻结并参与 suite digest，执行结束先采集产物，再为每个评分命令单独复制产物与 checks；checks 不出现在初始模型工作区。watch 支持内容变化后去抖、取消旧版本并等待清理、无效配置修复后恢复，以及保留过时结果；baseline 保存不可变 v2 历史结果并保留名称修订，只有当前、完整且条件可比的结果才输出差值。历史比较没有显著性或因果结论，watch 尚无累计费用预算。当前 dsh 能力边界：role-scoped custom hooks（无 `system.transform`/builtin/recovery）、函数激活/观测/gate/transition（无 handler/auto-continuation/状态持久化）、durable team（需挂载 session persistence）、graph、loop（acting-role 路由修正）已实际运行并可用观测验证。可执行命令、v2 schema 与能力边界以 [Benchmarks on dsh](benchmarks.md) 为准。
 
 本文其余配置、`rolebox/benchmark` SDK、完整 watch 分层与预算策略、配对实验及统计比较、CI gate、容器隔离、replay 与完整宿主依赖锁仍是设计方向；不能将本提案的完整示例视为当前已支持接口。
 
@@ -65,6 +65,7 @@ Codex 或其他宿主未来可以围绕实际运行时增加独立 headless benc
 |---|---|
 | 启动与装载 | `src/entries/dsh.ts` 使用 `initializeRoleboxRuntime` 和 `DshAgentRegistrar`；bench profile 必须挂载实际执行需要的 services，冻结 profile/包版本，禁止忽略 role 解析失败 |
 | 顶层 role 激活 | `role-switcher.ts`、`active-role-store.ts`、`system-prompt.ts`、`role-tool-policy.ts`；使用正式 per-session 激活路径，任务输入前确认有效角色、模型与工具策略 |
+| agent preset | `@deepseek-ai/dsh-agent-preset-registry` + 声明行；显式声明源在 load 期冻结/摘要，子进程挂载 registry 与冻结定义，写 `meta.agentPreset` 并在 setup 内 mount，校验组合、必需模块与可选 prompt marker；与 role 叠加且互不替代 |
 | 子代理与 graph | `outcome-dispatch.ts`、`graph-worker.ts`、`graph-observation.ts`；沿真实 parent Agent 和 graph worker 边界执行，记录父子关系，不由 benchmark 伪造 graph 结算 |
 | 终止与取消 | 顶层 Agent 的停止能力需单独核验；graph worker 优先复用 `DshOutcomeDelivery.cancelExecution` 的 requested/confirmed 语义，超时仍不确认时由隔离进程边界回收 |
 | trace 与 usage | 保留 dsh 原始事件的 session/turn/call 关联；终态依据实际 turn/result，独立增加用量观察入口，不能从 canonical `session.idle` 或当前 monitor 推导完整账单 |
@@ -249,6 +250,8 @@ comparison:
   requireComplete: true
 ```
 
+v2 的实际 suite 配置以 [Benchmarks on dsh](benchmarks.md#agent-presets) 为准：其中的 DSH agent preset 由显式声明源（suite 内声明文件，或安装声明的显式路径加可选覆盖 patch）在 load 期解析为自包含定义；声明文件是 Loader YAML 列表，preset 行可直接给出或包在 `insert` 中，而覆盖 patch 必须命中已声明条目，否则 load 失败，按 `sha256(canonicalJson(definition))` 冻结并进入 suite digest；只有被选中的 preset 会物化到运行目录，未选中的声明只做语法与重复校验。preset 与 rolebox role 是叠加而非替代关系，二者都必须被真实验证。
+
 `image` 文件引用的是不可变镜像 digest；compiler 校验锁文件。`resolved-role` 保留 role 与子代理各自的真实模型路由，允许显式 override，但必须作为 target 差异记录。容器的 fixtures-only 网络针对工具业务流量；模型请求经独立 runner/provider 通道发送，所需访问由适配器预检。
 
 `controlledChanges` 比较的是展开后的有效维度；compiler 追踪 instructions/skills 到生成 prompt 的派生变化，同时校验模型、权限、工具等其余维度未变。用户也可声明 `full-role-package` 实验，显式列出要改变的维度；此时报告为整体配置比较，不归因于单独 prompt。不能放行一个父级 snapshot 字段来隐式放行全部配置变化。
@@ -327,6 +330,7 @@ grader 返回 `metricId / value / unit / direction / verdict / evidenceRefs / re
 
 - suite、case 内容、split、抽样清单与抽样 seed、grader/scenario 代码及依赖摘要。
 - 完整 role 依赖闭包：递归子代理、skills 及附属资源、references、functions、hooks、extensions、公共 agent 目录等实际可达资源。
+- 选中的 DSH agent preset 定义（规范化 JSON + 内容 digest）、来源类别、必需行模块与可选 prompt marker；声明文件只用于 run 开始前的再校验，不写入报告。
 - 解析后的 role 配置与组装 prompt、工具定义、MCP 服务配置的非敏感部分、权限策略、compaction/重试策略。
 - rolebox 版本或开发构建摘要、宿主包与适配器版本、请求的模型标识及已知版本、generation 参数。
 - fixture digest、仓库 revision 或显式选入文件快照、依赖锁文件、镜像 digest、OS/架构、locale/timezone、初始 memory、环境变量白名单的非敏感值。
@@ -454,7 +458,7 @@ LLM judge 固定模型路由、rubric、模板和 generation 参数（当前实�
 
 ## 8. 修改后快速反馈：watch 的具体语义
 
-watch 监控 suite 和 role 的依赖闭包，包括 skills 附属文件、references、functions、子代理、fixtures 与 grader；输出目录、日志和数据库不在监控范围。
+watch 监控 suite 和 role 的依赖闭包，包括 skills 附属文件、references、functions、子代理、fixtures、grader 与 suite 内的 agent preset 声明文件（安装声明源按显式路径重新读取，内容变化改变 suite digest）；输出目录、日志和数据库不在监控范围。
 
 一次保存的处理流程：
 
@@ -536,6 +540,7 @@ usage 带 provider/model、单位、来源、是否累计值、去重键及 `kno
 ```text
 src/benchmark/
   spec/           # schema、IR、编译、manifest
+  preset/         # agent preset 声明解析、冻结、摘要与物化
   snapshot/       # 依赖闭包与物化
   runner/         # trial 生命周期、调度、预算、恢复
   hosts/          # BenchmarkHostAdapter；首发 dsh，其他宿主后续接入

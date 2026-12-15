@@ -762,10 +762,41 @@ entry, or a role named by a case `llm_judge` assertion). Roleless judge blocks
 behavior and suite digest, so existing suites need no migration; the
 `full-chain` template ships `roles/judge` plus a per-assertion override sample.
 
-DSH native agent presets are not supported for the judge. The minimal benchmark
-host mounts a fixed core package set and no preset registry, so there is no
-`judge.preset` field and a declared preset could not take effect. Configure
-judge capability rows with `judge.plugins`.
+DSH agent presets are supported for both the target and the judge. Declare
+sources under `presets` in the suite: `presets.local[].file` points at a
+self-contained declaration file inside the suite (no symlink escape, no
+`.rolebox` segment), and `presets.installed[].declaration` plus optional
+`patches` names an explicit installation/profile declaration path with ordered
+overrides; nothing is read implicitly from a `$DSH_HOME` or profile directory and
+no credential source is touched. A declaration is a Loader YAML list: the
+`@deepseek-ai/dsh-agent-preset` row may be named directly or wrapped in
+`insert`, and every `insert` or by-id patch — inline or from `patches` — must
+match a declared entry, otherwise the load fails instead of leaving the preset
+unpatched. Select with `target.preset`, `judge.preset` (suite default) and
+`judge.presets` (extra selectable ids); override the judge default for one
+assertion with `{"kind":"llm_judge","rubric":"...","preset":"focused"}`.
+Unknown, duplicate or conflicting ids fail at load, and so does a patch that
+matches no declared entry; there is no fallback to the default preset, to no
+preset or to an unpatched definition.
+
+The judge preset and the judge role stack. The child mounts the `agentPresets`
+registry and the selected declaration, writes `meta.agentPreset`, calls `mount`
+in the session setup and verifies that the live composition is the selected
+revision with every required row module active; when `presets.expectPromptContains`
+declares a literal, that literal must reach the real system prompt. The rolebox
+role is verified independently (active role, wire route and role prompt in the
+system context), so a `complete: true` persona that swallows the role prompt is
+`invalid`, never a silent bypass. Resolution, mount or verification failures are
+`invalid` and unscored; a runtime that cannot mount presets is `infra_error`.
+Selected preset ids, digests and prompt markers are part of the suite digest, so
+editing a preset makes historical comparisons incompatible.
+
+Preset rows must name packages resolvable from the configured dsh runtime (or
+`cordis:group`/`cordis:include`); suite-local module rows are rejected. The
+`standard` and `rolebox-workbench` ids are discovery presets that change role
+prompt rendering and tool discovery, and the minimal benchmark host does not
+derive `rolebox-workbench` — declare it explicitly. Judge capability rows can
+still be configured with `judge.plugins`.
 
 Durable teams also require a session-persistence service. The benchmark host
 mounts the packaged `dsh-session-persistence-jsonl` module under the trial
