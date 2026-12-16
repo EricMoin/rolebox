@@ -155,6 +155,14 @@ not contain `--`. The primary role may omit `model`; every teammate must declare
 has no default model picker. A matrix candidate's `role` and `teammates` follow
 the same rules per candidate; see [candidate matrices](#candidate-matrices).
 
+Every role position above — `target.role`, `target.teammates[]`,
+`candidates[].role`, `candidates[].teammates[]`, `judge.role`, `judge.roles[]`
+and `interaction.simulator.role` — also accepts a git role reference object
+`{ source, roleId, ref?, commit? }` instead of a suite-relative path or declared
+id. String references keep the exact legacy behavior; see
+[Git role sources](#git-role-sources) for the pinning, lock, cache, model
+rewriting and provenance contract.
+
 `host.moduleRoot` is the directory containing the package manifest of the dsh
 installation to resolve. Use one compatible set of dsh packages. If omitted,
 resolution starts from the rolebox installation.
@@ -261,9 +269,10 @@ unchanged.
 assertion may override it for that assertion with `role: <id>`. A reference
 containing `/` is a suite-relative role directory resolved with the same rules
 as `target.role` (inside the suite tree, no symlink escape, no `.rolebox`
-segment). Any other reference is a role id that must already be declared by
-`target.role`, `target.teammates` or a path entry in the same `judge` block; an
-id never creates a role. Two different directories claiming one id is a load
+segment), and a mapping reference is a [git role source](#git-role-sources)
+materialized with the judge route. Any other reference is a role id that must
+already be declared by `target.role`, `target.teammates` or a path/git entry in
+the same `judge` block; an id never creates a role. Two different directories claiming one id is a load
 error, and an unknown id fails with the list of valid ids. A judge role's
 declared `model` must be absent, `judge.model` or
 `judge.provider/judge.model`; anything else fails at load.
@@ -1005,6 +1014,150 @@ revisions can share one suite. The digest also covers `run` (`repetitions`,
 `concurrency`, `timeoutMs`), so changing the number of parallel trials changes
 the frozen execution condition and makes historical comparisons incompatible;
 re-run the baseline at the same concurrency.
+
+## Git role sources
+
+A role reference can come from a git repository instead of a checked-in suite
+directory. The authored form is a mapping with only `source` + `roleId`:
+
+```yaml
+target:
+  host: dsh
+  role:
+    source: https://github.com/EricMoin/oh-my-role
+    roleId: emperor
+    # ref: main            # optional branch/tag/default branch (needs roles.lock.json)
+    # commit: 85ebbdd...   # exact commit, mutually exclusive with ref
+  teammates:
+    - source: https://github.com/EricMoin/oh-my-role
+      roleId: reviewer
+      ref: 85ebbdd048bafae69d829a0426cfb57a91064c3b   # full 40/64-hex ref is exact
+  provider: example-provider
+  model: model-name
+judge:
+  provider: example-provider
+  model: model-name
+  role:
+    source: ./vendor/role-sources
+    roleId: grader
+```
+
+- **Positions.** The object form is accepted at `target.role`,
+  `target.teammates[]`, `candidates[].role`, `candidates[].teammates[]`,
+  `judge.role`, `judge.roles[]` and `interaction.simulator.role`. Unknown keys,
+  an invalid `roleId`, an invalid `ref`/`commit` or both `ref` and `commit` are
+  spec errors (`Suite configuration has invalid or unsupported fields: ...`).
+- **Source forms.** `https://host/path[.git]`, `ssh://[user@]host/path[.git]`,
+  `git@host:path[.git]`, `file://...`, and relative/absolute local paths.
+  Embedded credentials/URL credential fields, `ext::`/`git::`/`fd::` helpers,
+  plain `http://`, option-like sources starting with `-`, control characters and
+  unknown schemes are rejected without echoing the source. `https://`,
+  `ssh://` and scp sources are canonicalized (lowercase scheme/host, default
+  port removed, trailing `/` and `.git` stripped); `file://` URLs and local
+  paths keep their filesystem spelling for origin/digest (only trailing slashes
+  are dropped from `file://`, so a `.git` suffix in a filesystem path is
+  preserved) and are resolved at fetch time without being serialized. A source
+  is limited to 4,096 characters both as declared and after canonicalization:
+  URL normalization percent-encodes non-ASCII and reserved characters, so a
+  declared source within the limit can normalize to a longer canonical form,
+  and that canonical form is rejected as an invalid configuration (without
+  echoing the source) once it exceeds 4,096 characters. Valid origins and lock
+  entries therefore always stay within the 4,096-character `origin.source`
+  bound of saved plans and run records.
+- **Role path.** A role is always read from `roles/<roleId>/` in the repository;
+  `role.yaml` must exist at its root. `roleId` follows the shared identifier rule
+  (no `/`, `..`, `--`, leading dot or control characters). There is no extra
+  path field.
+- **Version pinning.** An exact commit (`commit: <40/64 hex>` or `ref` set to a
+  full 40/64-hex commit) needs no lock file and never resolves a branch. Any
+  movable reference (branch, tag, or omitted `ref` for the default branch)
+  requires a suite-level `roles.lock.json` next to `suite.yaml`; ordinary
+  commands (`validate`, `doctor`, `test-graders`, `run`, `watch`, `resume`,
+  `report`, `compare`) only read that lock and never resolve a movable ref over
+  the network. A missing/stale lock entry is invalid:
+  `Git role "<id>" is not locked; run rolebox bench roles lock <suite>` or
+  `roles.lock.json is stale (...); run rolebox bench roles lock <suite>`. The
+  lock stores `roleId`, canonical `source`, declared `ref` (or `null`), full
+  `commit`, `sourceDigest` (pre-rewrite file-tree digest), `files` and `bytes`,
+  sorted by `roleId`; its entry set must equal the suite's unique git role ids.
+- **Explicit locking.** `rolebox bench roles lock <suite> [--role <roleId>]
+  [--offline]` is the only command that resolves refs: it fetches with a
+  temporary bare repository (`git init --bare`, `git fetch --depth=1 --no-tags`,
+  `ls-tree` + `cat-file`; never `checkout`, clone, hooks or submodules), computes
+  the source tree digest and writes `roles.lock.json` atomically (2-space JSON
+  with a trailing newline, no timestamps or machine paths). `--role` recomputes
+  only that entry and requires every other entry to already be valid; `--offline`
+  only accepts exact commits resolvable from the cache or an existing lock.
+  `rolebox bench roles check <suite>` verifies the suite ↔ lock ↔ cached source
+  tree and effective rewrite completely offline without writing the cache or the
+  suite and prints a JSON summary. Exit codes: `1` for lock/install/content
+  drift and digest verification failures (missing or stale lock entry, source
+  or cache digest mismatch against the lock, invalid role content or snapshot);
+  `2` for usage, configuration, schema, IO or infrastructure failures (missing
+  suite or argument, malformed suite.yaml or roles.lock.json, cache
+  miss/corruption or unavailable cache, git/unstartable environment errors).
+- **Cache and offline behavior.** Trees are cached content-addressed under
+  `ROLEBOX_BENCH_GIT_CACHE` or `<dataDir>/cache/git-roles`: raw trees under
+  `trees/<sourceDigest>/`, resolved metadata under
+  `resolved/<sha256(source, roleId, commit)>.json`, rewritten effective trees
+  under
+  `effective/<sha256(sourceDigest, roleId, route, rewriteVersion)>/<roleId>/`,
+  and scratch bare repos under `tmp/` (removed in `finally`). Cache directories
+  are `0700`, files `0600` (executables `0700`), and symlinks are never followed
+  or created. Cache hits let every normal command run without git or network;
+  set `ROLEBOX_OFFLINE=1` to fail with an infrastructure error on a cache miss or
+  corrupt tree instead of fetching. A corrupt cached tree is repaired by refetch
+  while online; a source tree digest that disagrees with the lock is an invalid
+  suite, not a cache miss. `ROLEBOX_BENCH_GIT` overrides the git executable
+  (default `git`) for tests/environments where git is elsewhere or missing.
+- **Safety limits.** Role extraction rejects symlinks (`120000`), submodules
+  (`160000`/commit), non-`blob` entries, modes other than `100644`/`100755`,
+  paths that escape `roles/<roleId>/`, `..`/empty segments, control characters,
+  `.git`/`node_modules`/`.rolebox` segments, case-folded duplicate paths, and
+  trees exceeding 2,048 files or 16 MiB. Git is always spawned with an argv
+  array (no shell), `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`,
+  `LC_ALL=C`, `GIT_ALLOW_PROTOCOL` limited to the source protocol, a private
+  hooks directory, a timeout and bounded output capture; raw git stderr is never
+  copied into records or reports.
+- **Model route rewriting.** A materialized git role has its top-level
+  `model:` line in every `role.yaml` (root and nested `subagents/**/role.yaml`)
+  replaced by the slot route `<provider>/<model>` before the existing snapshot
+  pipeline runs: `target`/`candidates` primary and teammates use that
+  candidate's route, `judge.role`/`judge.roles` use the judge route and
+  `interaction.simulator.role` uses the simulator route. Replacement is a pure
+  byte-level line edit: only lines matching `^model:(?:[ \t].*)?$` at column 0
+  are replaced (`model: <yamlScalar(route)>`, original newline preserved, inline
+  comment on that line dropped); all other bytes, line endings, executable bits
+  and files are untouched. Files with no model line are unchanged and no model
+  line is added. A top-level string model the line rewrite cannot match fails as
+  `Role "<id>" declares a model that cannot be rewritten`. Local path roles are
+  never rewritten. The rewrite counts (`files`, `lines`, `route`) are recorded
+  in provenance.
+- **Provenance and digest.** Every git-resolved role carries an `origin` object
+  `{ kind: "git", source, roleId, ref, commit, sourceDigest, modelRewrites: {
+  route, files, lines } }` in plan/record role entries, judge role entries and,
+  where applicable, candidate and simulator roles (`digest` remains the effective
+  rewritten snapshot digest). The suite digest gains a sorted `roleSources`
+  array with `roleId`, `source`, `ref`, `commit`, `sourceDigest` and
+  `modelRewrites` only when at least one role position uses a git reference; a
+  suite with no git roles keeps the exact pre-git digest and plan/record bytes.
+  Because the effective directory feeds `snapshotBenchmarkRole`, role digests,
+  watch fingerprints, resume plan comparison and composite digests change when
+  the locked commit, source digest, route or lock changes. A role id may be
+  referenced from several slots only with the same source/ref/commit/route;
+  conflicting sources or routes fail with
+  `Role id "<id>" uses conflicting role sources or routes`.
+- **Errors.** Invalid configuration/content (bad schema/source, missing or stale
+  lock, role not found at the commit, unsafe tree, digest mismatch, snapshot
+  validation, unrewritable model, conflicting role id) raises
+  `BenchmarkSpecError`; environment/dependency failures (missing/unstartable
+  git, unreachable source, fetch/auth/timeout, unavailable cache, offline cache
+  miss, corrupt cache offline) raise `BenchmarkRoleSourceInfraError`. Both fail
+  the CLI; `watch` keeps polling and reports the controlled message. `validate`
+  and `doctor` add a sorted `roleSources` array (roleId, source, ref, commit,
+  sourceDigest, modelRewrites, effective digest) only when the suite configures
+  git roles; without git roles their JSON output is byte-identical to earlier
+  versions.
 
 ## Reading results
 

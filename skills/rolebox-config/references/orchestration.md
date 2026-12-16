@@ -726,6 +726,30 @@ Because the headless benchmark host has no default model picker, **each teammate
 role must declare `model` equal to the suite's `provider/model` or `model`**.
 The primary role may omit it because the benchmark supplies activation options.
 
+Every role position (`target.role`, `target.teammates[]`, `candidates[].role`,
+`candidates[].teammates[]`, `judge.role`, `judge.roles[]`,
+`interaction.simulator.role`) also accepts a git role reference object
+`{ source, roleId, ref?, commit? }`; the legacy string path/id form is unchanged.
+The engine reads `roles/<roleId>/` from a temporary bare repository using
+`git ls-tree`/`cat-file` without checkout, validates entry modes/paths/symlinks/
+submodules/size limits, and caches raw and rewritten trees under
+`ROLEBOX_BENCH_GIT_CACHE` (default `<dataDir>/cache/git-roles`). An exact
+`commit` (or full 40/64-hex `ref`) is self-pinning; a branch/tag/omitted ref
+requires a suite-level `roles.lock.json`, which only
+`rolebox bench roles lock <suite> [--role <roleId>] [--offline]` writes.
+Ordinary commands never resolve a movable ref and run offline from the cache;
+`ROLEBOX_OFFLINE=1` turns a cache miss or corrupt cache into a clear
+infrastructure error, and `rolebox bench roles check <suite>` verifies the suite,
+lock, cached source tree and rewritten role snapshots offline without writing the
+cache. Materialized git roles have top-level `model:` lines in root and nested
+`role.yaml` files rewritten byte-preservingly to the slot route (target/
+candidate, judge or simulator), with `modelRewrites` counts recorded; local path
+roles are never rewritten. Plan/record role entries carry an optional `origin`
+(`source`, `roleId`, `ref`, `commit`, `sourceDigest`, `modelRewrites`) and the
+suite digest adds a `roleSources` array only when git roles are configured, so
+git-free suites keep their exact digests and plans. See `docs/benchmarks.md`
+("Git role sources") for the full contract and error classification.
+
 ### Concurrency and failure isolation
 
 `run.concurrency` (default `1`, range 1–8) is the number of trials
