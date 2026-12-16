@@ -105,7 +105,40 @@ export interface BenchmarkHostPlugin {
   sourceDigest?: string;
 }
 
-export type BenchmarkJudgeRoleSource = "declared" | "directory";
+export type BenchmarkJudgeRoleSource = "declared" | "directory" | "git";
+
+/** Git role source reference accepted at every role position in a suite. */
+export interface BenchmarkGitRoleRef {
+  /** https/ssh URL, git@host:path, file:// URL, or suite-relative/absolute local path. */
+  source: string;
+  /** Role directory name under `roles/<roleId>` in the source repository. */
+  roleId: string;
+  /** Branch, tag, full 40/64-hex commit, or omitted for the default branch. */
+  ref?: string;
+  /** Exact full lowercase 40/64-hex commit; mutually exclusive with ref. */
+  commit?: string;
+}
+
+/** Authored role reference: legacy string path/id or a git role reference object. */
+export type BenchmarkRoleReference = string | BenchmarkGitRoleRef;
+
+/** Provenance of a role materialized from a git role source. */
+export interface BenchmarkRoleOrigin {
+  kind: "git";
+  source: string;
+  roleId: string;
+  ref: string | null;
+  commit: string;
+  /** fileTreeDigest of the raw role tree before model rewriting. */
+  sourceDigest: string;
+  modelRewrites: { route: string; files: number; lines: number };
+}
+
+export interface BenchmarkRoleRecordEntry {
+  id: string;
+  digest: string;
+  origin?: BenchmarkRoleOrigin;
+}
 
 /** Where a frozen agent preset definition came from. */
 export type BenchmarkPresetSource = "suite" | "installed";
@@ -177,13 +210,15 @@ export interface BenchmarkPresetSuiteConfig {
 export interface BenchmarkJudgeRole {
   /** Role id (directory basename). */
   id: string;
-  /** Authored reference: "./roles/x", "roles/x", or a declared role id. */
+  /** Authored reference: "./roles/x", "roles/x", a declared role id, or git:<source>#<id>. */
   reference: string;
   source: BenchmarkJudgeRoleSource;
   /** Absolute role directory. Never serialized into plan/record/report. */
   directory: string;
   /** Snapshot digest captured at suite load. */
   digest: string;
+  /** Present only for roles materialized from a git role source. */
+  origin?: BenchmarkRoleOrigin;
 }
 
 export interface BenchmarkJudgeConfig {
@@ -268,13 +303,15 @@ export interface BenchmarkInteractionScriptInput {
 /** A simulator role frozen at suite load (its directory is never serialized). */
 export interface BenchmarkSimulatorRole {
   id: string;
-  /** Authored reference: "./roles/x", "roles/x", or a declared role id. */
+  /** Authored reference: "./roles/x", "roles/x", a declared role id, or git:<source>#<id>. */
   reference: string;
   source: BenchmarkJudgeRoleSource;
   /** Absolute role directory. Never serialized into plan/record/report. */
   directory: string;
   /** Snapshot digest captured at suite load. */
   digest: string;
+  /** Present only for roles materialized from a git role source. */
+  origin?: BenchmarkRoleOrigin;
 }
 
 export interface BenchmarkInteractionSimulatorConfig {
@@ -401,7 +438,7 @@ export interface BenchmarkInteractionRecord {
     provider: string;
     model: string;
     timeoutMs: number;
-    role: { id: string; digest: string } | null;
+    role: BenchmarkRoleRecordEntry | null;
     preset: { id: string; source: BenchmarkPresetSource; digest: string } | null;
   } | null;
 }
@@ -409,8 +446,8 @@ export interface BenchmarkInteractionRecord {
 /** Single-target role condition in a suite. */
 export interface BenchmarkSuiteTargetConfig {
   host: "dsh";
-  role: string;
-  teammates: string[];
+  role: BenchmarkRoleReference;
+  teammates: BenchmarkRoleReference[];
   provider: string;
   model: string;
   /** Selected DSH agent preset id. */
@@ -420,8 +457,8 @@ export interface BenchmarkSuiteTargetConfig {
 /** One candidate in a multi-candidate matrix suite. */
 export interface BenchmarkCandidateConfig {
   id: string;
-  role: string;
-  teammates: string[];
+  role: BenchmarkRoleReference;
+  teammates: BenchmarkRoleReference[];
   provider: string;
   model: string;
   preset?: string;
@@ -457,10 +494,10 @@ export interface BenchmarkSuite {
     plugins: BenchmarkHostPlugin[];
     env: string[];
     timeoutMs: number;
-    /** Optional default judge role: a suite path or a declared role id. */
-    role?: string;
-    /** Optional additional selectable judge roles (paths or declared ids). */
-    roles?: string[];
+    /** Optional default judge role: a suite path, declared role id or git role reference. */
+    role?: BenchmarkRoleReference;
+    /** Optional additional selectable judge roles (paths, declared ids or git refs). */
+    roles?: BenchmarkRoleReference[];
     /** Optional default judge agent preset id. */
     preset?: string;
     /** Optional additional selectable judge agent preset ids. */
@@ -477,10 +514,11 @@ export interface BenchmarkSuite {
       env: string[];
       timeoutMs: number;
       /**
-       * Suite-relative role directory or a role id already declared by
-       * `judge.role`/`judge.roles`; never the target role or a teammate.
+       * Suite-relative role directory, a role id already declared by
+       * `judge.role`/`judge.roles`, or a git role reference; never the target
+       * role or a teammate.
        */
-      role?: string;
+      role?: BenchmarkRoleReference;
       /** Declared agent preset id. */
       preset?: string;
     };
@@ -543,7 +581,7 @@ export interface LoadedBenchmarkGraders {
 export interface LoadedBenchmarkCandidate {
   id: string;
   /** Authored role reference; never serialized. */
-  role: string;
+  role: BenchmarkRoleReference;
   /** Primary role directory. Never serialized. */
   roleDirectory: string;
   /** Primary first, then teammates. */
@@ -553,6 +591,8 @@ export interface LoadedBenchmarkCandidate {
   model: string;
   /** Selected candidate preset id, when configured. */
   preset?: string;
+  /** Git role origins keyed by role id; absent when no role uses a git source. */
+  roleOrigins?: Record<string, BenchmarkRoleOrigin>;
 }
 
 /** Matrix-aware view of the target(s) of a loaded suite. */
@@ -565,6 +605,8 @@ export interface BenchmarkSuiteTarget {
   provider: string;
   model: string;
   preset?: string;
+  /** Git role origins keyed by role id; absent when no role uses a git source. */
+  roleOrigins?: Record<string, BenchmarkRoleOrigin>;
 }
 
 export interface LoadedBenchmarkSuite {
@@ -594,6 +636,12 @@ export interface LoadedBenchmarkSuite {
   presetsMountingAskToolWithoutResponder?: string[];
   /** Frozen interaction condition; absent when the suite configures none. */
   interaction?: BenchmarkInteractionConfig;
+  /**
+   * Git role origins across every role position, sorted by role id; absent for
+   * suites without git role references. Feeds the suite digest `roleSources`
+   * entry and validate/doctor output.
+   */
+  roleOrigins?: Record<string, BenchmarkRoleOrigin>;
   digest: string;
   upgradedFromV1: boolean;
 }
@@ -865,7 +913,7 @@ export interface BenchmarkCandidateRecord {
   primaryRoleId: string;
   provider: string;
   model: string;
-  roles: Array<{ id: string; digest: string }>;
+  roles: BenchmarkRoleRecordEntry[];
   roleDigest: string;
   targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
 }
@@ -884,7 +932,7 @@ export interface BenchmarkRunRecord {
   suiteDigest: string;
   /** Single-target only; required iff `candidates` is absent. */
   primaryRoleId?: string;
-  roles: Array<{ id: string; digest: string }>;
+  roles: BenchmarkRoleRecordEntry[];
   roleDigest: string;
   startedAt: string;
   completedAt?: string;
@@ -911,7 +959,7 @@ export interface BenchmarkRunRecord {
     /** Present only when the suite configures judge roles. */
     role?: string | null;
     /** Sorted by id; present only when the suite configures judge roles. */
-    roles?: Array<{ id: string; digest: string }>;
+    roles?: BenchmarkRoleRecordEntry[];
     /** Default judge preset id; present only when judge presets are selected. */
     preset?: string | null;
     /** Sorted by id; present only when judge presets are selected. */
@@ -1174,7 +1222,7 @@ export interface BenchmarkComparisonSide {
   suiteDigest: string;
   candidateId?: string;
   primaryRoleId: string;
-  roles: Array<{ id: string; digest: string }>;
+  roles: BenchmarkRoleRecordEntry[];
   roleDigest: string;
   targetPreset?: { id: string; source: BenchmarkPresetSource; digest: string };
   judge?: {
@@ -1182,7 +1230,7 @@ export interface BenchmarkComparisonSide {
     model: string;
     timeoutMs: number;
     role?: string | null;
-    roles?: Array<{ id: string; digest: string }>;
+    roles?: BenchmarkRoleRecordEntry[];
     preset?: string | null;
     presets?: Array<{ id: string; source: BenchmarkPresetSource; digest: string }>;
   };
@@ -1253,7 +1301,7 @@ export interface BenchmarkCandidateComparison {
 export interface BenchmarkMatrixComparisonCandidate {
   candidateId?: string;
   primaryRoleId: string;
-  roles: Array<{ id: string; digest: string }>;
+  roles: BenchmarkRoleRecordEntry[];
   roleDigest: string;
   provider?: string;
   model?: string;

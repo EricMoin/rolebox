@@ -30,6 +30,8 @@ import type {
   BenchmarkInteractionRecord,
   BenchmarkPreset,
   BenchmarkPresetRef,
+  BenchmarkRoleOrigin,
+  BenchmarkRoleRecordEntry,
   BenchmarkRunRecord,
   BenchmarkScheduleConfig,
   BenchmarkSuite,
@@ -91,6 +93,12 @@ function pluginPlan(plugin: BenchmarkHostPlugin): { module: string; sourceDigest
   return { module: plugin.module, config: plugin.config };
 }
 
+/** Role record/plan entry; `origin` is present only for git-sourced roles. */
+function roleEntry(id: string, digest: string, origins?: ReadonlyMap<string, BenchmarkRoleOrigin>): BenchmarkRoleRecordEntry {
+  const origin = origins?.get(id);
+  return { id, digest, ...(origin !== undefined ? { origin } : {}) };
+}
+
 export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): Promise<BenchmarkRunContract> {
   // Re-verify every selected preset (declaration digest, runtime module
   // resolution) before any run record exists, so a changed or unresolvable
@@ -111,6 +119,17 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
   })));
   const targetSnapshots = snapshotResult.targets;
   const snapshot = matrix ? snapshotResult.union : targetSnapshots[0]!;
+  // Git role origins by role id for this target set (union across candidates).
+  const unionOrigins = new Map<string, BenchmarkRoleOrigin>();
+  for (const target of targets) {
+    for (const [id, origin] of Object.entries(target.roleOrigins ?? {})) {
+      if (!unionOrigins.has(id)) unionOrigins.set(id, origin);
+    }
+  }
+  const contextOrigins = new Map<string | undefined, ReadonlyMap<string, BenchmarkRoleOrigin>>();
+  for (const target of targets) {
+    contextOrigins.set(target.candidateId, new Map(Object.entries(target.roleOrigins ?? {})));
+  }
   const contexts = new Map<string | undefined, BenchmarkCandidateContext>();
   const contextList: BenchmarkCandidateContext[] = targets.map((target, index) => {
     const targetSnapshotSet = targetSnapshots[index]!;
@@ -168,7 +187,11 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
           timeoutMs: interaction.simulator.timeoutMs,
           role: interaction.simulator.role === undefined
             ? null
-            : { id: interaction.simulator.role.id, digest: interaction.simulator.role.digest },
+            : {
+              id: interaction.simulator.role.id,
+              digest: interaction.simulator.role.digest,
+              ...(interaction.simulator.role.origin !== undefined ? { origin: interaction.simulator.role.origin } : {}),
+            },
           preset: interaction.simulator.preset === undefined
             ? null
             : {
@@ -201,7 +224,7 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
       primaryRoleId: context.target.primaryRoleId,
       provider: context.target.provider,
       model: context.target.model,
-      roles: context.snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+      roles: context.snapshot.roles.map((role) => roleEntry(role.roleId, role.digest, contextOrigins.get(context.target.candidateId))),
       roleDigest: context.snapshot.digest,
       ...(context.presetRef !== undefined
         ? { targetPreset: { id: context.presetRef.id, source: context.presetRef.source, digest: context.presetRef.digest } }
@@ -234,6 +257,10 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
     env: suite.host.env,
     plugins: suite.host.plugins.map(pluginPlan),
   };
+  const judgeOrigins = new Map<string, BenchmarkRoleOrigin>();
+  for (const role of loaded.judge?.roles ?? []) {
+    if (role.origin !== undefined) judgeOrigins.set(role.id, role.origin);
+  }
   const judgePlan = loaded.judge
     ? {
       provider: loaded.judge.provider,
@@ -244,7 +271,13 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
       ...(loaded.judge.roles.length > 0
         ? {
           role: loaded.judge.role ?? null,
-          roles: loaded.judge.roles.map(({ id, reference, source, digest }) => ({ id, reference, source, digest })),
+          roles: loaded.judge.roles.map(({ id, reference, source, digest, origin }) => ({
+            id,
+            reference,
+            source,
+            digest,
+            ...(origin !== undefined ? { origin } : {}),
+          })),
         }
         : {}),
       ...(judgePresetRefs.length > 0
@@ -263,7 +296,7 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
         ...(input.checks ? { checksDigest: input.checks.digest } : {}),
       }]))
     : undefined;
-  const recordRoles = snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest }));
+  const recordRoles = snapshot.roles.map((role) => roleEntry(role.roleId, role.digest, unionOrigins));
   const plan = matrix
     ? {
       schemaVersion: 2,
@@ -281,7 +314,7 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
             ? { preset: { id: context.presetRef.id, source: context.presetRef.source, digest: context.presetRef.digest } }
             : {}),
         },
-        roles: context.snapshot.roles.map((role) => ({ id: role.roleId, digest: role.digest })),
+        roles: context.snapshot.roles.map((role) => roleEntry(role.roleId, role.digest, contextOrigins.get(context.target.candidateId))),
         roleDigest: context.snapshot.digest,
       })),
       roles: recordRoles,
@@ -363,7 +396,10 @@ export async function deriveBenchmarkRunContract(loaded: LoadedBenchmarkSuite): 
         model: loaded.judge.model,
         timeoutMs: loaded.judge.timeoutMs,
         ...(judgeRoleSnapshots
-          ? { role: loaded.judge.role ?? null, roles: judgeRoleSnapshots.map((role) => ({ id: role.roleId, digest: role.digest })) }
+          ? {
+            role: loaded.judge.role ?? null,
+            roles: judgeRoleSnapshots.map((role) => roleEntry(role.roleId, role.digest, judgeOrigins)),
+          }
           : {}),
         ...(judgePresetRefs.length > 0
           ? {

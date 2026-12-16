@@ -1,6 +1,7 @@
 import { assertBenchmarkInputsOutputDirectory, runBenchmark } from "./runner.ts";
 import { selectedBenchmarkPresets } from "./preset.ts";
 import { snapshotBenchmarkTargetRoles } from "./snapshot.ts";
+import { BenchmarkRoleSourceInfraError } from "./errors.ts";
 import { BenchmarkSpecError, benchmarkSuiteTargets, loadBenchmarkSuite } from "./spec.ts";
 import { compareBenchmarkMatrixRuns, compareBenchmarkRuns, type BenchmarkComparison, type BenchmarkMatrixComparison } from "./compare.ts";
 import { parseBenchmarkRunRecord } from "./report.ts";
@@ -130,6 +131,7 @@ function recordMatchesRevision(record: BenchmarkRunRecord, revision: Revision): 
 }
 
 function invalidDiagnostic(error: unknown): string {
+  if (error instanceof BenchmarkRoleSourceInfraError) return `${error.message}; waiting for a valid role source.`;
   if (error instanceof BenchmarkSpecError) return `${error.message}; waiting for a valid save.`;
   if (error instanceof Error && ["Benchmark results must be stored outside role directories", "Benchmark results must be stored outside fixture and check directories"].includes(error.message)) {
     return `${error.message}; waiting for a valid target.`;

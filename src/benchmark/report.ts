@@ -33,6 +33,7 @@ export type {
   BenchmarkRunSummary,
   BenchmarkUsageSummary,
 } from "./types.ts";
+import { ROLE_SOURCE_MAX_LENGTH } from "./role-source.ts";
 import { safeBenchmarkRelativePath } from "./workspace.ts";
 import { BENCHMARK_PRESET_ID_PATTERN } from "./preset.ts";
 import { BENCHMARK_ROLE_ID_PATTERN, isBenchmarkRoleId } from "./role-id.ts";
@@ -43,6 +44,44 @@ const recordName = z.string().min(1).max(128);
 const quantity = z.number().finite().nonnegative();
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const roleIdSchema = z.string().regex(BENCHMARK_ROLE_ID_PATTERN).refine(isBenchmarkRoleId);
+// provider and model are each capped at 4,096 characters by the suite schema;
+// their canonical `${provider}/${model}` route (roleRoute) can therefore reach
+// 8,193 characters and must stay parseable in plan/record origin fields.
+const MAX_ROLE_ROUTE_LENGTH = 4_096 + 1 + 4_096;
+const roleModelRewritesSchema = z.object({
+  route: z.string().min(1).max(MAX_ROLE_ROUTE_LENGTH),
+  files: z.number().int().nonnegative(),
+  lines: z.number().int().nonnegative(),
+}).strict();
+const roleOriginSchema = z.object({
+  kind: z.literal("git"),
+  // suite sources are capped at 4,096 characters in both declared and
+  // canonical form, so a valid origin can never exceed this bound.
+  source: z.string().min(1).max(ROLE_SOURCE_MAX_LENGTH),
+  roleId: roleIdSchema,
+  ref: z.string().min(1).max(200).nullable(),
+  commit: z.string().regex(/^([0-9a-f]{40}|[0-9a-f]{64})$/),
+  sourceDigest: digest,
+  modelRewrites: roleModelRewritesSchema,
+}).strict();
+const roleRecordEntrySchema = z.object({
+  id: recordName,
+  digest,
+  origin: roleOriginSchema.optional(),
+}).strict().superRefine((entry, context) => {
+  if (entry.origin !== undefined && entry.origin.roleId !== entry.id) {
+    context.addIssue({ code: "custom", message: "Role origin roleId must match its role entry id" });
+  }
+});
+const judgeRoleRecordEntrySchema = z.object({
+  id: roleIdSchema,
+  digest,
+  origin: roleOriginSchema.optional(),
+}).strict().superRefine((entry, context) => {
+  if (entry.origin !== undefined && entry.origin.roleId !== entry.id) {
+    context.addIssue({ code: "custom", message: "Role origin roleId must match its role entry id" });
+  }
+});
 const presetIdSchema = z.string().regex(BENCHMARK_PRESET_ID_PATTERN);
 const presetSourceSchema = z.enum(["suite", "installed"]);
 const presetRefSchema = z.object({
@@ -169,7 +208,7 @@ const interactionRecordSchema = z.object({
     provider: z.string().min(1).max(4_096),
     model: z.string().min(1).max(4_096),
     timeoutMs: z.number().int().min(1_000).max(600_000),
-    role: z.object({ id: roleIdSchema, digest }).strict().nullable(),
+    role: judgeRoleRecordEntrySchema.nullable(),
     preset: presetRefSchema.nullable(),
   }).strict().nullable(),
 }).strict();
@@ -314,7 +353,7 @@ const candidateRecordSchema = z.object({
   primaryRoleId: recordName,
   provider: z.string().min(1).max(4_096),
   model: z.string().min(1).max(4_096),
-  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(17),
+  roles: z.array(roleRecordEntrySchema).min(1).max(17),
   roleDigest: digest,
   targetPreset: presetRefSchema.optional(),
 }).strict();
@@ -376,7 +415,7 @@ const runSchema = z.object({
   suiteId: recordName,
   suiteDigest: digest,
   primaryRoleId: recordName.optional(),
-  roles: z.array(z.object({ id: recordName, digest }).strict()).min(1).max(136),
+  roles: z.array(roleRecordEntrySchema).min(1).max(136),
   roleDigest: digest,
   startedAt: z.string().datetime(),
   completedAt: z.string().datetime().optional(),
@@ -394,7 +433,7 @@ const runSchema = z.object({
     model: z.string().min(1).max(4_096),
     timeoutMs: z.number().int().min(1_000).max(600_000),
     role: roleIdSchema.nullable().optional(),
-    roles: z.array(z.object({ id: roleIdSchema, digest }).strict()).min(1).max(16).optional(),
+    roles: z.array(judgeRoleRecordEntrySchema).min(1).max(16).optional(),
     preset: presetIdSchema.nullable().optional(),
     presets: z.array(presetRefSchema).min(1).max(16).optional(),
   }).strict().optional(),

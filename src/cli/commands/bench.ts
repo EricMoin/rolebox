@@ -27,6 +27,8 @@ import {
   renderBenchmarkComparisonHtml,
 } from "../../benchmark/compare.ts";
 import baselineCommand, { benchmarkBaselineDirectory, readNamedBenchmarkBaseline } from "./bench-baseline.ts";
+import rolesCommand from "./bench-roles.ts";
+import { collectRoleDigests, describeRoleSources } from "./bench-roles-describe.ts";
 
 const suiteArg = { type: "positional" as const, required: true, description: "Suite directory or suite.yaml" };
 const baselineArg = { type: "string" as const, description: "Named baseline to pin for historical comparison" };
@@ -83,6 +85,7 @@ export default defineCommand({
   meta: { name: "bench", description: "Run trusted local role benchmarks on dsh" },
   subCommands: {
     baseline: baselineCommand,
+    roles: rolesCommand,
     init: defineCommand({
       meta: { name: "init", description: "Create a benchmark starter directory" },
       args: { directory: { ...suiteArg, description: "New benchmark directory" }, template: { type: "enum", options: ["response", "code-fix", "full-chain"], default: "response" } },
@@ -122,6 +125,12 @@ export default defineCommand({
           };
         });
         const single = snapshot.targets[0]!;
+        const roleSourceDigests = collectRoleDigests({
+          targetRoles: snapshot.targets.flatMap((set) => set.roles),
+          judgeRoles: loaded.judge?.roles,
+          ...(loaded.interaction?.simulator?.role !== undefined ? { simulatorRole: loaded.interaction.simulator.role } : {}),
+        });
+        const roleSources = describeRoleSources(loaded, roleSourceDigests);
         console.log(JSON.stringify({
           valid: true,
           suite: loaded.suite.id,
@@ -141,6 +150,7 @@ export default defineCommand({
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
+          ...(roleSources !== undefined ? { roleSources } : {}),
           presets: describeBenchmarkPresetSelection(loaded),
           ...(loaded.presetsMountingAskToolWithoutResponder !== undefined
             ? {
@@ -158,7 +168,13 @@ export default defineCommand({
       args: { suite: suiteArg },
       async run({ args }) {
         const loaded = await loadBenchmarkSuite(args.suite!);
-        await snapshotSuiteRoles(loaded);
+        const doctorSnapshot = await snapshotSuiteRoles(loaded);
+        const doctorRoleDigests = collectRoleDigests({
+          targetRoles: doctorSnapshot.targets.flatMap((set) => set.roles),
+          judgeRoles: loaded.judge?.roles,
+          ...(loaded.interaction?.simulator?.role !== undefined ? { simulatorRole: loaded.interaction.simulator.role } : {}),
+        });
+        const doctorRoleSources = describeRoleSources(loaded, doctorRoleDigests);
         const result = doctorDshRuntime(loaded.suite.host.moduleRoot, loaded.cases.some(item => !!item.workspace));
         const teammateModels = async (directories: string[]): Promise<Array<{ id: string; model: string | null }>> => {
           const entries: Array<{ id: string; model: string | null }> = [];
@@ -216,6 +232,7 @@ export default defineCommand({
           judgeInheritsHostPlugins: loaded.suite.judge !== undefined && loaded.suite.judge.plugins.length === 0,
           judgeRole: loaded.judge?.role ?? null,
           judgeRoles: loaded.judge?.roles.map(({ id, source, digest }) => ({ id, source, digest })) ?? [],
+          ...(doctorRoleSources !== undefined ? { roleSources: doctorRoleSources } : {}),
           presets,
           ...(loaded.presetsMountingAskToolWithoutResponder !== undefined
             ? {

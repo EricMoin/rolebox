@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load } from "js-yaml";
 import { z } from "zod";
 import { BENCHMARK_SEMANTICS_VERSION, canonicalJson, sha256Hex } from "./digest.ts";
-import { BenchmarkSpecError } from "./errors.ts";
+import { BenchmarkRoleSourceInfraError, BenchmarkSpecError } from "./errors.ts";
 import {
   BENCHMARK_ASK_USER_MODULE,
   interactionScriptDigest,
@@ -22,10 +22,20 @@ import {
 } from "./preset.ts";
 import { readBenchmarkRoleConfig, snapshotBenchmarkRole } from "./snapshot.ts";
 import { isBenchmarkRoleId } from "./role-id.ts";
+import {
+  ROLE_SOURCE_MAX_LENGTH,
+  RoleSourceResolver,
+  gitRoleReferenceDisplay,
+  isGitRoleRefValue,
+  isFullGitCommit,
+  normalizeRoleSource,
+  type RoleSourceResolverOptions,
+} from "./role-source.ts";
 import type {
   BenchmarkAssertion,
   BenchmarkCase,
   BenchmarkFileSnapshot,
+  BenchmarkGitRoleRef,
   BenchmarkGraderTest,
   BenchmarkHostPlugin,
   BenchmarkInteractionConfig,
@@ -33,6 +43,8 @@ import type {
   BenchmarkJudgeRole,
   BenchmarkPreset,
   BenchmarkPresetSelection,
+  BenchmarkRoleOrigin,
+  BenchmarkRoleReference,
   BenchmarkScheduleConfig,
   BenchmarkSimulatorRole,
   BenchmarkSuite,
@@ -50,6 +62,23 @@ const nonempty = z.string().trim().min(1).max(4_096);
 const validUnicode = (value: string): boolean => !/[\p{Cs}]/u.test(value);
 const relativePath = z.string().refine(value => safeBenchmarkRelativePath(value) && value.split("/")[0]!.toLowerCase() !== ".rolebox");
 const workspacePath = z.string().refine(value => safeBenchmarkRelativePath(value.startsWith("./") ? value.slice(2) : value));
+const gitCommitPattern = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+const gitRoleRefSchema = z.object({
+  // Raw source cap; normalizeRoleSource rejects a canonical form that grows
+  // beyond the same limit after URL percent-encoding.
+  source: z.string().min(1).max(ROLE_SOURCE_MAX_LENGTH).refine(value => validUnicode(value) && !/[\u0000-\u001f\u007f]/u.test(value) && !value.startsWith("-")),
+  roleId: z.string().refine(isBenchmarkRoleId),
+  ref: z.string().min(1).max(200).refine(isGitRoleRefValue).optional(),
+  commit: z.string().regex(gitCommitPattern).optional(),
+}).strict().superRefine((value, context) => {
+  if (value.ref !== undefined && value.commit !== undefined) {
+    context.addIssue({ code: "custom", path: ["ref"], message: "git role references must not declare both ref and commit" });
+  }
+});
+const roleReferenceSchema = <T extends z.ZodTypeAny>(legacy: T) => z.union([legacy, gitRoleRefSchema]);
+const targetRoleReference = roleReferenceSchema(nonempty);
+const teammateRoleReference = roleReferenceSchema(workspacePath);
+const judgeRoleReference = roleReferenceSchema(z.string().trim().min(1).max(1_024));
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128);
 const turnNumber = z.number().int().min(1).max(20).optional();
 
@@ -108,15 +137,15 @@ const interactionSchema = z.object({
     plugins: z.array(pluginSchema).max(32).default([]),
     env: z.array(environmentName).max(64).default([]),
     timeoutMs: z.number().int().min(1_000).max(600_000).default(60_000),
-    role: z.string().trim().min(1).max(1_024).optional(),
+    role: judgeRoleReference.optional(),
     preset: identifier.optional(),
   }).strict().optional(),
 }).strict();
 
 const targetSchema = z.object({
   host: z.literal("dsh"),
-  role: nonempty,
-  teammates: z.array(workspacePath).max(16).default([]),
+  role: targetRoleReference,
+  teammates: z.array(teammateRoleReference).max(16).default([]),
   provider: nonempty,
   model: nonempty,
   /** Selected DSH agent preset id. */
@@ -125,8 +154,8 @@ const targetSchema = z.object({
 
 const candidateSchema = z.object({
   id: identifier,
-  role: nonempty,
-  teammates: z.array(workspacePath).max(16).default([]),
+  role: targetRoleReference,
+  teammates: z.array(teammateRoleReference).max(16).default([]),
   provider: nonempty,
   model: nonempty,
   preset: identifier.optional(),
@@ -163,10 +192,10 @@ const suiteSchema = z.object({
     plugins: z.array(pluginSchema).max(32).default([]),
     env: z.array(environmentName).max(32).default([]),
     timeoutMs: z.number().int().min(1_000).max(600_000).default(120_000),
-    /** Default judge role: a suite path or a declared role id. */
-    role: z.string().trim().min(1).max(1_024).optional(),
-    /** Additional selectable judge roles (paths or declared ids). */
-    roles: z.array(z.string().trim().min(1).max(1_024)).max(8).optional(),
+    /** Default judge role: a suite path, declared role id or git role reference. */
+    role: judgeRoleReference.optional(),
+    /** Additional selectable judge roles (paths, declared ids or git refs). */
+    roles: z.array(judgeRoleReference).max(8).optional(),
     /** Default judge agent preset id. */
     preset: identifier.optional(),
     /** Additional selectable judge agent preset ids. */
@@ -452,10 +481,12 @@ interface JudgeRoleCandidate {
   reference: string;
   source: BenchmarkJudgeRole["source"];
   directory: string;
+  origin?: BenchmarkRoleOrigin;
 }
 
 /** The id a judge reference resolves to: a path reference uses its basename. */
-function judgeReferenceId(base: string, reference: string): string {
+function judgeReferenceId(base: string, reference: BenchmarkRoleReference): string {
+  if (typeof reference !== "string") return reference.roleId;
   const normalized = reference.startsWith("./") ? reference.slice(2) : reference;
   return basename(resolve(base, normalized));
 }
@@ -466,14 +497,18 @@ function judgeRoleIdList(candidates: ReadonlyMap<string, JudgeRoleCandidate>): s
 
 /**
  * Candidate judge roles: every declared target role plus every role directory
- * declared by `judge.role`/`judge.roles`. Path references are resolved first so
- * an id reference can only select an already declared role; two different
- * directories claiming one id are a load error, never a silent precedence.
+ * or git role declared by `judge.role`/`judge.roles`. Path references are
+ * resolved first so an id reference can only select an already declared role;
+ * two different directories claiming one id are a load error, never a silent
+ * precedence. Git role references are materialized with the judge route before
+ * any snapshot or model check runs.
  */
 async function resolveJudgeRoleCandidates(
   directory: string,
-  targets: ReadonlyArray<{ id: string; directory: string; reference: string }>,
-  judge: { role?: string; roles?: string[] } | undefined,
+  targets: ReadonlyArray<{ id: string; directory: string; reference: string; origin?: BenchmarkRoleOrigin }>,
+  judge: { role?: BenchmarkRoleReference; roles?: BenchmarkRoleReference[] } | undefined,
+  route: { provider: string; model: string } | undefined,
+  resolver: RoleSourceResolver,
 ): Promise<{
   defaultRole?: string;
   configured: Set<string>;
@@ -481,31 +516,60 @@ async function resolveJudgeRoleCandidates(
 }> {
   const candidates = new Map<string, JudgeRoleCandidate>();
   for (const target of targets) {
-    candidates.set(target.id, { id: target.id, reference: target.reference, source: "declared", directory: target.directory });
+    candidates.set(target.id, {
+      id: target.id,
+      reference: target.reference,
+      source: target.origin !== undefined ? "git" : "declared",
+      directory: target.directory,
+      ...(target.origin !== undefined ? { origin: target.origin } : {}),
+    });
   }
-  const authored: Array<{ label: string; reference: string }> = [];
+  const authored: Array<{ label: string; reference: BenchmarkRoleReference }> = [];
   if (judge?.role !== undefined) authored.push({ label: "judge.role", reference: judge.role });
   for (const [index, reference] of (judge?.roles ?? []).entries()) {
     authored.push({ label: `judge.roles[${index}]`, reference });
   }
   const configured = new Set<string>();
   for (const { label, reference } of authored) {
-    if (!reference.includes("/")) continue;
-    const resolved = await resolveSuiteDirectory(directory, reference, label);
-    const id = basename(resolved);
-    if (!isBenchmarkRoleId(id)) fail("Judge role directory must have a valid role identifier");
+    if (typeof reference === "string") {
+      if (!reference.includes("/")) continue;
+      const resolved = await resolveSuiteDirectory(directory, reference, label);
+      const id = basename(resolved);
+      if (!isBenchmarkRoleId(id)) fail("Judge role directory must have a valid role identifier");
+      const existing = candidates.get(id);
+      if (existing) {
+        if (resolve(existing.directory) !== resolve(resolved)) {
+          fail(`Judge role "${id}" is declared by two different directories`);
+        }
+        configured.add(id);
+        continue;
+      }
+      candidates.set(id, { id, reference, source: "directory", directory: resolved });
+      configured.add(id);
+      continue;
+    }
+    if (route === undefined) fail(`${label} git role reference requires a judge provider and model`);
+    const resolved = await resolver.resolve(reference, route);
+    const id = resolved.roleId;
     const existing = candidates.get(id);
     if (existing) {
-      if (resolve(existing.directory) !== resolve(resolved)) {
+      if (resolve(existing.directory) !== resolve(resolved.directory)) {
         fail(`Judge role "${id}" is declared by two different directories`);
       }
       configured.add(id);
       continue;
     }
-    candidates.set(id, { id, reference, source: "directory", directory: resolved });
+    candidates.set(id, {
+      id,
+      reference: resolved.reference,
+      source: "git",
+      directory: resolved.directory,
+      origin: resolved.origin,
+    });
     configured.add(id);
   }
   for (const { reference } of authored) {
+    if (typeof reference !== "string") continue;
     if (reference.includes("/")) continue;
     if (!candidates.has(reference)) {
       fail(`Unknown judge role "${reference}"; valid judge roles: ${judgeRoleIdList(candidates)}`);
@@ -547,6 +611,7 @@ async function freezeJudgeRoles(
       source: candidate.source,
       directory: candidate.directory,
       digest: snapshot.digest,
+      ...(candidate.origin !== undefined ? { origin: candidate.origin } : {}),
     });
   }
   return roles;
@@ -617,26 +682,28 @@ function caseDigestPart(item: BenchmarkCase, workspaces: Record<string, Benchmar
 /**
  * Resolve and freeze the optional simulator role.
  *
- * A reference containing `/` is a suite-relative role directory with the same
- * rules as `target.role`; any other reference must be a role id already declared
- * by `judge.role`/`judge.roles`. The target role and its teammates may never act
- * as the simulated user, so they are excluded from the candidate set: the
- * simulated user must be independent of the role under test. Its contents enter
- * the suite digest only as an id, so a role revision is identified by its own
- * digest (like judge roles).
+ * A string reference containing `/` is a suite-relative role directory with the
+ * same rules as `target.role`; any other string reference must be a role id
+ * already declared by `judge.role`/`judge.roles`. A git role reference is
+ * materialized with the simulator route. The target role and its teammates may
+ * never act as the simulated user, so they are excluded from the candidate set:
+ * the simulated user must be independent of the role under test. Its contents
+ * enter the suite digest only as an id, so a role revision is identified by its
+ * own digest (like judge roles).
  */
 async function freezeSimulatorRole(
   directory: string,
   candidates: ReadonlyMap<string, JudgeRoleCandidate>,
   targetRoles: ReadonlyArray<{ id: string; directory: string }>,
-  reference: string,
+  reference: BenchmarkRoleReference,
   route: { provider: string; model: string },
+  resolver: RoleSourceResolver,
 ): Promise<BenchmarkSimulatorRole> {
   const forbiddenIds = new Set(targetRoles.map((role) => role.id));
   const forbiddenDirectories = new Set(targetRoles.map((role) => resolve(role.directory)));
   const allowedIds = [...candidates.keys()].filter((id) => !forbiddenIds.has(id)).sort().join(", ") || "none";
-  let candidate: { id: string; reference: string; source: BenchmarkSimulatorRole["source"]; directory: string };
-  if (reference.includes("/")) {
+  let candidate: JudgeRoleCandidate;
+  if (typeof reference === "string" && reference.includes("/")) {
     const resolved = await resolveSuiteDirectory(directory, reference, "interaction.simulator.role");
     const id = basename(resolved);
     if (!isBenchmarkRoleId(id)) fail("Simulator role directory must have a valid role identifier");
@@ -648,7 +715,7 @@ async function freezeSimulatorRole(
       fail(`Simulator role "${id}" is declared by two different directories`);
     }
     candidate = { id, reference, source: "directory", directory: resolved };
-  } else {
+  } else if (typeof reference === "string") {
     if (forbiddenIds.has(reference)) {
       fail(`The simulated user role must be independent: "${reference}" is the target role or one of its teammates.`);
     }
@@ -656,7 +723,24 @@ async function freezeSimulatorRole(
     if (found === undefined) {
       fail(`Unknown simulator role "${reference}"; valid simulator roles: ${allowedIds}`);
     }
-    candidate = { id: found.id, reference: found.reference, source: "declared", directory: found.directory };
+    candidate = whenStringSelectedCandidate(found, route);
+  } else {
+    const resolved = await resolver.resolve(reference, route);
+    const id = resolved.roleId;
+    if (forbiddenIds.has(id)) {
+      fail(`The simulated user role must be independent: "${resolved.reference}" is the target role or one of its teammates.`);
+    }
+    const clash = candidates.get(id);
+    if (clash && resolve(clash.directory) !== resolve(resolved.directory)) {
+      fail(`Simulator role "${id}" is declared by two different directories`);
+    }
+    candidate = {
+      id,
+      reference: resolved.reference,
+      source: "git",
+      directory: resolved.directory,
+      origin: resolved.origin,
+    };
   }
   let config: Record<string, unknown>;
   try {
@@ -680,16 +764,51 @@ async function freezeSimulatorRole(
     source: candidate.source,
     directory: candidate.directory,
     digest: snapshot.digest,
+    ...(candidate.origin !== undefined ? { origin: candidate.origin } : {}),
   };
 }
 
+/**
+ * A git role selected by id was already rewritten for its declaring slot's
+ * route. Selecting it for a different route would require two effective
+ * contents for one role id, which is a load error.
+ */
+function whenStringSelectedCandidate(
+  candidate: JudgeRoleCandidate,
+  route: { provider: string; model: string },
+): JudgeRoleCandidate {
+  if (candidate.origin !== undefined) {
+    const routeString = `${route.provider}/${route.model}`;
+    if (candidate.origin.modelRewrites.route !== routeString) {
+      fail(`Role id "${candidate.id}" uses conflicting role sources or routes`);
+    }
+  }
+  return {
+    id: candidate.id,
+    reference: candidate.reference,
+    source: "declared",
+    directory: candidate.directory,
+    ...(candidate.origin !== undefined ? { origin: candidate.origin } : {}),
+  };
+}
+
+export interface LoadBenchmarkSuiteOptions {
+  /**
+   * External role-source resolver. `bench roles check` supplies a resolver
+   * configured read-only/offline so verification never writes the shared cache;
+   * ordinary callers omit it and get a resolver with the default cache policy.
+   */
+  roleSourceResolver?: RoleSourceResolver;
+}
+
 /** Load, validate and freeze a suite (v1 suites are upgraded in memory). */
-export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkSuite> {
+export async function loadBenchmarkSuite(path: string, options: LoadBenchmarkSuiteOptions = {}): Promise<LoadedBenchmarkSuite> {
   const inputPath = resolve(path);
   let suitePath: string;
   try { suitePath = (await stat(inputPath)).isDirectory() ? join(inputPath, "suite.yaml") : inputPath; }
   catch { fail("Benchmark suite does not exist"); }
   const directory = dirname(suitePath);
+  const resolver = options.roleSourceResolver ?? new RoleSourceResolver({ suiteDirectory: directory });
   const source = await readBounded(suitePath, 262_144, "Suite configuration");
   let raw: unknown;
   try { raw = load(source, { schema: JSON_SCHEMA }); }
@@ -779,42 +898,76 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
 
   interface ResolvedTargetRoles {
     candidateId?: string;
-    role: string;
+    role: BenchmarkRoleReference;
     roleDirectory: string;
     roleDirectories: string[];
     roleIds: string[];
-    declaredRoles: Array<{ id: string; directory: string; reference: string }>;
+    declaredRoles: Array<{ id: string; directory: string; reference: string; origin?: BenchmarkRoleOrigin }>;
+    roleOrigins?: Record<string, BenchmarkRoleOrigin>;
     provider: string;
     model: string;
     preset?: string;
   }
+  interface ResolvedRoleSlot {
+    id: string;
+    directory: string;
+    reference: string;
+    origin?: BenchmarkRoleOrigin;
+  }
+  const resolveRoleSlot = async (
+    reference: BenchmarkRoleReference,
+    route: { provider: string; model: string },
+    label: string,
+  ): Promise<ResolvedRoleSlot> => {
+    if (typeof reference === "string") {
+      const roleDirectory = await resolveSuiteDirectory(directory, reference, label);
+      return {
+        id: basename(roleDirectory),
+        directory: roleDirectory,
+        reference,
+      };
+    }
+    const resolved = await resolver.resolve(reference, route);
+    return {
+      id: resolved.roleId,
+      directory: resolved.directory,
+      reference: resolved.reference,
+      origin: resolved.origin,
+    };
+  };
   // Resolve the primary and teammate roles: existing directories inside the
-  // suite tree, no symlink escapes, unique ids, matching teammate models.
+  // suite tree, no symlink escapes, unique ids, matching teammate models, or
+  // git role references materialized with this target/candidate route.
   const resolveTarget = async (input: {
     candidateId?: string;
-    role: string;
-    teammates: string[];
+    role: BenchmarkRoleReference;
+    teammates: BenchmarkRoleReference[];
     provider: string;
     model: string;
     preset?: string;
     prefix: string;
     primaryYamlLabel: string;
   }): Promise<ResolvedTargetRoles> => {
-    const primaryDirectory = await resolveSuiteDirectory(directory, input.role, `${input.prefix}.role`);
-    const teammateDirectories: string[] = [];
+    const route = { provider: input.provider, model: input.model };
+    const slots: ResolvedRoleSlot[] = [];
+    slots.push(await resolveRoleSlot(input.role, route, `${input.prefix}.role`));
     for (const [index, teammate] of input.teammates.entries()) {
-      teammateDirectories.push(await resolveSuiteDirectory(directory, teammate, `${input.prefix}.teammates[${index}]`));
+      slots.push(await resolveRoleSlot(teammate, route, `${input.prefix}.teammates[${index}]`));
     }
-    const roleDirectories = [primaryDirectory, ...teammateDirectories];
-    const roleIds = roleDirectories.map((roleDirectory) => roleDirectory.split(sep).pop()!);
-    const roleReferences = [input.role, ...input.teammates];
-    const declaredRoles = roleDirectories.map((roleDirectory, index) => ({
-      id: roleIds[index]!,
-      directory: roleDirectory,
-      reference: roleReferences[index]!,
+    const roleDirectories = slots.map((slot) => slot.directory);
+    const roleIds = slots.map((slot) => slot.id);
+    const declaredRoles = slots.map((slot) => ({
+      id: slot.id,
+      directory: slot.directory,
+      reference: slot.reference,
+      ...(slot.origin !== undefined ? { origin: slot.origin } : {}),
     }));
+    const roleOrigins: Record<string, BenchmarkRoleOrigin> = {};
+    for (const role of declaredRoles) {
+      if (role.origin !== undefined) roleOrigins[role.id] = role.origin;
+    }
     for (const [index, roleId] of roleIds.entries()) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(roleId) || roleId.includes("--")) {
+      if (!isBenchmarkRoleId(roleId)) {
         fail(`Role directory ${index === 0 ? `${input.prefix}.role` : `${input.prefix}.teammates[${index - 1}]`} must have a valid role identifier`);
       }
     }
@@ -837,10 +990,11 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     return {
       ...(input.candidateId !== undefined ? { candidateId: input.candidateId } : {}),
       role: input.role,
-      roleDirectory: primaryDirectory,
+      roleDirectory: slots[0]!.directory,
       roleDirectories,
       roleIds,
       declaredRoles,
+      ...(Object.keys(roleOrigins).length > 0 ? { roleOrigins } : {}),
       provider: input.provider,
       model: input.model,
       ...(input.preset !== undefined ? { preset: input.preset } : {}),
@@ -877,7 +1031,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   // resolves to the same directory; judge roles and simulator independence use
   // the deduplicated union.
   const roleDirectoryById = new Map<string, string>();
-  const declaredRoles: Array<{ id: string; directory: string; reference: string }> = [];
+  const declaredRoles: Array<{ id: string; directory: string; reference: string; origin?: BenchmarkRoleOrigin }> = [];
   for (const target of resolvedTargets) {
     for (const role of target.declaredRoles) {
       const existing = roleDirectoryById.get(role.id);
@@ -905,6 +1059,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       provider: resolved.provider,
       model: resolved.model,
       ...(resolved.preset !== undefined ? { preset: resolved.preset } : {}),
+      ...(resolved.roleOrigins !== undefined ? { roleOrigins: resolved.roleOrigins } : {}),
     };
   });
   const effectiveSchedule: BenchmarkScheduleConfig | undefined = sortedCandidates === undefined
@@ -946,7 +1101,8 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
   }
   // Candidate judge roles always include the declared target roles, so an
   // assertion (or grader sample) can select one without a duplicate directory.
-  const judgeRoleResolution = await resolveJudgeRoleCandidates(directory, declaredRoles, suite.judge);
+  const judgeRoute = judge !== undefined ? { provider: judge.provider, model: judge.model } : undefined;
+  const judgeRoleResolution = await resolveJudgeRoleCandidates(directory, declaredRoles, suite.judge, judgeRoute, resolver);
 
   const assertionJudgeRoles = new Set<string>();
   const assertionJudgePresets = new Set<string>();
@@ -1106,7 +1262,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
         : await freezeSimulatorRole(directory, judgeRoleResolution.candidates, declaredRoles, simulator.role, {
           provider: simulator.provider,
           model: simulator.model,
-        });
+        }, resolver);
       if (simulator.preset !== undefined) {
         if (suite.presets === undefined) fail("Suite configuration selects an agent preset but declares no presets block");
         requirePreset(simulator.preset, "interaction.simulator.preset");
@@ -1144,6 +1300,43 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
       roles: judgeRoles,
     };
   }
+
+  // Collect every git role origin (target/candidate roles and teammates, judge
+  // roles, simulator role) and check the suite lock set before digesting. A
+  // suite without git role references keeps the exact pre-git digest shape.
+  const roleOriginMap = new Map<string, BenchmarkRoleOrigin>();
+  const addRoleOrigin = (origin: BenchmarkRoleOrigin | undefined): void => {
+    if (origin === undefined) return;
+    const existing = roleOriginMap.get(origin.roleId);
+    if (existing !== undefined) {
+      if (existing.source !== origin.source || existing.commit !== origin.commit
+        || existing.modelRewrites.route !== origin.modelRewrites.route) {
+        fail(`Role id "${origin.roleId}" uses conflicting role sources or routes`);
+      }
+      return;
+    }
+    roleOriginMap.set(origin.roleId, origin);
+  };
+  for (const target of resolvedTargets) {
+    for (const role of target.declaredRoles) addRoleOrigin(role.origin);
+  }
+  for (const role of judgeRoles) addRoleOrigin(role.origin);
+  addRoleOrigin(interaction?.simulator?.role?.origin);
+  await resolver.finalize();
+  const sortedRoleOrigins = [...roleOriginMap.values()]
+    .sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0));
+  const roleSources = sortedRoleOrigins.map((origin) => ({
+    roleId: origin.roleId,
+    source: origin.source,
+    ref: origin.ref,
+    commit: origin.commit,
+    sourceDigest: origin.sourceDigest,
+    modelRewrites: {
+      route: origin.modelRewrites.route,
+      files: origin.modelRewrites.files,
+      lines: origin.modelRewrites.lines,
+    },
+  }));
 
   let graders: LoadedBenchmarkGraders | undefined;
   const graderAssertionPresets = new Set<string>();
@@ -1363,6 +1556,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
           },
       },
     } : {}),
+    ...(roleSources.length > 0 ? { roleSources } : {}),
     cases: cases.map((item) => caseDigestPart(item, workspaces)),
     run: suite.run,
   };
@@ -1410,6 +1604,7 @@ export async function loadBenchmarkSuite(path: string): Promise<LoadedBenchmarkS
     presetSelection,
     ...(presetsMountingAskToolWithoutResponder.length > 0 ? { presetsMountingAskToolWithoutResponder } : {}),
     ...(interaction !== undefined ? { interaction } : {}),
+    ...(roleSources.length > 0 ? { roleOrigins: Object.fromEntries(sortedRoleOrigins.map((origin) => [origin.roleId, origin])) } : {}),
   };
 }
 
@@ -1424,11 +1619,16 @@ export function benchmarkSuiteTargets(loaded: LoadedBenchmarkSuite): BenchmarkSu
       provider: candidate.provider,
       model: candidate.model,
       ...(candidate.preset !== undefined ? { preset: candidate.preset } : {}),
+      ...(candidate.roleOrigins !== undefined ? { roleOrigins: candidate.roleOrigins } : {}),
     }));
   }
   const target = loaded.suite.target;
   if (target === undefined) throw new Error("Benchmark suite has no target condition");
   const preset = target.preset ?? loaded.presetSelection?.target;
+  const roleIds = new Set(loaded.roleDirectories.map((directory) => basename(directory)));
+  const targetOrigins = loaded.roleOrigins === undefined
+    ? undefined
+    : Object.fromEntries(Object.entries(loaded.roleOrigins).filter(([id]) => roleIds.has(id)));
   return [{
     primaryRoleId: loaded.primaryRoleId,
     roleDirectory: loaded.roleDirectory,
@@ -1436,5 +1636,100 @@ export function benchmarkSuiteTargets(loaded: LoadedBenchmarkSuite): BenchmarkSu
     provider: target.provider,
     model: target.model,
     ...(preset !== undefined ? { preset } : {}),
+    ...(targetOrigins !== undefined && Object.keys(targetOrigins).length > 0 ? { roleOrigins: targetOrigins } : {}),
   }];
+}
+
+export interface BenchmarkGitRoleReferenceInfo {
+  roleId: string;
+  reference: BenchmarkGitRoleRef;
+  /** Canonical source string (no credentials, no machine-specific resolution). */
+  source: string;
+  ref: string | null;
+  commit: string | null;
+  route: string;
+  slots: string[];
+}
+
+export interface BenchmarkGitRoleCollection {
+  suiteDirectory: string;
+  suiteId: string;
+  references: BenchmarkGitRoleReferenceInfo[];
+}
+
+/**
+ * Read only the suite declaration and collect every git role reference with the
+ * route of the slot that references it. Used by `rolebox bench roles lock`
+ * (the only command that resolves movable refs) without touching the dataset,
+ * role trees, cache or lock.
+ */
+export async function collectGitRoleReferences(path: string): Promise<BenchmarkGitRoleCollection> {
+  const inputPath = resolve(path);
+  let suitePath: string;
+  try { suitePath = (await stat(inputPath)).isDirectory() ? join(inputPath, "suite.yaml") : inputPath; }
+  catch { fail("Benchmark suite does not exist"); }
+  const directory = dirname(suitePath);
+  const source = await readBounded(suitePath, 262_144, "Suite configuration");
+  let raw: unknown;
+  try { raw = load(source, { schema: JSON_SCHEMA }); }
+  catch { fail("Suite configuration is not valid YAML"); }
+  if (!isPlainObject(raw)) fail("Suite configuration must be a mapping");
+  if (raw.schemaVersion === 1) {
+    if (raw.candidates !== undefined) fail("Suite configuration candidates require schemaVersion 2");
+    const target = isPlainObject(raw.target) ? { ...raw.target, teammates: [] } : raw.target;
+    raw = { ...raw, schemaVersion: 2, target };
+  }
+  const suite: BenchmarkSuite = parse(suiteSchema, raw, "Suite configuration");
+  const collected = new Map<string, BenchmarkGitRoleReferenceInfo>();
+  const add = (reference: BenchmarkRoleReference, route: { provider: string; model: string }, slot: string): void => {
+    if (typeof reference === "string") return;
+    const normalized = normalizeRoleSource(reference.source);
+    const routeString = `${route.provider}/${route.model}`;
+    const declaredRef = reference.ref ?? null;
+    const declaredCommit = reference.commit ?? null;
+    const existing = collected.get(reference.roleId);
+    if (existing !== undefined) {
+      if (existing.source !== normalized.canonical || existing.ref !== declaredRef
+        || existing.commit !== declaredCommit || existing.route !== routeString) {
+        fail(`Role id "${reference.roleId}" uses conflicting role sources or routes`);
+      }
+      existing.slots.push(slot);
+      return;
+    }
+    collected.set(reference.roleId, {
+      roleId: reference.roleId,
+      reference,
+      source: normalized.canonical,
+      ref: declaredRef,
+      commit: declaredCommit,
+      route: routeString,
+      slots: [slot],
+    });
+  };
+  if (suite.target !== undefined) {
+    add(suite.target.role, suite.target, "target.role");
+    for (const [index, teammate] of suite.target.teammates.entries()) {
+      add(teammate, suite.target, `target.teammates[${index}]`);
+    }
+  }
+  for (const [index, candidate] of (suite.candidates ?? []).entries()) {
+    add(candidate.role, candidate, `candidates[${index}].role`);
+    for (const [teammateIndex, teammate] of candidate.teammates.entries()) {
+      add(teammate, candidate, `candidates[${index}].teammates[${teammateIndex}]`);
+    }
+  }
+  if (suite.judge !== undefined) {
+    if (suite.judge.role !== undefined) add(suite.judge.role, suite.judge, "judge.role");
+    for (const [index, role] of (suite.judge.roles ?? []).entries()) {
+      add(role, suite.judge, `judge.roles[${index}]`);
+    }
+  }
+  if (suite.interaction?.simulator?.role !== undefined) {
+    add(suite.interaction.simulator.role, suite.interaction.simulator, "interaction.simulator.role");
+  }
+  return {
+    suiteDirectory: directory,
+    suiteId: suite.id,
+    references: [...collected.values()].sort((left, right) => (left.roleId < right.roleId ? -1 : left.roleId > right.roleId ? 1 : 0)),
+  };
 }
