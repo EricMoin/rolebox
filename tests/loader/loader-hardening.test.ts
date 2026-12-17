@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { discoverRoles, __setLoggerForTest } from "../../src/loader/role-loader.js";
 import { createSubLogger } from "../../src/logger.ts";
+import { createDirSymlink } from "../helpers/symlink.ts";
 
 const capturedLogs: unknown[][] = [];
 
@@ -158,14 +159,25 @@ describe("role.yaml field validation", () => {
     expect(logText()).toContain("prompt_file");
   });
 
-  it.skipIf(process.platform === "win32")("skips role directories and role.yaml symlinks that escape the rolebox root", async () => {
+  it("loads a role directory linked to a shared role source", async () => {
+    const outsideRoot = mkdtempSync(join(tmpdir(), "rolebox-loader-linked-"));
+    try {
+      const source = join(outsideRoot, "shared-role");
+      mkdirSync(source, { recursive: true });
+      writeFileSync(join(source, "role.yaml"), "name: Linked\nprompt: linked\n", "utf-8");
+      createDirSymlink(source, join(tmpDir, "linked-role"));
+
+      const roles = await discoverRoles(tmpDir);
+      expect(roles.has("linked-role")).toBe(true);
+      expect(roles.get("linked-role")?.name).toBe("Linked");
+    } finally {
+      rmSync(outsideRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("skips a role.yaml symlink that escapes the role directory", async () => {
     const outsideRoot = mkdtempSync(join(tmpdir(), "rolebox-loader-outside-"));
     try {
-      const outside = join(outsideRoot, "outside-role");
-      mkdirSync(outside, { recursive: true });
-      writeFileSync(join(outside, "role.yaml"), "name: Outside\nprompt: secret\n", "utf-8");
-      symlinkSync(outside, join(tmpDir, "linked-role"), "dir");
-
       const normal = join(tmpDir, "normal");
       mkdirSync(normal, { recursive: true });
       writeFileSync(join(normal, "role.yaml"), "name: Normal\nprompt: ok\n", "utf-8");
@@ -176,7 +188,6 @@ describe("role.yaml field validation", () => {
       symlinkSync(outsideYaml, join(linkedYamlRole, "role.yaml"));
 
       const roles = await discoverRoles(tmpDir);
-      expect(roles.has("linked-role")).toBe(false);
       expect(roles.has("linked-yaml")).toBe(false);
       expect(roles.has("normal")).toBe(true);
     } finally {

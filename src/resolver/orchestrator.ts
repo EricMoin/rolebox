@@ -11,7 +11,7 @@ import { subagentIdSlug } from "../utils/subagent-id.ts";
 import { createSubLogger, formatError } from "../logger.ts";
 import type { RoleConfig, ResolvedRole, ResolvedSubAgent, ResolvedSkill, ResolvedFunction, ResolvedReference, SubAgentConfig } from "../types.ts";
 import { ReferenceScope, DEFAULT_FUNCTIONS, SUBAGENT_ID_SEPARATOR, INHERITABLE_FIELDS } from "../constants.ts";
-import { MAX_SUBAGENT_DEPTH, isRealPathContained, isValidAgentName, isValidRoleId } from "../loader/validation.ts";
+import { MAX_SUBAGENT_DEPTH, isValidAgentName, isValidRoleId } from "../loader/validation.ts";
 
 const log = createSubLogger("orchestrator");
 
@@ -274,11 +274,10 @@ export async function resolveAllRoles(
       continue;
     }
     try {
+      // The role directory may be a symlink or junction to the shared role
+      // source created by `rolebox sync`; roleId is already validated as a
+      // single safe component, and per-directory bounds guard nested files.
       const roleDir = path.join(ctx.roleboxDir, roleId);
-      if (existsSync(roleDir) && !isRealPathContained(ctx.roleboxDir, roleDir)) {
-        log.error("Skipping role whose directory escapes the rolebox root", { roleId });
-        continue;
-      }
 
       const localSkills = config.skills ?? [];
       const globalSkills = config.opencode_skills ?? [];

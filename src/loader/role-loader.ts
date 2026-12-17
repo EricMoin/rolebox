@@ -90,9 +90,12 @@ export async function discoverRoles(
       continue;
     }
 
-    if (!isRealPathContained(roleboxDir, yamlPath)) {
+    // A role directory may be a symlink or junction to the shared role source
+    // created by `rolebox sync`. Bound the manifest to that role directory's
+    // resolved real path so a role.yaml redirecting elsewhere is still rejected.
+    if (!isRealPathContained(dirname(yamlPath), yamlPath)) {
       log.warn(
-        `Skipping "${roleId}": role.yaml resolves outside the rolebox directory`,
+        `Skipping "${roleId}": role.yaml resolves outside the role directory`,
       );
       continue;
     }

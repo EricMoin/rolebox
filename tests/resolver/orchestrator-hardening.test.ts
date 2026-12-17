@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { resolveAllRoles, type ResolveContext } from "../../src/resolver/orchestrator.js";
 import type { RoleConfig, ResolvedFunction, SubAgentConfig } from "../../src/types.js";
+import { createDirSymlink } from "../helpers/symlink.ts";
 
 const roots: string[] = [];
 
@@ -165,6 +166,24 @@ describe("resolveAllRoles subagent name, depth and directory containment", () =>
     const resolved = await resolveAllRoles(roles, ctx);
     expect(resolved.map(r => r.id)).toEqual(["safe"]);
     expect(resolved[0].subagents.map(sa => sa.config.name)).toEqual(["Evidence Reader"]);
+  });
+
+  it("resolves a role directory linked to a shared role source", async () => {
+    const { root, roleboxDir, ctx } = setup();
+    const source = join(root, "shared", "linked-role");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(
+      join(source, "role.yaml"),
+      JSON.stringify({ name: "Linked", prompt: "linked" }),
+      "utf-8",
+    );
+    createDirSymlink(source, join(roleboxDir, "linked-role"));
+
+    const [resolved] = await resolveAllRoles(
+      new Map([["linked-role", role("Linked")]]),
+      ctx,
+    );
+    expect(resolved.id).toBe("linked-role");
   });
 
   it.skipIf(process.platform === "win32")("refuses a symlinked subagent directory that escapes the role directory", async () => {
