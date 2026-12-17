@@ -728,7 +728,7 @@ assertion passed, and a deterministic failure marks them skipped.
 | `contains` | nonempty `value` ≤ 16,384; optional `turn` | Selected output contains `value` |
 | `regex` | `pattern` 1–4,096, flags ⊆ `{i,m,s,u}`, unique, optional `turn` | Compiled at load; `new RegExp(pattern, flags).test(output)` |
 | `json_schema` | `schema` object; optional `turn` | Output parses (raw JSON or one ```` ```json ```` fence) and validates against the supported subset |
-| `observed` | `selector`, exactly one of `equals`/`gte`/`lte`/`contains` | Selector resolves in observations and the comparator holds |
+| `observed` | `selector`, exactly one of `equals`/`gte`/`lte`/`contains`; optional `where` (1–8 conditions, exactly one of numeric `equals`/`gte`/`lte`) | Selector resolves (with `where`, to an array) and the comparator holds, or the matched element count satisfies the count comparator |
 | `llm_judge` | `rubric` 1–16,384, `minScore` 0–1 (0.5), `includeWorkspace` (false), optional `turn` | Judge verdict is `pass` **and** score ≥ `minScore`; infra failures are unscored |
 | `file_exists` | `path` | Regular file exists in the captured workspace |
 | `file_equals` / `file_contains` | `path`, `value` ≤ 16,384 | Captured file text equals/contains `value` |
@@ -752,9 +752,9 @@ fails validation instead of never passing at runtime.
 Selectors are dot-separated segments with optional `[n]` array indices, at most
 200 characters and 12 segments. The first segment must be one of the allowlisted
 roots: `turns`, `tools`, `team`, `graphs`, `loops`, `memory`, `functions`,
-`hooks`, `subagents`, `skills`, `references`, `interactions`. Only own properties
-are read; `__proto__`, `constructor` and `prototype` are rejected, as is an index
-beyond an array.
+`hooks`, `subagents`, `skills`, `references`, `interactions`, `sessions`,
+`fileEvents` and `trace`. Only own properties are read; `__proto__`,
+`constructor` and `prototype` are rejected, as is an index beyond an array.
 
 ```jsonl
 {"id":"tool-use","prompt":"Read note.txt.","workspace":{"fixture":"./fixtures/hook"},"assertions":[
@@ -764,9 +764,11 @@ beyond an array.
 ```
 
 Evidence stores the selector and the resolved JSON value, capped at 4 KiB with a
-truncation flag. Observations contain only ids, names, enums, counts and
-booleans — never model text, prompts, goals, memory contents, function artifacts
-or tool argument values. `interactions` appears only when the suite configures a
+truncation flag; for a `where` query the evidence `actual` is the matching
+element count (a number) with `truncated: false`. Observations contain only ids,
+names, enums, counts and booleans — never model text, prompts, goals, memory
+contents, function artifacts, file contents, tool argument values or
+machine-absolute paths. `interactions` appears only when the suite configures a
 responder and carries ask counts by outcome plus, for a simulator, the role and
 preset ids, their verified flags and the summed simulator token usage; on an
 unconfigured run an `interactions.*` selector resolves `found: false` and its
@@ -776,18 +778,139 @@ worker sessions; `subagents.graphNodes` and `subagents.teamMembers` count the
 graph nodes and team members in the same snapshot. Graphs are ordered by graph
 id and loops by start time, and both lists are capped at 32 entries.
 
-New runs emit observation version 2. Each graph node also records its compiled
-`agent`, and each graph adds `edges` (`from`, `to`, `outcome`; capped at 128),
-`loopGroups` (`id`, member `nodes` capped at 64, `maxTraversals`,
+Observations include the compiled graph topology. Each graph node records its
+compiled `agent`, and each graph adds `edges` (`from`, `to`, `outcome`; capped
+at 128), `loopGroups` (`id`, member `nodes` capped at 64, `maxTraversals`,
 `continuationOutcome`, `exitOutcome` and current `traversals`; capped at 16),
 `terminalOutcomes` (`node`, `outcome`; capped at 64) and an optional stop
-reason (`loop-exhausted`, `progress-stalled`, `unreachable-pending-node`).
+reason (`loop-exhausted`, `progress-stalled`, `unreachable-pending-node`, `control-stopped`).
+Each graph node also records its attempt `status` (`pending`, `dispatched`,
+`settled` or `cancelled`); a run a trusted control stop ended records its
+abandoned attempts as `cancelled` and its stop reason as `control-stopped`.
 Selectors such as `graphs[0].nodes[0].agent`, `graphs[0].edges[0].to`,
 `graphs[0].loopGroups[0].maxTraversals`, `graphs[0].terminalOutcomes[0].node`
-and `graphs[0].stopReason` resolve on version 2 records; on historical version
-1 records these paths resolve `found: false` and the assertion fails. Both
-observation versions stay readable, and labels are sanitized and capped like
-every other observation label.
+and `graphs[0].stopReason` resolve on observation records; labels are sanitized
+and capped like every other observation label.
+
+### Trace observations and query assertions
+
+Observation version 3 is the single current schema: it keeps the graph-topology
+sections and adds three bounded sections plus an optional graph origin:
+
+- `sessions` (capped at 64; ordered primary first, then first-seen order with a
+  session-id tie-break): `session`, `parent` (nullable), `primary`, `kind`
+  (`primary`/`subagent`/`other`), `relation` (`primary`/`descendant`/`other`),
+  `roleId`/`roleSource`, `agent`/`agentSource`, `lineageSource` (`primary`,
+  `subagent-start`, `session-header`, `graph-origin`, `unknown`), optional
+  `graph` dispatch binding (`graph`, `node`, `attempt`), per-session `tools`
+  (`total`, `errors`, `byName` capped at 32 keys with excess folded into
+  `other`) and per-session `files` counts (`reads`, `writes`, `deletes`,
+  `repeatedReads`, `changedReads`, `freshReads`, `independentReads`,
+  `finalReads`, `errors`). Attribution precedence is primary role, graph node agent mapped
+  through the resolved role catalog to its owning root role, team member role,
+  subagent provider mapped through the catalog, then the active role; anything
+  unobserved stays `null` with `unknown` source (no id-splitting or guessing).
+  Lineage comes from `subagent/start`, the session header parent, or the graph
+  declaration origin fallback; nested graphs declare an origin session.
+- `fileEvents` (capped at 256, ordered by `seq`): bounded filesystem activity
+  captured from the real host `fs/observed` event — native host file tools and
+  the rolebox `hashline_read`/`hashline_edit` tools, which report real reads and
+  writes through an optional host observation port (`seq`, elapsed
+  `at`, `actor` with session/role/agent/relation, `tool`, `op`
+  `read`/`write`/`delete`/`other`, `workspace`, normalized `path`, hashed
+  `version`, `exists`, call-level `result`, read-only `readClass`
+  `first`/`repeat`/`changed`, `fresh`, `independent`, `final` and optional
+  `lastMutation` with its actor attribution). Workspace paths become
+  workspace-relative POSIX paths; longer or control-character paths become
+  `~long/<hash>` and external paths become `~external/<hash>` (never a raw
+  absolute path, basename, file content or raw version token; present version
+  tokens are hashed opaque host freshness tokens comparable within the trial).
+  A read is `fresh` only when the latest *preceding* write on the same path has
+  the same version token; `independent` additionally requires a different
+  session; `readClass: "repeat"` means the same session reread the same version
+  with no intervening mutation and `"changed"` means it reread after a change.
+  Every read also carries `final`: it is `fresh` **and** no later write/delete
+  on the same path was observed anywhere in the trial, including fs observations
+  beyond the 256-event storage cap (the recorder keeps a compact latest-mutation
+  map per path over all observed events). `final` is `false` for reads of
+  pre-existing/unwritten files, reads before any write, reads after a delete,
+  and reads later superseded by a write/delete (including delete-then-recreate);
+  `fresh: true, final: false` is a stale read and must not be used as evidence
+  of reviewing the final version. `finalReads` counts stored reads with
+  `final: true` (like the other file counters, stored events only; overflow
+  stays visible through `trace.fileEvents.total > stored`).
+  `result` is joined from the matching `tools/result` call id when present; a
+  read that proved the path absent (`exists: false`) is pinned `result: "error"`
+  regardless of the tool's string error contract.
+- `trace`: `sources` (`fsObserved`, `subagentStart`, `sessionCreated`,
+  `graphOrigin` listener/query availability), `sessions` and `fileEvents`
+  `{ total, stored }` counters; `stored` equals the array length and `total`
+  counts all attributed observations even beyond the caps.
+
+Graphs carry an optional `origin` `{ session, agent?, relation }`
+projected from the graph store's declaration record; a graph without a stored
+origin omits it rather than fabricating a session. A graph is nested when its
+origin session differs from the primary session; `sessions[].graph` links a
+worker session to the graph/node/attempt that dispatched it and
+`sessions[].parent`/`relation` describe the subtree.
+
+The deterministic assertion surface adds optional `where` conditions to
+`observed`; without `where` every existing selector/comparator behaves exactly
+as before. With `where` the selector must resolve to an array, 1–8 conditions
+are ANDed per element, and exactly one numeric count comparator (`equals`,
+`gte` or `lte`) applies to the number of matching elements (`contains` is
+rejected at load). Each condition has a relative own-property `field` path
+(at most 120 characters and 8 segments) and exactly one operator: `equals`,
+`notEquals`, `prefix`, `in` (1–8 scalar values), `gte`, `lte`, `exists`,
+`equalsField`, `notEqualsField`, `equalsTarget` or `notEqualsTarget` with
+target `role`/`session`/`agent` resolved from the primary session record.
+Missing fields do not satisfy `notEquals`; `exists: false` matches missing or
+`null`; comparisons against a missing target value are false. Prototype keys
+are rejected in every path, a non-array or unresolved selector fails cleanly
+and never throws. The target comparisons let one shared assertion refer to the
+candidate role/session/agent without naming a specific role. Examples:
+
+```jsonl
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"write"},{"field":"workspace","equals":true},{"field":"path","prefix":"src/"},{"field":"actor.relation","equals":"primary"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"independent","equals":true},{"field":"actor.session","notEqualsField":"lastMutation.session"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"final","equals":true},{"field":"independent","equals":true},{"field":"workspace","equals":true},{"field":"path","prefix":"src/"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"final","equals":true},{"field":"workspace","equals":true},{"field":"path","equals":"src/app.ts"},{"field":"actor.session","notEqualsTarget":"session"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"final","equals":false}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"readClass","equals":"repeat"},{"field":"workspace","equals":true}],"gte":1}
+{"kind":"observed","selector":"sessions","where":[{"field":"relation","equals":"descendant"},{"field":"roleId","equalsTarget":"role"},{"field":"tools.total","gte":1}],"gte":1}
+{"kind":"observed","selector":"graphs","where":[{"field":"origin.session","exists":true},{"field":"origin.session","notEqualsTarget":"session"}],"gte":1}
+{"kind":"observed","selector":"trace.sources.fsObserved","equals":true}
+```
+
+The canonical final-version independent review query requires
+`op=read`, `fresh=true`, `final=true`, `independent=true`, an exact or prefix
+`path` on the workspace, and optionally an independent-session comparison such
+as `actor.session notEqualsTarget session`. Use `fresh=true` alone only when
+stale reads are acceptable: a read of v1 followed by a write of v2 still has
+`fresh: true` but `final: false`. Reads of a pre-existing file (no prior write)
+have `final: false`, so final-version queries should be paired with the
+workspace write assertion.
+
+Known trace limitations: `fileEvents` comes from host `fs/observed` activity —
+native host file tools (`read`, `read_image`, `write`, `edit`, `apply_patch`) and
+the rolebox `hashline_read`/`hashline_edit` tools, which report a successful read
+or landed write as `present` (with the same host target/version semantics), a
+missing read as `absent` + `result: "error"`, and produce no event for a failed
+edit or other read error. Shell/bash commands and other indirect mutations are
+not attributed to paths or versions; their invocation remains visible in
+`sessions[].tools`
+(`total`/`errors`/`byName`) and the global `tools` aggregate. A case that
+requires proving no implementation happened should guard with
+`trace.sources.fsObserved equals true` and, where relevant, tool-count
+assertions before treating zero writes as zero activity. Trials without
+workspace tools mounted emit no file events; actor-less `fs/observed` events are
+skipped; failed file tools that emit no observation have no path-level record
+(only tool error counts); external or overlong paths are tokenized, so exact or
+prefix path matching applies to normalized workspace paths only; events/sessions
+beyond the caps are visible through `trace.*.total` (`final` is still derived
+over all observed fs events including beyond-cap mutations, but stored
+`fileEvents` and the per-session file counters only cover the retained prefix);
+attribution with no recorded source is honestly `null`/`unknown`.
 
 ### JSON Schema subset
 
@@ -852,6 +975,24 @@ values; a hit is unscored and no judge call is made. Judge evidence records the
 target identity and, when a workspace summary was included, its selection,
 budget, truncation and redaction metadata. Judge usage is reported separately
 from execution usage and is excluded from comparison deltas.
+
+When observations exist the judge request also always carries a derived,
+bounded `traceSummary` (at most 4,096 serialized characters) appended as a
+`Trace summary: ...` line after `Observed execution: ...`. It exposes trace source availability, the primary session/role/agent,
+up to six sessions (primary first) with relation, role/agent attribution, graph
+dispatch binding, declared graph count, top tool names and file counts
+(including repeated/changed/fresh/independent/final reads, with `finalReads`
+per session and in `totals.files`), up to four graphs with
+origin/nested/stop metadata, totals and truncation flags. The raw observations
+keep their legacy ≤8 KiB rule and may still be omitted when oversized; the
+summary is always present then, and any summary or observation truncation sets
+`judge.inputTruncated: true` so trimming is visible. The summary is
+deterministic: it caps sessions at six and graphs at four, folds tool names to
+the top four plus `other`, and when over budget clears tool-name maps, then
+session graph bindings and graph origin role/agent detail, then keeps three
+sessions and two graphs, and finally shortens labels to 12 characters. The
+summary contains ids, enums, counts and booleans only — no file paths, file
+contents, prompts or raw arguments.
 
 The judge can also compose a DSH agent preset. `judge.preset` sets the suite
 default and `preset: <id>` on an assertion overrides it for that assertion; see
@@ -1187,8 +1328,8 @@ driven turn, `stopReason` is `turns_complete` or `stop_when`, and the optional
 a waiting or declared driven reply remains in `turns` and `output`. Failed
 episodes record `turn_failed` when a driven turn started and `not_started`
 otherwise. Observations are bounded evidence produced after settlement and
-before teardown; version 2 records graph topology and version 1 records remain
-readable. Temporary and control-directory cleanup restores owner permissions
+before teardown, recording graph topology, trace sections and graph origin.
+Temporary and control-directory cleanup restores owner permissions
 before removing read-only files and directories (0500/0400/0000), never follows
 symbolic links and retries bounded filesystem failures, so recoverable
 read-only artifacts no longer discard a completed trial; unrecoverable cleanup
@@ -1242,7 +1383,7 @@ The overall `successRate` is the mean of per-case pass rates and stays `null`
 until the plan is complete. `judgeUsage` aggregates judge input/output/cost
 separately from execution usage. Reports show planned/recorded/scored/unscored/
 missing trials, per-case results, driven turns, the distinct final reply block
-when present, observations (including version 2 graph topology), judge evidence
+when present, observations (including graph topology), judge evidence
 with target identity and workspace metadata, workspace changes and command
 output. HTML remains standalone under a strict
 CSP with no external resources.
@@ -1466,10 +1607,11 @@ them remain readable.
   redaction, watch behavior and exit-code policy are unchanged.
 - v2 run records stay readable: optional `result.finalReply`, judge `target`
   and `workspace` metadata, optional `caseJudgeAssertions`, matrix
-  `candidates`/`schedule`/trial `candidateId`, and observations version 1 or 2
-  are accepted. Old records without the new fields keep the last-driven-turn
-  interpretation and derive judge-score denominators with `provenance:
-  "derived"`; observations version 2 is emitted for new runs.
+  `candidates`/`schedule`/trial `candidateId`, and run records carrying
+  observations in the current schema are accepted. Old records without the new
+  fields keep the last-driven-turn interpretation and derive judge-score
+  denominators with `provenance: "derived"`; new runs emit observations in the
+  current schema.
 - Additive failure/timeout metering, partial-artifact, budget, heartbeat and
   resume fields — usage `coverage`, workspace `capture`, `result.progress`,
   `interruptionReason` and run `budget` — are optional; old v2 records without

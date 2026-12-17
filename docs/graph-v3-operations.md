@@ -50,15 +50,26 @@ Every key is optional, and an absent key means the declaration declared no ceili
 
 ## What an operator does with a stopped run
 
-A run that stops records why. Two of the three reasons come from a declared
+A run that stops records why. Two of the four reasons come from a declared
 limit — `loop-exhausted` (a loop group's hard traversal cap) and
-`progress-stalled` (a declared progress policy's stagnation threshold) — and the
-third, `unreachable-pending-node`, means the run still holds nodes nothing can
-dispatch: a pending node whose every feeder has settled without routing to it,
-because an upstream settled an outcome that never reached it. The stop record
-names each stranded node and the feeder of each that can never arrive, and the
-notification says the same thing, so `graph_status` answers "what was abandoned"
-directly rather than leaving it to be inferred from a phase.
+`progress-stalled` (a declared progress policy's stagnation threshold) —
+`unreachable-pending-node` means the run still holds nodes nothing can dispatch:
+a pending node whose every feeder has settled without routing to it, because an
+upstream settled an outcome that never reached it (the stop record names each
+stranded node and the feeder of each that can never arrive, and the notification
+says the same thing, so `graph_status` answers "what was abandoned" directly
+rather than leaving it to be inferred from a phase), and `control-stopped` means
+a trusted run-wide `cancel` or `budget-stop` stopped the run: every node whose
+attempt was dispatched is recorded `cancelled` (terminal for that run, carrying
+no outcome), in the same transaction as the run control fact.
+
+A confirmed cancellation closes the abandoned attempt's dispatch effect `failed`
+and releases its budget reservation as unknown usage (the execution itself stays
+counted); a host terminal observation of the execution does the same, while a
+`requested`/`unsupported` cancellation keeps the effects unsettled and visible.
+Re-executing a stopped run as a new run is refused while any abandoned effect is
+still unsettled; a node-scoped `failure`/`timeout` keeps its attempt-scoped
+semantics and does not itself close the effect.
 
 `complete` is the one phase that claims every declared node settled. A run that
 reached a declared terminal outcome while other nodes stood pending is NOT

@@ -183,10 +183,16 @@ dedicated `graph_submit_outcome` entry point. Read actual tool schemas for the
 transport wrapper around the declaration and control commands. Node-scoped
 `failure`/`timeout` stops end only that attempt and leave sibling attempts and
 their pending approval requests intact; run-wide `cancel`/`budget-stop` claims
-the run control fact and expires the run's pending approval requests, and a
-run-scoped `retry` that closes the replaced run expires that run's still-pending
-approvals in the same transaction (reporting them in `expiredApprovals`) while
-leaving already-decided approvals unchanged.
+the run control fact, moves every dispatched node to `cancelled` and records the
+state's `control-stopped` stop in the same transaction, and expires the run's
+pending approval requests. A confirmed cancellation (or a host terminal
+observation of the execution) closes the abandoned attempt's dispatch effect
+`failed` and releases its budget reservation without writing an accepted
+outcome; an unconfirmed (`requested`/`unsupported`) cancellation keeps the
+effects unsettled and visible, and a run-scoped retry stays refused while those
+effects are unsettled. A run-scoped `retry` that closes the replaced run expires
+that run's still-pending approvals in the same transaction (reporting them in
+`expiredApprovals`) while leaving already-decided approvals unchanged.
 `graph_submit_outcome` evaluates missing local host capability gates before
 reading the persisted plan, and `graph_control` runs its read-only
 principal/graph/declaration/authorization/run preflight before call-shape or
@@ -295,7 +301,11 @@ dispose the worker run). Cancelling, timing out, failing or retrying a parent
 attempt cascades cancellation to still-active child graphs declared by that
 worker session (preserving already-completed child graphs), replays unconfirmed
 cancellations across retries and restarts, and revokes further child-graph
-delegation for that attempt.
+delegation for that attempt. Each cascaded child, recursively, runs the same
+abandoned-effect finalize after its cancel intents are delivered: a confirmed
+cancel or terminal execution observation closes its dispatch/cancel effects and
+releases its reservation, while a child without terminal evidence stays
+unsettled and visible.
 
 On DSH the worker inherits the parent's agent preset, including its persona.
 Its attempt handoff identifies the assigned node, permitted outcomes and
@@ -818,9 +828,8 @@ primary role) identity (`roleId`, `displayName` when declared, `roleDigest`, and
 that candidate's selected target preset id/source/digest when configured — no
 prompt text, credentials or paths), bounded graph topology
 observations (`graphs[0].nodes[0].agent`, `graphs[0].edges[0]`, `loopGroups`,
-`terminalOutcomes`, `stopReason` in observation version 2; version 1 records
-stay readable and those paths resolve `found: false`), and a bounded workspace
-summary. By default the summary is path-sorted changed files capped at 16,384
+`terminalOutcomes`, `stopReason`), and a bounded
+workspace summary. By default the summary is path-sorted changed files capped at 16,384
 characters; a case can select priority files and a budget with `judgeEvidence`
 (requires a `workspace` fixture):
 
@@ -840,6 +849,91 @@ workspace (no mounted read-only copy). Absent `judgeEvidence` keeps the legacy
 summary byte-for-byte. `judgeEvidence`, `semanticsVersion` (currently `2`) and
 the changed final-reply/judge semantics are part of the suite digest, so earlier
 baselines are incompatible and must be re-run.
+
+### Trace observations, query assertions and judge trace summary
+
+Observation version 3 adds `sessions`, `fileEvents` and `trace` alongside the
+existing sections, plus an optional `graphs[i].origin`. `sessions` records bounded
+lineage and attribution (parent/relation/roleId/agent and sources, optional
+graph dispatch binding `{ graph, node, attempt }`, per-session tool and file
+counts including `finalReads`); `fileEvents` records host `fs/observed` file
+activity (native file tools and rolebox `hashline_read`/`hashline_edit`) with
+workspace-relative paths
+(or `~long/...` / `~external/...` hashed tokens), hashed version tokens,
+operation/tool/result, `readClass` (`first`/`repeat`/`changed`),
+`fresh`/`independent`/`final` flags and `lastMutation` attribution; `trace`
+records source availability and `{ total, stored }` counters for sessions and
+file events. `fresh` means the read matched the version token of the latest
+*preceding* write on the same path at read time; `final` means the read observed
+the final written version of that path in the trial: it is `fresh` and no later
+write/delete on the same path was observed anywhere in the trial, including fs
+observations beyond the 256-event storage cap. A read of a pre-existing/unwritten
+file, before any write, after a delete, or later superseded by a write/delete
+(including delete-then-recreate) has `final: false`; `fresh: true, final: false`
+is a stale read and must not be used as evidence of reviewing the final
+version. `finalReads` counts stored `final: true` reads alongside
+`freshReads`/`independentReads` and appears per displayed session and in
+`totals.files` of the judge `traceSummary` (counts cover stored events only;
+`trace.fileEvents.total > stored` signals truncation). Caps: 64 sessions,
+256 file events, 32 tool-name keys per session; `trace.*.total` shows overflow.
+No file contents, prompts, raw tool arguments, raw version tokens or
+machine-absolute paths are stored. Unknown attribution is `null` with an
+`unknown` source; nothing is guessed. Graph origins are projected from the
+graph store and omitted when no origin row exists; a nested graph's origin
+session differs from the primary session.
+
+The `observed` assertion accepts an optional `where` predicate (1–8 ANDed
+conditions, each with a relative own-property `field` path ≤120 chars and ≤8
+segments, plus exactly one of `equals`, `notEquals`, `prefix`, `in`, `gte`,
+`lte`, `exists`, `equalsField`, `notEqualsField`, `equalsTarget`,
+`notEqualsTarget`). With `where`, the selector must resolve to an array and
+exactly one numeric count comparator (`equals`, `gte`, `lte`; `contains` is
+rejected at load) applies to the count of matching elements; evidence `actual`
+is that count. `equalsTarget`/`notEqualsTarget` compare against the primary
+session record (`role`, `session` or `agent`) so one shared assertion works for
+any candidate without hardcoding a role name. Without `where`, every existing
+selector and comparator behaves unchanged. Protect prototype keys and treat
+unresolved/non-array selectors as clean failures.
+
+```jsonl
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"write"},{"field":"workspace","equals":true},{"field":"path","prefix":"src/"},{"field":"actor.relation","equals":"primary"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"independent","equals":true},{"field":"actor.roleId","notEqualsField":"lastMutation.roleId"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"final","equals":true},{"field":"independent","equals":true},{"field":"workspace","equals":true},{"field":"path","prefix":"src/"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"final","equals":true},{"field":"workspace","equals":true},{"field":"path","equals":"src/app.ts"},{"field":"actor.session","notEqualsTarget":"session"}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"fresh","equals":true},{"field":"final","equals":false}],"gte":1}
+{"kind":"observed","selector":"fileEvents","where":[{"field":"op","equals":"read"},{"field":"readClass","equals":"repeat"},{"field":"workspace","equals":true}],"gte":1}
+{"kind":"observed","selector":"sessions","where":[{"field":"relation","equals":"descendant"},{"field":"roleId","equalsTarget":"role"},{"field":"tools.total","gte":1}],"gte":1}
+{"kind":"observed","selector":"graphs","where":[{"field":"origin.relation","equals":"descendant"}],"gte":1}
+{"kind":"observed","selector":"trace.sources.fsObserved","equals":true}
+```
+
+The canonical final-version independent review query combines `op=read`,
+`fresh=true`, `final=true`, `independent=true`, an exact or prefix path and an
+optional independent-session field comparison; `fresh=true` alone is not a
+final-version review. Use `trace.sources.fsObserved` (plus per-session `tools` counts) as a guard:
+`fileEvents` comes from host `fs/observed` activity: native host file tools
+(`read`, `read_image`, `write`, `edit`, `apply_patch`) and the rolebox
+`hashline_read`/`hashline_edit` tools (which report real reads/writes through an
+optional observation port, a missing read as `absent` + `result: "error"`, and
+nothing for a failed edit); shell/bash and other indirect mutations are not
+attributed to paths or versions. Trials without workspace tools emit no file
+events, failed file tools without an observation have only tool error counts,
+actor-less events are skipped, and external/overlong paths are tokenized so
+exact/prefix path assertions match normalized workspace paths only.
+
+When observations exist the judge request always includes a derived
+`traceSummary` (≤4,096 serialized characters) after the raw observations line:
+source availability, primary attribution, up to six
+sessions (primary first) with relation/role/agent, graph binding, declared
+graph count, top tool names and file counts (including repeated/changed/fresh/
+independent/final reads, with `finalReads` per session and in `totals.files`),
+up to four graphs with origin/nested/stop metadata, totals
+and truncation flags. Raw observations keep the ≤8 KiB rule and may be omitted
+when oversized; the summary remains, and any truncation sets
+`judge.inputTruncated: true`. Deterministic trimming clears tool-name maps,
+then session graph bindings and graph origin role/agent detail, then keeps
+three sessions and two graphs, then shortens labels to 12 characters. The
+summary carries no paths, file contents, prompts or raw arguments.
 
 ### Judge roles
 

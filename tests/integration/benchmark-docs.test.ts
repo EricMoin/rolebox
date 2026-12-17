@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSON_SCHEMA, load as loadYaml } from "js-yaml";
 import { loadBenchmarkPresets, loadPresetDialect } from "../../src/benchmark/preset.ts";
+import { parseObservedSelector, validateObservedConditions } from "../../src/benchmark/observed.ts";
 
 // The benchmark judge-role contract is user-facing configuration: its documented
 // examples must parse and its local links must resolve. Documentation is not a
@@ -537,4 +538,96 @@ describe("benchmark judge-role documentation", () => {
     }
   });
 
+
+  it("documents trace observations, where assertions and the judge trace summary with valid examples", async () => {
+    const benchmarks = await readFile(resolve(repository, "docs/benchmarks.md"), "utf8");
+    expect(benchmarks).toContain("### Trace observations and query assertions");
+    for (const phrase of [
+      "Observation version 3", "`sessions`", "`fileEvents`", "`trace`", "`where`",
+      "equalsTarget", "notEqualsTarget", "equalsField", "notEqualsField",
+      "traceSummary", "4,096", "Shell/bash", "found: false", "lastMutation",
+      "readClass", "~external/", "~long/", "source` ", "graph",
+      "finalReads", "`final`", "final version", "`fresh`",
+    ]) {
+      expect(benchmarks, `docs/benchmarks.md -> ${phrase}`).toContain(phrase);
+    }
+    const whereExamples: Array<Record<string, any>> = [];
+    for (const [document, minimum] of [["docs/benchmarks.md", 5], ["skills/rolebox-config/references/orchestration.md", 5]] as const) {
+      const text = await readFile(resolve(repository, document), "utf8");
+      let count = 0;
+      for (const fence of fences(text).filter(entry => entry.language === "jsonl" && entry.body.includes('"where"'))) {
+        for (const line of fence.body.split("\n")) {
+          if (!line.trim()) continue;
+          const example = JSON.parse(line) as Record<string, any>;
+          expect(example.kind, `${document}: ${line}`).toBe("observed");
+          parseObservedSelector(example.selector);
+          if (example.where === undefined) {
+            // Legacy selector-only assertions share the fence; they still carry
+            // exactly one comparator and no where conditions.
+            expect(
+              [example.equals, example.gte, example.lte, example.contains]
+                .filter((entry: unknown) => entry !== undefined).length,
+              `${document}: ${line}`,
+            ).toBe(1);
+            continue;
+          }
+          expect(Array.isArray(example.where), `${document}: ${line}`).toBe(true);
+          validateObservedConditions(example.where);
+          expect(
+            typeof example.equals === "number" || typeof example.gte === "number" || typeof example.lte === "number",
+            `${document}: ${line}`,
+          ).toBe(true);
+          expect(example.contains, `${document}: ${line}`).toBeUndefined();
+          expect(example.where.length, `${document}: ${line}`).toBeLessThanOrEqual(8);
+          for (const condition of example.where) {
+            expect(Object.keys(condition).length, `${document}: ${line}`).toBe(2);
+          }
+          whereExamples.push(example);
+          count += 1;
+        }
+      }
+      expect(count, document).toBeGreaterThanOrEqual(minimum);
+      for (const phrase of ["traceSummary", "version 3", "equalsTarget", "finalReads", "`final`", "stale read"]) {
+        expect(text, `${document} -> ${phrase}`).toContain(phrase);
+      }
+    }
+    // The shared examples cover target identity, field comparison, repeated
+    // reads and nested graph origins without hardcoding a role name.
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.equalsTarget === "role"))).toBe(true);
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.notEqualsField === "lastMutation.roleId"))).toBe(true);
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.equals === "repeat"))).toBe(true);
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.equals === "descendant"))).toBe(true);
+    // Canonical final-version review examples are documented (positive and stale).
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.field === "final" && condition.equals === true))).toBe(true);
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.field === "final" && condition.equals === false))).toBe(true);
+    expect(whereExamples.some(example => example.where.some((condition: any) => condition.field === "independent" && condition.equals === true))).toBe(true);
+
+    const orchestration = await readFile(resolve(repository, "skills/rolebox-config/references/orchestration.md"), "utf8");
+    expect(orchestration).toContain("### Trace observations, query assertions and judge trace summary");
+    for (const phrase of ["`sessions`", "`fileEvents`", "`trace`", "truncation", "`trace.sources.fsObserved`", "finalReads", "`final`", "stale read"]) {
+      expect(orchestration, `orchestration.md -> ${phrase}`).toContain(phrase);
+    }
+    const infrastructure = await readFile(resolve(repository, "docs/benchmark-infrastructure-design.md"), "utf8");
+    for (const phrase of ["observations v3", "traceSummary", "`where`", "fs/observed", "equalsTarget", "finalReads", "`final`"]) {
+      expect(infrastructure, `infrastructure design -> ${phrase}`).toContain(phrase);
+    }
+
+    const changelog = await readFile(resolve(repository, "CHANGELOG.md"), "utf8");
+    const entry = paragraphsOf(changelog).find(paragraph =>
+      paragraph.includes("docs/benchmarks.md#trace-observations-and-query-assertions"));
+    expect(entry).toBeDefined();
+    const links = [...entry!.matchAll(/\]\(([^)\s]+)\)/g)].map(match => match[1]!);
+    for (const target of [
+      "docs/benchmarks.md#trace-observations-and-query-assertions",
+      "skills/rolebox-config/references/orchestration.md#trace-observations-query-assertions-and-judge-trace-summary",
+    ]) {
+      expect(links, `CHANGELOG trace entry link -> ${target}`).toContain(target);
+    }
+    for (const link of links) {
+      const [path, anchor] = link.split("#") as [string, string | undefined];
+      const destination = resolve(repository, path);
+      expect(existsSync(destination), `CHANGELOG -> ${link}`).toBe(true);
+      if (anchor) expect((await anchors(destination)).has(anchor), `CHANGELOG -> ${link} anchor`).toBe(true);
+    }
+  });
 });

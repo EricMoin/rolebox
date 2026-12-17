@@ -66,7 +66,7 @@ they live in different artifacts, and only some of them are ever compared.
 | Compiled plan revision | A content digest (no number) | The compiled plan and every record that pins it | The revision the attempt was bound to, and the digest the acceptance re-derives | Any version number |
 | Execution-protocol identity | `2` | The persisted graph definition, alongside the plan | The installed handler registry: a handler must declare the outcome protocol's completion source and ingress | The authoring tag, the storage format, the state-body version |
 | Storage format number | `9` | The format-version row of the store's metadata | The format this build writes: greater is refused as newer, smaller as older with no registered migration | The execution protocol, the state-body version |
-| Outcome-state body version | `10` | Every persisted run-state body | The state-body layouts this build reads and advances: 10 is what it writes, 9 stays readable but is never advanced; a body version with no reader is refused | The storage format (the two advance independently) |
+| Outcome-state body version | `11` | Every persisted run-state body | The state-body layouts this build reads and advances: 11 is what it writes, 9 and 10 stay readable but are never advanced; a body version with no reader is refused | The storage format (the two advance independently) |
 | Validator identity | e.g. `schema@1`, `artifact-reference@1`, `command-exit@1`, `principal-approval@1` | Pinned by the plan's acceptance requirements | The installed validator registry, at the same exact `(id, version)` | Any ordering: a version is an identity, never a minimum |
 | Contract identity | `(id, revision)`, with the contract body carried under its own content digest | Pinned by a node's contract reference; the plan carries the body snapshot and the identity index beside it | The installed contract registry, by identity and by digest | Any other graph's contracts |
 | Completion-policy identity | `(id, revision)` with a body digest | Requested by the declaration, pinned by the plan, installed from a host-authorized catalog | The installed completion-policy registry: the pinned body must hash to the pinned digest | Whether the policy is present in the repository — a catalog entry is not an authorization |
@@ -436,7 +436,7 @@ accepted result, starts no successor, and a worker's payload can never issue one
 | Target | `graph_id`, `node_id`, `loop_id`, `run_id` |
 | Scope | `scope`: `session`, `persisted` or `all` |
 | Format | `format`: `summary`, `tree` or `json`; `group_by`: `hour`, `day` or `agent` |
-| Filters | `query` (case-insensitive match on node id, prompt or agent), `status` (`pending`, `dispatched`, `settled`), `agent`, `from_date`, `to_date` |
+| Filters | `query` (case-insensitive match on node id, prompt or agent), `status` (`pending`, `dispatched`, `settled`, `cancelled`), `agent`, `from_date`, `to_date` |
 | Inclusion | `include_output`, `include_prompt`, `include_progress`, `include_budget`, `include_loops`, `include_artifacts`, `include_evidence`, `include_history` |
 | Window | `limit`, `depth`, `offset`, `max_chars`, `tail` |
 | Export | `export_path` |
@@ -627,8 +627,8 @@ results and unsettled effects stay queryable.
 | --- | --- | --- |
 | `failure` | One attempt | The host reports that the attempt's execution ended without reaching an authorized outcome. The decision is recorded on the ATTEMPT and never claims the run's control fact, so the run keeps executing: sibling attempts still settle and the successors they arm are still dispatched. A platform-confirmed failure marks that attempt's dispatch effect failed, releases its outstanding budget reservation and creates no accepted business result. The release withdraws the attempt's claim on the node's remaining budget; the dispatch itself stays counted, its unreported consumption stays unknown rather than zero, and a later bill still reconciles it. The stopped attempt accepts nothing afterwards (a late submission is refused `attempt-stopped`), is never paused by an approval request and is never launched again; its node stays in flight with its dependents unreleased until a node-scoped `retry` mints a successor attempt — bounded by the plan's declared budget, which the successor spends — or a run-wide `cancel`/`budget-stop` ends the run. |
 | `timeout` | One attempt | The attempt exceeded its time. Scoped to the attempt alone, exactly like `failure`: it never claims the run's control fact, so the run keeps executing and sibling attempts settle normally, while this attempt accepts nothing afterwards and its node waits for a node-scoped `retry` or a run-wide stop. |
-| `cancel` | Whole run | A stop plus a cancel intent for every attempt still in flight. Confirmation requires the platform to substantiate termination; an issued request remains visible as unsettled work. |
-| `budget-stop` | Whole run | Claims the run's control fact so no submission settles and no further dispatch is armed, records one decision per in-flight attempt, and reports the run's budget state including any actual overrun. It is not a platform cancellation. |
+| `cancel` | Whole run | Claims the run's control fact, records the state's `control-stopped` / `cancel` stop and cancels every dispatched node in the same transaction, and records a cancel intent for every attempt still in flight. Confirmation requires the platform to substantiate termination; an issued request remains visible as unsettled work (the node is `cancelled`, the effect stays unsettled). A confirmed cancellation closes the attempt's dispatch effect `failed` and releases its budget reservation without writing an accepted outcome. |
+| `budget-stop` | Whole run | Claims the run's control fact so no submission settles and no further dispatch is armed, records one decision per in-flight attempt, cancels every dispatched node with the state's `control-stopped` / `budget-stop` stop in the same transaction, and reports the run's budget state including any actual overrun. Like `cancel` it hands the stopping decisions to the platform cancel path; a confirmed cancellation closes the dispatch effect `failed` and releases the reservation, while an unconfirmed execution stays visible and unsettled. |
 | `retry` | One attempt, or one terminal run | Naming a node mints a successor attempt that carries the node forward, and is refused when the run was stopped or ended on a declared stop. Naming no node orders the named terminal run re-executed as a successor run, and is refused unless the previous run is terminal and its external effects are accounted for: a run still executing, or one that still owes external work whose fate is unknown, cannot be retried. Re-execution must use the run's persisted plan revision: a changed plan revision is refused with `plan-revision-mismatch` at `$.planRevision` and writes nothing; changing the plan requires declaring a new graph name. |
 | `approval-request` | One attempt | A durable pause naming the only session that may decide it and the deadline it expires at. |
 | `approve` / `reject` | One attempt | The decision itself; only the named approver may issue it, a repeat replays, a competing decision is refused, and a decision after the deadline is refused as expired. |
@@ -667,13 +667,17 @@ alone: the attempt's dispatch effect is marked failed and its outstanding
 budget reservation is released only when the host reports the failure —
 `hostFailure`, corroborated against the attempt's durable execution binding and
 the host's own observation that the execution ended `failed` — while a
-principal-issued `failure` or `timeout` does neither, so the effect keeps the
-status it had and the attempt's reservation keeps standing. No platform cancel
-is delivered for either: the host's cancel path forwards the run's stopping
-decisions whose command is `cancel` or `budget-stop` and nothing else, so a
-node-scoped stop hands nothing to the platform, and an execution whose attempt
-was stopped this way may still be running. Such an execution stays visible as
-an unsettled effect, and the run keeps reporting every unconfirmed execution.
+principal-issued `failure` or `timeout` does neither itself, so the effect keeps
+the status it had and the attempt's reservation keeps standing until a later
+cancel confirmation or host terminal observation proves the execution ended. The
+host's cancel path forwards the run's stopping decisions whose command is
+`cancel`, `budget-stop` or `timeout` (not `failure`), so a node-scoped stop
+hands nothing to the platform unless the host later observes the execution
+ended — in which case the abandoned effects are closed `failed` (a cancel
+effect still unsettled becomes `failed`, which is terminal and NEVER read as a
+confirmation) and the reservation is released. An execution whose attempt was
+stopped this way may still be running, stays visible as an unsettled effect, and
+the run keeps reporting every unconfirmed execution.
 
 **The intended use follows from that asymmetry.** `failure` presupposes that an
 execution has ALREADY ended: the host reports a platform execution that
@@ -748,7 +752,7 @@ A run's phase is a claim about the WHOLE graph:
 | `ready` | Nothing has been attempted yet. |
 | `executing` | An attempt is in flight, or a pending node can still be reached by an advance. |
 | `complete` | Every declared node has SETTLED. |
-| `stopped` | The run holds a stop record: a declared limit was reached, or work remains that nothing can dispatch. |
+| `stopped` | The run holds a stop record: a declared limit was reached, work remains that nothing can dispatch, or a trusted run-wide control command stopped the run. |
 
 `complete` is not "nothing is currently dispatched". The old reading made that
 equivalence, and it is the shape of two very different runs: one that finished,
@@ -759,17 +763,25 @@ that produced it and routes nothing, so nodes the exit never reached would
 otherwise be reported as finished alongside it. They are not: such a run stops
 and names them.
 
-A stop records WHY the run can go no further. Three reasons are defined:
+A stop records WHY the run can go no further. Four reasons are defined:
 
 | Reason | Condition |
 | --- | --- |
 | `loop-exhausted` | A declared loop group's hard traversal cap refused the round that would have exceeded it. |
 | `progress-stalled` | A group with a progress policy reached its declared stagnation threshold. |
 | `unreachable-pending-node` | Nothing is dispatched, and at least one PENDING node's every feeder has settled without routing to it — a declared input whose producer settled elsewhere, or a node whose upstream exit never reached it. The record names each stranded node and, for each, the feeder(s) that can never arrive. |
+| `control-stopped` | A trusted run-wide control command (`cancel` or `budget-stop`) stopped the run. The record names the command and when it stopped the run; every node whose attempt was dispatched becomes `cancelled` in the same transaction as the run control fact. |
 
-The third is the one that describes abandoned work rather than a declared limit:
-no round was refused and no outcome is at fault, so its record carries the
-stranded nodes instead of a loop group, an outcome and an attempt. `graph_status`
+`unreachable-pending-node` is the one that describes abandoned work rather than a
+declared limit: no round was refused and no outcome is at fault, so its record
+carries the stranded nodes instead of a loop group, an outcome and an attempt.
+`control-stopped` is the projection of the trusted run control fact: the state
+itself becomes legible — nodes a run-wide stop abandoned read `cancelled`
+(terminal for this run, with no accepted outcome, no `outcomeId` and no
+`settledAt`) rather than still reading `dispatched` beside a stopped phase, and
+a cancelled node is never advanced or settled by a late submission. A node-scoped
+`failure`/`timeout` does not migrate its node (the run keeps executing); a later
+run-wide stop cancels it without overwriting its existing decision. `graph_status`
 reports it, the run is terminal for re-execution, and a RUN-wide `retry` — the
 command that names no node — is the operator's way forward: it re-executes the
 graph as a successor run and dispatches its entry node again. A NODE-scoped
@@ -907,11 +919,12 @@ directory and a workspace hash, so a workspace's graphs, dispatch records,
 recovery and audit all address the same file.
 
 **Current format.** The storage format number is **9**, and the outcome-state
-body version is **10**. A version-9 body stays READABLE — its layout is
-identical, so the version-9 reader installed beside this build's reader decodes
-it — but this build does not ADVANCE it: a submission for a run left on one is
+body version is **11**. A version-9 or version-10 body stays READABLE — the
+version-9 and version-10 readers installed beside this build's reader decode
+their own layouts (no `cancelled` node status, no `control-stopped` stop) — but
+this build does not ADVANCE either: a submission for a run left on one is
 refused `unsupported-state-version`, so its position and history stay readable
-while nothing is applied and rewritten under the version-10 vocabulary. Such a
+while nothing is applied and rewritten under the version-11 vocabulary. Such a
 run is continued by re-executing the graph as a NEW run with a run-scoped
 `retry` — subject to the ordinary rule that the previous run is terminal and its
 external effects are accounted for — never advanced in place.
@@ -952,6 +965,30 @@ are unsettled, `done` and `failed` are terminal. An unsettled effect means the
 engine has not confirmed what happened to that external task; it stays visible in
 status, audit and control answers, and recovery lists it rather than assuming it
 completed. A settled effect is never rewound.
+
+**Closing an abandoned attempt's effects.** A run-wide `cancel`/`budget-stop`
+moves every dispatched node to `cancelled` in the same transaction as the run
+control fact, but the node status is the run's decision, not proof about the
+external execution: the dispatch effect stays unsettled until the platform
+confirms the cancellation or the host observes the execution ended. A confirmed
+cancellation atomically marks the attempt's cancel effect `done`, closes its
+dispatch effect `failed` (terminal, and never an accepted outcome — no receipt,
+accepted event or accepted result is written) and releases its budget
+reservation as unknown usage. A host terminal observation (`failed` or
+`completed`) for a stopped attempt closes the dispatch effect `failed` and any
+still-unsettled cancel effect `failed` (a terminal fact that is NOT a
+confirmation) and releases the reservation; without terminal evidence nothing is
+written and the effects stay visible. An execution confirmed cancelled, or
+observed ended, no longer blocks the run from settling; one whose cancellation
+was only `requested`/`unsupported` (or unconfirmed) stays unsettled and blocks
+run-scoped re-execution. Which nodes carry in-flight decisions (`unconfirmedExecutions`,
+`graph_status` filtering, re-execution blocking) includes `cancelled` nodes.
+A parent attempt's stop cascades cancellation into the still-active child graphs
+its worker session declared; every cascaded child — recursively, including an
+already-stopped child the cascade revisits — runs the same finalize right after
+its cancel intents are delivered, so a child attempt with terminal evidence
+closes its effects and releases its reservation while a child without evidence
+stays unsettled and visible, exactly like the graph the control command named.
 
 **Execution fencing and recovery.** Execution creation is fenced by durable
 ownership generations, so one effect cannot be launched twice. A timed-out create
