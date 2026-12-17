@@ -20,6 +20,7 @@ import { createGraphNotificationSender } from "../platform/graph-notifications.t
 import { dshWorkerTaskToolAllowed, installDshGraphWorkerBoundary, readDshToolCatalog, type DshGraphWorkerRegistry, DSH_GRAPH_WORKER_TOOLS } from "../platform/adapters/dsh/execution/graph-worker.ts";
 import { prepareDshGraphWorkerExecutionPrompt, prepareDshGraphWorkerRolePrompt } from "../platform/adapters/dsh/execution/worker-prompt.ts";
 import { installDshRoleToolDiscovery } from "../platform/adapters/dsh/tools/role-tool-discovery.ts";
+import { createDshFileObservationReporter } from "../platform/adapters/dsh/tools/file-observation.ts";
 import { findGraphWorkerRole, workerDelegationToolsForRole } from "../graph/policy/worker-delegation.ts";
 import { GraphWait } from "../graph/application/graph-wait.ts";
 import { createGraphWaitTool } from "../graph/tools/wait.ts";
@@ -798,6 +799,10 @@ export async function apply(
   const factory = new DshToolFactory({
     // Resolved per execute: the attachment store may mount after plugin boot.
     attachmentsProvider: () => probeAttachments(ctx),
+    // Resolved per execute: hashline reads/writes report real file activity
+    // through the canonical `observeFile` port, which this bridge turns into a
+    // host `fs/observed` event with the host's own target/version and actor.
+    fileObservationProvider: () => createDshFileObservationReporter(ctx),
     memoryContext: (exec, name) => memoryContext.forTool(exec.agent ?? {}, name),
   });
 

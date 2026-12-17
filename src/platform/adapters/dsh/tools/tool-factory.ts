@@ -43,6 +43,7 @@ import {
   withDeprecation,
 } from "../../../tool-factory-helpers.ts";
 import type { DshAttachmentService } from "./attachment.ts";
+import type { DshFileObservationReporter } from "./file-observation.ts";
 import { dslParameterMapToJsonSchema, zodShapeToDsh } from "./tool-schema.ts";
 import {
   DSH_IMAGE_ATTACHMENT_REFS_KEY,
@@ -131,6 +132,16 @@ export interface DshToolFactoryOptions {
    * observed without recompiling the registered tool definitions.
    */
   attachmentsProvider?: () => DshAttachmentService | undefined;
+  /**
+   * Per-execution file-observation reporter (late-mount aware). When a host
+   * filesystem service is mounted, the resolved reporter is installed as the
+   * canonical context's optional `observeFile` port so a tool that really
+   * read/wrote a file (hashline) emits a real host `fs/observed` event with
+   * the host's own target + version and the original DSH run context as actor.
+   * Absent / no file system → the port stays undefined and tool behavior is
+   * unchanged.
+   */
+  fileObservationProvider?: () => DshFileObservationReporter | undefined;
 }
 
 export class DshToolFactory implements IToolFactory {
@@ -143,6 +154,7 @@ export class DshToolFactory implements IToolFactory {
   readonly #resolveAttachments: () => DshAttachmentService | undefined;
   readonly #imageCapable: boolean;
   readonly #memoryContext: DshToolFactoryOptions["memoryContext"];
+  readonly #resolveFileObservation: () => DshFileObservationReporter | undefined;
 
   constructor(options: DshToolFactoryOptions = {}) {
     const staticAttachments = options.attachments;
@@ -151,6 +163,7 @@ export class DshToolFactory implements IToolFactory {
     this.#imageCapable =
       options.attachments !== undefined || options.attachmentsProvider !== undefined;
     this.#memoryContext = options.memoryContext;
+    this.#resolveFileObservation = options.fileObservationProvider ?? (() => undefined);
   }
 
   compile<Args extends z.ZodRawShape>(def: CanonicalToolDef<Args>): unknown {
@@ -198,6 +211,7 @@ export class DshToolFactory implements IToolFactory {
     // the execute actually parked on the value.
     const resolveAttachments = this.#resolveAttachments;
     const imageCapable = this.#imageCapable;
+    const resolveFileObservation = this.#resolveFileObservation;
 
     return {
       name,
@@ -255,6 +269,20 @@ export class DshToolFactory implements IToolFactory {
         const context = toCanonicalContext(exec);
         if ((name.startsWith("memory_") || name === "context_assemble") && memoryContext) {
           Object.assign(context, memoryContext(exec, name));
+        }
+        // File observation bridge: resolve the reporter per execute (late-mount
+        // aware) and hand the canonical tool an optional port that reports only
+        // what really happened. The ORIGINAL DSH run context is the actor, so
+        // the host event carries the real session, tool name and call id.
+        const observeFile = resolveFileObservation();
+        if (observeFile !== undefined) {
+          context.observeFile = async (event) => {
+            try {
+              await observeFile(exec, event);
+            } catch {
+              /* observation is evidence, never a tool failure */
+            }
+          };
         }
         const result = await def.execute(parsed.data, context);
         // Canonical tools whose body returns a JSON-object string (e.g. the

@@ -9,6 +9,7 @@ import { detectUniformOffset, suggestCorrectAnchor, AmbiguousAnchorError } from 
 import { atomicWriteFile, atomicWriteBatch, verifyFileUnchanged, BatchWriteError } from "./atomic-write.ts";
 import { normalizeLockKey, withPathLocks } from "./path-lock.ts";
 import { resolveHashlinePath } from "./path-resolve.ts";
+import { reportHashlineFileObservation } from "./observe.ts";
 import { collectLineRefs } from "./edit-ordering.ts";
 import type { EditOp, HashMismatch, RawEditOp, FileEditRequest } from "./types.ts";
 
@@ -443,16 +444,31 @@ function formatWriteFailure(err: unknown, writes: Array<{ filePath: string; cont
   return lines.join("\n");
 }
 
-async function writeProcessedFiles(writes: Array<{ filePath: string; content: string }>): Promise<string | undefined> {
+interface WriteProcessedFilesResult {
+  readonly error?: string;
+  /**
+   * The files whose content is KNOWN to have landed, in batch order. A failed
+   * single-file write is never listed (an in-place write cannot prove no bytes
+   * landed); a `BatchWriteError` lists exactly the files it reports written.
+   */
+  readonly written: readonly string[];
+}
+
+async function writeProcessedFiles(
+  writes: Array<{ filePath: string; content: string }>,
+): Promise<WriteProcessedFilesResult> {
   try {
     if (writes.length === 1) {
       await atomicWriteFile(writes[0].filePath, writes[0].content);
-    } else {
-      await atomicWriteBatch(writes);
+      return { written: [writes[0].filePath] };
     }
-    return undefined;
+    await atomicWriteBatch(writes);
+    return { written: writes.map((write) => write.filePath) };
   } catch (err) {
-    return formatWriteFailure(err, writes);
+    return {
+      error: formatWriteFailure(err, writes),
+      written: err instanceof BatchWriteError ? [...err.written] : [],
+    };
   }
 }
 
@@ -592,8 +608,15 @@ export function createHashlineEditTool(hooks: HashlineEditToolHooks = {}) {
             const revalidationFailure = await verifyPrewrite(files, results);
             if (revalidationFailure) return revalidationFailure;
 
-            const writeFailure = await writeProcessedFiles(writes);
-            if (writeFailure) return writeFailure;
+            const writeResult = await writeProcessedFiles(writes);
+            // Report ONLY files known to have landed, after the real write and
+            // while the path locks are still held (event order = write order).
+            // A failed validation, a noop or a failed single-file write
+            // reported nothing.
+            for (const filePath of writeResult.written) {
+              await reportHashlineFileObservation(context, { path: filePath, kind: "present" });
+            }
+            if (writeResult.error !== undefined) return writeResult.error;
 
             return formatSuccessOutput(results);
           },

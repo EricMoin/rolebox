@@ -3,6 +3,7 @@ import { defineTool } from "../platform/ports/tool-factory.ts";
 import { z } from "zod";
 import { computeLineHash, hashWidthForLineCount } from "./hash.ts";
 import { resolveHashlinePath } from "./path-resolve.ts";
+import { reportHashlineFileObservation } from "./observe.ts";
 import { createReadSnapshot, findReadLineStart, HashlineReadCache, type ReadSnapshot } from "./read-cache.ts";
 
 export function createHashlineReadTool() {
@@ -47,12 +48,20 @@ export function createHashlineReadTool() {
         const raw = cache.has(filePath)
           ? await readFile(filePath, "utf-8")
           : await readFile(filePath);
-        return formatSnapshot(cache.get(filePath, raw), input.offset, input.limit);
+        const output = formatSnapshot(cache.get(filePath, raw), input.offset, input.limit);
+        // A successful read really observed this target's content (a windowed
+        // read still read the whole file); report only after the real fs read.
+        await reportHashlineFileObservation(context, { path: filePath, kind: "present" });
+        return output;
       } catch (err: unknown) {
         cache.delete(filePath);
         if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT") {
+          // The read proved the target absent; keep the cross-host string error
+          // contract while still reporting the real absence observation.
+          await reportHashlineFileObservation(context, { path: filePath, kind: "absent" });
           return `Error: File not found: ${filePath}`;
         }
+        // Other read errors prove neither presence nor absence — report nothing.
         return `Error reading file: ${err instanceof Error ? err.message : String(err)}`;
       }
     },

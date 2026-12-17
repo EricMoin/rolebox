@@ -782,3 +782,87 @@ describe("dsh tool-factory adapter import hygiene", () => {
     ]);
   });
 });
+
+// ── The optional file-observation port ─────────────────────────────────────
+
+describe("DshToolFactory file-observation bridge", () => {
+  const probeTool = defineTool({
+    description: "determines whether the observation port was installed",
+    args: {},
+    async execute(_args, context) {
+      const installed = typeof context.observeFile === "function";
+      if (context.observeFile !== undefined) {
+        await context.observeFile({ path: "/workspace/src/impl.ts", kind: "present" });
+      }
+      return JSON.stringify({ installed });
+    },
+  });
+
+  function execFor(callId: string): DshToolRunContext {
+    return {
+      signal: new AbortController().signal,
+      callId,
+      name: "probe",
+      agent: { session: { id: "session-1", header: { cwd: "/workspace" } } },
+      deferContext: () => {},
+      concludeTurn: () => {},
+    } as unknown as DshToolRunContext;
+  }
+
+  function compiledProbe(factory: DshToolFactory): DshToolDefinition {
+    const compiled = factory.compileAll({ probe: probeTool }) as Record<string, DshToolDefinition>;
+    return compiled.probe;
+  }
+
+  it("installs the per-execution reporter and hands it the ORIGINAL DSH run context", async () => {
+    const calls: Array<{ exec: DshToolRunContext; event: { path: string; kind: string } }> = [];
+    const factory = new DshToolFactory({
+      fileObservationProvider: () => (exec, event) => {
+        calls.push({ exec, event: event as { path: string; kind: string } });
+      },
+    });
+    const exec = execFor("call-1");
+    const value = await compiledProbe(factory).execute({}, exec) as { installed?: boolean };
+    expect(value.installed).toBe(true);
+    expect(calls).toHaveLength(1);
+    // The actor is the ORIGINAL DSH run context (session/tool/call id), not a
+    // canonical context the factory rebuilt.
+    expect(calls[0]!.exec).toBe(exec);
+    expect(calls[0]!.event).toEqual({ path: "/workspace/src/impl.ts", kind: "present" });
+  });
+
+  it("resolves the provider per execute, so a late-mounted observer is installed on the next call", async () => {
+    let reporter: ((exec: DshToolRunContext, event: { path: string; kind: string }) => void) | undefined;
+    const factory = new DshToolFactory({ fileObservationProvider: () => reporter });
+    const probe = compiledProbe(factory);
+
+    const before = await probe.execute({}, execFor("call-1")) as { installed?: boolean };
+    expect(before.installed).toBe(false);
+
+    reporter = () => {};
+    const after = await probe.execute({}, execFor("call-2")) as { installed?: boolean };
+    expect(after.installed).toBe(true);
+  });
+
+  it("leaves the port unset when no provider is configured", async () => {
+    const value = await compiledProbe(new DshToolFactory()).execute({}, execFor("call-1")) as { installed?: boolean };
+    expect(value.installed).toBe(false);
+  });
+
+  it("swallows a throwing or rejecting reporter; the tool result is unchanged", async () => {
+    for (const behavior of ["throw", "reject"] as const) {
+      const factory = new DshToolFactory({
+        fileObservationProvider: () => () => {
+          if (behavior === "throw") throw new Error("observer exploded");
+          return Promise.reject(new Error("observer rejected"));
+        },
+      });
+      const value = await compiledProbe(factory).execute({}, execFor("call-1")) as {
+        installed?: boolean;
+        output?: string;
+      };
+      expect(value.installed).toBe(true);
+      expect(value.output).toBe(JSON.stringify({ installed: true }));
+    }
+  });
+});

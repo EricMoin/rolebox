@@ -11,6 +11,21 @@ export type { ToolAttachment, ToolResult } from "../utils/tool-types.ts";
 // ── Tool types ───────────────────────────────────────────────────────────────
 
 /**
+ * One file observation a tool really performed.
+ *
+ * The TOOL reports only what happened — the physical path it read or wrote and
+ * whether content was present or a read proved the target absent. The HOST owns
+ * target identity, version tokens and event emission; nothing about content,
+ * arguments or prompts is carried here.
+ */
+export interface CanonicalFileObservation {
+  /** Absolute physical path the tool actually read or wrote. Never persisted or logged. */
+  readonly path: string;
+  /** present: the tool read/wrote content at this target; absent: a read proved the target missing. */
+  readonly kind: "present" | "absent";
+}
+
+/**
  * Context provided to a tool's execute function.
  * Platform adapters map their native context to this shape.
  */
@@ -33,6 +48,14 @@ export type CanonicalToolContext = {
     always: string[];
     metadata: Record<string, unknown>;
   }): Promise<void>;
+  /**
+   * Optional host-provided observation seam. A host that can observe file
+   * activity (DSH `fs/observed`) installs it; other hosts leave it undefined.
+   * The tool reports ONLY what really happened; the host owns target identity,
+   * version tokens and emission. Errors are swallowed by the host adapter and
+   * never change the tool result.
+   */
+  observeFile?(event: CanonicalFileObservation): Promise<void> | void;
 };
 
 /**

@@ -17,6 +17,7 @@ export interface DshServiceContext {
   readonly systemPrompt?: unknown;
   readonly skills?: unknown;
   readonly attachments?: unknown;
+  readonly fs?: unknown;
   get?(name: string): unknown;
 }
 
@@ -39,7 +40,7 @@ export function hasCallable(candidate: unknown, keys: readonly string[]): boolea
   return keys.every((key) => typeof record[key] === "function");
 }
 
-type DshServiceProperty = "agents" | "llm" | "systemPrompt" | "skills" | "attachments";
+type DshServiceProperty = "agents" | "llm" | "systemPrompt" | "skills" | "attachments" | "fs";
 
 interface OptionalServiceProbe<T> {
   /** Service name used in diagnostic logs. */

@@ -170,6 +170,39 @@ export function probeAttachments(ctx: DshServiceContext): DshAttachmentService |
 }
 
 /**
+ * Structural view of the host filesystem service (`ctx.fs`, `@deepseek-ai/dsh-fs-local`
+ * in the shipped runtime). Only the two calls the file-observation reporter
+ * needs are consumed: `resolve(path, opts)` and `stat(target)`.
+ */
+export interface DshFileSystemLike {
+  resolve(path: string, opts?: { cwd?: string; signal?: AbortSignal }): Promise<unknown>;
+  stat(
+    target: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ version?: unknown; type?: unknown } | undefined>;
+}
+
+/**
+ * Structurally probe the cordis ctx for the host's filesystem service.
+ *
+ * Same optional-service discipline as every other probe here: a direct `ctx.fs`
+ * property (which can throw for a sibling plugin's service) then
+ * `ctx.get("fs")`, duck-typed on `resolve` + `stat`. A missing, throwing or
+ * non-conforming service resolves to `undefined` and the file-observation
+ * bridge simply is not installed (the tool call keeps its normal result).
+ */
+export function probeFileSystem(ctx: DshServiceContext): DshFileSystemLike | undefined {
+  return probeOptionalService<DshFileSystemLike>(ctx, {
+    service: "fs",
+    property: "fs",
+    names: ["fs"],
+    accept: (candidate): candidate is DshFileSystemLike =>
+      hasCallable(candidate, ["resolve", "stat"]),
+    continueOnRejection: true,
+  });
+}
+
+/**
  * Structurally probe the cordis ctx for the dsh llm service
  * (`ctx.llm`, `@deepseek-ai/dsh-llm`).
  *
