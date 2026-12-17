@@ -69,6 +69,30 @@ describe("P3B2 graph notifications split equivalence", () => {
     expect(notice?.key).toBe("terminal");
     expect(notice?.reason).toContain("unreachable-pending-node:");
     expect(notice?.reason).toContain("pending and unreachable: a, b");
+
+    // A control-stopped state record (no control fact beside it) still yields a
+    // legible terminal notice naming the command that stopped the run.
+    const controlStopped = runOf({
+      stop: { reason: "control-stopped", command: "cancel", stoppedAt: 1 } as never,
+      nodes: [{ nodeId: "a", status: "cancelled", attemptId: "a#1" } as never],
+    });
+    expect(graphRunNotices(controlStopped, "stopped", never)).toEqual([
+      {
+        key: "terminal",
+        kind: "stopped",
+        reason: 'control-stopped: the run was stopped by the trusted control command "cancel"',
+      },
+    ]);
+    // When the run control fact is present, the control notice wins (and the
+    // state's own control-stopped projection is not repeated).
+    const both = runOf({
+      control: { command: "budget-stop", reason: "Budget spent" } as never,
+      stop: { reason: "control-stopped", command: "budget-stop", stoppedAt: 1 } as never,
+      nodes: [{ nodeId: "a", status: "cancelled", attemptId: "a#1" } as never],
+    });
+    expect(graphRunNotices(both, "stopped", never)).toEqual([
+      { key: "terminal", kind: "stopped", reason: "budget-stop: Budget spent" },
+    ]);
   });
 
   it("distinguishes genuine completion from a complete body over pending nodes", () => {

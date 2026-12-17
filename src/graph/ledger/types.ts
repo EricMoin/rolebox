@@ -1492,12 +1492,15 @@ export interface AcceptanceLedgerTx {
    * {@link pendingEffects}.
    *
    * WHY A SEPARATE READ. A confirmed cancellation is the one fact that accounts
-   * for an external execution the run abandoned: the dispatch effect stays
-   * unsettled (a cancel never rewinds it), so the only evidence that the
-   * execution is over is this row. A run may be re-executed when every
-   * unsettled dispatch is either superseded, settled, or covered here — and a
-   * caller that had to infer it from the unsettled set alone would never see it.
-   * `runId` omitted means the graph's current run.
+   * for an external execution the run abandoned: confirming it closes the
+   * attempt's dispatch effect `failed` in the same transaction, so a row
+   * written by this build is no longer unsettled. This read still answers the
+   * attempts whose cancellation the platform substantiated — the evidence a
+   * legacy store (where a done cancel left the dispatch effect unsettled) and
+   * a replay use to account for the abandoned execution. A run may be
+   * re-executed when every unsettled dispatch is either superseded, settled,
+   * or covered here — and a caller that had to infer it from the unsettled set
+   * alone would never see it. `runId` omitted means the graph's current run.
    */
   confirmedCancelAttempts(graphId: string, runId?: string): readonly string[];
   /**

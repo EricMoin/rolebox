@@ -3,6 +3,7 @@
  */
 import { afterEach, describe, expect, it } from "vitest";
 
+import { GRAPH_STORE_TABLES } from "../../src/graph/store/schema.ts";
 import {
   ORDER_AT,
   childSessionOf,
@@ -28,14 +29,14 @@ afterEach(() => {
 async function openSupersededRunFixture() {
   const fixture = await openReexecFixture({ cancelling: true });
   try {
-    // A run closed by a platform-CONFIRMED cancel: its dispatch effect stays
-    // UNSETTLED (a cancel never rewinds one) and the re-execution is allowed,
-    // so the closed run holds an effect a late writer could still try to move.
-    // The cancel also left a STOPPING decision on `work#1` — the attempt the
-    // late acceptance below targets — so the store names that attempt-level
-    // fact first; the RUN fence is what refuses the effect transition, and it
-    // has its own cases (the successor-armed chain and the reserved pre-run
-    // generation) where the attempt carries no stopping decision.
+    // A run closed by a platform-CONFIRMED cancel: the confirmation closes the
+    // abandoned dispatch effect `failed` in the same transaction, so the
+    // re-execution is allowed and no run owes an unsettled effect. The cancel
+    // also left a STOPPING decision on `work#1` — the attempt the late
+    // acceptance below targets — so the store names that attempt-level fact
+    // first; the RUN fence is what refuses an effect transition on a closed
+    // run, which a legacy store (a started row under the old run) still
+    // exercises.
     const cancelled = await control(fixture, {
       graph_id: fixture.graphId,
       command: "cancel",
@@ -197,18 +198,28 @@ describe("terminal-graph re-execution — a NEW run", () => {
       expect(stoppedAgain.scope).toBe("run");
 
       withStore(fixture, (store) => {
-        // EFFECTS ARE RUN-SCOPED. The old run still holds its unsettled dispatch (a
-        // cancelled execution's effect is never rewound), and the CURRENT run's read
-        // does NOT answer with it.
-        expect(
-          store.pendingEffects(fixture.graphId).map((effect) => effect.runId),
-        ).toEqual([secondRunId]);
-        expect(
-          store.pendingEffects(fixture.graphId).map((effect) => effect.effectId),
-        ).toEqual(["dispatch:work#2"]);
-        expect(
-          store.pendingEffects(fixture.graphId, firstRunId).map((effect) => effect.effectId),
-        ).toEqual(["dispatch:work#1"]);
+        // BOTH CONFIRMED STOPS CLOSED THEIR ABANDONED DISPATCH EFFECTS: the
+        // first run's cancel and the successor's budget-stop each left a
+        // terminal `failed` dispatch, so neither run owes unsettled work.
+        expect(store.pendingEffects(fixture.graphId)).toEqual([]);
+        expect(store.pendingEffects(fixture.graphId, firstRunId)).toEqual([]);
+        // THE EFFECT ROWS REMAIN RUN-SCOPED even as terminal facts: each
+        // dispatch row still names the run whose state authorized it.
+        const effectRows = Object.fromEntries(
+          store
+            .all(
+              "SELECT effect_id, run_id, status FROM " +
+                GRAPH_STORE_TABLES.pendingEffects +
+                " WHERE graph_id = ? AND kind = 'dispatch'",
+              fixture.graphId,
+            )
+            .map((row) => [
+              String(row["effect_id"]),
+              { runId: String(row["run_id"]), status: String(row["status"]) },
+            ]),
+        );
+        expect(effectRows["dispatch:work#1"]).toEqual({ runId: firstRunId, status: "failed" });
+        expect(effectRows["dispatch:work#2"]).toEqual({ runId: secondRunId, status: "failed" });
         // CONTROL DECISIONS ARE RUN-SCOPED, in both directions.
         expect(
           store.runs.controlDecisions(fixture.graphId).map((decision) => decision.runId),
@@ -286,16 +297,33 @@ describe("terminal-graph re-execution — a NEW run", () => {
     const { fixture, firstRunId, secondRunId } = await openSupersededRunFixture();
     try {
       withStore(fixture, (store) => {
-        // A SUPERSEDED RUN'S EFFECTS ARE IMMUTABLE TOO. The transition is
-        // refused by name (naming both runs), and the row keeps the status it
-        // had — an abandoned execution stays VISIBLE instead of being settled on
-        // the successor's behalf.
-        const transition = store.markEffectDone(fixture.graphId, "dispatch:work#1");
-        expect(transition.kind).toBe("refused");
-        if (transition.kind !== "refused") throw new Error("fixture: expected refused");
-        expect(transition.effect.status).toBe("started");
-        expect(transition.reason).toContain(firstRunId);
-        expect(transition.reason).toContain(secondRunId);
+        // THE CONFIRMED CANCEL ALREADY CLOSED THIS ROW `failed`: a terminal
+        // effect is refused by its terminal status and is never rewound to
+        // `done` on the successor's behalf.
+        const terminal = store.markEffectDone(fixture.graphId, "dispatch:work#1");
+        expect(terminal.kind).toBe("refused");
+        if (terminal.kind !== "refused") throw new Error("fixture: expected refused");
+        expect(terminal.effect.status).toBe("failed");
+        expect(terminal.reason).toContain("terminal");
+        expect(terminal.reason).toContain("never rewound");
+        expect(store.pendingEffects(fixture.graphId, firstRunId)).toEqual([]);
+
+        // A LEGACY STORE can still hold a STARTED row under the superseded run
+        // (the old build left it unsettled). That row is refused BY RUN even
+        // though it is open, naming both runs, and keeps its status — a closed
+        // run's effects are immutable, not adopted by the successor.
+        store.run(
+          "UPDATE " + GRAPH_STORE_TABLES.pendingEffects +
+            " SET status = 'started' WHERE graph_id = ? AND effect_id = ?",
+          fixture.graphId,
+          "dispatch:work#1",
+        );
+        const legacy = store.markEffectDone(fixture.graphId, "dispatch:work#1");
+        expect(legacy.kind).toBe("refused");
+        if (legacy.kind !== "refused") throw new Error("fixture: expected refused");
+        expect(legacy.effect.status).toBe("started");
+        expect(legacy.reason).toContain(firstRunId);
+        expect(legacy.reason).toContain(secondRunId);
         expect(
           store.pendingEffects(fixture.graphId, firstRunId).map((effect) => [
             effect.effectId,

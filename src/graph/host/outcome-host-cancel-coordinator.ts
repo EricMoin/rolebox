@@ -38,6 +38,14 @@ export interface HostCancelCoordinatorOptions {
   readonly runtimeFor: (graphId: string) => Promise<RunningGraphRuntime>;
   readonly releaseRuntime: (running: RunningGraphRuntime) => void;
   readonly releaseControlTerminatedAttempts: (graphId: string) => Promise<void>;
+  /**
+   * Close the abandoned effects of a graph the cascade just stopped, once the
+   * host holds terminal evidence (a confirmed cancel or a terminal execution
+   * observation). Supplied by the host for every cascaded child so recursive
+   * child graphs get the same finalize as the graph a control command targeted;
+   * absent means the caller finalizes separately.
+   */
+  readonly finalizeStoppedAttempts?: (graphId: string) => Promise<void>;
   readonly originOf: (graphId: string) => HostDispatchInvocation | undefined;
 }
 
@@ -114,6 +122,7 @@ export class HostCancelCoordinator {
           graphId,
           prepared,
           originOf: (targetGraphId) => this.options.originOf(targetGraphId),
+          at,
         });
       } catch (error) {
         return completedCancelDeliveryReport(
@@ -368,6 +377,15 @@ export class HostCancelCoordinator {
             error: errorText(error),
           });
         }
+        // EVERY CASCADED LEVEL IS FINALIZED, NOT JUST THE GRAPH THE COMMAND
+        // TARGETED. A child whose execution already has a terminal observation
+        // (or whose cancel was confirmed) closes its dispatch/cancel effects
+        // and releases its reservation here; a child without terminal evidence
+        // is left unsettled and visible. This runs after the delivery attempt
+        // and in its own error boundary, so one child's failure never discards
+        // this child's or any sibling's delivered results. Recursive children
+        // finalize in their own cascade before this loop reaches their parent.
+        await this.finalizeCascadedGraph(childGraphId, parentGraphId);
       }
     } finally {
       if (owned) {
@@ -382,5 +400,23 @@ export class HostCancelCoordinator {
       }
     }
     return Object.freeze(notes);
+  }
+
+  /** Close one cascaded child's stopped-attempt effects; total and log-only. */
+  private async finalizeCascadedGraph(
+    childGraphId: string,
+    parentGraphId: string,
+  ): Promise<void> {
+    const finalize = this.options.finalizeStoppedAttempts;
+    if (finalize === undefined) return;
+    try {
+      await finalize(childGraphId);
+    } catch (error) {
+      log.warn("outcome-host: finalizing cascaded child graph stopped attempts failed", {
+        parentGraphId,
+        childGraphId,
+        failure: errorText(error),
+      });
+    }
   }
 }

@@ -28,11 +28,16 @@ import {
 import { SqliteAcceptanceLedger } from "../ledger/sqlite-ledger.ts";
 import type { OutcomeCancelDeliveryReport } from "./cancel-types.ts";
 export type { OutcomeCancelDeliveryEntry, OutcomeCancelDeliveryReport } from "./cancel-types.ts";
+import { STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import type {
   ControlDecisionRecord,
   PendingEffectRecord,
   RunReexecutionRecord,
 } from "../ledger/types.ts";
+import {
+  closeStoppedAttemptEffects,
+  type AbandonedAttemptEffectsInput,
+} from "../outcome/abandoned-effects.ts";
 import {
   OutcomeGraphRuntime,
   type AttemptCredentialReissueFence,
@@ -323,6 +328,8 @@ export class OutcomeHost {
       releaseRuntime: (running) => this.runtimes.release(running),
       releaseControlTerminatedAttempts: (graphId) =>
         this.releaseControlTerminatedAttempts(graphId),
+      finalizeStoppedAttempts: (targetGraphId) =>
+        this.finalizeStoppedAttempts(targetGraphId),
       originOf: (targetGraphId) => this.originOf(targetGraphId),
     });
     // The authority is the host's own durable record, read through the SAME
@@ -539,6 +546,19 @@ export class OutcomeHost {
     attemptId: string,
   ): Promise<HostFinishedAttemptReport> {
     this.assertOpen();
+    const report = await this.settleFinishedAttemptAttributed(graphId, attemptId);
+    // A COMPLETED OBSERVATION IS TERMINAL. A settlement the run's control stop
+    // refuses still proves the external execution ended, so the stopped
+    // attempt's effects are closed here (only with that evidence; without it
+    // nothing is written and the effects stay visible).
+    await this.finalizeStoppedAttempts(graphId);
+    return report;
+  }
+
+  private async settleFinishedAttemptAttributed(
+    graphId: string,
+    attemptId: string,
+  ): Promise<HostFinishedAttemptReport> {
     if (this.declareInvocationIdentity) {
       let dispatchIdentity: HostInvocationIdentity | undefined;
       try {
@@ -983,6 +1003,12 @@ export class OutcomeHost {
       await this.reconcileGraphInFlight(graphId, result.armed, accumulator);
     } catch (err) {
       accumulator.recordGraphFailure(graphId, err);
+    } finally {
+      // A DURABLE TERMINAL OBSERVATION SURVIVES THE RESTART. Whatever the
+      // recovery reported above, an attempt a stopping command abandoned whose
+      // execution the host has observed ended closes its effects here — and an
+      // attempt with no terminal evidence is left untouched.
+      await this.finalizeStoppedAttempts(graphId);
     }
   }
 
@@ -1162,7 +1188,13 @@ export class OutcomeHost {
     visited: Set<string> = new Set(),
   ): Promise<OutcomeCancelDeliveryReport> {
     this.assertOpen();
-    return this.cancel.deliverCancelIntents(graphId, options, visited);
+    const report = await this.cancel.deliverCancelIntents(graphId, options, visited);
+    // A DELIVERY MAY ESTABLISH THE TERMINAL FACT (a replayed confirmation, or
+    // a platform answer that a later observation proves ended) without its own
+    // transaction having closed every abandoned effect; finalize closes what
+    // has evidence and writes nothing for what does not.
+    await this.finalizeStoppedAttempts(graphId);
+    return report;
   }
 
   private async reclaimChildrenForGraph(graphId: string): Promise<void> {
@@ -1309,6 +1341,10 @@ export class OutcomeHost {
       });
       if (result.kind === "applied") this.releaseAttemptResources(graphId, nodeId, attemptId);
       await this.deliverCancelIntents(graphId);
+      // THE FAILED OBSERVATION IS TERMINAL, whether the node-scoped failure was
+      // applied or refused (a run-wide stop already decided the attempt): close
+      // the abandoned effects it proves ended.
+      await this.finalizeStoppedAttempts(graphId);
       return result;
     } finally { if (store !== this.sharedStore) store.close(); }
   }
@@ -1435,6 +1471,99 @@ export class OutcomeHost {
    */
   releaseSettledAttempt(graphId: string, nodeId: string, attemptId: string): void {
     this.releaseAttemptResources(graphId, nodeId, attemptId);
+  }
+
+  /**
+   * Close the effects of attempts a trusted stopping command abandoned, once
+   * the host has a terminal fact proving the external execution is over.
+   *
+   * TERMINAL EVIDENCE IS REQUIRED — a `done` cancel effect (the platform
+   * confirmed the cancellation) OR an execution observation of `failed` /
+   * `completed`. Without evidence NOTHING is written and the unsettled effects
+   * stay visible: a `requested` or `unsupported` cancel is never rounded into
+   * termination. With evidence the attempt's dispatch effect (and an
+   * unconfirmed cancel effect) is closed `failed` and its budget reservation
+   * released, in one transaction; no accepted event, receipt or accepted
+   * result is ever written, and the node stays `cancelled`.
+   *
+   * TOTAL AND IDEMPOTENT: an unreadable graph or a failed transaction is
+   * logged and never thrown, and a repeated call rewrites nothing (terminal
+   * effects are refused, not rewound).
+   */
+  async finalizeStoppedAttempts(graphId: string): Promise<void> {
+    if (this.closed) return;
+    let running: RunningGraphRuntime;
+    try {
+      running = await this.runtimeFor(graphId);
+    } catch (error) {
+      log.warn("outcome-host: graph could not be opened to finalize stopped attempts", {
+        graphId,
+        failure: errorText(error),
+      });
+      return;
+    }
+    try {
+      const ledger = running.ledger;
+      const runs = ledger.runs;
+      if (runs === undefined) return;
+      const runId = runs.readRun(graphId)?.runId;
+      const stopping = runs
+        .controlDecisions(graphId, runId)
+        .filter((decision) => STOPPING_CONTROL_COMMANDS.includes(decision.command));
+      if (stopping.length === 0) return;
+      const accepted = new Set(
+        ledger.acceptedEvents(graphId).map((event) => event.attemptId),
+      );
+      const pendingAttempts = new Set(
+        ledger.pendingEffects(graphId, runId).map((effect) => effect.attemptId),
+      );
+      const confirmed = new Set(ledger.confirmedCancelAttempts(graphId, runId));
+      const toClose: AbandonedAttemptEffectsInput[] = [];
+      const seen = new Set<string>();
+      for (const decision of stopping) {
+        const { attemptId, nodeId } = decision;
+        if (seen.has(attemptId) || accepted.has(attemptId) || !pendingAttempts.has(attemptId)) {
+          continue;
+        }
+        seen.add(attemptId);
+        let terminal = confirmed.has(attemptId);
+        if (!terminal) {
+          let execution: HostExecutionIdentity | undefined;
+          try {
+            execution = this.executionBindingOf({ graphId, attemptId });
+          } catch {
+            execution = undefined;
+          }
+          if (execution !== undefined) {
+            try {
+              const observation = this.observeExecutionOf(execution);
+              terminal = observation.kind === "failed" || observation.kind === "completed";
+            } catch {
+              terminal = false;
+            }
+          }
+        }
+        if (!terminal) continue;
+        toClose.push(Object.freeze({
+          graphId,
+          runId: decision.runId,
+          nodeId,
+          attemptId,
+          at: this.clock(),
+        }));
+      }
+      if (toClose.length === 0) return;
+      ledger.runInTransaction((tx) => {
+        for (const input of toClose) closeStoppedAttemptEffects(tx, input);
+      });
+    } catch (error) {
+      log.warn("outcome-host: finalizing stopped attempt effects failed", {
+        graphId,
+        failure: errorText(error),
+      });
+    } finally {
+      this.runtimes.release(running);
+    }
   }
 
   /**

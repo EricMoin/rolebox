@@ -282,7 +282,10 @@ function inFlightRefusals(
   const refusals: OutcomeRuntimeRefusal[] = [];
   const graphLabel = JSON.stringify(state.graphId);
   state.nodes.forEach((node, index) => {
-    if (node.status !== "dispatched") return;
+    // A dispatched node is still in flight; a cancelled node was abandoned by
+    // the stop. Neither can settle, and neither is silently dropped from the
+    // report — an external execution nobody confirmed stays visible.
+    if (node.status !== "dispatched" && node.status !== "cancelled") return;
     refusals.push(
       Object.freeze({
         code,
@@ -290,7 +293,9 @@ function inFlightRefusals(
         message:
           "outcome-runtime: node " +
           JSON.stringify(node.nodeId) +
-          " is still recorded in flight" +
+          (node.status === "cancelled"
+            ? " was cancelled by the stop"
+            : " is still recorded in flight") +
           (node.attemptId === undefined ? "" : " on attempt " + JSON.stringify(node.attemptId)) +
           ", but graph " +
           stoppedClause(graphLabel),

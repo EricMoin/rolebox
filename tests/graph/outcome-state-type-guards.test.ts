@@ -20,6 +20,7 @@ import type {
 } from "../../src/graph/outcome/state-codec.ts";
 import {
   CURRENT_OUTCOME_STATE_BODY,
+  OUTCOME_STATE_BODY_V10,
   OUTCOME_STATE_BODY_V9,
   OUTCOME_STOP_REASONS,
 } from "../../src/graph/outcome/state-model.ts";
@@ -183,10 +184,11 @@ describe("F-02: closed vocabularies and field lists are derived from their lists
       "loop-exhausted",
       "progress-stalled",
       "unreachable-pending-node",
+      "control-stopped",
     ]);
     expectTypeOf<OutcomeStopReason>().toEqualTypeOf<(typeof OUTCOME_STOP_REASONS)[number]>();
     expectTypeOf<(typeof OUTCOME_STOP_REASONS)[number]>().toEqualTypeOf<
-      "loop-exhausted" | "progress-stalled" | "unreachable-pending-node"
+      "loop-exhausted" | "progress-stalled" | "unreachable-pending-node" | "control-stopped"
     >();
   });
 
@@ -301,6 +303,31 @@ describe("F-20: the stop-reason vocabulary is the version's, not the build's", (
     });
     expect(reading.kind).toBe("invalid");
     if (reading.kind !== "invalid") throw new Error("the version-9 body was accepted");
+    expect(reading.error.message).not.toContain("not a stop reason");
+  });
+
+  it("refuses the version-11 control-stopped stop in a version-10 body", () => {
+    const reading = readVersionedStopBody(OUTCOME_STATE_BODY_V10, {
+      reason: "control-stopped",
+      command: "cancel",
+      stoppedAt: 1,
+    });
+    expect(reading.kind).toBe("invalid");
+    if (reading.kind !== "invalid") throw new Error("the version-10 body was accepted");
+    expect(reading.error.message).toContain("not a stop reason body version 10 defines");
+    expect(reading.error.message).not.toContain("declares 1 node(s)");
+  });
+
+  it("reads the control-stopped vocabulary through the current (version-11) reader", () => {
+    const reading = readVersionedStopBody(CURRENT_OUTCOME_STATE_BODY, {
+      reason: "control-stopped",
+      command: "cancel",
+      stoppedAt: 1,
+    });
+    expect(reading.kind).toBe("invalid");
+    if (reading.kind !== "invalid") throw new Error("the version-11 body was accepted");
+    // The reason is accepted (it reaches the body checks), so the failure is
+    // about the empty node list, never the vocabulary.
     expect(reading.error.message).not.toContain("not a stop reason");
   });
 });

@@ -93,6 +93,10 @@ function ledgerSpy(
       order.push("markEffectDone");
       return { kind: "transitioned", effect: {} };
     }),
+    markEffectFailed: vi.fn(() => {
+      order.push("markEffectFailed");
+      return { kind: "transitioned", effect: {} };
+    }),
     ...options.tx,
   };
   const ledger = {
@@ -448,14 +452,15 @@ describe("deliverPreparedCancels", () => {
     expect(ledger.runInTransaction).not.toHaveBeenCalled();
   });
 
-  it("reports an already-confirmed durable row without asking again", async () => {
+  it("reports an already-confirmed durable row without asking again, and closes its abandoned dispatch idempotently", async () => {
     const item = ready(decision("cancel", "a1"), {
       step: { kind: "already-confirmed" },
     });
-    const ledger = { runInTransaction: vi.fn() } as unknown as CancelDeliveryLedger;
+    const order: string[] = [];
+    const fixture = ledgerSpy(order);
     const originOf = vi.fn();
     const result = await deliverPreparedCancels({
-      ledger,
+      ledger: fixture.ledger,
       graphId: "graph-1",
       prepared: [item],
       originOf,
@@ -479,7 +484,15 @@ describe("deliverPreparedCancels", () => {
     expect(Object.isFrozen(result[0])).toBe(true);
     expect(item.port.cancel).not.toHaveBeenCalled();
     expect(originOf).not.toHaveBeenCalled();
-    expect(ledger.runInTransaction).not.toHaveBeenCalled();
+    // A REPLAYED CONFIRMATION STILL CLOSES THE ORPHANED DISPATCH EFFECT: one
+    // transaction, the same transaction that re-reads the done cancel, with no
+    // confirmation note appended for the terminal-but-unchanged cancel row.
+    expect(order).toEqual(["transaction", "markEffectDone", "markEffectFailed"]);
+    expect(fixture.tx.markEffectDone).toHaveBeenCalledWith("graph-1", cancelEffectIdOf("a1"));
+    expect(fixture.tx.markEffectFailed).toHaveBeenCalledWith(
+      "graph-1",
+      dispatchEffectKeyOf("graph-1", "a1").effectId,
+    );
   });
 
   it.each([
@@ -559,8 +572,9 @@ describe("deliverPreparedCancels", () => {
     expect(Object.keys(probe)).toEqual(["effect", "nodeId", "reason"]);
     expect(entry.reason).toBe(
       "the platform was handed the cancel and has NOT confirmed it: asked " +
-      "(the durable cancel effect is terminal 'failed', a state this build never writes for a " +
-      "cancel — it is NOT read as a confirmation); the execution stays visible and unsettled",
+      "(the durable cancel effect is terminal 'failed', a terminal non-confirmation: the host " +
+      "closes an unconfirmed cancel failed once it observes the execution ended, and a " +
+      "terminal row is NEVER read as a confirmation); the execution stays visible and unsettled",
     );
     expect(entry).not.toHaveProperty("executionId");
     expect(entry).not.toHaveProperty("taskId");
@@ -617,14 +631,91 @@ describe("deliverPreparedCancels", () => {
       prepared: [item],
       originOf: () => undefined,
     });
-    expect(order).toEqual(["ask", "transaction", "markEffectDone"]);
+    // The cancel becomes `done` AND the abandoned dispatch closes `failed` in
+    // the SAME transaction, in that order, whatever verdict the cancel row gave.
+    expect(order).toEqual(["ask", "transaction", "markEffectDone", "markEffectFailed"]);
     expect(fixture.tx.markEffectDone).toHaveBeenCalledWith("graph-1", cancelEffectIdOf("a1"));
+    expect(fixture.tx.markEffectFailed).toHaveBeenCalledWith(
+      "graph-1",
+      dispatchEffectKeyOf("graph-1", "a1").effectId,
+    );
     expect(result[0]!.state).toBe("confirmed");
     expect(result[0]!.reason).toBe(
       "the platform substantiated the cancellation: platform done" + suffix,
     );
     expect(result[0]!.executionId).toBe("exec-1");
     expect(Object.isFrozen(result[0])).toBe(true);
+  });
+
+  it("releases the abandoned attempt's budget reservation in the same confirmation transaction", async () => {
+    const order: string[] = [];
+    const release = vi.fn(() => {
+      order.push("releaseReservation");
+      return { released: true, unknownUsage: true };
+    });
+    const fixture = ledgerSpy(order, {
+      tx: {
+        budget: { releaseReservation: release },
+        markEffectFailed: vi.fn(() => {
+          order.push("markEffectFailed");
+          return { kind: "transitioned", effect: {} };
+        }),
+      },
+    });
+    const item = ready(decision("cancel", "a1"), {
+      port: {
+        cancel: vi.fn(async (): Promise<OutcomeExecutionCancelAnswer> => {
+          order.push("ask");
+          return { kind: "confirmed", reason: "platform done" };
+        }),
+      },
+    });
+    const result = await deliverPreparedCancels({
+      ledger: fixture.ledger,
+      graphId: "graph-1",
+      prepared: [item],
+      originOf: () => undefined,
+    });
+    expect(order).toEqual([
+      "ask", "transaction", "markEffectDone", "markEffectFailed", "releaseReservation",
+    ]);
+    expect(release).toHaveBeenCalledWith({
+      graphId: "graph-1",
+      runId: "run-1",
+      nodeId: "work",
+      attemptId: "a1",
+      at: 50,
+    });
+    expect(result[0]!.state).toBe("confirmed");
+  });
+
+  it("still closes the dispatch when the cancel row answers a terminal contradiction, and reports the contradiction", async () => {
+    const order: string[] = [];
+    const fixture = ledgerSpy(order, {
+      tx: {
+        markEffectDone: vi.fn(() => {
+          order.push("markEffectDone");
+          return { kind: "refused", reason: "terminal", effect: { status: "failed" } };
+        }),
+      },
+    });
+    const item = ready(decision("cancel", "a1"), {
+      port: {
+        cancel: vi.fn(async (): Promise<OutcomeExecutionCancelAnswer> => {
+          order.push("ask");
+          return { kind: "confirmed", reason: "platform done" };
+        }),
+      },
+    });
+    const [entry] = await deliverPreparedCancels({
+      ledger: fixture.ledger,
+      graphId: "graph-1",
+      prepared: [item],
+      originOf: () => undefined,
+    });
+    expect(order).toEqual(["ask", "transaction", "markEffectDone", "markEffectFailed"]);
+    expect(entry!.state).toBe("confirmed");
+    expect(entry!.reason).toContain("the durable cancel effect answered 'refused'");
   });
 
   it("still reports confirmed when the confirmation write throws", async () => {

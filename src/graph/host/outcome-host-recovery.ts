@@ -118,7 +118,16 @@ export function createRecoveryReportAccumulator(): RecoveryReportAccumulator {
         resumed.push(graphId + ":" + result.state.phase);
       }
       const stop = result.kind === "resumed" ? result.stop ?? result.state.stop : result.state.stop;
-      if (stop !== undefined) {
+      // A `control-stopped` stop record is the state projection of the run
+      // control fact the SAME resume reported in `controlled`; recording it as
+      // a second, declaration-driven stop would double-name the graph and turn
+      // a trusted controlled stop into an attention warning. A control-stopped
+      // body with NO control fact (a legacy/manual record) still reports here.
+      const controlledStop =
+        stop?.reason === "control-stopped" &&
+        result.kind === "resumed" &&
+        result.control !== undefined;
+      if (stop !== undefined && !controlledStop) {
         stoppedReasons.add(graphId + ":" + stop.reason);
         stoppedValues = undefined;
       }

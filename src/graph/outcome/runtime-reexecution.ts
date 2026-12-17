@@ -218,7 +218,8 @@ export function prepareReexecution(input: ReexecutionPreparationInput): Reexecut
       : {
         inFlight: new Set(
           state.nodes.flatMap((node) =>
-            node.status === "dispatched" && node.attemptId !== undefined
+            (node.status === "dispatched" || node.status === "cancelled") &&
+            node.attemptId !== undefined
               ? [node.attemptId]
               : [],
           ),

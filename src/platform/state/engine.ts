@@ -6,7 +6,12 @@ import { graphStoreRoot } from "../../graph/store/schema.ts";
 import { roleboxDataDir } from "../paths.ts";
 import type { EngineGraphSnapshot } from "./types.ts";
 
-const displayStatus = { pending: NodeStatus.Pending, dispatched: NodeStatus.Running, settled: NodeStatus.Completed };
+const displayStatus = {
+  pending: NodeStatus.Pending,
+  dispatched: NodeStatus.Running,
+  settled: NodeStatus.Completed,
+  cancelled: NodeStatus.Cancelled,
+};
 
 /**
  * The reason a STOPPING decision recorded for one attempt carries, or nothing.

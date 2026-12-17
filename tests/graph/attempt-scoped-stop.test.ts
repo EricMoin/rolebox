@@ -404,7 +404,9 @@ function withStore<T>(fixture: Fixture, read: (store: GraphStore) => T): T {
 }
 
 interface StateBody {
+  readonly bodyVersion: unknown;
   readonly phase: unknown;
+  readonly stop: Record<string, unknown> | undefined;
   readonly nodes: readonly Record<string, unknown>[];
 }
 
@@ -417,7 +419,12 @@ function readState(fixture: Fixture): StateBody {
         ? (record.body as Record<string, unknown>)
         : undefined;
     return {
+      bodyVersion: body?.["bodyVersion"],
       phase: body?.["phase"],
+      stop:
+        typeof body?.["stop"] === "object" && body["stop"] !== null
+          ? (body["stop"] as Record<string, unknown>)
+          : undefined,
       nodes: Array.isArray(body?.["nodes"])
         ? (body["nodes"] as readonly Record<string, unknown>[])
         : [],
@@ -1149,6 +1156,20 @@ describe("graph_control — a stopping decision is ATTEMPT-scoped", () => {
       expect(applied.runControl?.command).toBe("cancel");
       expect(runControl(cancelled)?.command).toBe("cancel");
       expect(decisions(cancelled).map((entry) => entry.attemptId)).toEqual([alpha, beta]);
+      // The run-wide stop is a state transition too: both in-flight attempts
+      // are recorded as `cancelled` under the control-stopped state.
+      const cancelledState = readState(cancelled);
+      expect(cancelledState.bodyVersion).toBe(11);
+      expect(cancelledState.phase).toBe("stopped");
+      expect(cancelledState.stop).toMatchObject({ reason: "control-stopped", command: "cancel" });
+      expect(nodeEntry(cancelledState, "alpha")).toMatchObject({
+        status: "cancelled",
+        attemptId: alpha,
+      });
+      expect(nodeEntry(cancelledState, "beta")).toMatchObject({
+        status: "cancelled",
+        attemptId: beta,
+      });
 
       // A SUBMISSION TO A CONTROLLED RUN STILL ANSWERS `control-stopped` — the
       // run-wide code keeps its own name, and never becomes `attempt-stopped`.
@@ -1192,6 +1213,14 @@ describe("graph_control — a stopping decision is ATTEMPT-scoped", () => {
         "budget-stop",
         "budget-stop",
       ]);
+      const budgetState = readState(budgetStopped);
+      expect(budgetState.phase).toBe("stopped");
+      expect(budgetState.stop).toMatchObject({
+        reason: "control-stopped",
+        command: "budget-stop",
+      });
+      expect(nodeEntry(budgetState, "alpha")).toMatchObject({ status: "cancelled" });
+      expect(nodeEntry(budgetState, "beta")).toMatchObject({ status: "cancelled" });
 
       const held = await submit(
         budgetStopped,

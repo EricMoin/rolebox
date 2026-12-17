@@ -11,7 +11,15 @@ export function unconfirmedExecutionsOf(
 ): readonly GraphControlUnconfirmedExecution[] {
   const out: GraphControlUnconfirmedExecution[] = [];
   for (const node of state.nodes) {
-    if (node.status !== "dispatched" || node.attemptId === undefined) continue;
+    // A node a run-wide stop cancelled is still an attempt whose execution may
+    // not be confirmed; reporting it keeps the unconfirmed external work
+    // visible instead of dropping it with the dispatched status.
+    if (
+      (node.status !== "dispatched" && node.status !== "cancelled") ||
+      node.attemptId === undefined
+    ) {
+      continue;
+    }
     const effectId = dispatchEffectIdOf(node.attemptId);
     const row = tx.readExecution({
       graphId: state.graphId,

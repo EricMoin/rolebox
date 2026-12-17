@@ -55,6 +55,7 @@ import {
   CURRENT_OUTCOME_STATE_BODY,
   DEFAULT_OUTCOME_STATE_BODY_REGISTRY,
   OUTCOME_STATE_BODY_V10,
+  OUTCOME_STATE_BODY_V11,
   OUTCOME_STOP_REASONS,
   OUTCOME_STATE_BODY_V1,
   OUTCOME_STATE_BODY_V2,
@@ -1265,6 +1266,7 @@ describe("outcome state body — versioned capability, no silent trimming", () =
       "loop-exhausted",
       "progress-stalled",
       "unreachable-pending-node",
+      "control-stopped",
     ]);
     const error = refusalOf(() =>
       readOutcomeGraphState(
@@ -1777,15 +1779,275 @@ describe("outcome state body — the progress record is a declared comparison", 
 
 
 
+/**
+ * The node entries a version-11 control-stopped body carries for
+ * {@link STATE_BODY_PLAN}: the pending node first (the plan orders nodes by id:
+ * `ship`, `work`) and the cancelled attempt second. The cancelled entry keeps
+ * every dispatch fact and adds `cancelledAt`; it carries no `outcomeId` and no
+ * `settledAt`.
+ */
+function pendingShip(): Record<string, unknown> {
+  return { nodeId: "ship", status: "pending", arrivals: [] };
+}
+
+function cancelledWork(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    nodeId: "work",
+    status: "cancelled",
+    attemptId: "work#1",
+    attemptSeq: 1,
+    attemptCredentialDigest: FIXTURE_CREDENTIAL_DIGEST,
+    dispatchedAt: NOW,
+    cancelledAt: NOW + 1,
+    arrivals: [],
+    ...overrides,
+  };
+}
+
+function controlStoppedBody(): Record<string, unknown> {
+  return {
+    bodyVersion: OUTCOME_STATE_BODY_V11,
+    graphId: STATE_BODY_PLAN.graphId,
+    planRevision: STATE_BODY_PLAN.planRevision,
+    phase: "stopped",
+    nodes: [pendingShip(), cancelledWork()],
+    loopTraversals: {},
+    attemptSeq: 1,
+    stop: { reason: "control-stopped", command: "cancel", stoppedAt: NOW + 1 },
+    loopProgress: {},
+  };
+}
+
+describe("outcome state body version 11 — cancelled nodes and control-stopped runs", () => {
+  it("round-trips a control-stopped body and keeps the cancelled node's dispatch facts", () => {
+    const body = controlStoppedBody();
+    const state = readOutcomeGraphState(recordOf(body), STATE_BODY_PLAN);
+    expect(state.bodyVersion).toBe(OUTCOME_STATE_BODY_V11);
+    expect(state.phase).toBe("stopped");
+    expect(state.stop).toEqual({
+      reason: "control-stopped",
+      command: "cancel",
+      stoppedAt: NOW + 1,
+    });
+    const work = state.nodes.find((node) => node.nodeId === "work");
+    expect(work).toMatchObject({
+      nodeId: "work",
+      status: "cancelled",
+      attemptId: "work#1",
+      attemptSeq: 1,
+      attemptCredentialDigest: FIXTURE_CREDENTIAL_DIGEST,
+      dispatchedAt: NOW,
+      cancelledAt: NOW + 1,
+    });
+    expect(work).not.toHaveProperty("outcomeId");
+    expect(work).not.toHaveProperty("settledAt");
+    expect(state.nodes.find((node) => node.nodeId === "ship")).toMatchObject({ status: "pending" });
+    // write -> read -> write loses nothing, field by field.
+    expect(fieldLines(stateRecordOf(state, NOW + 2).body)).toEqual(fieldLines(body));
+  });
+
+  it("round-trips the budget-stop command through the same arm", () => {
+    const body = {
+      ...controlStoppedBody(),
+      stop: { reason: "control-stopped", command: "budget-stop", stoppedAt: NOW + 4 },
+      nodes: [pendingShip(), cancelledWork({ cancelledAt: NOW + 4 })],
+    };
+    const state = readOutcomeGraphState(recordOf(body), STATE_BODY_PLAN);
+    expect(state.stop).toEqual({
+      reason: "control-stopped",
+      command: "budget-stop",
+      stoppedAt: NOW + 4,
+    });
+    expect(fieldLines(stateRecordOf(state, NOW + 5).body)).toEqual(fieldLines(body));
+  });
+
+  it("refuses a cancelled node outside a control-stopped run", () => {
+    const executing = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({ ...controlStoppedBody(), phase: "executing", stop: undefined }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(executing.problem).toBe("malformed-state");
+    expect(executing.message).toContain("cancelled node");
+    expect(executing.message).toContain("control command stopped");
+
+    // A cancelled node under a DIFFERENT stop reason is refused by the coupling
+    // rule even when the stop vocabularies overlap.
+    const wrongReason = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({
+          ...controlStoppedBody(),
+          stop: {
+            reason: "loop-exhausted",
+            loopGroupId: "revise-loop",
+            nodeId: "review",
+            outcomeId: "revise",
+            attemptId: "review#4",
+            traversals: 1,
+            maxTraversals: 1,
+            stoppedAt: NOW + 1,
+          },
+        }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(wrongReason.problem).toBe("malformed-state");
+    expect(wrongReason.message).toContain("cancelled node");
+    expect(wrongReason.message).toContain("loop-exhausted");
+  });
+
+  it("refuses a control-stopped body that contradicts its nodes, command or cancelled entry", () => {
+    // A control-stopped run has no attempt in flight, so a body that still
+    // records one is refused.
+    const dispatched = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({
+          ...stateBodyFixtureRecord(),
+          phase: "stopped",
+          stop: { reason: "control-stopped", command: "cancel", stoppedAt: NOW + 1 },
+        }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(dispatched.problem).toBe("malformed-state");
+    expect(dispatched.message).toContain("dispatched node");
+
+    // A fully settled run completed; it did not stop.
+    const settled = refusalOf(() =>
+      readOutcomeGraphState(
+        stopRecord({
+          ...stoppedBodyFixture(),
+          bodyVersion: OUTCOME_STATE_BODY_V11,
+          stop: { reason: "control-stopped", command: "cancel", stoppedAt: NOW + 4 },
+        }),
+        STOP_BODY_PLAN,
+      ),
+    );
+    expect(settled.problem).toBe("malformed-state");
+    expect(settled.message).toContain("settled");
+
+    const badCommand = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({
+          ...controlStoppedBody(),
+          stop: { reason: "control-stopped", command: "retry", stoppedAt: NOW + 1 },
+        }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(badCommand.problem).toBe("malformed-state");
+    expect(badCommand.message).toContain("command");
+
+    const missingCancelledAt = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({
+          ...controlStoppedBody(),
+          nodes: [pendingShip(), cancelledWork({ cancelledAt: undefined })],
+        }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(missingCancelledAt.problem).toBe("malformed-state");
+    expect(missingCancelledAt.message).toContain("cancelledAt");
+
+    const withOutcome = refusalOf(() =>
+      readOutcomeGraphState(
+        recordOf({
+          ...controlStoppedBody(),
+          nodes: [pendingShip(), cancelledWork({ outcomeId: "done" })],
+        }),
+        STATE_BODY_PLAN,
+      ),
+    );
+    expect(withOutcome.problem).toBe("malformed-state");
+    expect(withOutcome.message).toContain("outcomeId");
+  });
+
+  it("keeps version-10 readers strict: they refuse cancelled nodes and control-stopped stops", () => {
+    const v10Reader = DEFAULT_OUTCOME_STATE_BODY_REGISTRY.formats.find(
+      (reader) => reader.format === OUTCOME_STATE_BODY_V10,
+    );
+    if (v10Reader === undefined) throw new Error("fixture: no version-10 reader");
+    // A version-10 body has no `control-stopped` reason, so the status check is
+    // exercised on an executing body (no stop): the cancelled arm alone is what
+    // the older layout refuses.
+    const cancelled = v10Reader.read(
+      {
+        ...controlStoppedBody(),
+        bodyVersion: OUTCOME_STATE_BODY_V10,
+        phase: "executing",
+        stop: undefined,
+      },
+      STATE_BODY_PLAN,
+    );
+    expect(cancelled.kind).toBe("invalid");
+    if (cancelled.kind === "invalid") {
+      expect(cancelled.error.message).toContain("not pending, dispatched or settled");
+    }
+    const controlStop = v10Reader.read(
+      {
+        ...stoppedBodyFixture(),
+        bodyVersion: OUTCOME_STATE_BODY_V10,
+        stop: { reason: "control-stopped", command: "cancel", stoppedAt: NOW + 4 },
+      },
+      STOP_BODY_PLAN,
+    );
+    expect(controlStop.kind).toBe("invalid");
+    if (controlStop.kind === "invalid") {
+      expect(controlStop.error.message).toContain("not a stop reason body version 10 defines");
+    }
+    // The older vocabulary still reads through the version-10 reader, and a
+    // version-10 state is never ADVANCED by this build.
+    const legacy = v10Reader.read(
+      { ...stoppedBodyFixture(), bodyVersion: OUTCOME_STATE_BODY_V10 },
+      STOP_BODY_PLAN,
+    );
+    expect(legacy.kind).toBe("ok");
+    if (legacy.kind !== "ok") throw new Error("fixture: version-10 body refused");
+    let advanceRefused: unknown;
+    try {
+      advanceOutcomeGraph({
+        plan: STOP_BODY_PLAN,
+        state: legacy.state,
+        decision: {
+          kind: "accepted",
+          identity: {
+            graphId: STOP_BODY_PLAN.graphId,
+            attemptId: "work#1",
+            submissionId: "submission-v10",
+          },
+          planRevision: STOP_BODY_PLAN.planRevision,
+          proposalDigest: "digest-v10",
+          nodeId: "work",
+          outcomeId: "done",
+          requirements: [],
+        },
+        now: NOW + 1,
+        mintCredential: RUNTIME_ATTEMPT_CREDENTIAL_SOURCE,
+      });
+    } catch (error) {
+      advanceRefused = error;
+    }
+    expect(advanceRefused).toBeInstanceOf(OutcomeAdvanceRefusedError);
+    if (!(advanceRefused instanceof OutcomeAdvanceRefusedError)) return;
+    expect(advanceRefused.code).toBe("unsupported-state-version");
+    expect(advanceRefused.message).toContain("body version 10");
+  });
+});
+
 describe("current state format boundary", () => {
   it("installs only the current reader and refuses every older version without mutating the input", () => {
-    // Version 10 is the current format; version 9 stays READABLE (the layouts
-    // are identical) but is not advanced, so the registry carries both and
-    // every version BELOW 9 is still refused.
+    // Version 11 is the current format; versions 9 and 10 stay READABLE (their
+    // layouts are frozen and their vocabularies refuse the new members) but are
+    // not advanced, so the registry carries all three and every version BELOW 9
+    // is still refused.
     expect(DEFAULT_OUTCOME_STATE_BODY_REGISTRY.formats.map(reader => reader.format)).toEqual([
       OUTCOME_STATE_BODY_V9,
+      OUTCOME_STATE_BODY_V10,
       CURRENT_OUTCOME_STATE_BODY,
     ]);
+    expect(CURRENT_OUTCOME_STATE_BODY).toBe(OUTCOME_STATE_BODY_V11);
     for (let version = 1; version < OUTCOME_STATE_BODY_V9; version++) {
       const body = version === 1 ? stateBodyFixtureV1() : version === 2 ? stateBodyFixtureV2() : stateBodyFixtureAt(version);
       const before = JSON.stringify(body);

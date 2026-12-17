@@ -21,7 +21,7 @@ import {
   type ResolvedInput
 } from "./inputs.ts";
 
-import { type OutcomeNodeStatus, type OutcomeNodeState, type OutcomeArrival, type OutcomeGraphPhase, type OutcomeStopReason, type OutcomeLoopExhaustedStop, type OutcomeProgressStalledStop, type OutcomeUnreachablePendingNodeStop, type OutcomeStop, type OutcomeGraphState, CURRENT_OUTCOME_STATE_BODY, OUTCOME_STATE_BODY_V9, OUTCOME_STATE_BODY_V10, OUTCOME_STOP_REASONS } from "./state-model.ts";
+import { type OutcomeNodeStatus, type OutcomeNodeState, type OutcomeArrival, type OutcomeGraphPhase, type OutcomeStopReason, type OutcomeLoopExhaustedStop, type OutcomeProgressStalledStop, type OutcomeUnreachablePendingNodeStop, type OutcomeControlStoppedStop, type OutcomeStop, type OutcomeGraphState, CURRENT_OUTCOME_STATE_BODY, OUTCOME_STATE_BODY_V9, OUTCOME_STATE_BODY_V10, OUTCOME_STATE_BODY_V11, OUTCOME_STOP_REASONS } from "./state-model.ts";
 import { malformedState, OutcomeStateError } from "./state-errors.ts";
 import { isEpochMilliseconds } from "./epoch.ts";
 import { unsatisfiablePendingNodes, verifyArrivals } from "./join-state.ts";
@@ -174,6 +174,9 @@ interface OutcomeStateLayout<V extends number = number> {
 
   readonly version: V;
 
+  /** The node statuses a body of this version may carry. */
+  readonly statuses: readonly OutcomeNodeStatus[];
+
   readonly keys: Readonly<Record<OutcomeNodeStatus, readonly string[]>>;
 
   readonly bodyKeys: readonly string[];
@@ -190,17 +193,20 @@ interface OutcomeStateLayout<V extends number = number> {
  * Versions 9 and 10 are structurally identical except for the STOP REASON
  * VOCABULARY their writer could produce — version 10 adds
  * `unreachable-pending-node` — so the vocabulary is part of the layout and the
- * version-9 reader keeps refusing a reason a version-9 writer could not record,
- * while only version 10 is written and advanced. The vocabulary is passed in at
- * each construction site rather than derived from the `number`, so the version
- * distinction the readers rely on is stated where the layouts are declared.
+ * version-9 reader keeps refusing a reason a version-9 writer could not record.
+ * Version 11 adds the `cancelled` node status and the `control-stopped` stop
+ * reason. Statuses, keys and stop reasons are passed in at each construction
+ * site rather than derived from the `number`, so the version distinction the
+ * readers rely on is stated where the layouts are declared.
  */
 function outcomeStateLayout<V extends number>(
   version: V,
+  statuses: readonly OutcomeNodeStatus[],
   stopReasons: readonly OutcomeStopReason[],
 ): OutcomeStateLayout<V> {
   return Object.freeze({
     version,
+    statuses,
     stopReasons,
     bodyKeys: Object.freeze(["bodyVersion", "graphId", "planRevision", "phase", "nodes", "loopTraversals", "attemptSeq", "stop", "loopProgress"]),
     phases: Object.freeze(["ready", "executing", "complete", "stopped"] as const),
@@ -208,6 +214,10 @@ function outcomeStateLayout<V extends number>(
       pending: Object.freeze(["nodeId", "status", "arrivals", "inputRefusals"]),
       dispatched: Object.freeze(["nodeId", "status", "attemptId", "attemptSeq", "attemptCredentialDigest", "dispatchedAt", "arrivals", "dispatchIdentity", "inputs", "inputRefusals"]),
       settled: Object.freeze(["nodeId", "status", "attemptId", "attemptSeq", "attemptCredentialDigest", "dispatchedAt", "settledAt", "outcomeId", "arrivals", "dispatchIdentity", "inputs", "inputRefusals"]),
+      // A cancelled node keeps every dispatch fact and adds when it was
+      // abandoned; `outcomeId` / `settledAt` are absent, so carrying one is an
+      // unknown field the reader refuses.
+      cancelled: Object.freeze(["nodeId", "status", "attemptId", "attemptSeq", "attemptCredentialDigest", "dispatchedAt", "cancelledAt", "arrivals", "dispatchIdentity", "inputs", "inputRefusals"]),
     }),
   });
 }
@@ -233,16 +243,53 @@ type _EveryV9StopReasonIsACurrentReason = AssertNever<
   Exclude<OutcomeStopReasonV9, OutcomeStopReason>
 >;
 
+/** The node statuses versions 9 and 10 can carry: no `cancelled` arm. */
+const OUTCOME_STATE_STATUSES_V9 = Object.freeze([
+  "pending",
+  "dispatched",
+  "settled",
+] as const satisfies readonly OutcomeNodeStatus[]);
+
+/**
+ * The three reasons a version-10 writer could record, and only those.
+ *
+ * Version 11 adds `control-stopped`, so the version-10 vocabulary is pinned
+ * explicitly here like the version-9 one above.
+ */
+const OUTCOME_STATE_STOP_REASONS_V10 = Object.freeze([
+  "loop-exhausted",
+  "progress-stalled",
+  "unreachable-pending-node",
+] as const satisfies readonly OutcomeStopReason[]);
+
+type OutcomeStopReasonV10 = (typeof OUTCOME_STATE_STOP_REASONS_V10)[number];
+type _EveryV10StopReasonIsACurrentReason = AssertNever<
+  Exclude<OutcomeStopReasonV10, OutcomeStopReason>
+>;
+
 const OUTCOME_STATE_LAYOUT_V9 = outcomeStateLayout(
   OUTCOME_STATE_BODY_V9,
+  OUTCOME_STATE_STATUSES_V9,
   OUTCOME_STATE_STOP_REASONS_V9,
 );
 
-/** Version 10 is the current vocabulary, so it carries every declared reason. */
 const OUTCOME_STATE_LAYOUT_V10 = outcomeStateLayout(
-  CURRENT_OUTCOME_STATE_BODY,
+  OUTCOME_STATE_BODY_V10,
+  OUTCOME_STATE_STATUSES_V9,
+  OUTCOME_STATE_STOP_REASONS_V10,
+);
+
+/** Version 11 is the current vocabulary, so it carries every declared member. */
+const OUTCOME_STATE_LAYOUT_V11 = outcomeStateLayout(
+  OUTCOME_STATE_BODY_V11,
+  Object.freeze([...OUTCOME_STATE_STATUSES_V9, "cancelled"] as const),
   OUTCOME_STOP_REASONS,
 );
+
+function describeStatusVocabulary(statuses: readonly OutcomeNodeStatus[]): string {
+  if (statuses.length <= 1) return statuses.join("");
+  return statuses.slice(0, -1).join(", ") + " or " + statuses[statuses.length - 1];
+}
 
 function rejectUnknownNodeFields(
   raw: Record<string, unknown>,
@@ -281,12 +328,15 @@ function readNodeState(
     );
   }
   const status = raw.status;
-  if (status !== "pending" && status !== "dispatched" && status !== "settled") {
+  const declaredStatus = layout.statuses.find((candidate) => candidate === status);
+  if (declaredStatus === undefined) {
     throw malformedState(
-      where + ".status is " + describeValue(status) + ", not pending, dispatched or settled",
+      where + ".status is " + describeValue(status) + ", not " +
+      describeStatusVocabulary(layout.statuses),
     );
   }
-  rejectUnknownNodeFields(raw, status, where, layout);
+  const nodeStatus: OutcomeNodeStatus = declaredStatus;
+  rejectUnknownNodeFields(raw, nodeStatus, where, layout);
   const attemptId = raw.attemptId;
   const attemptSeq = raw.attemptSeq;
   const attemptCredentialDigest = raw.attemptCredentialDigest;
@@ -296,8 +346,9 @@ function readNodeState(
   const outcomeId = raw.outcomeId;
   const dispatchedAt = readOptionalEpoch(raw, "dispatchedAt", where);
   const settledAt = readOptionalEpoch(raw, "settledAt", where);
+  const cancelledAt = readOptionalEpoch(raw, "cancelledAt", where);
   const recordedArrivals = readArrivals(raw.arrivals, expected, where, plan);
-  if (status === "pending") {
+  if (nodeStatus === "pending") {
     return Object.freeze({
       nodeId: expected.id,
       status: "pending" as const,
@@ -325,7 +376,7 @@ function readNodeState(
       throw malformedState(
         where + ".attemptCredentialDigest is " + describeValue(attemptCredentialDigest) +
         ", not the sha256 digest body version " + layout.version + " requires on a " +
-        status + " node — this build persists only the digest of an attempt " +
+        nodeStatus + " node — this build persists only the digest of an attempt " +
         "credential, so a record that carries anything else is refused rather " +
         "than read as a verifier it is not",
       );
@@ -334,9 +385,9 @@ function readNodeState(
   }
 
   if (dispatchedAt === undefined) {
-    throw malformedState(where + " is " + status + " but carries no dispatchedAt timestamp");
+    throw malformedState(where + " is " + nodeStatus + " but carries no dispatchedAt timestamp");
   }
-  if (status === "settled") {
+  if (nodeStatus === "settled") {
     if (typeof outcomeId !== "string" || outcomeId.length === 0) {
       throw malformedState(
         where + ".outcomeId is " + describeValue(outcomeId) +
@@ -356,6 +407,24 @@ function readNodeState(
       outcomeId,
       dispatchedAt,
       settledAt,
+      arrivals: recordedArrivals,
+      ...(boundInputs === undefined ? {} : { inputs: boundInputs }),
+      ...(inputRefusals === undefined ? {} : { inputRefusals }),
+    });
+  }
+  if (nodeStatus === "cancelled") {
+    if (cancelledAt === undefined) {
+      throw malformedState(where + " is cancelled but carries no cancelledAt timestamp");
+    }
+    return Object.freeze({
+      nodeId: expected.id,
+      status: "cancelled" as const,
+      attemptId,
+      attemptSeq,
+      attemptCredentialDigest: credentialDigest,
+      ...(dispatchIdentity === undefined ? {} : { dispatchIdentity }),
+      dispatchedAt,
+      cancelledAt,
       arrivals: recordedArrivals,
       ...(boundInputs === undefined ? {} : { inputs: boundInputs }),
       ...(inputRefusals === undefined ? {} : { inputRefusals }),
@@ -657,6 +726,8 @@ function readStop(
       return readProgressStalledStop(raw, where);
     case "unreachable-pending-node":
       return readUnreachablePendingNodeStop(raw, where);
+    case "control-stopped":
+      return readControlStoppedStop(raw, where);
     default: {
       const unread: never = reason;
       throw malformedState(
@@ -850,6 +921,44 @@ function readUnreachablePendingNodeStop(
   });
 }
 
+const OUTCOME_CONTROL_STOPPED_STOP_KEYS: readonly string[] = Object.freeze([
+  "reason",
+  "command",
+  "stoppedAt",
+]);
+
+function readControlStoppedStop(
+  raw: Record<string, unknown>,
+  where: string,
+): OutcomeControlStoppedStop {
+  const at = where + ".stop";
+  for (const key of Object.keys(raw)) {
+    if (!OUTCOME_CONTROL_STOPPED_STOP_KEYS.includes(key)) {
+      throw malformedState(
+        at + " carries field " + JSON.stringify(key) +
+        ", which a control-stopped stop does not define — an unknown field is " +
+        "refused rather than dropped",
+      );
+    }
+  }
+  const command = raw.command;
+  if (command !== "cancel" && command !== "budget-stop") {
+    throw malformedState(
+      at + ".command is " + describeValue(command) +
+      ", not the run-wide control command that stopped the run (cancel or budget-stop)",
+    );
+  }
+  const stoppedAt = readOptionalEpoch(raw, "stoppedAt", at);
+  if (stoppedAt === undefined) {
+    throw malformedState(at + " carries no stoppedAt timestamp");
+  }
+  return Object.freeze({
+    reason: "control-stopped" as const,
+    command,
+    stoppedAt,
+  });
+}
+
 function readNonEmptyId(value: unknown, where: string, field: string): string {
   if (typeof value !== "string" || value.length === 0) {
     throw malformedState(
@@ -884,6 +993,9 @@ function verifyStop(
       return;
     case "unreachable-pending-node":
       verifyUnreachablePendingNodeStop(plan, nodes, stop);
+      return;
+    case "control-stopped":
+      verifyControlStoppedStop(nodes, stop);
       return;
     default: {
       const unread: never = stop;
@@ -1129,6 +1241,34 @@ function verifyUnreachablePendingNodeStop(
   }
 }
 
+/**
+ * A `control-stopped` body is corroborated, never trusted: the command that
+ * stopped the run leaves no node dispatched, and a run that stopped with work
+ * it never settled still holds at least one non-settled node (cancelled or
+ * pending) — a stop over a fully settled run is refused because that run
+ * completed, it did not stop.
+ */
+function verifyControlStoppedStop(
+  nodes: readonly OutcomeNodeState[],
+  stop: OutcomeControlStoppedStop,
+): void {
+  const dispatched = nodes.filter((node) => node.status === "dispatched");
+  if (dispatched.length > 0) {
+    throw malformedState(
+      "the stop records control-stopped (command " + JSON.stringify(stop.command) +
+      "), but the node entries still hold dispatched node(s) [" +
+      dispatched.map((node) => node.nodeId).join(", ") +
+      "] — a run a control command stopped has no attempt in flight",
+    );
+  }
+  if (nodes.every((node) => node.status === "settled")) {
+    throw malformedState(
+      "the stop records control-stopped (command " + JSON.stringify(stop.command) +
+      "), but every node entry is settled — a fully settled run completed, it did not stop",
+    );
+  }
+}
+
 function verifyProgress(
   plan: CompiledPlan,
   loopProgress: Readonly<Record<string, OutcomeLoopProgress>>,
@@ -1195,6 +1335,11 @@ export function describeOutcomeStop(stop: OutcomeStop): string {
         stranded.length + " pending node(s) can never be dispatched: " + detail
       );
     }
+    case "control-stopped":
+      return (
+        "the run was stopped by the trusted control command " +
+        JSON.stringify(stop.command)
+      );
     default: {
       const unread: never = stop;
       return "unrecognized stop " + describeValue(unread);
@@ -1207,6 +1352,31 @@ function describeNodeEntry(entry: OutcomeNodeState | undefined): string {
   if (entry.status === "pending") return entry.status;
   const outcome = entry.status === "settled" ? " by " + entry.outcomeId : "";
   return entry.status + " on " + entry.attemptId + outcome;
+}
+
+/**
+ * Cross-field invariants a body must satisfy as a whole: a cancelled node is
+ * only meaningful in a run a control command stopped (`phase: "stopped"` with
+ * a `control-stopped` stop record), and a `control-stopped` stop leaves no
+ * node dispatched. A body that disagrees with itself is refused rather than
+ * read as two contradictory facts.
+ */
+function verifyControlStopCoupling(
+  phase: OutcomeGraphPhase,
+  nodes: readonly OutcomeNodeState[],
+  stop: OutcomeStop | undefined,
+): void {
+  const cancelled = nodes.filter((node) => node.status === "cancelled");
+  if (cancelled.length === 0) return;
+  if (phase !== "stopped" || stop === undefined || stop.reason !== "control-stopped") {
+    throw malformedState(
+      "the node entries hold cancelled node(s) [" +
+      cancelled.map((node) => node.nodeId).join(", ") +
+      "], but the body is " + phase +
+      (stop === undefined ? " without a stop record" : " with stop reason " + stop.reason) +
+      " — a cancelled node is only recorded by a run a control command stopped",
+    );
+  }
 }
 
 function readStateBody(
@@ -1259,6 +1429,7 @@ function readStateBody(
   verifyArrivals(plan, nodes);
   const loopTraversals = readLoopTraversals(body.loopTraversals, plan);
   const loopProgress = readLoopProgress(body.loopProgress, plan);
+  verifyControlStopCoupling(phase, nodes, stop);
   if (stop !== undefined) {
     verifyStop(plan, nodes, loopTraversals, loopProgress, stop);
   }
@@ -1299,6 +1470,7 @@ function stateBodyReader<V extends number>(
 
 const OUTCOME_STATE_BODY_V9_READER = stateBodyReader(OUTCOME_STATE_LAYOUT_V9);
 const OUTCOME_STATE_BODY_V10_READER = stateBodyReader(OUTCOME_STATE_LAYOUT_V10);
+const OUTCOME_STATE_BODY_V11_READER = stateBodyReader(OUTCOME_STATE_LAYOUT_V11);
 
 export const DEFAULT_OUTCOME_STATE_BODY_REGISTRY: OutcomeStateBodyRegistry =
   createOutcomeStateBodyRegistry({
@@ -1306,6 +1478,7 @@ export const DEFAULT_OUTCOME_STATE_BODY_REGISTRY: OutcomeStateBodyRegistry =
     formats: [
       OUTCOME_STATE_BODY_V9_READER,
       OUTCOME_STATE_BODY_V10_READER,
+      OUTCOME_STATE_BODY_V11_READER,
     ],
   });
 

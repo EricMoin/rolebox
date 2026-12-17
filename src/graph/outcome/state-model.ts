@@ -4,7 +4,7 @@ export type { OutcomeArrival } from "./arrival.ts";
 import type { OutcomeLoopProgress } from "./progress.ts";
 import type { DownstreamInputRefusal, ResolvedInput } from "./inputs.ts";
 
-export type OutcomeNodeStatus = "pending" | "dispatched" | "settled";
+export type OutcomeNodeStatus = "pending" | "dispatched" | "settled" | "cancelled";
 
 /**
  * A node that was never dispatched. It carries no attempt identity, no
@@ -120,13 +120,59 @@ export interface SettledNodeState {
 }
 
 /**
+ * A node whose in-flight attempt a run-wide trusted control command
+ * (`cancel` / `budget-stop`) ended before any outcome was accepted.
+ *
+ * It keeps every dispatch fact the reader requires of a non-pending node
+ * (`attemptId`, `attemptSeq`, `attemptCredentialDigest`, `dispatchedAt`,
+ * `arrivals`) and records `cancelledAt`, so the run still names WHICH attempt
+ * was abandoned. It deliberately carries no outcome and no settlement
+ * timestamp: a cancelled node is terminal for this run, but it is NOT a
+ * settled outcome, and the `never` fields make carrying one a compile error —
+ * the codec refuses those fields for this status too.
+ */
+export interface CancelledNodeState {
+
+  readonly nodeId: string;
+
+  readonly status: "cancelled";
+
+  readonly attemptId: string;
+
+  readonly attemptSeq: number;
+
+  readonly attemptCredentialDigest: string;
+
+  readonly dispatchIdentity?: HostInvocationIdentity;
+
+  readonly dispatchedAt: number;
+
+  readonly cancelledAt: number;
+
+  readonly arrivals: readonly OutcomeArrival[];
+
+  readonly inputs?: readonly ResolvedInput[];
+
+  readonly inputRefusals?: readonly DownstreamInputRefusal[];
+
+  readonly outcomeId?: never;
+
+  readonly settledAt?: never;
+}
+
+/**
  * One node's progress, discriminated on `status`. The arms mirror the
- * per-status field sets body versions 9 and 10 define (`state-codec.ts`): the
+ * per-status field sets the body versions define (`state-codec.ts`): the
  * fields a status requires are required, the ones it may carry beside them are
  * optional, and the ones the codec refuses for it are `never` — so a state the
- * reader would refuse is refused by the compiler first.
+ * reader would refuse is refused by the compiler first. `cancelled` exists only
+ * in body version 11; the version-9/10 layouts refuse it.
  */
-export type OutcomeNodeState = PendingNodeState | DispatchedNodeState | SettledNodeState;
+export type OutcomeNodeState =
+  | PendingNodeState
+  | DispatchedNodeState
+  | SettledNodeState
+  | CancelledNodeState;
 
 
 
@@ -145,6 +191,7 @@ export const OUTCOME_STOP_REASONS = Object.freeze([
   "loop-exhausted",
   "progress-stalled",
   "unreachable-pending-node",
+  "control-stopped",
 ] as const);
 
 /** One reason a run stopped, derived from {@link OUTCOME_STOP_REASONS}. */
@@ -218,10 +265,26 @@ export interface OutcomeUnreachablePendingNodeStop {
   readonly stoppedAt: number;
 }
 
+/**
+ * The run stopped because a trusted RUN-WIDE control command (`cancel` or
+ * `budget-stop`) ended it. Distinct from the automatic stops above: nothing in
+ * the plan or the state decided this one, a trusted principal did. The record
+ * names the command and when it stopped the run, so the state itself is legible
+ * without reading the run control fact beside it.
+ */
+export interface OutcomeControlStoppedStop {
+  readonly reason: "control-stopped";
+
+  readonly command: "cancel" | "budget-stop";
+
+  readonly stoppedAt: number;
+}
+
 export type OutcomeStop =
   | OutcomeLoopExhaustedStop
   | OutcomeProgressStalledStop
-  | OutcomeUnreachablePendingNodeStop;
+  | OutcomeUnreachablePendingNodeStop
+  | OutcomeControlStoppedStop;
 
 /**
  * The list and the arms cannot drift: every listed reason must have an arm, and
@@ -283,4 +346,14 @@ export const OUTCOME_STATE_BODY_V9 = 9 as const;
  */
 export const OUTCOME_STATE_BODY_V10 = 10 as const;
 
-export const CURRENT_OUTCOME_STATE_BODY = OUTCOME_STATE_BODY_V10;
+/**
+ * Version 11 adds the `cancelled` node status and the `control-stopped` stop
+ * record: a run a trusted run-wide control command stopped records WHICH
+ * attempts it abandoned instead of leaving them reading as dispatched while
+ * the run already reads as stopped. A version-10 body is still read by the
+ * version-10 reader beside this one; it is not ADVANCED, because a version-10
+ * writer could not produce either vocabulary member.
+ */
+export const OUTCOME_STATE_BODY_V11 = 11 as const;
+
+export const CURRENT_OUTCOME_STATE_BODY = OUTCOME_STATE_BODY_V11;

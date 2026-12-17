@@ -109,7 +109,12 @@ export function controlledResumeReport(
     unsettledEffects: frozenCopy(input.effects),
     refusals: Object.freeze([
       ...controlledInFlightRefusals(state, control),
-      ...(state.stop === undefined ? [] : stoppedInFlightRefusals(state)),
+      // A `control-stopped` stop record is the state's own projection of the
+      // SAME control fact: reporting it again would double-name every
+      // abandoned node under two codes (`control-stopped` and `graph-stopped`).
+      ...(state.stop === undefined || state.stop.reason === "control-stopped"
+        ? []
+        : stoppedInFlightRefusals(state)),
     ]),
     ...(state.stop === undefined ? {} : { stop: state.stop }),
     control,

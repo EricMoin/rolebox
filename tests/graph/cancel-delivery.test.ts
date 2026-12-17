@@ -50,6 +50,7 @@ import type { GraphDeclarationV3 } from "../../src/graph/compiler/declaration-v3
 import {
   OutcomeHost,
   withCancelDelivery,
+  type OutcomeHostOptions,
 } from "../../src/graph/host/outcome-host.ts";
 import {
   cancelEffectIdOf,
@@ -291,6 +292,11 @@ async function openHost(options: {
    * process exactly there.
    */
   readonly beforeCreateConfirmed?: (request: OutcomeDispatchRequest) => void;
+  /**
+   * The platform's terminal-execution observation port, when the case needs to
+   * prove a stopped attempt with an observed `failed`/`completed` end.
+   */
+  readonly observeExecution?: OutcomeHostOptions["observeExecution"];
 }): Promise<{
   readonly host: OutcomeHost;
   readonly toolset: GraphToolSet;
@@ -313,6 +319,9 @@ async function openHost(options: {
     declareInvocationIdentity: false,
     workerSessionOf: (execution) => execution.executionId,
     ...(options.cancelPort === undefined ? {} : { cancelExecution: options.cancelPort }),
+    ...(options.observeExecution === undefined
+      ? {}
+      : { observeExecution: options.observeExecution }),
   });
   host = opened;
   const toolset = createGraphToolSet({
@@ -364,6 +373,8 @@ async function openCancelFixture(
     };
     /** See {@link openHost}: the window between a committed dispatch and its create. */
     readonly beforeCreateConfirmed?: (request: OutcomeDispatchRequest) => void;
+    /** See {@link openHost}: the platform's terminal-execution observation port. */
+    readonly observeExecution?: OutcomeHostOptions["observeExecution"];
   } = {},
 ): Promise<CancelFixture> {
   const dir = makeTmpDir("cancel-delivery-");
@@ -394,6 +405,9 @@ async function openCancelFixture(
     ...(options.beforeCreateConfirmed === undefined
       ? {}
       : { beforeCreateConfirmed: options.beforeCreateConfirmed }),
+    ...(options.observeExecution === undefined
+      ? {}
+      : { observeExecution: options.observeExecution }),
   });
   const fixture: CancelFixture = {
     ...opened,
@@ -460,6 +474,20 @@ interface DurableRows {
   }[];
   readonly events: readonly { readonly attemptId: string; readonly outcomeId: string }[];
   readonly receipts: number;
+  /** EVERY effect row of the graph, whatever its status (terminal rows included). */
+  readonly effectStatuses: readonly {
+    readonly effectId: string;
+    readonly attemptId: string;
+    readonly kind: string;
+    readonly status: string;
+  }[];
+  /** The persisted run state body, when one exists. */
+  readonly state: {
+    readonly bodyVersion: unknown;
+    readonly phase: unknown;
+    readonly stop: Record<string, unknown> | undefined;
+    readonly nodes: readonly Record<string, unknown>[];
+  } | undefined;
 }
 
 /** Read the durable rows of one graph with a FRESH connection. */
@@ -490,6 +518,35 @@ function readRowsAt(storeRoot: string, graphId: string): DurableRows {
             " WHERE graph_id = ?",
           graphId,
         )[0]?.["n"] as number,
+      effectStatuses: store
+        .all(
+          "SELECT effect_id, attempt_id, kind, status FROM " +
+            GRAPH_STORE_TABLES.pendingEffects +
+            " WHERE graph_id = ? ORDER BY effect_id",
+          graphId,
+        )
+        .map((row) => ({
+          effectId: String(row["effect_id"]),
+          attemptId: String(row["attempt_id"]),
+          kind: String(row["kind"]),
+          status: String(row["status"]),
+        })),
+      state: (() => {
+        const record = store.readGraphState(graphId);
+        const body =
+          typeof record?.body === "object" && record.body !== null
+            ? (record.body as Record<string, unknown>)
+            : undefined;
+        if (body === undefined) return undefined;
+        const nodes = Array.isArray(body["nodes"])
+          ? (body["nodes"] as readonly Record<string, unknown>[])
+          : [];
+        const stop =
+          typeof body["stop"] === "object" && body["stop"] !== null
+            ? (body["stop"] as Record<string, unknown>)
+            : undefined;
+        return { bodyVersion: body["bodyVersion"], phase: body["phase"], stop, nodes };
+      })(),
     };
   } finally {
     store.close();
@@ -511,6 +568,26 @@ function cancelRowOf(
   attemptId: string,
 ): DurableRows["cancelEffects"][number] | undefined {
   return rows.cancelEffects.find((row) => row.effectId === cancelEffectIdOf(attemptId));
+}
+
+/** The durable status of one effect row (terminal rows included). */
+function effectStatusOf(rows: DurableRows, effectId: string): string | undefined {
+  return rows.effectStatuses.find((row) => row.effectId === effectId)?.status;
+}
+
+/** Every effect row's (id, status) pair, in id order. */
+function effectsOf(rows: DurableRows): readonly (readonly [string, string])[] {
+  return rows.effectStatuses.map((row) => [row.effectId, row.status] as const);
+}
+
+/** The persisted node entry of a state body. */
+function stateNodeOf(
+  rows: DurableRows,
+  nodeId: string,
+): Record<string, unknown> {
+  const entry = rows.state?.nodes.find((node) => node["nodeId"] === nodeId);
+  if (entry === undefined) throw new Error("fixture: no persisted state entry for " + nodeId);
+  return entry;
 }
 
 /** The credential one dispatched attempt was handed (never printed by a test). */
@@ -775,9 +852,27 @@ describe("graph_control cancel — the durable intent and the platform delivery"
         effectId: "cancel:work#1",
         status: "done",
       });
-      // The dispatch effect is EXACTLY where the stop found it, and no business
-      // success was written by the cancellation.
-      expect(rows.effects.map((effect) => effect.effectId)).toEqual(["dispatch:work#1"]);
+      // THE CONFIRMED CANCELLATION CLOSES THE ABANDONED DISPATCH IN THE SAME
+      // TRANSACTION: the external execution is over and produced no accepted
+      // outcome, so the dispatch effect is terminal `failed` — not one of the
+      // unsettled effects the run still owes.
+      expect(rows.effects).toEqual([]);
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("failed");
+      expect(effectStatusOf(rows, "cancel:work#1")).toBe("done");
+      // THE STATE RECORDED THE STOP THAT ABANDONED THE ATTEMPT: the node is
+      // `cancelled` and the body names the command and instant.
+      expect(rows.state?.bodyVersion).toBe(11);
+      expect(rows.state?.phase).toBe("stopped");
+      expect(rows.state?.stop).toEqual({
+        reason: "control-stopped",
+        command: "cancel",
+        stoppedAt: expect.any(Number),
+      });
+      expect(stateNodeOf(rows, "work")).toMatchObject({
+        status: "cancelled",
+        attemptId: "work#1",
+      });
+      expect(stateNodeOf(rows, "work")).not.toHaveProperty("outcomeId");
       expect(rows.events).toEqual([]);
       expect(rows.receipts).toBe(0);
 
@@ -787,6 +882,12 @@ describe("graph_control cancel — the durable intent and the platform delivery"
       expect(replay.entries[0]?.state).toBe("confirmed");
       expect(replay.entries[0]?.reason).toContain("previous delivery");
       expect(fixture.platform.asked).toHaveLength(1);
+      // The replay rewinds nothing: the effects stay terminal and no success is
+      // invented by re-reading the fact.
+      const afterReplay = readRows(fixture);
+      expect(effectsOf(afterReplay)).toEqual(effectsOf(rows));
+      expect(afterReplay.events).toEqual([]);
+      expect(afterReplay.receipts).toBe(0);
     } finally {
       fixture.host.close();
     }
@@ -818,6 +919,20 @@ describe("graph_control cancel — the durable intent and the platform delivery"
         "cancel:work#1",
         "dispatch:work#1",
       ]);
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("started");
+      // THE STOP ITSELF IS STILL RECORDED: the node is cancelled and the run
+      // stopped, while the effects stay honestly unsettled until the platform
+      // substantiates the cancellation.
+      expect(rows.state?.phase).toBe("stopped");
+      expect(rows.state?.stop).toEqual({
+        reason: "control-stopped",
+        command: "cancel",
+        stoppedAt: expect.any(Number),
+      });
+      expect(stateNodeOf(rows, "work")).toMatchObject({
+        status: "cancelled",
+        attemptId: "work#1",
+      });
       expect(rows.events).toEqual([]);
       expect(rows.receipts).toBe(0);
 
@@ -829,6 +944,64 @@ describe("graph_control cancel — the durable intent and the platform delivery"
 
       rows = readRows(fixture);
       expect(cancelRowOf(rows, "work#1")?.status).toBe("started");
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("started");
+      expect(rows.state?.phase).toBe("stopped");
+      expect(stateNodeOf(rows, "work")).toMatchObject({ status: "cancelled" });
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("closes a legacy unsettled dispatch effect on a confirmed-cancel replay without asking again", async () => {
+    const fixture = await openCancelFixture(CHAIN);
+    try {
+      fixture.platform.answer = {
+        kind: "requested",
+        reason: "the fake platform took the request and cannot confirm it",
+      };
+      await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "stop it" },
+        "session.declarer",
+      );
+      expect(fixture.platform.asked).toHaveLength(1);
+
+      // A STORE WRITTEN BY THE PREVIOUS BUILD: the platform's confirmation is
+      // durable on the cancel row (done) while the dispatch effect it abandoned
+      // was left unsettled. The new replay must close that orphan in place.
+      const store = GraphStore.openFile(fixture.storeRoot);
+      try {
+        expect(
+          store.markEffectDone(fixture.graphId, cancelEffectIdOf("work#1")).kind,
+        ).toBe("transitioned");
+      } finally {
+        store.close();
+      }
+      const legacy = readRows(fixture);
+      expect(cancelRowOf(legacy, "work#1")?.status).toBe("done");
+      expect(legacy.effects.map((effect) => effect.effectId)).toEqual(["dispatch:work#1"]);
+      expect(effectStatusOf(legacy, "dispatch:work#1")).toBe("started");
+      expect(legacy.state?.phase).toBe("stopped");
+      expect(stateNodeOf(legacy, "work")).toMatchObject({ status: "cancelled" });
+
+      const replay = await fixture.host.deliverCancelIntents(fixture.graphId);
+      expect(replay.entries).toHaveLength(1);
+      expect(replay.entries[0]?.state).toBe("confirmed");
+      // The durable done cancel is NOT re-asked and NOT rewound.
+      expect(fixture.platform.asked).toHaveLength(1);
+
+      const healed = readRows(fixture);
+      expect(effectStatusOf(healed, "dispatch:work#1")).toBe("failed");
+      expect(effectStatusOf(healed, "cancel:work#1")).toBe("done");
+      expect(healed.effects).toEqual([]);
+      expect(healed.events).toEqual([]);
+      expect(healed.receipts).toBe(0);
+      // The node was never turned into a settled outcome.
+      expect(stateNodeOf(healed, "work")).toMatchObject({
+        status: "cancelled",
+        attemptId: "work#1",
+      });
+      expect(healed.state?.stop).toEqual(legacy.state?.stop);
     } finally {
       fixture.host.close();
     }
@@ -861,6 +1034,8 @@ describe("graph_control cancel — the durable intent and the platform delivery"
       const rows = readRows(fixture);
       expect(cancelRowOf(rows, "work#1")?.status).toBe("started");
       expect(rows.effects.find((effect) => effect.kind === "dispatch")?.status).toBe("started");
+      expect(rows.state?.phase).toBe("stopped");
+      expect(stateNodeOf(rows, "work")).toMatchObject({ status: "cancelled" });
       expect(rows.events).toEqual([]);
 
       // The boot sweep keeps the unconfirmed execution visible AND names the
@@ -942,6 +1117,16 @@ describe("graph_control cancel — the durable intent and the platform delivery"
         effectId: "cancel:work#1",
         status: "done",
       });
+      // The confirmed budget stop closes the abandoned dispatch exactly like a
+      // confirmed cancel does, while keeping the run's own command.
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("failed");
+      expect(rows.effects).toEqual([]);
+      expect(rows.state?.stop).toEqual({
+        reason: "control-stopped",
+        command: "budget-stop",
+        stoppedAt: expect.any(Number),
+      });
+      expect(stateNodeOf(rows, "work")).toMatchObject({ status: "cancelled", attemptId: "work#1" });
       // Nothing was settled by the stop: no accepted event, no receipt.
       expect(rows.events).toEqual([]);
       expect(rows.receipts).toBe(0);
@@ -951,6 +1136,154 @@ describe("graph_control cancel — the durable intent and the platform delivery"
       expect(replay.entries).toHaveLength(1);
       expect(replay.entries[0]?.state).toBe("confirmed");
       expect(fixture.platform.asked).toHaveLength(1);
+    } finally {
+      fixture.host.close();
+    }
+  });
+});
+
+// ── Finalizing stopped attempts from terminal evidence ──────────────────────
+
+describe("stopped attempts — closing abandoned effects only on terminal evidence", () => {
+  it("closes both effects on a failed execution observation without fabricating a confirmation or a success", async () => {
+    // The platform cannot confirm the abort and the observation port is
+    // initially blind, so the cancel leaves both effects unsettled. Only AFTER
+    // the host observes the execution ENDED (failed) may finalization close them.
+    let observationKind: "unknown" | "failed" = "unknown";
+    const fixture = await openCancelFixture(CHAIN, {
+      observeExecution: () =>
+        observationKind === "failed"
+          ? { kind: "failed", reason: "the execution exited before the platform confirmed" }
+          : { kind: "unknown", reason: "the host has not observed this execution" },
+    });
+    try {
+      fixture.platform.answer = {
+        kind: "requested",
+        reason: "the fake platform took the request and cannot confirm it",
+      };
+      await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "stop it" },
+        "session.declarer",
+      );
+      let rows = readRows(fixture);
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("started");
+      expect(effectStatusOf(rows, "cancel:work#1")).toBe("started");
+
+      // The host's own observation now says the external execution ENDED (failed).
+      observationKind = "failed";
+      const observation = fixture.host.recordExecutionObservation(fixture.graphId, "work#1");
+      expect(observation.kind).toBe("failed");
+      await fixture.host.finalizeStoppedAttempts(fixture.graphId);
+
+      rows = readRows(fixture);
+      // The dispatch effect is closed failed (over, without an accepted
+      // outcome); the UNCONFIRMED cancel effect is closed failed TOO — never
+      // `done`, because a host observation is not the platform's confirmation.
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("failed");
+      expect(effectStatusOf(rows, "cancel:work#1")).toBe("failed");
+      expect(rows.effects).toEqual([]);
+      expect(rows.events).toEqual([]);
+      expect(rows.receipts).toBe(0);
+      expect(stateNodeOf(rows, "work")).toMatchObject({
+        status: "cancelled",
+        attemptId: "work#1",
+      });
+      expect(rows.state?.stop).toMatchObject({ reason: "control-stopped", command: "cancel" });
+      // The platform was asked exactly once — finalizing never re-asks the
+      // platform or rewrites the durable facts.
+      expect(fixture.platform.asked).toHaveLength(1);
+
+      // IDEMPOTENT: repeating the finalization rewrites nothing.
+      await fixture.host.finalizeStoppedAttempts(fixture.graphId);
+      expect(readRows(fixture)).toEqual(rows);
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("closes the dispatch effect on a completed observation and still records no accepted outcome", async () => {
+    let observationKind: "unknown" | "completed" = "unknown";
+    const fixture = await openCancelFixture(CHAIN, {
+      observeExecution: () =>
+        observationKind === "completed"
+          ? { kind: "completed" as const }
+          : { kind: "unknown" as const, reason: "the host has not observed this execution" },
+    });
+    try {
+      fixture.platform.answer = { kind: "requested", reason: "cannot confirm" };
+      await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "stop it" },
+        "session.declarer",
+      );
+      expect(effectStatusOf(readRows(fixture), "dispatch:work#1")).toBe("started");
+      observationKind = "completed";
+      expect(fixture.host.recordExecutionObservation(fixture.graphId, "work#1").kind).toBe("completed");
+      await fixture.host.finalizeStoppedAttempts(fixture.graphId);
+
+      const rows = readRows(fixture);
+      expect(effectStatusOf(rows, "dispatch:work#1")).toBe("failed");
+      expect(effectStatusOf(rows, "cancel:work#1")).toBe("failed");
+      expect(rows.effects).toEqual([]);
+      // A completed external execution is NOT an accepted outcome: the node
+      // stays cancelled, no event, no receipt, no accepted result.
+      expect(rows.events).toEqual([]);
+      expect(rows.receipts).toBe(0);
+      expect(stateNodeOf(rows, "work")).toMatchObject({ status: "cancelled" });
+      const store = GraphStore.openFile(fixture.storeRoot);
+      try {
+        expect(store.readAcceptedResult(fixture.graphId, "work#1")).toBeUndefined();
+      } finally {
+        store.close();
+      }
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("writes nothing when the observation is unknown and keeps the unconfirmed work visible", async () => {
+    const fixture = await openCancelFixture(CHAIN, {
+      observeExecution: () => ({ kind: "unknown", reason: "the host cannot observe this execution" }),
+    });
+    try {
+      fixture.platform.answer = { kind: "requested", reason: "cannot confirm" };
+      await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "stop it" },
+        "session.declarer",
+      );
+      const before = readRows(fixture);
+      expect(fixture.host.recordExecutionObservation(fixture.graphId, "work#1").kind).toBe("unknown");
+      await fixture.host.finalizeStoppedAttempts(fixture.graphId);
+      const after = readRows(fixture);
+      // NO terminal evidence: the effects stay exactly as they were, visible.
+      expect(effectsOf(after)).toEqual(effectsOf(before));
+      expect(effectStatusOf(after, "dispatch:work#1")).toBe("started");
+      expect(effectStatusOf(after, "cancel:work#1")).toBe("started");
+      expect(after.state?.stop).toEqual(before.state?.stop);
+      expect(after.events).toEqual([]);
+      expect(after.receipts).toBe(0);
+      expect(fixture.platform.asked).toHaveLength(1);
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("does not touch a run that has no stopping decision, even when a completed execution is observed", async () => {
+    const fixture = await openCancelFixture(CHAIN, {
+      observeExecution: () => ({ kind: "completed" }),
+    });
+    try {
+      // No cancel command has been issued: the attempt is simply in flight.
+      expect(fixture.host.recordExecutionObservation(fixture.graphId, "work#1").kind).toBe("completed");
+      const before = readRows(fixture);
+      await fixture.host.finalizeStoppedAttempts(fixture.graphId);
+      const after = readRows(fixture);
+      expect(effectsOf(after)).toEqual(effectsOf(before));
+      expect(effectStatusOf(after, "dispatch:work#1")).toBe("started");
+      expect(after.state?.phase).toBe("executing");
+      expect(stateNodeOf(after, "work")).toMatchObject({ status: "dispatched", attemptId: "work#1" });
     } finally {
       fixture.host.close();
     }
@@ -994,7 +1327,16 @@ describe("graph_control cancel — deterministic races", () => {
       // still a stop — but it carries no attempt and no effect.
       expect(rows.control?.command).toBe("cancel");
 
-      // The persisted node stays COMPLETED: the accepted result is the fact.
+      // The persisted node stays COMPLETED: the accepted result is the fact,
+      // and a stop over an all-settled run never rewrites its state.
+      expect(rows.state?.phase).toBe("complete");
+      expect(rows.state?.stop).toBeUndefined();
+      expect(stateNodeOf(rows, "work")).toMatchObject({
+        status: "settled",
+        attemptId: "work#1",
+        outcomeId: "done",
+      });
+
       const report = await fixture.host.recoverDeclaredGraphs();
       expect(report.controlled).toEqual([fixture.graphId + ":cancel"]);
       expect(report.cancellations).toEqual([]);
@@ -1331,7 +1673,7 @@ describe("graph_control cancel — deterministic races", () => {
     }
   });
 
-  it("never reads a terminal cancel effect this build does not write as a confirmation", async () => {
+  it("never reads a terminal cancel effect as a confirmation, and still re-asks the platform", async () => {
     const fixture = await openCancelFixture(CHAIN);
     try {
       fixture.platform.answer = {
@@ -1344,8 +1686,9 @@ describe("graph_control cancel — deterministic races", () => {
         "session.declarer",
       );
 
-      // A FOREIGN writer settles the cancel effect as `failed` — a state this
-      // build never writes for a cancel.
+      // A terminal `failed` cancel row: this host now writes it itself once it
+      // observes the execution ended (and another writer may write it too).
+      // Either way it is a terminal NON-confirmation and is never read as one.
       const store = GraphStore.openFile(fixture.storeRoot);
       try {
         const verdict = store.markEffectFailed(fixture.graphId, cancelEffectIdOf("work#1"));

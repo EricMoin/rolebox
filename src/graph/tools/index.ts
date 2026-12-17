@@ -411,9 +411,9 @@ function createGraphStatusTool(
           "Filter nodes by case-insensitive substring match on nodeId / prompt / agent.",
         ),
       status: z
-        .enum(["pending", "dispatched", "settled"])
+        .enum(["pending", "dispatched", "settled", "cancelled"])
         .optional()
-        .describe("Filter nodes by the native attempt state: pending, dispatched, settled."),
+        .describe("Filter nodes by the native attempt state: pending, dispatched, settled, cancelled."),
       agent: z.string().optional().describe("Filter nodes by exact agent match."),
       from_date: z
         .string()

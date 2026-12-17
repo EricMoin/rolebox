@@ -89,6 +89,17 @@ describe("graph wait", () => {
     expect(result.status).toBe(command === "cancel" ? "stopped" : "attention");
     expect(result.reason).toContain(command);
     expect(result.graph.nodes.find(node => node.node_id === "review")?.status).toBe("pending");
+    if (command === "cancel") {
+      // The wait result and the state agree: the stop is control-stopped, the
+      // in-flight attempt is cancelled (not left reading as dispatched), and
+      // the attempt's unconfirmed effect stays visible instead of pretending
+      // the cancellation was confirmed.
+      expect(result.graph.phase).toBe("stopped");
+      expect(result.graph.stop).toMatchObject({ reason: "control-stopped", command: "cancel" });
+      expect(result.graph.control).toMatchObject({ command: "cancel" });
+      expect(result.graph.nodes.find(node => node.node_id === "work")?.status).toBe("cancelled");
+      expect(result.graph.unsettled_effects.map(effect => effect.effectId)).toEqual(["dispatch:work#1"]);
+    }
   });
 
   it("returns an approval pause so the declaring session can take action", async () => {

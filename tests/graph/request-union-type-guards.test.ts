@@ -35,6 +35,7 @@ import type { OutcomeRuntimeRefusal } from "../../src/graph/outcome/runtime.ts";
 import type { GraphDeclareResult } from "../../src/graph/tools/declare-graph.ts";
 import type {
   GraphSubmitOutcomeResult,
+  SubmitOutcomeControlStoppedStop,
   SubmitOutcomeLoopExhaustedStop,
   SubmitOutcomeStop,
   SubmitOutcomeUnreachablePendingNodeStop,
@@ -131,16 +132,43 @@ describe("F-17 — the control request is discriminated on `command`", () => {
 
 type LoopStop = SubmitOutcomeLoopExhaustedStop;
 type UnreachableStop = SubmitOutcomeUnreachablePendingNodeStop;
+type ControlStoppedStop = SubmitOutcomeControlStoppedStop;
 
 describe("F-17 — the stop projection mirrors the persisted OutcomeStop union", () => {
   it("pins the reason vocabulary and each reason's arm", () => {
     expectTypeOf<SubmitOutcomeStop["reason"]>().toEqualTypeOf<
-      "loop-exhausted" | "progress-stalled" | "unreachable-pending-node"
+      "loop-exhausted" | "progress-stalled" | "unreachable-pending-node" | "control-stopped"
     >();
     expectTypeOf<Extract<SubmitOutcomeStop, { readonly reason: "loop-exhausted" }>>()
       .toEqualTypeOf<LoopStop>();
     expectTypeOf<Extract<SubmitOutcomeStop, { readonly reason: "unreachable-pending-node" }>>()
       .toEqualTypeOf<UnreachableStop>();
+    expectTypeOf<Extract<SubmitOutcomeStop, { readonly reason: "control-stopped" }>>()
+      .toEqualTypeOf<ControlStoppedStop>();
+  });
+
+  it("projects a control-stopped run with the command and instant, and nothing else", () => {
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "cancel" | "budget-stop";
+      readonly stopped_at: number;
+    }>().toExtend<SubmitOutcomeStop>();
+    // A control stop names no attempt, node, outcome, loop or budget facts.
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "cancel";
+      readonly stopped_at: number;
+      readonly node_id: string;
+    }>().not.toExtend<SubmitOutcomeStop>();
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "failure";
+      readonly stopped_at: number;
+    }>().not.toExtend<SubmitOutcomeStop>();
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "cancel";
+    }>().not.toExtend<SubmitOutcomeStop>();
   });
 
   it("refuses a reason without its payload, and a reason it does not define", () => {
@@ -189,6 +217,16 @@ describe("F-17 — the stop projection mirrors the persisted OutcomeStop union",
     expectTypeOf<{
       readonly reason: "unreachable-pending-node";
       readonly blocked_nodes: readonly { readonly node_id: string; readonly blocked_feeders: readonly string[] }[];
+      readonly stopped_at: number;
+    }>().toExtend<SubmitOutcomeStop>();
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "cancel";
+      readonly stopped_at: number;
+    }>().toExtend<SubmitOutcomeStop>();
+    expectTypeOf<{
+      readonly reason: "control-stopped";
+      readonly command: "budget-stop";
       readonly stopped_at: number;
     }>().toExtend<SubmitOutcomeStop>();
   });

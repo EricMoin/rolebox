@@ -15,6 +15,7 @@ import {
 import type { OutcomeStateBodyReader } from "../../src/graph/outcome/state-codec.ts";
 import { CURRENT_OUTCOME_STATE_BODY } from "../../src/graph/outcome/state-model.ts";
 import type {
+  CancelledNodeState,
   DispatchedNodeState,
   OutcomeArrival,
   OutcomeNodeState,
@@ -29,9 +30,9 @@ import { removeTempTree } from "./helpers/temp-dirs.ts";
 // ── The type-level pins ─────────────────────────────────────────────────────
 
 describe("F-17: OutcomeNodeState is a discriminated union", () => {
-  it("pins the three arms and the fields each one owns", () => {
+  it("pins the four arms and the fields each one owns", () => {
     expectTypeOf<OutcomeNodeState["status"]>().toEqualTypeOf<
-      "pending" | "dispatched" | "settled"
+      "pending" | "dispatched" | "settled" | "cancelled"
     >();
     expectTypeOf<Extract<OutcomeNodeState, { readonly status: "pending" }>>()
       .toEqualTypeOf<PendingNodeState>();
@@ -39,15 +40,32 @@ describe("F-17: OutcomeNodeState is a discriminated union", () => {
       .toEqualTypeOf<DispatchedNodeState>();
     expectTypeOf<Extract<OutcomeNodeState, { readonly status: "settled" }>>()
       .toEqualTypeOf<SettledNodeState>();
+    expectTypeOf<Extract<OutcomeNodeState, { readonly status: "cancelled" }>>()
+      .toEqualTypeOf<CancelledNodeState>();
 
-    // Every arm IS a state, and the three are different types — a single
+    // Every arm IS a state, and the four are different types — a single
     // interface with a union-typed `status` would make these equal.
     expectTypeOf<PendingNodeState>().toExtend<OutcomeNodeState>();
     expectTypeOf<DispatchedNodeState>().toExtend<OutcomeNodeState>();
     expectTypeOf<SettledNodeState>().toExtend<OutcomeNodeState>();
+    expectTypeOf<CancelledNodeState>().toExtend<OutcomeNodeState>();
     expectTypeOf<PendingNodeState>().not.toEqualTypeOf<DispatchedNodeState>();
     expectTypeOf<DispatchedNodeState>().not.toEqualTypeOf<SettledNodeState>();
     expectTypeOf<PendingNodeState>().not.toEqualTypeOf<SettledNodeState>();
+    expectTypeOf<CancelledNodeState>().not.toEqualTypeOf<DispatchedNodeState>();
+    expectTypeOf<CancelledNodeState>().not.toEqualTypeOf<SettledNodeState>();
+    expectTypeOf<CancelledNodeState>().not.toEqualTypeOf<PendingNodeState>();
+
+    // A cancelled node keeps the dispatch facts and adds `cancelledAt`; it
+    // deliberately owns no outcome and no settlement timestamp.
+    expectTypeOf<CancelledNodeState["attemptId"]>().toEqualTypeOf<string>();
+    expectTypeOf<CancelledNodeState["attemptSeq"]>().toEqualTypeOf<number>();
+    expectTypeOf<CancelledNodeState["attemptCredentialDigest"]>().toEqualTypeOf<string>();
+    expectTypeOf<CancelledNodeState["dispatchedAt"]>().toEqualTypeOf<number>();
+    expectTypeOf<CancelledNodeState["cancelledAt"]>().toEqualTypeOf<number>();
+    expectTypeOf<CancelledNodeState["arrivals"]>().toEqualTypeOf<readonly OutcomeArrival[]>();
+    expectTypeOf<CancelledNodeState["outcomeId"]>().toEqualTypeOf<undefined>();
+    expectTypeOf<CancelledNodeState["settledAt"]>().toEqualTypeOf<undefined>();
 
     // The fields a status REQUIRES are required, not optional.
     expectTypeOf<DispatchedNodeState["attemptId"]>().toEqualTypeOf<string>();
@@ -150,6 +168,49 @@ describe("F-17: OutcomeNodeState is a discriminated union", () => {
       readonly attemptId: string;
       readonly dispatchedAt: number;
       readonly outcomeId: string;
+    }>().not.toExtend<OutcomeNodeState>();
+    // A cancelled node without the dispatch facts or its cancellation instant.
+    expectTypeOf<{
+      readonly nodeId: string;
+      readonly status: "cancelled";
+      readonly attemptId: string;
+      readonly attemptSeq: number;
+      readonly attemptCredentialDigest: string;
+      readonly dispatchedAt: number;
+      readonly arrivals: readonly OutcomeArrival[];
+    }>().not.toExtend<OutcomeNodeState>();
+    expectTypeOf<{
+      readonly nodeId: string;
+      readonly status: "cancelled";
+      readonly attemptId: string;
+      readonly attemptSeq: number;
+      readonly attemptCredentialDigest: string;
+      readonly dispatchedAt: number;
+      readonly cancelledAt: number;
+    }>().not.toExtend<OutcomeNodeState>();
+    // ...and a cancelled node that claims a settlement (an outcome or a
+    // settlement timestamp) the codec refuses for it.
+    expectTypeOf<{
+      readonly nodeId: string;
+      readonly status: "cancelled";
+      readonly attemptId: string;
+      readonly attemptSeq: number;
+      readonly attemptCredentialDigest: string;
+      readonly dispatchedAt: number;
+      readonly cancelledAt: number;
+      readonly arrivals: readonly OutcomeArrival[];
+      readonly outcomeId: string;
+    }>().not.toExtend<OutcomeNodeState>();
+    expectTypeOf<{
+      readonly nodeId: string;
+      readonly status: "cancelled";
+      readonly attemptId: string;
+      readonly attemptSeq: number;
+      readonly attemptCredentialDigest: string;
+      readonly dispatchedAt: number;
+      readonly cancelledAt: number;
+      readonly arrivals: readonly OutcomeArrival[];
+      readonly settledAt: number;
     }>().not.toExtend<OutcomeNodeState>();
   });
 });

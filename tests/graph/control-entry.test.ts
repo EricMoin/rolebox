@@ -398,7 +398,9 @@ function readControlRows(fixture: ControlFixture): {
 
 /** The persisted state row of one graph, read with a fresh connection. */
 function readState(fixture: ControlFixture): {
+  readonly bodyVersion: unknown;
   readonly phase: unknown;
+  readonly stop: Record<string, unknown> | undefined;
   readonly nodes: readonly Record<string, unknown>[];
 } {
   const store = GraphStore.openFile(fixture.storeRoot);
@@ -411,7 +413,11 @@ function readState(fixture: ControlFixture): {
     const nodes = Array.isArray(body?.["nodes"])
       ? (body["nodes"] as readonly Record<string, unknown>[])
       : [];
-    return { phase: body?.["phase"], nodes };
+    const stop =
+      typeof body?.["stop"] === "object" && body["stop"] !== null
+        ? (body["stop"] as Record<string, unknown>)
+        : undefined;
+    return { bodyVersion: body?.["bodyVersion"], phase: body?.["phase"], stop, nodes };
   } finally {
     store.close();
   }
@@ -619,10 +625,81 @@ describe("graph_control — the trusted commands", () => {
       const rows = readControlRows(fixture);
       expect(rows.control?.command).toBe("cancel");
       expect(rows.decisions.map((decision) => decision.command)).toEqual(["cancel", "cancel"]);
-      // The effects stay exactly where the stop found them.
+      // With no platform cancel port, NOTHING is confirmed: the effects stay
+      // exactly where the stop found them (unsettled, visible), and no cancel
+      // effect row is invented.
       expect(rows.effects).toHaveLength(2);
       expect(rows.events).toEqual([]);
-      expect(readState(fixture).phase).toBe("executing");
+      expect(rows.receipts).toBe(0);
+
+      // THE RUN-WIDE STOP IS ALSO A STATE TRANSITION, RECORDED WITH THE CONTROL
+      // FACT: the nodes are `cancelled` (not left reading as dispatched), the
+      // phase is `stopped`, and the state names the command that stopped it.
+      const state = readState(fixture);
+      expect(state.bodyVersion).toBe(11);
+      expect(state.phase).toBe("stopped");
+      expect(state.stop).toEqual({
+        reason: "control-stopped",
+        command: "cancel",
+        stoppedAt: answer.decided?.[0]?.decision.decidedAt,
+      });
+      expect(nodeEntry(state, "alpha")).toMatchObject({
+        status: "cancelled",
+        attemptId: "alpha#1",
+      });
+      expect(nodeEntry(state, "beta")).toMatchObject({
+        status: "cancelled",
+        attemptId: "beta#2",
+      });
+    } finally {
+      fixture.host.close();
+    }
+  });
+
+  it("replays a repeated run-wide cancel against the cancelled nodes and never rewrites the stop", async () => {
+    const fixture = await openControlFixture(FAN_OUT);
+    try {
+      const first = await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "the first stop" },
+        declarerOf(fixture),
+      );
+      expect(first.kind).toBe("applied");
+      const stoppedAt = first.decided?.[0]?.decision.decidedAt;
+      const before = readState(fixture);
+
+      const second = await control(
+        fixture,
+        { graph_id: fixture.graphId, command: "cancel", reason: "the second stop" },
+        declarerOf(fixture),
+      );
+      expect(second.kind).toBe("applied");
+      expect(second.runControl?.reason).toBe("the first stop");
+      // A repeated run-wide command still targets the cancelled attempts, so it
+      // REPLAYS their one decision instead of finding no target.
+      expect(second.decided?.map((entry) => entry.attemptId).sort()).toEqual([
+        "alpha#1",
+        "beta#2",
+      ]);
+      expect(second.decided?.every((entry) => entry.replayed)).toBe(true);
+      expect(second.skipped).toEqual([]);
+
+      // ONE decision row per attempt, ONE run control fact, and the state's own
+      // stop record is untouched.
+      const rows = readControlRows(fixture);
+      expect(rows.decisions.map((entry) => entry.command)).toEqual(["cancel", "cancel"]);
+      expect(rows.control?.reason).toBe("the first stop");
+      const after = readState(fixture);
+      expect(after).toEqual(before);
+      expect(after.stop).toEqual({
+        reason: "control-stopped",
+        command: "cancel",
+        stoppedAt,
+      });
+      expect(nodeEntry(after, "alpha")).toMatchObject({ status: "cancelled", attemptId: "alpha#1" });
+      expect(nodeEntry(after, "beta")).toMatchObject({ status: "cancelled", attemptId: "beta#2" });
+      expect(rows.events).toEqual([]);
+      expect(rows.receipts).toBe(0);
     } finally {
       fixture.host.close();
     }
@@ -1011,12 +1088,19 @@ describe("graph_control — idempotency and races", () => {
         // cancel together wrote no accepted event and no receipt.
         expect(rows.events).toEqual([]);
         expect(rows.receipts).toBe(0);
-        expect(nodeEntry(readState(fixture), "alpha")).toMatchObject({
-          status: "dispatched",
+        // A RUN-WIDE CANCEL CANCELS BOTH ATTEMPTS — the attempt with its own
+        // node-scoped failure/timeout fact keeps that decision while its node
+        // still becomes `cancelled` under the run-wide stop.
+        const state = readState(fixture);
+        expect(state.bodyVersion).toBe(11);
+        expect(state.phase).toBe("stopped");
+        expect(state.stop).toMatchObject({ reason: "control-stopped", command: "cancel" });
+        expect(nodeEntry(state, "alpha")).toMatchObject({
+          status: "cancelled",
           attemptId: "alpha#1",
         });
-        expect(nodeEntry(readState(fixture), "beta")).toMatchObject({
-          status: "dispatched",
+        expect(nodeEntry(state, "beta")).toMatchObject({
+          status: "cancelled",
           attemptId: "beta#2",
         });
       } finally {

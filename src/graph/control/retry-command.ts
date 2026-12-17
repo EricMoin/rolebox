@@ -517,8 +517,13 @@ function orderReexecution(
   const inFlight = new Set<string>();
   const settledAttempts = new Set<string>();
   for (const node of state.nodes) {
+    // A cancelled node's attempt was still in flight when the stop abandoned
+    // it: until its effects are accounted for (confirmed cancel or a closed
+    // dispatch effect) it still blocks a run-scoped retry.
     if (node.status === "pending") continue;
-    if (node.status === "dispatched") inFlight.add(node.attemptId);
+    if (node.status === "dispatched" || node.status === "cancelled") {
+      inFlight.add(node.attemptId);
+    }
     if (node.status === "settled") settledAttempts.add(node.attemptId);
   }
   const blocking = blockingReexecutionEffectsOf(tx.pendingEffects(graphId, run.runId), {

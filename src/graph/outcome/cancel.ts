@@ -120,8 +120,10 @@ export type OutcomeCancelRequestStep =
   /** The row is terminal `done`: the platform confirmed a previous request. */
   | { readonly kind: "already-confirmed" }
   /**
-   * The row is terminal and is NOT `done` — a state this build never writes for a cancel. It is NOT
-   * a confirmation; the delivery reports it by name.
+   * The row is terminal and is NOT `done`: the host closes an unconfirmed cancel `failed` once it
+   * observes the execution ended (or another writer settled the row). It is a terminal
+   * non-confirmation, NEVER a confirmation; the delivery reports it by name and a later confirmed
+   * answer is refused rather than rewinding the terminal row.
    */
   | { readonly kind: "unexpected-terminal"; readonly status: EffectStatus };
 

@@ -12,7 +12,9 @@
  * successor) or closed by a run-wide `cancel`/`budget-stop`.
  */
 import type { ControlCommandName, RunControlRecord } from "../ledger/types.ts";
+import { stopRunForControl } from "../outcome/control-stop.ts";
 import { dispatchEffectIdOf } from "../outcome/dispatch-effects.ts";
+import { stateRecordOf } from "../outcome/state-codec.ts";
 import { principalOf, refuse, resolveNodeTarget, runWideCommandNamedNodeRefusal, type ControlCommandContext } from "./command-context.ts";
 import type { GraphControlAttemptDecision, GraphControlResult, GraphControlSkippedAttempt } from "./contracts.ts";
 import { budgetReportField, unconfirmedExecutionsOf } from "./reports.ts";
@@ -34,7 +36,16 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
       return runWideCommandNamedNodeRefusal(graphId, request.command);
     }
     for (const node of state.nodes) {
-      if (node.status !== "dispatched" || node.attemptId === undefined) continue;
+      // A run-wide command targets every node whose attempt is still the run's
+      // in-flight work. A node a PREVIOUS run-wide command already cancelled is
+      // included so a repeated command REPLAYS its decision instead of finding
+      // no target — the attempt keeps its one control fact either way.
+      if (
+        (node.status !== "dispatched" && node.status !== "cancelled") ||
+        node.attemptId === undefined
+      ) {
+        continue;
+      }
       if (settled.has(node.attemptId)) {
         skipped.push(
           Object.freeze({
@@ -203,6 +214,23 @@ export function applyStopCommand(ctx: ControlCommandContext<StopCommandName>): G
       );
     }
     runControl = claimed;
+  }
+
+  // A RUN-WIDE STOP IS ALSO A STATE TRANSITION, IN THE SAME TRANSACTION AS
+  // THE CONTROL FACT. Every node whose attempt was dispatched (and not
+  // settled) becomes `cancelled`, the phase becomes `stopped`, and the state
+  // records the `control-stopped` stop. A run that already stopped or
+  // completed is left untouched (`stopRunForControl` answers `undefined`), so
+  // a historical stop is never overwritten and a settled result stands.
+  if (claimsRun && (request.command === "cancel" || request.command === "budget-stop")) {
+    const stopped = stopRunForControl({
+      state,
+      command: request.command,
+      at: request.at,
+    });
+    if (stopped !== undefined) {
+      tx.writeGraphState(stateRecordOf(stopped, request.at));
+    }
   }
 
   if (hostFailure !== undefined && request.attemptId && request.nodeId) {

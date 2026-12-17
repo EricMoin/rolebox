@@ -412,6 +412,47 @@ describe("prepareReexecution refusals", () => {
     const inFlight = prepareFixture({ readState: { record: inFlightState }, effects: [effect("work#1")] });
     const refusal = refusalOf(prepareReexecution(inFlight.input));
     expect(refusal.code).toBe("reexecution-unsettled-effects");
+
+    // A CANCELLED node is still an in-flight attempt: a run-wide stop that the
+    // platform never confirmed leaves the dispatch effect open, so the
+    // re-execution is refused until the cancellation is confirmed.
+    const cancelledState = stateRecord({
+      body: {
+        bodyVersion: CURRENT_OUTCOME_STATE_BODY,
+        graphId: PLAN.graphId,
+        planRevision: PLAN.planRevision,
+        phase: "stopped",
+        nodes: [{
+          nodeId: "work",
+          status: "cancelled",
+          attemptId: "work#1",
+          attemptSeq: 1,
+          attemptCredentialDigest: attemptCredentialDigest("credential"),
+          dispatchedAt: 1,
+          cancelledAt: 2,
+          arrivals: [],
+        }],
+        loopTraversals: {},
+        attemptSeq: 1,
+        stop: { reason: "control-stopped", command: "cancel", stoppedAt: 2 },
+        loopProgress: {},
+      },
+    });
+    const cancelledInFlight = prepareFixture({
+      readState: { record: cancelledState },
+      effects: [effect("work#1")],
+    });
+    const cancelledRefusal = refusalOf(prepareReexecution(cancelledInFlight.input));
+    expect(cancelledRefusal.code).toBe("reexecution-unsettled-effects");
+    expect(cancelledRefusal.message).toContain("dispatch:work#1");
+
+    // A platform-CONFIRMED cancellation clears the same row.
+    const confirmed = prepareFixture({
+      readState: { record: cancelledState },
+      effects: [effect("work#1")],
+      cancellations: ["work#1"],
+    });
+    expect(prepareReexecution(confirmed.input).kind).toBe("prepared");
   });
 });
 

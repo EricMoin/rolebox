@@ -5,8 +5,8 @@ import type {
 } from "../ledger/types.ts";
 import { STOPPING_CONTROL_COMMANDS } from "../ledger/types.ts";
 import { CHILD_RECLAIM_CONTROL_COMMANDS } from "./attempt-lifecycle.ts";
+import { confirmCancelledAttemptEffects } from "../outcome/abandoned-effects.ts";
 import {
-  confirmCancelIntent,
   markCancelRequested,
   recordCancelIntent,
   type OutcomeCancelIntentInput,
@@ -184,6 +184,12 @@ export function deliverPreparedCancels(input: {
   graphId: string;
   prepared: readonly PreparedCancelDelivery[];
   originOf: (graphId: string) => HostDispatchInvocation | undefined;
+  /**
+   * Epoch milliseconds this delivery is recorded at, used for the budget
+   * release when a confirmation (or its replay) closes the abandoned effects.
+   * Defaults to the decision's `decidedAt` for callers without a clock.
+   */
+  at?: number;
 }): Promise<readonly OutcomeCancelDeliveryEntry[]> {
   // STEPS 3/4 — ask the platform for every attempt whose cancel is not already confirmed, and
   // record ONLY a substantiated confirmation. The asks overlap; the entries keep decision order.
@@ -196,6 +202,7 @@ async function deliverPreparedCancel(
     ledger: CancelDeliveryLedger;
     graphId: string;
     originOf: (graphId: string) => HostDispatchInvocation | undefined;
+    at?: number;
   },
   item: PreparedCancelDelivery,
 ): Promise<OutcomeCancelDeliveryEntry> {
@@ -224,11 +231,17 @@ async function deliverReadyCancel(
     ledger: CancelDeliveryLedger;
     graphId: string;
     originOf: (graphId: string) => HostDispatchInvocation | undefined;
+    at?: number;
   },
   item: Extract<PreparedCancelDelivery, { kind: "ready" }>,
 ): Promise<OutcomeCancelDeliveryEntry> {
   const ask = item.port;
   if (item.step.kind === "already-confirmed") {
+    // A REPLAYED CONFIRMATION STILL CLOSES THE ABANDONED EFFECTS. A previous
+    // delivery (or an older build) may have recorded the confirmed cancel
+    // while leaving its dispatch effect unsettled; closing it here is
+    // idempotent and never re-asks the platform or rewinds the fact.
+    const replayNote = confirmCancelDurabilityNote(input, item.decision, false);
     return cancelDeliveryEntry(
       input.graphId,
       item.decision,
@@ -236,14 +249,16 @@ async function deliverReadyCancel(
       "confirmed",
       "the durable cancel effect is done: a previous delivery recorded the platform's " +
       "confirmation for this attempt, so the platform was not asked again and the fact " +
-      "was not rewound",
+      "was not rewound" + replayNote,
     );
   }
   const foreign =
     item.step.kind === "unexpected-terminal"
       ? " (the durable cancel effect is terminal '" +
       item.step.status +
-      "', a state this build never writes for a cancel — it is NOT read as a confirmation)"
+      "', a terminal non-confirmation: the host closes an unconfirmed cancel " +
+      "failed once it observes the execution ended, and a terminal row is " +
+      "NEVER read as a confirmation)"
       : "";
   let invocation: HostDispatchInvocation | undefined;
   try {
@@ -290,7 +305,7 @@ async function deliverReadyCancel(
       unconfirmedCancelReason(answer, foreign),
     );
   }
-  const durability = confirmCancelDurabilityNote(input, item.decision.attemptId);
+  const durability = confirmCancelDurabilityNote(input, item.decision, true);
   return cancelDeliveryEntry(
     input.graphId,
     item.decision,
@@ -320,17 +335,40 @@ function unconfirmedCancelReason(
   );
 }
 
-/** The note appended when recording a platform confirmation on the ledger fails. */
+/**
+ * Record the platform's confirmation atomically: cancel -> `done`, dispatch ->
+ * `failed`, reservation released — the attempt's abandoned effects close with
+ * the confirmed fact, so a confirmed cancellation never leaves an orphan
+ * pending dispatch effect behind. Returns the note appended to the entry's
+ * reason when the durable write could not record the cancel confirmation.
+ */
 function confirmCancelDurabilityNote(
-  input: { readonly ledger: CancelDeliveryLedger; readonly graphId: string },
-  attemptId: string,
+  input: {
+    readonly ledger: CancelDeliveryLedger;
+    readonly graphId: string;
+    readonly at?: number;
+  },
+  decision: ControlDecisionRecord,
+  noteCancelRefusal: boolean,
 ): string {
   try {
-    const verdict = input.ledger.runInTransaction((tx) =>
-      confirmCancelIntent(tx, input.graphId, attemptId),
+    const result = input.ledger.runInTransaction((tx) =>
+      confirmCancelledAttemptEffects(tx, {
+        graphId: input.graphId,
+        runId: decision.runId,
+        nodeId: decision.nodeId,
+        attemptId: decision.attemptId,
+        // The release is stamped at the delivery/confirmation time (the same
+        // clock the host's finalize path uses), never at the earlier decision
+        // time; direct callers without a clock fall back to decidedAt.
+        at: input.at ?? decision.decidedAt,
+      }),
     );
-    if (verdict.kind === "refused" || verdict.kind === "missing") {
-      return " (the durable cancel effect answered '" + verdict.kind + "' to the confirmation)";
+    if (
+      noteCancelRefusal &&
+      (result.cancel.kind === "refused" || result.cancel.kind === "missing")
+    ) {
+      return " (the durable cancel effect answered '" + result.cancel.kind + "' to the confirmation)";
     }
     return "";
   } catch (error) {

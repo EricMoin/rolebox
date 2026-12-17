@@ -2,6 +2,7 @@ import { describeValue } from "../domain/reading.ts";
 import { createHash, randomBytes } from "node:crypto";
 
 import type {
+  CancelledNodeState,
   DispatchedNodeState,
   OutcomeNodeState,
   SettledNodeState,
@@ -209,7 +210,10 @@ export function isAttemptCredentialDigest(value: unknown): value is string {
  * The state model is imported as a TYPE only, so the emitted module keeps its
  * current dependency direction.
  */
-export type AttemptCredentialEntry = DispatchedNodeState | SettledNodeState;
+export type AttemptCredentialEntry =
+  | DispatchedNodeState
+  | SettledNodeState
+  | CancelledNodeState;
 
 /**
  * The entry whose recorded DIGEST matches the presented credential, or

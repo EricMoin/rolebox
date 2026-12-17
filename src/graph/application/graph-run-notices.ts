@@ -46,6 +46,9 @@ function strandedNodeNames(run: Run): readonly string[] {
 function terminalStopReason(run: Run): string {
   const stop = run.stop;
   if (stop === undefined) return "stopped";
+  if (stop.reason === "control-stopped") {
+    return `${stop.reason}: ${describeOutcomeStop(stop)}`;
+  }
   if (stop.reason !== "unreachable-pending-node") return stop.reason;
   const pending = strandedNodeNames(run);
   const detail = pending.length === 0

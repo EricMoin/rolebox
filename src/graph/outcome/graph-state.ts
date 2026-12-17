@@ -381,6 +381,18 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
       " — a settled node is never advanced twice",
     );
   }
+  if (current.status === "cancelled") {
+    // A cancelled node is terminal for its run and carries no accepted
+    // outcome; a late acceptance can never be applied to it (the stop guard
+    // above already refuses a stopped body — this is the defensive branch for
+    // any path that bypasses it).
+    throw new OutcomeAdvanceRefusedError(
+      "node-not-dispatched",
+      "outcome-advance: node " + JSON.stringify(decision.nodeId) +
+      " was cancelled on attempt " + JSON.stringify(current.attemptId) +
+      " — a cancelled node accepts no outcome and is never advanced",
+    );
+  }
   if (current.attemptId !== decision.identity.attemptId) {
     throw new OutcomeAdvanceRefusedError(
       "attempt-mismatch",
@@ -537,7 +549,7 @@ export function advanceOutcomeGraph(input: OutcomeAdvanceInput): OutcomeAdvance 
     const baseArrivals = materializeArrivals(plan, nodes);
     const armable = candidates.filter((candidate) => {
       const entry = nodes[candidate.index];
-      return entry !== undefined && entry.status !== "dispatched";
+      return entry !== undefined && entry.status !== "dispatched" && entry.status !== "cancelled";
     });
     const armableNodes = armable.map((candidate) => candidate.node);
     let decisions: {

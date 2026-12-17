@@ -281,6 +281,35 @@ describe("createRecoveryReportAccumulator report and sweep log", () => {
     expect(runningOnly.sweepLog()!.event).toBe("sweep.summary");
   });
 
+  it("records a controlled control-stopped resume once as controlled, never as a declaration-driven stop", () => {
+    const control = {
+      graphId: "controlled-graph", runId: "run-1", command: "cancel",
+      reason: "operator stopped it", decidedAt: 5,
+    };
+    const stop = { reason: "control-stopped", command: "cancel", stoppedAt: 5 };
+
+    const controlled = createRecoveryReportAccumulator();
+    controlled.recordGraphResult("controlled-graph", result("resumed", {
+      state: state({ phase: "stopped", stop }),
+      control,
+    }));
+    // The host records the control fact it observed beside the resume result.
+    controlled.recordControlled("controlled-graph", "cancel");
+    expect(controlled.report([]).controlled).toEqual(["controlled-graph:cancel"]);
+    expect(controlled.report([]).stopped).toEqual([]);
+    // The same fact is NOT turned into an attention warning.
+    expect(controlled.sweepLog()?.event).toBe("sweep.summary");
+
+    // A control-stopped body with NO control fact (a legacy/manual record) is
+    // still reported as a stop that needs attention.
+    const legacy = createRecoveryReportAccumulator();
+    legacy.recordGraphResult("legacy-graph", result("resumed", {
+      state: state({ phase: "stopped", stop }),
+    }));
+    expect(legacy.report([]).stopped).toEqual(["legacy-graph:control-stopped"]);
+    expect(legacy.sweepLog()?.event).toBe("sweep.attention");
+  });
+
   it("updates the stopped set with insertion order and no duplicates", () => {
     const accumulator = createRecoveryReportAccumulator();
     accumulator.recordGraphResult("first", result("started", {

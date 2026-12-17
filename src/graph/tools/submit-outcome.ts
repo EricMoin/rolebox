@@ -308,6 +308,7 @@ export interface SubmitOutcomeLoopExhaustedStop {
   readonly evaluator_version?: never;
   readonly subject?: never;
   readonly baseline?: never;
+  readonly command?: never;
 }
 
 /**
@@ -337,6 +338,7 @@ export interface SubmitOutcomeProgressStalledStop {
   readonly blocked_nodes?: never;
   readonly traversals?: never;
   readonly max_traversals?: never;
+  readonly command?: never;
 }
 
 /**
@@ -365,13 +367,39 @@ export interface SubmitOutcomeUnreachablePendingNodeStop {
   readonly evaluator_version?: never;
   readonly subject?: never;
   readonly baseline?: never;
+  readonly command?: never;
+}
+
+/**
+ * A run-wide trusted control command stopped the run: the state names the
+ * command and when it stopped. A submission never produces this stop (a
+ * stopped run refuses submissions before any advance), so it is projected for
+ * completeness of the closed vocabulary only.
+ */
+export interface SubmitOutcomeControlStoppedStop {
+  readonly reason: "control-stopped";
+  readonly command: "cancel" | "budget-stop";
+  readonly stopped_at: number;
+  readonly loop_group_id?: never;
+  readonly node_id?: never;
+  readonly outcome_id?: never;
+  readonly attempt_id?: never;
+  readonly traversals?: never;
+  readonly max_traversals?: never;
+  readonly unchanged?: never;
+  readonly max_unchanged?: never;
+  readonly evaluator?: never;
+  readonly evaluator_version?: never;
+  readonly subject?: never;
+  readonly baseline?: never;
+  readonly blocked_nodes?: never;
 }
 
 /**
  * One stop as the tool reports it, in the tool's snake_case surface,
  * discriminated on `reason`.
  *
- * It MIRRORS `OutcomeStop` (`state-model.ts`), the 3-member union the run state
+ * It MIRRORS `OutcomeStop` (`state-model.ts`), the closed union the run state
  * itself persists: the fields a reason defines are REQUIRED on its arm, and the
  * ones it does not define are `never` — declared rather than omitted so a
  * consumer that reads one through the union still type-checks and answers
@@ -383,7 +411,8 @@ export interface SubmitOutcomeUnreachablePendingNodeStop {
 export type SubmitOutcomeStop =
   | SubmitOutcomeLoopExhaustedStop
   | SubmitOutcomeProgressStalledStop
-  | SubmitOutcomeUnreachablePendingNodeStop;
+  | SubmitOutcomeUnreachablePendingNodeStop
+  | SubmitOutcomeControlStoppedStop;
 
 type AssertNever<T extends never> = T;
 /** The projection and the persisted union cannot drift: every reason has an arm. */
@@ -1028,6 +1057,13 @@ function stopOf(stop: OutcomeStop): SubmitOutcomeStop {
   // that asked for the refused round; a stop about STRANDED WORK names none of
   // them (no round was refused, no outcome is at fault), so its fields are
   // absent rather than filled with invented ids.
+  if (stop.reason === "control-stopped") {
+    return Object.freeze({
+      reason: stop.reason,
+      command: stop.command,
+      stopped_at: stop.stoppedAt,
+    });
+  }
   if (stop.reason === "unreachable-pending-node") {
     const blocked_nodes = Object.freeze(
       Object.keys(stop.blockedNodes)
